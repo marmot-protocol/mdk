@@ -638,7 +638,7 @@ async fn a_held_welcome_wave_holds_no_command() {
     let lane = runtime.accounts().worker_lane("alice").await.unwrap();
     let (respond, mut drained) = oneshot::channel();
     lane.commands
-        .send(AccountWorkerCommand::Drain { respond })
+        .send(LifecycleCommand::Drain { respond }.into())
         .await
         .unwrap();
     let mut listed = super::welcome_wave_tests::read_pending(&runtime).await;

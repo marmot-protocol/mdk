@@ -13,10 +13,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::account_worker::GroupCreationRequest;
 use super::{
-    AccountManager, AccountSummary, AccountWorkerCommand, Emit, ReadClass, ReadReply, Unpublished,
-    WorkerCommands, WorkerLane, account_worker_response, local_account_worker_response,
-    long_account_worker_catch_up_response, long_account_worker_response,
-    publish_app_runtime_group_state_updated,
+    AccountManager, AccountSummary, AccountWorkerCommand, BackupCommand, DeviceSyncCommand, Emit,
+    GroupCommand, LifecycleCommand, MaintenanceCommand, MediaCommand, MessagingCommand,
+    PushCommand, ReadClass, ReadReply, Unpublished, WorkerCommands, WorkerLane,
+    account_worker_response, local_account_worker_response, long_account_worker_catch_up_response,
+    long_account_worker_response, publish_app_runtime_group_state_updated,
 };
 use crate::client::read_state::{ReadAnswer, ReadState, reissue};
 use crate::messages::AppMessageIntent;
@@ -278,10 +279,11 @@ impl AccountManager {
         }
         let ack = self
             .ask_worker(lane, class, read, admission, |respond| {
-                AccountWorkerCommand::HydrateGroups {
+                GroupCommand::HydrateGroups {
                     group_ids: awaiting,
                     respond,
                 }
+                .into()
             })
             .await
             .map_err(GroupReadVersionError::Wait)?;
@@ -404,13 +406,13 @@ impl AccountManager {
         let commands = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         commands
-            .send(AccountWorkerCommand::UnlinkDeviceForTest { respond })
+            .send(LifecycleCommand::UnlinkDeviceForTest { respond }.into())
             .await
             .map_err(|_| AppError::TransportClosed)?;
         response.await.map_err(|_| AppError::TransportClosed)?
     }
 
-    /// See [`AccountWorkerCommand::ReInitForTest`].
+    /// See [`LifecycleCommand::ReInitForTest`].
     #[cfg(test)]
     pub(crate) async fn reinit_for_test(
         &self,
@@ -421,11 +423,14 @@ impl AccountManager {
         let commands = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         commands
-            .send(AccountWorkerCommand::ReInitForTest {
-                old: old.clone(),
-                new: new.clone(),
-                respond,
-            })
+            .send(
+                LifecycleCommand::ReInitForTest {
+                    old: old.clone(),
+                    new: new.clone(),
+                    respond,
+                }
+                .into(),
+            )
             .await
             .map_err(|_| AppError::TransportClosed)?;
         response.await.map_err(|_| AppError::TransportClosed)?
@@ -439,7 +444,7 @@ impl AccountManager {
         let commands = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         commands
-            .send(AccountWorkerCommand::OverdueComponentRecheckForTest { respond })
+            .send(LifecycleCommand::OverdueComponentRecheckForTest { respond }.into())
             .await
             .map_err(|_| AppError::TransportClosed)?;
         response.await.map_err(|_| AppError::TransportClosed)?
@@ -453,7 +458,7 @@ impl AccountManager {
         let commands = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         commands
-            .send(AccountWorkerCommand::UnhydratedGroupCount { respond })
+            .send(LifecycleCommand::UnhydratedGroupCount { respond }.into())
             .await
             .map_err(|_| AppError::TransportClosed)?;
         match tokio::time::timeout(super::APP_RUNTIME_ACCOUNT_READY_WAIT, response).await {
@@ -582,7 +587,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::RepairFullHistory { respond })
+            .send(LifecycleCommand::RepairFullHistory { respond }.into())
             .await
             .map_err(|_| AppError::TransportClosed)?;
         long_account_worker_catch_up_response(response).await
@@ -677,19 +682,22 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::CreateGroup {
-                queued_at: PerformanceTimer::start(),
-                request: Box::new(GroupCreationRequest::Direct {
-                    peer_account_id_hex: peer_account_id_hex.clone(),
-                }),
-                // The worker applies these only when it creates the group;
-                // reuse returns the founded group untouched.
-                options: Box::new(AppCreateGroupOptions {
-                    disappearing_message_secs: options.disappearing_message_secs,
-                    ..Default::default()
-                }),
-                respond,
-            })
+            .send(
+                GroupCommand::CreateGroup {
+                    queued_at: PerformanceTimer::start(),
+                    request: Box::new(GroupCreationRequest::Direct {
+                        peer_account_id_hex: peer_account_id_hex.clone(),
+                    }),
+                    // The worker applies these only when it creates the group;
+                    // reuse returns the founded group untouched.
+                    options: Box::new(AppCreateGroupOptions {
+                        disappearing_message_secs: options.disappearing_message_secs,
+                        ..Default::default()
+                    }),
+                    respond,
+                }
+                .into(),
+            )
             .await
             .map_err(|_| AppError::TransportClosed)?;
         let created = long_account_worker_response(response).await?;
@@ -712,12 +720,15 @@ impl AccountManager {
             let command = self.worker_commands(account_ref).await?;
             let (respond, response) = oneshot::channel();
             command
-                .send(AccountWorkerCommand::CreateGroup {
-                    queued_at: PerformanceTimer::start(),
-                    request: Box::new(request),
-                    options: Box::new(options),
-                    respond,
-                })
+                .send(
+                    GroupCommand::CreateGroup {
+                        queued_at: PerformanceTimer::start(),
+                        request: Box::new(request),
+                        options: Box::new(options),
+                        respond,
+                    }
+                    .into(),
+                )
                 .await
                 .map_err(|_| AppError::TransportClosed)?;
             let created = long_account_worker_response(response).await?;
@@ -768,11 +779,12 @@ impl AccountManager {
         media_type: String,
     ) -> Result<AppPreparedGroupImageUpload, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::StagePreparedGroupImage {
+            MediaCommand::StagePreparedGroupImage {
                 plaintext,
                 media_type,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -805,12 +817,13 @@ impl AccountManager {
         let (command, admission) = self.media_worker_commands(account_ref).await?;
         command
             .request(LONG_WAIT, |respond| {
-                AccountWorkerCommand::UploadPreparedGroupImage {
+                MediaCommand::UploadPreparedGroupImage {
                     admission,
                     upload_id,
                     server,
                     respond,
                 }
+                .into()
             })
             .await
     }
@@ -828,7 +841,7 @@ impl AccountManager {
             ReadClass::R1,
             StateRead::Diagnosed,
             move |state| state.prepared_group_image_status(&lookup),
-            |respond| AccountWorkerCommand::PreparedGroupImageStatus { upload_id, respond },
+            |respond| MediaCommand::PreparedGroupImageStatus { upload_id, respond }.into(),
         )
         .await
     }
@@ -842,7 +855,7 @@ impl AccountManager {
             ReadClass::R1,
             StateRead::Diagnosed,
             ReadState::prepared_group_images,
-            |respond| AccountWorkerCommand::PreparedGroupImages { respond },
+            |respond| MediaCommand::PreparedGroupImages { respond }.into(),
         )
         .await
     }
@@ -922,16 +935,19 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::CreateGroup {
-                queued_at: PerformanceTimer::start(),
-                request: Box::new(GroupCreationRequest::Group {
-                    name: name.to_owned(),
-                    members: members.to_vec(),
-                    prepared_image_upload_id: None,
-                }),
-                options: Box::new(options),
-                respond,
-            })
+            .send(
+                GroupCommand::CreateGroup {
+                    queued_at: PerformanceTimer::start(),
+                    request: Box::new(GroupCreationRequest::Group {
+                        name: name.to_owned(),
+                        members: members.to_vec(),
+                        prepared_image_upload_id: None,
+                    }),
+                    options: Box::new(options),
+                    respond,
+                }
+                .into(),
+            )
             .await
             .map_err(|_| AppError::TransportClosed)?;
         let result = long_account_worker_response(response).await;
@@ -979,7 +995,7 @@ impl AccountManager {
                 }
                 reissue(state.co_members(&account.account_id_hex))
             },
-            |respond| AccountWorkerCommand::GroupCoMembers { respond },
+            |respond| GroupCommand::GroupCoMembers { respond }.into(),
         )
         .await
     }
@@ -1006,9 +1022,12 @@ impl AccountManager {
                 };
                 reissue(state.members(group_id, &profiles))
             },
-            |respond| AccountWorkerCommand::Members {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                GroupCommand::Members {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -1039,9 +1058,12 @@ impl AccountManager {
             group_ids,
             HydrationFailure::Returned,
             |state| async move { reissue(state.member_ids_page(group_ids)) },
-            |respond| AccountWorkerCommand::MemberIdsPage {
-                group_ids: group_ids.to_vec(),
-                respond,
+            |respond| {
+                GroupCommand::MemberIdsPage {
+                    group_ids: group_ids.to_vec(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -1101,9 +1123,12 @@ impl AccountManager {
             std::slice::from_ref(group_id),
             HydrationFailure::Ignored,
             |state| async move { reissue(state.group_mls_state(group_id)) },
-            |respond| AccountWorkerCommand::GroupMlsState {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                GroupCommand::GroupMlsState {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -1146,9 +1171,12 @@ impl AccountManager {
                         Err(error) => reissue(Err(error)),
                     }
                 },
-                |respond| AccountWorkerCommand::GroupRoster {
-                    group_id: group_id.clone(),
-                    respond,
+                |respond| {
+                    GroupCommand::GroupRoster {
+                        group_id: group_id.clone(),
+                        respond,
+                    }
+                    .into()
                 },
             )
             .await?;
@@ -1180,10 +1208,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "enable_group_disbanding", |respond| {
-            AccountWorkerCommand::EnableGroupDisbanding {
+            GroupCommand::EnableGroupDisbanding {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1197,9 +1226,12 @@ impl AccountManager {
             account_ref,
             ReadClass::R4,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::AccountDevicesActivation {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                GroupCommand::AccountDevicesActivation {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -1211,10 +1243,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "enable_account_devices", |respond| {
-            AccountWorkerCommand::EnableAccountDevices {
+            GroupCommand::EnableAccountDevices {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1225,10 +1258,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<AppDisbandRequest, AppError> {
         self.mutate_and_catch_up(account_ref, "disband_group", |respond| {
-            AccountWorkerCommand::DisbandGroup {
+            GroupCommand::DisbandGroup {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1241,10 +1275,11 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         command
             .request(LOCAL_WAIT, |respond| {
-                AccountWorkerCommand::AcknowledgeDisbandFailure {
+                GroupCommand::AcknowledgeDisbandFailure {
                     group_id: group_id.clone(),
                     respond,
                 }
+                .into()
             })
             .await
     }
@@ -1261,7 +1296,7 @@ impl AccountManager {
             ReadClass::R3,
             StateRead::Local,
             |state| Ok(state.quarantined_groups()),
-            |respond| AccountWorkerCommand::QuarantinedGroups { respond },
+            |respond| GroupCommand::QuarantinedGroups { respond }.into(),
         )
         .await
     }
@@ -1288,10 +1323,11 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let recovered = command
             .request(APP_WAIT, |respond| {
-                AccountWorkerCommand::RetryHydrateQuarantinedGroup {
+                GroupCommand::RetryHydrateQuarantinedGroup {
                     group_id: group_id.clone(),
                     respond,
                 }
+                .into()
             })
             .await?;
         if recovered {
@@ -1322,10 +1358,13 @@ impl AccountManager {
             account_ref,
             ReadClass::R5,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::SafeExportSecret {
-                group_id: group_id.clone(),
-                component_id,
-                respond,
+            |respond| {
+                GroupCommand::SafeExportSecret {
+                    group_id: group_id.clone(),
+                    component_id,
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -1367,11 +1406,14 @@ impl AccountManager {
             account_ref,
             ReadClass::R5,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::ExporterSecret {
-                group_id: group_id.clone(),
-                label: label.to_owned(),
-                length,
-                respond,
+            |respond| {
+                GroupCommand::ExporterSecret {
+                    group_id: group_id.clone(),
+                    label: label.to_owned(),
+                    length,
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -1406,13 +1448,14 @@ impl AccountManager {
         member_resolution: crate::MemberResolutionPolicy,
     ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
         let (respond, response) = oneshot::channel();
-        let command_payload = AccountWorkerCommand::InviteMembers {
+        let command_payload = GroupCommand::InviteMembers {
             group_id: group_id.clone(),
             members: members.to_vec(),
             initial_admins: initial_admins.to_vec(),
             member_resolution,
             respond,
-        };
+        }
+        .into();
         self.send_invite_members_command(account_ref, command_payload, response, |summary| {
             summary.operation.is_some()
         })
@@ -1428,13 +1471,14 @@ impl AccountManager {
         member_resolution: crate::MemberResolutionPolicy,
     ) -> Result<crate::AppInviteMembersOutcome, AppError> {
         let (respond, response) = oneshot::channel();
-        let command_payload = AccountWorkerCommand::InviteMembersWithPlan {
+        let command_payload = GroupCommand::InviteMembersWithPlan {
             group_id: group_id.clone(),
             members: members.to_vec(),
             initial_admins: initial_admins.to_vec(),
             member_resolution,
             respond,
-        };
+        }
+        .into();
         self.send_invite_members_command(account_ref, command_payload, response, |outcome| {
             outcome.result.operation.is_some()
         })
@@ -1481,11 +1525,12 @@ impl AccountManager {
         members: &[String],
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "remove_members", |respond| {
-            AccountWorkerCommand::RemoveMembers {
+            GroupCommand::RemoveMembers {
                 group_id: group_id.clone(),
                 members: members.to_vec(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1496,10 +1541,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "leave_group", |respond| {
-            AccountWorkerCommand::LeaveGroup {
+            GroupCommand::LeaveGroup {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1512,10 +1558,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<crate::client::sign_out::SignOutLeave, AppError> {
         self.mutate_and_catch_up(account_ref, "leave_group", |respond| {
-            AccountWorkerCommand::LeaveGroupForSignOut {
+            GroupCommand::LeaveGroupForSignOut {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1525,9 +1572,12 @@ impl AccountManager {
         account_ref: &str,
         group_id: &GroupId,
     ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| AccountWorkerCommand::CancelLeave {
-            group_id: group_id.clone(),
-            respond,
+        self.send_command(account_ref, |respond| {
+            GroupCommand::CancelLeave {
+                group_id: group_id.clone(),
+                respond,
+            }
+            .into()
         })
         .await
     }
@@ -1538,10 +1588,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DismissReInitSuccessorNotice {
+            GroupCommand::DismissReInitSuccessorNotice {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1592,10 +1643,11 @@ impl AccountManager {
         }
 
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::ForgetGroupLocal {
+            GroupCommand::ForgetGroupLocal {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1637,10 +1689,11 @@ impl AccountManager {
         }
 
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DeleteGroupLocal {
+            GroupCommand::DeleteGroupLocal {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1667,9 +1720,12 @@ impl AccountManager {
             std::slice::from_ref(group_id),
             HydrationFailure::Returned,
             |state| async move { reissue(state.group_recovery_status(group_id)?) },
-            |respond| AccountWorkerCommand::GroupRecoveryStatus {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                GroupCommand::GroupRecoveryStatus {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -1684,7 +1740,7 @@ impl AccountManager {
             ReadClass::R9,
             StateRead::Diagnosed,
             ReadState::history_notices,
-            |respond| AccountWorkerCommand::HistoryNotices { respond },
+            |respond| MessagingCommand::HistoryNotices { respond }.into(),
         )
         .await
     }
@@ -1698,7 +1754,7 @@ impl AccountManager {
             ReadClass::R9,
             StateRead::Diagnosed,
             ReadState::account_recovery_status,
-            |respond| AccountWorkerCommand::AccountRecoveryStatus { respond },
+            |respond| GroupCommand::AccountRecoveryStatus { respond }.into(),
         )
         .await
     }
@@ -1708,7 +1764,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<Vec<crate::LinkedDevice>, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::LinkedDevices { respond }
+            DeviceSyncCommand::LinkedDevices { respond }.into()
         })
         .await
     }
@@ -1722,14 +1778,14 @@ impl AccountManager {
             ReadClass::R2,
             StateRead::DiagnosedLocal,
             ReadState::chat_history_imports,
-            |respond| AccountWorkerCommand::ChatHistoryImports { respond },
+            |respond| DeviceSyncCommand::ChatHistoryImports { respond }.into(),
         )
         .await
     }
 
     pub async fn key_package_refresh_overdue(&self, account_ref: &str) -> Result<bool, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::KeyPackageRefreshOverdue { respond }
+            MaintenanceCommand::KeyPackageRefreshOverdue { respond }.into()
         })
         .await
     }
@@ -1739,7 +1795,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<Vec<crate::UnrecognizedSignIn>, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::UnrecognizedSignIns { respond }
+            DeviceSyncCommand::UnrecognizedSignIns { respond }.into()
         })
         .await
     }
@@ -1750,10 +1806,13 @@ impl AccountManager {
         slot_id_hex: &str,
         response: crate::SignInResponse,
     ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| AccountWorkerCommand::AnswerSignIn {
-            slot_id_hex: slot_id_hex.to_owned(),
-            response,
-            respond,
+        self.send_command(account_ref, |respond| {
+            DeviceSyncCommand::AnswerSignIn {
+                slot_id_hex: slot_id_hex.to_owned(),
+                response,
+                respond,
+            }
+            .into()
         })
         .await
     }
@@ -1762,15 +1821,15 @@ impl AccountManager {
         &self,
         account_ref: &str,
     ) -> Result<Vec<crate::UnrecognizedSignIn>, AppError> {
-        self.send_command(account_ref, |respond| AccountWorkerCommand::CheckSignIns {
-            respond,
+        self.send_command(account_ref, |respond| {
+            DeviceSyncCommand::CheckSignIns { respond }.into()
         })
         .await
     }
 
     pub async fn start_fresh(&self, account_ref: &str) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| AccountWorkerCommand::StartFresh {
-            respond,
+        self.send_command(account_ref, |respond| {
+            DeviceSyncCommand::StartFresh { respond }.into()
         })
         .await
     }
@@ -1781,7 +1840,7 @@ impl AccountManager {
             ReadClass::R2,
             StateRead::DiagnosedLocal,
             ReadState::started_fresh,
-            |respond| AccountWorkerCommand::StartedFresh { respond },
+            |respond| DeviceSyncCommand::StartedFresh { respond }.into(),
         )
         .await
     }
@@ -1791,14 +1850,14 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<Vec<crate::CompromiseWarningItem>, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::CompromiseWarning { respond }
+            DeviceSyncCommand::CompromiseWarning { respond }.into()
         })
         .await
     }
 
     pub async fn dismiss_compromise_warning(&self, account_ref: &str) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DismissCompromiseWarning { respond }
+            DeviceSyncCommand::DismissCompromiseWarning { respond }.into()
         })
         .await
     }
@@ -1812,7 +1871,7 @@ impl AccountManager {
             ReadClass::R6,
             StateRead::DiagnosedLocal,
             ReadState::peer_pq_key_alerts,
-            |respond| AccountWorkerCommand::PeerPqKeyAlerts { respond },
+            |respond| DeviceSyncCommand::PeerPqKeyAlerts { respond }.into(),
         )
         .await
     }
@@ -1824,11 +1883,12 @@ impl AccountManager {
         observed_pq_key_hash_hex: Option<&str>,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::ConfirmPeerPqKey {
+            DeviceSyncCommand::ConfirmPeerPqKey {
                 account_id_hex: peer_account_id_hex.to_owned(),
                 observed_pq_key_hash_hex: observed_pq_key_hash_hex.map(str::to_owned),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1840,11 +1900,12 @@ impl AccountManager {
         observed_pq_key_hash_hex: Option<&str>,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DismissPeerPqKeyAlert {
+            DeviceSyncCommand::DismissPeerPqKeyAlert {
                 account_id_hex: peer_account_id_hex.to_owned(),
                 observed_pq_key_hash_hex: observed_pq_key_hash_hex.map(str::to_owned),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1856,11 +1917,12 @@ impl AccountManager {
         label: String,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::RenameLinkedDevice {
+            DeviceSyncCommand::RenameLinkedDevice {
                 slot_id_hex,
                 label,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1874,13 +1936,14 @@ impl AccountManager {
         keep_while_inactive: Option<bool>,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::UpdateLinkedDeviceSettings {
+            DeviceSyncCommand::UpdateLinkedDeviceSettings {
                 slot_id_hex,
                 add_to_all_chats,
                 bring_history,
                 keep_while_inactive,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1891,10 +1954,11 @@ impl AccountManager {
         slot_id_hex: String,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::RemoveLinkedDevice {
+            DeviceSyncCommand::RemoveLinkedDevice {
                 slot_id_hex,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -1906,7 +1970,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<crate::client::sign_out::SiblingSignOut, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::SignOutThroughSiblingsStep { respond }
+            DeviceSyncCommand::SignOutThroughSiblingsStep { respond }.into()
         })
         .await
     }
@@ -1918,17 +1982,18 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<crate::client::sign_out::SignOutAdminLeave, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::SignOutAdminLeave {
+            GroupCommand::SignOutAdminLeave {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
 
     pub async fn removed_device_leftover_chats(&self, account_ref: &str) -> Result<u32, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::RemovedDeviceLeftoverChats { respond }
+            DeviceSyncCommand::RemovedDeviceLeftoverChats { respond }.into()
         })
         .await
     }
@@ -1938,7 +2003,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<Vec<crate::ChatClosedToLinkedDevices>, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::ChatsClosedToLinkedDevices { respond }
+            DeviceSyncCommand::ChatsClosedToLinkedDevices { respond }.into()
         })
         .await
     }
@@ -1948,7 +2013,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<crate::DeviceSecurityStatus, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::DeviceSecurityStatus { respond }
+            DeviceSyncCommand::DeviceSecurityStatus { respond }.into()
         })
         .await
     }
@@ -1960,7 +2025,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         command
             .request(LOCAL_WAIT, |respond| {
-                AccountWorkerCommand::BeginRecoveryWords { respond }
+                BackupCommand::BeginRecoveryWords { respond }.into()
             })
             .await
     }
@@ -1972,7 +2037,7 @@ impl AccountManager {
     ) -> Result<(), AppError> {
         let answers = Zeroizing::new(answers);
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::ConfirmRecoveryWords { answers, respond }
+            BackupCommand::ConfirmRecoveryWords { answers, respond }.into()
         })
         .await
     }
@@ -1981,14 +2046,14 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         command
             .request(LOCAL_WAIT, |respond| {
-                AccountWorkerCommand::CancelRecoveryWords { respond }
+                BackupCommand::CancelRecoveryWords { respond }.into()
             })
             .await
     }
 
     pub async fn turn_off_backups(&self, account_ref: &str) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::TurnOffBackups { respond }
+            BackupCommand::TurnOffBackups { respond }.into()
         })
         .await
     }
@@ -2028,7 +2093,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::RunDueBackupPass { respond })
+            .send(BackupCommand::RunDueBackupPass { respond }.into())
             .await
             .map_err(|_| AppError::TransportClosed)?;
         // The host owns this wait, including admission deferred by startup.
@@ -2055,7 +2120,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         command
             .request(LOCAL_WAIT, |respond| {
-                AccountWorkerCommand::BeginBackupRestore { words, respond }
+                BackupCommand::BeginBackupRestore { words, respond }.into()
             })
             .await
     }
@@ -2068,7 +2133,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         command
             .request(LOCAL_WAIT, |respond| {
-                AccountWorkerCommand::CancelBackupRestore { operation, respond }
+                BackupCommand::CancelBackupRestore { operation, respond }.into()
             })
             .await
     }
@@ -2082,7 +2147,7 @@ impl AccountManager {
             ReadClass::R7,
             StateRead::Local,
             |state| Ok(state.backup_restore_status()),
-            |respond| AccountWorkerCommand::BackupRestoreStatus { respond },
+            |respond| BackupCommand::BackupRestoreStatus { respond }.into(),
         )
         .await
     }
@@ -2096,7 +2161,7 @@ impl AccountManager {
             ReadClass::R7,
             StateRead::Local,
             |state| Ok(state.watch_backup_restore()),
-            |respond| AccountWorkerCommand::WatchBackupRestore { respond },
+            |respond| BackupCommand::WatchBackupRestore { respond }.into(),
         )
         .await
     }
@@ -2108,11 +2173,12 @@ impl AccountManager {
         event_id: &str,
     ) -> Result<Option<crate::HistoryImportProvenance>, AppError> {
         self.read_command(account_ref, ReadClass::R2, StateRead::Local, |respond| {
-            AccountWorkerCommand::HistoryImportProvenance {
+            BackupCommand::HistoryImportProvenance {
                 group_id: group_id.clone(),
                 event_id: event_id.into(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2123,10 +2189,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<Vec<crate::BackupHistoryAvailability>, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::BackupHistoryAvailability {
+            BackupCommand::BackupHistoryAvailability {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2136,7 +2203,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<crate::BackupSettings, AppError> {
         self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            AccountWorkerCommand::BackupSettings { respond }
+            BackupCommand::BackupSettings { respond }.into()
         })
         .await
     }
@@ -2147,10 +2214,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::AcknowledgeGroupCatchingUp {
+            GroupCommand::AcknowledgeGroupCatchingUp {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2161,10 +2229,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::AcknowledgeGroupCommitUndelivered {
+            GroupCommand::AcknowledgeGroupCommitUndelivered {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2183,9 +2252,12 @@ impl AccountManager {
             std::slice::from_ref(group_id),
             HydrationFailure::Ignored,
             |state| async move { reissue(state.group_commit_delivery(group_id)) },
-            |respond| AccountWorkerCommand::GroupCommitDelivery {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                GroupCommand::GroupCommitDelivery {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -2200,9 +2272,12 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::GroupChangesNotDelivered {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                GroupCommand::GroupChangesNotDelivered {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -2217,9 +2292,12 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::GroupPendingCommit {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                GroupCommand::GroupPendingCommit {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -2232,11 +2310,12 @@ impl AccountManager {
         commit_id_hex: &str,
     ) -> Result<bool, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::AcknowledgeChangeNotDelivered {
+            GroupCommand::AcknowledgeChangeNotDelivered {
                 group_id: group_id.clone(),
                 commit_id_hex: commit_id_hex.to_owned(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2249,10 +2328,11 @@ impl AccountManager {
         // Reject a malformed id before it queues behind other mutations.
         crate::history_notices::decode_notice_id(notice_id)?;
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DismissHistoryNotice {
+            MessagingCommand::DismissHistoryNotice {
                 notice_id: notice_id.to_owned(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2264,11 +2344,12 @@ impl AccountManager {
         token: &[u8],
     ) -> Result<crate::GroupRecoveryStatus, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::ConfirmGroupRejoin {
+            GroupCommand::ConfirmGroupRejoin {
                 welcome_id: welcome_id.clone(),
                 token: token.to_vec(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2279,10 +2360,11 @@ impl AccountManager {
         welcome_id: &cgka_traits::MessageId,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DeclineGroupRejoin {
+            GroupCommand::DeclineGroupRejoin {
                 welcome_id: welcome_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2292,7 +2374,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<Vec<crate::PendingExternalTreeInvite>, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::PendingExternalTreeInvites { respond }
+            GroupCommand::PendingExternalTreeInvites { respond }.into()
         })
         .await
     }
@@ -2303,10 +2385,11 @@ impl AccountManager {
         delivery_id_hex: &str,
     ) -> Result<crate::ExternalTreeInviteAcceptOutcome, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::AcceptExternalTreeInvite {
+            GroupCommand::AcceptExternalTreeInvite {
                 delivery_id_hex: delivery_id_hex.to_owned(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2317,10 +2400,11 @@ impl AccountManager {
         delivery_id_hex: &str,
     ) -> Result<bool, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DeclineExternalTreeInvite {
+            GroupCommand::DeclineExternalTreeInvite {
                 delivery_id_hex: delivery_id_hex.to_owned(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2333,10 +2417,11 @@ impl AccountManager {
         let started_at = Instant::now();
         let result = self
             .send_command(account_ref, |respond| {
-                AccountWorkerCommand::AcceptGroupInvite {
+                GroupCommand::AcceptGroupInvite {
                     group_id: group_id.clone(),
                     respond,
                 }
+                .into()
             })
             .await;
         self.shared.observer.performance().record_classified_result(
@@ -2358,10 +2443,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<GroupInviteDeclineResult, AppError> {
         self.mutate_and_catch_up(account_ref, "decline_group_invite", |respond| {
-            AccountWorkerCommand::DeclineGroupInvite {
+            GroupCommand::DeclineGroupInvite {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2411,11 +2497,12 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let group = command
             .request(LOCAL_WAIT, |respond| {
-                AccountWorkerCommand::SetGroupArchived {
+                GroupCommand::SetGroupArchived {
                     group_id: group_id.clone(),
                     archived,
                     respond,
                 }
+                .into()
             })
             .await?;
         Ok((group, Unpublished::AfterReply))
@@ -2431,12 +2518,13 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let summary = command
             .request(LONG_WAIT, |respond| {
-                AccountWorkerCommand::UpdateGroupImage {
+                GroupCommand::UpdateGroupImage {
                     group_id: group_id.clone(),
                     plaintext,
                     media_type,
                     respond,
                 }
+                .into()
             })
             .await?;
         self.catch_up_committed(command, "update_group_image").await;
@@ -2451,11 +2539,12 @@ impl AccountManager {
         let (command, admission) = self.media_worker_commands(account_ref).await?;
         command
             .request(LONG_WAIT, |respond| {
-                AccountWorkerCommand::DownloadGroupImage {
+                MediaCommand::DownloadGroupImage {
                     admission,
                     group_id: group_id.clone(),
                     respond,
                 }
+                .into()
             })
             .await
     }
@@ -2478,10 +2567,13 @@ impl AccountManager {
             std::slice::from_ref(group_id),
             HydrationFailure::Returned,
             |state| async move { reissue(state.group_app_component(group_id, component_id)) },
-            |respond| AccountWorkerCommand::GroupAppComponent {
-                group_id: group_id.clone(),
-                component_id,
-                respond,
+            |respond| {
+                GroupCommand::GroupAppComponent {
+                    group_id: group_id.clone(),
+                    component_id,
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -2495,12 +2587,13 @@ impl AccountManager {
         data: Vec<u8>,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "update_app_component", |respond| {
-            AccountWorkerCommand::UpdateAppComponent {
+            GroupCommand::UpdateAppComponent {
                 group_id: group_id.clone(),
                 component_id,
                 data,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2512,11 +2605,12 @@ impl AccountManager {
         disappearing_message_secs: u64,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "update_message_retention", |respond| {
-            AccountWorkerCommand::UpdateMessageRetention {
+            GroupCommand::UpdateMessageRetention {
                 group_id: group_id.clone(),
                 disappearing_message_secs,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2530,10 +2624,13 @@ impl AccountManager {
         self.mutate_and_catch_up(
             account_ref,
             "replace_encrypted_media_blob_endpoints",
-            |respond| AccountWorkerCommand::ReplaceEncryptedMediaBlobEndpoints {
-                group_id: group_id.clone(),
-                endpoints,
-                respond,
+            |respond| {
+                MediaCommand::ReplaceEncryptedMediaBlobEndpoints {
+                    group_id: group_id.clone(),
+                    endpoints,
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -2548,13 +2645,14 @@ impl AccountManager {
         thumbhash: Option<String>,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "update_group_avatar_url", |respond| {
-            AccountWorkerCommand::UpdateGroupAvatarUrl {
+            GroupCommand::UpdateGroupAvatarUrl {
                 group_id: group_id.clone(),
                 url,
                 dim,
                 thumbhash,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2568,11 +2666,12 @@ impl AccountManager {
         let started_at = Instant::now();
         let result = self
             .mutate_and_catch_up(account_ref, "promote_admin", |respond| {
-                AccountWorkerCommand::PromoteAdmin {
+                GroupCommand::PromoteAdmin {
                     group_id: group_id.clone(),
                     member_ref: member_ref.to_owned(),
                     respond,
                 }
+                .into()
             })
             .await;
         self.shared.observer.performance().record(
@@ -2590,11 +2689,12 @@ impl AccountManager {
         member_ref: &str,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "demote_admin", |respond| {
-            AccountWorkerCommand::DemoteAdmin {
+            GroupCommand::DemoteAdmin {
                 group_id: group_id.clone(),
                 member_ref: member_ref.to_owned(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2605,10 +2705,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "self_demote_admin", |respond| {
-            AccountWorkerCommand::SelfDemoteAdmin {
+            GroupCommand::SelfDemoteAdmin {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2621,12 +2722,13 @@ impl AccountManager {
         description: Option<String>,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "update_group_profile", |respond| {
-            AccountWorkerCommand::UpdateGroupProfile {
+            GroupCommand::UpdateGroupProfile {
                 group_id: group_id.clone(),
                 name,
                 description,
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2649,14 +2751,17 @@ impl AccountManager {
             let (respond, response) = oneshot::channel();
             let admission = telemetry.observe(RuntimeOp::SendAdmission);
             let admitted = command
-                .send(AccountWorkerCommand::SendMessageDraft {
-                    enqueued_at,
-                    queued: Some(Box::new(telemetry.observe(RuntimeOp::SendQueue))),
-                    group_id: group_id.clone(),
-                    revision: Box::new(revision),
-                    attachments,
-                    respond,
-                })
+                .send(
+                    MessagingCommand::SendMessageDraft {
+                        enqueued_at,
+                        queued: Some(Box::new(telemetry.observe(RuntimeOp::SendQueue))),
+                        group_id: group_id.clone(),
+                        revision: Box::new(revision),
+                        attachments,
+                        respond,
+                    }
+                    .into(),
+                )
                 .await
                 .map_err(|_| AppError::TransportClosed);
             admission.finish_app(&admitted);
@@ -2692,13 +2797,16 @@ impl AccountManager {
             let (respond, response) = oneshot::channel();
             let admission = telemetry.observe(RuntimeOp::SendAdmission);
             let admitted = command
-                .send(AccountWorkerCommand::SendMessage {
-                    enqueued_at,
-                    queued: Some(Box::new(telemetry.observe(RuntimeOp::SendQueue))),
-                    group_id: group_id.clone(),
-                    payload,
-                    respond,
-                })
+                .send(
+                    MessagingCommand::SendMessage {
+                        enqueued_at,
+                        queued: Some(Box::new(telemetry.observe(RuntimeOp::SendQueue))),
+                        group_id: group_id.clone(),
+                        payload,
+                        respond,
+                    }
+                    .into(),
+                )
                 .await
                 .map_err(|_| AppError::TransportClosed);
             admission.finish_app(&admitted);
@@ -2724,7 +2832,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let outcome = command
             .request(APP_WAIT, |respond| {
-                AccountWorkerCommand::SharePushRegistration { respond }
+                PushCommand::SharePushRegistration { respond }.into()
             })
             .await?;
         if outcome.succeeded_groups > 0 {
@@ -2740,11 +2848,12 @@ impl AccountManager {
         server_kem_pk: &[u8],
     ) -> Result<PushServerKemConfig, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::SetPushServerKemPublicKey {
+            PushCommand::SetPushServerKemPublicKey {
                 server_pubkey_hex: server_pubkey_hex.to_owned(),
                 server_kem_pk: server_kem_pk.to_vec(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -2780,7 +2889,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let result = command
             .request(APP_WAIT, |respond| {
-                AccountWorkerCommand::UpsertPushRegistrationV2 {
+                PushCommand::UpsertPushRegistrationV2 {
                     platform,
                     raw_token: Zeroizing::new(raw_token.to_owned()),
                     server_pubkey_hex: server_pubkey_hex.to_owned(),
@@ -2788,6 +2897,7 @@ impl AccountManager {
                     relay_hint,
                     respond,
                 }
+                .into()
             })
             .await?;
         if result.share.succeeded_groups > 0 {
@@ -2803,7 +2913,7 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let outcome = command
             .request(APP_WAIT, |respond| {
-                AccountWorkerCommand::ClearPushRegistration { respond }
+                PushCommand::ClearPushRegistration { respond }.into()
             })
             .await?;
         if outcome.succeeded_groups > 0 {
@@ -2818,7 +2928,7 @@ impl AccountManager {
         enabled: bool,
     ) -> Result<NotificationSettings, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::SetNativePushEnabled { enabled, respond }
+            PushCommand::SetNativePushEnabled { enabled, respond }.into()
         })
         .await
     }
@@ -2831,10 +2941,11 @@ impl AccountManager {
         let command = self.worker_commands(account_ref).await?;
         let removed = command
             .request(APP_WAIT, |respond| {
-                AccountWorkerCommand::RemovePushRegistration {
+                PushCommand::RemovePushRegistration {
                     registration: Box::new(registration),
                     respond,
                 }
+                .into()
             })
             .await?;
         if removed > 0 {
@@ -2854,9 +2965,12 @@ impl AccountManager {
             &account.account_id_hex,
             ReadClass::R4,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::GroupPushDebugInfo {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                PushCommand::GroupPushDebugInfo {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -2873,12 +2987,15 @@ impl AccountManager {
             let command = self.worker_commands(account_ref).await?;
             let (respond, response) = oneshot::channel();
             command
-                .send(AccountWorkerCommand::SendAppEvent {
-                    enqueued_at,
-                    group_id: group_id.clone(),
-                    intent: Box::new(intent),
-                    respond,
-                })
+                .send(
+                    MessagingCommand::SendAppEvent {
+                        enqueued_at,
+                        group_id: group_id.clone(),
+                        intent: Box::new(intent),
+                        respond,
+                    }
+                    .into(),
+                )
                 .await
                 .map_err(|_| AppError::TransportClosed)?;
             account_worker_response(response).await
@@ -3038,12 +3155,15 @@ impl AccountManager {
         );
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::UploadMedia {
-                admission,
-                group_id: group_id.clone(),
-                request: Box::new(request),
-                respond,
-            })
+            .send(
+                MediaCommand::UploadMedia {
+                    admission,
+                    group_id: group_id.clone(),
+                    request: Box::new(request),
+                    respond,
+                }
+                .into(),
+            )
             .await
             .map_err(|_| AppError::TransportClosed)?;
         // File preparation and ordered endpoint attempts can outlast the legacy
@@ -3076,10 +3196,13 @@ impl AccountManager {
             account_ref,
             ReadClass::R8,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::BuildMediaImetaTag {
-                group_id: group_id.clone(),
-                reference: Box::new(reference),
-                respond,
+            |respond| {
+                MediaCommand::BuildMediaImetaTag {
+                    group_id: group_id.clone(),
+                    reference: Box::new(reference),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -3095,13 +3218,16 @@ impl AccountManager {
         let enqueued_at = Instant::now();
         let (command, admission) = self.media_worker_commands(account_ref).await?;
         command
-            .request(LONG_WAIT, |respond| AccountWorkerCommand::DownloadMedia {
-                admission,
-                group_id: group_id.clone(),
-                message_id_hex: message_id_hex.map(str::to_owned),
-                reference: Box::new(reference),
-                enqueued_at,
-                respond,
+            .request(LONG_WAIT, |respond| {
+                MediaCommand::DownloadMedia {
+                    admission,
+                    group_id: group_id.clone(),
+                    message_id_hex: message_id_hex.map(str::to_owned),
+                    reference: Box::new(reference),
+                    enqueued_at,
+                    respond,
+                }
+                .into()
             })
             .await
     }
@@ -3112,10 +3238,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SecureDeleteExpiredResult, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::SecureDeleteExpiredPlaintext {
+            MessagingCommand::SecureDeleteExpiredPlaintext {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -3127,11 +3254,12 @@ impl AccountManager {
         message_id_hex: &str,
     ) -> Result<crate::DiscardFailedSendResult, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DiscardFailedSend {
+            MessagingCommand::DiscardFailedSend {
                 group_id: group_id.clone(),
                 message_id_hex: message_id_hex.to_owned(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -3142,7 +3270,7 @@ impl AccountManager {
         now_ms: u64,
     ) -> Result<RetentionSweepReport, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::SweepExpiredRetention { now_ms, respond }
+            MessagingCommand::SweepExpiredRetention { now_ms, respond }.into()
         })
         .await
     }
@@ -3156,7 +3284,7 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::NextRetentionSweepDue { now_ms, respond },
+            |respond| MessagingCommand::NextRetentionSweepDue { now_ms, respond }.into(),
         )
         .await
     }
@@ -3167,10 +3295,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "retry_group_convergence", |respond| {
-            AccountWorkerCommand::RetryGroupConvergence {
+            GroupCommand::RetryGroupConvergence {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -3183,7 +3312,7 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::PendingWelcomeDeliveries { respond },
+            |respond| MaintenanceCommand::PendingWelcomeDeliveries { respond }.into(),
         )
         .await
     }
@@ -3197,9 +3326,12 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::InviteDeliveries {
-                group_id: group_id.cloned(),
-                respond,
+            |respond| {
+                MaintenanceCommand::InviteDeliveries {
+                    group_id: group_id.cloned(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -3214,9 +3346,12 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::InvitePlans {
-                group_id: group_id.cloned(),
-                respond,
+            |respond| {
+                MaintenanceCommand::InvitePlans {
+                    group_id: group_id.cloned(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -3231,9 +3366,12 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::InvitePlan {
-                plan_id: plan_id.to_owned(),
-                respond,
+            |respond| {
+                MaintenanceCommand::InvitePlan {
+                    plan_id: plan_id.to_owned(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -3246,9 +3384,12 @@ impl AccountManager {
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
         let summary = command
-            .request(APP_WAIT, |respond| AccountWorkerCommand::RedeliverWelcome {
-                message_id_hex: message_id_hex.to_owned(),
-                respond,
+            .request(APP_WAIT, |respond| {
+                MaintenanceCommand::RedeliverWelcome {
+                    message_id_hex: message_id_hex.to_owned(),
+                    respond,
+                }
+                .into()
             })
             .await?;
         self.schedule_audit_log_tracker_update("redeliver_welcome");
@@ -3264,9 +3405,12 @@ impl AccountManager {
             account_ref,
             ReadClass::R3,
             StateRead::Uncounted,
-            |respond| AccountWorkerCommand::ExpiredInvitations {
-                group_id: group_id.cloned(),
-                respond,
+            |respond| {
+                MaintenanceCommand::ExpiredInvitations {
+                    group_id: group_id.cloned(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -3278,10 +3422,11 @@ impl AccountManager {
         custody_id: &str,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::DismissExpiredInvitation {
+            MaintenanceCommand::DismissExpiredInvitation {
                 custody_id: custody_id.to_owned(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -3306,16 +3451,15 @@ impl AccountManager {
         account_ref: &str,
         op: crate::DeviceLinkOp,
     ) -> Result<crate::DeviceLinkSnapshot, AppError> {
-        self.send_command(account_ref, |respond| AccountWorkerCommand::DeviceLink {
-            op,
-            respond,
+        self.send_command(account_ref, |respond| {
+            DeviceSyncCommand::DeviceLink { op, respond }.into()
         })
         .await
     }
 
     pub async fn publish_key_package(&self, account_ref: &str) -> Result<usize, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::PublishKeyPackage { respond }
+            MaintenanceCommand::PublishKeyPackage { respond }.into()
         })
         .await
     }
@@ -3327,14 +3471,14 @@ impl AccountManager {
         let command = self.worker_commands_for_setup(account_ref).await?;
         command
             .request(APP_WAIT, |respond| {
-                AccountWorkerCommand::PublishSetupKeyPackage { respond }
+                MaintenanceCommand::PublishSetupKeyPackage { respond }.into()
             })
             .await
     }
 
     pub async fn rotate_key_package(&self, account_ref: &str) -> Result<usize, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::RotateKeyPackage { respond }
+            MaintenanceCommand::RotateKeyPackage { respond }.into()
         })
         .await
     }
@@ -3358,7 +3502,7 @@ impl AccountManager {
             return client.withdraw_key_package_slot().await;
         }
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::WithdrawKeyPackageSlot { respond }
+            MaintenanceCommand::WithdrawKeyPackageSlot { respond }.into()
         })
         .await
     }
@@ -3372,7 +3516,7 @@ impl AccountManager {
             ReadClass::R3,
             StateRead::Diagnosed,
             ReadState::key_package_maintenance_status,
-            |respond| AccountWorkerCommand::KeyPackageMaintenanceStatus { respond },
+            |respond| MaintenanceCommand::KeyPackageMaintenanceStatus { respond }.into(),
         )
         .await
     }
@@ -3394,7 +3538,7 @@ impl AccountManager {
             ReadClass::R3,
             StateRead::Diagnosed,
             Admission::Refuse,
-            |respond| AccountWorkerCommand::KeyPackageMaintenanceStatus { respond },
+            |respond| MaintenanceCommand::KeyPackageMaintenanceStatus { respond }.into(),
         )
         .await
         .map(Some)
@@ -3422,7 +3566,7 @@ impl AccountManager {
             ReadClass::R3,
             StateRead::Diagnosed,
             ReadState::durably_owned_key_packages,
-            |respond| AccountWorkerCommand::DurablyOwnedKeyPackages { respond },
+            |respond| MaintenanceCommand::DurablyOwnedKeyPackages { respond }.into(),
         )
         .await
     }
@@ -3441,9 +3585,12 @@ impl AccountManager {
             std::slice::from_ref(group_id),
             HydrationFailure::Ignored,
             |state| async move { reissue(state.maintenance_status(group_id)) },
-            |respond| AccountWorkerCommand::MaintenanceStatus {
-                group_id: group_id.clone(),
-                respond,
+            |respond| {
+                MaintenanceCommand::MaintenanceStatus {
+                    group_id: group_id.clone(),
+                    respond,
+                }
+                .into()
             },
         )
         .await
@@ -3455,10 +3602,11 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<String, AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::ScheduleManualSelfUpdate {
+            MaintenanceCommand::ScheduleManualSelfUpdate {
                 group_id: group_id.clone(),
                 respond,
             }
+            .into()
         })
         .await
     }
@@ -3481,7 +3629,7 @@ impl AccountManager {
             .commands;
         let (respond, response) = oneshot::channel();
         command
-            .send(AccountWorkerCommand::CheckRelays { respond })
+            .send(LifecycleCommand::CheckRelays { respond }.into())
             .await
             .map_err(|_| not_active())?;
         long_account_worker_response(response).await
@@ -3512,9 +3660,12 @@ impl AccountManager {
             .ok_or(AppError::TransportClosed)?
             .commands;
         command
-            .request(LONG_WAIT, |respond| AccountWorkerCommand::ReconnectRelay {
-                canonical_url,
-                respond,
+            .request(LONG_WAIT, |respond| {
+                LifecycleCommand::ReconnectRelay {
+                    canonical_url,
+                    respond,
+                }
+                .into()
             })
             .await
     }
@@ -3528,7 +3679,7 @@ impl AccountManager {
             ReadClass::R3,
             StateRead::Diagnosed,
             ReadState::periodic_maintenance_policy,
-            |respond| AccountWorkerCommand::PeriodicMaintenancePolicy { respond },
+            |respond| MaintenanceCommand::PeriodicMaintenancePolicy { respond }.into(),
         )
         .await
     }
@@ -3539,21 +3690,21 @@ impl AccountManager {
         policy: cgka_traits::PeriodicMaintenancePolicy,
     ) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::SetPeriodicMaintenancePolicy { policy, respond }
+            MaintenanceCommand::SetPeriodicMaintenancePolicy { policy, respond }.into()
         })
         .await
     }
 
     pub async fn pause_maintenance(&self, account_ref: &str) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::PauseMaintenance { respond }
+            MaintenanceCommand::PauseMaintenance { respond }.into()
         })
         .await
     }
 
     pub async fn resume_maintenance(&self, account_ref: &str) -> Result<(), AppError> {
         self.send_command(account_ref, |respond| {
-            AccountWorkerCommand::ResumeMaintenance { respond }
+            MaintenanceCommand::ResumeMaintenance { respond }.into()
         })
         .await
     }
@@ -3563,7 +3714,7 @@ impl AccountManager {
         account_ref: &str,
     ) -> Result<MaintenanceRunSummary, AppError> {
         self.mutate_and_catch_up(account_ref, "run_due_maintenance", |respond| {
-            AccountWorkerCommand::RunDueMaintenance { respond }
+            MaintenanceCommand::RunDueMaintenance { respond }.into()
         })
         .await
     }
@@ -3589,9 +3740,10 @@ mod tests {
         let (commands, mut received) = crate::runtime::test_worker_channel(1);
         let (shutdown, stopped) = oneshot::channel();
         let handle = tokio::spawn(async move {
-            let Some(AccountWorkerCommand::AcceptGroupInvite { respond, .. }) =
-                received.recv().await
-            else {
+            let Some(AccountWorkerCommand::Group(cmd)) = received.recv().await else {
+                panic!("expected invite acceptance");
+            };
+            let GroupCommand::AcceptGroupInvite { respond, .. } = *cmd else {
                 panic!("expected invite acceptance");
             };
             tokio::time::sleep(std::time::Duration::from_secs(11)).await;
@@ -3652,7 +3804,10 @@ mod tests {
         let (command, mut received) = crate::runtime::test_worker_channel(1);
         let catch_up = manager.catch_up_committed(command, "test");
         let worker = async {
-            let Some(AccountWorkerCommand::CatchUp { respond }) = received.recv().await else {
+            let Some(AccountWorkerCommand::Lifecycle(cmd)) = received.recv().await else {
+                panic!("catch-up must reach the mutation's worker");
+            };
+            let LifecycleCommand::CatchUp { respond } = *cmd else {
                 panic!("catch-up must reach the mutation's worker");
             };
             respond
@@ -3685,7 +3840,7 @@ mod tests {
         let (commands, mut received) = crate::runtime::test_worker_channel(1);
         let (respond, _response) = ReadReply::unobserved();
         commands
-            .try_send(AccountWorkerCommand::KeyPackageMaintenanceStatus { respond })
+            .try_send(MaintenanceCommand::KeyPackageMaintenanceStatus { respond }.into())
             .unwrap();
         let (shutdown, stopped) = oneshot::channel();
         let handle = tokio::spawn(async move {
@@ -3764,10 +3919,24 @@ mod tests {
         let handle = tokio::spawn(async move {
             while let Some(command) = received.recv().await {
                 match command {
-                    AccountWorkerCommand::KeyPackageMaintenanceStatus { respond } => {
+                    AccountWorkerCommand::Maintenance(cmd)
+                        if matches!(
+                            cmd.as_ref(),
+                            MaintenanceCommand::KeyPackageMaintenanceStatus { .. }
+                        ) =>
+                    {
+                        let MaintenanceCommand::KeyPackageMaintenanceStatus { respond } = *cmd
+                        else {
+                            unreachable!("checked above");
+                        };
                         respond.send(Ok(None)).unwrap();
                     }
-                    AccountWorkerCommand::GroupMlsState { respond, .. } => {
+                    AccountWorkerCommand::Group(cmd)
+                        if matches!(cmd.as_ref(), GroupCommand::GroupMlsState { .. }) =>
+                    {
+                        let GroupCommand::GroupMlsState { respond, .. } = *cmd else {
+                            unreachable!("checked above");
+                        };
                         respond
                             .send(Err(AppError::UnknownGroup("missing".into())))
                             .unwrap();
@@ -3845,7 +4014,17 @@ mod tests {
             let respond = tokio::select! {
                 biased;
                 command = received.recv() => match command {
-                    Some(AccountWorkerCommand::PeriodicMaintenancePolicy { respond }) => respond,
+                    Some(AccountWorkerCommand::Maintenance(cmd))
+                        if matches!(
+                            cmd.as_ref(),
+                            MaintenanceCommand::PeriodicMaintenancePolicy { .. }
+                        ) =>
+                    {
+                        let MaintenanceCommand::PeriodicMaintenancePolicy { respond } = *cmd else {
+                            unreachable!("checked above");
+                        };
+                        respond
+                    }
                     _ => panic!("the read goes to the worker"),
                 },
                 read = &mut pending => panic!("the read answered without the worker: {read:?}"),

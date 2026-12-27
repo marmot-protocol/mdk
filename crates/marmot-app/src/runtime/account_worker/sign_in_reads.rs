@@ -19,7 +19,10 @@
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::AccountWorkerCommand;
+use super::{
+    AccountWorkerCommand, BackupCommand, DeviceSyncCommand, GroupCommand, LifecycleCommand,
+    MaintenanceCommand, MediaCommand, MessagingCommand, PushCommand,
+};
 use crate::client::sign_ins::{RunningSlotRead, SlotReadEnd, SlotReadResult, SlotReadStart};
 use crate::{AppClient, AppError, UnrecognizedSignIn};
 
@@ -235,166 +238,182 @@ impl AccountWorkerCommand {
     /// that names a group goes ahead, and so do the worker's own sends.
     pub(super) fn waits_behind_sign_in_check(&self) -> bool {
         match self {
-            // The worker's own: its timers' retries, and startup's replayed
-            // catch-up result.
-            Self::RetryPushRegistration { .. }
-            | Self::RetryRuntimeGroupSubscriptions { .. }
-            | Self::StartupCatchUpResult { .. } => false,
-            // A read of one group's invites names that group; an account-wide
-            // one names none.
-            Self::InviteDeliveries { group_id, .. } => group_id.is_none(),
-            Self::InvitePlans { group_id, .. } => group_id.is_none(),
-            Self::InvitePlan { .. } => false,
-            Self::ExpiredInvitations { group_id, .. } => group_id.is_none(),
-            // Commands that name an existing group.
-            Self::Members { .. }
-            | Self::MemberIdsPage { .. }
-            | Self::CaptureConversation { .. }
-            | Self::GroupMlsState { .. }
-            | Self::GroupRoster { .. }
-            | Self::HydrateGroups { .. }
-            | Self::EnableGroupDisbanding { .. }
-            | Self::AccountDevicesActivation { .. }
-            | Self::EnableAccountDevices { .. }
-            | Self::DisbandGroup { .. }
-            | Self::AcknowledgeDisbandFailure { .. }
-            | Self::RetryHydrateQuarantinedGroup { .. }
-            | Self::SafeExportSecret { .. }
-            | Self::ExporterSecret { .. }
-            | Self::InviteMembers { .. }
-            | Self::InviteMembersWithPlan { .. }
-            | Self::RemoveMembers { .. }
-            | Self::LeaveGroup { .. }
-            | Self::CancelLeave { .. }
-            | Self::DismissReInitSuccessorNotice { .. }
-            | Self::LeaveGroupForSignOut { .. }
-            | Self::SignOutAdminLeave { .. }
-            | Self::ForgetGroupLocal { .. }
-            | Self::DeleteGroupLocal { .. }
-            | Self::GroupRecoveryStatus { .. }
-            | Self::HistoryImportProvenance { .. }
-            | Self::BackupHistoryAvailability { .. }
-            | Self::AcknowledgeGroupCatchingUp { .. }
-            | Self::AcknowledgeGroupCommitUndelivered { .. }
-            | Self::GroupCommitDelivery { .. }
-            | Self::GroupChangesNotDelivered { .. }
-            | Self::GroupPendingCommit { .. }
-            | Self::AcknowledgeChangeNotDelivered { .. }
-            | Self::AcceptGroupInvite { .. }
-            | Self::DeclineGroupInvite { .. }
-            | Self::SetGroupArchived { .. }
-            | Self::PromoteAdmin { .. }
-            | Self::DemoteAdmin { .. }
-            | Self::SelfDemoteAdmin { .. }
-            | Self::UpdateGroupProfile { .. }
-            | Self::UpdateGroupImage { .. }
-            | Self::DownloadGroupImage { .. }
-            | Self::GroupAppComponent { .. }
-            | Self::UpdateAppComponent { .. }
-            | Self::UpdateMessageRetention { .. }
-            | Self::ReplaceEncryptedMediaBlobEndpoints { .. }
-            | Self::UpdateGroupAvatarUrl { .. }
-            | Self::SendMessageDraft { .. }
-            | Self::SendMessage { .. }
-            | Self::SendAppEvent { .. }
-            | Self::BuildMediaImetaTag { .. }
-            | Self::UploadMedia { .. }
-            | Self::DownloadMedia { .. }
-            | Self::SecureDeleteExpiredPlaintext { .. }
-            | Self::DiscardFailedSend { .. }
-            | Self::RetryGroupConvergence { .. }
-            | Self::MaintenanceStatus { .. }
-            | Self::ScheduleManualSelfUpdate { .. }
-            | Self::GroupPushDebugInfo { .. } => false,
-            #[cfg(test)]
-            Self::HoldMediaHttp { .. }
-            | Self::UnhydratedGroupCount { .. }
-            | Self::UnlinkDeviceForTest { .. }
-            | Self::ReInitForTest { .. }
-            | Self::OverdueComponentRecheckForTest { .. }
-            | Self::RecoveryRunnerPassForTest { .. }
-            | Self::SubscribeReadStateForTest { .. } => false,
-            // Account, KeyPackage, device, backup, push, relay and lifecycle
-            // commands, a create, and Welcome and rejoin commands, which name
-            // no existing group.
-            Self::CatchUp { .. }
-            | Self::ConnectivityRestored { .. }
-            | Self::RepairFullHistory { .. }
-            | Self::CreateGroup { .. }
-            | Self::StagePreparedGroupImage { .. }
-            | Self::UploadPreparedGroupImage { .. }
-            | Self::PreparedGroupImageStatus { .. }
-            | Self::PreparedGroupImages { .. }
-            | Self::GroupCoMembers { .. }
-            | Self::QuarantinedGroups { .. }
-            | Self::NetworkStartupSettled { .. }
-            | Self::Drain { .. }
-            | Self::HistoryNotices { .. }
-            | Self::AccountRecoveryStatus { .. }
-            | Self::LinkedDevices { .. }
-            | Self::ChatHistoryImports { .. }
-            | Self::KeyPackageRefreshOverdue { .. }
-            | Self::UnrecognizedSignIns { .. }
-            | Self::AnswerSignIn { .. }
-            | Self::CheckSignIns { .. }
-            | Self::CheckRelays { .. }
-            | Self::RefreshRelayHealth { .. }
-            | Self::StartFresh { .. }
-            | Self::StartedFresh { .. }
-            | Self::CompromiseWarning { .. }
-            | Self::DismissCompromiseWarning { .. }
-            | Self::PeerPqKeyAlerts { .. }
-            | Self::ConfirmPeerPqKey { .. }
-            | Self::DismissPeerPqKeyAlert { .. }
-            | Self::RenameLinkedDevice { .. }
-            | Self::UpdateLinkedDeviceSettings { .. }
-            | Self::RemoveLinkedDevice { .. }
-            | Self::RemovedDeviceLeftoverChats { .. }
-            | Self::ChatsClosedToLinkedDevices { .. }
-            | Self::DeviceSecurityStatus { .. }
-            | Self::SignOutThroughSiblingsStep { .. }
-            | Self::BeginRecoveryWords { .. }
-            | Self::ConfirmRecoveryWords { .. }
-            | Self::CancelRecoveryWords { .. }
-            | Self::TurnOffBackups { .. }
-            | Self::RunDueBackupPass { .. }
-            | Self::BeginBackupRestore { .. }
-            | Self::CancelBackupRestore { .. }
-            | Self::BackupRestoreStatus { .. }
-            | Self::WatchBackupRestore { .. }
-            | Self::BackupSettings { .. }
-            | Self::DismissHistoryNotice { .. }
-            | Self::DismissExpiredInvitation { .. }
-            | Self::ConfirmGroupRejoin { .. }
-            | Self::DeclineGroupRejoin { .. }
-            | Self::PendingExternalTreeInvites { .. }
-            | Self::AcceptExternalTreeInvite { .. }
-            | Self::DeclineExternalTreeInvite { .. }
-            | Self::SweepExpiredRetention { .. }
-            | Self::NextRetentionSweepDue { .. }
-            | Self::PendingWelcomeDeliveries { .. }
-            | Self::RedeliverWelcome { .. }
-            | Self::PublishKeyPackage { .. }
-            | Self::DeviceLink { .. }
-            | Self::PublishSetupKeyPackage { .. }
-            | Self::RotateKeyPackage { .. }
-            | Self::WithdrawKeyPackageSlot { .. }
-            | Self::KeyPackageMaintenanceStatus { .. }
-            | Self::DurablyOwnedKeyPackages { .. }
-            | Self::PeriodicMaintenancePolicy { .. }
-            | Self::SetPeriodicMaintenancePolicy { .. }
-            | Self::PauseMaintenance { .. }
-            | Self::ResumeMaintenance { .. }
-            | Self::RunDueMaintenance { .. }
-            | Self::SharePushRegistration { .. }
-            | Self::SetPushServerKemPublicKey { .. }
-            | Self::UpsertPushRegistrationV2 { .. }
-            | Self::ClearPushRegistration { .. }
-            | Self::SetNativePushEnabled { .. }
-            | Self::RemovePushRegistration { .. }
-            | Self::ReconnectRelay { .. }
-            | Self::DeleteAuditLog { .. }
-            | Self::ApplyAuditLogSetting { .. } => true,
+            Self::Lifecycle(cmd) => match cmd.as_ref() {
+                // The worker's own: its timers' retries, and startup's replayed
+                // catch-up result.
+                LifecycleCommand::RetryRuntimeGroupSubscriptions { .. }
+                | LifecycleCommand::StartupCatchUpResult { .. } => false,
+                #[cfg(test)]
+                LifecycleCommand::UnhydratedGroupCount { .. }
+                | LifecycleCommand::UnlinkDeviceForTest { .. }
+                | LifecycleCommand::ReInitForTest { .. }
+                | LifecycleCommand::OverdueComponentRecheckForTest { .. }
+                | LifecycleCommand::RecoveryRunnerPassForTest { .. }
+                | LifecycleCommand::SubscribeReadStateForTest { .. } => false,
+                LifecycleCommand::CatchUp { .. }
+                | LifecycleCommand::ConnectivityRestored { .. }
+                | LifecycleCommand::RepairFullHistory { .. }
+                | LifecycleCommand::NetworkStartupSettled { .. }
+                | LifecycleCommand::Drain { .. }
+                | LifecycleCommand::CheckRelays { .. }
+                | LifecycleCommand::RefreshRelayHealth { .. }
+                | LifecycleCommand::ReconnectRelay { .. }
+                | LifecycleCommand::DeleteAuditLog { .. }
+                | LifecycleCommand::ApplyAuditLogSetting { .. } => true,
+            },
+            Self::Group(cmd) => match cmd.as_ref() {
+                // Commands that name no existing group: creates, account-wide
+                // reads, and Welcome / rejoin commands.
+                GroupCommand::CreateGroup { .. }
+                | GroupCommand::GroupCoMembers { .. }
+                | GroupCommand::QuarantinedGroups { .. }
+                | GroupCommand::AccountRecoveryStatus { .. }
+                | GroupCommand::ConfirmGroupRejoin { .. }
+                | GroupCommand::DeclineGroupRejoin { .. }
+                | GroupCommand::PendingExternalTreeInvites { .. }
+                | GroupCommand::AcceptExternalTreeInvite { .. }
+                | GroupCommand::DeclineExternalTreeInvite { .. } => true,
+                // Commands that name an existing group.
+                GroupCommand::Members { .. }
+                | GroupCommand::MemberIdsPage { .. }
+                | GroupCommand::GroupMlsState { .. }
+                | GroupCommand::GroupRoster { .. }
+                | GroupCommand::HydrateGroups { .. }
+                | GroupCommand::EnableGroupDisbanding { .. }
+                | GroupCommand::AccountDevicesActivation { .. }
+                | GroupCommand::EnableAccountDevices { .. }
+                | GroupCommand::DisbandGroup { .. }
+                | GroupCommand::AcknowledgeDisbandFailure { .. }
+                | GroupCommand::RetryHydrateQuarantinedGroup { .. }
+                | GroupCommand::SafeExportSecret { .. }
+                | GroupCommand::ExporterSecret { .. }
+                | GroupCommand::InviteMembers { .. }
+                | GroupCommand::InviteMembersWithPlan { .. }
+                | GroupCommand::RemoveMembers { .. }
+                | GroupCommand::LeaveGroup { .. }
+                | GroupCommand::CancelLeave { .. }
+                | GroupCommand::DismissReInitSuccessorNotice { .. }
+                | GroupCommand::LeaveGroupForSignOut { .. }
+                | GroupCommand::SignOutAdminLeave { .. }
+                | GroupCommand::ForgetGroupLocal { .. }
+                | GroupCommand::DeleteGroupLocal { .. }
+                | GroupCommand::GroupRecoveryStatus { .. }
+                | GroupCommand::AcknowledgeGroupCatchingUp { .. }
+                | GroupCommand::AcknowledgeGroupCommitUndelivered { .. }
+                | GroupCommand::GroupCommitDelivery { .. }
+                | GroupCommand::GroupChangesNotDelivered { .. }
+                | GroupCommand::GroupPendingCommit { .. }
+                | GroupCommand::AcknowledgeChangeNotDelivered { .. }
+                | GroupCommand::AcceptGroupInvite { .. }
+                | GroupCommand::DeclineGroupInvite { .. }
+                | GroupCommand::SetGroupArchived { .. }
+                | GroupCommand::PromoteAdmin { .. }
+                | GroupCommand::DemoteAdmin { .. }
+                | GroupCommand::SelfDemoteAdmin { .. }
+                | GroupCommand::UpdateGroupProfile { .. }
+                | GroupCommand::UpdateGroupImage { .. }
+                | GroupCommand::GroupAppComponent { .. }
+                | GroupCommand::UpdateAppComponent { .. }
+                | GroupCommand::UpdateMessageRetention { .. }
+                | GroupCommand::UpdateGroupAvatarUrl { .. }
+                | GroupCommand::RetryGroupConvergence { .. } => false,
+            },
+            Self::Messaging(cmd) => match cmd.as_ref() {
+                MessagingCommand::CaptureConversation { .. }
+                | MessagingCommand::SendMessageDraft { .. }
+                | MessagingCommand::SendMessage { .. }
+                | MessagingCommand::SendAppEvent { .. }
+                | MessagingCommand::SecureDeleteExpiredPlaintext { .. }
+                | MessagingCommand::DiscardFailedSend { .. } => false,
+                MessagingCommand::SweepExpiredRetention { .. }
+                | MessagingCommand::NextRetentionSweepDue { .. }
+                | MessagingCommand::HistoryNotices { .. }
+                | MessagingCommand::DismissHistoryNotice { .. } => true,
+            },
+            Self::Media(cmd) => match cmd.as_ref() {
+                MediaCommand::DownloadGroupImage { .. }
+                | MediaCommand::ReplaceEncryptedMediaBlobEndpoints { .. }
+                | MediaCommand::BuildMediaImetaTag { .. }
+                | MediaCommand::UploadMedia { .. }
+                | MediaCommand::DownloadMedia { .. } => false,
+                #[cfg(test)]
+                MediaCommand::HoldMediaHttp { .. } => false,
+                MediaCommand::StagePreparedGroupImage { .. }
+                | MediaCommand::UploadPreparedGroupImage { .. }
+                | MediaCommand::PreparedGroupImageStatus { .. }
+                | MediaCommand::PreparedGroupImages { .. } => true,
+            },
+            Self::Backup(cmd) => match cmd.as_ref() {
+                BackupCommand::HistoryImportProvenance { .. }
+                | BackupCommand::BackupHistoryAvailability { .. } => false,
+                BackupCommand::BeginRecoveryWords { .. }
+                | BackupCommand::ConfirmRecoveryWords { .. }
+                | BackupCommand::CancelRecoveryWords { .. }
+                | BackupCommand::TurnOffBackups { .. }
+                | BackupCommand::RunDueBackupPass { .. }
+                | BackupCommand::BeginBackupRestore { .. }
+                | BackupCommand::CancelBackupRestore { .. }
+                | BackupCommand::BackupRestoreStatus { .. }
+                | BackupCommand::WatchBackupRestore { .. }
+                | BackupCommand::BackupSettings { .. } => true,
+            },
+            Self::DeviceSync(cmd) => match cmd.as_ref() {
+                DeviceSyncCommand::LinkedDevices { .. }
+                | DeviceSyncCommand::ChatHistoryImports { .. }
+                | DeviceSyncCommand::UnrecognizedSignIns { .. }
+                | DeviceSyncCommand::AnswerSignIn { .. }
+                | DeviceSyncCommand::CheckSignIns { .. }
+                | DeviceSyncCommand::StartFresh { .. }
+                | DeviceSyncCommand::StartedFresh { .. }
+                | DeviceSyncCommand::CompromiseWarning { .. }
+                | DeviceSyncCommand::DismissCompromiseWarning { .. }
+                | DeviceSyncCommand::PeerPqKeyAlerts { .. }
+                | DeviceSyncCommand::ConfirmPeerPqKey { .. }
+                | DeviceSyncCommand::DismissPeerPqKeyAlert { .. }
+                | DeviceSyncCommand::RenameLinkedDevice { .. }
+                | DeviceSyncCommand::UpdateLinkedDeviceSettings { .. }
+                | DeviceSyncCommand::RemoveLinkedDevice { .. }
+                | DeviceSyncCommand::RemovedDeviceLeftoverChats { .. }
+                | DeviceSyncCommand::ChatsClosedToLinkedDevices { .. }
+                | DeviceSyncCommand::DeviceSecurityStatus { .. }
+                | DeviceSyncCommand::SignOutThroughSiblingsStep { .. }
+                | DeviceSyncCommand::DeviceLink { .. } => true,
+            },
+            Self::Maintenance(cmd) => match cmd.as_ref() {
+                // A read of one group's invites names that group; an account-wide
+                // one names none.
+                MaintenanceCommand::InviteDeliveries { group_id, .. }
+                | MaintenanceCommand::InvitePlans { group_id, .. }
+                | MaintenanceCommand::ExpiredInvitations { group_id, .. } => group_id.is_none(),
+                MaintenanceCommand::InvitePlan { .. }
+                | MaintenanceCommand::MaintenanceStatus { .. }
+                | MaintenanceCommand::ScheduleManualSelfUpdate { .. } => false,
+                MaintenanceCommand::KeyPackageRefreshOverdue { .. }
+                | MaintenanceCommand::PendingWelcomeDeliveries { .. }
+                | MaintenanceCommand::DismissExpiredInvitation { .. }
+                | MaintenanceCommand::RedeliverWelcome { .. }
+                | MaintenanceCommand::PublishKeyPackage { .. }
+                | MaintenanceCommand::PublishSetupKeyPackage { .. }
+                | MaintenanceCommand::RotateKeyPackage { .. }
+                | MaintenanceCommand::WithdrawKeyPackageSlot { .. }
+                | MaintenanceCommand::KeyPackageMaintenanceStatus { .. }
+                | MaintenanceCommand::DurablyOwnedKeyPackages { .. }
+                | MaintenanceCommand::PeriodicMaintenancePolicy { .. }
+                | MaintenanceCommand::SetPeriodicMaintenancePolicy { .. }
+                | MaintenanceCommand::PauseMaintenance { .. }
+                | MaintenanceCommand::ResumeMaintenance { .. }
+                | MaintenanceCommand::RunDueMaintenance { .. } => true,
+            },
+            Self::Push(cmd) => match cmd.as_ref() {
+                PushCommand::GroupPushDebugInfo { .. }
+                | PushCommand::RetryPushRegistration { .. } => false,
+                PushCommand::SharePushRegistration { .. }
+                | PushCommand::SetPushServerKemPublicKey { .. }
+                | PushCommand::UpsertPushRegistrationV2 { .. }
+                | PushCommand::ClearPushRegistration { .. }
+                | PushCommand::SetNativePushEnabled { .. }
+                | PushCommand::RemovePushRegistration { .. } => true,
+            },
         }
     }
 }

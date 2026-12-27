@@ -26,6 +26,11 @@ use marmot_observability::{Observation, Outcome as TelemetryOutcome, Performance
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 
 use super::AccountWorkerCommand;
+#[cfg(any(test, feature = "app-performance-telemetry"))]
+use super::{
+    BackupCommand, DeviceSyncCommand, GroupCommand, LifecycleCommand, MaintenanceCommand,
+    MediaCommand, MessagingCommand, PushCommand,
+};
 use crate::RuntimePerformanceOperation as RuntimeOp;
 use crate::client::read_state::ReadStateReader;
 #[cfg(test)]
@@ -380,7 +385,13 @@ impl WorkerUnitGauge {
         let Some(telemetry) = &self.state.telemetry else {
             return QueueWait::default();
         };
-        if command.is_host_read() || matches!(command, AccountWorkerCommand::CatchUp { .. }) {
+        if command.is_host_read()
+            || matches!(
+                command,
+                AccountWorkerCommand::Lifecycle(cmd)
+                    if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. })
+            )
+        {
             return QueueWait::default();
         }
         QueueWait {
@@ -570,7 +581,9 @@ impl SharedHostQueue {
             return Err(Box::new(command));
         }
         #[cfg(test)]
-        if let AccountWorkerCommand::ForgetGroupLocal { group_id, .. } = &command {
+        if let AccountWorkerCommand::Group(cmd) = &command
+            && let GroupCommand::ForgetGroupLocal { group_id, .. } = cmd.as_ref()
+        {
             super::isolation_tests::admitted(group_id);
         }
         let seq = state.next_seq;
@@ -1356,13 +1369,18 @@ impl<T> WorkerReply<T> for ReadReply<T> {
 /// variant must carry its reply as `respond: ReadReply<_>`; the arm does not
 /// compile otherwise.
 macro_rules! host_reads {
-    ($($variant:ident),+ $(,)?) => {
+    ($($domain:ident => $sub:ident { $($variant:ident),+ $(,)? }),+ $(,)?) => {
         impl AccountWorkerCommand {
             /// End a host read's queue wait as the worker takes it up.
             #[cfg(any(test, feature = "app-performance-telemetry"))]
             pub(super) fn read_dispatched(&mut self) {
                 match self {
-                    $(Self::$variant { respond, .. } => respond.dispatched(),)+
+                    $(
+                        Self::$domain(cmd) => match cmd.as_mut() {
+                            $($sub::$variant { respond, .. } => respond.dispatched(),)+
+                            _ => {}
+                        },
+                    )+
                     _ => {}
                 }
             }
@@ -1370,60 +1388,79 @@ macro_rules! host_reads {
             /// Whether this is a host read, which carries its own wait.
             #[cfg(any(test, feature = "app-performance-telemetry"))]
             fn is_host_read(&self) -> bool {
-                matches!(self, $(Self::$variant { .. })|+)
+                match self {
+                    $(
+                        Self::$domain(cmd) => matches!(cmd.as_ref(), $($sub::$variant { .. })|+),
+                    )+
+                    _ => false,
+                }
             }
         }
     };
 }
 
 host_reads!(
-    PreparedGroupImageStatus,
-    PreparedGroupImages,
-    StartedFresh,
-    ChatHistoryImports,
-    HistoryImportProvenance,
-    Members,
-    GroupCoMembers,
-    MemberIdsPage,
-    GroupRoster,
-    HydrateGroups,
-    GroupCommitDelivery,
-    GroupChangesNotDelivered,
-    GroupPendingCommit,
-    KeyPackageMaintenanceStatus,
-    DurablyOwnedKeyPackages,
-    PeriodicMaintenancePolicy,
-    MaintenanceStatus,
-    NextRetentionSweepDue,
-    QuarantinedGroups,
-    PendingWelcomeDeliveries,
-    InviteDeliveries,
-    InvitePlans,
-    InvitePlan,
-    ExpiredInvitations,
-    GroupMlsState,
-    AccountDevicesActivation,
-    GroupAppComponent,
-    GroupPushDebugInfo,
-    CaptureConversation,
-    ExporterSecret,
-    SafeExportSecret,
-    LinkedDevices,
-    UnrecognizedSignIns,
-    RemovedDeviceLeftoverChats,
-    CompromiseWarning,
-    PeerPqKeyAlerts,
-    KeyPackageRefreshOverdue,
-    BackupSettings,
-    ChatsClosedToLinkedDevices,
-    DeviceSecurityStatus,
-    BackupHistoryAvailability,
-    BackupRestoreStatus,
-    WatchBackupRestore,
-    BuildMediaImetaTag,
-    HistoryNotices,
-    GroupRecoveryStatus,
-    AccountRecoveryStatus,
+    Media => MediaCommand {
+        PreparedGroupImageStatus,
+        PreparedGroupImages,
+        BuildMediaImetaTag,
+    },
+    DeviceSync => DeviceSyncCommand {
+        StartedFresh,
+        ChatHistoryImports,
+        LinkedDevices,
+        UnrecognizedSignIns,
+        RemovedDeviceLeftoverChats,
+        CompromiseWarning,
+        PeerPqKeyAlerts,
+        ChatsClosedToLinkedDevices,
+        DeviceSecurityStatus,
+    },
+    Backup => BackupCommand {
+        HistoryImportProvenance,
+        BackupSettings,
+        BackupHistoryAvailability,
+        BackupRestoreStatus,
+        WatchBackupRestore,
+    },
+    Group => GroupCommand {
+        Members,
+        GroupCoMembers,
+        MemberIdsPage,
+        GroupRoster,
+        HydrateGroups,
+        GroupCommitDelivery,
+        GroupChangesNotDelivered,
+        GroupPendingCommit,
+        QuarantinedGroups,
+        GroupMlsState,
+        AccountDevicesActivation,
+        GroupAppComponent,
+        ExporterSecret,
+        SafeExportSecret,
+        GroupRecoveryStatus,
+        AccountRecoveryStatus,
+    },
+    Maintenance => MaintenanceCommand {
+        KeyPackageMaintenanceStatus,
+        DurablyOwnedKeyPackages,
+        PeriodicMaintenancePolicy,
+        MaintenanceStatus,
+        PendingWelcomeDeliveries,
+        InviteDeliveries,
+        InvitePlans,
+        InvitePlan,
+        ExpiredInvitations,
+        KeyPackageRefreshOverdue,
+    },
+    Messaging => MessagingCommand {
+        NextRetentionSweepDue,
+        CaptureConversation,
+        HistoryNotices,
+    },
+    Push => PushCommand {
+        GroupPushDebugInfo,
+    },
 );
 
 #[cfg(test)]
@@ -1477,10 +1514,11 @@ mod tests {
                 .in_flight
         };
         let (respond, _response) = lane.read_reply(&telemetry, ReadClass::R3);
-        let mut command = AccountWorkerCommand::HydrateGroups {
+        let mut command: AccountWorkerCommand = GroupCommand::HydrateGroups {
             group_ids: Vec::new(),
             respond,
-        };
+        }
+        .into();
         assert_eq!(in_flight(), 1);
         command.read_dispatched();
         assert_eq!(in_flight(), 0, "taking the request up ends its wait");
@@ -1649,9 +1687,9 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(8);
         let commands = WorkerCommands::observed(sender.clone(), gauge.clone());
         let in_flight = || sample(&telemetry, RuntimeOp::MutationQueueBehindSend).in_flight;
-        let mutation = || {
+        let mutation = || -> AccountWorkerCommand {
             let (respond, _) = oneshot::channel();
-            AccountWorkerCommand::Drain { respond }
+            LifecycleCommand::Drain { respond }.into()
         };
 
         commands.send(mutation()).await.unwrap();
@@ -1662,12 +1700,12 @@ mod tests {
         commands.send(mutation()).await.unwrap();
         let (respond, _) = ReadReply::unobserved();
         commands
-            .send(AccountWorkerCommand::StartedFresh { respond })
+            .send(DeviceSyncCommand::StartedFresh { respond }.into())
             .await
             .unwrap();
         let (respond, _) = oneshot::channel();
         commands
-            .send(AccountWorkerCommand::CatchUp { respond })
+            .send(LifecycleCommand::CatchUp { respond }.into())
             .await
             .unwrap();
         WorkerCommands::unobserved(sender)
@@ -1699,29 +1737,39 @@ mod tests {
     async fn an_owed_send_keeps_predecessors_in_each_lane_while_account_admission_is_paused() {
         let (host, receivers) = WorkerCommands::host_channel(4, WorkerUnitGauge::default());
         let (mut inbox, own) = WorkerInbox::new_host(receivers);
-        let archive = |archived| AccountWorkerCommand::SetGroupArchived {
-            group_id: cgka_traits::GroupId::new(vec![1; 16]),
-            archived,
-            respond: oneshot::channel().0,
+        let archive = |archived| -> AccountWorkerCommand {
+            GroupCommand::SetGroupArchived {
+                group_id: cgka_traits::GroupId::new(vec![1; 16]),
+                archived,
+                respond: oneshot::channel().0,
+            }
+            .into()
         };
-        host.try_send(AccountWorkerCommand::CatchUp {
-            respond: oneshot::channel().0,
-        })
+        host.try_send(
+            LifecycleCommand::CatchUp {
+                respond: oneshot::channel().0,
+            }
+            .into(),
+        )
         .unwrap();
         host.try_send(archive(true)).unwrap();
         let mut pending = VecDeque::new();
         inbox.owe_submission_turn(&mut pending);
         host.try_send(archive(false)).unwrap();
-        own.try_send(AccountWorkerCommand::RetryRuntimeGroupSubscriptions {
-            respond: oneshot::channel().0,
-        })
+        own.try_send(
+            LifecycleCommand::RetryRuntimeGroupSubscriptions {
+                respond: oneshot::channel().0,
+            }
+            .into(),
+        )
         .unwrap();
 
         // A held unit can still take later work. Its own retry consumes no
         // host place, and the group mutation keeps its place through deferral.
         assert!(matches!(
             inbox.try_recv().unwrap().take_up(),
-            AccountWorkerCommand::RetryRuntimeGroupSubscriptions { .. }
+            AccountWorkerCommand::Lifecycle(cmd)
+                if matches!(cmd.as_ref(), LifecycleCommand::RetryRuntimeGroupSubscriptions { .. })
         ));
         let (command, wait) = inbox
             .recv_admitting(true, false)
@@ -1732,21 +1780,27 @@ mod tests {
         assert!(deferred.precedes_submission());
         assert!(matches!(
             deferred.take_up(),
-            AccountWorkerCommand::SetGroupArchived { archived: true, .. }
+            AccountWorkerCommand::Group(cmd)
+                if matches!(cmd.as_ref(), GroupCommand::SetGroupArchived { archived: true, .. })
         ));
         inbox.owe_submission_turn(&mut pending);
         assert!(inbox.try_recv_predecessor(true, false).is_none());
         assert!(matches!(
             inbox.try_recv_predecessor(true, true).unwrap().take_up(),
-            AccountWorkerCommand::CatchUp { .. }
+            AccountWorkerCommand::Lifecycle(cmd)
+                if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. })
         ));
         assert!(inbox.try_recv_predecessor(true, true).is_none());
         assert!(matches!(
             inbox.try_recv().unwrap().take_up(),
-            AccountWorkerCommand::SetGroupArchived {
-                archived: false,
-                ..
-            }
+            AccountWorkerCommand::Group(cmd)
+                if matches!(
+                    cmd.as_ref(),
+                    GroupCommand::SetGroupArchived {
+                        archived: false,
+                        ..
+                    }
+                )
         ));
     }
 
@@ -1766,17 +1820,23 @@ mod tests {
             move || {
                 for _ in 0..rounds {
                     let (invite_respond, _) = oneshot::channel();
-                    let mut invite = Some(AccountWorkerCommand::InviteMembers {
-                        group_id: group.clone(),
-                        members: Vec::new(),
-                        initial_admins: Vec::new(),
-                        member_resolution: nostr_directory::MemberResolutionPolicy::default(),
-                        respond: invite_respond,
-                    });
+                    let mut invite: Option<AccountWorkerCommand> = Some(
+                        GroupCommand::InviteMembers {
+                            group_id: group.clone(),
+                            members: Vec::new(),
+                            initial_admins: Vec::new(),
+                            member_resolution: nostr_directory::MemberResolutionPolicy::default(),
+                            respond: invite_respond,
+                        }
+                        .into(),
+                    );
                     let (pending_respond, _) = ReadReply::unobserved();
-                    let mut pending = Some(AccountWorkerCommand::PendingWelcomeDeliveries {
-                        respond: pending_respond,
-                    });
+                    let mut pending: Option<AccountWorkerCommand> = Some(
+                        MaintenanceCommand::PendingWelcomeDeliveries {
+                            respond: pending_respond,
+                        }
+                        .into(),
+                    );
                     // Wait until both lanes have capacity so the two sends happen
                     // back-to-back with zero allocation between them.
                     while commands.capacity() < 2 {
@@ -1813,14 +1873,22 @@ mod tests {
                     let command = cmd.take_up();
                     if expect_invite {
                         assert!(
-                            matches!(command, AccountWorkerCommand::InviteMembers { .. }),
+                            matches!(
+                                command,
+                                AccountWorkerCommand::Group(cmd)
+                                    if matches!(cmd.as_ref(), GroupCommand::InviteMembers { .. })
+                            ),
                             "item {received}: split host inbox reversed PendingWelcomeDeliveries ahead of InviteMembers"
                         );
                     } else {
                         assert!(
                             matches!(
                                 command,
-                                AccountWorkerCommand::PendingWelcomeDeliveries { .. }
+                                AccountWorkerCommand::Maintenance(cmd)
+                                    if matches!(
+                                        cmd.as_ref(),
+                                        MaintenanceCommand::PendingWelcomeDeliveries { .. }
+                                    )
                             ),
                             "item {received}: split host inbox reversed InviteMembers ahead of PendingWelcomeDeliveries"
                         );

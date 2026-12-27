@@ -533,7 +533,7 @@ async fn startup_durable_send_does_not_wait_for_pending_push_registration_gossip
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     let (respond, mut network_settled) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::NetworkStartupSettled { respond })
+        .try_send(LifecycleCommand::NetworkStartupSettled { respond }.into())
         .unwrap();
     crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
         .await
@@ -734,13 +734,13 @@ async fn assert_reconnect_durable_send_does_not_wait_for_push_gossip(
     let catch_up_reply = if interrupt_with_catch_up {
         let (respond, rx) = oneshot::channel();
         commands
-            .try_send(AccountWorkerCommand::CatchUp { respond })
+            .try_send(LifecycleCommand::CatchUp { respond }.into())
             .unwrap();
         Some(rx)
     } else {
         let (respond, _rx) = oneshot::channel();
         commands
-            .try_send(AccountWorkerCommand::ConnectivityRestored { respond })
+            .try_send(LifecycleCommand::ConnectivityRestored { respond }.into())
             .unwrap();
         None
     };

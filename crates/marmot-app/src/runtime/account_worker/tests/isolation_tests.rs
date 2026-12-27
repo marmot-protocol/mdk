@@ -864,10 +864,13 @@ async fn forget_waits_for_capacity_without_mutating() {
         }
         let (respond, mut repeat) = oneshot::channel();
         commands
-            .try_send(AccountWorkerCommand::ForgetGroupLocal {
-                group_id: carol.group.clone(),
-                respond,
-            })
+            .try_send(
+                GroupCommand::ForgetGroupLocal {
+                    group_id: carol.group.clone(),
+                    respond,
+                }
+                .into(),
+            )
             .unwrap();
         assert_eq!(
             runtime.accounts.app.inner.forget_slots.available_permits(),

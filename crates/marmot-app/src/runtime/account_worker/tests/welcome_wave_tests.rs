@@ -68,7 +68,7 @@ pub(super) async fn drain(runtime: &crate::MarmotAppRuntime) -> oneshot::Receive
     let lane = runtime.accounts().worker_lane("alice").await.unwrap();
     let (respond, drained) = oneshot::channel();
     lane.commands
-        .send(AccountWorkerCommand::Drain { respond })
+        .send(LifecycleCommand::Drain { respond }.into())
         .await
         .unwrap();
     drained
@@ -142,7 +142,7 @@ pub(super) async fn read_pending(
     let lane = runtime.accounts().worker_lane("alice").await.unwrap();
     let (respond, listed) = ReadReply::unobserved();
     lane.commands
-        .send(AccountWorkerCommand::PendingWelcomeDeliveries { respond })
+        .send(MaintenanceCommand::PendingWelcomeDeliveries { respond }.into())
         .await
         .unwrap();
     listed

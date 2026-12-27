@@ -847,7 +847,12 @@ mod live_notifications {
                     biased;
                     _ = &mut stopped => break,
                     cmd = received.recv() => match cmd {
-                        Some(AccountWorkerCommand::CatchUp { respond }) => {
+                        Some(AccountWorkerCommand::Lifecycle(cmd))
+                            if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. }) =>
+                        {
+                            let LifecycleCommand::CatchUp { respond } = *cmd else {
+                                unreachable!("checked above");
+                            };
                             let start_seq = reused_start.take().unwrap_or_else(|| {
                                 let start_seq = sequence.begin_pass();
                                 let _ = events_for_worker.send(message(
@@ -8808,7 +8813,10 @@ async fn catch_up_retries_only_the_worker_with_a_transient_transport_failure() {
     let flaky = tokio::spawn(async move {
         let mut attempts = 0;
         while let Some(command) = flaky_rx.recv().await {
-            let AccountWorkerCommand::CatchUp { respond } = command else {
+            let AccountWorkerCommand::Lifecycle(cmd) = command else {
+                panic!("unexpected worker command");
+            };
+            let LifecycleCommand::CatchUp { respond } = *cmd else {
                 panic!("unexpected worker command");
             };
             attempts += 1;
@@ -8829,7 +8837,10 @@ async fn catch_up_retries_only_the_worker_with_a_transient_transport_failure() {
     });
     let (healthy_tx, mut healthy_rx) = crate::runtime::test_worker_channel(4);
     let healthy = tokio::spawn(async move {
-        let Some(AccountWorkerCommand::CatchUp { respond }) = healthy_rx.recv().await else {
+        let Some(AccountWorkerCommand::Lifecycle(cmd)) = healthy_rx.recv().await else {
+            panic!("expected catch-up command");
+        };
+        let LifecycleCommand::CatchUp { respond } = *cmd else {
             panic!("expected catch-up command");
         };
         let _ = respond.send(AccountCatchUpOutcome {
@@ -8858,7 +8869,10 @@ async fn catch_up_returns_after_transient_retry_budget_is_exhausted() {
     let worker = tokio::spawn(async move {
         let mut attempts = 0;
         while let Some(command) = worker_rx.recv().await {
-            let AccountWorkerCommand::CatchUp { respond } = command else {
+            let AccountWorkerCommand::Lifecycle(cmd) = command else {
+                panic!("unexpected worker command");
+            };
+            let LifecycleCommand::CatchUp { respond } = *cmd else {
                 panic!("unexpected worker command");
             };
             attempts += 1;
@@ -8889,7 +8903,10 @@ async fn catch_up_returns_after_transient_retry_budget_is_exhausted() {
 async fn catch_up_does_not_retry_a_closed_worker_response() {
     let (worker_tx, mut worker_rx) = crate::runtime::test_worker_channel(2);
     let worker = tokio::spawn(async move {
-        let Some(AccountWorkerCommand::CatchUp { respond }) = worker_rx.recv().await else {
+        let Some(AccountWorkerCommand::Lifecycle(cmd)) = worker_rx.recv().await else {
+            panic!("expected catch-up command");
+        };
+        let LifecycleCommand::CatchUp { respond } = *cmd else {
             panic!("expected catch-up command");
         };
         drop(respond);
@@ -8942,7 +8959,14 @@ async fn catch_up_error_from_ready_account_takes_precedence_over_sibling_backoff
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 command = receiver.recv() => match command {
-                    Some(AccountWorkerCommand::CatchUp { respond }) => drop(respond),
+                    Some(AccountWorkerCommand::Lifecycle(cmd))
+                        if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. }) =>
+                    {
+                        let LifecycleCommand::CatchUp { respond } = *cmd else {
+                            unreachable!("checked above");
+                        };
+                        drop(respond);
+                    }
                     Some(_) => panic!("unexpected worker command"),
                     None => break,
                 }
@@ -9826,10 +9850,13 @@ async fn abandoned_invite_decline_does_not_leave_the_group() {
     let (respond, response) = oneshot::channel();
     drop(response);
     commands
-        .send(AccountWorkerCommand::DeclineGroupInvite {
-            group_id: group.clone(),
-            respond,
-        })
+        .send(
+            GroupCommand::DeclineGroupInvite {
+                group_id: group.clone(),
+                respond,
+            }
+            .into(),
+        )
         .await
         .unwrap();
 
@@ -10638,7 +10665,7 @@ async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
     // Interrupt the reconnect backoff sleep immediately so the worker enters
     // its blocking reconnect open without waiting for wall-clock backoff.
     let (respond, _rx) = oneshot::channel();
-    let _ = commands.try_send(AccountWorkerCommand::ConnectivityRestored { respond });
+    let _ = commands.try_send(LifecycleCommand::ConnectivityRestored { respond }.into());
     wait_for_test_signal(reached, "reconnect SessionOpen gate").await;
 
     let lifecycle = manager.shared.lifecycle();
@@ -10792,7 +10819,7 @@ pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account
     .expect("consumer exit triggers reconnect loop");
 
     let (respond, _rx) = oneshot::channel();
-    let _ = commands.try_send(AccountWorkerCommand::ConnectivityRestored { respond });
+    let _ = commands.try_send(LifecycleCommand::ConnectivityRestored { respond }.into());
 
     tokio::time::timeout(Duration::from_secs(10), async {
         while startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed == reopens_before {
@@ -10809,7 +10836,7 @@ pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account
         loop {
             let (respond, rx) = crate::runtime::ReadReply::unobserved();
             if commands
-                .send(AccountWorkerCommand::PeriodicMaintenancePolicy { respond })
+                .send(MaintenanceCommand::PeriodicMaintenancePolicy { respond }.into())
                 .await
                 .is_err()
             {

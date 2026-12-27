@@ -280,11 +280,11 @@ async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
     let commands = runtime.accounts.worker_commands("alice").await.unwrap();
     let (catch_up, mut caught_up) = oneshot::channel();
     commands
-        .send(AccountWorkerCommand::CatchUp { respond: catch_up })
+        .send(LifecycleCommand::CatchUp { respond: catch_up }.into())
         .await
         .unwrap();
     commands
-        .send(AccountWorkerCommand::PendingWelcomeDeliveries { respond })
+        .send(MaintenanceCommand::PendingWelcomeDeliveries { respond }.into())
         .await
         .unwrap();
 
@@ -653,7 +653,7 @@ async fn read_state_receiver(
         .worker_commands("alice")
         .await
         .unwrap()
-        .send(AccountWorkerCommand::SubscribeReadStateForTest { respond })
+        .send(LifecycleCommand::SubscribeReadStateForTest { respond }.into())
         .await
         .unwrap();
     subscription.await.unwrap().expect("the worker publishes A")
@@ -707,7 +707,7 @@ async fn finish_hydration(
         .worker_commands("alice")
         .await
         .unwrap()
-        .send(AccountWorkerCommand::CatchUp { respond })
+        .send(LifecycleCommand::CatchUp { respond }.into())
         .await
         .unwrap();
     let _ = timeout(Duration::from_secs(60), caught_up)
@@ -866,21 +866,27 @@ async fn a_hydration_request_behind_a_forget_answers_its_group_gone() {
     let commands = runtime.accounts.worker_commands("alice").await.unwrap();
     let (respond, mut caught_up) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .try_send(LifecycleCommand::CatchUp { respond }.into())
         .unwrap();
     let (respond, forget) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::ForgetGroupLocal {
-            group_id: forgotten.clone(),
-            respond,
-        })
+        .try_send(
+            GroupCommand::ForgetGroupLocal {
+                group_id: forgotten.clone(),
+                respond,
+            }
+            .into(),
+        )
         .unwrap();
     let (respond, ack) = ReadReply::unobserved();
     commands
-        .try_send(AccountWorkerCommand::HydrateGroups {
-            group_ids: vec![forgotten.clone()],
-            respond,
-        })
+        .try_send(
+            GroupCommand::HydrateGroups {
+                group_ids: vec![forgotten.clone()],
+                respond,
+            }
+            .into(),
+        )
         .unwrap();
 
     let ack = within_hold("the hydration request", ack)
@@ -957,7 +963,7 @@ async fn co_members_on_the_worker(runtime: &crate::MarmotAppRuntime) -> Vec<Stri
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     let (respond, answer) = ReadReply::unobserved();
     commands
-        .send(AccountWorkerCommand::GroupCoMembers { respond })
+        .send(GroupCommand::GroupCoMembers { respond }.into())
         .await
         .unwrap();
     within_hold("co-members on the worker", answer)

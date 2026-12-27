@@ -323,7 +323,7 @@ impl MarmotAppRuntime {
             let (respond, response) = tokio::sync::oneshot::channel();
             if lane
                 .commands
-                .send(super::AccountWorkerCommand::RefreshRelayHealth { respond })
+                .send(super::LifecycleCommand::RefreshRelayHealth { respond }.into())
                 .await
                 .is_ok()
                 && matches!(response.await, Ok(true))

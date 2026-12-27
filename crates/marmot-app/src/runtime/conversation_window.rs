@@ -1,7 +1,7 @@
 //! Local-first bounded windows with optional coherent live-authority capture.
 //! Account-owned fields share a read boundary, except that a draft change alone
 //! replaces only the draft; directory enrichment is separate.
-use super::account_worker::{AccountWorkerCommand, ReadClass, WorkerLane};
+use super::account_worker::{MessagingCommand, ReadClass, WorkerLane};
 use super::event_routing::{projection_update_from_event, runtime_group_event_route};
 use super::{AccountManager, MarmotAppRuntime, blocking_app_task, wait_for_runtime_shutdown};
 use crate::RuntimePerformanceOperation as RuntimeOp;
@@ -791,16 +791,19 @@ impl Reader {
             let capture = async {
                 worker
                     .commands
-                    .send(AccountWorkerCommand::CaptureConversation {
-                        queued: Some(Box::new(
-                            self.telemetry.observe(RuntimeOp::ConversationCaptureQueue),
-                        )),
-                        group_id: self.group.clone(),
-                        query: Box::new(query.clone()),
-                        store_epoch: self.store_epoch.clone(),
-                        observer: Some(Arc::downgrade(&self.send_capture)),
-                        respond,
-                    })
+                    .send(
+                        MessagingCommand::CaptureConversation {
+                            queued: Some(Box::new(
+                                self.telemetry.observe(RuntimeOp::ConversationCaptureQueue),
+                            )),
+                            group_id: self.group.clone(),
+                            query: Box::new(query.clone()),
+                            store_epoch: self.store_epoch.clone(),
+                            observer: Some(Arc::downgrade(&self.send_capture)),
+                            respond,
+                        }
+                        .into(),
+                    )
                     .await
                     .map_err(|_| ConversationWindowError::Closed)?;
                 rx.await.map_err(|_| ConversationWindowError::Closed)?

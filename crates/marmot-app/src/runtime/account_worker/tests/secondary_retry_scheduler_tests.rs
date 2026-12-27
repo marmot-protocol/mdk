@@ -45,7 +45,8 @@ pub(in crate::runtime::account_worker) fn record_command(
     account: &str,
     command: &AccountWorkerCommand,
 ) {
-    if let AccountWorkerCommand::SetGroupArchived { archived, .. } = command
+    if let AccountWorkerCommand::Group(cmd) = command
+        && let GroupCommand::SetGroupArchived { archived, .. } = cmd.as_ref()
         && let Some(probe) = probe(account)
     {
         probe
@@ -98,11 +99,14 @@ fn queue_archive(
 ) -> oneshot::Receiver<Result<AppGroupRecord, AppError>> {
     let (respond, response) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::SetGroupArchived {
-            group_id: group.clone(),
-            archived,
-            respond,
-        })
+        .try_send(
+            GroupCommand::SetGroupArchived {
+                group_id: group.clone(),
+                archived,
+                respond,
+            }
+            .into(),
+        )
         .unwrap();
 
     response
@@ -115,13 +119,16 @@ fn queue_send(
 ) -> oneshot::Receiver<Result<SendSummary, AppError>> {
     let (respond, response) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::SendMessage {
-            enqueued_at: PerformanceTimer::start(),
-            queued: None,
-            group_id: group.clone(),
-            payload: text.as_bytes().to_vec(),
-            respond,
-        })
+        .try_send(
+            MessagingCommand::SendMessage {
+                enqueued_at: PerformanceTimer::start(),
+                queued: None,
+                group_id: group.clone(),
+                payload: text.as_bytes().to_vec(),
+                respond,
+            }
+            .into(),
+        )
         .unwrap();
     response
 }
@@ -132,10 +139,13 @@ async fn queue_state_read(
 ) -> oneshot::Receiver<Result<AppGroupMlsState, AppError>> {
     let (respond, reply) = ReadReply::unobserved();
     commands
-        .send(AccountWorkerCommand::GroupMlsState {
-            group_id: group.clone(),
-            respond,
-        })
+        .send(
+            GroupCommand::GroupMlsState {
+                group_id: group.clone(),
+                respond,
+            }
+            .into(),
+        )
         .await
         .unwrap();
 
@@ -346,10 +356,13 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
         .remove(&account.account_id_hex);
     let (respond, _response) = ReadReply::unobserved();
     commands
-        .try_send(AccountWorkerCommand::GroupRecoveryStatus {
-            group_id: groups[0].clone(),
-            respond,
-        })
+        .try_send(
+            GroupCommand::GroupRecoveryStatus {
+                group_id: groups[0].clone(),
+                respond,
+            }
+            .into(),
+        )
         .unwrap();
     timeout(Duration::from_secs(5), first_pass.wait())
         .await
@@ -723,23 +736,29 @@ async fn startup_drain_services_commands_before_due_session_maintenance() {
     for index in 0..SCHEDULED_FAIRNESS_TURN_LIMIT + 2 {
         let (respond, _response) = oneshot::channel();
         commands
-            .send(AccountWorkerCommand::SetGroupArchived {
-                group_id: chat.clone(),
-                archived: index % 2 == 0,
-                respond,
-            })
+            .send(
+                GroupCommand::SetGroupArchived {
+                    group_id: chat.clone(),
+                    archived: index % 2 == 0,
+                    respond,
+                }
+                .into(),
+            )
             .await
             .unwrap();
     }
     let (respond, sent) = oneshot::channel();
     commands
-        .send(AccountWorkerCommand::SendMessage {
-            enqueued_at: PerformanceTimer::start(),
-            queued: None,
-            group_id: chat.clone(),
-            payload: b"before background maintenance".to_vec(),
-            respond,
-        })
+        .send(
+            MessagingCommand::SendMessage {
+                enqueued_at: PerformanceTimer::start(),
+                queued: None,
+                group_id: chat.clone(),
+                payload: b"before background maintenance".to_vec(),
+                respond,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
@@ -881,11 +900,11 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     let (respond, mut caught_up) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .try_send(LifecycleCommand::CatchUp { respond }.into())
         .unwrap();
     let (respond, mut network_settled) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::NetworkStartupSettled { respond })
+        .try_send(LifecycleCommand::NetworkStartupSettled { respond }.into())
         .unwrap();
     crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
         .await
@@ -1180,7 +1199,7 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     let (respond, catch_up) = oneshot::channel();
     let catch_up = Arc::new(catch_up);
     commands
-        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .try_send(LifecycleCommand::CatchUp { respond }.into())
         .unwrap();
     timeout(Duration::from_secs(15), pin.wait())
         .await
@@ -1490,12 +1509,15 @@ async fn parked_media_and_due_durable_send_do_not_spin_catch_up_slices() {
         let (release_tx, release_rx) = oneshot::channel();
         let (respond, response) = oneshot::channel();
         commands
-            .try_send(AccountWorkerCommand::HoldMediaHttp {
-                admission: admission.clone().try_acquire_owned().unwrap(),
-                started,
-                release: release_rx,
-                respond,
-            })
+            .try_send(
+                MediaCommand::HoldMediaHttp {
+                    admission: admission.clone().try_acquire_owned().unwrap(),
+                    started,
+                    release: release_rx,
+                    respond,
+                }
+                .into(),
+            )
             .unwrap();
         timeout(Duration::from_secs(5), started_rx)
             .await
@@ -1512,12 +1534,15 @@ async fn parked_media_and_due_durable_send_do_not_spin_catch_up_slices() {
     for idx in 0..2 {
         let (respond, response) = oneshot::channel();
         commands
-            .try_send(AccountWorkerCommand::UploadPreparedGroupImage {
-                admission: admission.clone().try_acquire_owned().unwrap(),
-                upload_id: format!("parked-media-{idx}"),
-                server: None,
-                respond,
-            })
+            .try_send(
+                MediaCommand::UploadPreparedGroupImage {
+                    admission: admission.clone().try_acquire_owned().unwrap(),
+                    upload_id: format!("parked-media-{idx}"),
+                    server: None,
+                    respond,
+                }
+                .into(),
+            )
             .unwrap();
         parked_media_responses.push(response);
     }

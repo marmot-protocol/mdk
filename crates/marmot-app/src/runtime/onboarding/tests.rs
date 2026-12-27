@@ -4079,7 +4079,10 @@ async fn interrupted_interactive_onboarding_defers_startup_and_worker_key_packag
     // Run the same maintenance pass as the scheduler and await its completion.
     let (respond, response) = tokio::sync::oneshot::channel();
     lane.commands
-        .send(crate::runtime::account_worker::AccountWorkerCommand::RunDueMaintenance { respond })
+        .send(
+            crate::runtime::account_worker::MaintenanceCommand::RunDueMaintenance { respond }
+                .into(),
+        )
         .await
         .unwrap();
     crate::runtime::account_worker_response(response)
