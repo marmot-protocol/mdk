@@ -4549,6 +4549,18 @@ impl MarmotRelayPlaneAccountAdapter {
             .await
     }
 
+    /// [`Self::replay_changes`] without the live messages that only wait; see
+    /// [`NostrTransportAdapter::replay_input_changes`].
+    #[doc(hidden)]
+    pub async fn replay_input_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.relay_plane
+            .inner
+            .transport
+            .adapter
+            .replay_input_changes(&self.account_id)
+            .await
+    }
+
     /// Hold this account's groups' live frames behind the owner's fences from
     /// now on (mdk#2660). Call it before activation, so the first counts are
     /// held too.
