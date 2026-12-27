@@ -155,18 +155,82 @@ pub fn build_scenario_oracle_report(
     }
     let evidence = behavior_evidence(observed_trace);
     let mut observed = trace_behavior_set(observed_trace, &evidence);
+    let cutoff_for = |behavior: OracleBehavior| {
+        timeline.latest_cutoff_with_step(
+            behavior,
+            timeline
+                .declared_check_steps_for(behavior, expected_trace, expected_outcomes)
+                .into_iter(),
+        )
+    };
+    let no_pending_cutoff = cutoff_for(OracleBehavior::NoPendingWorkObserved);
+    let convergence_cutoff = cutoff_for(OracleBehavior::ClientConvergence);
+    let exact_eq_cutoff = cutoff_for(OracleBehavior::ExactStateEquivalence);
+    let decryptability_cutoff = cutoff_for(OracleBehavior::BidirectionalDecryptabilityObserved);
+
+    // When a scenario declares a post-fault or post-AdvanceTime check for a
+    // trace-derivable behavior, pre-cutoff observations in `observed_trace`
+    // must not satisfy `observed` and hide a failed post-cutoff check.
+    for (behavior, cutoff) in [
+        (OracleBehavior::NoPendingWorkObserved, no_pending_cutoff),
+        (OracleBehavior::ClientConvergence, convergence_cutoff),
+        (OracleBehavior::ExactStateEquivalence, exact_eq_cutoff),
+        (
+            OracleBehavior::BidirectionalDecryptabilityObserved,
+            decryptability_cutoff,
+        ),
+    ] {
+        let Some(cutoff) = cutoff else {
+            continue;
+        };
+        observed.remove(&behavior);
+        if behavior == OracleBehavior::NoPendingWorkObserved {
+            let has_no_pending_expectation = expected_outcomes.iter().any(|expectation| {
+                matches!(
+                    expectation,
+                    TraceExpectation::NoPendingWork { .. }
+                        | TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { .. }
+                )
+            });
+            if has_no_pending_expectation {
+                if let Some(post_trace) = timeline.trace_after(observed_trace, cutoff, false) {
+                    let all_passed = expected_outcomes
+                        .iter()
+                        .filter(|expectation| {
+                            matches!(
+                                expectation,
+                                TraceExpectation::NoPendingWork { .. }
+                                    | TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { .. }
+                            )
+                        })
+                        .all(|expectation| {
+                            compare_trace_expectations(
+                                None,
+                                std::slice::from_ref(expectation),
+                                &post_trace,
+                            )
+                            .is_empty()
+                        });
+                    if all_passed {
+                        observed.insert(OracleBehavior::NoPendingWorkObserved);
+                    }
+                }
+                continue;
+            }
+        }
+        let mut post_behaviors = BTreeSet::new();
+        timeline.add_trace_behaviors_after(observed_trace, cutoff, false, &mut post_behaviors);
+        if post_behaviors.contains(&behavior) {
+            observed.insert(behavior);
+        }
+    }
+
     for observation in assertion_observations
         .iter()
         .filter(|observation| observation.passed)
     {
         for &behavior in positive_assertion_behaviors(&observation.assertion) {
-            let cutoff = timeline.latest_cutoff_with_step(
-                behavior,
-                timeline
-                    .declared_assert_behaviors
-                    .iter()
-                    .filter_map(|&(step, b)| (b == behavior).then_some(step)),
-            );
+            let cutoff = cutoff_for(behavior);
             if cutoff.is_some_and(|cutoff| observation.step_index <= cutoff) {
                 continue;
             }
@@ -180,14 +244,20 @@ pub fn build_scenario_oracle_report(
     // evidence for exactly that subset; both expectations fail on missing
     // observations, so they cannot pass vacuously.
     for expectation in expected_outcomes {
-        let behavior = match expectation {
+        let (behavior, cutoff) = match expectation {
             TraceExpectation::ClientsNotEquivalent { .. } => {
-                OracleBehavior::ExactStateNonEquivalence
+                (OracleBehavior::ExactStateNonEquivalence, None)
             }
-            TraceExpectation::ClientsExactlyEquivalent { .. } => {
-                OracleBehavior::ExactStateEquivalence
+            TraceExpectation::ClientsExactlyEquivalent { clients }
+                if has_at_least_two_unique_clients(clients) =>
+            {
+                (OracleBehavior::ExactStateEquivalence, exact_eq_cutoff)
             }
-            TraceExpectation::ClientsConverged { .. } => OracleBehavior::ClientConvergence,
+            TraceExpectation::ClientsConverged { clients, .. }
+                if has_at_least_two_unique_clients(clients) =>
+            {
+                (OracleBehavior::ClientConvergence, convergence_cutoff)
+            }
             _ => continue,
         };
         if observed.contains(&behavior)
@@ -196,11 +266,23 @@ pub fn build_scenario_oracle_report(
         {
             continue;
         }
-        if compare_trace_expectations(None, std::slice::from_ref(expectation), observed_trace)
-            .is_empty()
-        {
+        let passed = match cutoff {
+            Some(cutoff) => timeline
+                .trace_after(observed_trace, cutoff, false)
+                .is_some_and(|post_trace| {
+                    compare_trace_expectations(None, std::slice::from_ref(expectation), &post_trace)
+                        .is_empty()
+                }),
+            None => {
+                compare_trace_expectations(None, std::slice::from_ref(expectation), observed_trace)
+                    .is_empty()
+            }
+        };
+        if passed {
             observed.insert(behavior);
-            if behavior == OracleBehavior::ExactStateEquivalence {
+            if behavior == OracleBehavior::ExactStateEquivalence
+                && convergence_cutoff.is_none_or(|c| exact_eq_cutoff.is_some_and(|e| e >= c))
+            {
                 observed.insert(OracleBehavior::ClientConvergence);
             }
         }
@@ -424,7 +506,7 @@ struct StepTimeline {
     last_legacy_observe_step_by_client: BTreeMap<String, usize>,
     last_exact_observe_step_by_client: BTreeMap<String, usize>,
     observation_slots: Vec<(usize, String, bool)>,
-    probe_steps: Vec<usize>,
+    probe_slots: Vec<(usize, Vec<String>)>,
     last_decryptability_probe_step: BTreeMap<BTreeSet<String>, usize>,
     quiescence_steps: Vec<usize>,
     declared_assert_behaviors: Vec<(usize, OracleBehavior)>,
@@ -439,7 +521,7 @@ impl StepTimeline {
             last_legacy_observe_step_by_client: BTreeMap::new(),
             last_exact_observe_step_by_client: BTreeMap::new(),
             observation_slots: Vec::new(),
-            probe_steps: Vec::new(),
+            probe_slots: Vec::new(),
             last_decryptability_probe_step: BTreeMap::new(),
             quiescence_steps: Vec::new(),
             declared_assert_behaviors: Vec::new(),
@@ -506,7 +588,7 @@ impl StepTimeline {
                     sends += clients.len();
                     record(ScenarioStimulus::AppMessage);
                     record(ScenarioStimulus::BidirectionalDecryptabilityProbe);
-                    timeline.probe_steps.push(step_index);
+                    timeline.probe_slots.push((step_index, clients.clone()));
                     let client_set: BTreeSet<String> = clients.iter().cloned().collect();
                     if clients.len() >= 2 && client_set.len() == clients.len() {
                         timeline
@@ -703,87 +785,243 @@ impl StepTimeline {
             }
         }
         if let Some(trace) = expected_trace {
-            self.add_expected_trace_behaviors_after(trace, cutoff, &mut behaviors);
+            self.add_trace_behaviors_after(trace, cutoff, true, &mut behaviors);
         }
         behaviors
     }
 
-    fn add_expected_trace_behaviors_after(
+    fn trace_after(
         &self,
         trace: &ScenarioTrace,
         cutoff: usize,
-        behaviors: &mut BTreeSet<OracleBehavior>,
-    ) {
-        if trace.observations.len() == self.observation_slots.len()
+        require_full: bool,
+    ) -> Option<ScenarioTrace> {
+        let obs_len_ok = if require_full {
+            trace.observations.len() == self.observation_slots.len()
+        } else {
+            trace.observations.len() <= self.observation_slots.len()
+        };
+        let observations = if obs_len_ok
             && trace.observations.iter().zip(&self.observation_slots).all(
                 |(observation, (_, client, is_exact))| {
                     observation.client == *client
                         && observation.canonical_state.is_some() == *is_exact
                 },
-            )
-        {
-            let post_observations: Vec<_> = trace
+            ) {
+            trace
                 .observations
                 .iter()
                 .zip(&self.observation_slots)
                 .filter_map(|(observation, (step, _, _))| (*step > cutoff).then_some(observation))
-                .collect();
+                .cloned()
+                .collect()
+        } else {
+            return None;
+        };
 
-            let mut latest_by_client = BTreeMap::new();
-            let mut latest_exact_by_client = BTreeMap::new();
-            for observation in &post_observations {
-                latest_by_client.insert(observation.client.as_str(), *observation);
-                if observation.canonical_state.is_some() {
-                    latest_exact_by_client.insert(observation.client.as_str(), *observation);
-                }
-            }
-
-            if latest_by_client.len() >= 2 {
-                let mut iter = latest_by_client.values();
-                if let Some(first) = iter.next()
-                    && iter.all(|observation| {
-                        observation.epoch == first.epoch
-                            && observation.member_count == first.member_count
-                            && observation.group_name == first.group_name
-                            && observation.group_description == first.group_description
-                    })
-                {
-                    behaviors.insert(OracleBehavior::ClientConvergence);
-                }
-            }
-            if latest_exact_by_client.len() >= 2 {
-                let mut iter = latest_exact_by_client
-                    .values()
-                    .filter_map(|observation| observation.canonical_state.as_ref());
-                if let (Some(first), Some(second)) = (iter.next(), iter.next())
-                    && first == second
-                    && iter.all(|snapshot| snapshot == first)
-                {
-                    behaviors.insert(OracleBehavior::ClientConvergence);
-                    behaviors.insert(OracleBehavior::ExactStateEquivalence);
-                }
-            }
-            if !latest_exact_by_client.is_empty()
-                && latest_exact_by_client.values().all(|observation| {
-                    observation
-                        .pending_work
-                        .as_ref()
-                        .is_some_and(|pending| pending.is_empty())
-                })
-            {
-                behaviors.insert(OracleBehavior::NoPendingWorkObserved);
-            }
-        }
-
-        if trace.decryptability_probes.len() == self.probe_steps.len()
+        let probes_len_ok = if require_full {
+            trace.decryptability_probes.len() == self.probe_slots.len()
+        } else {
+            trace.decryptability_probes.len() <= self.probe_slots.len()
+        };
+        let decryptability_probes = if probes_len_ok
             && trace
                 .decryptability_probes
                 .iter()
-                .zip(&self.probe_steps)
-                .any(|(probe, &step)| step > cutoff && probe.succeeded())
+                .zip(&self.probe_slots)
+                .all(|(probe, (step, clients))| {
+                    probe.step_index == *step && probe.matches_clients(clients)
+                }) {
+            trace
+                .decryptability_probes
+                .iter()
+                .zip(&self.probe_slots)
+                .filter_map(|(probe, (step, _))| (*step > cutoff).then_some(probe))
+                .cloned()
+                .collect()
+        } else {
+            return None;
+        };
+
+        Some(ScenarioTrace {
+            name: trace.name.clone(),
+            pending_resolutions: Vec::new(),
+            errors: Vec::new(),
+            admin_policies: Vec::new(),
+            group_ciphersuites: Vec::new(),
+            decryptability_probes,
+            observations,
+        })
+    }
+
+    fn add_trace_behaviors_after(
+        &self,
+        trace: &ScenarioTrace,
+        cutoff: usize,
+        require_full: bool,
+        behaviors: &mut BTreeSet<OracleBehavior>,
+    ) {
+        let Some(post_trace) = self.trace_after(trace, cutoff, require_full) else {
+            return;
+        };
+
+        let mut latest_by_client = BTreeMap::new();
+        let mut latest_exact_by_client = BTreeMap::new();
+        for observation in &post_trace.observations {
+            latest_by_client.insert(observation.client.as_str(), observation);
+            if observation.canonical_state.is_some() {
+                latest_exact_by_client.insert(observation.client.as_str(), observation);
+            }
+        }
+
+        if latest_by_client.len() >= 2 {
+            let mut iter = latest_by_client.values();
+            if let Some(first) = iter.next()
+                && iter.all(|observation| {
+                    observation.epoch == first.epoch
+                        && observation.member_count == first.member_count
+                        && observation.group_name == first.group_name
+                        && observation.group_description == first.group_description
+                })
+            {
+                behaviors.insert(OracleBehavior::ClientConvergence);
+            }
+        }
+        if latest_exact_by_client.len() >= 2 {
+            let mut iter = latest_exact_by_client
+                .values()
+                .filter_map(|observation| observation.canonical_state.as_ref());
+            if let (Some(first), Some(second)) = (iter.next(), iter.next())
+                && first == second
+                && iter.all(|snapshot| snapshot == first)
+            {
+                behaviors.insert(OracleBehavior::ClientConvergence);
+                behaviors.insert(OracleBehavior::ExactStateEquivalence);
+            }
+        }
+        if !latest_exact_by_client.is_empty()
+            && latest_exact_by_client.values().all(|observation| {
+                observation
+                    .pending_work
+                    .as_ref()
+                    .is_some_and(|pending| pending.is_empty())
+            })
+        {
+            behaviors.insert(OracleBehavior::NoPendingWorkObserved);
+        }
+
+        if post_trace
+            .decryptability_probes
+            .iter()
+            .any(crate::BidirectionalDecryptabilityObservation::succeeded)
         {
             behaviors.insert(OracleBehavior::BidirectionalDecryptabilityObserved);
         }
+    }
+
+    fn declared_check_steps_for(
+        &self,
+        behavior: OracleBehavior,
+        expected_trace: Option<&ScenarioTrace>,
+        expected_outcomes: &[TraceExpectation],
+    ) -> Vec<usize> {
+        let mut steps: Vec<usize> = self
+            .declared_assert_behaviors
+            .iter()
+            .filter_map(|&(step, b)| (b == behavior).then_some(step))
+            .collect();
+        if behavior == OracleBehavior::QuiescenceState {
+            steps.extend(self.quiescence_steps.iter().copied());
+        }
+        for expectation in expected_outcomes {
+            match (behavior, expectation) {
+                (
+                    OracleBehavior::NoPendingWorkObserved,
+                    TraceExpectation::NoPendingWork { clients },
+                ) if !clients.is_empty() => {
+                    if let Some(min_step) = clients
+                        .iter()
+                        .map(|c| self.last_exact_observe_step_by_client.get(c).copied())
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|v| v.into_iter().min())
+                    {
+                        steps.push(min_step);
+                    }
+                }
+                (
+                    OracleBehavior::NoPendingWorkObserved,
+                    TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { client },
+                ) => {
+                    if let Some(&step) = self.last_exact_observe_step_by_client.get(client) {
+                        steps.push(step);
+                    }
+                }
+                (
+                    OracleBehavior::ClientConvergence,
+                    TraceExpectation::ClientsConverged { clients, .. },
+                ) if has_at_least_two_unique_clients(clients) => {
+                    if let Some(min_step) = clients
+                        .iter()
+                        .map(|c| {
+                            self.last_legacy_observe_step_by_client
+                                .get(c)
+                                .or_else(|| self.last_exact_observe_step_by_client.get(c))
+                                .copied()
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|v| v.into_iter().min())
+                    {
+                        steps.push(min_step);
+                    }
+                }
+                (
+                    OracleBehavior::ClientConvergence | OracleBehavior::ExactStateEquivalence,
+                    TraceExpectation::ClientsExactlyEquivalent { clients },
+                ) if has_at_least_two_unique_clients(clients) => {
+                    if let Some(min_step) = clients
+                        .iter()
+                        .map(|c| self.last_exact_observe_step_by_client.get(c).copied())
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|v| v.into_iter().min())
+                    {
+                        steps.push(min_step);
+                    }
+                }
+                (
+                    OracleBehavior::BidirectionalDecryptabilityObserved,
+                    TraceExpectation::ClientsBidirectionallyDecryptable { clients },
+                ) => {
+                    let client_set: BTreeSet<String> = clients.iter().cloned().collect();
+                    if clients.len() >= 2
+                        && client_set.len() == clients.len()
+                        && let Some(&step) = self.last_decryptability_probe_step.get(&client_set)
+                    {
+                        steps.push(step);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(trace) = expected_trace {
+            let trace_set = trace_behavior_set(trace, &behavior_evidence(trace));
+            if trace_set.contains(&behavior) {
+                match behavior {
+                    OracleBehavior::NoPendingWorkObserved
+                    | OracleBehavior::ExactStateEquivalence => {
+                        steps.extend(self.last_exact_observe_step_by_client.values().copied());
+                    }
+                    OracleBehavior::ClientConvergence => {
+                        steps.extend(self.last_legacy_observe_step_by_client.values().copied());
+                        steps.extend(self.last_exact_observe_step_by_client.values().copied());
+                    }
+                    OracleBehavior::BidirectionalDecryptabilityObserved => {
+                        steps.extend(self.probe_slots.iter().map(|(step, _)| *step));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        steps
     }
 
     fn latest_cutoff_with_step(
@@ -2534,5 +2772,113 @@ mod tests {
             "{report:#?}"
         );
         assert!(report.missing_observed_behaviors.is_empty(), "{report:#?}");
+    }
+
+    #[test]
+    fn pre_cutoff_observe_exact_does_not_mask_failed_post_advance_or_post_fault_asserts() {
+        let no_pending_assert = crate::ScenarioAssertionV2::Exactly {
+            predicate: crate::ScenarioPredicateV2::NoPendingWork {
+                clients: vec!["alice".into()],
+            },
+        };
+        let advance_spec = bare_spec(
+            "oracle/pre-advance-trace-does-not-mask-failed-assert",
+            &["alice"],
+            vec![
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into()],
+                },
+                ScenarioStep::AdvanceTime { delta_ms: 1_000 },
+                ScenarioStep::Assert {
+                    assertion: no_pending_assert.clone(),
+                },
+            ],
+        );
+        let mut pre_idle = observation("alice", 1, 1, "g");
+        pre_idle.canonical_state = Some(ConformanceCanonicalStateSnapshot::Live(Box::default()));
+        pre_idle.pending_work = Some(crate::PendingWorkObservation::default());
+
+        let failed_post_assert = crate::ScenarioAssertionObservationV2 {
+            step_index: 2,
+            assertion: no_pending_assert,
+            passed: false,
+            samples: 1,
+            elapsed_virtual_ms: 1_000,
+            wall_timeout_ms: None,
+            elapsed_wall_ms: None,
+            final_actual: serde_json::json!(false),
+        };
+        let advance_report = build_scenario_oracle_report(
+            &advance_spec,
+            None,
+            &[],
+            &trace(vec![pre_idle.clone()]),
+            &[failed_post_assert],
+            &[],
+        );
+        assert!(
+            advance_report.weak_oracle_warnings.is_empty(),
+            "{:#?}",
+            advance_report.weak_oracle_warnings
+        );
+        assert!(
+            advance_report
+                .missing_observed_behaviors
+                .contains(&OracleBehavior::NoPendingWorkObserved),
+            "pre-advance idle ObserveExact must not mask a failed post-advance NoPendingWork assert: {advance_report:#?}"
+        );
+
+        let public_state_assert = crate::ScenarioAssertionV2::Eventually {
+            predicate: crate::ScenarioPredicateV2::PublicGroupState {
+                clients: vec!["alice".into(), "bob".into()],
+                members: vec!["alice".into(), "bob".into()],
+                admins: vec!["alice".into()],
+                name: "g".into(),
+                description: String::new(),
+                minimum_epoch: 1,
+            },
+            max_iterations: 5,
+        };
+        let restart_spec = bare_spec(
+            "oracle/pre-restart-trace-does-not-mask-failed-assert",
+            &["alice", "bob"],
+            vec![
+                ScenarioStep::ObserveExact {
+                    clients: vec!["alice".into(), "bob".into()],
+                },
+                ScenarioStep::RestartClient {
+                    client: "alice".into(),
+                },
+                ScenarioStep::Assert {
+                    assertion: public_state_assert.clone(),
+                },
+            ],
+        );
+        let mut bob_idle = pre_idle.clone();
+        bob_idle.client = "bob".into();
+        let failed_restart_assert = crate::ScenarioAssertionObservationV2 {
+            step_index: 2,
+            assertion: public_state_assert,
+            passed: false,
+            samples: 1,
+            elapsed_virtual_ms: 0,
+            wall_timeout_ms: Some(1_000),
+            elapsed_wall_ms: Some(10),
+            final_actual: serde_json::json!(false),
+        };
+        let restart_report = build_scenario_oracle_report(
+            &restart_spec,
+            None,
+            &[],
+            &trace(vec![pre_idle, bob_idle]),
+            &[failed_restart_assert],
+            &[],
+        );
+        assert!(
+            restart_report
+                .missing_observed_behaviors
+                .contains(&OracleBehavior::ClientConvergence),
+            "pre-restart converged ObserveExact must not mask a failed post-restart PublicGroupState assert: {restart_report:#?}"
+        );
     }
 }
