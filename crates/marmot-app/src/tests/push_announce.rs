@@ -783,7 +783,7 @@ async fn only_a_published_announce_counts() {
 /// it: the join window closes, and the next announce owed is not held back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_announce_the_outbox_publishes_later_counts() {
-    let mut fx = Fixture::new().await;
+    let (mut fx, clock) = Fixture::with_settlement_quiescence_ms(0).await;
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
@@ -801,20 +801,19 @@ async fn an_announce_the_outbox_publishes_later_counts() {
     assert_eq!(gossip_state(&fx.bob, &group_hex).last_announced_at_ms, None);
 
     relay.allow_publishes();
-    let published = tokio::time::timeout(Duration::from_secs(12), async {
-        loop {
-            fx.bob.client.retry_group_convergence(&group).await.unwrap();
-            if gossip_state(&fx.bob, &group_hex)
-                .last_announced_at_ms
-                .is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut published = false;
+    for _ in 0..48 {
+        fx.bob.client.retry_group_convergence(&group).await.unwrap();
+        if gossip_state(&fx.bob, &group_hex)
+            .last_announced_at_ms
+            .is_some()
+        {
+            published = true;
+            break;
         }
-    })
-    .await;
-    assert!(published.is_ok(), "the outbox publishes it");
+        clock.advance_ms(250);
+    }
+    assert!(published, "the outbox publishes it");
     assert_eq!(gossip_state(&fx.bob, &group_hex).joining_since_ms, None);
     assert!(fx.bob.client.accepted_push_announces.is_empty());
     assert_eq!(sent_updates(&fx.bob, from).len(), 1, "and it is not resent");
@@ -833,7 +832,7 @@ async fn an_announce_the_outbox_publishes_later_counts() {
 /// settles it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_announce_the_outbox_drops_is_sent_again() {
-    let mut fx = Fixture::new().await;
+    let (mut fx, clock) = Fixture::with_settlement_quiescence_ms(0).await;
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
@@ -857,17 +856,16 @@ async fn an_announce_the_outbox_drops_is_sent_again() {
 
     relay.allow_publishes();
     relay.reject_next_publish();
-    let dropped = tokio::time::timeout(Duration::from_secs(12), async {
-        loop {
-            let _ = fx.alice.client.retry_group_convergence(&group).await;
-            if fx.alice.client.accepted_push_announces.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut dropped = false;
+    for _ in 0..48 {
+        let _ = fx.alice.client.retry_group_convergence(&group).await;
+        if fx.alice.client.accepted_push_announces.is_empty() {
+            dropped = true;
+            break;
         }
-    })
-    .await;
-    assert!(dropped.is_ok(), "the outbox drops it");
+        clock.advance_ms(250);
+    }
+    assert!(dropped, "the outbox drops it");
     let state = gossip_state(&fx.alice, &group_hex);
     assert_eq!(state.last_announced_at_ms, before.last_announced_at_ms);
     assert_eq!(state.announce_owed_at_ms, before.announce_owed_at_ms);

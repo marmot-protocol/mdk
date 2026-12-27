@@ -299,7 +299,9 @@ async fn a_rename_is_refused_with_nothing_sent() {
 /// id that record wrote, so a later fork is still judged by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_kept_for_a_retry_keeps_its_record() {
-    let (_dirs, relay, mut phone, laptop, group) = linked_clients().await;
+    let clock = ManualSessionClock::from_system_now();
+    let (devices, group) = linked_devices_with_clock(Some(clock.clone())).await;
+    let (_dirs, relay, mut phone, laptop) = devices.into_clients();
     let laptop_slot = own_slot(&laptop);
 
     relay.fail_publishes_as_unavailable();
@@ -316,18 +318,20 @@ async fn a_rename_kept_for_a_retry_keeps_its_record() {
 
     // The runtime retries the kept publish after its backoff.
     relay.allow_publishes();
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while label_of(&mut phone, &laptop_slot) != "Laptop" {
-            let effects = phone.runtime.advance_convergence(&group).await.unwrap();
-            phone
-                .observe_drained_session_events(&effects)
-                .await
-                .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let mut landed_rename = false;
+    for _ in 0..80 {
+        let effects = phone.runtime.advance_convergence(&group).await.unwrap();
+        phone
+            .observe_drained_session_events(&effects)
+            .await
+            .unwrap();
+        if label_of(&mut phone, &laptop_slot) == "Laptop" {
+            landed_rename = true;
+            break;
         }
-    })
-    .await
-    .expect("the kept publish lands");
+        clock.advance_ms(250);
+    }
+    assert!(landed_rename, "the kept publish lands");
     assert_eq!(label_of(&mut phone, &laptop_slot), "Laptop");
     let landed = rename_id_of(&mut phone, &laptop_slot).unwrap();
     assert_eq!(renames(&phone)[0].written, vec![landed]);
@@ -378,34 +382,41 @@ pub(super) async fn exchange(
     group: &GroupId,
     cursors: &mut (usize, usize),
 ) {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        loop {
-            let sent = published_count(relay);
-            for (device, cursor) in [
-                (&mut *phone, &mut cursors.0),
-                (&mut *laptop, &mut cursors.1),
-            ] {
-                deliver_new(device, relay, cursor).await;
-                let effects = device.runtime.advance_convergence(group).await.unwrap();
-                device
-                    .observe_drained_session_events(&effects)
-                    .await
-                    .unwrap();
-            }
-            if published_count(relay) == sent
-                && phone.runtime.device_group_takes_commit(group, &[]).unwrap()
-                && laptop
-                    .runtime
-                    .device_group_takes_commit(group, &[])
-                    .unwrap()
-            {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let clock = phone
+        .app
+        .inner
+        .test_session_clock
+        .clone()
+        .or_else(|| laptop.app.inner.test_session_clock.clone());
+    for _ in 0..400 {
+        let sent = published_count(relay);
+        for (device, cursor) in [
+            (&mut *phone, &mut cursors.0),
+            (&mut *laptop, &mut cursors.1),
+        ] {
+            deliver_new(device, relay, cursor).await;
+            let effects = device.runtime.advance_convergence(group).await.unwrap();
+            device
+                .observe_drained_session_events(&effects)
+                .await
+                .unwrap();
         }
-    })
-    .await
-    .expect("the device group settles");
+        if published_count(relay) == sent
+            && phone.runtime.device_group_takes_commit(group, &[]).unwrap()
+            && laptop
+                .runtime
+                .device_group_takes_commit(group, &[])
+                .unwrap()
+        {
+            return;
+        }
+        if let Some(clock) = &clock {
+            clock.advance_ms(50);
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("the device group settles");
 }
 
 /// The phone and the laptop both rename the laptop from the same epoch. The
