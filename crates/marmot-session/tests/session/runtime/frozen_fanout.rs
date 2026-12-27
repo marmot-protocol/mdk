@@ -3354,6 +3354,56 @@ async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout(
     );
 }
 
+/// A pass ends by deleting the stored fanout of a commit that is settled. When
+/// only that fails, the pass still says how the commit ended, and the first
+/// pass that can delete the fanout does so without sending the commit again.
+#[tokio::test]
+async fn a_pass_that_cannot_delete_a_settled_fanout_still_returns_its_result() {
+    let refusing = TransportEndpoint("wss://cleanup-refusing.example".into());
+    let accepting = TransportEndpoint("wss://cleanup-accepting.example".into());
+    for accepted in [false, true] {
+        let (name, relays) = if accepted {
+            ("cleanup-confirmed", vec![&refusing, &accepting])
+        } else {
+            ("cleanup-rolled-back", vec![&refusing])
+        };
+        let (fixture, alice) = FloorFixture::new(name, &relays).await;
+        let adapter = RecordingAdapter::default();
+        adapter.refuse_commits_as_too_large(vec![refusing.clone()]);
+        let mut runtime = fixture.runtime(alice, &adapter);
+        let connection = rusqlite::Connection::open(&fixture.alice_path).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &connection,
+            &raw_test_key(FLOOR_KEY),
+            storage_sqlite::SqlCipherHardening::cipher_only(),
+        )
+        .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_fanout_cleanup BEFORE DELETE ON cgka_outbound_fanout
+                 BEGIN SELECT RAISE(ABORT, 'injected fanout cleanup failure'); END;",
+            )
+            .unwrap();
+
+        let effects = runtime.send(fixture.rename()).await.unwrap();
+
+        if accepted {
+            assert_one_confirmation(&effects.pending);
+        } else {
+            assert_one_rollback(&effects.pending);
+        }
+        runtime.resume_outbound_fanouts().await.unwrap();
+        assert_eq!(runtime.session().outbound_fanouts().unwrap().len(), 1);
+
+        connection
+            .execute_batch("DROP TRIGGER fail_fanout_cleanup;")
+            .unwrap();
+        runtime.resume_outbound_fanouts().await.unwrap();
+        assert!(runtime.session().outbound_fanouts().unwrap().is_empty());
+        assert_eq!(adapter.commit_publishes().len(), usize::from(accepted));
+    }
+}
+
 /// `RetryableUnavailable` targets back off exponentially (`5s -> 10s -> 20s ->
 /// ... -> 1h`) instead of spinning every 5 seconds forever, while a restored
 /// connectivity wake still schedules an immediate retry.

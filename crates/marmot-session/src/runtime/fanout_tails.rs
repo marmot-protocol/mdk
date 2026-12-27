@@ -513,31 +513,43 @@ where
         {
             output.pending_convergence.push(group_id.clone());
         }
-        self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome)?;
+        self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome);
         Ok(output)
     }
 
     /// Retire a settled `OutboundFanout` (merging any commit refusal atomically)
     /// once its queued intent has retired, MLS is no longer pending, and—for
     /// application messages—final projection acknowledgement is not still owed.
+    ///
+    /// The publish has its result by now, and the caller must get it. So a
+    /// failure here is only logged: the fanout stays stored, and a later pass
+    /// retires it.
     pub(super) fn retire_outbound_fanout_if_settled(
         &mut self,
         fanout: &OutboundFanout,
         fanout_outcome: &OutboundFanoutOutcome,
-    ) -> AccountResult<()> {
+    ) {
         let refusal = commit_refusal_of(fanout);
         let intent_retired = self.retire_drained_queued_intent(fanout);
-        if intent_retired
+        let cleanup = if intent_retired
             && matches!(
                 fanout_retirement(fanout, fanout_outcome),
                 FanoutRetirement::Retire
-            )
-        {
+            ) {
             self.session
-                .retire_outbound_fanout(fanout, refusal.as_ref())?;
+                .retire_outbound_fanout(fanout, refusal.as_ref())
         } else if let Some(refusal) = refusal {
-            self.session.merge_commit_refusal(&refusal)?;
+            self.session.merge_commit_refusal(&refusal)
+        } else {
+            Ok(())
+        };
+        if cleanup.is_err() {
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "retire_outbound_fanout_if_settled",
+                error_kind = "outbound_fanout_cleanup",
+                "resolved publish could not clear its stored fanout; retrying on a later pass"
+            );
         }
-        Ok(())
     }
 }

@@ -8001,9 +8001,8 @@ where
                     });
                     record_failed_application_fanout(&fanout, reason, &mut output);
                 }
+                self.retire_outbound_fanout_if_settled(&fanout, &outcome);
                 output.fanout.push(outcome);
-                self.session
-                    .retire_outbound_fanout(&fanout, commit_refusal_of(&fanout).as_ref())?;
             }
         }
         self.publish_queue(&mut output, &mut queue, None).await?;
@@ -10250,7 +10249,7 @@ where
         }
         output.fanout.push(fanout_outcome.clone());
         if !fanout_retired_on_confirm {
-            self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome)?;
+            self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome);
         }
         Ok(status)
     }
