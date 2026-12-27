@@ -2,6 +2,22 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.25.0 - 2026-12-27
+
+### Breaking changes
+
+- Removed the `pq-ciphersuites-experimental` Cargo feature; OpenMLS `draft-ietf-mls-pq-ciphersuites` support is now enabled unconditionally while runtime ciphersuite selection continues via `EngineBuilder::supported_ciphersuites`.
+
+### Fixed
+
+- Reading pending invites, and finding Welcomes still to seal, no longer reads and decodes the account's chat messages, so the cost no longer grows with received history (`#4839`).
+- A group member can now apply a removal commit that arrived before the leave proposal it references. The engine retries the commit when the proposal arrives.
+- Undoing a commit that no relay accepted no longer reports an error once the commit is undone. A storage error in the work that follows, such as replaying the messages that had waited for the commit, was returned as if the rollback had failed. The caller could not repeat it, because the commit was gone, and the app never learned that its change had been undone (mdk#4936).
+- The engine now checks every commit it creates against the same rules the other members check it against, before publishing it. A commit they would refuse is refused with an error, instead of leaving this device alone on its own branch. If it is the automatic commit of a member's departure, the departure waits and other sends go on.
+- After concurrent commits, a client comparing the resulting branches in slices no longer re-reads and re-hashes all retained group state on every slice. In a 50-member race this cut the group's CPU time by about a quarter.
+- Setting something a group already has, such as making an admin an admin again, no longer sends a commit that every
+  member has to process. Nothing is published, and `wn` reports `published=0`.
+
 ## 0.24.0 - 2026-12-17
 
 ### Breaking changes

@@ -9,6 +9,68 @@ versioning through the workspace version in the root `Cargo.toml`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.25.0] - 2026-12-27
+
+### Breaking changes
+
+- `wn --json` no longer reports `command_failed` (#4936). `error.code` now names what went wrong, for example `user_blocked` or `external_signer_rejected`, and a refused device-group request has its reason as the code, such as `device_group_busy`. The messages and all other codes are unchanged. **A script that checks for `command_failed` has to check for the codes it means instead.**
+
+### Added
+
+- `wn relay-stats` now displays per-relay history recovery failure counters (`failures`, `cooldown_escalations`,
+  `unit_breaks`) under opaque device-local `relay#<index>` rows, and `wn relay-stats --json` includes them in
+  `recovery` (omitted when empty) (mdk#2257).
+- Extended `wn relays health` (`--json` and plain output) with per-row NIP-11 `capabilities` (concise human capability pills for size limit, PoW, restrictions, negentropy, and `terminal_safe_text`-sanitized `name`/`software`/`version`) and the three NIP-11 warning kinds (`relay_event_limit_too_small`, `inbox_relay_restricts_senders`, `relay_requires_high_pow`) (`#4637`).
+- Added `wn relays repair` (alias `wn relay repair`) with `--scope all|inbox|nip65` (default `all`), preview-only
+  default diff output displaying `proposal_id`, `--apply --proposal-id <id>` for consent-bound revalidation,
+  signing, and publication, `--json` structured output, and `stale_relay_repair_proposal` error mapping (`#4637`).
+- NIP-46 JSON errors distinguish `nip46_account_bound` and `nip46_client_key_in_use` from a full request queue (`nip46_busy`).
+- `wn relays health` (alias `wn relay health`) inspects an account's relay health (`inbox_list`,
+  `falls_back_to_defaults`, `highest_severity`, per-relay `rows`, and prioritized `warnings`) from held lists, dial
+  policy, and live `wnd` state without dialing. Pass `--check` to actively probe allowed inbox relays (returning
+  `relay_check_running` when a daemon check is already in flight) and `--json` for structured output.
+- `wn messages send --client-token <token>` sends a message at most once: repeating the command with the same token and
+  text, also after a crash or a restart, sends nothing new and answers for the same message. `wn messages send-status
+  <group-hex> <token>` reports what became of such a send.
+- `wn messages send --text-stdin` reads the message text from stdin, so a program can send text without putting it in
+  the command's arguments, where other users of the machine can read it.
+
+### Changed
+
+- `wn media upload` without `--server` now preserves group endpoint order for primary uploads and performs a bounded best-effort mirror of the ciphertext to a receiver-fetchable deployment media server (preferring one also in group endpoints, skipped when the primary is already in the deployment's receiver-fetchable `.bin` endpoint set), updating the `--server` help text and endpoint documentation to match (`#4626`).
+- `wn settings` and `wn reset` run before the app is built, so an unreadable saved network policy no longer blocks them. `wn reset --confirm` removes the network policy key before wiping local data, keeps the home directory and its runtime lock file, and refuses while `wnd` or another client is using the home. If the shared store is unreadable, the command still wipes the data and warns that a keyring entry may remain.
+- `wnd` refuses to start if it cannot install the saved network policy. It does not publish a socket or PID file in that case.
+- `wn daemon status` reports the resolved installation directory even when `wnd` was started with a relative `--home`.
+- `wn messages send` refuses text that holds a separate `--client-token` or `--client-token=<token>` argument, as it
+  does for `--reply-to`: a flag placed after the text would otherwise be sent as text.
+
+### Removed
+
+- `wn daemon status --json` and `wn relay-stats --json` no longer list the four `account_delivery_recovery_*` counters
+  under relay health. They always read zero.
+
+### Fixed
+
+- One account that cannot be opened no longer stops `wnd` from serving the others. Every command used to fail with "relay URL is required", for healthy accounts too. Now only commands for that account fail, and they say why.
+- `wn` finds the daemon of its home when `wnd` uses a socket of its own. Without `--socket`, `wn` used to look only at the default path, so every command ran beside that daemon on the same files, and `wn daemon stop` could not reach it.
+- A `wn` command no longer runs beside a daemon that it cannot reach, for example because the socket may not be opened, and `wn daemon start` starts none beside it. Both fail with `daemon_unavailable`. Without a daemon, commands run on their own, as before.
+- `wn groups management` no longer says that you can invite, manage members or disband while your invitation is unaccepted, your leave is pending or the group is unrecoverable. It now uses the same rules as the apps (#4936).
+- An account can log in again after `wn logout`. Logout left files behind that made every later login for that account fail, and a running `wnd` kept using the deleted database. The daemon now removes the account itself, so `wn logout --socket` works too. For an account that is already stuck, run `wn logout` once more and then log in.
+- `wn messages subscribe` no longer shows messages from people the account blocked, and shows no more history than
+  `--limit` asks for. `wnd` also sent up to 256 recent messages from its own memory, which skipped both rules.
+- `wn profile update` no longer undoes a newer profile change from another device or app that this device has seen when the relay still answers with an older profile. Its output shows the profile as it was published.
+- `wnd` subscriptions (`messages subscribe`, `message timeline subscribe`, `chats subscribe`, `groups subscribe-state`)
+  and `users search` no longer fail with "unknown account" in a home whose account is stored under a label instead of
+  its account id, as homes made by another host are.
+
+### Security
+
+- Plain CLI and daemon text rendering (`terminal_safe_text` / `terminal_safe_json_display`) now also strips the
+  unconditionally invisible Unicode `Default_Ignorable_Code_Point` nonspacing marks (`U+034F`, `U+17B4`–`U+17B5`)
+  as well as standalone or misplaced Mongolian free variation selectors (`U+180B`–`U+180D`, `U+180F`), while
+  preserving Mongolian selectors attached to a Mongolian letter, visible combining marks, and emoji/text variation
+  selectors (`#4475`).
+
 ## [0.24.0] - 2026-12-17
 
 ### Added
@@ -3472,7 +3534,8 @@ Initial release of the `dm` command-line app, the `dmd` background daemon, and t
 - Local installation docs for `cargo install --path crates/cli --locked --bins`.
 - Homebrew release checklist and namespaced tap packaging path for `marmot-protocol/tap/darkmatter`.
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/marmot-protocol/mdk/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/marmot-protocol/mdk/compare/v0.20.0...v0.24.0
 [0.20.0]: https://github.com/marmot-protocol/mdk/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/marmot-protocol/mdk/compare/v0.18.0...v0.19.0
