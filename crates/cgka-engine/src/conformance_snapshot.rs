@@ -648,9 +648,8 @@ fn capture_pending_work_snapshot_from<S: StorageProvider>(
             .filter(|auto| {
                 engine
                     .epoch_manager
-                    .group_for_pending(auto.pending)
-                    .as_ref()
-                    == Some(group_id)
+                    .publication(auto.pending)
+                    .is_some_and(|publication| &publication.group_id == group_id)
             })
             .count(),
         pending_auto_proposals: pending_auto_proposals_for_group(engine, group_id)?,
@@ -674,9 +673,9 @@ fn capture_pending_work_snapshot_from<S: StorageProvider>(
             .filter(|(queued_group_id, _)| queued_group_id == group_id)
             .count(),
         regenerated_pending_publishes: engine
-            .queued_intent_by_pending
-            .values()
-            .filter(|(queued_group_id, _)| queued_group_id == group_id)
+            .epoch_manager
+            .publications_of(group_id)
+            .filter(|publication| publication.queued_intent.is_some())
             .count(),
     })
 }

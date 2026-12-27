@@ -4,8 +4,8 @@
 //! It:
 //!
 //! - Owns the `epoch_states` map.
-//! - Issues `PendingStateRef`s and tracks the reverse `pending_ref → group_id`
-//!   index.
+//! - Issues `PendingStateRef`s and keeps one [`PendingPublication`] for each until
+//!   its publish outcome is known.
 //! - Wraps the legal transitions on [`EpochState`] so engine subsystems
 //!   can't construct non-`Stable` variants directly.
 //!
@@ -16,23 +16,36 @@
 
 use cgka_traits::engine_state::{EpochState, PendingStateRef, StagedCommitHandle};
 use cgka_traits::error::EngineError;
-use cgka_traits::types::{EpochId, GroupId};
+use cgka_traits::types::{EpochId, GroupId, MessageId};
 use marmot_forensics::AuditEventContext;
 use std::collections::HashMap;
 
-/// Per-pending sidecar so `confirm_publish` / `rollback_publish` can find
-/// the originating group AND the epoch to revert to on failure. Replaces
-/// the simpler `pending_to_group` map.
-#[derive(Debug)]
-struct PendingMeta {
-    group_id: GroupId,
+/// All the engine remembers in memory about one staged commit while its publish
+/// outcome is open. [`EpochManager::commit_pending`] installs it;
+/// `confirm_publish`, `rollback_publish` and `forget_group` remove it whole.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingPublication {
+    pub(crate) group_id: GroupId,
+    /// The epoch to revert to when the publish fails.
     prior_epoch: EpochId,
-    kind: PendingKind,
+    pub(crate) kind: PendingKind,
     /// Audit context of the operation that staged this commit, captured at
     /// `begin_pending`. Re-attached to the `epoch_confirmed` / `epoch_rolled_back`
     /// rows, which are emitted on a later publish-confirm call after the
     /// engine's ambient context has cleared.
-    audit_context: Option<AuditEventContext>,
+    pub(crate) audit_context: Option<AuditEventContext>,
+    /// Storage id of the commit, so that confirming it can mark its row
+    /// `Processed` and key its own-commit checkpoint. A legacy group creation has
+    /// none: it publishes no commit.
+    pub(crate) origin_commit: Option<MessageId>,
+    /// The queued intent the drain prepared the commit from. Confirming deletes
+    /// that intent in the transaction of the MLS merge; a failed publish leaves
+    /// it queued for the next drain.
+    pub(crate) queued_intent: Option<MessageId>,
+    /// The stable kind of the change a host asked for directly (mdk#2332). The
+    /// session names it on the commit's frozen fanout as it stages it, and the
+    /// rollback reads it from there, so a restart needs nothing from here.
+    pub(crate) host_change: Option<&'static str>,
 }
 
 /// Discriminator the engine uses when emitting the post-confirm event.
@@ -50,7 +63,7 @@ pub(crate) enum PendingKind {
 /// install infallibly once its durable staging transaction commits.
 #[must_use = "commit a prepared pending publish after its durable staging transaction succeeds"]
 pub(crate) struct PreparedPendingPublish {
-    meta: PendingMeta,
+    publication: PendingPublication,
     new_state: EpochState,
     pending_ref: PendingStateRef,
 }
@@ -61,7 +74,7 @@ impl PreparedPendingPublish {
     }
 
     pub(crate) fn group_id(&self) -> &GroupId {
-        &self.meta.group_id
+        &self.publication.group_id
     }
 
     pub(crate) fn new_epoch(&self) -> EpochId {
@@ -73,7 +86,7 @@ impl PreparedPendingPublish {
 pub(crate) struct EpochManager {
     states: HashMap<GroupId, EpochState>,
     pending_counter: u64,
-    pending: HashMap<PendingStateRef, PendingMeta>,
+    pending: HashMap<PendingStateRef, PendingPublication>,
     #[cfg(test)]
     fail_next_prepare_pending: bool,
 }
@@ -88,23 +101,44 @@ impl EpochManager {
         self.fail_next_prepare_pending = true;
     }
 
+    /// Install a publication and leave the group's epoch state alone, as when
+    /// convergence has moved that state on while the publish outcome is open.
+    #[cfg(test)]
+    pub(crate) fn insert_publication_for_test(&mut self, group_id: &GroupId) -> PendingStateRef {
+        let state = self.states.get(group_id).cloned().expect("known group");
+        let prepared = self
+            .prepare_pending(
+                group_id.clone(),
+                state.epoch(),
+                EpochId(state.epoch().0 + 1),
+                PendingKind::GroupEvolution,
+                None,
+            )
+            .expect("group is Stable");
+        let pending = prepared.pending_ref();
+        self.commit_pending(prepared, None);
+        self.states.insert(group_id.clone(), state);
+        pending
+    }
+
     pub(crate) fn pending_refs_for_group(&self, group_id: &GroupId) -> Vec<PendingStateRef> {
         self.pending
             .iter()
-            .filter(|(_, meta)| &meta.group_id == group_id)
+            .filter(|(_, publication)| &publication.group_id == group_id)
             .map(|(reference, _)| *reference)
             .collect()
     }
 
     /// Drop both halves of a group's epoch bookkeeping: its `EpochState` entry
-    /// and the pending metas that index into it. Used by `forget_group_local`
+    /// and its pending publications. Used by `forget_group_local`
     /// (the group's rows are gone) and by the hydration-failure compensation
     /// (`Engine::discard_hydration_side_effects`), whose refs can no longer
     /// resolve. Prefer [`Self::clear_group_state`] where the pending lifecycle
     /// must survive the retraction.
     pub(crate) fn forget_group(&mut self, group_id: &GroupId) {
         self.states.remove(group_id);
-        self.pending.retain(|_, meta| &meta.group_id != group_id);
+        self.pending
+            .retain(|_, publication| &publication.group_id != group_id);
     }
 
     // ── Read-only queries ──────────────────────────────────────────────────
@@ -134,7 +168,7 @@ impl EpochManager {
     /// quarantined group must have no epoch entry — `live_group_ids` filters on
     /// entry presence (over and above the durable terminal markers), and every
     /// convergence/ingest gate treats "no state" as "not live" — and no pending
-    /// meta either, because a ref a partial hydration handed out can never
+    /// publication either, because a ref a partial hydration handed out can never
     /// resolve once the entry it indexes is gone. Durable halt markers are
     /// unaffected: `sync_unrecoverable_halt_from_storage` re-syncs them on
     /// demand.
@@ -237,7 +271,6 @@ impl EpochManager {
         group_id: GroupId,
         pre_commit_epoch: EpochId,
         new_epoch: EpochId,
-        pending: StagedCommitHandle,
         kind: PendingKind,
         audit_context: Option<AuditEventContext>,
     ) -> Result<PreparedPendingPublish, EngineError> {
@@ -253,13 +286,16 @@ impl EpochManager {
             ));
         }
         let pending_ref = self.next_pending_ref()?;
-        let meta = PendingMeta {
+        let publication = PendingPublication {
             group_id,
             prior_epoch: pre_commit_epoch,
             kind,
             audit_context,
+            origin_commit: None,
+            queued_intent: None,
+            host_change: None,
         };
-        let prepared = self.prepare_pending_with_ref(meta, new_epoch, pending, pending_ref)?;
+        let prepared = self.prepare_pending_with_ref(publication, new_epoch, pending_ref)?;
         self.pending_counter = pending_ref.as_u64();
         Ok(prepared)
     }
@@ -268,36 +304,45 @@ impl EpochManager {
     /// `pending_ref` without mutating any manager state.
     fn prepare_pending_with_ref(
         &self,
-        meta: PendingMeta,
+        publication: PendingPublication,
         new_epoch: EpochId,
-        pending: StagedCommitHandle,
         pending_ref: PendingStateRef,
     ) -> Result<PreparedPendingPublish, EngineError> {
         let prev = self
             .states
-            .get(&meta.group_id)
+            .get(&publication.group_id)
             .cloned()
-            .unwrap_or_else(|| EpochState::stable(meta.prior_epoch));
-        let new_state = prev.begin_pending(new_epoch, pending, pending_ref)?;
+            .unwrap_or_else(|| EpochState::stable(publication.prior_epoch));
+        let staged = StagedCommitHandle::from_bytes(publication.group_id.as_slice().to_vec());
+        let new_state = prev.begin_pending(new_epoch, staged, pending_ref)?;
         Ok(PreparedPendingPublish {
-            meta,
+            publication,
             new_state,
             pending_ref,
         })
     }
 
     /// Infallibly install a transition previously validated by
-    /// [`Self::prepare_pending`].
-    pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingPublish) {
+    /// [`Self::prepare_pending`], for the commit stored as `origin_commit`.
+    pub(crate) fn commit_pending(
+        &mut self,
+        prepared: PreparedPendingPublish,
+        origin_commit: Option<MessageId>,
+    ) {
         debug_assert!(
             self.states
                 .get(prepared.group_id())
                 .is_none_or(EpochState::is_stable),
             "group epoch state changed between prepare_pending and commit_pending"
         );
-        self.states
-            .insert(prepared.meta.group_id.clone(), prepared.new_state);
-        self.pending.insert(prepared.pending_ref, prepared.meta);
+        let PreparedPendingPublish {
+            mut publication,
+            new_state,
+            pending_ref,
+        } = prepared;
+        publication.origin_commit = origin_commit;
+        self.states.insert(publication.group_id.clone(), new_state);
+        self.pending.insert(pending_ref, publication);
     }
 
     /// Recreate a pending-publish slot from its durable frozen fanout after a
@@ -308,44 +353,86 @@ impl EpochManager {
         group_id: GroupId,
         pre_commit_epoch: EpochId,
         new_epoch: EpochId,
-        pending: StagedCommitHandle,
         pending_ref: PendingStateRef,
         kind: PendingKind,
+        origin_commit: Option<MessageId>,
     ) -> Result<(), EngineError> {
         self.reserve_pending_ref(pending_ref);
-        let meta = PendingMeta {
+        let publication = PendingPublication {
             group_id,
             prior_epoch: pre_commit_epoch,
             kind,
             audit_context: None,
+            origin_commit: None,
+            queued_intent: None,
+            host_change: None,
         };
-        let prepared = self.prepare_pending_with_ref(meta, new_epoch, pending, pending_ref)?;
-        self.commit_pending(prepared);
+        let prepared = self.prepare_pending_with_ref(publication, new_epoch, pending_ref)?;
+        self.commit_pending(prepared, origin_commit);
         Ok(())
     }
 
-    /// Peek at which group a pending publish belongs to without consuming
-    /// the entry. Used by `do_confirm_published` / `do_publish_failed` so
-    /// the engine can load the MLS group BEFORE we burn the state-machine
-    /// slot — keeps the failure mode "load failed → state untouched."
-    pub(crate) fn group_for_pending(&self, pending: PendingStateRef) -> Option<GroupId> {
-        self.pending.get(&pending).map(|m| m.group_id.clone())
+    /// The commit waiting under `pending`, while its publish outcome is open.
+    /// Reading it consumes nothing: confirm and rollback do their fallible work
+    /// first, so a failure there leaves the publication as it was for a retry.
+    pub(crate) fn publication(&self, pending: PendingStateRef) -> Option<&PendingPublication> {
+        self.pending.get(&pending)
     }
 
-    /// Peek at the per-pending kind tag (Create vs. Evolution).
-    pub(crate) fn kind_for_pending(&self, pending: PendingStateRef) -> Option<PendingKind> {
-        self.pending.get(&pending).map(|m| m.kind)
-    }
-
-    /// Peek at the audit context captured when this pending was staged, so the
-    /// post-confirm/rollback rows can carry the originating `human_action`.
-    pub(crate) fn audit_context_for_pending(
+    pub(crate) fn publications_of(
         &self,
-        pending: PendingStateRef,
-    ) -> Option<AuditEventContext> {
+        group_id: &GroupId,
+    ) -> impl Iterator<Item = &PendingPublication> {
         self.pending
-            .get(&pending)
-            .and_then(|m| m.audit_context.clone())
+            .values()
+            .filter(move |publication| &publication.group_id == group_id)
+    }
+
+    /// The drain prepared `pending` from the queued intent `intent_id`.
+    pub(crate) fn link_queued_intent(&mut self, pending: PendingStateRef, intent_id: MessageId) {
+        if let Some(publication) = self.pending.get_mut(&pending) {
+            publication.queued_intent = Some(intent_id);
+        }
+    }
+
+    /// A host asked directly for the change of kind `intent_kind` that `pending` carries.
+    pub(crate) fn link_host_change(&mut self, pending: PendingStateRef, intent_kind: &'static str) {
+        if let Some(publication) = self.pending.get_mut(&pending) {
+            publication.host_change = Some(intent_kind);
+        }
+    }
+
+    /// The queued intent `intent_id` was settled, or is the drain's again: no
+    /// pending commit stands for it any more.
+    pub(crate) fn unlink_queued_intent(&mut self, intent_id: &MessageId) {
+        for publication in self.pending.values_mut() {
+            publication
+                .queued_intent
+                .take_if(|queued| queued == intent_id);
+        }
+    }
+
+    /// The group's queued intents are gone, whatever becomes of its pending commit.
+    pub(crate) fn unlink_queued_intents_of(&mut self, group_id: &GroupId) {
+        for publication in self.publications_of_mut(group_id) {
+            publication.queued_intent = None;
+        }
+    }
+
+    /// No host waits for the group's pending commit any more.
+    pub(crate) fn unlink_host_changes_of(&mut self, group_id: &GroupId) {
+        for publication in self.publications_of_mut(group_id) {
+            publication.host_change = None;
+        }
+    }
+
+    fn publications_of_mut(
+        &mut self,
+        group_id: &GroupId,
+    ) -> impl Iterator<Item = &mut PendingPublication> {
+        self.pending
+            .values_mut()
+            .filter(move |publication| &publication.group_id == group_id)
     }
 
     /// `PendingPublish → Merging → Stable{new_epoch}` in one step. Caller
@@ -397,12 +484,12 @@ impl EpochManager {
         let std::collections::hash_map::Entry::Occupied(slot) = self.pending.entry(pending) else {
             return Err(EngineError::UnknownPending);
         };
-        let meta = slot.get();
+        let publication = slot.get();
         let state = self
             .states
-            .get_mut(&meta.group_id)
-            .ok_or_else(|| EngineError::UnknownGroup(meta.group_id.clone()))?;
-        *state = transition(state.clone(), meta.prior_epoch)?;
+            .get_mut(&publication.group_id)
+            .ok_or_else(|| EngineError::UnknownGroup(publication.group_id.clone()))?;
+        *state = transition(state.clone(), publication.prior_epoch)?;
         Ok((slot.remove().group_id, state.epoch()))
     }
 
@@ -559,10 +646,6 @@ mod tests {
         GroupId::new(vec![0xAB; 4])
     }
 
-    fn handle() -> StagedCommitHandle {
-        StagedCommitHandle::from_bytes(vec![0xCD; 4])
-    }
-
     fn prepare(
         manager: &mut EpochManager,
         epoch: u64,
@@ -571,7 +654,6 @@ mod tests {
             gid(),
             EpochId(epoch),
             EpochId(epoch + 1),
-            handle(),
             PendingKind::GroupEvolution,
             None,
         )
@@ -581,7 +663,7 @@ mod tests {
         manager.set_stable(gid(), EpochId(epoch));
         let prepared = prepare(manager, epoch).expect("prepare_pending from Stable succeeds");
         let pending = prepared.pending_ref();
-        manager.commit_pending(prepared);
+        manager.commit_pending(prepared, None);
         pending
     }
 
@@ -604,14 +686,16 @@ mod tests {
                 gid(),
                 EpochId(0),
                 EpochId(1),
-                handle(),
                 PendingStateRef::new(u64::MAX),
                 PendingKind::GroupEvolution,
+                None,
             )
             .unwrap();
         assert_eq!(
-            manager.group_for_pending(PendingStateRef::new(u64::MAX)),
-            Some(gid())
+            manager
+                .publication(PendingStateRef::new(u64::MAX))
+                .map(|publication| &publication.group_id),
+            Some(&gid())
         );
     }
 
@@ -630,7 +714,7 @@ mod tests {
         assert_eq!(prior, EpochId(7));
         assert_eq!(em.state(&group_id).map(|s| s.name()), Some("Stable"));
         assert_eq!(em.epoch(&group_id), Some(EpochId(7)));
-        assert!(em.group_for_pending(pending_ref).is_none());
+        assert!(em.publication(pending_ref).is_none());
     }
 
     /// mdk#971: `set_stable` must not silently clear Unrecoverable.
@@ -733,14 +817,18 @@ mod tests {
         let pending_ref = prepared.pending_ref();
         // Before commit_pending, EpochManager still shows Stable and no pending slot.
         assert_eq!(em.state(&group_id).map(|s| s.name()), Some("Stable"));
-        assert!(em.group_for_pending(pending_ref).is_none());
+        assert!(em.publication(pending_ref).is_none());
 
-        em.commit_pending(prepared);
+        em.commit_pending(prepared, None);
         assert_eq!(
             em.state(&group_id).map(|s| s.name()),
             Some("PendingPublish")
         );
         assert_eq!(em.epoch(&group_id), Some(EpochId(6)));
-        assert_eq!(em.group_for_pending(pending_ref), Some(group_id));
+        assert_eq!(
+            em.publication(pending_ref)
+                .map(|publication| &publication.group_id),
+            Some(&group_id)
+        );
     }
 }

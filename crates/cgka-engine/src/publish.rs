@@ -29,12 +29,12 @@
 
 use crate::capability_manager::required_capabilities_from_group;
 use crate::engine::Engine;
-use crate::epoch_manager::PreparedPendingPublish;
+use crate::epoch_manager::{PendingPublication, PreparedPendingPublish};
 use crate::provider::EngineOpenMlsProvider;
 use crate::queued_intent_refusal::QueuedIntentRetirement;
 use cgka_traits::OutboundFanout;
 use cgka_traits::engine::GroupEvent;
-use cgka_traits::engine_state::{EpochState, PendingStateRef, StagedCommitHandle};
+use cgka_traits::engine_state::{EpochState, PendingStateRef};
 use cgka_traits::error::EngineError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::message::{MessageState, StoredMessagePayload, UnsealedWelcomeOrigin};
@@ -106,7 +106,6 @@ impl<S: StorageProvider> Engine<S> {
             group_id.clone(),
             source_epoch,
             EpochId(source_epoch.0.saturating_add(1)),
-            StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
             kind,
             self.current_audit_context.clone(),
         )
@@ -201,29 +200,24 @@ impl<S: StorageProvider> Engine<S> {
                 Ok(confirmed)
             })
             .transpose()?;
-        // Look up which group this pending belongs to without consuming the
-        // entry — we need the MlsGroup load to succeed before we burn the
-        // state-machine slot.
-        let group_id = self
+        // Read the bookkeeping a successful confirm needs BEFORE any mutation
+        // and without consuming the entry: the MlsGroup load and the durable
+        // transaction below have to succeed before the in-memory state-machine
+        // transition burns the slot. `audit_context` is the originating
+        // operation's; the engine's ambient context has cleared by now (this is
+        // a later publish-confirm call), so it is re-attached explicitly.
+        let PendingPublication {
+            group_id,
+            kind,
+            audit_context,
+            origin_commit: origin_commit_id,
+            queued_intent,
+            ..
+        } = self
             .epoch_manager
-            .group_for_pending(pending)
-            .ok_or(EngineError::UnknownPending)?;
-
-        // Read the bookkeeping a successful confirm needs BEFORE any mutation,
-        // so the durable transaction below can do every storage write while the
-        // in-memory state-machine transition stays strictly afterwards. `kind`
-        // and `audit_context` are reads; `origin_commit_id` is a non-consuming
-        // peek (promotion happens post-commit).
-        let kind = self
-            .epoch_manager
-            .kind_for_pending(pending)
-            .ok_or(EngineError::UnknownPending)?;
-        // The originating operation's context, captured at `begin_pending`. The
-        // engine's ambient context has cleared by now (this is a later
-        // publish-confirm call), so re-attach it explicitly.
-        let audit_context = self.epoch_manager.audit_context_for_pending(pending);
-        let origin_commit_id = self.peek_pending_origin_commit(pending);
-        let queued_intent = self.queued_intent_by_pending.get(&pending).cloned();
+            .publication(pending)
+            .ok_or(EngineError::UnknownPending)?
+            .clone();
 
         let mut mls_group = self.load_mls_group(&group_id)?;
         let has_pending_commit = mls_group.pending_commit().is_some();
@@ -528,7 +522,7 @@ impl<S: StorageProvider> Engine<S> {
                         maintenance.put_group_evolution(&evolution)?;
                     }
                 }
-                if let Some((_, intent_id)) = queued_intent.as_ref() {
+                if let Some(intent_id) = queued_intent.as_ref() {
                     storage.delete_queued_outbound_intent(intent_id)?;
                 }
                 if let Some(fanout) = confirmed_fanout.as_ref() {
@@ -581,8 +575,6 @@ impl<S: StorageProvider> Engine<S> {
         if let (Some(fanout), Some(confirmed)) = (fanout.take(), confirmed_fanout) {
             *fanout = confirmed;
         }
-        self.queued_intent_by_pending.remove(&pending);
-        self.host_change_by_pending.remove(&pending);
         if has_pending_commit {
             // A proposal-arrival signal only resets scheduling for its source
             // epoch. Confirming any commit crosses that boundary, so no
@@ -614,9 +606,7 @@ impl<S: StorageProvider> Engine<S> {
         // rows the upcoming `GroupStateChanged` events synthesize, so they can be
         // invalidated by origin commit if this commit later loses a fork. The
         // `Processed` state write already landed in the durable transaction
-        // above; here we only consume the in-memory pending entry and emit the
-        // audit line.
-        let origin_commit_id = self.take_pending_origin_commit(pending);
+        // above; here we only emit the audit line.
         if let Some(message_id) = origin_commit_id.as_ref() {
             self.audit_with_context(
                 Some(&group_id),
@@ -711,16 +701,18 @@ impl<S: StorageProvider> Engine<S> {
         retired: Option<(&QueuedOutboundIntent, QueuedIntentRetirement<'_>)>,
         direct: Option<DirectChangeRollback>,
     ) -> Result<(), EngineError> {
-        let origin_commit_id = self.peek_pending_origin_commit(pending);
-
-        let group_id = self
+        let PendingPublication {
+            group_id,
+            kind,
+            audit_context,
+            origin_commit: origin_commit_id,
+            queued_intent,
+            ..
+        } = self
             .epoch_manager
-            .group_for_pending(pending)
-            .ok_or(EngineError::UnknownPending)?;
-        let kind = self
-            .epoch_manager
-            .kind_for_pending(pending)
-            .ok_or(EngineError::UnknownPending)?;
+            .publication(pending)
+            .ok_or(EngineError::UnknownPending)?
+            .clone();
 
         let mut mls_group = self.load_mls_group(&group_id)?;
 
@@ -893,7 +885,6 @@ impl<S: StorageProvider> Engine<S> {
             self.announce_change_not_delivered(record);
         }
         let pending_epoch_pre = EpochId(mls_group.epoch().as_u64());
-        let audit_context = self.epoch_manager.audit_context_for_pending(pending);
         let (group_id, prior_epoch) = self.epoch_manager.rollback_publish(pending)?;
         self.invalidate_deferred_peel_candidate_cache(&group_id);
         self.audit_with_context(
@@ -931,12 +922,10 @@ impl<S: StorageProvider> Engine<S> {
                 self.reevaluate_deferred_reinit_welcomes(&group_id);
             }
         }
-        if let Some((queued_group_id, _)) = self.queued_intent_by_pending.remove(&pending) {
-            self.schedule_pending_convergence_group(&queued_group_id);
+        if queued_intent.is_some() {
+            self.schedule_pending_convergence_group(&group_id);
         }
-        self.host_change_by_pending.remove(&pending);
         self.schedule_drain_for_retained_outbound_intents(&group_id);
-        self.take_pending_origin_commit(pending);
         self.insert_self_remove_auto_commit_schedules(&group_id, &waiting_leaves, prior_epoch);
         self.replay_buffered_messages(&group_id);
         Ok(())

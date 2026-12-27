@@ -25,7 +25,7 @@ use cgka_traits::engine::{
     GroupHydrationQuarantineReason, GroupStateChange, KeyPackage, SealedWelcome, SendIntent,
     SendResult,
 };
-use cgka_traits::engine_state::{PendingStateRef, StagedCommitHandle};
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{Group, Member, ProtocolProfile};
 use cgka_traits::group_context::GroupContext;
@@ -423,12 +423,6 @@ pub struct Engine<S: StorageProvider> {
     pub(crate) epoch_manager: crate::epoch_manager::EpochManager,
     pub(crate) mls_group_cache: crate::mls_group_cache::MlsGroupCache,
 
-    /// Storage-layer identity of the origin commit behind each in-flight
-    /// pending publish, so `do_confirm_published` can mark the sent commit
-    /// row `Processed` (and key its own-commit checkpoint) and
-    /// `do_publish_failed` can drop the entry again.
-    pub(crate) pending_origin_commits: HashMap<PendingStateRef, MessageId>,
-
     pub(crate) events_buf: VecDeque<GroupEvent>,
     pub(crate) authority_recovery_cursor: Option<MessageId>,
     pub(crate) authority_recovery_attempts: HashMap<MessageId, [u8; 32]>,
@@ -496,18 +490,6 @@ pub struct Engine<S: StorageProvider> {
     /// intent present here is in flight: the drain must not regenerate it a
     /// second time until the host confirms or retries it (mdk#1472).
     pub(crate) queued_intent_by_message: HashMap<MessageId, (GroupId, MessageId)>,
-
-    /// Queued group evolutions stay associated with their pending publish so
-    /// confirm can delete the durable intent in the same transaction as the
-    /// MLS merge. Publish failure drops only this in-memory association and
-    /// leaves the intent queued for retry.
-    pub(crate) queued_intent_by_pending: HashMap<PendingStateRef, (GroupId, MessageId)>,
-
-    /// Pending commits a host asked for directly, by the intent's stable kind
-    /// (mdk#2332), until each resolves. The session names the kind on the
-    /// commit's frozen fanout as it stages it, and the rollback reads it from
-    /// there, so a restart needs nothing from this map.
-    pub(crate) host_change_by_pending: HashMap<PendingStateRef, (GroupId, &'static str)>,
 
     pub(crate) convergence_policy: crate::canonicalization::CanonicalizationPolicy,
     /// Test-only selection experiment switch. It is always true in production;
@@ -1110,7 +1092,6 @@ impl<S: StorageProvider> EngineBuilder<S> {
             entropy: self.entropy,
             epoch_manager,
             mls_group_cache: crate::mls_group_cache::MlsGroupCache::default(),
-            pending_origin_commits: HashMap::new(),
             events_buf: pending_application_events.into(),
             authority_recovery_cursor: None,
             authority_recovery_attempts: HashMap::new(),
@@ -1128,8 +1109,6 @@ impl<S: StorageProvider> EngineBuilder<S> {
             pending_convergence_groups: HashSet::new(),
             pending_confirmation_replays: HashSet::new(),
             queued_intent_by_message: HashMap::new(),
-            queued_intent_by_pending: HashMap::new(),
-            host_change_by_pending: HashMap::new(),
             // Keep the in-memory app-message window aligned with MLS
             // `max_past_epochs` from construction so the two knobs cannot drift
             // before the first `set_convergence_policy` call.
@@ -2237,8 +2216,10 @@ impl<S: StorageProvider> Engine<S> {
     pub fn pending_group_id(&self, pending: PendingStateRef) -> Result<GroupId, EngineError> {
         let group_id = self
             .epoch_manager
-            .group_for_pending(pending)
-            .ok_or(EngineError::UnknownPending)?;
+            .publication(pending)
+            .ok_or(EngineError::UnknownPending)?
+            .group_id
+            .clone();
         self.ensure_group_live(&group_id)?;
         Ok(group_id)
     }
@@ -2249,7 +2230,9 @@ impl<S: StorageProvider> Engine<S> {
         pending: PendingStateRef,
     ) -> Result<MessageId, EngineError> {
         self.pending_group_id(pending)?;
-        self.peek_pending_origin_commit(pending)
+        self.epoch_manager
+            .publication(pending)
+            .and_then(|publication| publication.origin_commit.clone())
             .ok_or(EngineError::UnknownPending)
     }
 
@@ -2259,7 +2242,8 @@ impl<S: StorageProvider> Engine<S> {
         pending: PendingStateRef,
     ) -> Result<cgka_traits::FanoutPendingKind, EngineError> {
         self.pending_group_id(pending)?;
-        match self.epoch_manager.kind_for_pending(pending) {
+        let publication = self.epoch_manager.publication(pending);
+        match publication.map(|publication| publication.kind) {
             Some(crate::epoch_manager::PendingKind::CreateGroup) => {
                 Ok(cgka_traits::FanoutPendingKind::CreateGroup)
             }
@@ -2345,9 +2329,10 @@ impl<S: StorageProvider> Engine<S> {
     /// hydration restores it from there, so the intent is retired with the
     /// commit's resolution after a restart too.
     pub fn drained_queued_intent_id(&self, pending: PendingStateRef) -> Option<MessageId> {
-        self.queued_intent_by_pending
-            .get(&pending)
-            .map(|(_, intent_id)| intent_id.clone())
+        self.epoch_manager
+            .publication(pending)?
+            .queued_intent
+            .clone()
     }
 
     /// The queued intent the drain prepared `pending` from, while it is
@@ -2356,12 +2341,15 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         pending: PendingStateRef,
     ) -> Result<Option<cgka_traits::storage::QueuedOutboundIntent>, EngineError> {
-        let Some((group_id, intent_id)) = self.queued_intent_by_pending.get(&pending) else {
+        let Some(publication) = self.epoch_manager.publication(pending) else {
+            return Ok(None);
+        };
+        let Some(intent_id) = &publication.queued_intent else {
             return Ok(None);
         };
         Ok(self
             .storage
-            .list_queued_outbound_intents(group_id)?
+            .list_queued_outbound_intents(&publication.group_id)?
             .into_iter()
             .find(|record| record.id == *intent_id))
     }
@@ -2373,12 +2361,11 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         pending: PendingStateRef,
         to: &'static str,
-    ) -> Result<(GroupId, cgka_traits::storage::QueuedOutboundIntent), EngineError> {
-        let Some(pending_kind) = self.epoch_manager.kind_for_pending(pending) else {
+    ) -> Result<cgka_traits::storage::QueuedOutboundIntent, EngineError> {
+        let Some(publication) = self.epoch_manager.publication(pending) else {
             return Err(EngineError::UnknownPending);
         };
-        let Some((group_id, intent_id)) = self.queued_intent_by_pending.get(&pending).cloned()
-        else {
+        let Some(intent_id) = &publication.queued_intent else {
             return Err(EngineError::InvalidTransition(
                 cgka_traits::InvalidTransition {
                     from: "PendingPublish",
@@ -2387,7 +2374,7 @@ impl<S: StorageProvider> Engine<S> {
                 },
             ));
         };
-        if pending_kind != crate::epoch_manager::PendingKind::GroupEvolution {
+        if publication.kind != crate::epoch_manager::PendingKind::GroupEvolution {
             return Err(EngineError::InvalidTransition(
                 cgka_traits::InvalidTransition {
                     from: "PendingPublish",
@@ -2396,14 +2383,12 @@ impl<S: StorageProvider> Engine<S> {
                 },
             ));
         }
-        let origin_commit_id = self.peek_pending_origin_commit(pending);
-        let fanouts = self.storage.list_outbound_fanouts_for_group(&group_id)?;
+        let group_id = &publication.group_id;
+        let fanouts = self.storage.list_outbound_fanouts_for_group(group_id)?;
         let has_matching_fanout = fanouts.iter().any(|fanout| {
             fanout.pending_ref() == Some(pending)
-                || fanout.queued_intent_id() == Some(&intent_id)
-                || origin_commit_id
-                    .as_ref()
-                    .is_some_and(|commit_id| fanout.message_id() == commit_id)
+                || fanout.queued_intent_id() == Some(intent_id)
+                || publication.origin_commit.as_ref() == Some(fanout.message_id())
         });
         if has_matching_fanout {
             return Err(EngineError::InvalidTransition(
@@ -2416,9 +2401,9 @@ impl<S: StorageProvider> Engine<S> {
         }
         let record = self
             .storage
-            .list_queued_outbound_intents(&group_id)?
+            .list_queued_outbound_intents(group_id)?
             .into_iter()
-            .find(|record| record.id == intent_id)
+            .find(|record| record.id == *intent_id)
             .ok_or(EngineError::InvalidTransition(
                 cgka_traits::InvalidTransition {
                     from: "PendingPublish",
@@ -2438,7 +2423,7 @@ impl<S: StorageProvider> Engine<S> {
                 },
             ));
         }
-        Ok((group_id, record))
+        Ok(record)
     }
 
     /// Roll back an unstaged `pending` commit drained from
@@ -2455,7 +2440,7 @@ impl<S: StorageProvider> Engine<S> {
         pending: PendingStateRef,
         ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
     ) -> Result<SendResult, EngineError> {
-        let (group_id, record) = self.validate_unstaged_drained_ratchet_tree_intent(
+        let record = self.validate_unstaged_drained_ratchet_tree_intent(
             pending,
             "restage_drained_queued_intent",
         )?;
@@ -2471,8 +2456,8 @@ impl<S: StorageProvider> Engine<S> {
             ..
         } = &result
         {
-            self.queued_intent_by_pending
-                .insert(*new_pending, (group_id, intent_id));
+            self.epoch_manager
+                .link_queued_intent(*new_pending, intent_id);
         }
         Ok(result)
     }
@@ -2486,7 +2471,7 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         pending: PendingStateRef,
     ) -> Result<(), EngineError> {
-        let (_group_id, record) = self.validate_unstaged_drained_ratchet_tree_intent(
+        let record = self.validate_unstaged_drained_ratchet_tree_intent(
             pending,
             "publish_failed_ratchet_tree_upload_refused",
         )?;
@@ -2927,11 +2912,8 @@ impl<S: StorageProvider> Engine<S> {
             SendAcceptance::Prepare,
             ratchet_tree_mode,
         )?;
-        if let SendResult::GroupEvolution { pending, .. } = &result
-            && let Some(group_id) = self.epoch_manager.group_for_pending(*pending)
-        {
-            self.host_change_by_pending
-                .insert(*pending, (group_id, intent_kind));
+        if let SendResult::GroupEvolution { pending, .. } = &result {
+            self.epoch_manager.link_host_change(*pending, intent_kind);
         }
         Ok(result)
     }
@@ -2940,9 +2922,7 @@ impl<S: StorageProvider> Engine<S> {
     /// asked for it directly (mdk#2332). The session stores it on the
     /// commit's frozen fanout as it stages it.
     pub fn host_change_kind(&self, pending: PendingStateRef) -> Option<&'static str> {
-        self.host_change_by_pending
-            .get(&pending)
-            .map(|(_, intent_kind)| *intent_kind)
+        self.epoch_manager.publication(pending)?.host_change
     }
 
     pub fn queue_app_message_with_audit_context(
@@ -4682,22 +4662,19 @@ impl<S: StorageProvider> Engine<S> {
                     group_id.clone(),
                     prior_epoch,
                     EpochId(prior_epoch.0.saturating_add(1)),
-                    StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
                     pending_ref,
                     pending_kind,
+                    message_id,
                 )
                 .map_err(|_| GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
-            if let Some(message_id) = message_id {
-                self.track_pending_origin_commit(pending_ref, message_id);
-            }
             // The intent the commit was drained from, while it is still
             // queued in this group (mdk#2332). A queued row the fanout does
             // not name stays for the drain.
             if let Some(intent_id) = queued_intent_id
                 && queued_intents.iter().any(|record| record.id == intent_id)
             {
-                self.queued_intent_by_pending
-                    .insert(pending_ref, (group_id.clone(), intent_id));
+                self.epoch_manager
+                    .link_queued_intent(pending_ref, intent_id);
             }
             ("pending_publish", promotion_reason)
         } else if restored_durable_evolution {
@@ -4934,7 +4911,6 @@ impl<S: StorageProvider> Engine<S> {
 
         self.epoch_manager
             .set_stable(group_id.clone(), source_epoch);
-        let handle = StagedCommitHandle::from_bytes(group_id.as_slice().to_vec());
         let kind = crate::epoch_manager::PendingKind::GroupEvolution;
         let mut evolution = evolution;
         let pending = if is_recovery {
@@ -4944,9 +4920,9 @@ impl<S: StorageProvider> Engine<S> {
                     group_id.clone(),
                     source_epoch,
                     evolution.target_epoch,
-                    handle,
                     pending,
                     kind,
+                    Some(message_id),
                 )
                 .map_err(|_| PendingCommitRecoveryFailed)?;
             pending
@@ -4955,7 +4931,6 @@ impl<S: StorageProvider> Engine<S> {
                 group_id.clone(),
                 source_epoch,
                 evolution.target_epoch,
-                handle,
                 kind,
                 None,
             ) {
@@ -4968,10 +4943,10 @@ impl<S: StorageProvider> Engine<S> {
             if maintenance.put_group_evolution(&evolution).is_err() {
                 return recovery_failed();
             }
-            self.epoch_manager.commit_pending(prepared_pending);
+            self.epoch_manager
+                .commit_pending(prepared_pending, Some(message_id));
             pending
         };
-        self.track_pending_origin_commit(pending, message_id);
         self.auto_publish_buf.push_back(cgka_traits::AutoPublish {
             msg: exact_message.clone(),
             welcomes,
@@ -5329,21 +5304,21 @@ impl<S: StorageProvider> Engine<S> {
     /// a durable frozen fanout, or
     /// [`Self::restore_durable_group_evolution_on_hydrate`] from a
     /// `Prepared`/`Attempting` evolution — *before* its last two fallible reads
-    /// (the self-remove schedule restore and the disband-request probe). That
-    /// restore hands out one `PendingStateRef` and hangs three things off it:
-    /// the origin-commit id, an `AutoPublish` item, and, for a durable
+    /// (the self-remove schedule restore and the disband-request probe). Beside
+    /// the epoch manager's own record of the publication, that restore hangs two
+    /// things off its `PendingStateRef`: an `AutoPublish` item and, for a durable
     /// evolution, the row's own `pending_ref`. A later failure quarantines the
-    /// group and takes its epoch entry away, so none of the three can ever
+    /// group and takes its epoch entry away, so neither can ever
     /// resolve through `confirm_published` / `publish_failed`; left behind, the
     /// next hydration attempt restores the same evolution again and the
     /// application drains two publish items and two refs for one signed commit.
     ///
-    /// So this undoes exactly the `begin_pending` triple, per ref the epoch
-    /// manager still holds for this group: the origin-commit entry, the queued
-    /// publish item, and the durable `pending_ref` (reverted the way the
-    /// restore's own `begin_pending` failure path reverts it). `forget_group`
-    /// then drops both halves of `begin_pending`'s own bookkeeping — the epoch
-    /// entry `live_group_ids` filters on and the pending metas that index it.
+    /// So this undoes exactly those, per ref the epoch manager still holds for
+    /// this group: the queued publish item and the durable `pending_ref`
+    /// (reverted the way the restore's own `begin_pending` failure path reverts
+    /// it). `forget_group` then drops both halves of `begin_pending`'s own
+    /// bookkeeping — the epoch entry `live_group_ids` filters on and the pending
+    /// publications.
     ///
     /// That is the complete set. Every other write hydration performs before
     /// that last read is either deliberately durable and independent of
@@ -5355,12 +5330,8 @@ impl<S: StorageProvider> Engine<S> {
     /// sets or clears, and the epoch entry itself).
     fn discard_hydration_side_effects(&mut self, group_id: &GroupId) {
         let restored_pending = self.epoch_manager.pending_refs_for_group(group_id);
-        self.pending_origin_commits
-            .retain(|pending, _| !restored_pending.contains(pending));
         self.auto_publish_buf
             .retain(|work| !restored_pending.contains(&work.pending));
-        self.queued_intent_by_pending
-            .retain(|pending, _| !restored_pending.contains(pending));
         // Same durable revert as `restore_durable_group_evolution_on_hydrate`'s
         // own `begin_pending` failure path.
         if !restored_pending.is_empty()
@@ -5915,36 +5886,6 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
-    /// Record the origin-commit storage id of a freshly staged pending
-    /// publish. `do_confirm_published` reads it to mark the sent commit row
-    /// `Processed` and key its own-commit checkpoint; `do_publish_failed`
-    /// drops it again.
-    pub(crate) fn track_pending_origin_commit(
-        &mut self,
-        pending: PendingStateRef,
-        origin_commit_id: MessageId,
-    ) {
-        self.pending_origin_commits
-            .insert(pending, origin_commit_id);
-    }
-
-    /// Read the origin-commit storage id for a pending entry **without**
-    /// consuming it. `do_confirm_published` needs this id inside its durable
-    /// transaction, but the entry must survive until the transaction has
-    /// committed so a rolled-back, retried confirm sees the same state.
-    pub(crate) fn peek_pending_origin_commit(&self, pending: PendingStateRef) -> Option<MessageId> {
-        self.pending_origin_commits.get(&pending).cloned()
-    }
-
-    /// Consume the pending entry after its publish lifecycle resolved
-    /// (confirmed or failed).
-    pub(crate) fn take_pending_origin_commit(
-        &mut self,
-        pending: PendingStateRef,
-    ) -> Option<MessageId> {
-        self.pending_origin_commits.remove(&pending)
-    }
-
     /// Arm a [`crate::pending_commit_guard::PendingCommitCleanupGuard`] bound to
     /// this engine's storage and unfinished-cleanup tracker.
     pub(crate) fn arm_pending_commit_guard(
@@ -6007,10 +5948,8 @@ impl<S: StorageProvider> Engine<S> {
         self.engine_metrics.forget_group(group_id);
         self.queued_intent_by_message
             .retain(|_, (queued_group, _)| queued_group != group_id);
-        self.queued_intent_by_pending
-            .retain(|_, (queued_group, _)| queued_group != group_id);
-        self.host_change_by_pending
-            .retain(|_, (queued_group, _)| queued_group != group_id);
+        self.epoch_manager.unlink_queued_intents_of(group_id);
+        self.epoch_manager.unlink_host_changes_of(group_id);
     }
 
     /// Reset this group on this account-device without network
@@ -6081,8 +6020,6 @@ impl<S: StorageProvider> Engine<S> {
         for hop in &all_hops {
             self.clear_group_runtime_shadow_state(hop);
         }
-        self.pending_origin_commits
-            .retain(|reference, _| !pending.contains(reference));
         self.auto_publish_buf
             .retain(|work| !pending.contains(&work.pending));
         self.auto_proposal_buf.retain(|message| {

@@ -1865,8 +1865,7 @@ impl<S: StorageProvider> Engine<S> {
                     false
                 }
                 SendResult::GroupEvolution { pending, .. } => {
-                    self.queued_intent_by_pending
-                        .insert(*pending, (record.group_id, record.id));
+                    self.epoch_manager.link_queued_intent(*pending, record.id);
                     true
                 }
                 SendResult::NoChange { .. } => {
@@ -2192,10 +2191,13 @@ impl<S: StorageProvider> Engine<S> {
     fn queued_outbound_intent_in_flight(&self, group_id: &GroupId, intent_id: &MessageId) -> bool {
         self.queued_intent_by_message
             .values()
-            .chain(self.queued_intent_by_pending.values())
             .any(|(queued_group_id, queued_intent_id)| {
                 queued_group_id == group_id && queued_intent_id == intent_id
             })
+            || self
+                .epoch_manager
+                .publications_of(group_id)
+                .any(|publication| publication.queued_intent.as_ref() == Some(intent_id))
     }
 
     pub(crate) fn schedule_pending_convergence_group(&mut self, group_id: &GroupId) {
@@ -2220,8 +2222,7 @@ impl<S: StorageProvider> Engine<S> {
         self.storage.delete_queued_outbound_intent(intent_id)?;
         self.queued_intent_by_message
             .retain(|_, (_, queued_intent_id)| queued_intent_id != intent_id);
-        self.queued_intent_by_pending
-            .retain(|_, (_, queued_intent_id)| queued_intent_id != intent_id);
+        self.epoch_manager.unlink_queued_intent(intent_id);
         Ok(())
     }
 
@@ -2249,8 +2250,7 @@ impl<S: StorageProvider> Engine<S> {
     pub fn retry_regenerated_queued_intent(&mut self, group_id: &GroupId, intent_id: &MessageId) {
         self.queued_intent_by_message
             .retain(|_, (_, queued_intent_id)| queued_intent_id != intent_id);
-        self.queued_intent_by_pending
-            .retain(|_, (_, queued_intent_id)| queued_intent_id != intent_id);
+        self.epoch_manager.unlink_queued_intent(intent_id);
         self.schedule_pending_convergence_group(group_id);
     }
 
@@ -4773,10 +4773,8 @@ impl<S: StorageProvider> Engine<S> {
         self.valid_proposal_groups.remove(group_id);
         self.queued_intent_by_message
             .retain(|_, (queued_group, _)| queued_group != group_id);
-        self.queued_intent_by_pending
-            .retain(|_, (queued_group, _)| queued_group != group_id);
-        self.host_change_by_pending
-            .retain(|_, (queued_group, _)| queued_group != group_id);
+        self.epoch_manager.unlink_queued_intents_of(group_id);
+        self.epoch_manager.unlink_host_changes_of(group_id);
         self.release_retired_deferred_peel_rows(&retired);
         if !disbanded && (announce_transition || newly_removed || !queued.is_empty()) {
             self.events_buf

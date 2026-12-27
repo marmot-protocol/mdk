@@ -94,7 +94,6 @@ impl<S: StorageProvider> Engine<S> {
             group_id.clone(),
             pre_commit_epoch,
             new_epoch,
-            cgka_traits::engine_state::StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
             crate::epoch_manager::PendingKind::GroupEvolution,
             self.current_audit_context.clone(),
         )
@@ -110,7 +109,8 @@ impl<S: StorageProvider> Engine<S> {
         let new_epoch = prepared.new_epoch();
         let pending_ref = prepared.pending_ref();
         self.invalidate_deferred_peel_candidate_cache(prepared.group_id());
-        self.epoch_manager.commit_pending(prepared);
+        self.epoch_manager
+            .commit_pending(prepared, Some(commit_msg.id.clone()));
         self.audit_group(
             group_id,
             crate::audit_helpers::epoch_state_changed_event(
@@ -124,7 +124,6 @@ impl<S: StorageProvider> Engine<S> {
                 )),
             ),
         );
-        self.track_pending_origin_commit(pending_ref, commit_msg.id.clone());
         pending_ref
     }
 
