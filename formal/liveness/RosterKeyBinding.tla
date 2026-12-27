@@ -1,19 +1,23 @@
 ------------------------ MODULE RosterKeyBinding ------------------------
 (* Bounded TLA+ model of MDK's device-roster key binding (marmot#521),
    Device-Group Move trust cutover & foreign-key-stripped rejection carry
-   (marmot#520), and UnlinkedPublishGate fail-closed recovery & SIGN_OUT_STEP
-   isolation (mdk#2628 D67, mdk#3801).
+   (marmot#520), post-Made destination undo unlinking (mdk#3011), and
+   UnlinkedPublishGate fail-closed recovery & SIGN_OUT_STEP isolation
+   (mdk#2628 D67, mdk#3801).
 
-   Models two roster slots (slot 1 = founder with key 1, slot 2 = linking /
-   moving device with key 2), two device groups ("orig" and "dest"), and the
-   per-account UnlinkedPublishGate across at most one process crash and one
-   transient storage lookup error.
+   Models two active roster slots (slot 1 = founder with key 1, slot 2 =
+   linking/moving device with key 2), a previously removed third slot in "orig"
+   with tag_signature_key = 1 (origRemovedKey) that Device-Group Move carries
+   into "dest", two device groups ("orig" and "dest"), and the per-account
+   UnlinkedPublishGate across at most one process crash and one transient
+   storage lookup error.
 *)
 EXTENDS Naturals, TLC
 
-CONSTANT FairRun
+CONSTANTS FairRun, TrackWitnesses
 
 Keys == {0, 1, 2}
+OrigRemovedKey == 1
 
 VARIABLES
     \* Roster key-binding state for slot 2 in the original device group.
@@ -22,7 +26,10 @@ VARIABLES
     movePhase, trustedGroup, destFirstCommit, destCarriedRejected,
     destCarriedKey, origMarkedMoved,
     \* Durable unlink state and volatile UnlinkedPublishGate state.
-    storedRemoved, removedWasFailedLinkUndo, accountUnlinked,
+    \* Note: failed-link undo vs. real unlink is derived from roster & move
+    \* provenance (trustedGroup = "orig" /\ rejected2Reason = "none"), matching
+    \* AppClient::removal_undid_failed_link (device_pairing/live.rs:2528-2570).
+    storedRemoved, accountUnlinked,
     gateChecked, gateExplicitStop, gateStop, gatePendingRecheck,
     signOutStepActive,
     \* Bounded faults and specification monitors.
@@ -30,25 +37,38 @@ VARIABLES
     publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
     publishedSignOutStep, sawTransientClosed,
     sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
-    sawInlineAddAndRemove
+    sawInlineAddAndRemove, sawOrdinaryRefusedDuringSignOut,
+    sawDestUndoAfterMadeUnlinked
 
 rosterVars == <<leaf2, roster2, bound2, rejected2Reason, rejected2Key, everAdded2>>
 moveVars == <<movePhase, trustedGroup, destFirstCommit, destCarriedRejected,
               destCarriedKey, origMarkedMoved>>
-gateVars == <<storedRemoved, removedWasFailedLinkUndo, accountUnlinked,
+gateVars == <<storedRemoved, accountUnlinked,
               gateChecked, gateExplicitStop, gateStop, gatePendingRecheck,
               signOutStepActive>>
 faultMonitorVars == <<crashed, crashUsed, transientStorageErr, transientErrUsed,
                       publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                       publishedSignOutStep, sawTransientClosed,
                       sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
-                      sawInlineAddAndRemove>>
+                      sawInlineAddAndRemove, sawOrdinaryRefusedDuringSignOut,
+                      sawDestUndoAfterMadeUnlinked>>
 
 vars == <<rosterVars, moveVars, gateVars, faultMonitorVars>>
 
 Live == ~crashed
-RealUnlinked == accountUnlinked \/ (storedRemoved /\ ~removedWasFailedLinkUndo)
-TrustedOrigActive == trustedGroup = "orig" /\ ~storedRemoved /\ ~accountUnlinked
+
+(* Matches AppClient::removal_undid_failed_link: a stored removal is a liftable
+   failed-link undo ONLY on a non-moved original device group whose roster left
+   no `removed` record for slot 2. A post-Made destination removal ALWAYS counts
+   as a real unlink even when its roster has no `removed` record (mdk#3011). *)
+IsFailedLinkUndo ==
+    storedRemoved /\ trustedGroup = "orig" /\ rejected2Reason = "none" /\ ~accountUnlinked
+
+RealUnlinked ==
+    accountUnlinked \/ (storedRemoved /\ ~IsFailedLinkUndo)
+
+TrustedOrigActive ==
+    trustedGroup = "orig" /\ ~storedRemoved /\ ~accountUnlinked
 
 Init ==
     /\ leaf2 = 0
@@ -64,7 +84,6 @@ Init ==
     /\ destCarriedKey = 0
     /\ origMarkedMoved = FALSE
     /\ storedRemoved = FALSE
-    /\ removedWasFailedLinkUndo = FALSE
     /\ accountUnlinked = FALSE
     /\ gateChecked = FALSE
     /\ gateExplicitStop = FALSE
@@ -82,6 +101,8 @@ Init ==
     /\ sawCrashBetweenRemovalAndMark = FALSE
     /\ sawFailedLinkUndoLifted = FALSE
     /\ sawInlineAddAndRemove = FALSE
+    /\ sawOrdinaryRefusedDuringSignOut = FALSE
+    /\ sawDestUndoAfterMadeUnlinked = FALSE
 
 (* ---------------- Roster Key Binding (marmot#521) ---------------- *)
 
@@ -140,20 +161,22 @@ CommitRemoveInlineAsUnlink ==
     /\ rejected2Reason' = "removed"
     /\ rejected2Key' = 2
     /\ storedRemoved' = TRUE
-    /\ removedWasFailedLinkUndo' = FALSE
     /\ gateExplicitStop' = TRUE
     /\ gateChecked' = TRUE
     /\ gateStop' = TRUE
     /\ gatePendingRecheck' = FALSE
-    /\ sawInlineAddAndRemove' = TRUE
+    /\ sawInlineAddAndRemove' = (sawInlineAddAndRemove \/ TrackWitnesses)
     /\ UNCHANGED <<bound2, everAdded2, moveVars, accountUnlinked, signOutStepActive,
                    crashed, crashUsed, transientStorageErr, transientErrUsed,
                    publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                    publishedSignOutStep, sawTransientClosed,
-                   sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted>>
+                   sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
+                   sawOrdinaryRefusedDuringSignOut, sawDestUndoAfterMadeUnlinked>>
 
-(* D40 failed-link undo: removes slot 2's leaf + entry inline and sets a
-   stored removal stop that lift_failed_link_publish_stop may later lift. *)
+(* D40 failed-link undo in "orig": removes slot 2's leaf + entry inline and
+   leaves NO `removed` rejected-slot record (rejected2Reason = "none",
+   rejected2Key = 0), which is how removal_undid_failed_link distinguishes it
+   from a real unlink (device_pairing/live.rs:2528-2534). *)
 CommitRemoveInlineAsFailedLinkUndo ==
     /\ Live
     /\ trustedGroup = "orig"
@@ -164,16 +187,37 @@ CommitRemoveInlineAsFailedLinkUndo ==
     /\ ~accountUnlinked
     /\ leaf2' = 0
     /\ roster2' = 0
-    /\ rejected2Reason' = "removed"
-    /\ rejected2Key' = 2
+    /\ rejected2Reason' = "none"
+    /\ rejected2Key' = 0
     /\ storedRemoved' = TRUE
-    /\ removedWasFailedLinkUndo' = TRUE
     /\ gateExplicitStop' = TRUE
     /\ gateChecked' = TRUE
     /\ gateStop' = TRUE
     /\ gatePendingRecheck' = FALSE
     /\ UNCHANGED <<bound2, everAdded2, moveVars, accountUnlinked, signOutStepActive,
                    faultMonitorVars>>
+
+(* Post-Made destination removal (a_destination_undo_after_made_unlinks_the_moved_device,
+   mdk#3011): even when the destination's roster leaves no `removed` record,
+   removal from a group trusted via a Made move ALWAYS counts as a real unlink. *)
+CommitRemoveInDestAfterMade ==
+    /\ Live
+    /\ trustedGroup = "dest"
+    /\ movePhase \in {"made", "finished"}
+    /\ ~storedRemoved
+    /\ ~accountUnlinked
+    /\ storedRemoved' = TRUE
+    /\ gateExplicitStop' = TRUE
+    /\ gateChecked' = TRUE
+    /\ gateStop' = TRUE
+    /\ gatePendingRecheck' = FALSE
+    /\ sawDestUndoAfterMadeUnlinked' = (sawDestUndoAfterMadeUnlinked \/ TrackWitnesses)
+    /\ UNCHANGED <<rosterVars, moveVars, accountUnlinked, signOutStepActive,
+                   crashed, crashUsed, transientStorageErr, transientErrUsed,
+                   publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
+                   publishedSignOutStep, sawTransientClosed,
+                   sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
+                   sawInlineAddAndRemove, sawOrdinaryRefusedDuringSignOut>>
 
 (* Rejecting an unrecognized sign-in writes NotMe with NO tag_signature_key. *)
 CommitSetRejectedNotMe ==
@@ -241,12 +285,14 @@ CommitMoveMade ==
     /\ UNCHANGED <<rosterVars, destFirstCommit, destCarriedRejected,
                    origMarkedMoved, gateVars, faultMonitorVars>>
 
-(* carry_move_rejections strips tag_signature_key = None (destCarriedKey = 0)
-   because the destination group cannot check keys from another group (marmot#520). *)
+(* carry_move_rejections carries an existing keyed "orig" rejection
+   (OrigRemovedKey = 1) into "dest" while stripping tag_signature_key = None
+   (destCarriedKey = 0, marmot#520). Runs independently of old-group cleanup
+   in both Made and Finished phases (device_group_moves.rs:178-214). *)
 CarryRejectionToDest ==
     /\ Live
     /\ ~RealUnlinked
-    /\ movePhase = "made"
+    /\ movePhase \in {"made", "finished"}
     /\ trustedGroup = "dest"
     /\ ~destCarriedRejected
     /\ destCarriedRejected' = TRUE
@@ -265,19 +311,21 @@ MarkOrigMoved ==
     /\ UNCHANGED <<rosterVars, movePhase, trustedGroup, destFirstCommit,
                    destCarriedRejected, destCarriedKey, gateVars, faultMonitorVars>>
 
-(* forget_group_local(orig) + complete_device_group_move finishes the move. *)
+(* forget_group_local(orig) + complete_device_group_move finishes the move
+   independently of whether carry_move_rejections has settled yet. *)
 FinishMoveCleanup ==
     /\ Live
     /\ ~RealUnlinked
     /\ movePhase = "made"
     /\ trustedGroup = "dest"
-    /\ destCarriedRejected
     /\ origMarkedMoved
     /\ movePhase' = "finished"
     /\ UNCHANGED <<rosterVars, trustedGroup, destFirstCommit, destCarriedRejected,
                    destCarriedKey, origMarkedMoved, gateVars, faultMonitorVars>>
 
-(* finish_move_before_made forgets only "dest" and preserves trust in "orig". *)
+(* finish_move_before_made forgets only "dest" and preserves trust in "orig".
+   Abstracts finite Welcome-wait expiry (WELCOME_WAIT_SECS) or destination
+   group failure/terminal state before Made. *)
 FailMoveBeforeMade ==
     /\ Live
     /\ movePhase \in {"waiting", "joined"}
@@ -291,16 +339,15 @@ FailMoveBeforeMade ==
 (* Persist account.unlinked = TRUE after durable engine removal (mark_device_unlinked). *)
 MarkAccountUnlinked ==
     /\ Live
-    /\ storedRemoved
-    /\ ~removedWasFailedLinkUndo
+    /\ RealUnlinked
     /\ ~accountUnlinked
     /\ accountUnlinked' = TRUE
     /\ gateExplicitStop' = TRUE
     /\ gateChecked' = TRUE
     /\ gateStop' = TRUE
     /\ gatePendingRecheck' = FALSE
-    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, removedWasFailedLinkUndo,
-                   signOutStepActive, faultMonitorVars>>
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, signOutStepActive,
+                   faultMonitorVars>>
 
 InjectTransientStorageError ==
     /\ Live
@@ -313,7 +360,8 @@ InjectTransientStorageError ==
                    publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                    publishedSignOutStep, sawTransientClosed,
                    sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
-                   sawInlineAddAndRemove>>
+                   sawInlineAddAndRemove, sawOrdinaryRefusedDuringSignOut,
+                   sawDestUndoAfterMadeUnlinked>>
 
 ClearTransientStorageError ==
     /\ Live
@@ -323,7 +371,8 @@ ClearTransientStorageError ==
                    transientErrUsed, publishedOrdinaryAfterUnlink,
                    publishedOrdinarySuccess, publishedSignOutStep,
                    sawTransientClosed, sawCrashBetweenRemovalAndMark,
-                   sawFailedLinkUndoLifted, sawInlineAddAndRemove>>
+                   sawFailedLinkUndoLifted, sawInlineAddAndRemove,
+                   sawOrdinaryRefusedDuringSignOut, sawDestUndoAfterMadeUnlinked>>
 
 (* First-use resolution of AccountPublishStop (resolve_publish_stop_entry):
    transient error fails closed with pending_recheck = TRUE; otherwise checks
@@ -337,7 +386,7 @@ ResolvePublishStop ==
             /\ gateStop' = TRUE
             /\ gateChecked' = FALSE
             /\ gateExplicitStop' = gateExplicitStop
-            /\ sawTransientClosed' = TRUE
+            /\ sawTransientClosed' = (sawTransientClosed \/ TrackWitnesses)
        ELSE IF accountUnlinked \/ storedRemoved
             THEN /\ gateExplicitStop' = TRUE
                  /\ gateChecked' = TRUE
@@ -349,12 +398,13 @@ ResolvePublishStop ==
                  /\ gateStop' = gateExplicitStop
                  /\ gateExplicitStop' = gateExplicitStop
                  /\ sawTransientClosed' = sawTransientClosed
-    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, removedWasFailedLinkUndo,
-                   accountUnlinked, signOutStepActive, crashed, crashUsed,
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, accountUnlinked,
+                   signOutStepActive, crashed, crashUsed,
                    transientStorageErr, transientErrUsed,
                    publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                    publishedSignOutStep, sawCrashBetweenRemovalAndMark,
-                   sawFailedLinkUndoLifted, sawInlineAddAndRemove>>
+                   sawFailedLinkUndoLifted, sawInlineAddAndRemove,
+                   sawOrdinaryRefusedDuringSignOut, sawDestUndoAfterMadeUnlinked>>
 
 (* Existing UnlinkedPublishGate retries resolve_publish_stop_entry when
    pending_recheck is set and storage has recovered (mdk#3801). *)
@@ -371,8 +421,8 @@ RetryGatePublish ==
             /\ gatePendingRecheck' = FALSE
             /\ gateStop' = gateExplicitStop
             /\ gateExplicitStop' = gateExplicitStop
-    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, removedWasFailedLinkUndo,
-                   accountUnlinked, signOutStepActive, faultMonitorVars>>
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, accountUnlinked,
+                   signOutStepActive, faultMonitorVars>>
 
 (* Clean note_no_stored_device_group_removal clears a pending transient stop
    when no stored removal exists (mdk#3801). *)
@@ -390,74 +440,95 @@ NoteNoStoredRemovalLive ==
             /\ gatePendingRecheck' = FALSE
             /\ gateStop' = gateExplicitStop
             /\ gateExplicitStop' = gateExplicitStop
-    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, removedWasFailedLinkUndo,
-                   accountUnlinked, signOutStepActive, faultMonitorVars>>
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, accountUnlinked,
+                   signOutStepActive, faultMonitorVars>>
 
-(* lift_failed_link_publish_stop (D40): clears stop ONLY for a failed-link undo,
-   never for a real account unlink. *)
+(* lift_failed_link_publish_stop (D40): clears stop ONLY when
+   IsFailedLinkUndo holds (trustedGroup = "orig" /\ rejected2Reason = "none"
+   /\ ~accountUnlinked), never for a real unlink or post-Made dest undo. *)
 LiftFailedLinkPublishStop ==
     /\ Live
-    /\ storedRemoved
-    /\ removedWasFailedLinkUndo
-    /\ ~accountUnlinked
-    /\ storedRemoved' = FALSE
-    /\ removedWasFailedLinkUndo' = FALSE
+    /\ IsFailedLinkUndo
+    /\ gateStop
     /\ gateExplicitStop' = FALSE
     /\ gateChecked' = TRUE
     /\ gateStop' = FALSE
     /\ gatePendingRecheck' = FALSE
-    /\ sawFailedLinkUndoLifted' = TRUE
-    /\ UNCHANGED <<rosterVars, moveVars, accountUnlinked, signOutStepActive,
+    /\ sawFailedLinkUndoLifted' = (sawFailedLinkUndoLifted \/ TrackWitnesses)
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, accountUnlinked, signOutStepActive,
                    crashed, crashUsed, transientStorageErr, transientErrUsed,
                    publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                    publishedSignOutStep, sawTransientClosed,
-                   sawCrashBetweenRemovalAndMark, sawInlineAddAndRemove>>
+                   sawCrashBetweenRemovalAndMark, sawInlineAddAndRemove,
+                   sawOrdinaryRefusedDuringSignOut, sawDestUndoAfterMadeUnlinked>>
 
-(* Ordinary account publish outside SIGN_OUT_STEP requires a resolved open gate. *)
+(* Ordinary account publish from another task (MAY run concurrently while
+   signOutStepActive = TRUE!): must still see ~gateStop and NEVER inherit the
+   SIGN_OUT_STEP task-local bypass. *)
 AttemptOrdinaryPublish ==
     /\ Live
     /\ gateChecked
-    /\ ~signOutStepActive
     /\ ~gateStop
-    /\ publishedOrdinarySuccess' = TRUE
+    /\ publishedOrdinarySuccess' = (publishedOrdinarySuccess \/ TrackWitnesses)
     /\ publishedOrdinaryAfterUnlink' = (publishedOrdinaryAfterUnlink \/ RealUnlinked)
     /\ UNCHANGED <<rosterVars, moveVars, gateVars, crashed, crashUsed,
                    transientStorageErr, transientErrUsed,
                    publishedSignOutStep, sawTransientClosed,
                    sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
-                   sawInlineAddAndRemove>>
+                   sawInlineAddAndRemove, sawOrdinaryRefusedDuringSignOut,
+                   sawDestUndoAfterMadeUnlinked>>
+
+(* Ordinary account publish attempted while gateStop = TRUE (including while
+   signOutStepActive = TRUE!) is refused. *)
+AttemptOrdinaryPublishRefused ==
+    /\ Live
+    /\ gateChecked
+    /\ gateStop
+    /\ TrackWitnesses
+    /\ signOutStepActive
+    /\ ~sawOrdinaryRefusedDuringSignOut
+    /\ sawOrdinaryRefusedDuringSignOut' = TRUE
+    /\ UNCHANGED <<rosterVars, moveVars, gateVars, crashed, crashUsed,
+                   transientStorageErr, transientErrUsed,
+                   publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
+                   publishedSignOutStep, sawTransientClosed,
+                   sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
+                   sawInlineAddAndRemove, sawDestUndoAfterMadeUnlinked>>
 
 (* Scoped publish_as_sign_out_step (SIGN_OUT_STEP task-local) passes stop only
-   for the sign-out step itself while ordinary publishers stay refused. *)
+   for the sign-out step itself WITHOUT lifting the shared gateStop. *)
 BeginSignOutStep ==
     /\ Live
     /\ gateChecked
     /\ gateStop
     /\ ~signOutStepActive
     /\ signOutStepActive' = TRUE
-    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, removedWasFailedLinkUndo,
-                   accountUnlinked, gateChecked, gateExplicitStop, gateStop,
-                   gatePendingRecheck, faultMonitorVars>>
+    /\ gateStop' = gateStop
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, accountUnlinked,
+                   gateChecked, gateExplicitStop, gatePendingRecheck,
+                   faultMonitorVars>>
 
 AttemptSignOutStepPublish ==
     /\ Live
     /\ gateChecked
     /\ gateStop
     /\ signOutStepActive
-    /\ publishedSignOutStep' = TRUE
+    /\ publishedSignOutStep' = (publishedSignOutStep \/ TrackWitnesses)
     /\ UNCHANGED <<rosterVars, moveVars, gateVars, crashed, crashUsed,
                    transientStorageErr, transientErrUsed,
                    publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                    sawTransientClosed, sawCrashBetweenRemovalAndMark,
-                   sawFailedLinkUndoLifted, sawInlineAddAndRemove>>
+                   sawFailedLinkUndoLifted, sawInlineAddAndRemove,
+                   sawOrdinaryRefusedDuringSignOut, sawDestUndoAfterMadeUnlinked>>
 
 EndSignOutStep ==
     /\ Live
     /\ signOutStepActive
     /\ signOutStepActive' = FALSE
-    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, removedWasFailedLinkUndo,
-                   accountUnlinked, gateChecked, gateExplicitStop, gateStop,
-                   gatePendingRecheck, faultMonitorVars>>
+    /\ gateStop' = gateStop
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, accountUnlinked,
+                   gateChecked, gateExplicitStop, gatePendingRecheck,
+                   faultMonitorVars>>
 
 (* Process crash wipes volatile UnlinkedPublishGate state while durable SQLite
    (roster, move, storedRemoved) and account.json (accountUnlinked) survive. *)
@@ -472,12 +543,13 @@ Crash ==
     /\ gatePendingRecheck' = FALSE
     /\ signOutStepActive' = FALSE
     /\ sawCrashBetweenRemovalAndMark' =
-           (sawCrashBetweenRemovalAndMark \/ (storedRemoved /\ ~removedWasFailedLinkUndo /\ ~accountUnlinked))
-    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, removedWasFailedLinkUndo,
-                   accountUnlinked, transientStorageErr, transientErrUsed,
+           (sawCrashBetweenRemovalAndMark \/ (TrackWitnesses /\ RealUnlinked /\ ~accountUnlinked))
+    /\ UNCHANGED <<rosterVars, moveVars, storedRemoved, accountUnlinked,
+                   transientStorageErr, transientErrUsed,
                    publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                    publishedSignOutStep, sawTransientClosed,
-                   sawFailedLinkUndoLifted, sawInlineAddAndRemove>>
+                   sawFailedLinkUndoLifted, sawInlineAddAndRemove,
+                   sawOrdinaryRefusedDuringSignOut, sawDestUndoAfterMadeUnlinked>>
 
 Restart ==
     /\ crashed
@@ -487,7 +559,8 @@ Restart ==
                    publishedOrdinaryAfterUnlink, publishedOrdinarySuccess,
                    publishedSignOutStep, sawTransientClosed,
                    sawCrashBetweenRemovalAndMark, sawFailedLinkUndoLifted,
-                   sawInlineAddAndRemove>>
+                   sawInlineAddAndRemove, sawOrdinaryRefusedDuringSignOut,
+                   sawDestUndoAfterMadeUnlinked>>
 
 Next ==
     \/ CommitAddInline
@@ -495,6 +568,7 @@ Next ==
     \/ CommitLeafUpdate
     \/ CommitRemoveInlineAsUnlink
     \/ CommitRemoveInlineAsFailedLinkUndo
+    \/ CommitRemoveInDestAfterMade
     \/ CommitSetRejectedNotMe
     \/ CommitRefreshRemovedRecord
     \/ StartMove
@@ -513,6 +587,7 @@ Next ==
     \/ NoteNoStoredRemovalLive
     \/ LiftFailedLinkPublishStop
     \/ AttemptOrdinaryPublish
+    \/ AttemptOrdinaryPublishRefused
     \/ BeginSignOutStep
     \/ AttemptSignOutStepPublish
     \/ EndSignOutStep
@@ -549,7 +624,6 @@ TypeOK ==
     /\ destCarriedKey \in Keys
     /\ origMarkedMoved \in BOOLEAN
     /\ storedRemoved \in BOOLEAN
-    /\ removedWasFailedLinkUndo \in BOOLEAN
     /\ accountUnlinked \in BOOLEAN
     /\ gateChecked \in BOOLEAN
     /\ gateExplicitStop \in BOOLEAN
@@ -567,6 +641,8 @@ TypeOK ==
     /\ sawCrashBetweenRemovalAndMark \in BOOLEAN
     /\ sawFailedLinkUndoLifted \in BOOLEAN
     /\ sawInlineAddAndRemove \in BOOLEAN
+    /\ sawOrdinaryRefusedDuringSignOut \in BOOLEAN
+    /\ sawDestUndoAfterMadeUnlinked \in BOOLEAN
 
 (* Active leaf signature key and keyed roster entry always agree (bijection). *)
 LeafKeyMatchesRoster ==
@@ -592,12 +668,13 @@ MoveTrustCutRequiresMade ==
 MoveMadeRequiresFirstCommit ==
     (movePhase \in {"made", "finished"}) => destFirstCommit
 
-(* Carried rejections in the destination device group strip foreign keys. *)
+(* Carried rejections in the destination device group strip OrigRemovedKey. *)
 CarriedRejectionStripsForeignKey ==
     destCarriedKey = 0
 
-(* No ordinary publish ever succeeds once the device is unlinked (even across
-   a crash between durable engine removal and durable account.json mark). *)
+(* No ordinary publish ever succeeds once the device is unlinked — including
+   concurrently during SIGN_OUT_STEP, after post-Made destination undo, or
+   across a crash between durable engine removal and account.json mark. *)
 NoOrdinaryPublishAfterUnlink ==
     ~publishedOrdinaryAfterUnlink
 
@@ -610,9 +687,9 @@ TransientErrorFailsClosed ==
 ExplicitStopRequiresReason ==
     gateExplicitStop => (accountUnlinked \/ storedRemoved)
 
-(* Failed-link undo never lifts a real account unlink stop. *)
+(* Failed-link undo never lifts a real account unlink or post-Made dest undo. *)
 FailedLinkUndoNeverLiftsRealUnlink ==
-    accountUnlinked => (~gateChecked \/ gateStop)
+    RealUnlinked => (~gateChecked \/ gateStop)
 
 (* ---------------- Temporal Liveness Properties ---------------- *)
 
@@ -622,11 +699,17 @@ TransientGateEventuallyResolves ==
     gatePendingRecheck ~>
         (~gatePendingRecheck /\ gateChecked /\ (~gateStop \/ accountUnlinked \/ storedRemoved))
 
-(* Every started Device-Group Move eventually finishes cleanup or fails
-   cleanly (unless the account is unlinked for real). *)
+(* Every started Device-Group Move eventually finishes cleanup (and carries
+   rejections) or fails cleanly, unless the account is unlinked for real. *)
 MoveEventuallyResolves ==
     (movePhase \in {"waiting", "joined", "made"}) ~>
         (movePhase \in {"finished", "failed"} \/ RealUnlinked)
+
+(* Once a move reaches Made, carried rejections eventually settle too
+   (even if cleanup already moved phase to Finished), unless unlinked. *)
+MoveCarryEventuallySettles ==
+    (movePhase \in {"made", "finished"} /\ ~destCarriedRejected) ~>
+        (destCarriedRejected \/ RealUnlinked)
 
 (* A crashed process eventually restarts. *)
 CrashEventuallyRecovers ==
@@ -638,7 +721,10 @@ NoInlineAddAndRemove ==
     ~(sawInlineAddAndRemove /\ rejected2Reason = "removed" /\ rejected2Key = 2)
 
 NoMoveMadeAndFinished ==
-    ~(movePhase = "finished" /\ trustedGroup = "dest" /\ destCarriedRejected /\ origMarkedMoved)
+    ~(movePhase = "finished" /\ trustedGroup = "dest" /\ destCarriedRejected /\ origMarkedMoved /\ destCarriedKey = 0)
+
+NoFinishedWithPendingCarry ==
+    ~(movePhase = "finished" /\ ~destCarriedRejected)
 
 NoMoveFailedKeepsOrig ==
     ~(movePhase = "failed" /\ trustedGroup = "orig")
@@ -650,9 +736,12 @@ NoTransientErrorRecovery ==
     ~(sawTransientClosed /\ ~gatePendingRecheck /\ gateChecked /\ ~gateStop /\ publishedOrdinarySuccess)
 
 NoSignOutStepPublish ==
-    ~(publishedSignOutStep /\ gateStop /\ ~publishedOrdinaryAfterUnlink)
+    ~(publishedSignOutStep /\ sawOrdinaryRefusedDuringSignOut /\ gateStop /\ ~publishedOrdinaryAfterUnlink)
 
 NoFailedLinkUndoLifted ==
-    ~(sawFailedLinkUndoLifted /\ ~gateStop /\ publishedOrdinarySuccess)
+    ~(sawFailedLinkUndoLifted /\ ~gateStop /\ rejected2Reason = "none" /\ publishedOrdinarySuccess)
+
+NoDestUndoAfterMadeUnlinked ==
+    ~(sawDestUndoAfterMadeUnlinked /\ RealUnlinked /\ accountUnlinked /\ gateStop /\ ~publishedOrdinaryAfterUnlink)
 
 =============================================================================

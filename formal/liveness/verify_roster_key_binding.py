@@ -206,7 +206,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "CarryRejectionToDest ==\n"
                     "    /\\ Live\n"
                     "    /\\ ~RealUnlinked\n"
-                    "    /\\ movePhase = \"made\"\n"
+                    "    /\\ movePhase \\in {\"made\", \"finished\"}\n"
                     "    /\\ trustedGroup = \"dest\"\n"
                     "    /\\ ~destCarriedRejected\n"
                     "    /\\ destCarriedRejected' = TRUE\n"
@@ -214,11 +214,11 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "CarryRejectionToDest ==\n"
                     "    /\\ Live\n"
                     "    /\\ ~RealUnlinked\n"
-                    "    /\\ movePhase = \"made\"\n"
+                    "    /\\ movePhase \\in {\"made\", \"finished\"}\n"
                     "    /\\ trustedGroup = \"dest\"\n"
                     "    /\\ ~destCarriedRejected\n"
                     "    /\\ destCarriedRejected' = TRUE\n"
-                    "    /\\ destCarriedKey' = 2",
+                    "    /\\ destCarriedKey' = OrigRemovedKey",
                 )
             ],
             "CarriedRejectionStripsForeignKey",
@@ -230,12 +230,48 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "AttemptOrdinaryPublish ==\n"
                     "    /\\ Live\n"
                     "    /\\ gateChecked\n"
+                    "    /\\ ~gateStop",
+                    "AttemptOrdinaryPublish ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ gateChecked",
+                )
+            ],
+            "NoOrdinaryPublishAfterUnlink",
+        ),
+        (
+            "sign-out-step-lifts-shared-stop",
+            [
+                (
+                    "BeginSignOutStep ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ gateChecked\n"
+                    "    /\\ gateStop\n"
                     "    /\\ ~signOutStepActive\n"
+                    "    /\\ signOutStepActive' = TRUE\n"
+                    "    /\\ gateStop' = gateStop",
+                    "BeginSignOutStep ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ gateChecked\n"
+                    "    /\\ gateStop\n"
+                    "    /\\ ~signOutStepActive\n"
+                    "    /\\ signOutStepActive' = TRUE\n"
+                    "    /\\ gateStop' = FALSE",
+                )
+            ],
+            "NoOrdinaryPublishAfterUnlink",
+        ),
+        (
+            "ordinary-publish-inherits-sign-out-bypass",
+            [
+                (
+                    "AttemptOrdinaryPublish ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ gateChecked\n"
                     "    /\\ ~gateStop",
                     "AttemptOrdinaryPublish ==\n"
                     "    /\\ Live\n"
                     "    /\\ gateChecked\n"
-                    "    /\\ ~signOutStepActive",
+                    "    /\\ (~gateStop \\/ signOutStepActive)",
                 )
             ],
             "NoOrdinaryPublishAfterUnlink",
@@ -272,9 +308,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                 (
                     "LiftFailedLinkPublishStop ==\n"
                     "    /\\ Live\n"
-                    "    /\\ storedRemoved\n"
-                    "    /\\ removedWasFailedLinkUndo\n"
-                    "    /\\ ~accountUnlinked",
+                    "    /\\ IsFailedLinkUndo",
                     "LiftFailedLinkPublishStop ==\n"
                     "    /\\ Live\n"
                     "    /\\ (storedRemoved \\/ accountUnlinked)",
@@ -282,9 +316,29 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             ],
             "FailedLinkUndoNeverLiftsRealUnlink",
         ),
+        (
+            "dest-undo-after-made-lifts-stop",
+            [
+                (
+                    "LiftFailedLinkPublishStop ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ IsFailedLinkUndo",
+                    "LiftFailedLinkPublishStop ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ storedRemoved /\\ rejected2Reason = \"none\" /\\ ~accountUnlinked",
+                )
+            ],
+            "FailedLinkUndoNeverLiftsRealUnlink",
+        ),
     ]
     for name, replacements, prop in safety_mutations:
-        config = f"CONSTANT FairRun = FALSE\nSPECIFICATION Spec\nINVARIANT {prop}\n"
+        config = (
+            "CONSTANTS\n"
+            "    FairRun = FALSE\n"
+            "    TrackWitnesses = FALSE\n"
+            "SPECIFICATION Spec\n"
+            f"INVARIANT {prop}\n"
+        )
         cases.append(
             (
                 "mutant-" + name,
@@ -319,7 +373,13 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ),
     ]
     for name, replacements, prop in liveness_mutations:
-        config = f"CONSTANT FairRun = TRUE\nSPECIFICATION Spec\nPROPERTY {prop}\n"
+        config = (
+            "CONSTANTS\n"
+            "    FairRun = TRUE\n"
+            "    TrackWitnesses = FALSE\n"
+            "SPECIFICATION Spec\n"
+            f"PROPERTY {prop}\n"
+        )
         cases.append(
             (
                 "mutant-" + name,
@@ -333,17 +393,25 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
     for name, prop in [
         ("inline-add-and-remove", "NoInlineAddAndRemove"),
         ("move-made-and-finished", "NoMoveMadeAndFinished"),
+        ("finished-with-pending-carry", "NoFinishedWithPendingCarry"),
         ("move-failed-keeps-orig", "NoMoveFailedKeepsOrig"),
         ("crash-between-removal-and-mark", "NoCrashBetweenRemovalAndMark"),
         ("transient-error-recovery", "NoTransientErrorRecovery"),
         ("sign-out-step-publish", "NoSignOutStepPublish"),
         ("failed-link-undo-lifted", "NoFailedLinkUndoLifted"),
+        ("dest-undo-after-made-unlinked", "NoDestUndoAfterMadeUnlinked"),
     ]:
         cases.append(
             (
                 "witness-" + name,
                 model,
-                f"CONSTANT FairRun = FALSE\nSPECIFICATION Spec\nINVARIANT {prop}\n",
+                (
+                    "CONSTANTS\n"
+                    "    FairRun = FALSE\n"
+                    "    TrackWitnesses = TRUE\n"
+                    "SPECIFICATION Spec\n"
+                    f"INVARIANT {prop}\n"
+                ),
                 f"Invariant {prop} is violated.",
                 True,
             )

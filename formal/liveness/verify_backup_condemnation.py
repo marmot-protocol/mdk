@@ -33,7 +33,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
                     "    /\\ condemnedKey[b] = passKey\n"
-                    "    /\\ graceElapsed[b]\n"
+                    "    /\\ GraceReady(b)\n"
                     "    /\\ b \\notin passObservedListed\n"
                     "    /\\ ~signerStopped",
                     "DeleteCondemnedBlobSuccess(b) ==\n"
@@ -41,7 +41,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
                     "    /\\ condemnedKey[b] = passKey\n"
-                    "    /\\ graceElapsed[b]\n"
+                    "    /\\ GraceReady(b)\n"
                     "    /\\ ~signerStopped",
                 )
             ],
@@ -58,9 +58,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState' = \"idle\"\n"
                     "    /\\ passKey' = 0\n"
                     "    /\\ passWriter' = 0\n"
-                    "    /\\ passDiscoveryComplete' = FALSE\n"
-                    "    /\\ passObservedListed' = {}\n"
-                    "    /\\ passReplaces' = 0",
+                    "    /\\ passObservedListed' = {}",
                     "FetchPointerPartialRefused ==\n"
                     "    /\\ Live\n"
                     "    /\\ passState = \"prepared\"\n"
@@ -68,9 +66,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState' = \"fetched_deleting\"\n"
                     "    /\\ passKey' = passKey\n"
                     "    /\\ passWriter' = passWriter\n"
-                    "    /\\ passDiscoveryComplete' = FALSE\n"
-                    "    /\\ passObservedListed' = {}\n"
-                    "    /\\ passReplaces' = 0",
+                    "    /\\ passObservedListed' = {}",
                 )
             ],
             "NoDeleteWhileListed",
@@ -106,7 +102,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
                     "    /\\ condemnedKey[b] = passKey\n"
-                    "    /\\ graceElapsed[b]\n"
+                    "    /\\ GraceReady(b)\n"
                     "    /\\ b \\notin passObservedListed\n"
                     "    /\\ ~signerStopped",
                     "DeleteCondemnedBlobSuccess(b) ==\n"
@@ -114,6 +110,30 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
                     "    /\\ condemnedKey[b] = passKey\n"
+                    "    /\\ b \\notin passObservedListed\n"
+                    "    /\\ ~signerStopped",
+                )
+            ],
+            "NoDeleteBeforeGrace",
+        ),
+        (
+            "stale-grace-on-recondemn",
+            [
+                (
+                    "DeleteCondemnedBlobSuccess(b) ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ passState = \"fetched_deleting\"\n"
+                    "    /\\ condemned[b] = \"pending\"\n"
+                    "    /\\ condemnedKey[b] = passKey\n"
+                    "    /\\ GraceReady(b)\n"
+                    "    /\\ b \\notin passObservedListed\n"
+                    "    /\\ ~signerStopped",
+                    "DeleteCondemnedBlobSuccess(b) ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ passState = \"fetched_deleting\"\n"
+                    "    /\\ condemned[b] = \"pending\"\n"
+                    "    /\\ condemnedKey[b] = passKey\n"
+                    "    /\\ graceGen[b] > 0\n"
                     "    /\\ b \\notin passObservedListed\n"
                     "    /\\ ~signerStopped",
                 )
@@ -135,12 +155,12 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
                     "    /\\ condemnedKey[b] = passKey\n"
-                    "    /\\ graceElapsed[b]",
+                    "    /\\ GraceReady(b)",
                     "DeleteCondemnedBlobSuccess(b) ==\n"
                     "    /\\ Live\n"
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
-                    "    /\\ graceElapsed[b]",
+                    "    /\\ GraceReady(b)",
                 ),
             ],
             "NoCrossKeyDelete",
@@ -149,12 +169,12 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "publish-after-key-or-role-change",
             [
                 (
-                    "FinishPassPublishSuccess ==\n"
+                    "PublishPointerAccepted ==\n"
                     "    /\\ Live\n"
                     "    /\\ passState = \"pending_publish\"\n"
                     "    /\\ passKey = activeKey\n"
                     "    /\\ passWriter = writer",
-                    "FinishPassPublishSuccess ==\n"
+                    "PublishPointerAccepted ==\n"
                     "    /\\ Live\n"
                     "    /\\ passState = \"pending_publish\"",
                 )
@@ -167,11 +187,13 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                 (
                     "TakeOverQuietWriter ==\n"
                     "    /\\ Live\n"
+                    "    /\\ RosterWindow\n"
                     "    /\\ writer = 1\n"
                     "    /\\ seenWriter = 1\n"
                     "    /\\ quietWeekElapsed",
                     "TakeOverQuietWriter ==\n"
                     "    /\\ Live\n"
+                    "    /\\ RosterWindow\n"
                     "    /\\ writer = 1\n"
                     "    /\\ seenWriter = 1",
                 )
@@ -187,7 +209,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
                     "    /\\ condemnedKey[b] = passKey\n"
-                    "    /\\ graceElapsed[b]\n"
+                    "    /\\ GraceReady(b)\n"
                     "    /\\ b \\notin passObservedListed\n"
                     "    /\\ ~signerStopped\n"
                     "    /\\ deleteWindowElapsed[b]",
@@ -196,7 +218,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ passState = \"fetched_deleting\"\n"
                     "    /\\ condemned[b] = \"pending\"\n"
                     "    /\\ condemnedKey[b] = passKey\n"
-                    "    /\\ graceElapsed[b]\n"
+                    "    /\\ GraceReady(b)\n"
                     "    /\\ b \\notin passObservedListed\n"
                     "    /\\ deleteWindowElapsed[b]",
                 )
@@ -233,7 +255,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ restorePhase = \"discovering\"\n"
                     "    /\\ relaysPartial\n"
                     "    /\\ restoreDiscoveryComplete' = FALSE\n"
-                    "    /\\ restoreCatalog' = {}",
+                    "    /\\ restoreCatalog' = fullPointerListed",
                 )
             ],
             "NoCatalogPruneOnPartialDiscovery",
@@ -270,7 +292,13 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ),
     ]
     for name, replacements, prop in safety_mutations:
-        config = f"CONSTANT FairRun = FALSE\nSPECIFICATION Spec\nINVARIANT {prop}\n"
+        config = (
+            "CONSTANTS\n"
+            "    FairRun = FALSE\n"
+            "    TrackWitnesses = FALSE\n"
+            "SPECIFICATION Spec\n"
+            f"INVARIANT {prop}\n"
+        )
         cases.append(
             (
                 "mutant-" + name,
@@ -286,7 +314,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "no-quiet-takeover-liveness",
             [
                 (
-                    "    /\\ WF_vars(TakeOverQuietWriter)\n",
+                    "    /\\ SF_vars(TakeOverQuietWriter)\n",
                     "",
                 )
             ],
@@ -304,7 +332,13 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ),
     ]
     for name, replacements, prop in liveness_mutations:
-        config = f"CONSTANT FairRun = TRUE\nSPECIFICATION Spec\nPROPERTY {prop}\n"
+        config = (
+            "CONSTANTS\n"
+            "    FairRun = TRUE\n"
+            "    TrackWitnesses = FALSE\n"
+            "SPECIFICATION Spec\n"
+            f"PROPERTY {prop}\n"
+        )
         cases.append(
             (
                 "mutant-" + name,
@@ -318,6 +352,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
     for name, prop in [
         ("replacement-and-condemned-delete", "NoReplacementAndCondemnedDelete"),
         ("re-listed-not-deleted", "NoReListedNotDeleted"),
+        ("re-list-re-condemn-and-delete", "NoReListReCondemnAndDelete"),
         ("partial-blocked-writer", "NoPartialBlockedWriter"),
         ("signer-stopped-kept-past-week", "NoSignerStoppedKeptPastWeek"),
         ("mid-pass-key-rotation-abandon", "NoMidPassKeyRotationAbandon"),
@@ -326,12 +361,19 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ("restore-partial-catalog-kept", "NoRestorePartialCatalogKept"),
         ("restore-skipped-lost-member", "NoRestoreSkippedLostMember"),
         ("headless-crash-abandon", "NoHeadlessCrashAbandon"),
+        ("crash-before-finish-run-settled", "NoCrashBeforeFinishRunSettled"),
     ]:
         cases.append(
             (
                 "witness-" + name,
                 model,
-                f"CONSTANT FairRun = FALSE\nSPECIFICATION Spec\nINVARIANT {prop}\n",
+                (
+                    "CONSTANTS\n"
+                    "    FairRun = FALSE\n"
+                    "    TrackWitnesses = TRUE\n"
+                    "SPECIFICATION Spec\n"
+                    f"INVARIANT {prop}\n"
+                ),
                 f"Invariant {prop} is violated.",
                 True,
             )
