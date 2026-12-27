@@ -8,12 +8,13 @@
 //! devices have not yet converged on one key shows a key per device. While
 //! pinned, a KeyPackage or leaf with a key outside the set, or without
 //! `0x8011`, raises an alert until the user confirms the key, which adds it
-//! to the set, or dismisses it. A key a leaf moves off to another key of the
+//! to the set, or dismisses it; a KeyPackage without `0x8011` raises none
+//! beside one that is accepted. A key a leaf moves off to another key of the
 //! set is superseded, and leaves the set once no scanned leaf carries it.
 //! A group's alerts are its current conflicts: a scan drops one whose leaf
 //! is gone, and a group no longer live drops them all. An account's
-//! KeyPackage alerts go when a later selection of its KeyPackages conflicts
-//! no more. Keys are stored as their SHA-256 (`pq_pubkey_hash`). This
+//! KeyPackage alerts go when a later selection of its KeyPackages raises
+//! none. Keys are stored as their SHA-256 (`pq_pubkey_hash`). This
 //! device's own account is never passed in.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -344,10 +345,13 @@ impl SqliteAppStorage {
     /// Check KeyPackages selected at `now`, each by its account and key:
     /// an unpinned account is pinned to every key its packages carry, and a
     /// package whose key is outside its account's set, or that has no
-    /// `0x8011` while pinned, is refused and raises an alert. An account all
-    /// of whose packages are accepted drops its earlier KeyPackage alerts:
-    /// it no longer offers those keys. Returns which are accepted, in order,
-    /// and whether the alerts the user sees changed.
+    /// `0x8011` while pinned, is refused. A refused key raises an alert; a
+    /// package with no key does so only when the account has none accepted,
+    /// as an old install's is not needed beside a usable one. An account with
+    /// nothing to alert on drops its earlier KeyPackage alerts, and one with
+    /// an accepted package drops at least the missing-key alert, whose
+    /// confirmation would forget the pins. Returns which are accepted, in
+    /// order, and whether the alerts the user sees changed.
     pub fn check_key_package_pq_keys(
         &self,
         packages: &[(String, Option<PqKeyHash>)],
@@ -363,14 +367,22 @@ impl SqliteAppStorage {
                     .map(|(account, hash)| (account.to_ascii_lowercase(), *hash)),
                 now,
             )?;
-            let mut accepted = Vec::with_capacity(packages.len());
-            let mut refused_accounts = BTreeSet::new();
+            let accepted: Vec<bool> = packages
+                .iter()
+                .map(|(account, hash)| admits(&pins[&account.to_ascii_lowercase()], *hash))
+                .collect();
+            let usable: BTreeSet<_> = packages
+                .iter()
+                .zip(&accepted)
+                .filter(|(_, ok)| **ok)
+                .map(|((account, _), _)| account.to_ascii_lowercase())
+                .collect();
+            let mut alerted = BTreeSet::new();
             let mut changed = false;
-            for (account, hash) in packages {
+            for ((account, hash), ok) in packages.iter().zip(&accepted) {
                 let account = account.to_ascii_lowercase();
-                let ok = admits(&pins[&account], *hash);
-                if !ok {
-                    refused_accounts.insert(account.clone());
+                if !ok && (hash.is_some() || !usable.contains(&account)) {
+                    alerted.insert(account.clone());
                     let observed = hash.map(|hash| hash.to_vec()).unwrap_or_default();
                     let exists: bool = tx
                         .query_row_cached(
@@ -394,24 +406,27 @@ impl SqliteAppStorage {
                         changed = true;
                     }
                 }
-                accepted.push(ok);
             }
-            for account in pins
-                .keys()
-                .filter(|account| !refused_accounts.contains(*account))
-            {
+            for account in pins.keys() {
+                let clear_all = !alerted.contains(account);
+                if !clear_all && !usable.contains(account) {
+                    continue;
+                }
                 let shown = tx
                     .execute_cached(
                         "DELETE FROM peer_pq_key_alerts
-                     WHERE account_id_hex = ?1 AND group_id_hex = '' AND dismissed_at IS NULL",
-                        params![account],
+                     WHERE account_id_hex = ?1 AND group_id_hex = '' AND dismissed_at IS NULL
+                       AND (?2 OR observed_pq_key_hash = x'')",
+                        params![account, clear_all],
                     )
                     .storage()?;
                 tx.execute_cached(
-                "DELETE FROM peer_pq_key_alerts WHERE account_id_hex = ?1 AND group_id_hex = ''",
-                params![account],
-            )
-            .storage()?;
+                    "DELETE FROM peer_pq_key_alerts
+                     WHERE account_id_hex = ?1 AND group_id_hex = ''
+                       AND (?2 OR observed_pq_key_hash = x'')",
+                    params![account, clear_all],
+                )
+                .storage()?;
                 changed |= shown != 0;
             }
             changed |= prune(tx)?;
@@ -826,7 +841,7 @@ mod tests {
             store
                 .check_key_package_pq_keys(&[("aa".into(), None), ("aa".into(), Some(K1))], 1)
                 .unwrap(),
-            (vec![false, true], true)
+            (vec![false, true], false)
         );
         assert!(
             store
@@ -1039,6 +1054,44 @@ mod tests {
                 PeerPqKeyAlertSource::Commit
             )]
         );
+    }
+
+    /// An old install's KeyPackage without `0x8011` is left out silently
+    /// while another of the account's packages is accepted, which also drops
+    /// the alert raised when it had none. A changed key still alerts, and
+    /// another account's packages do not count.
+    #[test]
+    fn a_key_package_without_a_key_alerts_only_when_none_is_accepted() {
+        use PeerPqKeyAlertSource::KeyPackage;
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let check = |keys: &[Option<PqKeyHash>]| {
+            let packages: Vec<_> = keys.iter().map(|key| ("aa".into(), *key)).collect();
+            store.check_key_package_pq_keys(&packages, 10).unwrap()
+        };
+        assert_eq!(check(&[Some(K1), None]), (vec![true, false], false));
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1]);
+        assert!(alerts(&store).is_empty());
+
+        let missing = ("aa".into(), None, None, KeyPackage);
+        assert_eq!(check(&[None]), (vec![false], true));
+        assert_eq!(alerts(&store), std::slice::from_ref(&missing));
+        assert_eq!(check(&[None, Some(K1)]), (vec![false, true], true));
+        assert!(alerts(&store).is_empty());
+
+        // Beside a changed key, the missing-key alert goes and the other stays.
+        assert_eq!(check(&[None]), (vec![false], true));
+        assert_eq!(
+            check(&[None, Some(K1), Some(K2)]),
+            (vec![false, true, false], true)
+        );
+        assert_eq!(alerts(&store), [("aa".into(), Some(K2), None, KeyPackage)]);
+
+        let mixed = [("AA".into(), None), ("bb".into(), Some(K2))];
+        assert_eq!(
+            store.check_key_package_pq_keys(&mixed, 20).unwrap(),
+            (vec![false, true], true)
+        );
+        assert!(alerts(&store).contains(&missing));
     }
 
     /// The first key seen for an account is its pin. A KeyPackage with

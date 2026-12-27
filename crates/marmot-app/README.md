@@ -1175,7 +1175,8 @@ account's key yet: nothing a contact sees tells these apart.
 `MarmotAppRuntime::peer_pq_key_alerts(account_ref)` lists those sightings as `PeerPqKeyAlert`s, the earliest first:
 
 - `KeyPackage`: a KeyPackage chosen to invite the account. It is not used; an account left with none reports
-  `MemberResolutionStatus::InvalidKeyPackage`, and an atomic invite fails with `AppError::PeerPqKeyUnconfirmed`.
+  `MemberResolutionStatus::InvalidKeyPackage`, and an atomic invite fails with `AppError::PeerPqKeyUnconfirmed`. One
+  that carries no key, as an old install's, raises no alert while another of the account's KeyPackages is used.
 - `Welcome`: a leaf of a group this device was invited to. `accept_group_invite` fails with
   `AppError::PeerPqKeyUnconfirmed`, and the invite stays pending.
 - `Commit`: a leaf another member added or replaced in a group this device is in. The change applies; the alert stays
@@ -1185,7 +1186,7 @@ account's key yet: nothing a contact sees tells these apart.
 the account's alerts for it; `dismiss_peer_pq_key_alert` hides them and keeps the pins. A pinned key that a leaf moves
 off to another pinned key, as a device taking its account's key does, is unpinned once no leaf carries it. A group that
 ended here (left, removed, disbanded or replaced by a ReInit) drops its alerts, and a later selection of an account's
-KeyPackages with no conflict drops that account's KeyPackage alerts. `pinned_pq_key_hash_hex` is the key most recently
+KeyPackages that raises none drops that account's KeyPackage alerts. `pinned_pq_key_hash_hex` is the key most recently
 pinned. Key hashes are SHA-256 in lowercase hex. `MarmotAppEvent::PeerPqKeyAlertsChanged` says to re-read. This
 account's own devices are not pinned.
 
