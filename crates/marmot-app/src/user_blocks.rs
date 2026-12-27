@@ -55,13 +55,7 @@ impl MarmotApp {
     }
 
     pub(crate) async fn block_update_lock(&self, label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner
-            .block_list_locks
-            .lock()
-            .expect("block locks poisoned")
-            .entry(label.to_owned())
-            .or_default()
-            .clone()
+        self.account_context(label).block_list_edit.clone()
     }
 
     pub(crate) fn block_list_endpoints(&self, account_id: &str) -> Vec<TransportEndpoint> {

@@ -1467,13 +1467,7 @@ impl MarmotApp {
     }
 
     fn emoji_set_mutation_lock(&self, account_label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner
-            .emoji_set_mutation_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(account_label.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        self.account_context(account_label).emoji_set_edit.clone()
     }
 
     fn emoji_storage(&self, account_ref: &str) -> Result<SqliteAppStorage, AppError> {
