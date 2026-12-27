@@ -42,10 +42,15 @@ user manual (commands, flags, JSON fields) is [`README.md`](README.md); keep it 
 Each top-level command maps to a `*Command` enum in `src/args.rs` and a handler module in `src/commands/`. Per-command
 behavior and JSON fields are documented in the README; the rules below are the ones to preserve when editing.
 
-- A one-shot `foo_command` that builds an app runtime calls `runtime.shutdown()` before it returns, whatever the
-  command's result. The runtime hosts every local account's worker. Exiting without shutdown cuts a recovery request
-  in flight, and that cut persists as the relay's unreachable verdict, holding the account's live group input for the
-  retry delay in its next process. `a_one_shot_send_leaves_no_worker_connected_after_it_returns` owns this.
+- A command that works with an app runtime has one handler, `foo_command(ctx, command)`, and one arm in
+  `commands::run_command`. `wnd` calls that table with the runtime it hosts, and `wn` without a daemon with one of its
+  own. A handler looks at `ctx.host` only where the two have to differ. Both programs ask `runs_on_runtime` which
+  commands the table answers; every new command goes there on one side or the other.
+- Whoever opens an app runtime calls `runtime.shutdown()` before `wn` exits, whatever the command's result. For the
+  table `run_one_shot` does it; account setup, remote-signer login and `sync` open their own. The runtime hosts every
+  local account's worker. Exiting without shutdown cuts a recovery request in flight, and that cut persists as the
+  relay's unreachable verdict, holding the account's live group input for the retry delay in its next process.
+  `a_one_shot_send_leaves_no_worker_connected_after_it_returns` owns this.
 
 - Accounts (`create-identity`, `login`, `logout`, `whoami`, `accounts`, hidden `account`, `reset`): `export-nsec` exists
   but must keep returning `private_key_export_disabled`.
@@ -112,20 +117,21 @@ behavior and JSON fields are documented in the README; the rules below are the o
   `CommandOutput` / `CliRuntimeInfo` types, and the broadly-shared `pub(crate)` helpers (`resolve_account`,
   `npub_for_account_id`, `ensure_signing_capable`, `ensure_signing_ready`, `normalize_group_id_hex`, `relay_endpoints`,
   `validate_relay_url`, `group_json`/`group_show_output`, `unsupported_command`, home/secret-store resolution, etc.).
-- `src/commands/`: per-namespace command handlers, each module mirroring a `*Command` enum in `args.rs`. The
-  `foo_command` / `foo_command_with_runtime` pairs plus the output/format helpers used only by that namespace live
-  here. Modules: `account` (create-identity/login/whoami/account(s) + account-setup output), `nip46` (NIP-46
-  `bunker://` / `nostrconnect://` login, pairing, re-registration, status, and removal), `key_package` (keys),
-  `chats`, `media`, `groups` (group + groups), `messages` (incl. the `timeline` subgroup), `follows`, `profile`,
-  `relays`, `settings`, `users`, `notifications`, `debug`, `sync`, and `relay_stats`. Handlers and helpers reached
-  from the lib dispatch, from the `daemon` module, or across namespaces are `pub(crate)`.
+- `src/commands/`: per-namespace command handlers, each module mirroring a `*Command` enum in `args.rs`, plus the
+  output/format helpers used only by that namespace. `mod.rs` holds the table of the commands that work with an app
+  runtime (`run_command`), the context they get (`CommandContext`) and the one-shot runner (`run_one_shot`). Modules:
+  `account` (create-identity/login/whoami/account(s) + account-setup output), `nip46` (NIP-46 `bunker://` /
+  `nostrconnect://` login, pairing, re-registration, status, and removal), `key_package` (keys), `chats`, `media`,
+  `groups` (group + groups), `messages` (incl. the `timeline` subgroup), `follows`, `profile`, `relays`, `settings`,
+  `users`, `notifications`, `debug`, `sync`, and `relay_stats`. Handlers and helpers reached from the lib dispatch, from
+  the `daemon` module, or across namespaces are `pub(crate)`.
 - `src/main.rs` / `src/bin/wnd.rs`: thin `wn` and `wnd` binary entrypoints.
 - `src/secret.rs`: zeroizing stdin nsec and NIP-46 bunker URI import with redacted diagnostics.
 - `src/terminal.rs`: terminal-safe rendering of untrusted human-facing text (non-JSON output).
 - `src/args.rs`: clap argument/command enums (`Cli`, `Command`, and the per-namespace `*Command` types).
 - `src/error.rs`: `WnError` and the `--json` error rendering.
-- `src/daemon/`: `wnd` runtime, socket-backed execution, subscription workers; calls
-  `commands::<namespace>::*_with_runtime` handlers and shared `commands::account` helpers.
+- `src/daemon/`: `wnd` runtime, socket-backed execution, subscription workers; answers commands through
+  `commands::run_command` and shared `commands::account` helpers.
   `mod.rs` keeps the accept loop / request dispatch (`run_server`, `handle_connection`) and re-exports the
   submodules: `protocol` (request/response wire types, framing, `DaemonClient`), `responses` (stream-response
   construction), `subscriptions` (the streaming `handle_*_subscription` handlers), `runtime_host` (app-runtime

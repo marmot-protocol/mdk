@@ -3,44 +3,27 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use marmot_account::AccountHome;
 use marmot_app::{
     AppGroupRecord, ChatListRow, ChatNotificationMode, ChatNotificationSettings, MarmotApp,
     MarmotAppRuntime,
 };
 use serde_json::{Value, json};
 
+use crate::commands::CommandContext;
 use crate::{
     ChatsCommand, CommandOutput, WnError, chat_json, ensure_signing_capable, ensure_signing_ready,
     group_json, group_list_plain, group_show_output, insert_chat_projection,
-    normalize_group_id_hex, npub_for_account_id, resolve_account,
+    normalize_group_id_hex, npub_for_account_id,
 };
 
 pub(crate) async fn chats_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: ChatsCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result =
-        chats_command_with_runtime(account_home, app, &runtime, command, account_flag).await;
-    // Shut down before the process exits: a recovery request the exit cut
-    // would settle as the relay's unreachable verdict for the next process.
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn chats_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: ChatsCommand,
-    account_flag: Option<String>,
-) -> Result<CommandOutput, WnError> {
+    let CommandContext { app, runtime, .. } = *ctx;
     match command {
         ChatsCommand::List { include_archived } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let chats = if include_archived {
@@ -61,23 +44,23 @@ pub(crate) async fn chats_command_with_runtime(
             })
         }
         ChatsCommand::Show { group } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             group_show_output(app, account, group, None)
         }
         ChatsCommand::Subscribe => Err(WnError::ChatsSubscribeRequiresDaemon),
         ChatsCommand::Archive { group } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_ready(runtime, &account).await?;
             group_archive_output(runtime, account, group, true).await
         }
         ChatsCommand::Unarchive { group } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_ready(runtime, &account).await?;
             group_archive_output(runtime, account, group, false).await
         }
         ChatsCommand::ListArchived => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_capable(&account)?;
             app.status(&account.label)?;
             let chats = app
@@ -98,7 +81,7 @@ pub(crate) async fn chats_command_with_runtime(
         }
         ChatsCommand::SubscribeArchived => Err(WnError::ChatsSubscribeRequiresDaemon),
         ChatsCommand::Mute { group, duration } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_ready(runtime, &account).await?;
             let group_id = normalize_group_id_hex(&group)?;
             let muted_until_ms = parse_mute_duration(&duration)?;
@@ -109,7 +92,7 @@ pub(crate) async fn chats_command_with_runtime(
             })
         }
         ChatsCommand::Unmute { group } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_ready(runtime, &account).await?;
             let group_id = normalize_group_id_hex(&group)?;
             let settings = runtime.clear_chat_muted(&account.label, &group_id)?;
@@ -119,7 +102,7 @@ pub(crate) async fn chats_command_with_runtime(
             })
         }
         ChatsCommand::MarkRead { group, message_id } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             ensure_signing_ready(runtime, &account).await?;
             let group_id = normalize_group_id_hex(&group)?;
             // An explicit message id marks the chat read up to that message; the

@@ -2,48 +2,23 @@
 
 use std::collections::HashSet;
 
-use marmot_account::AccountHome;
-use marmot_app::{
-    AccountKeyPackageRecord, AccountKeyPackageRelayEvent, FetchedKeyPackage, MarmotApp,
-    MarmotAppRuntime,
-};
+use marmot_app::{AccountKeyPackageRecord, AccountKeyPackageRelayEvent, FetchedKeyPackage};
 use serde_json::{Value, json};
 
+use crate::commands::CommandContext;
 use crate::{
     CommandOutput, KeyPackageCommand, WnError, account_selector_or_default, npub_for_account_id,
-    parse_public_key, relay_endpoints, relay_lists_json, resolve_account, terminal_safe_text,
+    parse_public_key, relay_endpoints, relay_lists_json, terminal_safe_text,
 };
 
 pub(crate) async fn key_package_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: KeyPackageCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result =
-        key_package_command_with_runtime(account_home, app, &runtime, command, account_flag).await;
-    // Shut down before the process exits: a recovery request the exit cut
-    // would settle as the relay's unreachable verdict for the next process.
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn key_package_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: KeyPackageCommand,
-    account_flag: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    let signing = super::SigningContext {
-        account_home,
-        app,
-        runtime,
-    };
+    let CommandContext { app, runtime, .. } = *ctx;
     match command {
         KeyPackageCommand::List => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             let mut records = runtime
                 .account_key_packages(&account.label, Vec::new())
                 .await?;
@@ -100,7 +75,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::Publish => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let key_package_bytes = runtime.publish_key_package(&account.label).await?;
             Ok(CommandOutput {
                 plain: format!(
@@ -116,7 +91,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::MaintenanceStatus => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let status = runtime
                 .key_package_maintenance_status(&account.label)
                 .await?;
@@ -147,7 +122,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::Rotate => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let key_package_bytes = runtime.rotate_key_package(&account.label).await?;
             Ok(CommandOutput {
                 plain: format!(
@@ -167,7 +142,8 @@ pub(crate) async fn key_package_command_with_runtime(
             account,
             bootstrap_relays,
         } => {
-            let account_id = account_selector_or_default(account_home, account, account_flag)?;
+            let account_id =
+                account_selector_or_default(ctx.account_home, account, ctx.account_flag.clone())?;
             let fetched = app
                 .directory()
                 .fetch_latest_key_package_for_account_id(
@@ -206,7 +182,7 @@ pub(crate) async fn key_package_command_with_runtime(
             })
         }
         KeyPackageCommand::Delete { event_id } => {
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let deleted = runtime
                 .delete_key_package(&account.label, &event_id, Vec::new())
                 .await?;
@@ -229,7 +205,7 @@ pub(crate) async fn key_package_command_with_runtime(
                     reason: "pass --confirm to publish deletion events for every relay-published KeyPackage",
                 });
             }
-            let account = signing.account(account_flag).await?;
+            let account = ctx.signing_account().await?;
             let events = runtime
                 .account_key_package_relay_events(&account.label, Vec::new())
                 .await?;

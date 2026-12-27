@@ -437,21 +437,21 @@ async fn daemon_socket_is_owner_only_after_bind() {
     stop_test_server(&socket, server).await;
 }
 
-fn test_defaults(suffix: &str) -> DaemonDefaults {
+fn test_defaults() -> DaemonDefaults {
     DaemonDefaults {
         // A private temporary home: root preparation refuses `/tmp`, whose
         // macOS alias is not trusted-owned. These tests never touch its files.
         root: PreparedMarmotRoot::prepare(
             &tempfile::Builder::new()
-                .prefix(&format!("wn-daemon-home{suffix}"))
+                .prefix("wn-daemon-home")
                 .tempdir()
                 .unwrap()
                 .keep(),
         )
         .unwrap(),
-        socket: PathBuf::from(format!("/tmp/wn-daemon{suffix}.sock")),
-        pid_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.pid")),
-        log_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.log")),
+        socket: PathBuf::from("/tmp/wn-daemon.sock"),
+        pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
+        log_path: PathBuf::from("/tmp/wn-daemon.log"),
         relay: "wss://daemon.example".to_owned(),
         discovery_relays: Vec::new(),
         default_account_relays: Vec::new(),
@@ -464,7 +464,7 @@ fn relay_defaults() -> DaemonDefaults {
     DaemonDefaults {
         discovery_relays: vec!["wss://discovery.example".to_owned()],
         default_account_relays: vec!["wss://account.example".to_owned()],
-        ..test_defaults("")
+        ..test_defaults()
     }
 }
 
@@ -485,7 +485,7 @@ fn apply_defaults_overwrites_forwarded_cli_relay_with_daemon_relay() {
 
 #[test]
 fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
-    let defaults = test_defaults("");
+    let defaults = test_defaults();
     let mut cli = Cli {
         home: Some(PathBuf::from("/tmp/client-selected-home")),
         socket: Some(PathBuf::from("/tmp/forwarded.sock")),
@@ -812,7 +812,7 @@ async fn daemon_status_response_does_not_wait_for_busy_workers() {
     // worker mutex while a long command is in flight. Status must use a
     // best-effort worker snapshot instead of waiting on that mutex; otherwise a
     // long Execute still starves daemon status/stop at the next request.
-    let defaults = test_defaults("");
+    let defaults = test_defaults();
     let state = test_state(42, 7, false);
     let workers = SharedDaemonWorkers::default();
     let _busy = workers.lock().await;
@@ -2605,6 +2605,26 @@ fn execute_request_roundtrip_carries_import_bunker_sidecar_and_redacts_secret() 
         }
         other => panic!("expected Execute, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_pairing_request_for_a_command_that_does_not_pair_is_refused() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let (socket, server) = start_test_server(home.path()).await;
+    let status = daemon_test_cli(crate::Command::Accounts {
+        command: crate::AccountCommand::Nip46 {
+            command: crate::args::Nip46Command::Status { account: None },
+        },
+    });
+
+    let output = match send_nip46_pair(&DaemonClient::new(&socket), status).await {
+        Ok(output) => output,
+        Err(failed) => panic!("the daemon hung up: {}", failed.err),
+    };
+
+    let answer: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON answer");
+    assert_eq!(answer["error"]["code"], "missing_nip46_mode", "{answer}");
+    stop_test_server(&socket, server).await;
 }
 
 #[test]

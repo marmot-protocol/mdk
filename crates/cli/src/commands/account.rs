@@ -156,16 +156,6 @@ fn accounts_list_output(
 }
 
 pub(crate) async fn logout_command(
-    app: &MarmotApp,
-    pubkey: String,
-) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result = logout_command_with_runtime(&runtime, pubkey).await;
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn logout_command_with_runtime(
     runtime: &MarmotAppRuntime,
     pubkey: String,
 ) -> Result<CommandOutput, WnError> {

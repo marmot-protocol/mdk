@@ -1,42 +1,21 @@
 //! `follows` command namespace handlers and output helpers.
 
 use cgka_traits::TransportEndpoint;
-use marmot_account::AccountHome;
-use marmot_app::{AccountRelayListBootstrap, AppError, MarmotApp, MarmotAppRuntime};
+use marmot_app::{AccountRelayListBootstrap, AppError, MarmotAppRuntime};
 use serde_json::{Value, json};
 
+use crate::commands::CommandContext;
 use crate::{
     CommandOutput, FollowsCommand, WnError, ensure_signing_capable, ensure_signing_ready,
-    npub_for_account_id, parse_public_key, replaceable_list_inconclusive, resolve_account,
-    validate_relay_url,
+    npub_for_account_id, parse_public_key, replaceable_list_inconclusive, validate_relay_url,
 };
 
 pub(crate) async fn follows_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: FollowsCommand,
-    account_flag: Option<String>,
-    relay: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result =
-        follows_command_with_runtime(account_home, app, &runtime, command, account_flag, relay)
-            .await;
-    // Shut down before the process exits: a recovery request the exit cut
-    // would settle as the relay's unreachable verdict for the next process.
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn follows_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: FollowsCommand,
-    account_flag: Option<String>,
-    relay: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    let account = resolve_account(account_home, account_flag)?;
+    let CommandContext { app, runtime, .. } = *ctx;
+    let account = ctx.account()?;
     match command {
         FollowsCommand::List => {
             ensure_signing_capable(&account)?;
@@ -72,11 +51,11 @@ pub(crate) async fn follows_command_with_runtime(
         }
         FollowsCommand::Add { pubkey } => {
             ensure_signing_ready(runtime, &account).await?;
-            update_follows_command(runtime, account, relay, pubkey, true).await
+            update_follows_command(runtime, account, ctx.relay.clone(), pubkey, true).await
         }
         FollowsCommand::Remove { pubkey } => {
             ensure_signing_ready(runtime, &account).await?;
-            update_follows_command(runtime, account, relay, pubkey, false).await
+            update_follows_command(runtime, account, ctx.relay.clone(), pubkey, false).await
         }
     }
 }

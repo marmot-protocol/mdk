@@ -1,54 +1,23 @@
 //! `users` command namespace handlers.
 
-use marmot_account::{AccountHome, AccountSummary};
+use marmot_account::AccountSummary;
 use marmot_app::{
-    AppError, MarmotApp, MarmotAppRuntime, SearchUpdateTrigger, UserDirectorySearchResult,
-    UserSearchParams, sort_user_search_results,
+    AppError, MarmotApp, SearchUpdateTrigger, UserDirectorySearchResult, UserSearchParams,
+    sort_user_search_results,
 };
 use serde_json::json;
 
+use crate::commands::{CommandContext, RuntimeHost};
 use crate::{
-    CommandOutput, UsersCommand, WnError, npub_for_account_id, parse_public_key, resolve_account,
+    CommandOutput, UsersCommand, WnError, npub_for_account_id, parse_public_key,
     terminal_safe_json_display, terminal_safe_text,
 };
 
-/// `users` without a running app runtime.
-///
-/// Search still walks the follow graph; what it cannot do is widen radius 1
-/// with group co-members, because membership is live MLS state and there is no
-/// account worker here to ask. Running `wnd` routes the command through
-/// [`users_command_with_runtime`] instead, which can.
 pub(crate) async fn users_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: UsersCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    run_users_command(account_home, app, None, command, account_flag).await
-}
-
-/// `users` answered with the daemon's live app runtime.
-///
-/// The runtime already holds hydrated MLS sessions, so group co-members cost a
-/// command-RPC rather than opening anything, and search can count the people
-/// you share a group with as socially close.
-pub(crate) async fn users_command_with_runtime(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: UsersCommand,
-    account_flag: Option<String>,
-) -> Result<CommandOutput, WnError> {
-    run_users_command(account_home, app, Some(runtime), command, account_flag).await
-}
-
-async fn run_users_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: Option<&MarmotAppRuntime>,
-    command: UsersCommand,
-    account_flag: Option<String>,
-) -> Result<CommandOutput, WnError> {
+    let app = ctx.app;
     match command {
         UsersCommand::Show { pubkey } => {
             let account_id = parse_public_key(&pubkey)?;
@@ -65,7 +34,7 @@ async fn run_users_command(
             })
         }
         UsersCommand::Search { query, radius } => {
-            let account = resolve_account(account_home, account_flag)?;
+            let account = ctx.account()?;
             let (results, completeness) = collect_user_search(
                 app,
                 UserSearchParams {
@@ -73,7 +42,7 @@ async fn run_users_command(
                     query: query.clone(),
                     radius_start: radius.0,
                     radius_end: radius.1,
-                    radius_one_seeds: radius_one_seeds(runtime, &account, radius.1).await?,
+                    radius_one_seeds: radius_one_seeds(ctx, &account, radius.1).await?,
                 },
             )
             .await?;
@@ -112,23 +81,23 @@ async fn run_users_command(
 /// runtime and an account that actually has sessions. Neither absence is a
 /// degraded answer:
 ///
-/// - no runtime (a standalone `wn` with no daemon) means this process cannot
-///   know, so search covers the follow graph, which is everything it can know;
+/// - a standalone `wn` with no daemon has no session open, so this process cannot
+///   know, and search covers the follow graph, which is everything it can know;
 /// - a watch-only or signed-out account has no MLS sessions at all, so it
 ///   shares no groups. Asking anyway would make the runtime refuse and turn an
 ///   enhancement into a failed search for accounts that search fine today.
 /// - a window that stops at radius 0 cannot use radius-1 seeds, and gathering
 ///   them costs a membership read per group.
 async fn radius_one_seeds(
-    runtime: Option<&MarmotAppRuntime>,
+    ctx: &CommandContext<'_>,
     account: &AccountSummary,
     radius_end: u8,
 ) -> Result<Vec<String>, WnError> {
-    let usable = radius_end >= 1 && account.is_active_signing();
-    let Some(runtime) = runtime.filter(|_| usable) else {
+    let hosted = matches!(ctx.host, RuntimeHost::Daemon(_));
+    if !hosted || radius_end == 0 || !account.is_active_signing() {
         return Ok(Vec::new());
-    };
-    Ok(runtime.group_co_members(&account.label).await?)
+    }
+    Ok(ctx.runtime.group_co_members(&account.label).await?)
 }
 
 /// Whether a traversal delivered everything it was asked for.
@@ -203,18 +172,10 @@ async fn collect_user_search(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use marmot_account::AccountHome;
 
-    fn account(local_signing: bool, signed_out: bool) -> AccountSummary {
-        AccountSummary {
-            label: "alice".to_owned(),
-            account_id_hex: "aa".repeat(32),
-            local_signing,
-            external_signing: false,
-            signed_out,
-            unlinked: false,
-        }
-    }
+    use super::*;
+    use crate::commands::relays::RelayListEdits;
 
     /// Group co-members come from live MLS sessions, which only an account
     /// with a usable signing identity has. Asking on behalf of a watch-only or
@@ -222,7 +183,8 @@ mod tests {
     /// so a search for one of those accounts must not ask, or the enhancement
     /// would turn into a failed search for people who can still search fine
     /// today. A radius-0 window also skips co-members: cached Bob remains at
-    /// radius 255, whereas a radius-1 seed would move him into the window.
+    /// radius 255, whereas a radius-1 seed would move him into the window. So
+    /// does a search without a daemon, which has no session open to ask.
     #[tokio::test]
     async fn an_account_that_cannot_sign_is_never_asked_for_co_members() {
         let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
@@ -283,34 +245,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(profile.about.as_deref(), Some("co-member-needle"));
-        let found = users_command_with_runtime(
-            &alice_home,
-            &app,
-            &runtime,
-            UsersCommand::Search {
-                query: "co-member-needle".into(),
-                radius: (1, 1),
-            },
-            Some(alice.account_id_hex.clone()),
-        )
-        .await
-        .unwrap();
+        let relay_list_edits = RelayListEdits::default();
+        let hosted = RuntimeHost::Daemon(&relay_list_edits);
+        let search = async |host, account_id: &str, radius| {
+            let ctx = CommandContext {
+                account_home: &alice_home,
+                app: &app,
+                runtime: &runtime,
+                account_flag: Some(account_id.to_owned()),
+                relay: None,
+                host,
+            };
+            let query = "co-member-needle".into();
+            users_command(&ctx, UsersCommand::Search { query, radius }).await
+        };
+        let found = search(hosted, &alice.account_id_hex, (1, 1)).await.unwrap();
         assert_eq!(found.json["users"].as_array().unwrap().len(), 1);
         assert_eq!(found.json["users"][0]["account_id_hex"], bob.account_id_hex);
         assert_eq!(found.json["users"][0]["radius"], 1);
         assert_eq!(found.json["users"][0]["matched_field"], "about");
-        let radius_zero = users_command_with_runtime(
-            &alice_home,
-            &app,
-            &runtime,
-            UsersCommand::Search {
-                query: "co-member-needle".into(),
-                radius: (0, 0),
-            },
-            Some(alice.account_id_hex.clone()),
-        )
-        .await
-        .unwrap();
+        let one_shot = search(RuntimeHost::OneShot, &alice.account_id_hex, (1, 1))
+            .await
+            .unwrap();
+        assert_eq!(one_shot.json["users"][0]["radius"], 255);
+        let radius_zero = search(hosted, &alice.account_id_hex, (0, 0)).await.unwrap();
         assert_eq!(radius_zero.json["users"].as_array().unwrap().len(), 1);
         assert_eq!(
             radius_zero.json["users"][0]["account_id_hex"],
@@ -333,18 +291,9 @@ mod tests {
                 .and_then(|profile| profile.about.as_deref()),
             Some("co-member-needle")
         );
-        let signed_out = users_command_with_runtime(
-            &alice_home,
-            &app,
-            &runtime,
-            UsersCommand::Search {
-                query: "co-member-needle".into(),
-                radius: (1, 1),
-            },
-            Some(alice.account_id_hex.clone()),
-        )
-        .await
-        .expect("signed-out searches do not require an MLS worker");
+        let signed_out = search(hosted, &alice.account_id_hex, (1, 1))
+            .await
+            .expect("signed-out searches do not require an MLS worker");
         assert_eq!(signed_out.json["users"].as_array().unwrap().len(), 1);
         assert_eq!(
             signed_out.json["users"][0]["account_id_hex"],
@@ -353,29 +302,12 @@ mod tests {
         assert_eq!(signed_out.json["users"][0]["radius"], 255);
         alice_home.add_public_account(&bob.account_id_hex).unwrap();
         runtime.reconcile_accounts().await.unwrap();
-        let public_only = users_command_with_runtime(
-            &alice_home,
-            &app,
-            &runtime,
-            UsersCommand::Search {
-                query: "co-member-needle".into(),
-                radius: (1, 1),
-            },
-            Some(bob.account_id_hex.clone()),
-        )
-        .await
-        .expect("public-only searches do not require an MLS worker");
+        let public_only = search(hosted, &bob.account_id_hex, (1, 1))
+            .await
+            .expect("public-only searches do not require an MLS worker");
         assert_eq!(public_only.json["account_id"], bob.account_id_hex);
         runtime.shutdown().await;
         relay.shutdown();
-    }
-
-    #[tokio::test]
-    async fn a_search_without_a_runtime_asks_for_no_co_members() {
-        let seeds = radius_one_seeds(None, &account(true, false), 1)
-            .await
-            .expect("no runtime yields no seeds rather than failing");
-        assert!(seeds.is_empty());
     }
 
     #[test]

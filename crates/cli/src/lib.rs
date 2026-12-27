@@ -727,13 +727,10 @@ async fn execute_inner(
         cli.daemon_discovery_relays.clone(),
         account_home.clone(),
     )?;
+    if commands::runs_on_runtime(&command) {
+        return commands::run_one_shot(&account_home, &app, command, account_flag, relay).await;
+    }
     match command {
-        Command::UsageDiagnostics { command } => {
-            let runtime = app.runtime();
-            marmot_app::configure_product_analytics_from_environment(&runtime, "daemon");
-            usage_diagnostics_command(&runtime, command)
-        }
-        Command::Devices { .. } => Err(WnError::DevicesRequireDaemon),
         Command::Debug { command } => {
             commands::debug::debug_command(&account_home, &app, command, account_flag)
         }
@@ -786,7 +783,6 @@ async fn execute_inner(
         Command::Whoami => {
             commands::account::whoami_command(&account_home, &app, runtime_info, account_flag)
         }
-        Command::Logout { pubkey } => commands::account::logout_command(&app, pubkey).await,
         Command::ExportNsec { pubkey } => commands::account::export_nsec_command(pubkey),
         Command::Account { command } | Command::Accounts { command } => {
             commands::account::account_command(
@@ -805,71 +801,6 @@ async fn execute_inner(
             )
             .await
         }
-        Command::Keys { command } => {
-            commands::key_package::key_package_command(&account_home, &app, command, account_flag)
-                .await
-        }
-        Command::Chats { command } => {
-            commands::chats::chats_command(&account_home, &app, command, account_flag).await
-        }
-        Command::Media { command } => {
-            commands::media::media_command(&account_home, &app, command, account_flag).await
-        }
-        Command::Group {
-            command,
-            accept_stale,
-            accept_undelivered,
-        } => {
-            commands::groups::group_command(
-                &account_home,
-                &app,
-                command,
-                account_flag,
-                crate::commands::groups::AcceptedGroupChangeRisks {
-                    stale: accept_stale,
-                    undelivered: accept_undelivered,
-                },
-            )
-            .await
-        }
-        Command::Groups {
-            command,
-            accept_stale,
-            accept_undelivered,
-        } => {
-            commands::groups::groups_command(
-                &account_home,
-                &app,
-                command,
-                account_flag,
-                crate::commands::groups::AcceptedGroupChangeRisks {
-                    stale: accept_stale,
-                    undelivered: accept_undelivered,
-                },
-            )
-            .await
-        }
-        Command::Message { command } | Command::Messages { command } => {
-            commands::messages::message_command(&account_home, &app, command, account_flag).await
-        }
-        Command::Follows { command } => {
-            commands::follows::follows_command(&account_home, &app, command, account_flag, relay)
-                .await
-        }
-        Command::Profile { command } => {
-            commands::profile::profile_command(&account_home, &app, command, account_flag, relay)
-                .await
-        }
-        Command::Relays { command } => {
-            commands::relays::relays_command(&account_home, &app, command, account_flag, relay)
-                .await
-        }
-        Command::Settings { .. } | Command::Reset { .. } => {
-            unreachable!("offline commands are dispatched before the app is built")
-        }
-        Command::Users { command } => {
-            commands::users::users_command(&account_home, &app, command, account_flag).await
-        }
         Command::Notifications { command } => {
             commands::notifications::notifications_command(command)
         }
@@ -882,7 +813,26 @@ async fn execute_inner(
             ensure_signing_capable(&account)?;
             commands::sync::sync_command(&app, account).await
         }
-        Command::RelayStats => commands::relay_stats::relay_stats_command(&app).await,
+        Command::Settings { .. } | Command::Reset { .. } => {
+            unreachable!("offline commands are dispatched before the app is built")
+        }
+        Command::Devices { .. }
+        | Command::Logout { .. }
+        | Command::Keys { .. }
+        | Command::Chats { .. }
+        | Command::Media { .. }
+        | Command::Group { .. }
+        | Command::Groups { .. }
+        | Command::Message { .. }
+        | Command::Messages { .. }
+        | Command::Follows { .. }
+        | Command::Profile { .. }
+        | Command::Relays { .. }
+        | Command::UsageDiagnostics { .. }
+        | Command::Users { .. }
+        | Command::RelayStats => {
+            unreachable!("`run_one_shot` answers the commands that run on a runtime")
+        }
     }
 }
 

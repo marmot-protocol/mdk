@@ -1,26 +1,26 @@
 //! Thin dev CLI rendering over the daemon-owned device-link and roster APIs.
 
-use marmot_account::AccountHome;
 use marmot_app::{
     DeviceLinkChoices, DeviceLinkEndReason, DeviceLinkPromptState, DeviceLinkSnapshot,
-    DeviceSecurityStatus, KeyPackageSlotStatus, LinkedDeviceStatus, MarmotAppRuntime,
-    NewDeviceLinkState,
+    DeviceSecurityStatus, KeyPackageSlotStatus, LinkedDeviceStatus, NewDeviceLinkState,
 };
 use serde_json::{Value, json};
 
 use crate::args::{DeviceLinkCommand, DevicesCommand};
+use crate::commands::{CommandContext, RuntimeHost};
 use crate::{
-    CommandOutput, WnError, ensure_signing_ready, npub_for_account_id, resolve_account,
-    terminal_safe_text,
+    CommandOutput, WnError, ensure_signing_ready, npub_for_account_id, terminal_safe_text,
 };
 
-pub(crate) async fn devices_command_with_runtime(
-    home: &AccountHome,
-    runtime: &MarmotAppRuntime,
+pub(crate) async fn devices_command(
+    ctx: &CommandContext<'_>,
     command: DevicesCommand,
-    account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
-    let account = resolve_account(home, account_flag)?;
+    if matches!(ctx.host, RuntimeHost::OneShot) {
+        return Err(WnError::DevicesRequireDaemon);
+    }
+    let runtime = ctx.runtime;
+    let account = ctx.account()?;
     ensure_signing_ready(runtime, &account).await?;
     let npub = npub_for_account_id(&account.account_id_hex)?;
     match command {
