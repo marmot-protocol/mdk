@@ -502,19 +502,20 @@ async fn runtime_catch_up_group_bounds_queue_wait_from_api_entry() {
         .await
         .expect("first catch-up holds the worker on the relay sweep");
 
-    // Issue a second catch_up_group with a short 250 ms budget while the worker
+    // Issue a second catch_up_group with a short 10 ms budget while the worker
     // is held by the first call: it must return `TimedOut` promptly from API
-    // entry without waiting for the first call to finish.
+    // entry without extending the caller's deadline or waiting for the first
+    // call to finish.
     let started = tokio::time::Instant::now();
     let queued_outcome = runtime
-        .catch_up_group(&acc.label, &group_id, Some(Duration::from_millis(250)))
+        .catch_up_group(&acc.label, &group_id, Some(Duration::from_millis(10)))
         .await
         .unwrap();
     let elapsed = started.elapsed();
     assert_eq!(queued_outcome, GroupCatchUpOutcome::TimedOut);
     assert!(
-        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
-        "queued catch_up_group must honor API-entry budget promptly, elapsed={elapsed:?}"
+        elapsed >= Duration::from_millis(8) && elapsed < Duration::from_millis(200),
+        "queued catch_up_group must honor exact API-entry budget without response-grace overrun, elapsed={elapsed:?}"
     );
 
     // Release the first sweep; the worker finishes it and discards the already-
@@ -533,9 +534,10 @@ async fn runtime_catch_up_group_bounds_queue_wait_from_api_entry() {
 }
 
 /// Regression for #2283: in a two-relay group where Relay A holds the missing
-/// real Commit and Relay B hangs on historical sweeps, `catch_up_group` must
-/// admit and converge Relay A's Commit within its 5 s budget instead of letting
-/// unresponsive Relay B burn the budget into `TimedOut`.
+/// real Commit and Relay B is in active durable cooldown (off the ordinary
+/// admission frontier) while still hanging on catch-up sweeps, sibling-fairness
+/// sub-bounding must let Relay A run, admit, and converge its Commit within the
+/// 5 s budget instead of letting unresponsive Relay B burn the entire budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_catch_up_group_two_relays_settles_healthy_commit_when_second_relay_hangs() {
     let hide_live_a = HideLiveGroupEvents::default();

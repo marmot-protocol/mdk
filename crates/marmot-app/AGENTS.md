@@ -1092,7 +1092,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   tails are a query read fresh in each turn, never stored. A quantum's outcome comes from `quantum::classify` alone (the plan's outcome table): newly
   covered seconds settle `Advanced` before any relay verdict, a local write failure outranks both, and a deadline
   reached right after a `rate-limited:` reply settles `RateLimited`. Every event byte a required relay sends is
-  charged to the account's rolling hour, cut and discarded replies included; best-effort relays are never charged.
+  charged to the account's rolling hour, cut and discarded replies included; best-effort relays and foreground
+  single-group catch-up quanta (`catch_up_group`, which also preserve active shared relay cooldowns and use
+  `scoped_debt_turn` without account-wide ledger pruning or unrelated housekeeping) are exempt so user-initiated
+  catch-up cannot trip the shared account breaker or touch unrelated groups.
   A quantum cut by its deadline, shutdown or the pass deadline interrupts its request in flight rather than dropping
   it, so the reply it was reading is charged too (`SweepRelay::interrupt`); an interrupted request is no answer and
   never clears a rate limit. Runtime shutdown tears the relay plane down alongside the workers' runner stops, so a

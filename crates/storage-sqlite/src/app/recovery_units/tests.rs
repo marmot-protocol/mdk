@@ -4082,3 +4082,65 @@ fn clear_recovery_route_pacing_and_budget_for_routes_spares_unrelated_routes() {
         "clearing target group routes must preserve account_recovery_budget"
     );
 }
+
+#[test]
+fn settle_recovery_unit_foreground_preserves_active_cooldown_on_unreachable_and_rate_limited() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let route = TransportReconciliationRoute::Group([0x99u8; 32]);
+    let policy = TEST_POLICY;
+
+    // Put the relay into an active durable cooldown via normal background
+    // unreachable attempts.
+    for i in 0..policy.cooldown_after_unreachable {
+        let now = NOW + i as u64;
+        app.begin_recovery_unit_attempt(&route, RELAY, None, now)
+            .unwrap();
+        app.settle_recovery_unit(
+            &route,
+            RELAY,
+            RecoveryUnitOutcome::Unreachable,
+            &policy,
+            now,
+        )
+        .unwrap();
+    }
+    let before = app
+        .recovery_relay_health(RELAY)
+        .unwrap()
+        .expect("relay health row")
+        .cooldown
+        .expect("relay should be cooling down");
+    assert!(before.1 > NOW + 10);
+
+    // Foreground `Unreachable` and `RateLimited` settlements while the relay is
+    // already cooling must preserve both `since` and `until` rather than
+    // escalating the shared cooldown.
+    for (offset, outcome) in [
+        (10, RecoveryUnitOutcome::Unreachable),
+        (11, RecoveryUnitOutcome::RateLimited),
+    ] {
+        app.begin_recovery_unit_attempt_foreground(&route, RELAY, None, NOW + offset)
+            .unwrap();
+        app.settle_recovery_unit_foreground(
+            &route,
+            RELAY,
+            outcome,
+            None,
+            RecoveryRoutePacingUpdate::Unchanged,
+            &policy,
+            NOW + offset,
+        )
+        .unwrap();
+        let after = app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .expect("relay health row")
+            .cooldown
+            .expect("cooldown must remain active");
+        assert_eq!(
+            after, before,
+            "foreground {outcome:?} must not escalate an active shared relay cooldown"
+        );
+    }
+}

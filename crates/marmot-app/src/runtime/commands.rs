@@ -2273,13 +2273,12 @@ impl AccountManager {
                 return Ok(crate::GroupCatchUpOutcome::Cancelled);
             }
         }
-        // Allow a brief grace window after `deadline` once the command is
-        // queued so a worker finishing right at the deadline (for example
-        // settling an already-Ready convergence pass) delivers `CaughtUp`
-        // instead of racing the outer timer into `TimedOut`.
-        const CATCH_UP_RESPONSE_GRACE: Duration = Duration::from_millis(250);
-        let response_deadline = deadline + CATCH_UP_RESPONSE_GRACE;
+        // Keep the caller's outer deadline exact (even while queued behind a
+        // busy worker), prioritizing a ready worker response or shutdown first.
+        // Settlement headroom is reserved *inside* `deadline` by
+        // `catch_up_group_through_runner`.
         tokio::select! {
+            biased;
             result = response => match result {
                 Ok(Err(AppError::RuntimeStopping)) => Ok(crate::GroupCatchUpOutcome::Cancelled),
                 Ok(outcome) => outcome,
@@ -2291,11 +2290,11 @@ impl AccountManager {
                     }
                 }
             },
-            _ = tokio::time::sleep_until(response_deadline) => {
-                Ok(crate::GroupCatchUpOutcome::TimedOut)
-            }
             _ = shutdown.wait_for(|stopping| *stopping) => {
                 Ok(crate::GroupCatchUpOutcome::Cancelled)
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                Ok(crate::GroupCatchUpOutcome::TimedOut)
             }
         }
     }

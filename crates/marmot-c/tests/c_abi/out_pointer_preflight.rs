@@ -1174,7 +1174,7 @@ fn catch_up_accounts_and_notification_next_event_preflight_and_emit_drain_marker
 }
 
 #[test]
-fn catch_up_group_preflights_null_out_and_forwards_optional_budget() {
+fn catch_up_group_preflights_null_out_and_returns_not_behind_on_healthy_group() {
     let mut fixture = ClientFixture::new();
     fixture.populate();
 

@@ -61,6 +61,19 @@ const CONVERGENCE_CANCEL_POLL: Duration = Duration::from_millis(50);
 /// when another relay is still pending in a multi-relay group (mdk#2283).
 const CATCH_UP_SETTLE_RESERVE: Duration = Duration::from_millis(1_500);
 
+/// Maximum headroom reserved *inside* a caller's budget for settling an
+/// already-ready convergence pass and delivering the worker reply before the
+/// caller's outer `deadline` fires (never extends `deadline`).
+const CATCH_UP_REPLY_RESERVE: Duration = Duration::from_millis(150);
+
+fn reserve_runner_settlement_tail(now: Instant, deadline: Instant) -> Instant {
+    let Some(remaining) = deadline.checked_duration_since(now) else {
+        return deadline;
+    };
+    let reserve = (remaining / 10).min(CATCH_UP_REPLY_RESERVE);
+    deadline.checked_sub(reserve).unwrap_or(deadline)
+}
+
 impl AppClient {
     /// Hand the account's recovery runner one bounded single-group catch-up
     /// until `deadline`, returning immediately when `group_id` is not behind.
@@ -88,6 +101,11 @@ impl AppClient {
             return Ok(GroupCatchUpOutcome::StillBehind);
         }
         let bound = PassBound::until(deadline);
+        let runner_bound = PassBound {
+            deadline: reserve_runner_settlement_tail(Instant::now(), deadline),
+            stop: bound.stop.child_token(),
+            repair_until: None,
+        };
         // Refresh route state before handing off to the runner, mirroring
         // `repair_full_history_through_runner`.
         self.refresh_sync_routes_recording_pending_refresh()?;
@@ -105,7 +123,7 @@ impl AppClient {
                         exhausted_units,
                         cut_units,
                     },
-                    bound.clone(),
+                    runner_bound.clone(),
                     cancelled,
                 )
                 .await
@@ -128,11 +146,20 @@ impl AppClient {
                         GroupCatchUpOutcome::StillBehind
                             if !cancelled()
                                 && !bound.stop.is_cancelled()
-                                && Instant::now() < bound.deadline =>
+                                && Instant::now() < runner_bound.deadline =>
                         {
                             reopen_gap = false;
                             exhausted_units = next_exhausted;
                             cut_units = next_cut;
+                        }
+                        GroupCatchUpOutcome::StillBehind
+                            if !cancelled() && !bound.stop.is_cancelled() =>
+                        {
+                            return self
+                                .settle_ready_group_convergence_only(
+                                    &group_id, &bound, shutdown, cancelled,
+                                )
+                                .await;
                         }
                         other => return Ok(other),
                     }
@@ -271,21 +298,13 @@ impl AppClient {
                         (now + Duration::from_millis(remaining_ms.max(1))).min(bound.deadline);
                     while Instant::now() < wake_at {
                         if cancelled() || bound.stop.is_cancelled() {
-                            return Ok(if caught_up {
-                                GroupCatchUpOutcome::CaughtUp
-                            } else {
-                                GroupCatchUpOutcome::Cancelled
-                            });
+                            return Ok(GroupCatchUpOutcome::Cancelled);
                         }
                         let step_until = (Instant::now() + CONVERGENCE_CANCEL_POLL).min(wake_at);
                         tokio::time::sleep_until(step_until).await;
                     }
                     if Instant::now() >= bound.deadline {
-                        return Ok(if caught_up {
-                            GroupCatchUpOutcome::CaughtUp
-                        } else {
-                            GroupCatchUpOutcome::TimedOut
-                        });
+                        return Ok(GroupCatchUpOutcome::TimedOut);
                     }
                 }
                 ConvergenceScheduleState::Idle
@@ -339,8 +358,10 @@ fn convergence_pass_progressed(
 /// Cap a single untried relay fetch's sub-bound when multiple untried
 /// candidates remain, so one slow or hung relay cannot starve healthy siblings.
 /// Relays cut by this sub-bound are retried with the remaining budget once all
-/// untried siblings have answered, without ever dropping a slow relay from the
-/// admission frontier.
+/// untried siblings have answered, without ever dropping a slow or non-cooling
+/// hung relay from the ordinary admission frontier (if a non-cooling relay
+/// remains unanswered at the deadline, catch-up returns `TimedOut` with staged
+/// events preserved for background recovery).
 fn fetch_sub_bound_for_sibling_fairness(
     parent: &PassBound,
     remaining_untried: usize,
