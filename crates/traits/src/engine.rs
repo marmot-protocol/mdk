@@ -1212,6 +1212,53 @@ pub struct CreateGroupRequest {
     pub initial_admins: Vec<MemberId>,
 }
 
+/// How to found the group that a [`CreateGroupRequest`] describes. The default
+/// founds it in the engine's own MLS ciphersuite, under a random id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreateGroupOptions {
+    /// Registered id of the MLS ciphersuite. `None` is the engine's own.
+    pub ciphersuite: Option<u16>,
+    /// Initial app-component state that is deliberately not added to the
+    /// group's required-component list. It suits progressive presentation
+    /// features such as group avatars: capable members can render it, while it
+    /// does not become a permanent membership gate.
+    pub optional_app_components: Vec<AppComponentData>,
+    /// Private KeyPackages of the account's other devices, authenticated by
+    /// the trusted device group. They cannot weaken the requirements
+    /// negotiated for the request's members, and one whose eligibility cannot
+    /// be established is left out before staging. Their Welcomes are retained
+    /// atomically with the creation, for delivery inside the device group.
+    pub siblings: Vec<SiblingKeyPackage>,
+    /// The group's id, when it has to be known before the group exists.
+    pub chosen: Option<ChosenGroup>,
+}
+
+/// A group id the host chose before the group exists, for a device link
+/// (mdk#2628 item 3.3b) or to bind durable state to the group before its
+/// creation commits. It has 1 to 255 bytes and names no group this device
+/// holds in any state, removed or forgotten copies included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenGroup {
+    pub group_id: GroupId,
+    /// Set if the group is founded for a device link.
+    pub link: Option<FoundingLink>,
+}
+
+/// What a device link asks of the group it founds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundingLink {
+    /// The founding Welcomes are never published from this time on, the end
+    /// of the new device's wait (D40).
+    pub welcome_deliver_until: Timestamp,
+    /// A device group founded with a member adds exactly one KeyPackage, the
+    /// linked device's, and its founding Add sets that device's entry by this
+    /// update: one `SetDevice` for a slot the founding roster does not list,
+    /// announcing that KeyPackage (mdk#2628 D41). No other create carries a
+    /// roster update, and an ordinary create founds a device group with no
+    /// member.
+    pub roster_update: Option<Vec<u8>>,
+}
+
 // ── The trait ───────────────────────────────────────────────────────────────
 
 /// The application-facing contract of the engine.
@@ -1421,25 +1468,6 @@ pub trait CgkaEngine: Send + Sync {
         &mut self,
         req: CreateGroupRequest,
     ) -> Result<(GroupId, SendResult), EngineError>;
-
-    /// Create a group with additional initial GroupContext component state
-    /// that is deliberately not added to the group's required-component list.
-    ///
-    /// Optional state is useful for progressive presentation features such as
-    /// group avatars: capable members can render it, while the state does not
-    /// become a permanent membership gate.
-    fn create_group_with_optional_app_components(
-        &mut self,
-        req: CreateGroupRequest,
-        optional_app_components: Vec<AppComponentData>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        if optional_app_components.is_empty() {
-            return self.create_group(req);
-        }
-        Err(EngineError::Other(
-            "this engine does not support optional initial app-component state".into(),
-        ))
-    }
 
     /// Accept a welcome addressed to the local identity. `unsealed` is the
     /// caller's unsealed content of `welcome_msg`.

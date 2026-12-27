@@ -195,7 +195,7 @@ mod tagged_siblings {
         let created = phone
             .runtime
             .session_mut()
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_options(
                 CreateGroupRequest {
                     name: String::new(),
                     description: String::new(),
@@ -213,9 +213,11 @@ mod tagged_siblings {
                     ],
                     initial_admins: Vec::new(),
                 },
-                device_group.clone(),
-                Some(roster_update),
-                Timestamp(u64::MAX),
+                under_id(
+                    device_group.clone(),
+                    Some(roster_update),
+                    Timestamp(u64::MAX),
+                ),
                 Default::default(),
             )
             .await

@@ -2,8 +2,10 @@ pub mod nostr_stack;
 
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-use cgka_traits::engine::{CreateGroupRequest, KeyPackage, SendIntent};
-use cgka_traits::{GroupId, TransportMessage};
+use cgka_traits::engine::{
+    ChosenGroup, CreateGroupOptions, CreateGroupRequest, FoundingLink, KeyPackage, SendIntent,
+};
+use cgka_traits::{GroupId, Timestamp, TransportMessage};
 use marmot_session::{AccountDeviceSession, PublishWork};
 
 pub(crate) fn group_request(
@@ -17,6 +19,24 @@ pub(crate) fn group_request(
         required_features: vec![],
         app_components: vec![],
         initial_admins: vec![],
+    }
+}
+
+/// Found the group under `group_id`, as a device link does.
+pub(crate) fn under_id(
+    group_id: GroupId,
+    roster_update: Option<Vec<u8>>,
+    welcome_deliver_until: Timestamp,
+) -> CreateGroupOptions {
+    CreateGroupOptions {
+        chosen: Some(ChosenGroup {
+            group_id,
+            link: Some(FoundingLink {
+                welcome_deliver_until,
+                roster_update,
+            }),
+        }),
+        ..Default::default()
     }
 }
 

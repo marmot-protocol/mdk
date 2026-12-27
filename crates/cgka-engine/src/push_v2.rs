@@ -426,7 +426,7 @@ mod tests {
     use super::*;
     use crate::provider::new_crypto;
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-    use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
+    use cgka_traits::engine::{CgkaEngine as _, CreateGroupOptions, CreateGroupRequest};
     use cgka_traits::push_notifications::PUSH_PLATFORM_APNS_BYTE;
     use storage_sqlite::SqliteAccountStorage;
 
@@ -698,7 +698,15 @@ mod tests {
             .build()
             .unwrap();
         let (gid, _) = engine
-            .create_group_with_ciphersuite(push_group("pq push ctx"), pq_suite)
+            .create_group_with_options(
+                push_group("pq push ctx"),
+                CreateGroupOptions {
+                    ciphersuite: Some(pq_suite.into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
             .unwrap();
         let ctx = engine.group_push_v2_context(&gid).unwrap();
         assert_eq!(ctx.ciphersuite_id, u16::from(pq_suite));

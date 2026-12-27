@@ -7,9 +7,9 @@
 )]
 
 use crate::support;
-use crate::support::group_request;
 use crate::support::raw_inbox::{join_raw, seal_and_bind};
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
+use crate::support::{group_request, in_suite, under_id};
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
 };
@@ -23,7 +23,7 @@ use cgka_traits::app_components::{
     encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
 };
 use cgka_traits::engine::{
-    CgkaEngine as _, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
+    CgkaEngine as _, CreateGroupOptions, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::ingest::IngestOutcome;
@@ -284,11 +284,10 @@ fn external_welcome(
     now_secs: u64,
 ) -> TransportMessage {
     let (_, created) = creator
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             request,
-            new_gid.clone(),
+            under_id(new_gid.clone(), None, Timestamp(u64::MAX)),
             None,
-            Timestamp(u64::MAX),
             None,
         )
         .unwrap();
@@ -537,9 +536,11 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
         },
     );
     let (gid, _) = primary
-        .create_group_with_ciphersuite(
+        .create_group_with_options(
             device_group("Device Group", vec![], &roster),
-            DEFAULT_CIPHERSUITE,
+            in_suite(DEFAULT_CIPHERSUITE),
+            None,
+            None,
         )
         .unwrap();
     primary.set_device_tag_group(Some(gid.clone())).unwrap();
@@ -708,7 +709,7 @@ mod pq {
         suite: Ciphersuite,
     ) -> (GroupId, Vec<TransportMessage>) {
         match creator
-            .create_group_with_ciphersuite(request, suite)
+            .create_group_with_options(request, in_suite(suite), None, None)
             .unwrap()
         {
             (gid, SendResult::FoundingGroupCreated { welcomes }) => {
@@ -1289,10 +1290,7 @@ mod pq {
         ));
         assert!(matches!(
             bob_classical_only
-                .create_group_with_ciphersuite(
-                    group_request("Disallowed PQ", vec![]),
-                    PQ_SUITE,
-                ),
+                .create_group_with_options(group_request("Disallowed PQ", vec![]), in_suite(PQ_SUITE), None, None),
             Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
         ));
         assert!(matches!(
@@ -1376,9 +1374,11 @@ mod pq {
             .unwrap();
         let dave_kp_pq = dave.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
         let (alice_classical_gid, _) = alice
-            .create_group_with_ciphersuite(
+            .create_group_with_options(
                 group_request("Classical Match Check", vec![]),
-                DEFAULT_CIPHERSUITE,
+                in_suite(DEFAULT_CIPHERSUITE),
+                None,
+                None,
             )
             .unwrap();
         let pq_epoch_before = alice.epoch_state(&pq_gid);
@@ -1388,19 +1388,13 @@ mod pq {
 
         assert!(matches!(
             alice
-                .create_group_with_ciphersuite(
-                    group_request("Mismatched PQ Create", vec![dave_kp_c.clone()]),
-                    PQ_SUITE,
-                ),
+                .create_group_with_options(group_request("Mismatched PQ Create", vec![dave_kp_c.clone()]), in_suite(PQ_SUITE), None, None),
             Err(EngineError::UnsupportedCiphersuite { got, required })
                 if got == u16::from(DEFAULT_CIPHERSUITE) && required == u16::from(PQ_SUITE)
         ));
         assert!(matches!(
             alice
-                .create_group_with_ciphersuite(
-                    group_request("Mismatched Classical Create", vec![dave_kp_pq.clone()]),
-                    DEFAULT_CIPHERSUITE,
-                ),
+                .create_group_with_options(group_request("Mismatched Classical Create", vec![dave_kp_pq.clone()]), in_suite(DEFAULT_CIPHERSUITE), None, None),
             Err(EngineError::UnsupportedCiphersuite { got, required })
                 if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
         ));
@@ -1483,9 +1477,11 @@ mod pq {
             },
         );
         let (device_gid, _) = alice
-            .create_group_with_ciphersuite(
+            .create_group_with_options(
                 device_group("Device Group", vec![], &roster),
-                DEFAULT_CIPHERSUITE,
+                in_suite(DEFAULT_CIPHERSUITE),
+                None,
+                None,
             )
             .unwrap();
         alice.set_device_tag_group(Some(device_gid)).unwrap();
@@ -1517,7 +1513,12 @@ mod pq {
 
         // Creating and self-updating a PQ chat group tags the PQ leaf cleanly.
         let (pq_chat_gid, _) = alice
-            .create_group_with_ciphersuite(group_request("PQ Tagged Chat", vec![]), PQ_SUITE)
+            .create_group_with_options(
+                group_request("PQ Tagged Chat", vec![]),
+                in_suite(PQ_SUITE),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             alice
@@ -1556,9 +1557,11 @@ mod pq {
             },
         );
         let (pq_device_gid, _) = alice
-            .create_group_with_ciphersuite(
+            .create_group_with_options(
                 device_group("PQ Device Group", vec![], &pq_roster),
-                PQ_SUITE,
+                in_suite(PQ_SUITE),
+                None,
+                None,
             )
             .unwrap();
         alice.set_device_tag_group(Some(pq_device_gid)).unwrap();
@@ -2191,9 +2194,11 @@ mod pq {
         );
 
         let (device_gid, _) = primary
-            .create_group_with_ciphersuite(
+            .create_group_with_options(
                 device_group("Device Group", vec![], &roster),
-                DEFAULT_CIPHERSUITE,
+                in_suite(DEFAULT_CIPHERSUITE),
+                None,
+                None,
             )
             .unwrap();
         primary
@@ -2305,9 +2310,11 @@ mod pq {
             &[],
         );
         let (gid, _) = alice
-            .create_group_with_ciphersuite(
+            .create_group_with_options(
                 group_request("Own Leaf Stale", vec![]),
-                DEFAULT_CIPHERSUITE,
+                in_suite(DEFAULT_CIPHERSUITE),
+                None,
+                None,
             )
             .unwrap();
         assert!(!alice.own_leaf_ciphersuites_stale(&gid).unwrap());
@@ -2505,12 +2512,17 @@ mod pq {
 
         let chosen_dg_id = GroupId::new(vec![0xd9; 16]);
         let (device_gid, create_result) = phone
-            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            .create_group_with_options(
                 pq_device_group_request(laptop_dg_kp, &roster, vec![]),
-                chosen_dg_id.clone(),
-                PQ_SUITE,
-                Some(add_laptop_update),
-                Timestamp(u64::MAX),
+                CreateGroupOptions {
+                    ciphersuite: Some(PQ_SUITE.into()),
+                    ..under_id(
+                        chosen_dg_id.clone(),
+                        Some(add_laptop_update),
+                        Timestamp(u64::MAX),
+                    )
+                },
+                None,
                 None,
             )
             .unwrap();
@@ -2644,12 +2656,14 @@ mod pq {
             .expect("explicit PQ device group verifier must accept tagged KeyPackage");
 
             let (chat_gid, _) = phone
-                .create_group_with_ciphersuite(
+                .create_group_with_options(
                     CreateGroupRequest {
                         app_components: vec![phone_routing(0x50 + chat_idx as u8)],
                         ..group_request(format!("Chat {chat_idx}"), vec![])
                     },
-                    chat_suite,
+                    in_suite(chat_suite),
+                    None,
+                    None,
                 )
                 .unwrap();
             let SendResult::GroupEvolution { pending, .. } = phone
@@ -2846,12 +2860,17 @@ mod pq {
                 },
             );
             let (gid, created) = phone
-                .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                .create_group_with_options(
                     pq_device_group_request(laptop_key_package.clone(), &roster, required_features),
-                    GroupId::new(vec![0xd9; 16]),
-                    PQ_SUITE,
-                    Some(add_laptop),
-                    Timestamp(u64::MAX),
+                    CreateGroupOptions {
+                        ciphersuite: Some(PQ_SUITE.into()),
+                        ..under_id(
+                            GroupId::new(vec![0xd9; 16]),
+                            Some(add_laptop),
+                            Timestamp(u64::MAX),
+                        )
+                    },
+                    None,
                     None,
                 )
                 .unwrap();
@@ -4452,11 +4471,10 @@ mod pq {
         let ordinary_kp_bob = bob.fresh_key_package().unwrap();
         let (mut mallory, _) = open_reinit_client(None, b"neg-mallory", &clock);
         let (_, forged_created) = mallory
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_options(
                 group_request("Spoof", vec![ordinary_kp_bob]),
-                expected_new_gid.clone(),
+                under_id(expected_new_gid.clone(), None, Timestamp(u64::MAX)),
                 None,
-                Timestamp(u64::MAX),
                 None,
             )
             .unwrap();
@@ -4550,11 +4568,10 @@ mod pq {
         let ordinary_kp_bob2 = bob.fresh_key_package().unwrap();
         let (mut mallory2, _) = open_reinit_client(None, b"neg-mallory-2", &clock);
         let (_, clean_created) = mallory2
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_options(
                 group_request("Unblocked", vec![ordinary_kp_bob2]),
-                expected_new_gid.clone(),
+                under_id(expected_new_gid.clone(), None, Timestamp(u64::MAX)),
                 None,
-                Timestamp(u64::MAX),
                 None,
             )
             .unwrap();
@@ -4670,11 +4687,10 @@ mod pq {
         };
         let set_dev2 = set_device([0x02; 32], e2);
         let (_, dev_created) = bob_dev1
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_options(
                 device_group("", vec![dev2_kp], &dev_roster),
-                dev_gid.clone(),
-                Some(set_dev2),
-                Timestamp(u64::MAX),
+                under_id(dev_gid.clone(), Some(set_dev2), Timestamp(u64::MAX)),
+                None,
                 None,
             )
             .unwrap();
@@ -5135,11 +5151,10 @@ mod pq {
         exchange_kind_462_463(&mut alice, &phase2_coll_gid, None, &mut [&mut bob]);
         settle_phase1(&mut alice, &phase2_coll_gid, Some(coll_new_gid.clone()));
         alice
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_options(
                 group_request("Existing Target", vec![]),
-                coll_new_gid.clone(),
+                under_id(coll_new_gid.clone(), None, Timestamp(u64::MAX)),
                 None,
-                Timestamp(u64::MAX),
                 None,
             )
             .unwrap();
@@ -6591,14 +6606,16 @@ mod pq {
         assert!(cgka_engine::leaf_advertises_push_v2(bob_parsed.leaf_node()));
 
         let (gid, created) = alice
-            .create_group_with_ciphersuite(
+            .create_group_with_options(
                 routed_group(
                     "pq push v2",
                     vec![bob_pq_kp],
                     [0x91; 32],
                     "wss://pq-relay.example",
                 ),
-                PQ_SUITE,
+                in_suite(PQ_SUITE),
+                None,
+                None,
             )
             .unwrap();
         let welcomes = match created {

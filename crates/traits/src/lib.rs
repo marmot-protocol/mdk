@@ -77,9 +77,10 @@ pub use convergence_pass::{
     ConvergencePassRetry, ConvergencePassStep, DurableConvergencePass,
 };
 pub use engine::{
-    AutoPublish, CgkaEngine, CommitOrderingKey, CommitOrderingPriority, CreateGroupRequest,
-    EncryptedMediaSecret, EpochPin, GroupEvent, GroupStateChange, KeyPackage, KeyPackageSource,
-    OutboundWelcome, SealedWelcome, SendAcceptDisposition, SendIntent, SendResult, WelcomeMetadata,
+    AutoPublish, CgkaEngine, ChosenGroup, CommitOrderingKey, CommitOrderingPriority,
+    CreateGroupOptions, CreateGroupRequest, EncryptedMediaSecret, EpochPin, FoundingLink,
+    GroupEvent, GroupStateChange, KeyPackage, KeyPackageSource, OutboundWelcome, SealedWelcome,
+    SendAcceptDisposition, SendIntent, SendResult, WelcomeMetadata,
 };
 pub use engine_state::{
     Disbanded, EpochState, GroupLifecycleState, InvalidTransition, Merging, PendingPublish,

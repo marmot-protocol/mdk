@@ -7,8 +7,8 @@
 //!   `WelcomeRoute` isolation, and abandonment deadline / explicit dismissal cleanup.
 
 use crate::fault_storage::open_observer;
-use crate::support::group_request;
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
+use crate::support::{group_request, in_suite, under_id};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -416,11 +416,10 @@ fn device_group_rejects_all_reinit_surfaces_with_authorization_failed() {
     };
     let set_dev2 = set_device([0x22; 32], e2);
     let (_, created2) = dev1_b
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             device_group("", vec![dev2_kp], &two_dev_roster),
-            chosen_dev_gid.clone(),
-            Some(set_dev2),
-            Timestamp(u64::MAX),
+            under_id(chosen_dev_gid.clone(), Some(set_dev2), Timestamp(u64::MAX)),
+            None,
             None,
         )
         .unwrap();
@@ -911,7 +910,7 @@ fn admin_reinit_allows_routing_relay_migration_while_rejecting_non_admin() {
     let (mut bob, bob_storage) = build_pq_capable(b"reinit-relay-bob");
     let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, created) = alice
-        .create_group_with_ciphersuite(
+        .create_group_with_options(
             CreateGroupRequest {
                 description: "Before relay migration".into(),
                 ..routed_group(
@@ -921,7 +920,9 @@ fn admin_reinit_allows_routing_relay_migration_while_rejecting_non_admin() {
                     "wss://relay.one",
                 )
             },
-            DEFAULT_CIPHERSUITE,
+            in_suite(DEFAULT_CIPHERSUITE),
+            None,
+            None,
         )
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {

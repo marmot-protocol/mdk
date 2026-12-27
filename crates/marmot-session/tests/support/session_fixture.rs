@@ -303,7 +303,7 @@ async fn link_laptop(
     .unwrap();
     let created = phone
         .session_mut()
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             CreateGroupRequest {
                 app_components: vec![
                     AppComponentData {
@@ -317,9 +317,11 @@ async fn link_laptop(
                 ],
                 ..group_request("device group", vec![laptop_kp])
             },
-            device_group.clone(),
-            Some(encode_device_roster_update_v1(&add_laptop_entry).unwrap()),
-            Timestamp(u64::MAX),
+            under_id(
+                device_group.clone(),
+                Some(encode_device_roster_update_v1(&add_laptop_entry).unwrap()),
+                Timestamp(u64::MAX),
+            ),
             Default::default(),
         )
         .await

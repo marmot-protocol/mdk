@@ -1628,7 +1628,7 @@ fn recovery_device_group_refusal() {
     )])
     .unwrap();
     let (group_id, created) = admin
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             CreateGroupRequest {
                 app_components: vec![AppComponentData {
                     component_id: DEVICE_ROSTER_COMPONENT_ID,
@@ -1636,9 +1636,12 @@ fn recovery_device_group_refusal() {
                 }],
                 ..group_request("device recovery refusal", vec![key_package])
             },
-            chosen,
-            Some(encode_device_roster_update_v1(&update).unwrap()),
-            Timestamp(u64::MAX),
+            support::under_id(
+                chosen,
+                Some(encode_device_roster_update_v1(&update).unwrap()),
+                Timestamp(u64::MAX),
+            ),
+            None,
             None,
         )
         .unwrap();

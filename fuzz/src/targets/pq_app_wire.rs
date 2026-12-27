@@ -36,7 +36,7 @@ use cgka_traits::app_components::{
     ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, default_group_components,
 };
 use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
-use cgka_traits::engine::CreateGroupRequest;
+use cgka_traits::engine::{CreateGroupOptions, CreateGroupRequest};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
@@ -427,7 +427,7 @@ fn with_push_v2_engine_fixture<R>(f: impl FnOnce(&PushV2EngineFixture) -> R) -> 
                 .expect("build push_v2 verification engine");
 
             let (classical_group, _) = engine
-                .create_group_with_ciphersuite(
+                .create_group_with_options(
                     CreateGroupRequest {
                         name: "push-v2-classical".into(),
                         description: String::new(),
@@ -436,12 +436,17 @@ fn with_push_v2_engine_fixture<R>(f: impl FnOnce(&PushV2EngineFixture) -> R) -> 
                         app_components: Vec::new(),
                         initial_admins: Vec::new(),
                     },
-                    DEFAULT_CIPHERSUITE,
+                    CreateGroupOptions {
+                        ciphersuite: Some(DEFAULT_CIPHERSUITE.into()),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
                 )
                 .expect("create classical push_v2 group");
 
             let (pq_group, _) = engine
-                .create_group_with_ciphersuite(
+                .create_group_with_options(
                     CreateGroupRequest {
                         name: "push-v2-pq".into(),
                         description: String::new(),
@@ -450,7 +455,12 @@ fn with_push_v2_engine_fixture<R>(f: impl FnOnce(&PushV2EngineFixture) -> R) -> 
                         app_components: Vec::new(),
                         initial_admins: Vec::new(),
                     },
-                    PQ_SUITE,
+                    CreateGroupOptions {
+                        ciphersuite: Some(PQ_SUITE.into()),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
                 )
                 .expect("create pq push_v2 group");
 

@@ -21,8 +21,8 @@ use cgka_traits::app_components::{
     DeviceRosterV1, DeviceSlotId, DeviceTagClaim, derive_suite_slot,
 };
 use cgka_traits::engine::{
-    CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, KeyPackage, OutboundWelcome,
-    SealedWelcome, SendIntent, SupersededIntentReport,
+    CreateGroupOptions, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, KeyPackage,
+    OutboundWelcome, SealedWelcome, SendIntent, SupersededIntentReport,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::group::{Group, Member};

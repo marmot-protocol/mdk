@@ -18,12 +18,13 @@ use cgka_engine::account_identity_proof::{
 };
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::openmls_projection::project_mls_message;
-use cgka_engine::{Engine, EngineBuilder, OsEntropy};
+use cgka_engine::{Ciphersuite, Engine, EngineBuilder, OsEntropy};
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{
-    CgkaEngine, CreateGroupRequest, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+    CgkaEngine, ChosenGroup, CreateGroupOptions, CreateGroupRequest, FoundingLink, KeyPackage,
+    OutboundWelcome, SendIntent, SendResult,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
@@ -249,6 +250,32 @@ pub fn group_request(name: impl Into<String>, members: Vec<KeyPackage>) -> Creat
         required_features: vec![],
         app_components: vec![],
         initial_admins: vec![],
+    }
+}
+
+/// Found the group in `suite`, whatever the engine's own is.
+pub fn in_suite(suite: Ciphersuite) -> CreateGroupOptions {
+    CreateGroupOptions {
+        ciphersuite: Some(suite.into()),
+        ..Default::default()
+    }
+}
+
+/// Found the group under `group_id`, as a device link does.
+pub fn under_id(
+    group_id: GroupId,
+    roster_update: Option<Vec<u8>>,
+    welcome_deliver_until: Timestamp,
+) -> CreateGroupOptions {
+    CreateGroupOptions {
+        chosen: Some(ChosenGroup {
+            group_id,
+            link: Some(FoundingLink {
+                welcome_deliver_until,
+                roster_update,
+            }),
+        }),
+        ..Default::default()
     }
 }
 

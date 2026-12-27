@@ -4,7 +4,7 @@ use crate::storage_fixture;
 use crate::support::nostr_stack::seal_and_bind;
 use crate::support::{
     chat_message, create_confirmed_group, group_request, invite_member, legacy_group_welcome,
-    rename_group, selfremove_registry,
+    rename_group, selfremove_registry, under_id,
 };
 
 use storage_fixture::{duplicate_test_key, raw_test_key, relaxed_storage_dir};
@@ -27,7 +27,7 @@ use cgka_traits::app_event::{
     AppMessageRetentionDecision, MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent,
 };
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-use cgka_traits::engine::{CreateGroupRequest, GroupEvent, SendIntent};
+use cgka_traits::engine::{CreateGroupOptions, CreateGroupRequest, GroupEvent, SendIntent};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
@@ -1406,12 +1406,12 @@ async fn a_create_is_judged_by_the_limits_its_warm_up_found() {
         let mut runtime = recording_runtime(alice, adapter.clone(), routing);
 
         let created = runtime
-            .prepare_create_group_with_optional_app_components_and_audit_context(
+            .prepare_create_group(
                 group_request(
                     "create warm-up",
                     vec![bob.fresh_key_package().await.unwrap()],
                 ),
-                Vec::new(),
+                CreateGroupOptions::default(),
                 Default::default(),
             )
             .await;
@@ -7670,12 +7670,12 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
 
     let gid = GroupId::new(vec![0xd1; 16]);
     let created = runtime
-        .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+        .prepare_create_group(
             group_request(String::new(), Vec::new()),
-            gid.clone(),
-            DEFAULT_CIPHERSUITE_ID,
-            None,
-            Timestamp(u64::MAX),
+            CreateGroupOptions {
+                ciphersuite: Some(DEFAULT_CIPHERSUITE_ID),
+                ..under_id(gid.clone(), None, Timestamp(u64::MAX))
+            },
             Default::default(),
         )
         .await
@@ -7686,12 +7686,12 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
         DEFAULT_CIPHERSUITE_ID
     );
     let error = runtime
-        .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+        .prepare_create_group(
             group_request(String::new(), Vec::new()),
-            GroupId::new(vec![0xd2; 16]),
-            0x0020,
-            None,
-            Timestamp(u64::MAX),
+            CreateGroupOptions {
+                ciphersuite: Some(0x0020),
+                ..under_id(GroupId::new(vec![0xd2; 16]), None, Timestamp(u64::MAX))
+            },
             Default::default(),
         )
         .await

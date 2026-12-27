@@ -425,12 +425,12 @@ async fn create_group_in(
         inviter.create_group(request).await
     } else {
         inviter
-            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            .create_group_with_options(
                 request,
-                GroupId::new(vec![0xc2; 16]),
-                ciphersuite,
-                None,
-                Timestamp(u64::MAX),
+                CreateGroupOptions {
+                    ciphersuite: Some(ciphersuite),
+                    ..under_id(GroupId::new(vec![0xc2; 16]), None, Timestamp(u64::MAX))
+                },
                 Default::default(),
             )
             .await
@@ -1672,20 +1672,17 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
     // 1. Founding create passes WelcomeSizeCheck and retains single-recipient Welcomes
     // under `create_tight_limit`.
     let (group_id, _) = runtime
-        .create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "sized".into(),
-                description: String::new(),
-                members: create_invitees
-                    .iter()
-                    .map(|(_, _, kp)| kp.clone())
-                    .collect(),
-                required_features: Vec::new(),
-                app_components: vec![nostr_routing()],
-                initial_admins: Vec::new(),
-            },
-            Default::default(),
-        )
+        .create_group(CreateGroupRequest {
+            name: "sized".into(),
+            description: String::new(),
+            members: create_invitees
+                .iter()
+                .map(|(_, _, kp)| kp.clone())
+                .collect(),
+            required_features: Vec::new(),
+            app_components: vec![nostr_routing()],
+            initial_admins: Vec::new(),
+        })
         .await
         .expect("single-recipient founding Welcomes must fit under create_tight_limit");
 

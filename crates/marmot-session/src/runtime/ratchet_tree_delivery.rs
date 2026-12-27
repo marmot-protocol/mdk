@@ -25,11 +25,11 @@ use std::sync::Arc;
 use cgka_engine::reinit::reinit_tombstone_encrypted_media_v2_blossom_endpoints;
 use cgka_traits::OutboundIntentStorage as _;
 use cgka_traits::app_components::{
-    AppComponentData, BLOSSOM_LOCATOR_KIND_V1, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
+    BLOSSOM_LOCATOR_KIND_V1, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, decode_encrypted_media_policy_v1,
     decode_encrypted_media_policy_v2,
 };
-use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult, SiblingKeyPackage};
+use cgka_traits::engine::{CreateGroupOptions, CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlob, OutboundRatchetTreeMode, RATCHET_TREE_MAX_UPLOAD_ENDPOINTS,
@@ -473,18 +473,11 @@ where
     pub async fn prepare_and_upload_founding_create_reference(
         &mut self,
         request: CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: Vec<AppComponentData>,
-        siblings: Vec<SiblingKeyPackage>,
+        options: CreateGroupOptions,
         recipients: &[MemberId],
         endpoints: &[String],
     ) -> AccountResult<SessionPreparedFoundingCreate> {
-        let prepared = self.prepare_founding_create_reference(
-            request,
-            ciphersuite,
-            optional_app_components,
-            siblings,
-        )?;
+        let prepared = self.prepare_founding_create_reference(request, options)?;
         let blob_sha256 = *prepared.blob_sha256();
         let Some(blob) = self.ratchet_tree_custody().outbound_blob(&blob_sha256)? else {
             let _ = self.abort_prepared_founding_create(prepared, "missing_blob");

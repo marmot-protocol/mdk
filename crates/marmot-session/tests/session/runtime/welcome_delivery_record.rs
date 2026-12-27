@@ -1409,10 +1409,8 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
     // Measure the exact 0-bit sealed Welcome length for this founding create.
     let measured = runtime
         .measure_founding_inline_welcomes(
-            pow_founding_request("pow boundary", carol_kp_measure),
-            None,
-            vec![],
-            vec![],
+            &pow_founding_request("pow boundary", carol_kp_measure),
+            &CreateGroupOptions::default(),
         )
         .unwrap();
     let base_len = sealer.sealed_welcome_len(&measured.welcomes[0]);
@@ -1430,9 +1428,9 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
     adapter.inner.cached_pow.lock().unwrap().insert(inbox, 16);
 
     let err = runtime
-        .prepare_create_group_with_optional_app_components_and_audit_context(
+        .prepare_create_group(
             pow_founding_request("pow boundary", carol_kp_pow),
-            vec![],
+            CreateGroupOptions::default(),
             marmot_forensics::AuditEventContext::default(),
         )
         .await

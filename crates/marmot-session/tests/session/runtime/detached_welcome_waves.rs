@@ -412,7 +412,7 @@ async fn an_interrupted_maintenance_release_stays_owed() {
             vec![TransportEndpoint(format!("wss://{name}-inbox.example"))],
         );
         let created = runtime
-            .prepare_create_group_with_audit_context(
+            .prepare_create_group(
                 CreateGroupRequest {
                     name: format!("{name}'s group"),
                     description: String::new(),
@@ -421,6 +421,7 @@ async fn an_interrupted_maintenance_release_stays_owed() {
                     app_components: Vec::new(),
                     initial_admins: Vec::new(),
                 },
+                CreateGroupOptions::default(),
                 Default::default(),
             )
             .await

@@ -17,7 +17,9 @@ use cgka_traits::app_components::{
 use cgka_traits::capabilities::{
     Capability, CapabilityRequirement, Feature, FeatureStatus, RequirementLevel,
 };
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
+use cgka_traits::engine::{
+    CgkaEngine, CreateGroupOptions, CreateGroupRequest, KeyPackage, SendIntent, SendResult,
+};
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::{GroupId, MemberId};
@@ -384,12 +386,17 @@ fn optional_initial_component_state_is_not_a_membership_requirement() {
     let state = vec![0x01, 0x02, 0x03];
 
     let (group_id, _) = alice
-        .create_group_with_optional_app_components(
+        .create_group_with_options(
             group_request("optional-state", vec![bob_kp]),
-            vec![AppComponentData {
-                component_id: TEST_APP_COMPONENT,
-                data: state.clone(),
-            }],
+            CreateGroupOptions {
+                optional_app_components: vec![AppComponentData {
+                    component_id: TEST_APP_COMPONENT,
+                    data: state.clone(),
+                }],
+                ..Default::default()
+            },
+            None,
+            None,
         )
         .expect("an invitee need not support optional initial state");
 
@@ -415,12 +422,17 @@ fn batched_app_components_match_per_id_reads() {
     let state = vec![0x01, 0x02, 0x03];
 
     let (group_id, _) = alice
-        .create_group_with_optional_app_components(
+        .create_group_with_options(
             group_request("batched-reads", vec![]),
-            vec![AppComponentData {
-                component_id: TEST_APP_COMPONENT,
-                data: state.clone(),
-            }],
+            CreateGroupOptions {
+                optional_app_components: vec![AppComponentData {
+                    component_id: TEST_APP_COMPONENT,
+                    data: state.clone(),
+                }],
+                ..Default::default()
+            },
+            None,
+            None,
         )
         .unwrap();
 
@@ -458,7 +470,7 @@ fn group_creation_rejects_component_duplicated_across_required_and_optional_stat
     let mut alice = legacy_on(b"alice", storage.clone(), FeatureRegistry::new(), supported);
 
     let error = alice
-        .create_group_with_optional_app_components(
+        .create_group_with_options(
             CreateGroupRequest {
                 app_components: vec![AppComponentData {
                     component_id: TEST_APP_COMPONENT,
@@ -466,10 +478,15 @@ fn group_creation_rejects_component_duplicated_across_required_and_optional_stat
                 }],
                 ..group_request("duplicate-component-state", vec![])
             },
-            vec![AppComponentData {
-                component_id: TEST_APP_COMPONENT,
-                data: vec![0x02],
-            }],
+            CreateGroupOptions {
+                optional_app_components: vec![AppComponentData {
+                    component_id: TEST_APP_COMPONENT,
+                    data: vec![0x02],
+                }],
+                ..Default::default()
+            },
+            None,
+            None,
         )
         .expect_err("a component cannot appear in both initial-state lists");
 

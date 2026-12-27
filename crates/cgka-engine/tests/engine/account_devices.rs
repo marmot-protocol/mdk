@@ -46,8 +46,8 @@ use cgka_traits::app_components::{
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::OutboundWelcome;
 use cgka_traits::engine::{
-    CgkaEngine, CommitOrderingPriority, CreateGroupRequest, GroupEvent, KeyPackage, SendIntent,
-    SendResult, SiblingKeyPackage,
+    CgkaEngine, CommitOrderingPriority, CreateGroupOptions, CreateGroupRequest, GroupEvent,
+    KeyPackage, SendIntent, SendResult, SiblingKeyPackage,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::group::ProtocolProfile;
@@ -78,7 +78,7 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::support;
 use support::raw_inbox::{ingest_raw, join_raw, seal_and_bind};
-use support::{MockPeeler, pad32, proof_signer, sha256_id};
+use support::{MockPeeler, pad32, proof_signer, sha256_id, under_id};
 
 #[path = "account_devices/send_intents.rs"]
 mod send_intents;

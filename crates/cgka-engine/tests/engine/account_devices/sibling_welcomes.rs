@@ -2088,10 +2088,12 @@ fn a_founding_add_keeps_sibling_and_transport_welcomes_independent() {
     let request = founding_request(vec![public]);
     let (gid, result) = creator
         .engine
-        .create_group_with_siblings_and_audit_context(
+        .create_group_with_options(
             request,
-            Vec::new(),
-            vec![unusable, private.clone()],
+            CreateGroupOptions {
+                siblings: vec![unusable, private.clone()],
+                ..Default::default()
+            },
             None,
             None,
         )
@@ -2177,10 +2179,12 @@ fn an_inadmissible_founding_sibling_does_not_block_other_accounts() {
     });
     let (gid, result) = creator
         .engine
-        .create_group_with_siblings_and_audit_context(
+        .create_group_with_options(
             founding_request(vec![public]),
-            Vec::new(),
-            vec![published, incompatible],
+            CreateGroupOptions {
+                siblings: vec![published, incompatible],
+                ..Default::default()
+            },
             None,
             None,
         )
@@ -2232,10 +2236,12 @@ fn founding_siblings_cannot_bypass_the_other_founders_capabilities() {
     let request = founding_request(vec![public]);
     let (gid, _) = creator
         .engine
-        .create_group_with_siblings_and_audit_context(
+        .create_group_with_options(
             request,
-            Vec::new(),
-            vec![private],
+            CreateGroupOptions {
+                siblings: vec![private],
+                ..Default::default()
+            },
             None,
             None,
         )
@@ -2264,10 +2270,12 @@ fn a_founding_sibling_expiring_at_engine_admission_is_omitted() {
     let public = other.engine.fresh_key_package().unwrap();
     let (gid, result) = creator
         .engine
-        .create_group_with_siblings_and_audit_context(
+        .create_group_with_options(
             founding_request(vec![public]),
-            Vec::new(),
-            vec![private],
+            CreateGroupOptions {
+                siblings: vec![private],
+                ..Default::default()
+            },
             None,
             None,
         )
@@ -2675,10 +2683,12 @@ fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     let founding_sib2 = handed(&mut siblings[1], slot(3), slot(1));
     let (gid1, created) = creator
         .engine
-        .create_group_with_siblings_and_audit_context(
+        .create_group_with_options(
             founding_request(vec![public.clone()]),
-            Vec::new(),
-            vec![founding_sib1.clone(), founding_sib2.clone()],
+            CreateGroupOptions {
+                siblings: vec![founding_sib1.clone(), founding_sib2.clone()],
+                ..Default::default()
+            },
             None,
             None,
         )

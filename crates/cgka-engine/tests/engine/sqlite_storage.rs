@@ -29,7 +29,7 @@ use openmls::prelude::SenderRatchetConfiguration;
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
 use crate::support;
-use support::{MockPeeler, group_request, hash_id, pad32};
+use support::{MockPeeler, group_request, hash_id, pad32, under_id};
 
 const PEELER: MockPeeler = MockPeeler::with_source("sqlite-smoke");
 
@@ -529,11 +529,10 @@ fn local_forget_commits_before_dropping_pending_work_and_survives_reopen() {
     let retained = GroupId::new(vec![0xb2; 48]);
     for id in [&forgotten, &retained] {
         let (created_id, created) = alice
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_options(
                 request(id.as_slice()[0]),
-                id.clone(),
+                under_id(id.clone(), None, Timestamp(u64::MAX)),
                 None,
-                Timestamp(u64::MAX),
                 None,
             )
             .unwrap();
@@ -689,9 +688,19 @@ fn local_forget_commits_before_dropping_pending_work_and_survives_reopen() {
         retained_queue
     );
     let cutoff = reopened.group_local_reset_cutoff(&forgotten).unwrap();
-    assert!(
-        matches!(alice.create_group_with_chosen_id_and_audit_context(request(0xa1), forgotten.clone(), None, Timestamp(u64::MAX), None), Err(EngineError::Other(reason)) if reason == "the chosen id names a group this device forgot")
-    );
+    let again = under_id(forgotten.clone(), None, Timestamp(u64::MAX));
+    for refusal in [
+        alice
+            .measure_founding_inline_welcomes(&request(0xa1), &again)
+            .err(),
+        alice
+            .create_group_with_options(request(0xa1), again, None, None)
+            .err(),
+    ] {
+        assert!(
+            matches!(refusal, Some(EngineError::Other(reason)) if reason == "the chosen id names a group this device forgot")
+        );
+    }
     assert!(!alice.forget_group_local(&forgotten).unwrap());
     assert_eq!(
         reopened.group_local_reset_cutoff(&forgotten).unwrap(),
