@@ -313,7 +313,8 @@ These are the scenarios another implementation should be able to load from JSON 
 - File: `vectors/drop-queued.v1.json`
 - Setup: Alice creates a group with Bob, then Bob sends Alice two app messages.
 - Pressure: the first queued app message is dropped before delivery; the second is delivered.
-- Expected: Alice stays stable, never receives the dropped payload, and receives only the delivered payload.
+- Expected: Alice stays stable, never receives the dropped payload, receives only the delivered payload, and Alice and
+  Bob end in exact canonical equivalence with no pending work.
 
 ### `queue-faults/v1`
 
@@ -329,7 +330,8 @@ These are the scenarios another implementation should be able to load from JSON 
 - File: `vectors/partition-clear-leave.v1.json`
 - Setup: Alice creates a group with Bob. Bob sends while partitioned, then sends after the partition clears and leaves.
 - Pressure: partition, partition repair, and self-remove.
-- Expected: Alice ignores the hidden partitioned payload, receives the visible payload, and ends with Bob removed.
+- Expected: Alice ignores the hidden partitioned payload, receives the visible payload, and ends with Bob removed and
+  no pending work.
 
 ### `delayed-past-epoch-app-message/v1`
 
@@ -343,7 +345,8 @@ These are the scenarios another implementation should be able to load from JSON 
 - File: `vectors/restart-delivery-faults.v1.json`
 - Setup: Alice creates a group with Bob and Carol. Bob sends Alice an app message.
 - Pressure: Bob's message is delayed, Alice restarts, and the released message is duplicated and reordered.
-- Expected: Alice hydrates the stable group after restart and receives Bob's payload once.
+- Expected: Alice hydrates the stable group after restart, receives Bob's payload once, and Alice, Bob, and Carol end
+  in exact canonical equivalence with no pending work.
 
 ### `route-equivalence/v1`
 
@@ -583,7 +586,8 @@ These are real simulator scenarios that are still tied to Rust harness details.
   to a fixed point and settles the recovered pass whenever it comes due, which erases the exact-deadline evidence —
   with it appended, shortening the settle tick to 900ms still passes. Ticking manually costs nothing under
   `--strict-oracle`: `VirtualTimeAdvance` recommends `OracleBehavior::QuiescenceState` *or*
-  `OracleBehavior::NoPendingWorkObserved`, and this scenario asserts `NoPendingWork`.
+  `OracleBehavior::NoPendingWorkObserved` after the last `AdvanceTime`, and this scenario runs `ObserveExact` after
+  its final `AdvanceTime` and asserts `NoPendingWork`.
 - Mutation evidence: deleting the durable pass on reopen, or ignoring the quiescence cutoff, both turn this scenario
   red. Shortening the post-restart settle tick from 300ms to 200ms — landing at 900ms instead of the recovered pass's
   original 1000ms deadline — leaves Carol with an unresolved convergence input and one epoch behind, which is the direct

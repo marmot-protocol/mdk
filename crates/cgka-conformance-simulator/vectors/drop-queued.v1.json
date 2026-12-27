@@ -71,6 +71,13 @@
         "clients": [
           "alice"
         ]
+      },
+      {
+        "type": "observe_exact",
+        "clients": [
+          "alice",
+          "bob"
+        ]
       }
     ]
   },
@@ -89,6 +96,20 @@
       "member_count": 2,
       "received_payloads": [
         "bob:delivered"
+      ]
+    },
+    {
+      "type": "clients_exactly_equivalent",
+      "clients": [
+        "alice",
+        "bob"
+      ]
+    },
+    {
+      "type": "no_pending_work",
+      "clients": [
+        "alice",
+        "bob"
       ]
     }
   ]

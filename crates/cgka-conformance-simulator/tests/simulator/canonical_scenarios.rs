@@ -2425,6 +2425,16 @@ async fn canonical_vector_fixtures_match_generated_traces() {
                 ))
                 .collect::<Vec<_>>()
         );
+        assert!(
+            report.oracle.weak_oracle_warnings.is_empty(),
+            "fixture {fixture_name} failed strict oracle coverage: {:#?}",
+            report.oracle.weak_oracle_warnings
+        );
+        assert!(
+            report.oracle.missing_observed_behaviors.is_empty(),
+            "fixture {fixture_name} missed observed oracle behaviors: {:#?}",
+            report.oracle.missing_observed_behaviors
+        );
         let observed_trace = report
             .observed_trace
             .expect("successful fixture report has an observed trace");

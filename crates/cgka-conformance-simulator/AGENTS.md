@@ -132,8 +132,12 @@ command matrix beside durable evidence.
 ### Oracles and evidence
 
 - **`src/oracle.rs`** — Stimuli, expected/observed behavior classes, weak-oracle warnings, and coverage matrix rows.
-  Declared asserts are expected coverage; only passing assertion observations count as observed. Positive
-  `PayloadCount` asserts cover `AppMessage` without inventing a cross-sender payload order.
+  Declared asserts (`PayloadCount`, `PublicPayloadMultiset`, `PublicGroupState`, `ClientsExactlyEquivalent`,
+  `NoPendingWork`) are expected coverage; only passing assertion observations count as observed. Positive
+  `PayloadCount` asserts cover `AppMessage` without inventing a cross-sender payload order. Post-fault recovery
+  stimuli and `AdvanceTime` require step-ordered post-stimulus checks (this proves check ordering after the last
+  fault rather than requiring the faulted client itself to remain in the group, e.g. when a client leaves during
+  partition).
 - **`src/vector.rs`** — `ScenarioTrace`, observations, and semantic `TraceExpectation` checks: epoch/member/payload
   facts, member additions/removals, client convergence, epoch changes, app invalidations, exact canonical state,
   input dispositions, pending-work blockers, decryptability matrices, settled `ConvergenceDecisionObservation`
@@ -308,8 +312,8 @@ Keep these aligned with [`README.md`](README.md), [`SCENARIOS.md`](SCENARIOS.md)
   tick settles a pass (see `open_convergence_pass_survives_restart_and_walks_the_backlog_to_the_tip`) must tick
   manually: `await_quiescence` settles a pass whenever it comes due and erases the evidence that a specific deadline
   fired. The oracle is not the blocker — `VirtualTimeAdvance` recommends `QuiescenceState` *or*
-  `NoPendingWorkObserved` and coverage is any-of, so a `NoPendingWork` expectation discharges the stimulus under
-  `--strict-oracle`. The multi-process subject is: `process_subject_descriptor` does not advertise
+  `NoPendingWorkObserved`, so a `NoPendingWork` expectation backed by an `ObserveExact` of every named client after
+  the last `AdvanceTime` discharges the stimulus under `--strict-oracle`. The multi-process subject is: `process_subject_descriptor` does not advertise
   `SubjectCapability::VirtualTime`, so preflight rejects `AdvanceTime` as `unsupported_subject_capability`, and
   `node_protocol` has no clock surface to move. Node deadlines would run on real elapsed time — fine for settling slack,
   wrong for landing on a boundary. Keep such scenarios in `tests/simulator/canonical_scenarios.rs` until the node protocol grows
