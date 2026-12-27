@@ -877,8 +877,8 @@ async fn every_device_is_resolved_from_a_single_author_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_single_author_refetch_preserves_only_usable_current_batch_packages() {
     for batch_case in ["valid", "absent", "malformed", "incompatible"] {
-        let (_dir, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
-        member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
+        let (_dir, app, accounts, fetcher) =
+            member_resolution_fixture_in_suite(2, false, founding_suite()).await;
         app.account_home().create_account("inviter").unwrap();
         let mut inviter = client_on_app_relay_plane(&app, "inviter").await;
         let group = inviter

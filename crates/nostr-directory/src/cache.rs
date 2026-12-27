@@ -38,6 +38,15 @@ pub const SEARCH_GRAPH_PROFILE_TTL_SECONDS: i64 = 24 * 60 * 60;
 const CLOSED_DETAIL: &str = "directory cache is closed";
 // Stay below SQLite's historical 999-variable limit.
 pub(crate) const PROFILE_QUERY_BATCH_SIZE: usize = 900;
+/// Per-account directory-cache WAL autocheckpoint threshold (`32 + 250 * 4120 =
+/// ~0.98 MiB` at 4 KiB pages), matching `SqliteSharedStorage` (`shared.sqlite3`).
+/// `app-cache.sqlite3` holds rebuildable directory, preview, availability, and
+/// relay-health cache rows under `synchronous = NORMAL`, so WAL avoids per-write
+/// rollback-journal fsyncs while bounding lingering `-wal` files around 1 MiB.
+const CACHE_WAL_AUTOCHECKPOINT_PAGES: i64 = 250;
+/// Upper bound on `app-cache.sqlite3-wal` after a checkpoint reset, matching
+/// `SqliteSharedStorage`.
+const CACHE_WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 1024 * 1024;
 
 type SearchProfile = (
     storage_sqlite::PublicDirectoryProfileRecord,
@@ -72,6 +81,17 @@ impl DirectoryCache {
     }
 
     fn from_connection(mut conn: Connection) -> Result<Self, DirectoryError> {
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let actual_mode: String =
+            conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if actual_mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "wal_autocheckpoint", CACHE_WAL_AUTOCHECKPOINT_PAGES)?;
+            conn.pragma_update(
+                None,
+                "journal_size_limit",
+                CACHE_WAL_JOURNAL_SIZE_LIMIT_BYTES,
+            )?;
+        }
         configure_statement_cache(&conn, 128)?;
         migrations::run_all(&mut conn)?;
         conn.create_scalar_function(
@@ -2680,5 +2700,29 @@ mod tests {
             .expect("delete obsolete observations");
         let after_prune = reopened.relay_health_observations().unwrap();
         assert_eq!(after_prune, vec![obs_a_nip65, updated_b]);
+    }
+
+    #[test]
+    fn encrypted_directory_cache_enables_bounded_wal_and_normal_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SqlCipherKey::raw([0x43; 32]);
+        let cache = DirectoryCache::open(dir.path().join("app-cache.sqlite3"), &key).unwrap();
+        let conn = cache.lock().unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        let autocheckpoint: i64 = conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .unwrap();
+        let journal_size_limit: i64 = conn
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 1);
+        assert_eq!(autocheckpoint, CACHE_WAL_AUTOCHECKPOINT_PAGES);
+        assert_eq!(journal_size_limit, CACHE_WAL_JOURNAL_SIZE_LIMIT_BYTES);
     }
 }
