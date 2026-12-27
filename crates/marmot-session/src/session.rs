@@ -93,8 +93,9 @@ use cgka_traits::app_components::{
     default_group_components,
 };
 use cgka_traits::engine::{
-    CgkaEngine, CreateGroupRequest, EpochPin, GroupEvent, GroupHydrationQuarantineReason,
-    KeyPackage, OutboundWelcome, SealedWelcome, SendIntent, SendResult, SupersededIntentReport,
+    CgkaEngine, CreateGroupOptions, CreateGroupRequest, EpochPin, GroupEvent,
+    GroupHydrationQuarantineReason, KeyPackage, OutboundWelcome, SealedWelcome, SendIntent,
+    SendResult, SupersededIntentReport,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::{AccountDevicesActivationRefusal, EngineError, PeelerError};
@@ -2228,130 +2229,79 @@ impl AccountDeviceSession {
         self.engine.constructable_capabilities(key_packages)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn create_group(
         &mut self,
         req: CreateGroupRequest,
     ) -> SessionResult<CreateGroupEffects> {
-        tracing::debug!(
-            target: TRACE_TARGET,
-            method = "create_group",
-            invitee_count = req.members.len(),
-            required_feature_count = req.required_features.len(),
-            initial_admin_count = req.initial_admins.len(),
-            "creating group"
-        );
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.create_group(req);
-        self.refresh_welcome_holds();
-        let (group_id, result) = result?;
-        let effects = self
-            .create_effects(&group_id, result, &HashMap::new())
-            .await?;
-        tracing::debug!(
-            target: TRACE_TARGET,
-            method = "create_group",
-            "group created"
-        );
-        Ok(CreateGroupEffects { group_id, effects })
+        self.create_group_with_options(
+            req,
+            CreateGroupOptions::default(),
+            AuditEventContext::default(),
+        )
+        .await
     }
 
-    pub(crate) async fn create_group_with_optional_app_components_and_pow_and_audit_context(
+    /// Create a group as `options` say; see
+    /// [`cgka_engine::Engine::create_group_with_options`]. Its Welcomes are
+    /// neither checked for size nor given proof of work.
+    pub async fn create_group_with_options(
         &mut self,
         req: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
-        welcome_pow: &HashMap<MemberId, u8>,
+        options: CreateGroupOptions,
+        context: AuditEventContext,
+    ) -> SessionResult<CreateGroupEffects> {
+        let unchecked = FoundingWelcomeOptions {
+            size_check: None,
+            pow_targets: &HashMap::new(),
+        };
+        self.create_group_with_welcome_options(req, options, unchecked, context)
+            .await
+    }
+
+    pub(crate) async fn create_group_with_welcome_options(
+        &mut self,
+        req: CreateGroupRequest,
+        options: CreateGroupOptions,
+        welcome: FoundingWelcomeOptions<'_>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
         tracing::debug!(
             target: TRACE_TARGET,
-            method = "create_group_with_audit_context",
+            method = "create_group_with_welcome_options",
             invitee_count = req.members.len(),
+            sibling_count = options.siblings.len(),
             required_feature_count = req.required_features.len(),
             initial_admin_count = req.initial_admins.len(),
             "creating group"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .create_group_with_optional_app_components_and_audit_context(
-                req,
-                optional_app_components,
-                welcome_check,
-                Some(context),
-            );
+        let result =
+            self.engine
+                .create_group_with_options(req, options, welcome.size_check, Some(context));
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
         tracing::debug!(
             target: TRACE_TARGET,
-            method = "create_group_with_audit_context",
+            method = "create_group_with_welcome_options",
             "group created"
         );
-        let effects = self.create_effects(&group_id, result, welcome_pow).await?;
-        Ok(CreateGroupEffects { group_id, effects })
-    }
-
-    /// Prepare a chat whose founding Add includes authenticated private sibling
-    /// KeyPackages, optionally under a pre-allocated `chosen_group_id` and
-    /// explicit supported `ciphersuite`, with per-recipient NIP-13 PoW targets.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "founding group creation with siblings takes request, ciphersuite, components, siblings, optional group id, welcome options, and audit context"
-    )]
-    pub(crate) async fn prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen_group_id: Option<GroupId>,
-        welcome_options: FoundingWelcomeOptions<'_>,
-        context: AuditEventContext,
-    ) -> SessionResult<CreateGroupEffects> {
-        let suite = self.founding_ciphersuite(ciphersuite)?;
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
-                request,
-                suite,
-                optional_app_components,
-                siblings,
-                chosen_group_id,
-                welcome_options.size_check,
-                Some(context),
-            );
-        self.refresh_welcome_holds();
-        let (group_id, result) = result?;
         let effects = self
-            .create_effects(&group_id, result, welcome_options.pow_targets)
+            .create_effects(&group_id, result, welcome.pow_targets)
             .await?;
         Ok(CreateGroupEffects { group_id, effects })
-    }
-
-    fn founding_ciphersuite(
-        &self,
-        id: Option<u16>,
-    ) -> Result<cgka_engine::engine::Ciphersuite, EngineError> {
-        match id {
-            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id),
-            None => Ok(self.engine.ciphersuite()),
-        }
     }
 
     pub fn validate_legacy_invitees_for_founded_group(
         &self,
         full_req: &CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        options: &CreateGroupOptions,
         founding_members: &[KeyPackage],
         legacy_members: &[KeyPackage],
     ) -> SessionResult<()> {
-        let suite = self.founding_ciphersuite(ciphersuite)?;
         Ok(self.engine.validate_legacy_invitees_for_founded_group(
             full_req,
-            suite,
-            optional_app_components,
+            options,
             founding_members,
             legacy_members,
         )?)
@@ -2359,34 +2309,20 @@ impl AccountDeviceSession {
 
     pub fn measure_founding_inline_welcomes(
         &self,
-        req: CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        req: &CreateGroupRequest,
+        options: &CreateGroupOptions,
     ) -> SessionResult<FoundingInlineMeasurement> {
-        let suite = self.founding_ciphersuite(ciphersuite)?;
-        Ok(self.engine.measure_founding_inline_welcomes(
-            req,
-            suite,
-            optional_app_components,
-            siblings,
-        )?)
+        Ok(self.engine.measure_founding_inline_welcomes(req, options)?)
     }
 
     pub fn prepare_founding_create_reference(
         &self,
         req: CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        options: CreateGroupOptions,
     ) -> SessionResult<SessionPreparedFoundingCreate> {
-        let suite = self.founding_ciphersuite(ciphersuite)?;
-        Ok(self.engine.prepare_founding_create_reference(
-            req,
-            suite,
-            optional_app_components,
-            siblings,
-        )?)
+        Ok(self
+            .engine
+            .prepare_founding_create_reference(req, options)?)
     }
 
     pub(crate) async fn commit_prepared_founding_create_with_pow_and_audit_context(
@@ -2414,66 +2350,6 @@ impl AccountDeviceSession {
         Ok(self
             .engine
             .abort_prepared_founding_create(prepared, reason)?)
-    }
-
-    /// Create a group under a group id chosen before it exists, as a device
-    /// link needs; see `Engine::create_group_with_chosen_id_and_audit_context`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn create_group_with_chosen_id_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        group_id: GroupId,
-        roster_update: Option<Vec<u8>>,
-        welcome_deliver_until: Timestamp,
-        context: AuditEventContext,
-    ) -> SessionResult<CreateGroupEffects> {
-        let ciphersuite = u16::from(self.engine.ciphersuite());
-        self.create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-            req,
-            group_id,
-            ciphersuite,
-            roster_update,
-            welcome_deliver_until,
-            context,
-        )
-        .await
-    }
-
-    /// Create a group under an explicit chosen id and MLS ciphersuite; see
-    /// `Engine::create_group_with_chosen_id_and_ciphersuite_and_audit_context`.
-    pub async fn create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        group_id: GroupId,
-        ciphersuite: u16,
-        roster_update: Option<Vec<u8>>,
-        welcome_deliver_until: Timestamp,
-        context: AuditEventContext,
-    ) -> SessionResult<CreateGroupEffects> {
-        let suite = cgka_engine::engine::validate_configured_ciphersuite(ciphersuite)?;
-        tracing::debug!(
-            target: TRACE_TARGET,
-            method = "create_group_with_chosen_id",
-            invitee_count = req.members.len(),
-            "creating group under a chosen id"
-        );
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                req,
-                group_id,
-                suite,
-                roster_update,
-                welcome_deliver_until,
-                Some(context),
-            );
-        self.refresh_welcome_holds();
-        let (group_id, result) = result?;
-        let effects = self
-            .create_effects(&group_id, result, &HashMap::new())
-            .await?;
-        Ok(CreateGroupEffects { group_id, effects })
     }
 
     pub async fn send(&mut self, intent: SendIntent) -> SessionResult<SessionEffects> {
@@ -4041,11 +3917,6 @@ impl AccountDeviceSession {
     /// signature scheme.
     pub fn own_signature_keys(&self) -> SessionResult<Vec<Vec<u8>>> {
         Ok(self.engine.own_signature_keys()?)
-    }
-
-    /// Configured default/primary MLS ciphersuite id for this session.
-    pub fn ciphersuite_id(&self) -> u16 {
-        u16::from(self.engine.ciphersuite())
     }
 
     /// Live MLS ciphersuite id for `group_id`.

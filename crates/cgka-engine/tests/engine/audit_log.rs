@@ -12,7 +12,7 @@
 
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::CgkaEngine;
-use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
+use cgka_traits::engine::{CreateGroupOptions, CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
@@ -27,7 +27,7 @@ use storage_sqlite::{SqliteAccountStorage, SqliteTimingOperation};
 
 use crate::support;
 use support::raw_inbox::{join_raw, raw_unseal, seal_and_bind};
-use support::{MockPeeler, StubPeeler, pad32, proof_signer, signed_builder};
+use support::{MockPeeler, StubPeeler, in_suite, pad32, proof_signer, signed_builder};
 
 fn current_profile_engine(
     seed: &[u8],
@@ -295,7 +295,7 @@ fn epoch_confirmed_inherits_operation_human_action() {
         ..Default::default()
     };
     let (_group_id, send_result) = engine
-        .create_group_with_audit_context(
+        .create_group_with_options(
             CreateGroupRequest {
                 name: "g".into(),
                 description: String::new(),
@@ -304,6 +304,8 @@ fn epoch_confirmed_inherits_operation_human_action() {
                 app_components: vec![],
                 initial_admins: vec![],
             },
+            CreateGroupOptions::default(),
+            None,
             Some(audit_context),
         )
         .expect("create group");
@@ -987,8 +989,10 @@ fn completed_group_creation_keeps_its_context_until_it_returns() {
     let mut engine =
         current_profile_engine(b"completed-create", Box::new(StubPeeler), Some(&audit));
     engine
-        .create_group_with_audit_context(
+        .create_group_with_options(
             group_request(vec![]),
+            CreateGroupOptions::default(),
+            None,
             Some(human_action_context("create_group")),
         )
         .expect("create group");
@@ -1049,7 +1053,7 @@ fn group_context_names_the_groups_own_ciphersuite() {
     engine.audit_engine_context();
     for suite in [DEFAULT_CIPHERSUITE, PQ_SUITE] {
         engine
-            .create_group_with_ciphersuite(group_request(vec![]), suite)
+            .create_group_with_options(group_request(vec![]), in_suite(suite), None, None)
             .unwrap();
     }
     drop(engine);

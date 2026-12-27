@@ -201,11 +201,10 @@ pub(super) fn found_device_group(
     expect_link_welcome(first, &chosen, creator, &key_package);
     let (gid, created) = creator
         .engine
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             device_group_request(&founding, vec![key_package]),
-            chosen,
-            Some(roster_update),
-            NO_WELCOME_DEADLINE,
+            under_id(chosen, Some(roster_update), NO_WELCOME_DEADLINE),
+            None,
             None,
         )
         .unwrap();
@@ -344,15 +343,12 @@ pub(super) fn create_under(
                     announced_entry(initial, joiner_slot, key_package),
                 )])
             });
-    creator
-        .engine
-        .create_group_with_chosen_id_and_audit_context(
-            device_group_request(&founding, key_packages),
-            chosen.clone(),
-            roster_update,
-            NO_WELCOME_DEADLINE,
-            None,
-        )
+    creator.engine.create_group_with_options(
+        device_group_request(&founding, key_packages),
+        under_id(chosen.clone(), roster_update, NO_WELCOME_DEADLINE),
+        None,
+        None,
+    )
 }
 
 pub(super) fn phone_and_laptop() -> (Device, Device, GroupId) {
@@ -507,11 +503,10 @@ fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
     for (case, request, roster_update, error) in refusals {
         let refused = phone
             .engine
-            .create_group_with_chosen_id_and_audit_context(
+            .create_group_with_options(
                 request,
-                chosen.clone(),
-                roster_update,
-                NO_WELCOME_DEADLINE,
+                under_id(chosen.clone(), roster_update, NO_WELCOME_DEADLINE),
+                None,
                 None,
             )
             .expect_err(case);
@@ -552,11 +547,14 @@ fn a_device_groups_founding_add_sets_exactly_its_one_devices_entry() {
     // The refusals left the id free: the link's founding goes through.
     let (gid, created) = phone
         .engine
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             device_group_request(&founding, vec![key_package.clone()]),
-            chosen.clone(),
-            Some(sets_laptop(&key_package)),
-            NO_WELCOME_DEADLINE,
+            under_id(
+                chosen.clone(),
+                Some(sets_laptop(&key_package)),
+                NO_WELCOME_DEADLINE,
+            ),
+            None,
             None,
         )
         .unwrap();
@@ -1009,14 +1007,17 @@ fn a_device_group_holds_only_its_accounts_devices() {
     let bob_kp = bob.engine.fresh_key_package().unwrap();
     let error = phone
         .engine
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             device_group_request(&roster(&[(1, "Phone")]), vec![bob_kp.clone()]),
-            GroupId::new(vec![0x42; 16]),
-            Some(update_bytes(vec![DeviceRosterOperationV1::SetDevice(
-                slot(2),
-                announced_entry(&roster(&[(2, "Bob")]), &slot(2), &bob_kp),
-            )])),
-            NO_WELCOME_DEADLINE,
+            under_id(
+                GroupId::new(vec![0x42; 16]),
+                Some(update_bytes(vec![DeviceRosterOperationV1::SetDevice(
+                    slot(2),
+                    announced_entry(&roster(&[(2, "Bob")]), &slot(2), &bob_kp),
+                )])),
+                NO_WELCOME_DEADLINE,
+            ),
+            None,
             None,
         )
         .expect_err("a device group founded with another account is refused");
@@ -1154,9 +1155,14 @@ fn roster_bytes_are_unknown_data_in_other_groups() {
     let carol_kp = carol.engine.fresh_key_package().unwrap();
     let error = alice
         .engine
-        .create_group_with_optional_app_components(
+        .create_group_with_options(
             group_request("", vec![carol_kp]),
-            vec![roster_component(&roster(&[(1, "Phone")]))],
+            CreateGroupOptions {
+                optional_app_components: vec![roster_component(&roster(&[(1, "Phone")]))],
+                ..Default::default()
+            },
+            None,
+            None,
         )
         .expect_err("an optional roster is refused");
     assert!(

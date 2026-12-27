@@ -389,11 +389,14 @@ async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_
     };
     runtime
         .session_mut()
-        .create_group_with_chosen_id_and_audit_context(
-            device_group_request("device group", &roster, [0x7e; 32], "wss://device-group-rem.example"),
-            device_group.clone(),
-            None,
-            Timestamp(u64::MAX),
+        .create_group_with_options(
+            device_group_request(
+                "device group",
+                &roster,
+                [0x7e; 32],
+                "wss://device-group-rem.example",
+            ),
+            under_id(device_group.clone(), None, Timestamp(u64::MAX)),
             Default::default(),
         )
         .await

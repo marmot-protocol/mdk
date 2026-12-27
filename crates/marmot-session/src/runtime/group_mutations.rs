@@ -100,13 +100,18 @@ where
         })
     }
 
+    /// Create a group and publish its Welcomes.
     pub async fn create_group(
         &mut self,
         request: CreateGroupRequest,
     ) -> AccountResult<(GroupId, AccountDeviceEffects)> {
-        let CreateGroupEffects { group_id, effects } = self.session.create_group(request).await?;
-        self.note_founding_welcomes(&effects);
-        let effects = self.publish_session_effects(effects).await?;
+        let context = AuditEventContext::default();
+        let CreateGroupEffects { group_id, effects } = self
+            .prepare_create_group(request, CreateGroupOptions::default(), context.clone())
+            .await?;
+        let effects = self
+            .publish_prepared_session_effects_with_audit_context(effects, context)
+            .await?;
         Ok((group_id, effects))
     }
 
@@ -117,140 +122,53 @@ where
         Ok(self.session.constructable_capabilities(key_packages)?)
     }
 
-    pub async fn create_group_with_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        context: AuditEventContext,
-    ) -> AccountResult<(GroupId, AccountDeviceEffects)> {
-        let CreateGroupEffects { group_id, effects } = self
-            .prepare_create_group_with_audit_context(request, context.clone())
-            .await?;
-        let effects = self
-            .publish_prepared_session_effects_with_audit_context(effects, context)
-            .await?;
-        Ok((group_id, effects))
-    }
-
-    /// Prepare group creation without performing transport side effects.
+    /// Create a group as `options` say without performing transport side
+    /// effects.
     ///
     /// The application runtime uses this seam to durably record every
     /// current-profile founding Welcome obligation before the first publish
     /// attempt. Callers must subsequently pass the returned effects to
     /// [`Self::publish_prepared_session_effects_with_audit_context`].
-    pub async fn prepare_create_group_with_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        context: AuditEventContext,
-    ) -> AccountResult<CreateGroupEffects> {
-        self.prepare_create_group_with_optional_app_components_and_audit_context(
-            request,
-            Vec::new(),
-            context,
-        )
-        .await
-    }
-
+    ///
     /// A founder's Welcome that fits none of the relays its publish would
     /// reach refuses the create before anything is written, with
     /// `EngineError::EventTooLarge` (mdk#2334). Those relays' limits are
     /// warmed first, so the check inside the create waits on nothing
-    /// (mdk#3499).
-    pub async fn prepare_create_group_with_optional_app_components_and_audit_context(
+    /// (mdk#3499). The Welcome of a device link's group is the exception: it
+    /// is neither checked nor given proof of work before its publish.
+    pub async fn prepare_create_group(
         &mut self,
         request: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+        options: CreateGroupOptions,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
-        let recipients = key_package_recipients(&request.members);
-        let welcome_check = self.prepare_welcome_size_check(&recipients).await;
-        let welcome_sizes = welcome_check.sizes(&self.routing);
-        let created = self
-            .session
-            .create_group_with_optional_app_components_and_pow_and_audit_context(
-                request,
-                optional_app_components,
-                Some(&welcome_sizes),
-                &welcome_check.pow_targets,
-                context,
-            )
-            .await?;
-        self.note_founding_welcomes(&created.effects);
-        Ok(created)
-    }
-
-    /// Prepare a chat whose founding Add includes authenticated private sibling KeyPackages.
-    /// The ordinary founders' Welcomes are checked as for
-    /// [`Self::prepare_create_group_with_optional_app_components_and_audit_context`].
-    pub async fn prepare_create_group_with_siblings_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        context: AuditEventContext,
-    ) -> AccountResult<CreateGroupEffects> {
-        self.prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
-            request,
-            optional_app_components,
-            siblings,
-            None,
-            context,
-        )
-        .await
-    }
-
-    /// Variant of [`Self::prepare_create_group_with_siblings_and_audit_context`] allowing
-    /// a pre-allocated `chosen_group_id`.
-    pub async fn prepare_create_group_with_optional_group_id_and_siblings_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen_group_id: Option<GroupId>,
-        context: AuditEventContext,
-    ) -> AccountResult<CreateGroupEffects> {
-        self.prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
-            request,
-            None,
-            optional_app_components,
-            siblings,
-            chosen_group_id,
-            context,
-        )
-        .await
-    }
-
-    /// Variant of [`Self::prepare_create_group_with_optional_group_id_and_siblings_and_audit_context`]
-    /// creating the founding group under an explicit supported `ciphersuite`.
-    pub async fn prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen_group_id: Option<GroupId>,
-        context: AuditEventContext,
-    ) -> AccountResult<CreateGroupEffects> {
-        let mut recipients = key_package_recipients(&request.members);
-        if !siblings.is_empty() {
-            recipients.push(self.session.self_id());
-        }
-        let welcome_check = self.prepare_welcome_size_check(&recipients).await;
-        let welcome_sizes = welcome_check.sizes(&self.routing);
-        let created = self
-            .session
-            .prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
-                request,
-                ciphersuite,
-                optional_app_components,
-                siblings,
-                chosen_group_id,
-                crate::session::FoundingWelcomeOptions {
-                    size_check: Some(&welcome_sizes),
-                    pow_targets: &welcome_check.pow_targets,
-                },
-                context,
-            )
-            .await?;
+        let links_a_device = options
+            .chosen
+            .as_ref()
+            .is_some_and(|chosen| chosen.link.is_some());
+        let created = if links_a_device {
+            self.session
+                .create_group_with_options(request, options, context)
+                .await?
+        } else {
+            let mut recipients = key_package_recipients(&request.members);
+            if !options.siblings.is_empty() {
+                recipients.push(self.session.self_id());
+            }
+            let welcome_check = self.prepare_welcome_size_check(&recipients).await;
+            let welcome_sizes = welcome_check.sizes(&self.routing);
+            self.session
+                .create_group_with_welcome_options(
+                    request,
+                    options,
+                    crate::session::FoundingWelcomeOptions {
+                        size_check: Some(&welcome_sizes),
+                        pow_targets: &welcome_check.pow_targets,
+                    },
+                    context,
+                )
+                .await?
+        };
         self.note_founding_welcomes(&created.effects);
         Ok(created)
     }
@@ -258,15 +176,13 @@ where
     pub fn validate_legacy_invitees_for_founded_group(
         &self,
         full_req: &CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        options: &CreateGroupOptions,
         founding_members: &[KeyPackage],
         legacy_members: &[KeyPackage],
     ) -> AccountResult<()> {
         Ok(self.session.validate_legacy_invitees_for_founded_group(
             full_req,
-            ciphersuite,
-            optional_app_components,
+            options,
             founding_members,
             legacy_members,
         )?)
@@ -274,32 +190,22 @@ where
 
     pub fn measure_founding_inline_welcomes(
         &self,
-        request: CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        request: &CreateGroupRequest,
+        options: &CreateGroupOptions,
     ) -> AccountResult<FoundingInlineMeasurement> {
-        Ok(self.session.measure_founding_inline_welcomes(
-            request,
-            ciphersuite,
-            optional_app_components,
-            siblings,
-        )?)
+        Ok(self
+            .session
+            .measure_founding_inline_welcomes(request, options)?)
     }
 
     pub fn prepare_founding_create_reference(
         &self,
         request: CreateGroupRequest,
-        ciphersuite: Option<u16>,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        options: CreateGroupOptions,
     ) -> AccountResult<SessionPreparedFoundingCreate> {
-        Ok(self.session.prepare_founding_create_reference(
-            request,
-            ciphersuite,
-            optional_app_components,
-            siblings,
-        )?)
+        Ok(self
+            .session
+            .prepare_founding_create_reference(request, options)?)
     }
 
     pub async fn commit_prepared_founding_create_with_audit_context(
@@ -333,58 +239,7 @@ where
             .abort_prepared_founding_create(prepared, reason)?)
     }
 
-    /// Prepare creation of a group under a group id chosen before it exists,
-    /// as a device link needs; a device group's founding Add sets the linked
-    /// device's entry by `roster_update`. Publish the effects as for
-    /// [`Self::prepare_create_group_with_audit_context`].
-    pub async fn prepare_create_group_with_chosen_id_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        group_id: GroupId,
-        roster_update: Option<Vec<u8>>,
-        welcome_deliver_until: Timestamp,
-        context: AuditEventContext,
-    ) -> AccountResult<CreateGroupEffects> {
-        let ciphersuite = self.session.ciphersuite_id();
-        self.prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-            request,
-            group_id,
-            ciphersuite,
-            roster_update,
-            welcome_deliver_until,
-            context,
-        )
-        .await
-    }
-
-    /// [`Self::prepare_create_group_with_chosen_id_and_audit_context`] under an
-    /// explicit supported MLS `ciphersuite`.
-    pub async fn prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-        &mut self,
-        request: CreateGroupRequest,
-        group_id: GroupId,
-        ciphersuite: u16,
-        roster_update: Option<Vec<u8>>,
-        welcome_deliver_until: Timestamp,
-        context: AuditEventContext,
-    ) -> AccountResult<CreateGroupEffects> {
-        let created = self
-            .session
-            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                request,
-                group_id,
-                ciphersuite,
-                roster_update,
-                welcome_deliver_until,
-                context,
-            )
-            .await?;
-        self.note_founding_welcomes(&created.effects);
-        Ok(created)
-    }
-
-    /// Publish effects returned by
-    /// [`Self::prepare_create_group_with_audit_context`].
+    /// Publish effects returned by [`Self::prepare_create_group`].
     pub async fn publish_prepared_session_effects_with_audit_context(
         &mut self,
         effects: SessionEffects,

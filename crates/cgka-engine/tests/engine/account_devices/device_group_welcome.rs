@@ -260,11 +260,10 @@ fn a_chat_welcome_under_the_reserved_id_is_refused() {
 
     let (_, created) = key_holder
         .engine
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             group_request("", vec![key_package.clone()]),
-            chosen(),
+            under_id(chosen(), None, NO_WELCOME_DEADLINE),
             None,
-            NO_WELCOME_DEADLINE,
             None,
         )
         .unwrap();
@@ -287,14 +286,17 @@ fn a_founding_welcome_keeps_its_delivery_deadline() {
 
     let (_, created) = phone
         .engine
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             device_group_request(&roster(&[(1, "Phone")]), vec![key_package.clone()]),
-            chosen(),
-            Some(update_bytes(vec![DeviceRosterOperationV1::SetDevice(
-                slot(2),
-                announced_entry(&roster(&[(2, "Laptop")]), &slot(2), &key_package),
-            )])),
-            deadline,
+            under_id(
+                chosen(),
+                Some(update_bytes(vec![DeviceRosterOperationV1::SetDevice(
+                    slot(2),
+                    announced_entry(&roster(&[(2, "Laptop")]), &slot(2), &key_package),
+                )])),
+                deadline,
+            ),
+            None,
             None,
         )
         .unwrap();

@@ -26,7 +26,7 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::capabilities::{Feature, FeatureStatus, GroupCapabilities};
 use cgka_traits::engine::{
-    AutoPublish, CgkaEngine, CreateGroupRequest, EpochPin, GroupEvent,
+    AutoPublish, CgkaEngine, CreateGroupOptions, CreateGroupRequest, EpochPin, GroupEvent,
     GroupHydrationQuarantineReason, GroupStateChange, KeyPackage, SendIntent, SendResult,
 };
 use cgka_traits::engine_state::PendingStateRef;
@@ -39,7 +39,7 @@ use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::ratchet_tree_reference::RatchetTreeCustodyPolicy;
 use cgka_traits::storage::{LeaveRequest, RosterTagKey, StorageError, StorageProvider};
-use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
+use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::MessageId;
 use cgka_traits::types::{EpochId, GroupId, MemberId};
 pub use cgka_traits::{OsEntropy, SystemWallClock};
@@ -2617,200 +2617,14 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
-    pub fn create_group_with_ciphersuite(
+    /// Create a group as `options` say. `welcome_check` judges the Welcomes of
+    /// `req.members`, never the siblings', before anything is written; one it
+    /// finds too large refuses the create with [`EngineError::EventTooLarge`]
+    /// (mdk#2334).
+    pub fn create_group_with_options(
         &mut self,
         req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_audited(req, ciphersuite, Vec::new(), Vec::new(), None, None, None)
-    }
-
-    pub fn create_group_with_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_with_optional_app_components_and_audit_context(
-            req,
-            Vec::new(),
-            None,
-            context,
-        )
-    }
-
-    /// `welcome_check` judges the founders' Welcomes before anything is
-    /// written; a Welcome it finds too large refuses the create with
-    /// [`EngineError::EventTooLarge`] (mdk#2334).
-    pub fn create_group_with_optional_app_components_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        let ciphersuite = self.ciphersuite;
-        self.create_group_audited(
-            req,
-            ciphersuite,
-            optional_app_components,
-            Vec::new(),
-            None,
-            welcome_check,
-            context,
-        )
-    }
-
-    /// Create a chat with private KeyPackages authenticated by the trusted device group.
-    /// Siblings cannot weaken the requirements negotiated for `req.members`; their
-    /// Welcomes are retained atomically with creation for delivery inside the device group.
-    /// Siblings are optional: candidates whose eligibility cannot be established are
-    /// omitted before staging, while ordinary-founder and creation failures remain errors.
-    /// `welcome_check` judges the ordinary founders' Welcomes, never the
-    /// siblings', as for
-    /// [`Self::create_group_with_optional_app_components_and_audit_context`].
-    pub fn create_group_with_siblings_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_with_optional_group_id_and_siblings_and_audit_context(
-            req,
-            optional_app_components,
-            siblings,
-            None,
-            welcome_check,
-            context,
-        )
-    }
-
-    /// Variant of [`Self::create_group_with_siblings_and_audit_context`] allowing a
-    /// pre-allocated `chosen_group_id` so durable pre-commit state can bind the
-    /// exact group id before canonical creation commits.
-    pub fn create_group_with_optional_group_id_and_siblings_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen_group_id: Option<GroupId>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        let ciphersuite = self.ciphersuite;
-        self.create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
-            req,
-            ciphersuite,
-            optional_app_components,
-            siblings,
-            chosen_group_id,
-            welcome_check,
-            context,
-        )
-    }
-
-    /// Variant of [`Self::create_group_with_optional_group_id_and_siblings_and_audit_context`]
-    /// creating the founding group under an explicit supported `ciphersuite`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "parallel explicit-ciphersuite founding group creation API matching the primary sibling variant"
-    )]
-    pub fn create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen_group_id: Option<GroupId>,
-        welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        let chosen = chosen_group_id.map(|group_id| crate::group_lifecycle::ChosenGroup {
-            group_id,
-            roster_update: None,
-            welcome_deliver_until: None,
-        });
-        self.create_group_audited(
-            req,
-            ciphersuite,
-            optional_app_components,
-            siblings,
-            chosen,
-            welcome_check,
-            context,
-        )
-    }
-
-    /// Create a group under `group_id`, chosen by the host before the group
-    /// exists, as a device link needs. The id has 1 to 255 bytes and names no
-    /// group this device holds in any state, removed or forgotten copies
-    /// included. A device group founded with a member adds exactly one
-    /// KeyPackage, the linked device's, and its founding Add sets that
-    /// device's entry by `roster_update`: one `SetDevice` for a slot the
-    /// founding roster does not list, announcing that KeyPackage (mdk#2628
-    /// D41). No other create carries a roster update, and an ordinary create
-    /// founds a device group with no member. Otherwise this fails before
-    /// anything is written. The founding Welcomes are never published from
-    /// `welcome_deliver_until` on, the end of the new device's wait (D40).
-    pub fn create_group_with_chosen_id_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        group_id: GroupId,
-        roster_update: Option<Vec<u8>>,
-        welcome_deliver_until: Timestamp,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        let ciphersuite = self.ciphersuite;
-        self.create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-            req,
-            group_id,
-            ciphersuite,
-            roster_update,
-            welcome_deliver_until,
-            context,
-        )
-    }
-
-    /// [`Self::create_group_with_chosen_id_and_audit_context`] under an
-    /// explicit supported `ciphersuite` (used when founding a device group
-    /// matching a newly linked KeyPackage's ciphersuite).
-    pub fn create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        group_id: GroupId,
-        ciphersuite: Ciphersuite,
-        roster_update: Option<Vec<u8>>,
-        welcome_deliver_until: Timestamp,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        let chosen = crate::group_lifecycle::ChosenGroup {
-            group_id,
-            roster_update,
-            welcome_deliver_until: Some(welcome_deliver_until),
-        };
-        self.create_group_audited(
-            req,
-            ciphersuite,
-            Vec::new(),
-            Vec::new(),
-            Some(chosen),
-            None,
-            context,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each input is a distinct create option threaded from a different public entry point"
-    )]
-    fn create_group_audited(
-        &mut self,
-        req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen: Option<crate::group_lifecycle::ChosenGroup>,
+        options: CreateGroupOptions,
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
@@ -2819,9 +2633,10 @@ impl<S: StorageProvider> Engine<S> {
             None,
             Some(context.clone()),
             AuditEventKind::CreateGroupEntry {
-                member_count: (req.members.len() + siblings.len()) as u64,
+                member_count: (req.members.len() + options.siblings.len()) as u64,
                 required_feature_count: req.required_features.len() as u64,
-                app_component_count: (req.app_components.len() + optional_app_components.len())
+                app_component_count: (req.app_components.len()
+                    + options.optional_app_components.len())
                     as u64,
                 initial_admin_count: req.initial_admins.len() as u64,
             },
@@ -2829,14 +2644,7 @@ impl<S: StorageProvider> Engine<S> {
         // The outcome rows below stay inside the scope: the trailing
         // `group_context` row carries no context of its own and inherits it.
         let mut engine = OperationAuditScope::enter(self, context.clone());
-        let result = engine.do_create_group(
-            req,
-            ciphersuite,
-            optional_app_components,
-            siblings,
-            chosen,
-            welcome_check,
-        );
+        let result = engine.do_create_group(req, options, welcome_check);
         engine.record_create_group_result(context, &result);
         result
     }
@@ -6286,20 +6094,7 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
         &mut self,
         req: CreateGroupRequest,
     ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_with_audit_context(req, None)
-    }
-
-    fn create_group_with_optional_app_components(
-        &mut self,
-        req: CreateGroupRequest,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_with_optional_app_components_and_audit_context(
-            req,
-            optional_app_components,
-            None,
-            None,
-        )
+        self.create_group_with_options(req, CreateGroupOptions::default(), None, None)
     }
 
     fn join_welcome(

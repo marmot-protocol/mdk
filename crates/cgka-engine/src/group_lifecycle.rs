@@ -29,7 +29,8 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::capabilities::GroupCapabilities;
 use cgka_traits::engine::{
-    CreateGroupRequest, KeyPackage, OutboundWelcome, SendResult, WelcomeMetadata,
+    ChosenGroup, CreateGroupOptions, CreateGroupRequest, KeyPackage, OutboundWelcome, SendResult,
+    WelcomeMetadata,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{
@@ -387,17 +388,6 @@ impl<S: StorageProvider> Drop for NewGroupCleanupGuard<S> {
 /// The longest group id a host may choose.
 pub(crate) const MAX_CHOSEN_GROUP_ID_LEN: usize = 255;
 
-/// A creation under a group id the host chose, as a device link's
-/// (mdk#2628 item 3.3b). A device group's founding Add adds the linked
-/// device and sets its roster entry by `roster_update` (D41). Its Welcomes are
-/// never published from `welcome_deliver_until` on, when the new device stops
-/// waiting (D40).
-pub(crate) struct ChosenGroup {
-    pub(crate) group_id: GroupId,
-    pub(crate) roster_update: Option<Vec<u8>>,
-    pub(crate) welcome_deliver_until: Option<Timestamp>,
-}
-
 #[derive(Clone, Copy)]
 struct WelcomeClaims<'a> {
     bytes: &'a [u8],
@@ -641,13 +631,39 @@ impl<S: StorageProvider> Engine<S> {
         Ok((parsed, had))
     }
 
+    /// Refuse a chosen id that this engine cannot found a group under.
+    fn ensure_chosen_id_is_usable(&self, options: &CreateGroupOptions) -> Result<(), EngineError> {
+        let Some(chosen) = &options.chosen else {
+            return Ok(());
+        };
+        // A legacy create holds its Welcomes with its pending commit, which
+        // keeps no delivery deadline (D40).
+        if self.new_protocol_profile == ProtocolProfile::Legacy {
+            return Err(EngineError::Other(
+                "only a current-profile group is created under a chosen id".into(),
+            ));
+        }
+        self.ensure_chosen_group_id_is_free(&chosen.group_id)
+    }
+
+    /// The MLS ciphersuite that `options` ask for, if this engine supports it.
+    fn founding_ciphersuite(
+        &self,
+        options: &CreateGroupOptions,
+    ) -> Result<Ciphersuite, EngineError> {
+        let ciphersuite = match options.ciphersuite {
+            Some(id) => crate::engine::validate_configured_ciphersuite(id)?,
+            None => self.ciphersuite,
+        };
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        Ok(ciphersuite)
+    }
+
     fn build_founding_capability_setup(
         &self,
         req: &CreateGroupRequest,
         ciphersuite: Ciphersuite,
-        optional_app_components: &[cgka_traits::app_components::AppComponentData],
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen: Option<&ChosenGroup>,
+        options: &CreateGroupOptions,
     ) -> Result<FoundingCapabilitySetup, EngineError> {
         let crate::key_package::CreationKeyPackageCapabilities {
             required: mut required_caps,
@@ -686,7 +702,8 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
         let optional_ids = AppComponentSet::new(
-            optional_app_components
+            options
+                .optional_app_components
                 .iter()
                 .map(|component| component.component_id),
         );
@@ -786,7 +803,11 @@ impl<S: StorageProvider> Engine<S> {
             .app_components
             .contains(DEVICE_ROSTER_COMPONENT_ID)
             && !parsed_kps.is_empty();
-        let founding_roster_update = chosen.and_then(|c| c.roster_update.clone());
+        let founding_roster_update = options
+            .chosen
+            .as_ref()
+            .and_then(|chosen| chosen.link.as_ref())
+            .and_then(|link| link.roster_update.clone());
         match (founding_add_links, founding_roster_update.as_deref()) {
             (true, Some(update)) if parsed_kps.len() == 1 => {
                 crate::link_device::validate_link_roster_update(update)?;
@@ -823,7 +844,7 @@ impl<S: StorageProvider> Engine<S> {
                 .contains(DEVICE_ROSTER_COMPONENT_ID)
         {
             let mut candidates = Vec::new();
-            for sibling in siblings {
+            for sibling in &options.siblings {
                 let Ok(parsed) = self.parse_sibling_key_package(&sibling.key_package) else {
                     continue;
                 };
@@ -845,7 +866,7 @@ impl<S: StorageProvider> Engine<S> {
                 {
                     continue;
                 }
-                candidates.push((sibling, parsed));
+                candidates.push((sibling.clone(), parsed));
             }
             candidates
         } else {
@@ -917,7 +938,7 @@ impl<S: StorageProvider> Engine<S> {
                 description: req.description.clone(),
                 admins: admin_set,
                 app_components: req.app_components.clone(),
-                optional_app_components: optional_app_components.to_vec(),
+                optional_app_components: options.optional_app_components.clone(),
             },
         )?;
 
@@ -966,12 +987,11 @@ impl<S: StorageProvider> Engine<S> {
     pub fn validate_legacy_invitees_for_founded_group(
         &self,
         full_req: &CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        options: &CreateGroupOptions,
         founding_members: &[KeyPackage],
         legacy_members: &[KeyPackage],
     ) -> Result<(), EngineError> {
-        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let ciphersuite = self.founding_ciphersuite(options)?;
         crate::identity::validate_credential_identity(self.identity.self_id().as_slice())?;
         let creator_pubkey =
             crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
@@ -990,13 +1010,7 @@ impl<S: StorageProvider> Engine<S> {
                 && crate::app_components::admin_pubkey_from_member_id(admin)
                     .is_ok_and(|pk| all_account_keys.contains(&pk))
         });
-        let setup = self.build_founding_capability_setup(
-            &founding_req,
-            ciphersuite,
-            optional_app_components,
-            Vec::new(),
-            None,
-        )?;
+        let setup = self.build_founding_capability_setup(&founding_req, ciphersuite, options)?;
         for kp in legacy_members {
             let (parsed, _) = self.founding_key_package(
                 kp,
@@ -1047,39 +1061,21 @@ impl<S: StorageProvider> Engine<S> {
         Ok(mls_group)
     }
 
-    /// Implementation of `CgkaEngine::create_group`, optionally under a group
-    /// id the host chose and an explicit MLS ciphersuite.
+    /// Implementation of [`Self::create_group_with_options`].
     pub(crate) fn do_create_group(
         &mut self,
         req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen: Option<ChosenGroup>,
+        options: CreateGroupOptions,
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
     ) -> Result<(GroupId, SendResult), EngineError> {
-        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let ciphersuite = self.founding_ciphersuite(&options)?;
         if self.new_protocol_profile == ProtocolProfile::Legacy {
             self.epoch_manager.ensure_pending_space()?;
         }
-        if let Some(chosen) = &chosen {
-            // A legacy create holds its Welcomes with its pending commit,
-            // which keeps no delivery deadline (D40).
-            if self.new_protocol_profile == ProtocolProfile::Legacy {
-                return Err(EngineError::Other(
-                    "only a current-profile group is created under a chosen id".into(),
-                ));
-            }
-            self.ensure_chosen_group_id_is_free(&chosen.group_id)?;
-        }
-        let mut setup = self.build_founding_capability_setup(
-            &req,
-            ciphersuite,
-            &optional_app_components,
-            siblings,
-            chosen.as_ref(),
-        )?;
+        self.ensure_chosen_id_is_usable(&options)?;
+        let mut setup = self.build_founding_capability_setup(&req, ciphersuite, &options)?;
 
+        let chosen = options.chosen;
         let staged = self.stage_founding_group(&mut setup, ciphersuite, chosen.as_ref(), true)?;
         self.finish_do_create_group(req, setup, staged, chosen, welcome_check)
     }
@@ -1435,7 +1431,8 @@ impl<S: StorageProvider> Engine<S> {
                             deliver_until: Some(
                                 chosen
                                     .as_ref()
-                                    .and_then(|chosen| chosen.welcome_deliver_until)
+                                    .and_then(|chosen| chosen.link.as_ref())
+                                    .map(|link| link.welcome_deliver_until)
                                     .unwrap_or_else(|| {
                                         crate::welcome_deadline::welcome_deliver_until(
                                             enrolled_at,
@@ -1704,24 +1701,22 @@ impl<S: StorageProvider> Engine<S> {
     /// automatically selected founding siblings) supports `0xF2E1`.
     pub fn measure_founding_inline_welcomes(
         &self,
-        req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        req: &CreateGroupRequest,
+        options: &CreateGroupOptions,
     ) -> Result<FoundingInlineMeasurement, EngineError> {
-        self.ensure_ciphersuite_supported(ciphersuite)?;
-        let mut setup = self.build_founding_capability_setup(
-            &req,
-            ciphersuite,
-            &optional_app_components,
-            siblings,
-            None,
-        )?;
+        let ciphersuite = self.founding_ciphersuite(options)?;
+        self.ensure_chosen_id_is_usable(options)?;
+        let mut setup = self.build_founding_capability_setup(req, ciphersuite, options)?;
         let result =
             self.storage
                 .with_transaction(|storage| -> Result<(), DryFoundingMeasureExit> {
                     let mls_group = self
-                        .create_initial_mls_group(storage, &setup, ciphersuite, None)
+                        .create_initial_mls_group(
+                            storage,
+                            &setup,
+                            ciphersuite,
+                            options.chosen.as_ref(),
+                        )
                         .map_err(DryFoundingMeasureExit::Engine)?;
                     let StagedFounding {
                         mut mls_group,
@@ -1804,48 +1799,22 @@ impl<S: StorageProvider> Engine<S> {
     pub fn prepare_founding_create_reference(
         &self,
         req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
+        options: CreateGroupOptions,
     ) -> Result<PreparedFoundingCreate<S>, EngineError> {
-        self.prepare_founding_create_reference_with_chosen(
-            req,
-            ciphersuite,
-            optional_app_components,
-            siblings,
-            None,
-        )
-    }
-
-    pub(crate) fn prepare_founding_create_reference_with_chosen(
-        &self,
-        req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
-        siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
-        chosen: Option<ChosenGroup>,
-    ) -> Result<PreparedFoundingCreate<S>, EngineError> {
-        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let ciphersuite = self.founding_ciphersuite(&options)?;
         if self.new_protocol_profile != ProtocolProfile::Current {
             return Err(EngineError::Other(
                 "external ratchet tree founding requires current protocol profile".into(),
             ));
         }
-        if req.members.is_empty() && siblings.is_empty() {
+        if req.members.is_empty() && options.siblings.is_empty() {
             return Err(EngineError::Other(
                 "solo founding create produces no Welcome or external ratchet tree".into(),
             ));
         }
-        if let Some(chosen) = &chosen {
-            self.ensure_chosen_group_id_is_free(&chosen.group_id)?;
-        }
-        let mut setup = self.build_founding_capability_setup(
-            &req,
-            ciphersuite,
-            &optional_app_components,
-            siblings,
-            chosen.as_ref(),
-        )?;
+        self.ensure_chosen_id_is_usable(&options)?;
+        let mut setup = self.build_founding_capability_setup(&req, ciphersuite, &options)?;
+        let chosen = options.chosen;
         let StagedFounding {
             mls_group,
             group_id,

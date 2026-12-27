@@ -11,8 +11,8 @@
 )]
 
 use crate::support;
-use crate::support::group_request;
 use crate::support::{MockPeeler, app_payload_for, hash_id, pad32, selfremove_registry};
+use crate::support::{group_request, under_id};
 use cgka_engine::account_identity_proof::{
     ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE, account_identity_proof_component,
     account_identity_proof_extension,
@@ -31,7 +31,8 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{
-    CgkaEngine, CreateGroupRequest, OutboundWelcome, SealedWelcome, SendIntent, SendResult,
+    CgkaEngine, CreateGroupOptions, CreateGroupRequest, OutboundWelcome, SealedWelcome, SendIntent,
+    SendResult,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
@@ -2796,11 +2797,10 @@ fn a_legacy_engine_refuses_a_chosen_group_id() {
     let mut legacy =
         build_profile_client_on_storage(b"legacy-chosen", storage.clone(), ProtocolProfile::Legacy);
     let chosen = GroupId::new(vec![0x42; 16]);
-    let refused = legacy.create_group_with_chosen_id_and_audit_context(
+    let refused = legacy.create_group_with_options(
         group_request("", vec![]),
-        chosen.clone(),
+        under_id(chosen.clone(), None, Timestamp(u64::MAX)),
         None,
-        Timestamp(u64::MAX),
         None,
     );
     assert!(
@@ -3763,7 +3763,12 @@ fn audit_log_records_welcome_recipient_expectation() {
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let (gid, result) = alice
-        .create_group_with_audit_context(group_request("g", vec![bob_kp]), None)
+        .create_group_with_options(
+            group_request("g", vec![bob_kp]),
+            CreateGroupOptions::default(),
+            None,
+            None,
+        )
         .expect("create group with bob");
     match result {
         SendResult::GroupCreated { pending, .. } => {
@@ -3861,7 +3866,7 @@ fn audit_log_recipient_expectation_counts_each_account_once() {
     let mut bob_phone = build_client(b"bob", FeatureRegistry::new());
     let mut bob_laptop = build_client(b"bob", FeatureRegistry::new());
     let (gid, result) = alice
-        .create_group_with_audit_context(
+        .create_group_with_options(
             group_request(
                 "g",
                 vec![
@@ -3869,6 +3874,8 @@ fn audit_log_recipient_expectation_counts_each_account_once() {
                     bob_laptop.fresh_key_package().unwrap(),
                 ],
             ),
+            CreateGroupOptions::default(),
+            None,
             None,
         )
         .expect("create group with both of bob's devices");
@@ -4304,9 +4311,14 @@ fn creator_refuses_unsupported_required_and_optional_components_before_state() {
             },
             ..group_request("refused", vec![])
         };
-        let result = alice.create_group_with_optional_app_components(
+        let result = alice.create_group_with_options(
             request,
-            if optional { vec![component] } else { vec![] },
+            CreateGroupOptions {
+                optional_app_components: if optional { vec![component] } else { vec![] },
+                ..Default::default()
+            },
+            None,
+            None,
         );
         assert!(
             matches!(result, Err(EngineError::MissingRequiredCapabilities { required, had })
@@ -4326,11 +4338,10 @@ fn creator_refuses_unsupported_required_and_optional_components_before_state() {
     }
     let chosen = GroupId::new(vec![0x61, 0x62, 0x63]);
     let (group_id, result) = alice
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             group_request("valid retry", vec![]),
-            chosen.clone(),
+            under_id(chosen.clone(), None, Timestamp(u64::MAX)),
             None,
-            Timestamp(u64::MAX),
             None,
         )
         .unwrap();
@@ -4624,9 +4635,9 @@ fn create_whose_welcome_fails_the_size_check_writes_no_group() {
         answer: Some(EventSizeClass::From64To128Kib),
         judged: AtomicUsize::new(0),
     };
-    let refused = alice.create_group_with_optional_app_components_and_audit_context(
+    let refused = alice.create_group_with_options(
         request(),
-        Vec::new(),
+        CreateGroupOptions::default(),
         Some(&too_large),
         None,
     );
@@ -4658,12 +4669,7 @@ fn create_whose_welcome_fails_the_size_check_writes_no_group() {
         judged: AtomicUsize::new(0),
     };
     let (group_id, _) = alice
-        .create_group_with_optional_app_components_and_audit_context(
-            request(),
-            Vec::new(),
-            Some(&fits),
-            None,
-        )
+        .create_group_with_options(request(), CreateGroupOptions::default(), Some(&fits), None)
         .unwrap();
     assert_eq!(fits.judged.load(Ordering::SeqCst), 2);
     assert_eq!(alice.members(&group_id).unwrap().len(), 3);
@@ -4859,9 +4865,14 @@ fn create_group_rejects_lifecycle_override_in_required_and_optional_inputs() {
         assert!(alice.live_group_ids().unwrap().is_empty());
 
         let opt_err = alice
-            .create_group_with_optional_app_components(
+            .create_group_with_options(
                 group_request("override-optional", vec![]),
-                vec![lifecycle_override],
+                CreateGroupOptions {
+                    optional_app_components: vec![lifecycle_override],
+                    ..Default::default()
+                },
+                None,
+                None,
             )
             .expect_err("optional initial app_components must reject lifecycle override");
         assert!(
@@ -5054,9 +5065,9 @@ fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
         seen: Mutex::new(Vec::new()),
     };
     let (group_id, created) = alice
-        .create_group_with_optional_app_components_and_audit_context(
+        .create_group_with_options(
             group_request("r11 founding", founder_kps.clone()),
-            Vec::new(),
+            CreateGroupOptions::default(),
             Some(&size_check),
             None,
         )

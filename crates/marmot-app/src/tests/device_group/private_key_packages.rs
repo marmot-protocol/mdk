@@ -10,7 +10,9 @@ use base64::Engine as _;
 use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 use cgka_traits::app_components::DeviceSlotId;
 use cgka_traits::app_components::NOSTR_ROUTING_MAX_RELAYS;
-use cgka_traits::engine::{SendIntent, SiblingKeyPackage};
+use cgka_traits::engine::{
+    ChosenGroup, CreateGroupOptions, FoundingLink, SendIntent, SiblingKeyPackage,
+};
 use cgka_traits::storage::IssuedPrivateKeyPackage;
 use marmot_session::CanonicalizationPolicy;
 use marmot_session::{
@@ -3416,7 +3418,7 @@ fn chat_in_suite<'a>(
         .unwrap();
         laptop
             .runtime
-            .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            .prepare_create_group(
                 cgka_traits::engine::CreateGroupRequest {
                     name: name.into(),
                     description: String::new(),
@@ -3428,10 +3430,17 @@ fn chat_in_suite<'a>(
                     }],
                     initial_admins: Vec::new(),
                 },
-                chat.clone(),
-                suite,
-                None,
-                cgka_traits::Timestamp(u64::MAX),
+                CreateGroupOptions {
+                    ciphersuite: Some(suite),
+                    chosen: Some(ChosenGroup {
+                        group_id: chat.clone(),
+                        link: Some(FoundingLink {
+                            welcome_deliver_until: cgka_traits::Timestamp(u64::MAX),
+                            roster_update: None,
+                        }),
+                    }),
+                    ..Default::default()
+                },
                 Default::default(),
             )
             .await

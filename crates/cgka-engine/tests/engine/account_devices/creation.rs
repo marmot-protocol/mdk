@@ -124,12 +124,17 @@ fn a_host_cannot_supply_account_devices_data_at_creation() {
         (vec![bob_kp.clone(), dave_kp.clone()], Vec::new()),
         (vec![bob_kp.clone(), dave_kp.clone()], vec![0x01]),
     ] {
-        let refused = alice.engine.create_group_with_optional_app_components(
+        let refused = alice.engine.create_group_with_options(
             group_request("account-devices", members),
-            vec![AppComponentData {
-                component_id: ACCOUNT_DEVICES_COMPONENT_ID,
-                data,
-            }],
+            CreateGroupOptions {
+                optional_app_components: vec![AppComponentData {
+                    component_id: ACCOUNT_DEVICES_COMPONENT_ID,
+                    data,
+                }],
+                ..Default::default()
+            },
+            None,
+            None,
         );
         assert!(
             matches!(

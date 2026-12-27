@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use cgka_engine::{Ciphersuite, Engine, EngineBuilder};
 use cgka_traits::engine::{
-    CgkaEngine as _, CreateGroupRequest, OutboundWelcome, SealedWelcome, SendIntent, SendResult,
+    CgkaEngine as _, CreateGroupOptions, CreateGroupRequest, OutboundWelcome, SealedWelcome,
+    SendIntent, SendResult,
 };
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
@@ -367,7 +368,7 @@ fn found(
         .map(|engine| engine.fresh_key_package_for_ciphersuite(PQ).unwrap())
         .collect();
     let (group, result) = alice
-        .create_group_with_ciphersuite(
+        .create_group_with_options(
             CreateGroupRequest {
                 name: "sizes".into(),
                 description: String::new(),
@@ -376,7 +377,12 @@ fn found(
                 app_components: Vec::new(),
                 initial_admins: Vec::new(),
             },
-            PQ,
+            CreateGroupOptions {
+                ciphersuite: Some(PQ.into()),
+                ..Default::default()
+            },
+            None,
+            None,
         )
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = result else {

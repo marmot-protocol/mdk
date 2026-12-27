@@ -281,12 +281,26 @@ struct PendingFoundingInvitePlan {
 
 struct FoundingCreateSpec {
     request: cgka_traits::engine::CreateGroupRequest,
-    ciphersuite: u16,
-    optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+    /// Without siblings; [`Self::options_with_preview_siblings`] adds them.
+    options: cgka_traits::engine::CreateGroupOptions,
     preview_siblings: Vec<(
         cgka_traits::engine::SiblingKeyPackage,
         storage_sqlite::ReceivedPrivateKeyPackage,
     )>,
+}
+
+impl FoundingCreateSpec {
+    /// The options with the siblings that are chosen but not yet taken from
+    /// the stock.
+    fn options_with_preview_siblings(&self) -> cgka_traits::engine::CreateGroupOptions {
+        let mut options = self.options.clone();
+        options.siblings = self
+            .preview_siblings
+            .iter()
+            .map(|(sibling, _)| sibling.clone())
+            .collect();
+        options
+    }
 }
 
 enum FoundingCreateTreeMode {
@@ -3644,8 +3658,11 @@ impl AppClient {
             .execute_founding_create_with_mode(
                 FoundingCreateSpec {
                     request,
-                    ciphersuite: selected_ciphersuite,
-                    optional_app_components,
+                    options: cgka_traits::engine::CreateGroupOptions {
+                        ciphersuite: Some(selected_ciphersuite),
+                        optional_app_components,
+                        ..Default::default()
+                    },
                     preview_siblings,
                 },
                 creator_id,
@@ -3785,16 +3802,11 @@ impl AppClient {
     async fn measure_founding_inline_needs_reference(
         &self,
         request: &cgka_traits::engine::CreateGroupRequest,
-        selected_ciphersuite: u16,
-        optional_app_components: &[cgka_traits::app_components::AppComponentData],
-        siblings: &[cgka_traits::engine::SiblingKeyPackage],
+        options: &cgka_traits::engine::CreateGroupOptions,
     ) -> Result<marmot_session::InlineWelcomeDecision, AppError> {
-        let measurement = self.runtime.measure_founding_inline_welcomes(
-            request.clone(),
-            Some(selected_ciphersuite),
-            optional_app_components.to_vec(),
-            siblings.to_vec(),
-        )?;
+        let measurement = self
+            .runtime
+            .measure_founding_inline_welcomes(request, options)?;
         let (_, recipients) = unique_key_package_recipients(&request.members)?;
         self.runtime
             .warm_size_check_limits_for_group_and_recipients(None, &recipients)
@@ -3875,16 +3887,17 @@ impl AppClient {
         };
         let siblings = self.consume_founding_sibling_key_packages(spec.preview_siblings);
         let has_siblings = !siblings.is_empty();
+        let options = cgka_traits::engine::CreateGroupOptions {
+            siblings,
+            chosen: chosen_group_id.map(|group_id| cgka_traits::engine::ChosenGroup {
+                group_id,
+                link: None,
+            }),
+            ..spec.options
+        };
         match self
             .runtime
-            .prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
-                spec.request,
-                Some(spec.ciphersuite),
-                spec.optional_app_components,
-                siblings,
-                chosen_group_id,
-                audit_context,
-            )
+            .prepare_create_group(spec.request, options, audit_context)
             .await
         {
             Ok(effects) => Ok((effects, has_siblings)),
@@ -3920,19 +3933,12 @@ impl AppClient {
             } => (endpoints, inline_explicitly_admitted),
         };
 
-        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> = spec
-            .preview_siblings
-            .iter()
-            .map(|(kp, _)| kp.clone())
-            .collect();
         let (_, recipients) = unique_key_package_recipients(&spec.request.members)?;
         let prepared = match self
             .runtime
             .prepare_and_upload_founding_create_reference(
                 spec.request.clone(),
-                Some(spec.ciphersuite),
-                spec.optional_app_components.clone(),
-                preview_sibling_kps,
+                spec.options_with_preview_siblings(),
                 &recipients,
                 &endpoints,
             )
@@ -4017,23 +4023,14 @@ impl AppClient {
         creator_id: cgka_traits::MemberId,
         audit_context: AuditEventContext,
     ) -> Result<(marmot_session::CreateGroupEffects, bool, bool), AppError> {
-        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> = spec
-            .preview_siblings
-            .iter()
-            .map(|(kp, _)| kp.clone())
-            .collect();
-        let all_siblings_capable = preview_sibling_kps.iter().all(|s| {
+        let options = spec.options_with_preview_siblings();
+        let all_siblings_capable = options.siblings.iter().all(|s| {
             self.runtime
                 .private_key_package_supports_ratchet_tree_reference(&s.key_package)
                 .unwrap_or(false)
         });
         let full_decision = self
-            .measure_founding_inline_needs_reference(
-                &spec.request,
-                spec.ciphersuite,
-                &spec.optional_app_components,
-                &preview_sibling_kps,
-            )
+            .measure_founding_inline_needs_reference(&spec.request, &options)
             .await?;
 
         let kps_by_account = self.group_key_packages_by_account(&spec.request.members)?;
@@ -4097,8 +4094,7 @@ impl AppClient {
         // founded group's capabilities BEFORE creating any group or consuming stock.
         self.runtime.validate_legacy_invitees_for_founded_group(
             &spec.request,
-            Some(spec.ciphersuite),
-            &spec.optional_app_components,
+            &spec.options,
             &capable_members,
             &legacy_members,
         )?;
@@ -4119,12 +4115,7 @@ impl AppClient {
         founding_request.initial_admins = founding_admins;
 
         let smaller_decision = self
-            .measure_founding_inline_needs_reference(
-                &founding_request,
-                spec.ciphersuite,
-                &spec.optional_app_components,
-                &preview_sibling_kps,
-            )
+            .measure_founding_inline_needs_reference(&founding_request, &options)
             .await?;
 
         let mut legacy_kps = HashMap::new();

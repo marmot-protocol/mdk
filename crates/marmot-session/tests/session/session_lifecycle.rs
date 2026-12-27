@@ -2,7 +2,7 @@ use crate::storage_fixture;
 use crate::support::nostr_stack::seal_and_bind;
 use crate::support::{
     chat_message, create_confirmed_group, group_request, invite_member, legacy_group_welcome,
-    rename_group, selfremove_registry,
+    rename_group, selfremove_registry, under_id,
 };
 
 use storage_fixture::{duplicate_test_key, raw_test_key, relaxed_storage_dir};
@@ -15,7 +15,7 @@ use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_traits::OutboundWelcome;
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::engine::{CreateGroupRequest, GroupEvent, SendIntent};
+use cgka_traits::engine::{CreateGroupOptions, CreateGroupRequest, GroupEvent, SendIntent};
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group::ReInitTombstone;
@@ -2256,7 +2256,7 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
         ..DeviceRosterV1::default()
     };
     let created_orig = alice
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             CreateGroupRequest {
                 app_components: vec![AppComponentData {
                     component_id: DEVICE_ROSTER_COMPONENT_ID,
@@ -2264,9 +2264,11 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
                 }],
                 ..group_request("orig", vec![creator_orig_kp])
             },
-            original_id.clone(),
-            Some(encode_device_roster_update_v1(&add_creator).unwrap()),
-            Timestamp(4_000_000_000),
+            under_id(
+                original_id.clone(),
+                Some(encode_device_roster_update_v1(&add_creator).unwrap()),
+                Timestamp(4_000_000_000),
+            ),
             Default::default(),
         )
         .await
@@ -2394,7 +2396,7 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
     )
     .unwrap();
     let created_dest = creator
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             CreateGroupRequest {
                 app_components: vec![
                     AppComponentData {
@@ -2408,9 +2410,11 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
                 ],
                 ..group_request("dest", vec![dest_kp])
             },
-            dest_id.clone(),
-            Some(encode_device_roster_update_v1(&add_alice).unwrap()),
-            Timestamp(4_000_000_000),
+            under_id(
+                dest_id.clone(),
+                Some(encode_device_roster_update_v1(&add_alice).unwrap()),
+                Timestamp(4_000_000_000),
+            ),
             Default::default(),
         )
         .await
@@ -2546,12 +2550,12 @@ async fn create_with_suite(
     suite: u16,
 ) -> marmot_session::SessionResult<marmot_session::CreateGroupEffects> {
     session
-        .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+        .create_group_with_options(
             group_request("", vec![]),
-            id.clone(),
-            suite,
-            None,
-            Timestamp(u64::MAX),
+            CreateGroupOptions {
+                ciphersuite: Some(suite),
+                ..under_id(id.clone(), None, Timestamp(u64::MAX))
+            },
             Default::default(),
         )
         .await

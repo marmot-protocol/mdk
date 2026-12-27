@@ -29,8 +29,8 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{
-    CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SealedWelcome,
-    SendIntent, SendResult,
+    CgkaEngine, CreateGroupOptions, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome,
+    SealedWelcome, SendIntent, SendResult,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::EngineError;
@@ -2550,12 +2550,13 @@ impl HarnessClient {
             app_components: vec![routing_component],
             initial_admins,
         };
-        let res = match explicit_ciphersuite {
-            Some(ciphersuite) => self
-                .engine_mut()
-                .create_group_with_ciphersuite(req, ciphersuite)?,
-            None => self.engine_mut().create_group(req)?,
+        let options = CreateGroupOptions {
+            ciphersuite: explicit_ciphersuite.map(u16::from),
+            ..Default::default()
         };
+        let res = self
+            .engine_mut()
+            .create_group_with_options(req, options, None, None)?;
         let (gid, pending, welcomes) = match res {
             (gid, SendResult::GroupCreated { pending, welcomes }) => (gid, Some(pending), welcomes),
             (gid, SendResult::FoundingGroupCreated { welcomes }) => (gid, None, welcomes),

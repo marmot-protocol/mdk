@@ -57,7 +57,9 @@ use cgka_traits::app_components::{
     DeviceStatusV1, NOSTR_ROUTING_COMPONENT_ID, decode_device_roster_v1,
     encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
 };
-use cgka_traits::engine::{CreateGroupRequest, SendIntent};
+use cgka_traits::engine::{
+    ChosenGroup, CreateGroupOptions, CreateGroupRequest, FoundingLink, SendIntent,
+};
 use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage as _, GroupStorage as _,
     MaintenanceStorage as _, StorageError,
@@ -469,12 +471,19 @@ impl AppClient {
         );
         let prepared = match self
             .runtime
-            .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            .prepare_create_group(
                 request,
-                link.device_group_id.clone(),
-                target_ciphersuite,
-                Some(roster_update),
-                Timestamp(wait_ends),
+                CreateGroupOptions {
+                    ciphersuite: Some(target_ciphersuite),
+                    chosen: Some(ChosenGroup {
+                        group_id: link.device_group_id.clone(),
+                        link: Some(FoundingLink {
+                            welcome_deliver_until: Timestamp(wait_ends),
+                            roster_update: Some(roster_update),
+                        }),
+                    }),
+                    ..Default::default()
+                },
                 audit_context.clone(),
             )
             .await

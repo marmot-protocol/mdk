@@ -158,11 +158,12 @@ async fn invite_fanout_pair(
 
 async fn prepare_founding_wave(runtime: &mut WithdrawalRuntime, erin: &mut AccountDeviceSession) {
     let created = runtime
-        .prepare_create_group_with_audit_context(
+        .prepare_create_group(
             group_request(
                 "founding wave",
                 vec![erin.fresh_key_package().await.unwrap()],
             ),
+            CreateGroupOptions::default(),
             Default::default(),
         )
         .await
@@ -179,11 +180,9 @@ async fn create_link_welcome(
     chosen: GroupId,
 ) -> TransportMessage {
     let created = alice
-        .create_group_with_chosen_id_and_audit_context(
+        .create_group_with_options(
             group_request("", vec![bob.fresh_key_package().await.unwrap()]),
-            chosen,
-            None,
-            Timestamp(300_100),
+            under_id(chosen, None, Timestamp(300_100)),
             Default::default(),
         )
         .await
@@ -276,9 +275,9 @@ async fn prepare_pow_welcomes(
     carol: cgka_traits::engine::KeyPackage,
 ) -> (GroupId, Vec<TransportMessage>) {
     let created = runtime
-        .prepare_create_group_with_optional_app_components_and_audit_context(
+        .prepare_create_group(
             pow_founding_request(name, carol),
-            vec![],
+            CreateGroupOptions::default(),
             marmot_forensics::AuditEventContext::default(),
         )
         .await

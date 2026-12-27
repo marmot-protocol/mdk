@@ -39,7 +39,8 @@ use cgka_traits::app_event::MarmotAppEvent;
 use cgka_traits::engine::CgkaEngine;
 #[cfg(test)]
 use cgka_traits::engine::{
-    CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+    CreateGroupOptions, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent,
+    SendResult,
 };
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group::ProtocolProfile;
@@ -690,7 +691,7 @@ fn generate_pq_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
         2,
     );
     let (group_b, res_b) = alice
-        .create_group_with_ciphersuite(
+        .create_group_with_options(
             CreateGroupRequest {
                 name: "pq-group-b".to_owned(),
                 description: "fuzz pq group b".to_owned(),
@@ -699,7 +700,12 @@ fn generate_pq_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
                 app_components: vec![routing_component([0xb2_u8; 32])],
                 initial_admins: Vec::new(),
             },
-            PQ_SUITE,
+            CreateGroupOptions {
+                ciphersuite: Some(PQ_SUITE.into()),
+                ..Default::default()
+            },
+            None,
+            None,
         )
         .expect("create pq group_b");
     let welcome_b = match res_b {

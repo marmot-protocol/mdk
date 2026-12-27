@@ -11,9 +11,9 @@
 )]
 
 use crate::support;
-use crate::support::group_request;
 use crate::support::raw_inbox::{raw_unseal, raw_welcome_message};
 use crate::support::{FixedClock, MockPeeler, pad32, sha256_id};
+use crate::support::{group_request, in_suite, under_id};
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::RatchetTreeFetchInspection;
 use cgka_engine::engine::{Engine, EngineBuilder};
@@ -26,8 +26,8 @@ use cgka_engine::ratchet_tree_blob::{
 use cgka_traits::Timestamp;
 use cgka_traits::app_components::DeviceSlotId;
 use cgka_traits::engine::{
-    CgkaEngine as _, CreateGroupRequest, ForwardedInvitation, KeyPackage, OutboundWelcome,
-    SealedWelcome, SendIntent, SendResult,
+    CgkaEngine as _, CreateGroupOptions, CreateGroupRequest, ForwardedInvitation, KeyPackage,
+    OutboundWelcome, SealedWelcome, SendIntent, SendResult,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::EngineError;
@@ -1797,15 +1797,20 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
             Some(cgka_traits::EventSizeClass::From64To128Kib)
         }
     }
+    let taken = alice.prepare_founding_create_reference(
+        group_request("taken-id", vec![bob.fresh_key_package().unwrap()]),
+        under_id(gid.clone(), None, Timestamp(u64::MAX)),
+    );
+    assert!(
+        matches!(taken.err(), Some(EngineError::Other(reason)) if reason == "a group with the chosen id already exists")
+    );
     let prepared = alice
         .prepare_founding_create_reference(
             group_request(
                 "ext-founding-refused",
                 vec![bob.fresh_key_package().unwrap()],
             ),
-            DEFAULT_CIPHERSUITE,
-            vec![],
-            vec![],
+            in_suite(DEFAULT_CIPHERSUITE),
         )
         .unwrap();
     let ext_gid = prepared.group_id().clone();
@@ -1835,9 +1840,7 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
                     carol.fresh_key_package().unwrap(),
                 ],
             ),
-            DEFAULT_CIPHERSUITE,
-            vec![],
-            vec![],
+            in_suite(DEFAULT_CIPHERSUITE),
         )
         .unwrap();
     let sha = *prepared.blob_sha256();
@@ -2155,8 +2158,7 @@ fn pr5_decision9_legacy_invitee_lacking_0x800d_refused_with_missing_required_cap
         let req = group_request("dec9-group", vec![bob_kp.clone(), legacy.clone()]);
         alice.validate_legacy_invitees_for_founded_group(
             &req,
-            DEFAULT_CIPHERSUITE,
-            &[],
+            &CreateGroupOptions::default(),
             std::slice::from_ref(&bob_kp),
             &[legacy],
         )
@@ -2192,9 +2194,7 @@ fn bind_sealed_welcomes_rejects_external_row_without_blob_release() {
     let prepared = alice
         .prepare_founding_create_reference(
             group_request("ext-bind-guard", vec![bob.fresh_key_package().unwrap()]),
-            DEFAULT_CIPHERSUITE,
-            vec![],
-            vec![],
+            in_suite(DEFAULT_CIPHERSUITE),
         )
         .unwrap();
     let group_id = prepared.group_id().clone();

@@ -36,8 +36,8 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{
-    CgkaEngine, CreateGroupRequest, KeyPackage, OutboundWelcome, SealedWelcome, SendIntent,
-    SendResult,
+    CgkaEngine, CreateGroupOptions, CreateGroupRequest, KeyPackage, OutboundWelcome, SealedWelcome,
+    SendIntent, SendResult,
 };
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
@@ -1143,7 +1143,15 @@ mod post_quantum {
         members: Vec<KeyPackage>,
     ) -> (GroupId, Vec<OutboundWelcome>) {
         let (group_id, result) = engine
-            .create_group_with_ciphersuite(create_request(members), suite)
+            .create_group_with_options(
+                create_request(members),
+                CreateGroupOptions {
+                    ciphersuite: Some(suite.into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
             .expect("create_group succeeds");
         let SendResult::FoundingGroupCreated { welcomes } = result else {
             panic!("expected FoundingGroupCreated");

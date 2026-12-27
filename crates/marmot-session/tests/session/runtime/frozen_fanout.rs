@@ -1267,8 +1267,12 @@ async fn legacy_create_seal_refusal_reopens_as_a_solo_group() {
     let mut runtime = recording_runtime(alice, adapter.clone(), policy.clone());
 
     let created = runtime
-        .prepare_create_group_with_audit_context(
-            group_request("refused create", vec![bob.fresh_key_package().await.unwrap()]),
+        .prepare_create_group(
+            group_request(
+                "refused create",
+                vec![bob.fresh_key_package().await.unwrap()],
+            ),
+            CreateGroupOptions::default(),
             Default::default(),
         )
         .await
