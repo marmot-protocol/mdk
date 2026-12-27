@@ -5,7 +5,7 @@ pub(crate) mod search_text;
 mod selection;
 mod small_state;
 mod window;
-use crate::app::account_projection::chat_mute_is_effective;
+use crate::app::notification_settings::chat_mute_is_effective;
 use crate::app::reinit_lineage::{REINIT_HOP_ORDER_CLASS_STRIDE, hop_class_offset};
 use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::cross::views::{
