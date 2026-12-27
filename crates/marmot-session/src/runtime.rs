@@ -38,9 +38,7 @@ use cgka_traits::maintenance::{
 };
 use cgka_traits::peeler::InboxSealer;
 use cgka_traits::ratchet_tree_reference::{
-    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
-    OutboundRatchetTreeMode, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeCustodyPolicy,
-    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    OutboundRatchetTreeMode, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator,
     RatchetTreeReference,
 };
 use cgka_traits::storage::{DeviceGroupWelcomeExpectation, RosterTagKey};
@@ -78,11 +76,10 @@ use crate::session::{
     AccountDeviceSession, CanonicalGroupMembership, CreateGroupEffects, DetachedWelcomeHolds,
     FoundingInlineMeasurement, GroupAuthorityView, GroupPushV2Context, HydrationProgress,
     IngestEffects, KeyPackageMetadata, KeyPackageRequirements, PublishWork,
-    PushRecordV2VerificationInput, QueuedIntentRef, RatchetTreeCustodyReconcileSummary,
-    RatchetTreeFetchInspection, RejoinRatchetTreeResolution, SessionConfig, SessionEffects,
-    SessionError, SessionOpenTimings, SessionPreparedFoundingCreate, SessionResult,
-    SignedPushRecordV2, VerifiedPushRecordV2, WelcomeHold, WelcomeWithdrawal,
-    key_package_recipients,
+    PushRecordV2VerificationInput, QueuedIntentRef, RatchetTreeFetchInspection,
+    RejoinRatchetTreeResolution, SessionConfig, SessionEffects, SessionError, SessionOpenTimings,
+    SessionPreparedFoundingCreate, SessionRatchetTreeCustody, SessionResult, SignedPushRecordV2,
+    VerifiedPushRecordV2, WelcomeHold, WelcomeWithdrawal, key_package_recipients,
 };
 use crate::time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,

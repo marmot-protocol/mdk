@@ -31,7 +31,10 @@ pub use cgka_engine::engine::{
     OwedSiblingWelcome, SiblingWelcomeResendOutcome, WelcomeDeliveryIndex, WelcomeWithdrawal,
 };
 pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
-pub use cgka_engine::ratchet_tree_custody::RatchetTreeCustodyReconcileSummary;
+pub use cgka_engine::ratchet_tree_custody::{
+    RatchetTreeCustody, RatchetTreeCustodyReconcileSummary,
+};
+pub type SessionRatchetTreeCustody<'a> = RatchetTreeCustody<'a, SqliteAccountStorage>;
 pub type SessionPreparedFoundingCreate = PreparedFoundingCreate<SqliteAccountStorage>;
 pub use cgka_engine::reinit::{
     PreparedReInitPhase2, ReInitPhase2DeliveryMeasurement, ReInitPhase2InlineMeasurement,
@@ -104,11 +107,9 @@ use cgka_traits::maintenance::{
 };
 pub(crate) use cgka_traits::message::WelcomeExpiry;
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
-use cgka_traits::ratchet_tree_reference::{
-    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
-    OutboundRatchetTreeMode, RatchetTreeCustodyPolicy, RatchetTreeInviteCustodyRecord,
-    RatchetTreeInviteCustodyState, RatchetTreeLocator,
-};
+#[cfg(any(test, feature = "test-support"))]
+use cgka_traits::ratchet_tree_reference::RatchetTreeCustodyPolicy;
+use cgka_traits::ratchet_tree_reference::{OutboundRatchetTreeBlobState, OutboundRatchetTreeMode};
 use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, MaintenanceStorage, MessageStorage, OutboundFanoutStorage,
     RosterTagKey, StorageError,
@@ -4291,172 +4292,12 @@ impl AccountDeviceSession {
             .sealed_welcome_len_with_pow(welcome, pow_difficulty)
     }
 
-    pub fn record_staged_ratchet_tree_attempted_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        attempted_locators: &[RatchetTreeLocator],
-    ) -> SessionResult<()> {
-        Ok(self
-            .engine
-            .record_staged_ratchet_tree_attempted_locators(blob_sha256, attempted_locators)?)
+    /// Lend the engine's custody of outbound ratchet trees.
+    pub fn ratchet_tree_custody(&self) -> SessionRatchetTreeCustody<'_> {
+        self.engine.ratchet_tree_custody()
     }
 
-    pub fn attach_staged_ratchet_tree_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        locators: &[RatchetTreeLocator],
-    ) -> SessionResult<()> {
-        Ok(self
-            .engine
-            .attach_staged_ratchet_tree_locators(blob_sha256, locators)?)
-    }
-
-    pub fn outbound_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-    ) -> SessionResult<Option<OutboundRatchetTreeBlob>> {
-        Ok(self.engine.outbound_ratchet_tree_blob(blob_sha256)?)
-    }
-
-    pub fn outbound_ratchet_tree_blob_for_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> SessionResult<Option<OutboundRatchetTreeBlob>> {
-        Ok(self
-            .engine
-            .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)?)
-    }
-
-    pub fn list_outbound_ratchet_tree_blobs(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<OutboundRatchetTreeBlobState>,
-    ) -> SessionResult<Vec<OutboundRatchetTreeBlob>> {
-        Ok(self
-            .engine
-            .list_outbound_ratchet_tree_blobs(group_id, state)?)
-    }
-
-    pub fn list_outbound_ratchet_tree_blob_metadata(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<OutboundRatchetTreeBlobState>,
-    ) -> SessionResult<Vec<OutboundRatchetTreeBlobMetadata>> {
-        Ok(self
-            .engine
-            .list_outbound_ratchet_tree_blob_metadata(group_id, state)?)
-    }
-
-    pub fn condemn_ratchet_tree_blob_by_sha256(
-        &self,
-        blob_sha256: &[u8; 32],
-        reason: &str,
-        cancel_active_custody: bool,
-    ) -> SessionResult<()> {
-        Ok(self.engine.condemn_ratchet_tree_blob_by_sha256(
-            blob_sha256,
-            reason,
-            cancel_active_custody,
-        )?)
-    }
-
-    pub fn condemn_ratchet_tree_blob_by_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-        reason: &str,
-        cancel_active_custody: bool,
-    ) -> SessionResult<()> {
-        Ok(self.engine.condemn_ratchet_tree_blob_by_commit(
-            group_id,
-            commit_id,
-            reason,
-            cancel_active_custody,
-        )?)
-    }
-
-    pub fn record_ratchet_tree_blob_verification(
-        &self,
-        blob_sha256: &[u8; 32],
-        verified_at: u64,
-    ) -> SessionResult<()> {
-        Ok(self
-            .engine
-            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)?)
-    }
-
-    pub fn schedule_ratchet_tree_blob_retry(
-        &self,
-        blob_sha256: &[u8; 32],
-        repair_attempts: u32,
-        next_retry_at: u64,
-    ) -> SessionResult<()> {
-        Ok(self.engine.schedule_ratchet_tree_blob_retry(
-            blob_sha256,
-            repair_attempts,
-            next_retry_at,
-        )?)
-    }
-
-    pub fn finish_or_retry_ratchet_tree_blob_delete(
-        &self,
-        blob_sha256: &[u8; 32],
-        remaining_locators: &[RatchetTreeLocator],
-        delete_attempts: u32,
-        next_retry_at: Option<u64>,
-    ) -> SessionResult<()> {
-        Ok(self.engine.finish_or_retry_ratchet_tree_blob_delete(
-            blob_sha256,
-            remaining_locators,
-            delete_attempts,
-            next_retry_at,
-        )?)
-    }
-
-    pub fn reconcile_ratchet_tree_custody(
-        &self,
-        now: u64,
-    ) -> SessionResult<RatchetTreeCustodyReconcileSummary> {
-        Ok(self.engine.reconcile_ratchet_tree_custody(now)?)
-    }
-
-    pub fn list_expired_ratchet_tree_invitations(
-        &self,
-        group_id: Option<&GroupId>,
-    ) -> SessionResult<Vec<RatchetTreeInviteCustodyRecord>> {
-        Ok(self
-            .engine
-            .list_expired_ratchet_tree_invitations(group_id)?)
-    }
-
-    pub fn ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-    ) -> SessionResult<Option<RatchetTreeInviteCustodyRecord>> {
-        Ok(self.engine.ratchet_tree_invite_custody(custody_id)?)
-    }
-
-    pub fn list_ratchet_tree_invite_custody(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<RatchetTreeInviteCustodyState>,
-    ) -> SessionResult<Vec<RatchetTreeInviteCustodyRecord>> {
-        Ok(self
-            .engine
-            .list_ratchet_tree_invite_custody(group_id, state)?)
-    }
-
-    pub fn dismiss_expired_ratchet_tree_invitation(&self, custody_id: &str) -> SessionResult<()> {
-        Ok(self
-            .engine
-            .dismiss_expired_ratchet_tree_invitation(custody_id)?)
-    }
-
-    pub fn ratchet_tree_custody_policy(&self) -> RatchetTreeCustodyPolicy {
-        self.engine.ratchet_tree_custody_policy()
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_ratchet_tree_custody_policy(&mut self, policy: RatchetTreeCustodyPolicy) {
         self.engine.set_ratchet_tree_custody_policy(policy);
     }
@@ -4588,7 +4429,7 @@ impl AccountDeviceSession {
         let mut unfinished = std::mem::replace(&mut self.founding_welcomes_unfinished, true);
         let mut sealed_entries: Vec<(SealedWelcome, Option<ReleaseTuple>)> =
             Vec::with_capacity(welcomes.len());
-        let retention_secs = self.engine.ratchet_tree_custody_policy().retention_secs;
+        let retention_secs = self.engine.ratchet_tree_custody().policy().retention_secs;
         for (welcome, pending_ref) in welcomes {
             if !self.founding_welcome_may_seal(&welcome.local_id, &mut unfinished) {
                 continue;
@@ -4597,7 +4438,10 @@ impl AccountDeviceSession {
             let mut welcome_to_seal = welcome.clone();
             let mut release_entry = None;
             if let Some(pending) = pending_ref {
-                let Ok(Some(blob)) = self.engine.outbound_ratchet_tree_blob(&pending.blob_sha256)
+                let Ok(Some(blob)) = self
+                    .engine
+                    .ratchet_tree_custody()
+                    .outbound_blob(&pending.blob_sha256)
                 else {
                     unfinished = true;
                     continue;

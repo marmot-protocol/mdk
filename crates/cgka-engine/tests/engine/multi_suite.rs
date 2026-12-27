@@ -3168,7 +3168,8 @@ mod pq {
             )
             .unwrap();
         creator
-            .attach_staged_ratchet_tree_locators(&blob_sha256, &[locator])
+            .ratchet_tree_custody()
+            .attach_locators(&blob_sha256, &[locator])
             .unwrap();
         creator
             .commit_prepared_reinit_phase2(prepared, None)
@@ -3183,7 +3184,8 @@ mod pq {
         // Bind as a session does, releasing any external tree blob the
         // Welcome's row waits on.
         let releases: Vec<([u8; 32], u64, u64)> = creator
-            .list_outbound_ratchet_tree_blob_metadata(None, None)
+            .ratchet_tree_custody()
+            .list_outbound_blob_metadata(None, None)
             .unwrap()
             .into_iter()
             .filter(|blob| {
@@ -4292,7 +4294,8 @@ mod pq {
         let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
         let blob_sha256 = *prepared.blob_sha256();
         alice
-            .attach_staged_ratchet_tree_locators(
+            .ratchet_tree_custody()
+            .attach_locators(
                 &blob_sha256,
                 &[
                     cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
@@ -4481,7 +4484,8 @@ mod pq {
             })
             .collect::<Vec<_>>();
         alice
-            .attach_staged_ratchet_tree_locators(&blob_sha, &too_many)
+            .ratchet_tree_custody()
+            .attach_locators(&blob_sha, &too_many)
             .unwrap();
         assert!(matches!(
             alice.commit_prepared_reinit_phase2(prepared, None),
@@ -4507,7 +4511,8 @@ mod pq {
         let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
         let blob_sha = *prepared.blob_sha256();
         alice
-            .attach_staged_ratchet_tree_locators(
+            .ratchet_tree_custody()
+            .attach_locators(
                 &blob_sha,
                 &[
                     cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
@@ -4525,7 +4530,8 @@ mod pq {
         ));
         assert_eq!(
             alice
-                .outbound_ratchet_tree_blob(&blob_sha)
+                .ratchet_tree_custody()
+                .outbound_blob(&blob_sha)
                 .unwrap()
                 .map(|blob| blob.state),
             Some(cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned)
@@ -5443,7 +5449,8 @@ mod pq {
         assert_eq!(invites, [(bob.self_id().as_slice().to_vec(), false)]);
         assert_eq!(
             alice
-                .outbound_ratchet_tree_blob(&crashed_blob)
+                .ratchet_tree_custody()
+                .outbound_blob(&crashed_blob)
                 .unwrap()
                 .map(|blob| blob.state),
             Some(cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned)
@@ -5674,7 +5681,8 @@ mod pq {
             );
             assert_eq!(
                 alice
-                    .outbound_ratchet_tree_blob(&blob_sha)
+                    .ratchet_tree_custody()
+                    .outbound_blob(&blob_sha)
                     .unwrap()
                     .map(|blob| blob.state),
                 Some(cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned),

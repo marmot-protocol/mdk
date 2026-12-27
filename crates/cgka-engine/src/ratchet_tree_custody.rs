@@ -13,7 +13,8 @@ use cgka_traits::error::EngineError;
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
     RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL, RATCHET_TREE_REFERENCE_CAPABILITY,
-    RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
+    RatchetTreeCustodyPolicy, RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState,
+    RatchetTreeLocator,
 };
 use cgka_traits::storage::StorageProvider;
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
@@ -27,7 +28,7 @@ use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 
 const TRACE_TARGET: &str = "cgka_engine::ratchet_tree_custody";
 
-/// Aggregate counts returned by [`Engine::reconcile_ratchet_tree_custody`].
+/// Aggregate counts returned by [`RatchetTreeCustody::reconcile`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RatchetTreeCustodyReconcileSummary {
     pub blobs_condemned: usize,
@@ -429,7 +430,19 @@ pub(crate) fn record_canonical_leaf_application_completion<S: StorageProvider>(
     Ok(())
 }
 
+/// The ratchet trees this sender uploads for its Welcomes (`R8`), and the
+/// invitations that wait for them (`R12`). The account session and its runtime
+/// lend this view on instead of repeating its methods.
+pub struct RatchetTreeCustody<'a, S: StorageProvider> {
+    engine: &'a Engine<S>,
+}
+
 impl<S: StorageProvider> Engine<S> {
+    /// Lend the custody of outbound ratchet trees and their invitations.
+    pub fn ratchet_tree_custody(&self) -> RatchetTreeCustody<'_, S> {
+        RatchetTreeCustody { engine: self }
+    }
+
     /// Returns true when the validated `KeyPackage` advertises `0xF2E1`
     /// (`marmot.feature.ratchet_tree_reference.v1`).
     pub fn key_package_supports_ratchet_tree_reference(
@@ -451,32 +464,41 @@ impl<S: StorageProvider> Engine<S> {
         let parsed = self.parse_sibling_key_package(kp)?;
         Ok(mls_key_package_supports_ratchet_tree_reference(&parsed))
     }
+}
+
+impl<S: StorageProvider> RatchetTreeCustody<'_, S> {
+    /// Current Blossom custody policy for outbound external ratchet-tree blobs.
+    pub fn policy(&self) -> RatchetTreeCustodyPolicy {
+        self.engine.ratchet_tree_custody_policy
+    }
 
     /// Record candidate Blossom locators before issuing PUT (`Codex` crash /
     /// malformed-descriptor safety) without marking the blob uploaded.
-    pub fn record_staged_ratchet_tree_attempted_locators(
+    pub fn record_attempted_locators(
         &self,
         blob_sha256: &[u8; 32],
         attempted_locators: &[RatchetTreeLocator],
     ) -> Result<(), EngineError> {
-        self.storage
+        self.engine
+            .storage
             .record_ratchet_tree_blob_attempted_locators(blob_sha256, attempted_locators)?;
         Ok(())
     }
 
     /// Attach verified Blossom locators to a staged outbound ratchet-tree blob
     /// before its Commit is published (`R5`).
-    pub fn attach_staged_ratchet_tree_locators(
+    pub fn attach_locators(
         &self,
         blob_sha256: &[u8; 32],
         locators: &[RatchetTreeLocator],
     ) -> Result<(), EngineError> {
-        let now = self.wall_clock.now().0;
-        self.storage
+        let now = self.engine.wall_clock.now().0;
+        self.engine
+            .storage
             .attach_ratchet_tree_blob_locators(blob_sha256, locators, now)?;
         tracing::info!(
             target: TRACE_TARGET,
-            method = "attach_staged_ratchet_tree_locators",
+            method = "attach_locators",
             locator_count = locators.len(),
             "attached Blossom locators to staged ratchet_tree blob"
         );
@@ -484,100 +506,92 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Load one outbound ratchet-tree blob record by hash.
-    pub fn outbound_ratchet_tree_blob(
+    pub fn outbound_blob(
         &self,
         blob_sha256: &[u8; 32],
     ) -> Result<Option<OutboundRatchetTreeBlob>, EngineError> {
-        Ok(self.storage.get_outbound_ratchet_tree_blob(blob_sha256)?)
+        Ok(self
+            .engine
+            .storage
+            .get_outbound_ratchet_tree_blob(blob_sha256)?)
     }
 
     /// Find any outbound ratchet-tree blob staged for `(group_id, commit_id)`.
-    pub fn outbound_ratchet_tree_blob_for_commit(
+    pub fn outbound_blob_for_commit(
         &self,
         group_id: &GroupId,
         commit_id: &MessageId,
     ) -> Result<Option<OutboundRatchetTreeBlob>, EngineError> {
         Ok(self
+            .engine
             .storage
             .find_outbound_ratchet_tree_blob_by_commit(group_id, commit_id)?)
     }
 
     /// List outbound ratchet-tree blobs optionally filtered by group and lifecycle state.
-    pub fn list_outbound_ratchet_tree_blobs(
+    pub fn list_outbound_blobs(
         &self,
         group_id: Option<&GroupId>,
         state: Option<OutboundRatchetTreeBlobState>,
     ) -> Result<Vec<OutboundRatchetTreeBlob>, EngineError> {
         Ok(self
+            .engine
             .storage
             .list_outbound_ratchet_tree_blobs(group_id, state)?)
     }
 
     /// List lightweight metadata for outbound ratchet-tree blobs (without
     /// loading stored ciphertext or upload keys).
-    pub fn list_outbound_ratchet_tree_blob_metadata(
+    pub fn list_outbound_blob_metadata(
         &self,
         group_id: Option<&GroupId>,
         state: Option<OutboundRatchetTreeBlobState>,
     ) -> Result<Vec<OutboundRatchetTreeBlobMetadata>, EngineError> {
         Ok(self
+            .engine
             .storage
             .list_outbound_ratchet_tree_blob_metadata(group_id, state)?)
     }
 
     /// Condemn an outbound blob by hash (clearing ciphertext while keeping
     /// `upload_secret_key` and `locators` for remote Blossom deletion).
-    pub fn condemn_ratchet_tree_blob_by_sha256(
+    pub fn condemn_blob(
         &self,
         blob_sha256: &[u8; 32],
         reason: &str,
         cancel_active_custody: bool,
     ) -> Result<(), EngineError> {
-        let now = self.wall_clock.now().0;
-        self.storage
-            .condemn_ratchet_tree_blob(blob_sha256, reason, cancel_active_custody, now)?;
-        Ok(())
-    }
-
-    /// Condemn any outbound blob attached to `(group_id, commit_id)`.
-    pub fn condemn_ratchet_tree_blob_by_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-        reason: &str,
-        cancel_active_custody: bool,
-    ) -> Result<(), EngineError> {
-        let now = self.wall_clock.now().0;
-        condemn_blob_for_commit(
-            self.storage.as_ref(),
-            group_id,
-            commit_id,
+        let now = self.engine.wall_clock.now().0;
+        self.engine.storage.condemn_ratchet_tree_blob(
+            blob_sha256,
             reason,
             cancel_active_custody,
             now,
-        )
+        )?;
+        Ok(())
     }
 
     /// Record a successful Blossom `HEAD`/repair verification on a released blob.
-    pub fn record_ratchet_tree_blob_verification(
+    pub fn record_blob_verification(
         &self,
         blob_sha256: &[u8; 32],
         verified_at: u64,
     ) -> Result<(), EngineError> {
         Ok(self
+            .engine
             .storage
             .record_ratchet_tree_blob_verification(blob_sha256, verified_at)?)
     }
 
     /// Persist the incremented repair attempt counter and next retry timestamp after
     /// a failed repair check.
-    pub fn schedule_ratchet_tree_blob_retry(
+    pub fn schedule_blob_retry(
         &self,
         blob_sha256: &[u8; 32],
         repair_attempts: u32,
         next_retry_at: u64,
     ) -> Result<(), EngineError> {
-        Ok(self.storage.schedule_ratchet_tree_blob_retry(
+        Ok(self.engine.storage.schedule_ratchet_tree_blob_retry(
             blob_sha256,
             repair_attempts,
             next_retry_at,
@@ -586,7 +600,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Record remote DELETE progress or purge the local blob row once all
     /// Blossom endpoints returned deleted / 404.
-    pub fn finish_or_retry_ratchet_tree_blob_delete(
+    pub fn finish_or_retry_blob_delete(
         &self,
         blob_sha256: &[u8; 32],
         remaining_locators: &[RatchetTreeLocator],
@@ -594,27 +608,28 @@ impl<S: StorageProvider> Engine<S> {
         next_retry_at: Option<u64>,
     ) -> Result<(), EngineError> {
         if remaining_locators.is_empty() {
-            self.storage
+            self.engine
+                .storage
                 .delete_outbound_ratchet_tree_blob(blob_sha256)?;
         } else {
-            self.storage.update_ratchet_tree_blob_delete_progress(
-                blob_sha256,
-                remaining_locators,
-                delete_attempts,
-                next_retry_at,
-            )?;
+            self.engine
+                .storage
+                .update_ratchet_tree_blob_delete_progress(
+                    blob_sha256,
+                    remaining_locators,
+                    delete_attempts,
+                    next_retry_at,
+                )?;
         }
         Ok(())
     }
 
     /// Reconcile deadline expiry across released blobs (`R8`) and unjoined
     /// per-invitee custody entries (`R12`), returning aggregate transition counts.
-    pub fn reconcile_ratchet_tree_custody(
-        &self,
-        now: u64,
-    ) -> Result<RatchetTreeCustodyReconcileSummary, EngineError> {
+    pub fn reconcile(&self, now: u64) -> Result<RatchetTreeCustodyReconcileSummary, EngineError> {
         let mut summary = RatchetTreeCustodyReconcileSummary::default();
-        self.storage
+        self.engine
+            .storage
             .with_transaction(|storage| -> Result<(), EngineError> {
                 // Only condemn stale orphan founding blobs (> 10 min old) during background
                 // reconciliation so an in-flight two-phase founding upload is never raced;
@@ -642,16 +657,18 @@ impl<S: StorageProvider> Engine<S> {
                     if record.released_at == 0 || now < record.available_until {
                         continue;
                     }
-                    let live_group = match self.live_group_record_in(storage, &record.group_id) {
-                        Ok(group) => Some(group),
-                        Err(
-                            EngineError::UnknownGroup(_)
-                            | EngineError::Storage(cgka_traits::StorageError::NotFound),
-                        ) => None,
-                        Err(err) => return Err(err),
-                    };
-                    let mls_group =
-                        self.load_mls_group_in(storage.mls_storage(), &record.group_id)?;
+                    let live_group =
+                        match self.engine.live_group_record_in(storage, &record.group_id) {
+                            Ok(group) => Some(group),
+                            Err(
+                                EngineError::UnknownGroup(_)
+                                | EngineError::Storage(cgka_traits::StorageError::NotFound),
+                            ) => None,
+                            Err(err) => return Err(err),
+                        };
+                    let mls_group = self
+                        .engine
+                        .load_mls_group_in(storage.mls_storage(), &record.group_id)?;
                     let leaf = mls_group
                         .as_ref()
                         .filter(|_| {
@@ -687,7 +704,7 @@ impl<S: StorageProvider> Engine<S> {
         if summary != RatchetTreeCustodyReconcileSummary::default() {
             tracing::info!(
                 target: TRACE_TARGET,
-                method = "reconcile_ratchet_tree_custody",
+                method = "reconcile",
                 blobs_condemned = summary.blobs_condemned,
                 invites_expired = summary.invites_expired,
                 invites_joined = summary.invites_joined,
@@ -699,42 +716,44 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// List durable `R12` expired-invitation observations (optional group filter).
-    pub fn list_expired_ratchet_tree_invitations(
+    pub fn list_expired_invitations(
         &self,
         group_id: Option<&GroupId>,
     ) -> Result<Vec<RatchetTreeInviteCustodyRecord>, EngineError> {
-        Ok(self.storage.list_ratchet_tree_invite_custody(
+        Ok(self.engine.storage.list_ratchet_tree_invite_custody(
             group_id,
             Some(RatchetTreeInviteCustodyState::Expired),
         )?)
     }
 
     /// Load one per-invitee custody record by `custody_id`.
-    pub fn ratchet_tree_invite_custody(
+    pub fn invite_custody(
         &self,
         custody_id: &str,
     ) -> Result<Option<RatchetTreeInviteCustodyRecord>, EngineError> {
-        Ok(self.storage.get_ratchet_tree_invite_custody(custody_id)?)
+        Ok(self
+            .engine
+            .storage
+            .get_ratchet_tree_invite_custody(custody_id)?)
     }
 
     /// List all invite custody rows (for diagnostics or host reconciliation).
-    pub fn list_ratchet_tree_invite_custody(
+    pub fn list_invite_custody(
         &self,
         group_id: Option<&GroupId>,
         state: Option<RatchetTreeInviteCustodyState>,
     ) -> Result<Vec<RatchetTreeInviteCustodyRecord>, EngineError> {
         Ok(self
+            .engine
             .storage
             .list_ratchet_tree_invite_custody(group_id, state)?)
     }
 
     /// Dismiss or mark handled an `R12` expired-invitation observation.
-    pub fn dismiss_expired_ratchet_tree_invitation(
-        &self,
-        custody_id: &str,
-    ) -> Result<(), EngineError> {
-        let now = self.wall_clock.now().0;
-        self.storage
+    pub fn dismiss_expired_invitation(&self, custody_id: &str) -> Result<(), EngineError> {
+        let now = self.engine.wall_clock.now().0;
+        self.engine
+            .storage
             .dismiss_expired_ratchet_tree_invite_custody(custody_id, now)?;
         Ok(())
     }

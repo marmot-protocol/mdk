@@ -475,16 +475,18 @@ impl AppClient {
         if self.signing_out() {
             return None;
         }
-        let policy = self.runtime.ratchet_tree_custody_policy();
+        let policy = self.runtime.ratchet_tree_custody().policy();
         let Ok(blobs) = self
             .runtime
-            .list_outbound_ratchet_tree_blob_metadata(None, None)
+            .ratchet_tree_custody()
+            .list_outbound_blob_metadata(None, None)
         else {
             return Some(0);
         };
         let Ok(active_custody) = self
             .runtime
-            .list_ratchet_tree_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))
+            .ratchet_tree_custody()
+            .list_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))
         else {
             return Some(0);
         };
@@ -566,14 +568,12 @@ impl AppClient {
         if self.signing_out() {
             return Ok(None);
         }
-        let _ = self.runtime.reconcile_ratchet_tree_custody(now)?;
+        let _ = self.runtime.ratchet_tree_custody().reconcile(now)?;
 
         if let Some(meta) = self
             .runtime
-            .list_outbound_ratchet_tree_blob_metadata(
-                None,
-                Some(OutboundRatchetTreeBlobState::Condemned),
-            )?
+            .ratchet_tree_custody()
+            .list_outbound_blob_metadata(None, Some(OutboundRatchetTreeBlobState::Condemned))?
             .into_iter()
             .find(|blob| {
                 !self
@@ -581,7 +581,10 @@ impl AppClient {
                     .contains(&blob.blob_sha256)
                     && blob.next_retry_at.is_none_or(|at| at <= now)
             })
-            && let Some(mut blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
+            && let Some(mut blob) = self
+                .runtime
+                .ratchet_tree_custody()
+                .outbound_blob(&meta.blob_sha256)?
         {
             self.ratchet_tree_repair_failed_locators
                 .remove(&blob.blob_sha256);
@@ -599,7 +602,8 @@ impl AppClient {
 
         let active_blobs: HashSet<[u8; 32]> = self
             .runtime
-            .list_ratchet_tree_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))?
+            .ratchet_tree_custody()
+            .list_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))?
             .into_iter()
             .filter(|record| record.released_at != 0)
             .map(|record| record.blob_sha256)
@@ -612,14 +616,16 @@ impl AppClient {
 
         let interval = self
             .runtime
-            .ratchet_tree_custody_policy()
+            .ratchet_tree_custody()
+            .policy()
             .repair_check_interval_secs;
         let mut jitter_seed: Option<Vec<u8>> = None;
         let mut selected = None;
-        for blob in self.runtime.list_outbound_ratchet_tree_blob_metadata(
-            None,
-            Some(OutboundRatchetTreeBlobState::Released),
-        )? {
+        for blob in self
+            .runtime
+            .ratchet_tree_custody()
+            .list_outbound_blob_metadata(None, Some(OutboundRatchetTreeBlobState::Released))?
+        {
             if self
                 .ratchet_tree_custody_in_flight
                 .contains(&blob.blob_sha256)
@@ -642,7 +648,10 @@ impl AppClient {
             }
         }
         if let Some(meta) = selected
-            && let Some(mut blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
+            && let Some(mut blob) = self
+                .runtime
+                .ratchet_tree_custody()
+                .outbound_blob(&meta.blob_sha256)?
         {
             let available_until = blob.available_until.unwrap_or(0);
             let mut locators = std::mem::take(&mut blob.locators);
@@ -702,12 +711,14 @@ impl AppClient {
                 let next_retry_at = (!remaining_locators.is_empty())
                     .then(|| now.saturating_add(custody_retry_backoff_secs(delete_attempts)));
                 let purged = remaining_locators.is_empty();
-                self.runtime.finish_or_retry_ratchet_tree_blob_delete(
-                    &outcome.blob_sha256,
-                    &remaining_locators,
-                    delete_attempts,
-                    next_retry_at,
-                )?;
+                self.runtime
+                    .ratchet_tree_custody()
+                    .finish_or_retry_blob_delete(
+                        &outcome.blob_sha256,
+                        &remaining_locators,
+                        delete_attempts,
+                        next_retry_at,
+                    )?;
                 if purged {
                     info!(
                         target: TRACE_TARGET,
@@ -725,13 +736,14 @@ impl AppClient {
                 if past_deadline {
                     self.ratchet_tree_repair_failed_locators
                         .remove(&outcome.blob_sha256);
-                    let _ = self.runtime.reconcile_ratchet_tree_custody(now)?;
+                    let _ = self.runtime.ratchet_tree_custody().reconcile(now)?;
                 } else if all_ok {
                     self.ratchet_tree_repair_failed_locators
                         .remove(&outcome.blob_sha256);
                     if let Err(err) = self
                         .runtime
-                        .record_ratchet_tree_blob_verification(&outcome.blob_sha256, now)
+                        .ratchet_tree_custody()
+                        .record_blob_verification(&outcome.blob_sha256, now)
                     {
                         warn!(
                             target: TRACE_TARGET,
@@ -744,7 +756,8 @@ impl AppClient {
                     let next_attempts = attempts.saturating_add(1);
                     let interval = self
                         .runtime
-                        .ratchet_tree_custody_policy()
+                        .ratchet_tree_custody()
+                        .policy()
                         .repair_check_interval_secs;
                     let slot_attempt = next_attempts % CUSTODY_REPAIR_ATTEMPTS_PER_SLOT;
                     let is_quick_retry = interval == 0 || slot_attempt != 0;
@@ -785,7 +798,7 @@ impl AppClient {
                         self.ratchet_tree_repair_failed_locators
                             .remove(&outcome.blob_sha256);
                     }
-                    if let Err(err) = self.runtime.schedule_ratchet_tree_blob_retry(
+                    if let Err(err) = self.runtime.ratchet_tree_custody().schedule_blob_retry(
                         &outcome.blob_sha256,
                         next_attempts,
                         next_retry,
@@ -818,7 +831,7 @@ impl AppClient {
         now: u64,
     ) -> Result<usize, AppError> {
         const MAX_CUSTODY_ITEMS_PER_PASS: usize = 64;
-        let _ = self.runtime.reconcile_ratchet_tree_custody(now)?;
+        let _ = self.runtime.ratchet_tree_custody().reconcile(now)?;
         let mut processed = 0usize;
         while processed < MAX_CUSTODY_ITEMS_PER_PASS {
             let Some(work) = self.prepare_ratchet_tree_custody_work_at(now)? else {
@@ -840,7 +853,8 @@ impl AppClient {
         let resolved = group_id.map(|id| self.resolve_group_id(id)).transpose()?;
         let records = self
             .runtime
-            .list_expired_ratchet_tree_invitations(resolved.as_ref())?;
+            .ratchet_tree_custody()
+            .list_expired_invitations(resolved.as_ref())?;
         Ok(records
             .into_iter()
             .filter(|rec| self.host_may_see_group(&rec.group_id))
@@ -851,7 +865,11 @@ impl AppClient {
     /// Dismiss one durable sender-side expired invitation notice (`R12`) if it
     /// is currently `Expired` and belongs to a host-visible group.
     pub fn dismiss_expired_invitation(&mut self, custody_id: &str) -> Result<(), AppError> {
-        let Some(record) = self.runtime.ratchet_tree_invite_custody(custody_id)? else {
+        let Some(record) = self
+            .runtime
+            .ratchet_tree_custody()
+            .invite_custody(custody_id)?
+        else {
             return Err(AppError::from(marmot_session::SessionError::from(
                 cgka_traits::EngineError::Storage(cgka_traits::StorageError::NotFound),
             )));
@@ -865,7 +883,8 @@ impl AppClient {
         }
         Ok(self
             .runtime
-            .dismiss_expired_ratchet_tree_invitation(custody_id)?)
+            .ratchet_tree_custody()
+            .dismiss_expired_invitation(custody_id)?)
     }
 }
 

@@ -630,8 +630,10 @@ where
         // External-reference Welcomes defer sealing until Commit confirmation
         // so `available_until` starts at Welcome release (`R8`).
         let is_external_ref = match self.session.pending_group_id(pending).and_then(|gid| {
-            self.session
-                .outbound_ratchet_tree_blob_for_commit(&gid, &commit.id)
+            Ok(self
+                .session
+                .ratchet_tree_custody()
+                .outbound_blob_for_commit(&gid, &commit.id)?)
         }) {
             Ok(blob) => blob.is_some(),
             Err(error) => {

@@ -1527,7 +1527,8 @@ fn attach_locator(sender: &mut Engine<SqliteAccountStorage>, hash: &[u8; 32]) {
     let locator =
         RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", hash).unwrap();
     sender
-        .attach_staged_ratchet_tree_locators(hash, &[locator])
+        .ratchet_tree_custody()
+        .attach_locators(hash, &[locator])
         .unwrap();
 }
 
@@ -1598,7 +1599,8 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
     );
     assert_eq!(carol_welcomes.len(), 1);
     let staged_blob = alice
-        .outbound_ratchet_tree_blob_for_commit(&gid, &commit_msg.id)
+        .ratchet_tree_custody()
+        .outbound_blob_for_commit(&gid, &commit_msg.id)
         .unwrap()
         .expect("staged blob persisted");
     assert_eq!(
@@ -1606,16 +1608,15 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
         OutboundRatchetTreeBlobState::PendingUpload
     );
     let custody = alice
-        .list_ratchet_tree_invite_custody(
-            Some(&gid),
-            Some(RatchetTreeInviteCustodyState::Unreleased),
-        )
+        .ratchet_tree_custody()
+        .list_invite_custody(Some(&gid), Some(RatchetTreeInviteCustodyState::Unreleased))
         .unwrap();
     assert_eq!(custody.len(), 1);
 
     attach_locator(&mut alice, &staged_blob.blob_sha256);
     let uploaded_blob = alice
-        .outbound_ratchet_tree_blob(&staged_blob.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&staged_blob.blob_sha256)
         .unwrap()
         .unwrap();
     assert_eq!(uploaded_blob.state, OutboundRatchetTreeBlobState::Uploaded);
@@ -1635,7 +1636,7 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
     assert_eq!(pending_ref.blob_sha256, staged_blob.blob_sha256);
 
     // Seal + bind atomically sets released_at and available_until = released_at + retention.
-    let available_until = APP_TIME + alice.ratchet_tree_custody_policy().retention_secs;
+    let available_until = APP_TIME + alice.ratchet_tree_custody().policy().retention_secs;
     let reference = uploaded_blob.to_reference(available_until).unwrap();
     let sealed_carol = sealed_welcome(carol_unsealed, sha256_id(b"carol-sealed-ext"));
     alice
@@ -1646,7 +1647,8 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
         )
         .unwrap();
     let released_blob = alice
-        .outbound_ratchet_tree_blob(&pending_ref.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&pending_ref.blob_sha256)
         .unwrap()
         .unwrap();
     assert_eq!(released_blob.state, OutboundRatchetTreeBlobState::Released);
@@ -1744,13 +1746,15 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
         OutboundRatchetTreeMode::ExternalReference,
     );
     let blob_a = alice
-        .outbound_ratchet_tree_blob_for_commit(&gid, &msg.id)
+        .ratchet_tree_custody()
+        .outbound_blob_for_commit(&gid, &msg.id)
         .unwrap()
         .unwrap();
     attach_locator(&mut alice, &blob_a.blob_sha256);
     alice.publish_failed(pending).unwrap();
     let after_a = alice
-        .outbound_ratchet_tree_blob(&blob_a.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&blob_a.blob_sha256)
         .unwrap()
         .unwrap();
     assert_eq!(after_a.state, OutboundRatchetTreeBlobState::Condemned);
@@ -1767,7 +1771,8 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
         OutboundRatchetTreeMode::ExternalReference,
     );
     let blob_b = alice
-        .outbound_ratchet_tree_blob_for_commit(&gid, &msg_b.id)
+        .ratchet_tree_custody()
+        .outbound_blob_for_commit(&gid, &msg_b.id)
         .unwrap()
         .unwrap();
     attach_locator(&mut alice, &blob_b.blob_sha256);
@@ -1775,7 +1780,8 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
     let mut alice = reopen_client_with_clock(b"pr5-condemn-alice", alice_storage, clock);
     alice.hydrate_all_stored_groups().unwrap();
     let after_b = alice
-        .outbound_ratchet_tree_blob(&blob_b.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&blob_b.blob_sha256)
         .unwrap()
         .unwrap();
     assert_eq!(after_b.state, OutboundRatchetTreeBlobState::Condemned);
@@ -1810,7 +1816,11 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
         .unwrap_err();
     assert!(matches!(err, EngineError::EventTooLarge { .. }));
     assert!(alice.group_record(&ext_gid).is_err());
-    let condemned_founding = alice.outbound_ratchet_tree_blob(&ext_sha).unwrap().unwrap();
+    let condemned_founding = alice
+        .ratchet_tree_custody()
+        .outbound_blob(&ext_sha)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         condemned_founding.state,
         OutboundRatchetTreeBlobState::Condemned
@@ -1848,7 +1858,13 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
     alice
         .bind_sealed_ratchet_tree_welcomes(&sealed, &[(sha, APP_TIME, APP_TIME + 60)], None)
         .unwrap();
-    let blob = || alice.outbound_ratchet_tree_blob(&sha).unwrap().unwrap();
+    let blob = || {
+        alice
+            .ratchet_tree_custody()
+            .outbound_blob(&sha)
+            .unwrap()
+            .unwrap()
+    };
     let released = blob();
     assert_eq!(released.state, OutboundRatchetTreeBlobState::Released);
     assert!(!released.ciphertext.is_empty());
@@ -1904,7 +1920,8 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
         OutboundRatchetTreeMode::ExternalReference,
     );
     let blob = alice
-        .outbound_ratchet_tree_blob_for_commit(&gid, &add_msg.id)
+        .ratchet_tree_custody()
+        .outbound_blob_for_commit(&gid, &add_msg.id)
         .unwrap()
         .unwrap();
     attach_locator(&mut alice, &blob.blob_sha256);
@@ -1918,7 +1935,8 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     assert_eq!(owed.len(), 2);
     let available_until = APP_TIME + 60;
     let reference = alice
-        .outbound_ratchet_tree_blob(&blob.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&blob.blob_sha256)
         .unwrap()
         .unwrap()
         .to_reference(available_until)
@@ -1994,7 +2012,8 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     alice.ingest(carol_app).unwrap();
 
     let carol_custody = alice
-        .list_ratchet_tree_invite_custody(Some(&gid), Some(RatchetTreeInviteCustodyState::Joined))
+        .ratchet_tree_custody()
+        .list_invite_custody(Some(&gid), Some(RatchetTreeInviteCustodyState::Joined))
         .unwrap();
     assert_eq!(carol_custody.len(), 1);
     assert_eq!(
@@ -2004,7 +2023,8 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     // R8: NEVER delete released blob early on completion evidence!
     assert_eq!(
         alice
-            .outbound_ratchet_tree_blob(&blob.blob_sha256)
+            .ratchet_tree_custody()
+            .outbound_blob(&blob.blob_sha256)
             .unwrap()
             .unwrap()
             .state,
@@ -2018,7 +2038,10 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
             .unwrap(),
         cgka_engine::engine::OutboundWelcomeStatus::Owed { .. }
     ));
-    let pre_summary = alice.reconcile_ratchet_tree_custody(APP_TIME + 30).unwrap();
+    let pre_summary = alice
+        .ratchet_tree_custody()
+        .reconcile(APP_TIME + 30)
+        .unwrap();
     assert_eq!(pre_summary.blobs_condemned, 0);
     assert_eq!(pre_summary.invites_expired, 0);
 
@@ -2030,19 +2053,24 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
             .unwrap(),
         cgka_engine::engine::OutboundWelcomeStatus::PastDeadline
     );
-    let post_summary = alice.reconcile_ratchet_tree_custody(APP_TIME + 61).unwrap();
+    let post_summary = alice
+        .ratchet_tree_custody()
+        .reconcile(APP_TIME + 61)
+        .unwrap();
     assert_eq!(post_summary.blobs_condemned, 1);
     assert_eq!(post_summary.invites_expired, 1);
     assert_eq!(
         alice
-            .outbound_ratchet_tree_blob(&blob.blob_sha256)
+            .ratchet_tree_custody()
+            .outbound_blob(&blob.blob_sha256)
             .unwrap()
             .unwrap()
             .state,
         OutboundRatchetTreeBlobState::Condemned
     );
     let expired = alice
-        .list_expired_ratchet_tree_invitations(Some(&gid))
+        .ratchet_tree_custody()
+        .list_expired_invitations(Some(&gid))
         .unwrap();
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].invitee_identity, dave.self_id().as_slice());
@@ -2077,7 +2105,8 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     };
     alice.confirm_published(eve_pending).unwrap();
     let dave_custody = alice
-        .list_ratchet_tree_invite_custody(
+        .ratchet_tree_custody()
+        .list_invite_custody(
             Some(&gid),
             Some(RatchetTreeInviteCustodyState::RemovedOrReplaced),
         )
@@ -2087,7 +2116,9 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
 
     assert!(
         matches!(
-            alice.dismiss_expired_ratchet_tree_invitation(&dave_custody[0].custody_id),
+            alice
+                .ratchet_tree_custody()
+                .dismiss_expired_invitation(&dave_custody[0].custody_id),
             Err(EngineError::Storage(cgka_traits::StorageError::NotFound))
         ),
         "RemovedOrReplaced custody row must not be dismissible as an expired invitation"
@@ -2331,7 +2362,8 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
     assert_eq!(pending_counts(), (1, Some(1)));
 
     let blob = alice
-        .outbound_ratchet_tree_blob_for_commit(&gid, &commit_msg.id)
+        .ratchet_tree_custody()
+        .outbound_blob_for_commit(&gid, &commit_msg.id)
         .unwrap()
         .expect("staged external blob");
     attach_locator(&mut alice, &blob.blob_sha256);
@@ -2354,9 +2386,10 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
     let (carol_unsealed, pending_ref) = &owed[0];
     assert_eq!(carol_unsealed.recipient, carol.self_id());
     let pending_ref = pending_ref.expect("confirmed external invite carries pending ref");
-    let available_until = APP_TIME + alice.ratchet_tree_custody_policy().retention_secs;
+    let available_until = APP_TIME + alice.ratchet_tree_custody().policy().retention_secs;
     let uploaded_blob = alice
-        .outbound_ratchet_tree_blob(&pending_ref.blob_sha256)
+        .ratchet_tree_custody()
+        .outbound_blob(&pending_ref.blob_sha256)
         .unwrap()
         .unwrap();
     let reference = uploaded_blob.to_reference(available_until).unwrap();

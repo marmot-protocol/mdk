@@ -3,6 +3,8 @@
 //! custody accessors.
 
 use super::*;
+#[cfg(any(test, feature = "test-support"))]
+use cgka_traits::ratchet_tree_reference::RatchetTreeCustodyPolicy;
 
 impl<A, R, K> AccountDeviceRuntime<A, R, K>
 where
@@ -1098,172 +1100,13 @@ where
             .oversized_welcome(welcomes)
     }
 
-    pub fn record_staged_ratchet_tree_attempted_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        attempted_locators: &[RatchetTreeLocator],
-    ) -> AccountResult<()> {
-        Ok(self
-            .session
-            .record_staged_ratchet_tree_attempted_locators(blob_sha256, attempted_locators)?)
+    /// Lend the custody of outbound ratchet trees: their blobs, and the
+    /// invitations that wait for them.
+    pub fn ratchet_tree_custody(&self) -> SessionRatchetTreeCustody<'_> {
+        self.session.ratchet_tree_custody()
     }
 
-    pub fn attach_staged_ratchet_tree_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        locators: &[RatchetTreeLocator],
-    ) -> AccountResult<()> {
-        Ok(self
-            .session
-            .attach_staged_ratchet_tree_locators(blob_sha256, locators)?)
-    }
-
-    pub fn outbound_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-    ) -> AccountResult<Option<OutboundRatchetTreeBlob>> {
-        Ok(self.session.outbound_ratchet_tree_blob(blob_sha256)?)
-    }
-
-    pub fn outbound_ratchet_tree_blob_for_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &cgka_traits::MessageId,
-    ) -> AccountResult<Option<OutboundRatchetTreeBlob>> {
-        Ok(self
-            .session
-            .outbound_ratchet_tree_blob_for_commit(group_id, commit_id)?)
-    }
-
-    pub fn list_outbound_ratchet_tree_blobs(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<OutboundRatchetTreeBlobState>,
-    ) -> AccountResult<Vec<OutboundRatchetTreeBlob>> {
-        Ok(self
-            .session
-            .list_outbound_ratchet_tree_blobs(group_id, state)?)
-    }
-
-    pub fn list_outbound_ratchet_tree_blob_metadata(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<OutboundRatchetTreeBlobState>,
-    ) -> AccountResult<Vec<OutboundRatchetTreeBlobMetadata>> {
-        Ok(self
-            .session
-            .list_outbound_ratchet_tree_blob_metadata(group_id, state)?)
-    }
-
-    pub fn condemn_ratchet_tree_blob_by_sha256(
-        &self,
-        blob_sha256: &[u8; 32],
-        reason: &str,
-        cancel_active_custody: bool,
-    ) -> AccountResult<()> {
-        Ok(self.session.condemn_ratchet_tree_blob_by_sha256(
-            blob_sha256,
-            reason,
-            cancel_active_custody,
-        )?)
-    }
-
-    pub fn condemn_ratchet_tree_blob_by_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &cgka_traits::MessageId,
-        reason: &str,
-        cancel_active_custody: bool,
-    ) -> AccountResult<()> {
-        Ok(self.session.condemn_ratchet_tree_blob_by_commit(
-            group_id,
-            commit_id,
-            reason,
-            cancel_active_custody,
-        )?)
-    }
-
-    pub fn record_ratchet_tree_blob_verification(
-        &self,
-        blob_sha256: &[u8; 32],
-        verified_at: u64,
-    ) -> AccountResult<()> {
-        Ok(self
-            .session
-            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)?)
-    }
-
-    pub fn schedule_ratchet_tree_blob_retry(
-        &self,
-        blob_sha256: &[u8; 32],
-        repair_attempts: u32,
-        next_retry_at: u64,
-    ) -> AccountResult<()> {
-        Ok(self.session.schedule_ratchet_tree_blob_retry(
-            blob_sha256,
-            repair_attempts,
-            next_retry_at,
-        )?)
-    }
-
-    pub fn finish_or_retry_ratchet_tree_blob_delete(
-        &self,
-        blob_sha256: &[u8; 32],
-        remaining_locators: &[RatchetTreeLocator],
-        delete_attempts: u32,
-        next_retry_at: Option<u64>,
-    ) -> AccountResult<()> {
-        Ok(self.session.finish_or_retry_ratchet_tree_blob_delete(
-            blob_sha256,
-            remaining_locators,
-            delete_attempts,
-            next_retry_at,
-        )?)
-    }
-
-    pub fn reconcile_ratchet_tree_custody(
-        &self,
-        now: u64,
-    ) -> AccountResult<RatchetTreeCustodyReconcileSummary> {
-        Ok(self.session.reconcile_ratchet_tree_custody(now)?)
-    }
-
-    pub fn list_expired_ratchet_tree_invitations(
-        &self,
-        group_id: Option<&GroupId>,
-    ) -> AccountResult<Vec<RatchetTreeInviteCustodyRecord>> {
-        Ok(self
-            .session
-            .list_expired_ratchet_tree_invitations(group_id)?)
-    }
-
-    pub fn ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-    ) -> AccountResult<Option<RatchetTreeInviteCustodyRecord>> {
-        Ok(self.session.ratchet_tree_invite_custody(custody_id)?)
-    }
-
-    pub fn list_ratchet_tree_invite_custody(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<RatchetTreeInviteCustodyState>,
-    ) -> AccountResult<Vec<RatchetTreeInviteCustodyRecord>> {
-        Ok(self
-            .session
-            .list_ratchet_tree_invite_custody(group_id, state)?)
-    }
-
-    pub fn dismiss_expired_ratchet_tree_invitation(&self, custody_id: &str) -> AccountResult<()> {
-        Ok(self
-            .session
-            .dismiss_expired_ratchet_tree_invitation(custody_id)?)
-    }
-
-    pub fn ratchet_tree_custody_policy(&self) -> RatchetTreeCustodyPolicy {
-        self.session.ratchet_tree_custody_policy()
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_ratchet_tree_custody_policy(&mut self, policy: RatchetTreeCustodyPolicy) {
         self.session.set_ratchet_tree_custody_policy(policy);
     }

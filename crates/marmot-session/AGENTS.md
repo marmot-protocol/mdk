@@ -57,7 +57,7 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     (`PreparedSessionCommit`, `PreparedSessionSend`), convergence advancement, delivery ingest, and session effect
     queue publication.
   - `runtime/query_state.rs` — session-forwarded read-only state queries, crypto/history/recovery helpers, hydration
-    and rejoin forwards, transport activation, and ratchet-tree custody accessors.
+    and rejoin forwards, transport activation, and the lent ratchet-tree custody view.
   - `runtime/tests.rs` — unit tests for `AccountDeviceRuntime` (includes `runtime/query_work_tests.rs`).
   - `runtime/fanout_tails.rs` — detached background completion for quorum-met `OutboundFanout` secondary relays.
     With `set_detached_outbound_fanout_tails(true)`, `drive_outbound_fanout` moves still-in-flight secondary relay
@@ -340,6 +340,9 @@ multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome deliv
 - Keep `AccountDeviceRuntime` the only production way to the session (mdk#2602). Hosts open it with
   `AccountDeviceRuntime::open`, which opens the session before it builds the host's transport. A session method a host
   needs becomes a runtime forward with the session's exact signature: same return type, error type and generics.
+  Engine calls that belong together, and that both layers would only pass on, do not get a forward each: the engine
+  puts them on one borrowed view, and the session and the runtime each lend it with one method, as
+  `ratchet_tree_custody()` does. Leave a call out of the view if a layer adds something to it.
   Code a host hands the session to gets `group_authority_view()`, not the session. `session()`, `session_mut()` and
   `new` exist only under the `test-support` feature, which this crate's tests and `marmot-app` enable as a
   dev-dependency; never enable it in a normal dependency.
