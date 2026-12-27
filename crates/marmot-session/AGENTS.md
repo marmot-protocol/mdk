@@ -28,13 +28,34 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
 - `routing.rs` — `TransportRoutingPolicy` trait, `TransportRoutingError`, and `StaticTransportRouting`.
 - `recovery_key.rs` — `seal_to_recovery_key` without a session (mdk#2628 4.4b): the engine's sealing under the
   engine's own stateless crypto provider, for a backup written off the account worker.
-- `runtime.rs` — `AccountDeviceRuntime` plus its effect aggregates (`AccountDeviceEffects`, `AccountIngestEffects`,
-  `PublishFailure`, `PendingResolution`), durable maintenance, and KeyPackage generator upgrades.
-  Frozen `OutboundFanout` retries keep below-quorum and unconfirmed (`FanoutMlsState::Pending(_)`) `RetryableUnavailable`
-  targets on prompt `5s` retries (never expiring `Pending` commits), while already-confirmed commits and accepted
-  application messages use bounded exponential backoff (`5s -> 10s -> 20s -> ... -> 1h`) for `RetryableUnavailable`
-  secondary catch-up targets, (`30s -> 60s -> ... -> 1h`) for `PossiblyExposed`, and a 24h secondary catch-up retention
-  TTL measured from first acceptance (`OutboundFanout::abandon_secondary_targets`).
+- `runtime.rs` — `AccountDeviceRuntime` struct, constructors, local group wipe (`forget_group_local`,
+  `forget_group_chain_local`), shared runtime constants, public effect/status aggregates (`AccountDeviceEffects`,
+  `AccountIngestEffects`, `PublishFailure`, `PendingResolution`, `OversizedEvent`, `PendingCommit`, `UndeliveredCommit`),
+  and module wiring for the private `src/runtime/` submodules:
+  - `runtime/frozen_fanout.rs` — frozen `OutboundFanout` staging, publication, echo/read-back confirmation, unsent
+    pending-commit abandonment, MLS settlement, secondary relay retry scheduling, and pending/undelivered commit
+    status (`pending_commit`, `undelivered_commit*`, `outbound_fanout_retry_delay_ms`).
+    Frozen `OutboundFanout` retries keep below-quorum and unconfirmed (`FanoutMlsState::Pending(_)`)
+    `RetryableUnavailable` targets on prompt `5s` retries (never expiring `Pending` commits), while already-confirmed
+    commits and accepted application messages use bounded exponential backoff (`5s -> 10s -> 20s -> ... -> 1h`) for
+    `RetryableUnavailable` secondary catch-up targets, (`30s -> 60s -> ... -> 1h`) for `PossiblyExposed`, and a 24h
+    secondary catch-up retention TTL measured from first acceptance (`OutboundFanout::abandon_secondary_targets`).
+  - `runtime/legacy_fanout.rs` — legacy `DurableTransportFanout` publication, Welcome publish task types
+    (`PreparedWelcomePublishTask`, `CompletedWelcomePublishTask`), and pre-`#2255` evolution retry helpers
+    (`legacy_evolution_fanout`, `prepare_legacy_publish`, `finish_prepared_legacy_publish`,
+    `retry_confirmed_transport_fanouts`, `mark_transport_fanout_evolution_confirmed`). Kept intact while Welcome
+    delivery and the C ABI still depend on `DurableTransportFanout`.
+  - `runtime/key_package_lifecycle.rs` — KeyPackage catch-up planning (`KeyPackageCatchUpPlan`), preparation,
+    publication, generator upgrades, rotation, retry, expiry sweeps, and slot withdrawal.
+  - `runtime/maintenance_runner.rs` — maintenance pass orchestration (`run_due_maintenance_holding`), `MaintenanceTiming`,
+    `MaintenanceActivity`, obligation scheduling, quiet/jitter windows, own-leaf rotation reconciliation, and
+    supersession recovery.
+  - `runtime/group_mutations.rs` — group creation, host sends, invite size probing, prepared-commit handoff/rollback
+    (`PreparedSessionCommit`, `PreparedSessionSend`), convergence advancement, delivery ingest, and session effect
+    queue publication.
+  - `runtime/query_state.rs` — session-forwarded read-only state queries, crypto/history/recovery helpers, hydration
+    and rejoin forwards, transport activation, and ratchet-tree custody accessors.
+  - `runtime/tests.rs` — unit tests for `AccountDeviceRuntime` (includes `runtime/query_work_tests.rs`).
   - `runtime/fanout_tails.rs` — detached background completion for quorum-met `OutboundFanout` secondary relays.
     With `set_detached_outbound_fanout_tails(true)`, `drive_outbound_fanout` moves still-in-flight secondary relay
     futures into a `PreparedOutboundFanoutTail` once quorum is met and MLS is no longer `Pending`, reserving their
