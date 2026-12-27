@@ -2,6 +2,50 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.25.0 - 2026-12-27
+
+### Breaking changes
+
+- `Marmot::send_message_draft` and `Marmot::send_message_draft_with_client_token` now require each prepared attachment reference's `plaintext_sha256` to match the selected draft revision's stored bytes, failing with `InvalidMessageDraft` and leaving the draft intact on mismatch (#2430). Hosts that transcode a draft attachment before uploading must save the final upload bytes as a new draft revision before uploading.
+- Added `GroupEncryptionStatusFfi` (`Unavailable`, `Classical`, `PostQuantum`) and `AppGroupMlsStateFfi.encryption_status` to expose MDK's derived encryption status for active groups (returning `PostQuantum` for newly created post-quantum chats and active post-quantum successors, `Classical` for active classical chats, and `Unavailable` for terminal records or missing live MLS state) (`#4504`). Regenerate Swift/Kotlin bindings and pair them with the matching native library.
+- Appended `capabilities: RelayCapabilitiesSummaryFfi` (with `RelayNip11StatusFfi`) to `RelayHealthRowFfi` and appended `RelayEventLimitTooSmall`, `InboxRelayRestrictsSenders`, and `RelayRequiresHighPow` to `RelayWarningKindFfi` (`#4637`).
+- Appended persisted reachability fields (`last_healthy_unix`, `unhealthy_since_unix`, `consecutive_failures`) to `RelayHealthRowFfi`, warning metrics and dismissal state (`observed_value`, `recommended_value`, `dismissed`, `affected_relays_fingerprint`, `dismissed_until_unix`) to `AccountRelayWarningFfi`, `active_highest_severity` to `AccountRelayHealthFfi`, `RelayWarningNotDismissible` to `MarmotKitError`, three variants (`RemoveNip65Relay`, `TrimInboxRelays`, `TrimRelays`) to `RelayRepairActionFfi`, and six variants (`TooManyInboxRelays`, `TooManyRelays`, `InboxRelayUnreachable`, `AllInboxRelaysUnreachable`, `Nip65RelayUnreachable`, `Nip65RelaysNotAllowed`) to `RelayWarningKindFfi` (`#4637`). Regenerate Swift/Kotlin bindings and pair them with the matching native library.
+- A refused device-group call, such as renaming or linking a device, now fails with the new `MarmotKitError.Refused { code }` instead of `Runtime` (#4936). `code` is the reason alone, for example `device_group_busy`; before, it had to be cut out of `Runtime.details`, `device group refused: device_group_busy`. The reasons themselves have not changed. **Code that looks for them in `Runtime.details` still compiles but no longer finds them**, so move it to `code` in the same app release that takes this library: `case .Refused(let code)` in Swift, `is MarmotKitException.Refused` in Kotlin.
+- Added `MarmotKitError::InvalidNetworkPolicy` and `MarmotKitError::NetworkPolicyUnavailable`; exhaustive Swift `switch` and Kotlin `when` over `MarmotKitError` must handle them. To keep the enum's UniFFI metadata under its size limit, `GroupUnrecoverableRepairRequired` now carries its explanation as a plain source comment, so generated Swift and Kotlin no longer show its doc comment; its behavior is unchanged.
+
+### Added
+
+- `Marmot::catch_up_accounts_with_id` runs catch-up and returns the ID used by drain markers (`#3863`).
+- `Marmot::subscribe_notification_events` opts in to catch-up drain markers alongside notification candidates via `NotificationsSubscription::next_event`. `Marmot::subscribe_notifications` keeps delivering notification candidates alone (`#3863`).
+- Exposed cached NIP-11 relay capability summaries (`effective_max_event_bytes`, `max_content_length`, `min_pow_difficulty`, `auth_required`, `payment_required`, `restricted_writes`, `supports_negentropy`, sanitized `name`/`software`/`version`) and NIP-11 warnings through `account_relay_health`, backed by bounded background NIP-11 warming and integrated into `propose_relay_repair` / `apply_relay_repair` (`#4637`).
+- Exported `Marmot::dismiss_relay_warning` (taking `kind` and `affected_relays_fingerprint`, rejecting `Critical` warnings with `RelayWarningNotDismissible`) and `Marmot::clear_dismissed_relay_warnings` for MDK-owned 14-day warning snooze with auto-clear on escalation, relay-set change, or expiry (`#4637`).
+- Added `Marmot::propose_relay_repair` and `Marmot::apply_relay_repair` (`survives_cancellation`) along with
+  `RelayRepairScopeFfi`, `RelayRepairModeFfi`, `RelayRepairTagDispositionFfi`, `RelayRepairReasonFfi`,
+  `RelayRepairTagChangeFfi`, `RelayRepairEntryFfi`, `RelayRepairProposalFfi`, `RelayRepairApplyOutcomeFfi`,
+  and `MarmotKitError::StaleRelayRepairProposal` for consent-gated 1-tap kind `10050` / `10002` relay repair
+  (`#4637`).
+- Let a host keep an account off the deployment's public indexers from before its first setup request (#4671). `create_identity`, `create_identity_with_profile`, `create_identity_with_initial_profile`, `login`, `login_recovering_incomplete_setup`, `login_external_signer` and `nip46_login` take a trailing `selected_relays_only` (default `false`), and `OnboardingOptionsFfi` has the same field. The choice is saved with the account and covers retries, resumed setup, later relay-list and profile edits, and relay repair. `account_selected_relays_only` and `set_account_selected_relays_only` read and change it. A restricted sign-in never publishes relay lists it could not find without approval.
+- Added `account_setup_destinations`, which lists every relay setup may contact and why, without network I/O (#4671).
+- `submit_tagged_poll` durably admits a poll with a client token and returns `LocalSendAcceptanceFfi` before relay publication, so a host can close its poll editor at once. `local_send_status` or an identical call recovers the poll id after a lost response or restart (`#4831`).
+- `report_device_link_mismatch` on the new device and `report_device_link_prompt_mismatch` on the one already signed in, for a user who says that the emoji differ while linking. Both devices then show `CodesDiffer`; after `cancel_device_link` or `decline_device_link` the other device shows only `CancelledElsewhere`.
+- Installation-wide Off/Required SOCKS5 network policy: free `set_network_policy`, `load_network_policy`, `network_status` and `check_network_policy`, with `NetworkPolicyFfi`, `NetworkStatusFfi`, `NetworkModeFfi`, `NetworkPolicySaveFfi` and `NetworkCheckOutcomeFfi`. The free save and load refuse while a client is open on the root; with a client open, use `Marmot::set_network_policy` and `Marmot::load_network_policy`, which `shutdown_and_close` waits for. Credentials are sealed in the root's shared store under one per-root key kept in the platform keychain, and are never returned.
+- Use `Marmot::nip46_replace` to switch pairings. Handle the new `Nip46ErrorFfi` cases `AccountBound` and `ClientKeyInUse` separately from `Busy`.
+
+### Changed
+
+- `open_conversation_window` now returns `ConversationWindowClosed` when the window or runtime closes while the first snapshot is still being converted, for example on account removal. It previously returned a subscription whose window had already closed (`#4625`).
+- Existing persisted explicit or 900 MiB hard-ceiling size-blocked attachment rows now project as `AttachmentTransferStateFfi::Failed` with `policy_block_reason: None` instead of `PolicyBlocked(SizeLimit)` (with no dedicated size failure reason on `Failed`), and exhausted automatic-history size-capped or untrusted-host rows now project as `AttachmentTransferStateFfi::RetryExhausted` (`policy_block_reason: None`) instead of `PolicyBlocked(SizeLimit)` or `PolicyBlocked(UntrustedHost)` (`#4661`).
+
+### Fixed
+
+- Offload `ConversationWindowSubscription` snapshot conversion (`ConversationConversionCache::convert`) and cache close off `marmotkit-rt` async worker threads onto Tokio's blocking pool during `open_conversation_window` and window commands (`#4625`).
+- Distinguish automatic size-cap refusals (`AttachmentTransferStateFfi::PolicyBlocked` with `PolicyBlockReasonFfi::SizeLimit`, promotable via `request_explicit_attachment`) from explicit or 900 MiB hard-ceiling size failures (`AttachmentTransferStateFfi::Failed` with `policy_block_reason: None`, preserved across reopen and not restarted by `request_explicit_attachment`) (`#4661`).
+- `ConversationWindowSubscription::return_to_latest` returns to the newest messages with as many rows as the window opened with, instead of keeping the size it reached while paging (`#4678`).
+- Prevent an attempt in flight when the account switches to `AllowSenderLocators` from stranding in `PolicyBlocked(UntrustedHost)` or losing its fourth automatic-history claim refund into `RetryExhausted`, skip exhausted automatic-history rows when resuming `UntrustedHost` blocks, and heal pre-upgrade stranded `UntrustedHost` rows at each worker start for accounts already using `AllowSenderLocators` (`#4714`).
+- `peer_pq_key_alerts` no longer waits for the account's running work, such as a long catch-up, or fails after 10 seconds behind it. It answers from the account's last published state (#4819).
+- Typing in an open conversation no longer re-reads its messages for each saved draft. The conversation window still sends a
+  complete snapshot with the new draft and its revision (#4829).
+
 ## 0.24.0 - 2026-12-17
 
 ### Breaking changes
