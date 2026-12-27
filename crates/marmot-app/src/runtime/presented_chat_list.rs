@@ -474,11 +474,12 @@ mod tests {
         let first = runtime.presented_chat_list("alice", false).await.unwrap();
         assert_eq!(first.rows.len(), 1);
         assert!(
-            app.inner
-                .chat_list_projection_warmed
+            app.account_context("alice")
+                .open
+                .chat_list
                 .lock()
                 .unwrap()
-                .contains("alice")
+                .was_ever_prepared()
         );
         let mut state = app.load_state("alice").unwrap();
         state.groups[0].profile.name = "After".into();
@@ -490,11 +491,12 @@ mod tests {
             .unwrap();
         assert_eq!(row.row.group_name, "After");
         assert!(
-            !app.inner
-                .chat_list_projection_stale
+            !app.account_context("alice")
+                .open
+                .chat_list
                 .lock()
                 .unwrap()
-                .is_stale("alice")
+                .is_stale()
         );
         runtime.shutdown_and_close().await.unwrap();
     }

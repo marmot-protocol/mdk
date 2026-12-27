@@ -60,7 +60,8 @@ async fn blocked_attachment_policy_reads_use_one_scope_each() {
     const READS: usize = 8;
     let (_dir, runtime, account) = cached_diagnostic_runtime();
     let before = runtime.accounts.app.startup_diagnostics_snapshot();
-    let held = runtime.accounts.app.inner.account_storages.lock().unwrap();
+    let context = runtime.accounts.app.account_context(&account);
+    let held = context.open.storage.lock().unwrap();
     let reads: Vec<_> = (0..READS)
         .map(|_| {
             let runtime = runtime.clone();

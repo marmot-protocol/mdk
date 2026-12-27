@@ -372,7 +372,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app = crate::MarmotApp::with_relays(root.path(), Vec::new());
         app.set_startup_diagnostics_enabled(true);
-        let held = app.inner.account_storages.lock().unwrap();
+        let context = app.account_context("synthetic-private-label");
+        let held = context.open.storage.lock().unwrap();
         let worker = {
             let app = app.clone();
             std::thread::spawn(move || app.account_storage("synthetic-private-label").is_err())
@@ -413,10 +414,9 @@ mod tests {
     fn cached_account_reads_preserve_first_open_history() {
         let root = tempfile::tempdir().unwrap();
         let app = crate::MarmotApp::with_relays(root.path(), Vec::new());
-        app.inner.account_storages.lock().unwrap().insert(
-            "synthetic-private-label".to_owned(),
-            storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap(),
-        );
+        let context = app.account_context("synthetic-private-label");
+        *context.open.storage.lock().unwrap() =
+            Some(storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap());
         app.set_startup_diagnostics_enabled(true);
         let first_open = app
             .inner

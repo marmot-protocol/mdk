@@ -114,7 +114,9 @@ use crate::key_package_records::{
 };
 use crate::messages::{AppMessageIntent, build_inner_event};
 use nostr_directory::npub_for_account_id_lossy;
-use nostr_directory::{FetchedFollowList, profile_content_json, public_directory_user_record};
+use nostr_directory::{
+    DirectoryCache, FetchedFollowList, profile_content_json, public_directory_user_record,
+};
 
 fn publication_delivery(
     account: &AccountSummary,
@@ -4591,16 +4593,12 @@ fn founding_create_leaves_reconstructable_welcome_index_off_response_path() {
         let runtime = MarmotAppRuntime::new(app.clone());
         runtime.reconcile_accounts().await.unwrap();
         runtime.catch_up_accounts().await.unwrap();
-        app.inner
-            .chat_list_projection_warmed
+        app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .remove("alice");
-        app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .invalidate("alice");
+            .invalidate();
 
         relay.block_next_publish();
         let created = runtime
@@ -4637,20 +4635,13 @@ fn founding_create_leaves_reconstructable_welcome_index_off_response_path() {
             "the remaining post-canonical commit must already contain the durable host projection"
         );
         assert!(
-            app.inner
-                .chat_list_projection_stale
+            app.account_context("alice")
+                .open
+                .chat_list
                 .lock()
                 .unwrap()
-                .is_stale("alice"),
+                .is_stale(),
             "create refreshes only its returned row and must preserve a pre-existing full-list rebuild obligation"
-        );
-        assert!(
-            !app.inner
-                .chat_list_projection_warmed
-                .lock()
-                .unwrap()
-                .contains("alice"),
-            "refreshing one created row must not claim the full chat-list projection is warmed"
         );
 
         relay.release_publish();
@@ -13417,20 +13408,22 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
     // Whether one save committed, and whether it left the chat list stale.
     let save = |client: &mut crate::AppClient, probe: &rusqlite::Connection| {
         {
-            let mut staleness = app.inner.chat_list_projection_stale.lock().unwrap();
-            let generation = staleness.generation("alice");
-            staleness.record_rebuilt("alice", generation);
+            let context = app.account_context("alice");
+            let mut list = context.open.chat_list.lock().unwrap();
+            let generation = list.generation();
+            list.record_prepared(generation);
         }
         let before = data_version(probe);
         client
             .save_state_with_pending_local_group_deletion_frontier_clears()
             .unwrap();
         let stale = app
-            .inner
-            .chat_list_projection_stale
+            .account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice");
+            .is_stale();
         (data_version(probe) != before, stale)
     };
     // Settle whatever the open left pending.
@@ -13653,9 +13646,10 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
         .set_group_archived("alice", &group_hex, false)
         .unwrap();
     {
-        let mut staleness = app.inner.chat_list_projection_stale.lock().unwrap();
-        let generation = staleness.generation("alice");
-        staleness.record_rebuilt("alice", generation);
+        let context = app.account_context("alice");
+        let mut list = context.open.chat_list.lock().unwrap();
+        let generation = list.generation();
+        list.record_prepared(generation);
     }
     client
         .create_group("created after", &[])
@@ -13664,11 +13658,12 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
         .operation
         .expect("eligible fixture members");
     assert!(
-        app.inner
-            .chat_list_projection_stale
+        app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice"),
+            .is_stale(),
         "a created-row save does not hide an earlier foreign commit"
     );
     assert_eq!(
@@ -13681,7 +13676,7 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_stale() {
     // mdk#4517: a single-group delta save refreshes that group's chat_list_rows
-    // entry inline and leaves chat_list_projection_stale clean so unrelated
+    // entry inline and leaves the prepared chat list current so unrelated
     // groups are not rebuilt on the next chat-list read.
     let dir = tempfile::tempdir().unwrap();
     AccountHome::open(dir.path())
@@ -13705,15 +13700,16 @@ async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_s
     let g1_hex = hex::encode(g1.as_slice());
     let g2_hex = hex::encode(g2.as_slice());
 
-    // Warm the chat list so projection_stale is clean.
+    // Prepare the chat list so nothing is stale.
     let initial_rows = app.chat_list("alice", false).unwrap();
     assert_eq!(initial_rows.len(), 2);
     assert!(
-        !app.inner
-            .chat_list_projection_stale
+        !app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice")
+            .is_stale()
     );
 
     // Mutate only g1 directly through AppClient's delta checkpoint path and
@@ -13725,11 +13721,12 @@ async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_s
         .save_state_with_pending_local_group_deletion_frontier_clears()
         .unwrap();
     assert!(
-        !app.inner
-            .chat_list_projection_stale
+        !app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice"),
+            .is_stale(),
         "AppClient single-group delta save must not invalidate the entire chat list"
     );
     assert!(
@@ -13773,11 +13770,12 @@ async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_s
         .save_state_with_pending_local_group_deletion_frontier_clears()
         .unwrap();
     assert!(
-        !app.inner
-            .chat_list_projection_stale
+        !app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice"),
+            .is_stale(),
         "a real engine commit before a delta checkpoint must not invalidate the entire chat list"
     );
     assert_eq!(
@@ -13799,11 +13797,12 @@ async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_s
         .save_state_with_pending_local_group_deletion_frontier_clears()
         .unwrap();
     assert!(
-        app.inner
-            .chat_list_projection_stale
+        app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice"),
+            .is_stale(),
         "a foreign commit before a non-empty delta save must still invalidate the chat list"
     );
     assert!(
@@ -13821,11 +13820,12 @@ async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_s
     // the external app commit.
     let _ = app.chat_list("alice", false).unwrap();
     assert!(
-        !app.inner
-            .chat_list_projection_stale
+        !app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice")
+            .is_stale()
     );
     let observed_before = client.observed_commit_version;
     let app_dv_before_interleaved = app
@@ -13863,11 +13863,12 @@ async fn delta_checkpoint_refreshes_only_dirty_group_without_marking_chat_list_s
         .save_state_with_pending_local_group_deletion_frontier_clears()
         .unwrap();
     assert!(
-        app.inner
-            .chat_list_projection_stale
+        app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice"),
+            .is_stale(),
         "a concurrent engine commit must never mask an external app commit in the same checkpoint window"
     );
     assert!(
@@ -13907,11 +13908,12 @@ async fn set_group_archived_surfaces_foreign_connection_message_on_next_chat_lis
     let initial = app.chat_list("alice", true).unwrap();
     assert_eq!(initial.len(), 2);
     assert!(
-        !app.inner
-            .chat_list_projection_stale
+        !app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice")
+            .is_stale()
     );
 
     // Another connection writes a message into `g2`'s timeline without updating
@@ -13942,11 +13944,12 @@ async fn set_group_archived_surfaces_foreign_connection_message_on_next_chat_lis
     // chat list so the foreign write on `g2` shows up on the next read.
     app.set_group_archived("alice", &g1_hex, true).unwrap();
     assert!(
-        app.inner
-            .chat_list_projection_stale
+        app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice")
+            .is_stale()
     );
     let rows = app.chat_list("alice", true).unwrap();
     let g2_row = rows
@@ -13976,11 +13979,12 @@ async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
         .unwrap();
     app.chat_list("alice", true).unwrap();
     let stale = |app: &MarmotApp| {
-        app.inner
-            .chat_list_projection_stale
+        app.account_context("alice")
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .is_stale("alice")
+            .is_stale()
     };
     assert!(!stale(&app), "warm and current");
 
@@ -14014,11 +14018,12 @@ async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
     // recreated account's list rebuilt: generations never go back.
     app.invalidate_chat_list_projection("alice");
     let snapshot = app
-        .inner
-        .chat_list_projection_stale
+        .account_context("alice")
+        .open
+        .chat_list
         .lock()
         .unwrap()
-        .generation("alice");
+        .generation();
     let during = app.clone();
     crate::CHAT_LIST_REFRESH_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
@@ -14026,11 +14031,12 @@ async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
             loop {
                 during.invalidate_chat_list_projection("alice");
                 if during
-                    .inner
-                    .chat_list_projection_stale
+                    .account_context("alice")
+                    .open
+                    .chat_list
                     .lock()
                     .unwrap()
-                    .generation("alice")
+                    .generation()
                     >= snapshot
                 {
                     break;
@@ -14089,11 +14095,12 @@ fn folder_mentions_rechecks_owner() {
     ));
     assert!(!app.account_storage_cached_for_test(&original.label));
     assert!(
-        !app.inner
-            .chat_list_projection_warmed
+        app.account_context(&original.label)
+            .open
+            .chat_list
             .lock()
             .unwrap()
-            .contains(&original.label)
+            .is_stale()
     );
 }
 
@@ -14177,48 +14184,23 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
 
     assert!(app.account_storage_cached_for_test(&alice.label));
     assert!(app.directory_cache_cached_for_test(&alice.label));
-    assert!(
-        app.inner
-            .account_state_ready
-            .lock()
-            .unwrap()
-            .contains(&alice.label)
-    );
-    assert!(
-        app.inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap()
-            .contains(&alice.label)
-    );
+    let context = app.account_context(&alice.label);
+    assert!(context.open.ready.load(Ordering::SeqCst));
+    assert!(context.open.chat_list.lock().unwrap().is_current());
+    let evicted = app.account_storage(&alice.label).unwrap();
 
     app.drop_account_caches(&alice.label);
 
     assert!(!app.account_storage_cached_for_test(&alice.label));
     assert!(!app.directory_cache_cached_for_test(&alice.label));
-    assert!(
-        !app.inner
-            .account_state_ready
-            .lock()
-            .unwrap()
-            .contains(&alice.label)
-    );
-    assert!(
-        !app.inner
-            .chat_list_projection_warmed
-            .lock()
-            .unwrap()
-            .contains(&alice.label)
-    );
+    assert!(!context.open.ready.load(Ordering::SeqCst));
     // Eviction advances the chat-list generation rather than dropping it,
-    // so the next incarnation's first read rebuilds (mdk#2923).
-    assert!(
-        app.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap()
-            .is_stale(&alice.label)
-    );
+    // so the next incarnation's first read rebuilds (mdk#2923), also after a
+    // folder read that still has the evicted handle.
+    assert!(context.open.chat_list.lock().unwrap().is_stale());
+    app.prepare_chat_list_projection(&account_summary, Some(&evicted))
+        .unwrap();
+    assert!(context.open.chat_list.lock().unwrap().is_stale());
 }
 
 #[test]
@@ -23715,7 +23697,8 @@ fn concurrent_close_storage_callers_serialize() {
         assert!(session_storage.is_closed());
     };
     std::thread::scope(|scope| {
-        let held = app.inner.account_storages.lock().unwrap();
+        let context = app.account_context(&account.label);
+        let held = context.open.storage.lock().unwrap();
         let first = scope.spawn(|| close(app.clone()));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !app

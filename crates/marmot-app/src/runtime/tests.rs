@@ -3084,16 +3084,13 @@ fn timeline_window_handle(
     page: TimelinePage,
     window_limit: usize,
 ) -> TimelineWindowHandle {
-    let label = "alice".to_owned();
     let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+    let context = Arc::new(crate::account_context::AccountContext::default());
+    *context.open.storage.lock().unwrap() = Some(storage.clone());
     TimelineWindowHandle {
         inner: Arc::new(StdMutex::new(timeline_window(store, page, window_limit))),
         source: Arc::new(super::subscriptions::TimelineWindowSource {
-            storages: Arc::new(StdMutex::new(HashMap::from([(
-                label.clone(),
-                storage.clone(),
-            )]))),
-            label,
+            context,
             storage,
             policy: Arc::default(),
             hydrate_preview: Arc::new(|_| {}),
@@ -3408,8 +3405,7 @@ fn timeline_subscription_receive_timeout() {
                         let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
                         let mut paginate = std::pin::pin!(window.paginate_backwards(1));
                         assert!(futures::poll!(&mut paginate).is_pending());
-                        window.source.storages.lock().unwrap().insert(
-                            "alice".into(),
+                        *window.source.context.open.storage.lock().unwrap() = Some(
                             storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap(),
                         );
                         release.send(()).unwrap();
@@ -9688,7 +9684,7 @@ async fn setup_rollback_waiting_for_readiness_does_not_block_external_storage_op
         .unwrap();
 
     let (opened_while_ready_held, rollback) = std::thread::scope(|scope| {
-        let ready = app.inner.account_state_ready.lock().unwrap();
+        let ready = app.inner.account_preparation.lock().unwrap();
         let (requested, wait_requested) = channel();
         let rollback = scope.spawn(|| {
             crate::ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.set(Some(requested));
@@ -10089,13 +10085,7 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
     // `drop_account_caches` and before `account_home().remove_account`.
     let tx_guard = runtime.accounts.worker_transactions.lock().await;
     app.drop_account_caches(&account.label);
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key(&account.label)
-    );
+    assert!(!app.account_storage_cached_for_test(&account.label));
 
     let reset = tokio::spawn({
         let runtime = runtime.clone();
@@ -10115,11 +10105,7 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
     .await
     .expect("reset reaches lifecycle fences and waits on worker_transactions");
     assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key(&account.label),
+        !app.account_storage_cached_for_test(&account.label),
         "reset preflight must not reopen account_storage before acquiring worker_transactions"
     );
 
@@ -10139,11 +10125,7 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
         "expected UnknownAccount after concurrent removal, got {err:?}"
     );
     assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key(&account.label),
+        !app.account_storage_cached_for_test(&account.label),
         "account storage cache must remain empty after removal"
     );
     runtime.shutdown_and_close().await.unwrap();
@@ -10175,13 +10157,7 @@ async fn import_legacy_check_does_not_repopulate_evicted_cache_during_removal() 
     // `drop_account_caches` and before `account_home().remove_account`.
     let tx_guard = runtime.accounts.worker_transactions.lock().await;
     app.drop_account_caches(&account.label);
-    let cached = || {
-        app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key(&account.label)
-    };
+    let cached = || app.account_storage_cached_for_test(&account.label);
     assert!(!cached());
 
     // Poll the import itself once while removal holds `worker_transactions`.
@@ -10591,7 +10567,7 @@ async fn broadcast_traffic_does_not_starve_block_list_refresh_or_mute_expiry() {
 /// Teardown (`deactivate_account`) must wait for an in-flight worker reconnect
 /// blocking open to drain (and drop any rejected `OpenedAccount`) before
 /// evicting caches, so the abandoned reconnect open cannot repopulate
-/// `account_storages` after teardown returns (mdk#3801).
+/// the account's storage after teardown returns (mdk#3801).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
     let dir = tempfile::tempdir().unwrap();
@@ -10701,7 +10677,7 @@ async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
 
 /// Subscription opens must participate in the account-open teardown fence so
 /// an account marked tearing down is rejected without repopulating evicted
-/// `account_storages` (mdk#3805).
+/// storage (mdk#3805).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
     let dir = tempfile::tempdir().unwrap();
@@ -10732,7 +10708,7 @@ async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
         );
         assert!(
             !app.account_storage_cached_for_test("alice"),
-            "rejected {method} must not repopulate account_storages"
+            "rejected {method} must not reopen the account's storage"
         );
     }
     assert_refused(

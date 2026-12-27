@@ -5,7 +5,7 @@ mod protocol;
 mod tests;
 mod transport;
 
-use crate::MarmotApp;
+use crate::{MarmotApp, lock};
 use marmot_account::{AccountHome, Nip46Removal, Nip46SessionRecord, Nip46SessionWrite};
 use marmot_session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
@@ -476,12 +476,6 @@ struct SignRequest<'a> {
     content: &'a str,
     tags: &'a Tags,
     created_at: Timestamp,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Shared {
