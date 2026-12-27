@@ -107,21 +107,22 @@ syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-trai
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
-crossbeam-utils = { version = "0.8" }
+cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding", "stream-wrapper"] }
 futures-io = { version = "0.3" }
+inout = { version = "0.2", default-features = false, features = ["block-padding"] }
 libc = { version = "0.2" }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 num = { version = "0.4" }
 num-bigint = { version = "0.4" }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "time"] }
-slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new"] }
+syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+zbus_utils = { version = "6" }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
-hashbrown = { version = "0.17" }
 serde = { version = "1", features = ["alloc", "derive"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
+syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", default-features = false, features = ["extra-traits", "fold"] }
+zbus_utils = { version = "6" }
 
 [target.aarch64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
