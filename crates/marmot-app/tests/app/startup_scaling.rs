@@ -41,8 +41,24 @@ use std::time::{Duration, Instant};
 
 use marmot_account::AccountHome;
 use marmot_app::{MarmotApp, MarmotAppConfig, MarmotAppRuntime};
+use nostr_sdk::local_relay::{LocalRelay, RateLimit};
 
 const BENCH_ACCOUNT: &str = "bench";
+
+/// A relay without the SDK's per-minute limits. Its default of 60 events a
+/// minute refuses most of a large fixture's Welcomes and messages.
+pub(crate) async fn unlimited_relay() -> LocalRelay {
+    let relay = crate::limited_relay::app_relay_builder()
+        .rate_limit(RateLimit {
+            notes_per_minute: u32::MAX,
+            ..RateLimit::default()
+        })
+        .queries_per_minute(u32::MAX)
+        .messages_per_minute(u32::MAX)
+        .build();
+    relay.run().await.unwrap();
+    relay
+}
 
 fn open_store(dir: &tempfile::TempDir, relay_url: &str) -> MarmotApp {
     MarmotApp::with_relay_and_config(
@@ -117,7 +133,7 @@ fn database_footprint(path: &Path) -> (u64, u64) {
 
 /// Build the fixture store, then cold-reopen it and measure. See module docs.
 async fn run_case(groups: usize, roster: usize, messages_per_group: usize) -> BenchReport {
-    let relay = crate::limited_relay::app_relay().await;
+    let relay = unlimited_relay().await;
     let url = relay.url().await.to_string();
 
     // --- donor store: `roster` member accounts, one published key package each ---

@@ -57,7 +57,7 @@ fn sum_ms(stage: &AppPerformanceOperationSnapshot) -> u64 {
 }
 
 async fn run_case(case: &str, existing_chats: usize) {
-    let relay = crate::limited_relay::app_relay().await;
+    let relay = crate::startup_scaling::unlimited_relay().await;
     let url = relay.url().await.to_string();
 
     // Donor store: one peer for the existing chats, one per timed DM.
