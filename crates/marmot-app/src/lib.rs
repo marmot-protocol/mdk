@@ -5751,6 +5751,7 @@ impl MarmotApp {
             };
             let started = Instant::now();
             let storage = SqliteAccountStorage::open_encrypted(&session_path, &session_key)?;
+            storage.set_storage_work_observer(Some(self.storage_work_observer(label)));
             self.inner
                 .root_closers
                 .register(&lifecycle, storage.closer());
@@ -8061,6 +8062,7 @@ impl MarmotApp {
                 local_account_id_hex: &account.account_id_hex,
                 mention_classifier: &classifier,
             })?;
+        storage.set_storage_work_observer(Some(self.storage_work_observer(label)));
         // Registering under `lifecycle` is what keeps this connection
         // reachable by a later `close_storage`; see `begin_storage_open`.
         self.inner

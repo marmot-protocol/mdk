@@ -18,6 +18,7 @@ pub(crate) mod projection;
 pub(crate) mod reinit_lineage;
 pub(crate) mod release;
 pub(crate) mod routes;
+pub(crate) mod storage_work;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trusted_rosters;

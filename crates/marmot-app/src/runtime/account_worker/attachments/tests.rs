@@ -2358,10 +2358,20 @@ impl Sweep {
     }
 
     fn run(&self, admission: &mut Admission, until_complete: bool) -> impl Future<Output = ()> {
+        self.run_with_storage_work(admission, 0, until_complete)
+    }
+
+    fn run_with_storage_work(
+        &self,
+        admission: &mut Admission,
+        storage_work_cleanup: u64,
+        until_complete: bool,
+    ) -> impl Future<Output = ()> {
         spawn_media_sweep(
             admission,
             &self.storage,
             self.media.clone(),
+            storage_work_cleanup,
             until_complete,
             &self.telemetry,
         );
@@ -2658,6 +2668,7 @@ async fn starting_a_sweep_never_waits_for_the_store_sweep_lock() {
         &mut admission,
         &sweep.storage,
         sweep.media.clone(),
+        0,
         true,
         &sweep.telemetry,
     );
@@ -2732,6 +2743,193 @@ async fn a_file_left_behind_mid_pass_is_reached_by_a_restarted_sweep() {
     assert!(
         !sweep.media.path(&left).exists(),
         "the restarted pass reached the file behind the old cursor"
+    );
+}
+
+/// A trigger-driven media deletion (on this connection or via the per-account
+/// post-commit counter from another connection) arriving mid-pass queues one
+/// follow-up pass once the current pass finishes, so files orphaned in
+/// already-visited shards are reached without starving forward progress
+/// (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_driven_deletion_mid_pass_queues_a_follow_up_sweep() {
+    use media_store::MediaCatalog;
+    let (_dir, client, storage, _) = offline_fixture().await;
+    let sweep = Sweep::new(&client, &storage);
+    let mut admission = Admission::default();
+    let plant = |id: media_store::FileId| {
+        let path = sweep.media.path(&id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs_private::write_private(&path, b"orphan").unwrap();
+    };
+    sweep.run_with_storage_work(&mut admission, 0, true).await;
+
+    // Case 1: app-connection deletion (`media_cleanup_epoch`) mid-pass.
+    // Stop part-way through shard 0xf0, past shard 0x01.
+    for index in 0..(MEDIA_SWEEP_BATCH + 40) as u16 {
+        let mut id = [0xf0; 16];
+        id[1..3].copy_from_slice(&index.to_be_bytes());
+        plant(media_store::FileId(id));
+    }
+    let catalog = storage_sqlite::SqliteMediaCatalog::new(sweep.storage.clone());
+    let trigger = media_store::FileId([0x30; 16]);
+    insert_pending(&catalog, trigger, [6; 32]);
+    assert!(catalog.abandon_pending(trigger).unwrap());
+    sweep.run_with_storage_work(&mut admission, 0, false).await;
+    assert!(
+        admission
+            .latches
+            .sweep_unfinished
+            .load(std::sync::atomic::Ordering::Acquire),
+        "the first batch stopped mid-pass"
+    );
+
+    // Delete a media row whose file sits in already-visited shard 0x01, with
+    // no failed unlink (`take_sweep_owed` stays false).
+    let early = media_store::FileId([0x01; 16]);
+    plant(early);
+    insert_pending(&catalog, early, [7; 32]);
+    assert!(catalog.abandon_pending(early).unwrap());
+
+    for _ in 0..1000 {
+        sweep.run_with_storage_work(&mut admission, 0, false).await;
+        if !admission
+            .latches
+            .sweep_unfinished
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            break;
+        }
+    }
+    assert!(
+        !sweep.media.path(&early).exists(),
+        "the follow-up pass reached the file orphaned behind the cursor"
+    );
+    assert!(
+        !admission
+            .latches
+            .sweep_again
+            .load(std::sync::atomic::Ordering::Acquire),
+        "follow-up latch clears once the follow-up pass completes"
+    );
+
+    // Case 2: cross-connection post-commit `storage_work_cleanup` counter
+    // advancing mid-pass (leaving `media_cleanup_epoch` and
+    // `foreign_commit_version` untouched).
+    for index in 0..(MEDIA_SWEEP_BATCH + 40) as u16 {
+        let mut id = [0xf1; 16];
+        id[1..3].copy_from_slice(&index.to_be_bytes());
+        plant(media_store::FileId(id));
+    }
+    sweep.run_with_storage_work(&mut admission, 1, false).await;
+    assert!(
+        admission
+            .latches
+            .sweep_unfinished
+            .load(std::sync::atomic::Ordering::Acquire),
+        "the cross-connection pass stopped mid-pass"
+    );
+
+    let early_cross = media_store::FileId([0x02; 16]);
+    plant(early_cross);
+    for _ in 0..1000 {
+        sweep.run_with_storage_work(&mut admission, 2, false).await;
+        if !admission
+            .latches
+            .sweep_unfinished
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            break;
+        }
+    }
+    assert!(
+        !sweep.media.path(&early_cross).exists(),
+        "a cross-connection storage_work increment mid-pass must queue a follow-up pass reaching earlier shards"
+    );
+}
+
+/// Unrelated foreign commits (which advance `PRAGMA data_version`) between
+/// bounded sweep batches must not reset the cursor mid-pass and starve cleanup
+/// on accounts with more than `MEDIA_SWEEP_BATCH` (256) live media rows
+/// (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_foreign_commits_between_batches_do_not_starve_media_sweep() {
+    let (_dir, client, storage, _) = offline_fixture().await;
+    let sweep = Sweep::new(&client, &storage);
+    let mut admission = Admission::default();
+    let catalog = storage_sqlite::SqliteMediaCatalog::new(sweep.storage.clone());
+    let valid_payload = vec![0u8; media_store::format::file_bytes(1) as usize];
+
+    // Seed more live Ready media rows than one bounded sweep batch (256) so
+    // the row scan itself takes multiple batches before file cleanup begins.
+    let live_count = (MEDIA_SWEEP_BATCH + 40) as u16;
+    for index in 0..live_count {
+        let mut id = [0x10; 16];
+        id[1..3].copy_from_slice(&index.to_be_bytes());
+        let file_id = media_store::FileId(id);
+        let path = sweep.media.path(&file_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs_private::write_private(&path, &valid_payload).unwrap();
+        let mut digest = [0u8; 32];
+        digest[..2].copy_from_slice(&index.to_be_bytes());
+        insert_pending(&catalog, file_id, digest);
+    }
+    let foreign_conn = retention_fault_connection(&client.app);
+    foreign_conn
+        .execute("UPDATE media_files SET state = 1", [])
+        .unwrap();
+    assert_eq!(
+        media_store::MediaCatalog::file_state(
+            &catalog,
+            media_store::FileId([
+                0x10, 0, 0, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+                0x10
+            ])
+        )
+        .unwrap(),
+        Some(media_store::FileState::Ready),
+        "seeded live rows must be Ready"
+    );
+    sweep.run(&mut admission, true).await;
+
+    // Plant an orphan in the final shard (0xff) so it is only reached after
+    // both row batches and all earlier shards complete.
+    let late_orphan = media_store::FileId([0xff; 16]);
+    let late_path = sweep.media.path(&late_orphan);
+    std::fs::create_dir_all(late_path.parent().unwrap()).unwrap();
+    fs_private::write_private(&late_path, b"late-orphan").unwrap();
+
+    // Commit an unrelated write on a second connection before every single
+    // bounded batch, moving `PRAGMA data_version` each time.
+    foreign_conn
+        .execute_batch("CREATE TABLE IF NOT EXISTS test_foreign_commits (n INTEGER);")
+        .unwrap();
+    let mut batches = 0usize;
+    let mut prev_foreign = sweep.storage.foreign_commit_version().unwrap();
+    while late_path.exists() {
+        foreign_conn
+            .execute(
+                "INSERT INTO test_foreign_commits (n) VALUES (?1)",
+                [batches as i64],
+            )
+            .unwrap();
+        let next_foreign = sweep.storage.foreign_commit_version().unwrap();
+        assert_ne!(
+            next_foreign, prev_foreign,
+            "each unrelated commit must advance PRAGMA data_version"
+        );
+        prev_foreign = next_foreign;
+
+        sweep.run(&mut admission, false).await;
+        batches += 1;
+        assert!(
+            batches <= 8,
+            "unrelated foreign commits between batches starved media sweep (still present after {batches} batches)"
+        );
+    }
+    assert!(
+        !late_path.exists(),
+        "bounded sweep reached and removed the final-shard orphan despite foreign commits between batches"
     );
 }
 

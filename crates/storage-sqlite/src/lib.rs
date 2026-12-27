@@ -235,6 +235,7 @@ pub use cross::group_state::{StoredAccountGroupState, StoredReInitSuccessorWait}
 pub use cross::group_writes::expect_uncounted_writes_for_test;
 pub use cross::outbound::MessageDraftCommitObserver;
 pub use cross::reinit_lineage::StitchedReInitEdge;
+pub use cross::storage_work::{StorageWorkObserver, StorageWorkSignal};
 pub use protocol::handle::SqliteAccountStorage;
 #[expect(
     deprecated,

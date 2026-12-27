@@ -20,6 +20,7 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct SqliteAccountStorage {
     pub(crate) draft_commit_observer: crate::cross::outbound::DraftObserverSlot,
+    pub(crate) storage_work: Arc<crate::cross::storage_work::StorageWorkTracker>,
     migrations_applied: usize,
     migration_duration: Duration,
     pub(crate) connection: SharedConnection,
@@ -46,15 +47,17 @@ pub type SqliteStorage = SqliteAccountStorage;
 
 impl SqliteAccountStorage {
     pub(crate) fn from_opened(opened: OpenedAccount) -> StorageResult<Self> {
-        let (notification_revision, recovery_fence_counters, recovery_invalidations) = {
+        let (notification_revision, recovery_fence_counters, recovery_invalidations, storage_work) = {
             let conn = opened.connection.lock()?;
             let notification_revision = crate::cross::handles::notification_counter(&conn)?;
             let (recovery_fence_counters, recovery_invalidations) =
                 crate::cross::handles::recovery_fence_counter(&conn)?;
+            let storage_work = crate::cross::storage_work::install(&conn)?;
             (
                 notification_revision,
                 recovery_fence_counters,
                 recovery_invalidations,
+                storage_work,
             )
         };
         let openmls = SqliteOpenMlsStorage::new(opened.connection.clone())?;
@@ -62,6 +65,7 @@ impl SqliteAccountStorage {
         let group_writes = crate::cross::group_writes::install(
             &opened.connection,
             Arc::clone(&recovery_invalidations),
+            Arc::clone(&storage_work),
         )?;
         Ok(Self {
             connection: opened.connection,
@@ -73,6 +77,7 @@ impl SqliteAccountStorage {
             openmls,
             last_key_package_lifecycles: Default::default(),
             draft_commit_observer: Default::default(),
+            storage_work,
             migrations_applied: opened.migrations_applied,
             migration_duration: opened.migration_duration,
         })

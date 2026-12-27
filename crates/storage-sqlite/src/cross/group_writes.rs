@@ -672,6 +672,7 @@ fn note_named(scope: i64, kind: i64, key: ValueRef<'_>) -> Option<Note> {
 pub(crate) fn install(
     connection: &SharedConnection,
     recovery_invalidations: Arc<crate::cross::handles::RecoveryInvalidationBuffer>,
+    storage_work: Arc<crate::cross::storage_work::StorageWorkTracker>,
 ) -> StorageResult<GroupWriteCounter> {
     let counter = {
         let mut conn = connection.lock()?;
@@ -722,10 +723,12 @@ pub(crate) fn install(
         // commit: it can explain a move it did not cause, never flag one.
         let committed = Arc::clone(&counter.connection);
         let committed_recovery = Arc::clone(&recovery_invalidations);
+        let committed_storage_work = Arc::clone(&storage_work);
         conn.commit_hook(Some(move || {
             committed.commits.fetch_add(1, Ordering::AcqRel);
             committed.chat_list_tx_epoch.fetch_add(1, Ordering::AcqRel);
             committed_recovery.note_commit();
+            committed_storage_work.note_commit();
             false
         }))
         .storage()?;
@@ -733,6 +736,7 @@ pub(crate) fn install(
         // wrote at all, so every rollback counts.
         let rolled_back = counter.clone();
         let rolled_back_recovery = Arc::clone(&recovery_invalidations);
+        let rolled_back_storage_work = Arc::clone(&storage_work);
         conn.rollback_hook(Some(move || {
             rolled_back
                 .connection
@@ -740,24 +744,39 @@ pub(crate) fn install(
                 .fetch_add(1, Ordering::AcqRel);
             rolled_back.note_hookless_move(false);
             rolled_back_recovery.discard_uncommitted();
+            rolled_back_storage_work.note_rollback();
         }))
         .storage()?;
         counter
     };
     let applied = counter.clone();
     let applied_recovery = Arc::clone(&recovery_invalidations);
+    let applied_storage_work = Arc::clone(&storage_work);
+    let weak_connection = connection.downgrade();
     let moved = counter.clone();
     let moved_recovery = recovery_invalidations;
+    let moved_storage_work = storage_work;
     connection.set_hooks(ConnectionHooks {
         release: Box::new(move |conn| {
             applied.apply(conn);
             applied_recovery.flush_if_autocommit(conn);
+            let (observer, signal) = applied_storage_work.take_committed_signal(conn)?;
+            if let Some(shared) = weak_connection.upgrade()
+                && shared.is_current_thread_transaction_owner()
+            {
+                shared.after_commit(move || observer(signal));
+                return None;
+            }
+            Some(Box::new(move || observer(signal)))
         }),
         hookless_move: Box::new(move |change| {
             moved.note_hookless_move(change == HooklessMove::Vacuum);
             match change {
                 HooklessMove::Vacuum => moved_recovery.invalidate_all(),
-                HooklessMove::Rollback => moved_recovery.discard_uncommitted(),
+                HooklessMove::Rollback => {
+                    moved_recovery.discard_uncommitted();
+                    moved_storage_work.note_rollback();
+                }
                 HooklessMove::WalTruncate => {}
             }
         }),
