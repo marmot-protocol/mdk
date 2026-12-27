@@ -243,10 +243,13 @@ impl RunnerWorker {
             .worker_commands(&self.label)
             .await
             .unwrap()
-            .send(AccountWorkerCommand::RecoveryRunnerPassForTest {
-                budget: Duration::from_secs(10),
-                respond,
-            })
+            .send(
+                LifecycleCommand::RecoveryRunnerPassForTest {
+                    budget: Duration::from_secs(10),
+                    respond,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         report
@@ -585,7 +588,7 @@ async fn a_repair_queued_during_startup_goes_through_the_runner() {
         .unwrap();
     let (respond, repaired) = oneshot::channel();
     commands
-        .send(AccountWorkerCommand::RepairFullHistory { respond })
+        .send(LifecycleCommand::RepairFullHistory { respond }.into())
         .await
         .unwrap();
     // The repair entered startup replay before this.

@@ -7,7 +7,8 @@ use crate::client::{dummy_for_future_size as dummy, future_size};
 /// Contract: core runtime handle and client types without `const` asserts
 /// stay compact on the stack and inside async state machines (`MarmotApp`,
 /// `AccountWorkerCommand`, `QueuedCommand`, and `ReadReply<()>` are enforced by
-/// compile-time `const` asserts in `lib.rs` and `runtime/account_worker.rs`).
+/// compile-time `const` asserts in `lib.rs`, `runtime/account_worker.rs`, and
+/// `runtime/account_worker/command.rs`).
 /// Regressions caught: adding large inline fields back onto `AppClient`,
 /// `OpenAppAccount`, or `AccountManager`.
 #[test]

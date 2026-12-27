@@ -162,10 +162,11 @@ pub use subscriptions::{
 
 // Bring split-out items the orchestration core references back into scope.
 pub(crate) use account_worker::{
-    AccountStartupProgress, AccountWorkerCommand, AccountWorkerRuntime, Emit, ManagedAccountWorker,
-    ReadClass, ReadReply, Unpublished, WorkerCommands, WorkerLane, WorkerUnitGauge,
-    observe_on_account_worker, publish_app_runtime_group_state_updated,
-    spawn_app_runtime_account_worker,
+    AccountStartupProgress, AccountWorkerCommand, AccountWorkerRuntime, BackupCommand,
+    DeviceSyncCommand, Emit, GroupCommand, LifecycleCommand, MaintenanceCommand,
+    ManagedAccountWorker, MediaCommand, MessagingCommand, PushCommand, ReadClass, ReadReply,
+    Unpublished, WorkerCommands, WorkerLane, WorkerUnitGauge, observe_on_account_worker,
+    publish_app_runtime_group_state_updated, spawn_app_runtime_account_worker,
 };
 #[cfg(test)]
 pub(crate) use account_worker::{TestWorkerReceiver, test_worker_channel};
@@ -8074,7 +8075,7 @@ async fn run_account_catch_up_pass(
     for command in commands {
         let (respond, response) = oneshot::channel();
         if command
-            .send(AccountWorkerCommand::CatchUp { respond })
+            .send(LifecycleCommand::CatchUp { respond }.into())
             .await
             .is_err()
         {
@@ -9531,7 +9532,7 @@ impl AccountManager {
         for command in commands {
             let (respond, response) = oneshot::channel();
             command
-                .send(AccountWorkerCommand::ConnectivityRestored { respond })
+                .send(LifecycleCommand::ConnectivityRestored { respond }.into())
                 .await
                 .map_err(|_| AppError::TransportClosed)?;
             responses.push(response);
@@ -9611,10 +9612,13 @@ impl AccountManager {
                 // session — and thus any file handle — is gone; fall through to
                 // a direct removal, which is then safe.
                 let queued = commands
-                    .send(AccountWorkerCommand::DeleteAuditLog {
-                        path: path.clone(),
-                        respond,
-                    })
+                    .send(
+                        LifecycleCommand::DeleteAuditLog {
+                            path: path.clone(),
+                            respond,
+                        }
+                        .into(),
+                    )
                     .await
                     .is_ok();
                 #[cfg(test)]
@@ -9660,7 +9664,7 @@ impl AccountManager {
         for command in commands {
             let (respond, response) = oneshot::channel();
             if command
-                .send(AccountWorkerCommand::ApplyAuditLogSetting { respond })
+                .send(LifecycleCommand::ApplyAuditLogSetting { respond }.into())
                 .await
                 .is_ok()
             {
@@ -10170,7 +10174,7 @@ impl AccountManager {
         let commands = self.worker_commands(account_ref).await?;
         let (respond, response) = oneshot::channel();
         commands
-            .send(AccountWorkerCommand::NetworkStartupSettled { respond })
+            .send(LifecycleCommand::NetworkStartupSettled { respond }.into())
             .await
             .map_err(|_| AppError::TransportClosed)?;
         match timeout(APP_RUNTIME_ACCOUNT_READY_WAIT, response).await {
@@ -11006,7 +11010,7 @@ impl AccountManager {
             // An already running worker takes the normal FIFO path.
             if let Some(respond) = pending.take(label) {
                 commands
-                    .send(AccountWorkerCommand::PublishSetupKeyPackage { respond })
+                    .send(MaintenanceCommand::PublishSetupKeyPackage { respond }.into())
                     .await
                     .map_err(|_| AppError::TransportClosed)?;
             }
@@ -11238,7 +11242,7 @@ impl AccountManager {
         for commands in senders {
             let (respond, response) = oneshot::channel();
             commands
-                .send(AccountWorkerCommand::Drain { respond })
+                .send(LifecycleCommand::Drain { respond }.into())
                 .await
                 .map_err(|_| AppError::TransportClosed)?;
             responses.push(response);

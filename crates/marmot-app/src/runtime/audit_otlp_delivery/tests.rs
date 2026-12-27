@@ -522,7 +522,7 @@ async fn queued_worker_delete_still_fences_after_its_caller_is_cancelled() {
     let commands = f.runtime.accounts().worker_commands("alice").await.unwrap();
     let (respond, drained) = oneshot::channel();
     commands
-        .send(super::super::AccountWorkerCommand::Drain { respond })
+        .send(super::super::LifecycleCommand::Drain { respond }.into())
         .await
         .unwrap();
     held_worker.wait().await;

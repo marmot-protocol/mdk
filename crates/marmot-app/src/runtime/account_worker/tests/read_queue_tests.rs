@@ -86,7 +86,7 @@ fn host_reads(
     group: &GroupId,
 ) -> Vec<(Probe, AccountWorkerCommand)> {
     macro_rules! reads {
-        ($($in_unit:ident $variant:ident { $($field:ident: $value:expr),* $(,)? })+) => {
+        ($($in_unit:ident $domain:ident::$variant:ident { $($field:ident: $value:expr),* $(,)? })+) => {
             vec![$({
                 let (respond, response) = lane.read_reply(telemetry, ReadClass::R1);
                 (
@@ -95,37 +95,37 @@ fn host_reads(
                         in_held_unit: InHeldUnit::$in_unit,
                         response: Box::new(PendingResponse { response, answered: false }),
                     },
-                    AccountWorkerCommand::$variant { $($field: $value,)* respond },
+                    $domain::$variant { $($field: $value,)* respond }.into(),
                 )
             }),+]
         };
     }
     let group_id = || group.clone();
     reads! {
-        Acknowledged HydrateGroups { group_ids: vec![group_id()] }
-        NotReady CaptureConversation {
+        Acknowledged GroupCommand::HydrateGroups { group_ids: vec![group_id()] }
+        NotReady MessagingCommand::CaptureConversation {
             queued: None,
             group_id: group_id(),
             query: Default::default(),
             store_epoch: Vec::new(),
             observer: None,
         }
-        Waits HistoryImportProvenance { group_id: group_id(), event_id: "00".repeat(32) }
-        Waits PendingWelcomeDeliveries {}
-        Waits AccountDevicesActivation { group_id: group_id() }
-        Waits GroupPushDebugInfo { group_id: group_id() }
-        Waits ExporterSecret { group_id: group_id(), label: "probe".into(), length: 32 }
-        Waits SafeExportSecret { group_id: group_id(), component_id: 0 }
-        Waits LinkedDevices {}
-        Waits UnrecognizedSignIns {}
-        Waits RemovedDeviceLeftoverChats {}
-        Waits CompromiseWarning {}
-        Waits KeyPackageRefreshOverdue {}
-        Waits BackupSettings {}
-        Waits ChatsClosedToLinkedDevices {}
-        Waits DeviceSecurityStatus {}
-        Waits BackupHistoryAvailability { group_id: group_id() }
-        Waits BuildMediaImetaTag {
+        Waits BackupCommand::HistoryImportProvenance { group_id: group_id(), event_id: "00".repeat(32) }
+        Waits MaintenanceCommand::PendingWelcomeDeliveries {}
+        Waits GroupCommand::AccountDevicesActivation { group_id: group_id() }
+        Waits PushCommand::GroupPushDebugInfo { group_id: group_id() }
+        Waits GroupCommand::ExporterSecret { group_id: group_id(), label: "probe".into(), length: 32 }
+        Waits GroupCommand::SafeExportSecret { group_id: group_id(), component_id: 0 }
+        Waits DeviceSyncCommand::LinkedDevices {}
+        Waits DeviceSyncCommand::UnrecognizedSignIns {}
+        Waits DeviceSyncCommand::RemovedDeviceLeftoverChats {}
+        Waits DeviceSyncCommand::CompromiseWarning {}
+        Waits MaintenanceCommand::KeyPackageRefreshOverdue {}
+        Waits BackupCommand::BackupSettings {}
+        Waits DeviceSyncCommand::ChatsClosedToLinkedDevices {}
+        Waits DeviceSyncCommand::DeviceSecurityStatus {}
+        Waits BackupCommand::BackupHistoryAvailability { group_id: group_id() }
+        Waits MediaCommand::BuildMediaImetaTag {
             group_id: group_id(),
             reference: Box::new(MediaAttachmentReference {
                 locators: Vec::new(),

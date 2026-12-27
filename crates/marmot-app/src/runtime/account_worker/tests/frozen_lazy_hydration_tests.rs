@@ -80,7 +80,7 @@ async fn subscribe_read_state(
         .worker_commands(account)
         .await
         .unwrap()
-        .send(AccountWorkerCommand::SubscribeReadStateForTest { respond })
+        .send(LifecycleCommand::SubscribeReadStateForTest { respond }.into())
         .await
         .unwrap();
     subscribed

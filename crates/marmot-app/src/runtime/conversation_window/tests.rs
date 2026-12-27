@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::account_worker::{
-    ManagedAccountWorker, ReadReply, WorkerCommands, serve_conversation_capture,
+    AccountWorkerCommand, LifecycleCommand, ManagedAccountWorker, ReadReply, WorkerCommands,
+    serve_conversation_capture,
 };
 use marmot_account::AccountHome;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -93,7 +94,12 @@ impl Fixture {
                 tokio::select! {
                     _ = &mut stop => return,
                     command = rx.recv() => match command {
-                        Some(AccountWorkerCommand::CaptureConversation { group_id, query, store_epoch, observer, respond, queued }) => {
+                        Some(AccountWorkerCommand::Messaging(cmd))
+                            if matches!(cmd.as_ref(), MessagingCommand::CaptureConversation { .. }) =>
+                        {
+                            let MessagingCommand::CaptureConversation { group_id, query, store_epoch, observer, respond, queued } = *cmd else {
+                                unreachable!("checked above");
+                            };
                             n.fetch_add(1, Ordering::SeqCst);
                             seen.notify_waiters();
                             let mode = m.load(Ordering::SeqCst);
@@ -760,14 +766,17 @@ async fn an_older_checkpoint_does_not_bring_back_an_older_draft() {
     f.add(99);
     let (respond, response) = ReadReply::unobserved();
     worker
-        .send(AccountWorkerCommand::CaptureConversation {
-            queued: None,
-            group_id: f.group.clone(),
-            query: Box::new(query),
-            store_epoch: epoch,
-            observer: None,
-            respond,
-        })
+        .send(
+            MessagingCommand::CaptureConversation {
+                queued: None,
+                group_id: f.group.clone(),
+                query: Box::new(query),
+                store_epoch: epoch,
+                observer: None,
+                respond,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let checkpoint = response.await.unwrap().unwrap();
@@ -1709,19 +1718,22 @@ async fn production_reconnect_backoff_keeps_conversation_captures_retryable() {
     let capture = || {
         let (respond, response) = ReadReply::unobserved();
         commands
-            .try_send(AccountWorkerCommand::CaptureConversation {
-                queued: None,
-                group_id: f.group.clone(),
-                query: Box::default(),
-                store_epoch: f
-                    .store
-                    .app_storage()
-                    .chat_presentation_version()
-                    .unwrap()
-                    .store_epoch,
-                observer: None,
-                respond,
-            })
+            .try_send(
+                MessagingCommand::CaptureConversation {
+                    queued: None,
+                    group_id: f.group.clone(),
+                    query: Box::default(),
+                    store_epoch: f
+                        .store
+                        .app_storage()
+                        .chat_presentation_version()
+                        .unwrap()
+                        .store_epoch,
+                    observer: None,
+                    respond,
+                }
+                .into(),
+            )
             .unwrap();
         response
     };
@@ -1732,7 +1744,7 @@ async fn production_reconnect_backoff_keeps_conversation_captures_retryable() {
     ));
     let (respond, recovery) = oneshot::channel();
     commands
-        .try_send(AccountWorkerCommand::CatchUp { respond })
+        .try_send(LifecycleCommand::CatchUp { respond }.into())
         .unwrap();
     // Queue without yielding so capture is drained by the recovery coalesce arm.
     let response = capture();
@@ -2356,14 +2368,17 @@ async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh
     let (initial, worker, query, epoch) = f.latest_window(5).await;
     let (respond, response) = ReadReply::unobserved();
     worker
-        .send(AccountWorkerCommand::CaptureConversation {
-            queued: None,
-            group_id: f.group.clone(),
-            query: Box::new(query.clone()),
-            store_epoch: epoch.clone(),
-            observer: None,
-            respond,
-        })
+        .send(
+            MessagingCommand::CaptureConversation {
+                queued: None,
+                group_id: f.group.clone(),
+                query: Box::new(query.clone()),
+                store_epoch: epoch.clone(),
+                observer: None,
+                respond,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let checkpoint = response.await.unwrap().unwrap();
@@ -2873,14 +2888,17 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
             f.draft("checkpoint composer");
             let (respond, response) = ReadReply::unobserved();
             worker
-                .send(AccountWorkerCommand::CaptureConversation {
-                    queued: None,
-                    group_id: f.group.clone(),
-                    query: Box::new(query.clone()),
-                    store_epoch: epoch.clone(),
-                    observer: None,
-                    respond,
-                })
+                .send(
+                    MessagingCommand::CaptureConversation {
+                        queued: None,
+                        group_id: f.group.clone(),
+                        query: Box::new(query.clone()),
+                        store_epoch: epoch.clone(),
+                        observer: None,
+                        respond,
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             let capture = Arc::new(SendCapture::new(
@@ -3204,14 +3222,17 @@ async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
     f.add(99);
     let (respond, response) = ReadReply::unobserved();
     worker
-        .send(AccountWorkerCommand::CaptureConversation {
-            queued: None,
-            group_id: f.group.clone(),
-            query: Box::new(query.clone()),
-            store_epoch: epoch.clone(),
-            observer: None,
-            respond,
-        })
+        .send(
+            MessagingCommand::CaptureConversation {
+                queued: None,
+                group_id: f.group.clone(),
+                query: Box::new(query.clone()),
+                store_epoch: epoch.clone(),
+                observer: None,
+                respond,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let checkpoint = response.await.unwrap().unwrap();

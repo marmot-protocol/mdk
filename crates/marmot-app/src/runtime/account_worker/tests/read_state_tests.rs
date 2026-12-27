@@ -128,10 +128,15 @@ async fn an_event_follows_the_publish_that_holds_its_write() {
 #[test]
 fn every_reply_and_event_leaves_the_worker_through_a_named_exit() {
     let source = include_str!("../../account_worker.rs");
-    let worker = source
+    let worker_main = source
         .split("\n#[cfg(test)]\nmod tests {")
         .next()
         .expect("the worker module has a test module");
+    let worker = format!(
+        "{worker_main}\n{}\n{}",
+        include_str!("../command.rs"),
+        include_str!("../dispatch.rs"),
+    );
     let raw_events: Vec<_> = worker
         .match_indices("events.send(")
         .map(|(at, _)| at)
@@ -170,7 +175,7 @@ async fn the_worker_publishes_a() {
         .worker_commands("alice")
         .await
         .unwrap()
-        .send(AccountWorkerCommand::SubscribeReadStateForTest { respond })
+        .send(LifecycleCommand::SubscribeReadStateForTest { respond }.into())
         .await
         .unwrap();
     let state = subscribed.await.unwrap().expect("the worker publishes A");
@@ -808,10 +813,13 @@ async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
             .worker_commands(&alice.label)
             .await
             .unwrap()
-            .send(AccountWorkerCommand::RecoveryRunnerPassForTest {
-                budget: Duration::from_secs(10),
-                respond,
-            })
+            .send(
+                LifecycleCommand::RecoveryRunnerPassForTest {
+                    budget: Duration::from_secs(10),
+                    respond,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         timeout(SETTLE, report)

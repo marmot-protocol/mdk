@@ -13,7 +13,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - Keep runtime orchestration, managed account workers, and subscriptions in the `src/runtime/`
   module instead of regrowing `src/lib.rs`. The module splits along these seams: `mod.rs` (the `MarmotAppRuntime`
   orchestration core — construction/start/shutdown, shared services, lifecycle, module wiring and re-exports),
-  `account_worker.rs` (the per-account worker: command enum, worker loop, reconnect backoff, runtime-event publishers),
+  `account_worker.rs` (the per-account worker loop, reconnect backoff, and runtime-event publishers; its boxed domain command enum lives in `account_worker/command.rs` and per-domain command dispatch in `account_worker/dispatch.rs`),
   `subscriptions.rs` (the `Runtime*Subscription` handles and the materialized-timeline window), `commands.rs` (the
   `AccountManager` command-RPC wrappers that send a worker command and await its oneshot reply), `onboarding.rs` and `onboarding/` (account
   setup: durable preflight, cancellation, advisory installation detection, the usage-diagnostics pause
@@ -1653,6 +1653,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   and the relay plane, transport adapter, and SDK relay client under `test`/`test-support`), `worker_fences.rs` (named account-worker fences for tests, under
   `test-support`).
 - `src/runtime/`: `worker_startup.rs` (per-account startup admission and retry backoff),
+  `account_worker/command.rs` (`AccountWorkerCommand` boxed domain sub-enums and command classification, mdk#3811),
+  `account_worker/dispatch.rs` (per-domain `#[inline(never)]` worker command dispatchers, mdk#3811),
   `account_worker/recovery_credits.rs` (process-wide recovery credit pool), `account_worker/read_queue.rs` (host-read
   and mutation queue-wait telemetry: `ReadReply`, the read classes, the worker-unit gauge with its unit durations and
   over-budget counts, and the lane's A reader, mdk#3273; observes only, never reorders; and `WorkerInbox`, the
