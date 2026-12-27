@@ -864,20 +864,9 @@ impl SharedConnection {
             loop {
                 self.wait_for_transaction_slot(current)?;
                 let connection = self.inner.connection.lock()?;
-                let owner = lock_unpoisoned(&self.inner.transaction_owner);
-                if let Some(err) = self.unusable_error() {
-                    return Err(err);
-                }
-                if !owner.as_ref().is_some_and(|owner| owner != &current) {
-                    // This thread's transaction, unless SQLite rolled it back.
-                    if owner.is_some() && connection.is_autocommit() {
-                        return Err(rolled_back_by_sqlite());
-                    }
-                    drop(owner);
+                if let Some(connection) = self.outside_other_transactions(connection)? {
                     return Ok(connection);
                 }
-                drop(owner);
-                drop(connection);
             }
         })();
         if let Some((observer, started)) = timing {
@@ -888,6 +877,52 @@ impl SharedConnection {
             );
         }
         result
+    }
+
+    /// `connection`, the read-write one, unless another thread's transaction is
+    /// open on it.
+    fn outside_other_transactions<'a>(
+        &self,
+        connection: ConnectionGuard<'a>,
+    ) -> StorageResult<Option<ConnectionGuard<'a>>> {
+        let owner = lock_unpoisoned(&self.inner.transaction_owner);
+        if let Some(err) = self.unusable_error() {
+            return Err(err);
+        }
+        match owner.as_ref() {
+            Some(owner) if *owner != std::thread::current().id() => Ok(None),
+            // This thread's transaction, unless SQLite rolled it back.
+            Some(_) if connection.is_autocommit() => Err(rolled_back_by_sqlite()),
+            _ => Ok(Some(connection)),
+        }
+    }
+
+    /// [`Self::lock_read_only`] for a caller that must not wait for another
+    /// thread, however long it reads or writes: the read-write connection when
+    /// the companion is taken, and [`StorageError::Busy`] when both are.
+    pub(crate) fn try_lock_read_only(&self) -> StorageResult<ConnectionGuard<'_>> {
+        if let Some(ro) = &self.inner.read_only
+            && !self.is_current_thread_transaction_owner()
+            && let Ok(Some(guard)) = ro.connection.try_lock()
+            && let Ok(guard) = sync_ro_device_labels(ro, guard, &self.inner.device_labels)
+        {
+            return match self.unusable_error() {
+                Some(err) => Err(err),
+                None => Ok(guard),
+            };
+        }
+        self.try_lock()
+    }
+
+    /// [`Self::lock`] for a caller that must not wait for another thread:
+    /// [`StorageError::Busy`] while one uses the connection or has a write
+    /// transaction open.
+    pub(crate) fn try_lock(&self) -> StorageResult<ConnectionGuard<'_>> {
+        let free = match self.inner.connection.try_lock()? {
+            Some(connection) => self.outside_other_transactions(connection)?,
+            None => None,
+        };
+        free.ok_or_else(|| StorageError::Busy("another thread uses the connection".to_owned()))
     }
 
     /// Borrow the dedicated WAL read-only companion when present, without
@@ -1912,11 +1947,11 @@ fn sync_ro_device_labels<'a>(
 ) -> StorageResult<ConnectionGuard<'a>> {
     let (target_revision, labels) = {
         let snapshot = lock_unpoisoned(snapshot_slot);
+        if ro.synced_device_labels_revision.load(Ordering::Acquire) == snapshot.revision {
+            return Ok(guard);
+        }
         (snapshot.revision, snapshot.labels.clone())
     };
-    if ro.synced_device_labels_revision.load(Ordering::Acquire) == target_revision {
-        return Ok(guard);
-    }
     guard.pragma_update(None, "query_only", false).storage()?;
     let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let tx = guard.unchecked_transaction().storage()?;

@@ -723,8 +723,8 @@ pub(crate) struct WorkerInbox {
     submission_prefix: Option<SubmissionPrefix>,
 }
 
-/// The part of each FIFO already buffered when a yielded worker unit owed a
-/// durable send. Only a dequeue from that lane consumes one place.
+/// The part of each FIFO already buffered when a durable send was owed a turn.
+/// Only a dequeue from that lane consumes one place.
 #[derive(Default)]
 struct SubmissionPrefix {
     group: usize,

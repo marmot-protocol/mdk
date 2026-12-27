@@ -113,6 +113,12 @@ impl DeliverySpillReader {
 }
 
 impl AppClient {
+    /// Whether the delivery just received came from the spill.
+    #[cfg(test)]
+    pub(crate) fn received_from_spill(&self) -> bool {
+        self.delivery_spill.has_in_flight()
+    }
+
     pub(super) fn exclude_retained_spill(&mut self) {
         self.delivery_spill.buffered.retain(|row| {
             !self

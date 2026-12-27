@@ -319,6 +319,117 @@ fn hold_reader(store: &SqliteAccountStorage) -> (mpsc::Sender<()>, std::thread::
     (release_tx, reader)
 }
 
+/// The account worker asks for the next send in every pass that has one ready,
+/// so the answer waits neither for another thread's write transaction nor for a
+/// long read, such as a search. With both under way it is busy, at once. The
+/// whole row, which it reads right before the send writes, is busy during any
+/// write.
+#[test]
+fn next_submission_waits_for_no_other_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("next-submission.sqlite");
+    let store = SqliteAccountStorage::open_encrypted(&path, &key()).unwrap();
+    seed_rich_account(&store);
+    let app = store.app_storage();
+    assert_eq!(app.next_local_submission_identity().unwrap(), None);
+    for token in ["first", "second"] {
+        app.insert_local_submission(&crate::LocalSubmission {
+            group_id_hex: GROUP.to_owned(),
+            client_token: token.to_owned(),
+            message_id_hex: format!("message-{token}"),
+            request_hash: vec![1; 32],
+            payload_hash: vec![2; 32],
+            payload: Some(vec![3]),
+            request_json: Some("{}".to_owned()),
+            media_upload_receipt_json: None,
+            state: 0,
+            outcome_json: None,
+        })
+        .unwrap();
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer = store.clone();
+    let writing = std::thread::spawn(move || {
+        writer
+            .with_transaction(|s| -> StorageResult<()> {
+                s.app_storage()
+                    .finish_local_submission(GROUP, "first", None)?;
+                let _ = entered_tx.send(());
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("holder must wait for explicit release");
+                Ok(())
+            })
+            .unwrap();
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let identity = |id: &str| Some((GROUP.to_owned(), id.to_owned()));
+    assert_eq!(
+        next_identity_meanwhile(&store)
+            .expect("the look waited for a writer")
+            .unwrap(),
+        identity("message-first"),
+        "uncommitted work is not visible to another thread"
+    );
+    let row = next_row_meanwhile(&store).expect("the read before a send waited for a writer");
+    assert!(matches!(row, Err(StorageError::Busy(_))), "{row:?}");
+    let (release_reader, reader) = hold_reader(&store);
+    let both_taken =
+        next_identity_meanwhile(&store).expect("the look waited for a reader and a writer");
+    assert!(
+        matches!(both_taken, Err(StorageError::Busy(_))),
+        "{both_taken:?}"
+    );
+    let _ = release_tx.send(());
+    writing.join().unwrap();
+    assert_eq!(
+        next_identity_meanwhile(&store)
+            .expect("the look waited for a reader")
+            .unwrap(),
+        identity("message-second")
+    );
+    assert_eq!(
+        next_row_meanwhile(&store)
+            .expect("the read before a send waited for a reader")
+            .unwrap(),
+        identity("message-second")
+    );
+    let _ = release_reader.send(());
+    reader.join().unwrap();
+}
+
+/// What another thread learns of the next send within five seconds.
+fn next_identity_meanwhile(
+    store: &SqliteAccountStorage,
+) -> Result<StorageResult<Option<(String, String)>>, mpsc::RecvTimeoutError> {
+    answer_meanwhile(store, SqliteAppStorage::next_local_submission_identity)
+}
+
+/// The same for the read of the whole row, by its ids.
+fn next_row_meanwhile(
+    store: &SqliteAccountStorage,
+) -> Result<StorageResult<Option<(String, String)>>, mpsc::RecvTimeoutError> {
+    answer_meanwhile(store, |app| {
+        let row = app.try_next_local_submission()?;
+        Ok(row.map(|row| (row.group_id_hex, row.message_id_hex)))
+    })
+}
+
+/// What `ask` answers on another thread within five seconds.
+fn answer_meanwhile<T: Send + 'static>(
+    store: &SqliteAccountStorage,
+    ask: impl FnOnce(&SqliteAppStorage) -> T + Send + 'static,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let (tx, rx) = mpsc::channel();
+    let app = store.app_storage();
+    std::thread::spawn(move || {
+        let _ = tx.send(ask(&app));
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+}
+
 #[test]
 fn ui_reads_complete_concurrently_while_write_tx_or_compaction_holds_rw() {
     let dir = tempfile::tempdir().unwrap();

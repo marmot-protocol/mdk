@@ -1179,7 +1179,21 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   reads only for that repair, including admission and the verdict; cancellation/drop leaves normal tail authority
   unchanged. Ordinary passes still subtract healthy live tails. The
   worker uses its normal scheduler for the initial catch-up, so commands and durable sends get turns between drain
-  slices. It seats its recovery runner before serving queued repairs, which wait for that initial drain.
+  slices. Outside catch-up a durable send takes turns with background work and runs behind the commands queued by the
+  time the loop top reads its row. A send runs only once the loop top has tied the turn to its row. While the
+  admission gate is held there is no row, and a send that ran without one would pass commands queued before it was
+  saved. Neither the loop top's look nor the drain's read waits for another thread, where the worker would see no
+  stop. When a busy store or a held gate leaves either one unsure, an owed turn keeps its row, commands queued after
+  that row keep waiting, and the look repeats after a short retry. No send drains before a look has succeeded.
+  During startup hydration the reads of the outbox still wait for the store.
+  A `select!` arm below the high send arm that can stay ready runs one unit and clears `submission_yield_turns` (a
+  replay change takes one turn), or a queued send waits for its whole backlog. An overdue secondary retry clears it
+  too, although it yields to the queued send before it tries its relay, so it can hold back the arms below it until
+  the outbox is empty. Below the low send arm, an arm that yields first does not run while a queued send can
+  (mdk#4187). The recovery-runner and native-admission turns at the loop top run once per pass and take no part in
+  this, so each can run in every pass between two sends, usually four or five. Do not let them clear
+  `submission_yield_turns`, or a full outbox and a recovery backlog leave live input no turn.
+  The worker seats its recovery runner before serving queued repairs, which wait for that initial drain.
   A later successful paced preparation retry seats the runner at a loop boundary.
   Only the caller's cancel trips the bound's stop, which only preempts: the caller decides `Cancelled` first, as
   today (`serve_repair`). Verdicts are today's, never `Ok`, leave a suspended group's routes out, and need something

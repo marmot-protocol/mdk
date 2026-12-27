@@ -285,6 +285,23 @@ impl SqliteAppStorage {
         let _ = release.recv();
     }
 
+    /// Holds the WAL read-only companion alone, as a long search does:
+    /// signals `held`, then waits for `release`, or for at most a minute.
+    /// Test support only.
+    pub fn hold_reader_for_test(
+        &self,
+        held: &std::sync::mpsc::Sender<()>,
+        release: &std::sync::mpsc::Receiver<()>,
+    ) {
+        let _ro = self
+            .connection
+            .lock_read_only_companion_for_test()
+            .expect("a WAL store")
+            .expect("read-only connection");
+        let _ = held.send(());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+    }
+
     /// Holds both the primary RW connection and any WAL read-only companion
     /// connection, signaling `held` and waiting for `release`, or for at most
     /// a minute so a test that never releases cannot hang its run. Test
