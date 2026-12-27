@@ -507,7 +507,9 @@ subject and oracle that produced it.
 
 For every generated family the report runner writes an owner-only, versioned `*-generated-input.json` before executing
 the case. It preserves the full case, including its selected subject adapter and semantic expectations, so a crash or
-panic cannot erase the exact executable input. Replay one with `--generated-input FILE`.
+panic cannot erase the exact executable input. Replay one with `--generated-input FILE`. If it fails only on a later
+engine, first replay it on the revision it came from: the later one may send nothing where the saved steps expect a
+commit, such as for a setting the group already has.
 
 Add `--adapter engine|retained-relay|app-runtime` to run the embedded canonical IR through a different in-process
 adapter; capability preflight still rejects unsupported operations before action zero. Reports keep the producer's

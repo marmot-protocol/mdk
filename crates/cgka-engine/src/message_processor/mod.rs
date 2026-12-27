@@ -1715,7 +1715,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             // A prepared artifact is in flight. Publication settlement still
             // owns its durable row.
-            let in_flight_evolution = match &result {
+            let ends_pass = match &result {
                 SendResult::ApplicationMessage { msg, .. } | SendResult::Proposal { msg } => {
                     self.queued_intent_by_message
                         .insert(msg.id.clone(), (record.group_id, record.id));
@@ -1727,8 +1727,7 @@ impl<S: StorageProvider> Engine<S> {
                     true
                 }
                 SendResult::NoChange { .. } => {
-                    self.retire_unchanged_queued_intent(group_id, &record.id);
-                    false
+                    !self.retire_unchanged_queued_intent(group_id, &record.id)
                 }
                 // Recording an admin's leave already retired its queued row
                 // in the request transaction.
@@ -1745,7 +1744,7 @@ impl<S: StorageProvider> Engine<S> {
                     break;
                 }
             }
-            if in_flight_evolution {
+            if ends_pass {
                 break;
             }
         }
@@ -1762,14 +1761,19 @@ impl<S: StorageProvider> Engine<S> {
         Ok(drained)
     }
 
-    fn retire_unchanged_queued_intent(&mut self, group_id: &GroupId, intent_id: &MessageId) {
-        // Nothing was published. A failed delete leaves the row for the
-        // next drain; returning the error would hide other prepared output.
-        if self
+    /// Whether the row is gone. If not, the pass has to end, so that the row
+    /// goes first in the next drain too: sent after a later edit, it would undo
+    /// that edit. Returning the error would hide other prepared output.
+    fn retire_unchanged_queued_intent(
+        &mut self,
+        group_id: &GroupId,
+        intent_id: &MessageId,
+    ) -> bool {
+        let retired = self
             .storage
             .delete_queued_outbound_intent(intent_id)
-            .is_err()
-        {
+            .is_ok();
+        if !retired {
             tracing::warn!(
                 target: "cgka_engine::message_processor",
                 method = "converge_and_drain_with_deadline",
@@ -1778,6 +1782,7 @@ impl<S: StorageProvider> Engine<S> {
             );
             self.schedule_pending_convergence_group(group_id);
         }
+        retired
     }
 
     fn prepare_convergence_input_advance(

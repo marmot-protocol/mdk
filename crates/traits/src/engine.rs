@@ -661,7 +661,8 @@ pub enum SendResult {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SendAcceptDisposition {
-    /// The send reached the transport during this call.
+    /// The send reached the transport during this call, or there was nothing
+    /// to send because the group already has what was set.
     #[default]
     Published,
     /// The send was accepted and retained in the group's durable outbound
