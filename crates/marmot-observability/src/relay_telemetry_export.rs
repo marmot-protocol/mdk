@@ -32,7 +32,7 @@ use transport_nostr_adapter::{DurationHistogramSnapshot, RelayIndex, RelayLabelR
 use crate::app_telemetry::AppPerformanceOperationSnapshot;
 use crate::app_telemetry::{AppPerformanceSnapshot, SyncFailureClassification};
 use crate::export_config::RelayTelemetryExportConfig;
-use transport_nostr::{EngineReorgMetrics, MarmotRelayPlane, RelayTelemetryRollup};
+use transport_nostr::{MarmotRelayPlane, RelayTelemetryRollup};
 
 #[cfg(feature = "otlp-export")]
 use crate::app_telemetry::AppPerformanceTelemetry;
@@ -103,14 +103,6 @@ pub mod metric_names {
     /// Device-wide relays that returned a pending commit's exact event to a
     /// read-back (monotonic).
     pub const READ_BACK_FOUND: &str = "relay_read_back_found";
-    /// Engine settle episodes (monotonic).
-    pub const SETTLES: &str = "relay_settles";
-    /// Engine post-settle reorgs (monotonic).
-    pub const POST_SETTLE_REORGS: &str = "relay_post_settle_reorgs";
-    /// Engine derived reorg rate (gauge).
-    pub const OBSERVED_REORG_RATE: &str = "relay_observed_reorg_rate";
-    /// Engine reorg-lateness histogram (ms).
-    pub const REORG_LATENESS: &str = "relay_reorg_lateness_ms";
     /// Population-level distinct messages observed.
     pub const MESSAGE_OBSERVED: &str = "message_observed";
     /// Population-level messages corroborated by at least two relays.
@@ -898,18 +890,6 @@ pub fn build_export_batch(
         push(name, Counter(value));
     }
 
-    if let Some(engine) = &rollup.engine {
-        push(SETTLES, Counter(engine.settles));
-        push(POST_SETTLE_REORGS, Counter(engine.post_settle_reorgs));
-        if let Some(rate) = rollup.observed_reorg_rate() {
-            push(OBSERVED_REORG_RATE, Gauge(rate));
-        }
-        push(
-            REORG_LATENESS,
-            Histogram(ExportHistogram::from_snapshot(&engine.reorg_lateness_ms)),
-        );
-    }
-
     RelayTelemetryExportBatch { points }
 }
 
@@ -1186,26 +1166,19 @@ impl RelayTelemetryExporter {
 
     /// Build the privacy-safe export batch from the current rollup and the
     /// opt-in-resolved relay labels.
-    ///
-    /// `engine` folds in the optional engine reorg metrics once that workstream
-    /// lands; pass `None` until then.
-    pub async fn build_batch(
-        &self,
-        engine: Option<EngineReorgMetrics>,
-    ) -> RelayTelemetryExportBatch {
-        self.build_batch_with_app_performance(engine, None).await
+    pub async fn build_batch(&self) -> RelayTelemetryExportBatch {
+        self.build_batch_with_app_performance(None).await
     }
 
     /// Build a privacy-safe batch including optional app-performance rollups.
     pub async fn build_batch_with_app_performance(
         &self,
-        engine: Option<EngineReorgMetrics>,
         app_performance: Option<AppPerformanceSnapshot>,
     ) -> RelayTelemetryExportBatch {
         if !self.permit.valid() {
             return RelayTelemetryExportBatch::default();
         }
-        let rollup = self.relay_plane.telemetry_rollup(engine).await;
+        let rollup = self.relay_plane.telemetry_rollup().await;
         // The exporter only exists when opted in, so resolution is always
         // available here; default to an empty resolution defensively.
         let resolution = self
@@ -1661,7 +1634,7 @@ mod otlp {
                 exporter.config.interval = std::time::Duration::from_secs(3600);
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(20),
-                    exporter.export_once_with_retries(None),
+                    exporter.export_once_with_retries(),
                 )
                 .await
                 .unwrap();
@@ -1686,7 +1659,7 @@ mod otlp {
                 assert!(product.permit().is_some());
                 if rejected {
                     assert!(matches!(
-                        exporter.export_once(None).await,
+                        exporter.export_once().await,
                         Err(RelayExportError::Request)
                     ));
                     assert!(
@@ -1762,12 +1735,12 @@ mod otlp {
                     }
                     if precise {
                         exporter
-                            .export_once_with_app_performance_recorder(None, Some(&performance))
+                            .export_once_with_app_performance_recorder(Some(&performance))
                             .await
                             .unwrap();
                     } else {
                         exporter
-                            .export_once_with_app_performance(None, Some(performance.snapshot()))
+                            .export_once_with_app_performance(Some(performance.snapshot()))
                             .await
                             .unwrap();
                     }
@@ -1832,7 +1805,7 @@ mod otlp {
             }
             // The fixture's relay answered its activation's REQs.
             fixture.client.messages.handled().await;
-            let answered = fixture.plane.telemetry_rollup(None).await.relays[0]
+            let answered = fixture.plane.telemetry_rollup().await.relays[0]
                 .eose_latency
                 .sample_count();
             let mut relay_baseline = None;
@@ -1851,7 +1824,7 @@ mod otlp {
                     .await
                     .unwrap();
                 fixture.client.messages.handled().await;
-                let rollup = fixture.plane.telemetry_rollup(None).await;
+                let rollup = fixture.plane.telemetry_rollup().await;
                 assert_eq!(
                     rollup.relays.len(),
                     1,
@@ -1869,12 +1842,12 @@ mod otlp {
                 }
                 if expected == 1 {
                     exporter
-                        .export_once_with_app_performance(None, Some(performance.snapshot()))
+                        .export_once_with_app_performance(Some(performance.snapshot()))
                         .await
                         .unwrap();
                 } else {
                     exporter
-                        .export_once_with_app_performance_recorder(None, Some(&performance))
+                        .export_once_with_app_performance_recorder(Some(&performance))
                         .await
                         .unwrap();
                 }
@@ -2042,7 +2015,7 @@ mod otlp {
             let product = crate::ProductAnalytics::default();
             crate::grant(&product);
             let exporter = exporter(endpoint, product.permit().unwrap());
-            let send = tokio::spawn(async move { exporter.export_once(None).await });
+            let send = tokio::spawn(async move { exporter.export_once().await });
             let ready = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
             if !matches!(ready, Ok(Ok(()))) {
                 send.abort();
@@ -2421,11 +2394,8 @@ impl RelayTelemetryExporter {
     /// Build the batch and push it once to the configured collector.
     ///
     /// Returns the number of metric points pushed.
-    pub async fn export_once(
-        &self,
-        engine: Option<EngineReorgMetrics>,
-    ) -> Result<usize, RelayExportError> {
-        self.export_once_with_app_performance(engine, None).await
+    pub async fn export_once(&self) -> Result<usize, RelayExportError> {
+        self.export_once_with_app_performance(None).await
     }
 
     /// Build the batch with optional app-performance rollups and push it once.
@@ -2436,11 +2406,9 @@ impl RelayTelemetryExporter {
     /// Use [`Self::export_once_with_app_performance_recorder`] for precise sums.
     pub async fn export_once_with_app_performance(
         &self,
-        engine: Option<EngineReorgMetrics>,
         app_performance: Option<AppPerformanceSnapshot>,
     ) -> Result<usize, RelayExportError> {
         self.export_once_with_precise_app_performance(
-            engine,
             app_performance.map(|snapshot| (snapshot, Default::default())),
         )
         .await
@@ -2452,19 +2420,14 @@ impl RelayTelemetryExporter {
     /// remain omitted for that collection period even when using this method.
     pub async fn export_once_with_app_performance_recorder(
         &self,
-        engine: Option<EngineReorgMetrics>,
         app_performance: Option<&AppPerformanceTelemetry>,
     ) -> Result<usize, RelayExportError> {
-        self.export_once_with_precise_app_performance(
-            engine,
-            export_performance_snapshot(app_performance),
-        )
-        .await
+        self.export_once_with_precise_app_performance(export_performance_snapshot(app_performance))
+            .await
     }
 
     async fn export_once_with_precise_app_performance(
         &self,
-        engine: Option<EngineReorgMetrics>,
         app_performance: Option<ExportPerformanceSnapshot>,
     ) -> Result<usize, RelayExportError> {
         if !self.permit.valid()
@@ -2492,7 +2455,7 @@ impl RelayTelemetryExporter {
             .ok_or(RelayExportError::MissingAuthorizationToken)?;
         // Baseline every source series before resolving export labels. A relay whose
         // label becomes available later must not expose its pre-consent history.
-        let rollup = self.relay_plane.telemetry_rollup(engine).await;
+        let rollup = self.relay_plane.telemetry_rollup().await;
         let internal_labels = RelayLabelResolution::from_pairs(rollup.relays.iter().map(|relay| {
             (
                 RelayIndex(relay.relay_index),
@@ -2573,17 +2536,13 @@ impl RelayTelemetryExporter {
     /// backoff. Attempts are deadline-bound by the configured interval, so a
     /// failed collector never creates a disk queue or spills into the next
     /// scheduled window.
-    pub async fn export_once_with_retries(
-        &self,
-        engine: Option<EngineReorgMetrics>,
-    ) -> Result<usize, RelayExportError> {
-        self.export_once_with_retries_and_app_performance(engine, None)
+    pub async fn export_once_with_retries(&self) -> Result<usize, RelayExportError> {
+        self.export_once_with_retries_and_app_performance(None)
             .await
     }
 
     async fn export_once_with_retries_and_app_performance(
         &self,
-        engine: Option<EngineReorgMetrics>,
         app_performance: Option<ExportPerformanceSnapshot>,
     ) -> Result<usize, RelayExportError> {
         let deadline = Instant::now() + self.config.interval;
@@ -2596,10 +2555,7 @@ impl RelayTelemetryExporter {
             let remaining = deadline.saturating_duration_since(now);
             match tokio::time::timeout(
                 remaining,
-                self.export_once_with_precise_app_performance(
-                    engine.clone(),
-                    app_performance.clone(),
-                ),
+                self.export_once_with_precise_app_performance(app_performance.clone()),
             )
             .await
             {
@@ -2624,10 +2580,6 @@ impl RelayTelemetryExporter {
     }
 
     /// Poll-and-push on the configured interval until `shutdown` flips to `true`.
-    ///
-    /// Engine reorg metrics are not yet folded into the periodic loop; it
-    /// reports adapter and relay-plane metrics until the engine snapshot is
-    /// wired in at this seam.
     pub async fn run(self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         self.run_loop(&mut shutdown, None).await;
     }
@@ -2658,10 +2610,9 @@ impl RelayTelemetryExporter {
             return;
         }
         if self
-            .export_once_with_retries_and_app_performance(
-                None,
-                export_performance_snapshot(app_performance.as_ref()),
-            )
+            .export_once_with_retries_and_app_performance(export_performance_snapshot(
+                app_performance.as_ref(),
+            ))
             .await
             .is_err()
         {
@@ -2685,10 +2636,9 @@ impl RelayTelemetryExporter {
                 _ = self.permit.cancelled()=>break,
                 _ = tokio::time::sleep(delay) => {
                     if self
-                        .export_once_with_retries_and_app_performance(
-                            None,
-                            export_performance_snapshot(app_performance.as_ref()),
-                        )
+                        .export_once_with_retries_and_app_performance(export_performance_snapshot(
+                            app_performance.as_ref(),
+                        ))
                         .await
                         .is_err()
                     {
@@ -2838,15 +2788,16 @@ impl RelayTelemetryExporter {
         }
         for index in 0..output.points.len() {
             let point = &output.points[index];
+            if point.name != metric_names::FIRST_DELIVERER_RATE {
+                continue;
+            }
             let count = |name| {
                 output
                     .points
                     .iter()
                     .find_map(|p| match p.value {
                         ExportMetricValue::Counter(v)
-                            if p.name == name
-                                && (point.name == metric_names::OBSERVED_REORG_RATE
-                                    || p.relay == point.relay) =>
+                            if p.name == name && p.relay == point.relay =>
                         {
                             Some(v)
                         }
@@ -2854,24 +2805,12 @@ impl RelayTelemetryExporter {
                     })
                     .unwrap_or(0)
             };
-            let (numerator, total) = match point.name {
-                metric_names::OBSERVED_REORG_RATE => {
-                    let settles = count(metric_names::SETTLES);
-                    (count(metric_names::POST_SETTLE_REORGS), settles)
-                }
-                metric_names::FIRST_DELIVERER_RATE => {
-                    let total = count(metric_names::DELIVERY_COUNT);
-                    (
-                        total.saturating_sub(count(metric_names::REDUNDANT_COUNT)),
-                        total,
-                    )
-                }
-                _ => continue,
-            };
+            let total = count(metric_names::DELIVERY_COUNT);
+            let first = total.saturating_sub(count(metric_names::REDUNDANT_COUNT));
             output.points[index].value = ExportMetricValue::Gauge(if total == 0 {
                 0.0
             } else {
-                numerator as f64 / total as f64
+                first as f64 / total as f64
             });
         }
         (output, meta)

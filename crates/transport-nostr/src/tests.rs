@@ -340,7 +340,7 @@ async fn an_adopted_marker_gives_new_drops_a_fresh_token() {
 
     // Reopened after a restart.
     overflow.restore_recovery_guard(7);
-    let attempt = overflow.pending_generation().unwrap();
+    let attempt = overflow.pending_snapshot().unwrap();
     assert_eq!((attempt.marker_token, attempt.dropped), (7, 0));
     drop_on_inbox(500);
     drop_on_inbox(400);
@@ -353,12 +353,12 @@ async fn an_adopted_marker_gives_new_drops_a_fresh_token() {
         (dropped, routes),
         (2, Some(vec![(DeliveryRoute::Inbox, 400)]))
     );
-    assert!(overflow.finish_recovery(attempt).is_none());
+    assert!(!overflow.finish_recovery(attempt));
 
     // Settled, then restored when its acknowledgment failed.
-    let attempt = overflow.pending_generation().unwrap();
+    let attempt = overflow.pending_snapshot().unwrap();
     assert_eq!(attempt.marker_token, fresh);
-    assert!(overflow.finish_recovery(attempt).is_some());
+    assert!(overflow.finish_recovery(attempt));
     overflow.restore_recovery_guard(fresh);
     drop_on_inbox(600);
     assert!(overflow.start_marker_persistence());
@@ -366,7 +366,7 @@ async fn an_adopted_marker_gives_new_drops_a_fresh_token() {
     let (again, dropped, _) = written.lock().unwrap().pop().unwrap();
     assert!(again != fresh && again != 7);
     assert_eq!(dropped, 1);
-    assert_eq!(overflow.pending_generation().unwrap().marker_token, again);
+    assert_eq!(overflow.pending_snapshot().unwrap().marker_token, again);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -413,7 +413,7 @@ async fn assert_stale_marker_worker_preserves_new_generation(
         .unwrap();
     overflow.consume_signal(old_generation);
     assert!(overflow.start_marker_persistence());
-    let old_attempt = overflow.pending_generation().unwrap();
+    let old_attempt = overflow.pending_snapshot().unwrap();
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let release = SpillGate::new();
@@ -439,7 +439,7 @@ async fn assert_stale_marker_worker_preserves_new_generation(
         .unwrap();
 
     assert!(
-        overflow.finish_recovery(old_attempt).is_none(),
+        !overflow.finish_recovery(old_attempt),
         "a writer still in flight must prevent acknowledgment and generation reuse"
     );
     // Exercise the defensive stale-worker fence independently of the public
@@ -1058,7 +1058,7 @@ async fn next_route_carries_a_control_record_that_died_with_its_queue() {
         );
         next.notification_loss_persisted(overflow);
         assert!(
-            next.finish_delivery_overflow_recovery(overflow).is_some(),
+            next.finish_delivery_overflow_recovery(overflow),
             "retire_first={retire_first}: the generation can clear"
         );
         relay_plane.shutdown().await;
@@ -2327,7 +2327,7 @@ fn telemetry_rollup_reshapes_and_joins_per_relay_snapshots() {
         ..RelayPlaneHealth::default()
     };
 
-    let rollup = rollup_from_snapshots(spread, sync, metrics, health, None);
+    let rollup = rollup_from_snapshots(spread, sync, metrics, health);
 
     // Union of per-relay indices {0,1,2}, ascending.
     assert_eq!(
@@ -2380,36 +2380,14 @@ fn telemetry_rollup_reshapes_and_joins_per_relay_snapshots() {
     assert_eq!(rollup.group_syncs_failed, 2);
     assert_eq!(rollup.read_back_requests, 9);
     assert_eq!(rollup.read_back_found, 4);
-    assert_eq!(rollup.observed_reorg_rate(), None);
-}
-
-#[test]
-fn rollup_observed_reorg_rate_uses_folded_engine_metrics() {
-    let rollup = RelayTelemetryRollup {
-        engine: Some(EngineReorgMetrics {
-            settles: 8,
-            post_settle_reorgs: 2,
-            reorg_lateness_ms: DurationHistogramSnapshot::default(),
-        }),
-        ..RelayTelemetryRollup::default()
-    };
-    assert_eq!(rollup.observed_reorg_rate(), Some(0.25));
-
-    // Engine present but with no settles yet: rate is undefined, not 0/0.
-    let empty_engine = RelayTelemetryRollup {
-        engine: Some(EngineReorgMetrics::default()),
-        ..RelayTelemetryRollup::default()
-    };
-    assert_eq!(empty_engine.observed_reorg_rate(), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn telemetry_rollup_is_empty_without_observed_relay_traffic() {
     let (relay_plane, _) = recording_plane();
-    let rollup = relay_plane.telemetry_rollup(None).await;
+    let rollup = relay_plane.telemetry_rollup().await;
     assert!(rollup.relays.is_empty());
     assert_eq!(rollup.cross_relay_spread.sample_count(), 0);
-    assert!(rollup.engine.is_none());
 }
 
 /// Stands in for the app's export configuration, which is either opted in
@@ -4029,7 +4007,7 @@ async fn silent_peer_lease_fences() {
         assert!(!adapter.account_subscription_eose().await.complete());
         if let Some(loss) = refused_loss {
             assert_eq!(adapter.seal_transport_cursor(candidate, |_| true), None);
-            assert!(adapter.finish_delivery_overflow_recovery(loss).is_some());
+            assert!(adapter.finish_delivery_overflow_recovery(loss));
         }
         timeout(Duration::from_secs(1), async {
             while adapter.seal_transport_cursor(candidate, |_| true) != candidate {
@@ -5077,7 +5055,6 @@ async fn account_queue_overflow_invalidates_eose_without_blocking_other_accounts
     assert!(health.account_delivery_queue_depth >= ACCOUNT_DELIVERY_BUFFER);
     assert!(health.account_delivery_max_queue_depth >= ACCOUNT_DELIVERY_BUFFER as u64);
     assert!(health.account_delivery_dropped >= 1);
-    assert_eq!(health.account_delivery_recovery_attempts, 0);
 
     let (retained, overflow) = timeout(Duration::from_secs(1), async {
         let mut retained = 0_usize;

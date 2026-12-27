@@ -173,7 +173,7 @@ This amendment is **accepted and now applied** in [`overview/observability.md`](
    first-deliverer rate, behind opaque local indices (`RelayLatencyStats`, `RelayDeliveryStats`). Useful for local
    analysis today and independent of the export decision.
 3. **Relay-plane rollup** — *done*: cross-account aggregation of the per-relay series into an export-ready snapshot
-   (`MarmotRelayPlane::telemetry_rollup`), keyed by opaque relay index, with an optional engine-metrics seam.
+   (`MarmotRelayPlane::telemetry_rollup`), keyed by opaque relay index.
 4. **Opt-in exporter** — *done*: off-by-default opt-in gate, index→identity resolution behind a consent token, contract
    enforcement in the export-batch types, and an OTLP/HTTP push binding (behind the `otlp-export` feature). Local
    visibility landed first via `wn relay-stats`.

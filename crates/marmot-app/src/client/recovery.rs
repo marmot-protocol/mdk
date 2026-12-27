@@ -302,7 +302,7 @@ impl AppClient {
             .into_iter()
             .filter(|entry| entry.account_label == self.state.label)
             .collect::<Vec<_>>();
-        let observed = self.adapter.pending_delivery_overflow_generation();
+        let observed = self.adapter.pending_delivery_overflow();
         if let Some(observed) = observed {
             self.delivery_overflow_recovery_pending = true;
             let contains = |cause, token, count| {
@@ -331,11 +331,7 @@ impl AppClient {
             // Exact current counters, durable marker, no marker writer still
             // running and no queued signal. The plane holds all these checks
             // under its own lock; a concurrent new omission keeps its guard.
-            if self
-                .adapter
-                .finish_delivery_overflow_recovery(observed)
-                .is_none()
-            {
+            if !self.adapter.finish_delivery_overflow_recovery(observed) {
                 return Ok(false);
             }
         }
@@ -361,7 +357,7 @@ impl AppClient {
             }
             return Err(error.into());
         }
-        let pending = self.adapter.pending_delivery_overflow_generation();
+        let pending = self.adapter.pending_delivery_overflow();
         self.delivery_overflow_recovery_pending = pending.is_some();
         self.delivery_overflow_recovery_marker_token = pending.map(|pending| pending.marker_token);
         Ok(!self.delivery_overflow_recovery_pending)

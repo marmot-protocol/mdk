@@ -2385,12 +2385,7 @@ async fn runner_loss_handoff_restores_the_guard_after_reclaim_failure() {
         client.delivery_loss_blocks_cursor(),
         "failed reclaim restores the guard"
     );
-    assert!(
-        client
-            .adapter
-            .pending_delivery_overflow_generation()
-            .is_some()
-    );
+    assert!(client.adapter.pending_delivery_overflow().is_some());
     assert_eq!(
         app.converted_recovery_loss().unwrap().len(),
         2,

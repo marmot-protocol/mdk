@@ -63,9 +63,7 @@ use known_limits::{
 };
 use safety::join_unsafe_refusals;
 pub use safety::{RelayEndpointClassification, RelayEndpointPolicy, retired_relay_hosts};
-pub use telemetry::{
-    EngineReorgMetrics, RelayRollupEntry, RelayTelemetryRollup, RelayTelemetrySnapshot,
-};
+pub use telemetry::{RelayRollupEntry, RelayTelemetryRollup, RelayTelemetrySnapshot};
 
 /// The opt-in that relay-identity resolution requires. The app's export
 /// configuration implements it, so the plane does not depend on the app's
@@ -621,14 +619,12 @@ struct AccountDeliveryOverflowInner {
     pending: bool,
     signal_queued: bool,
     marker_signal_pending: bool,
-    recovery_in_progress: bool,
     dropped: u64,
     notification_losses: u64,
     notification_token: u64,
     notification_imported: u64,
     queue_depth: usize,
     started_at: Option<Instant>,
-    recovery_started_at: Option<Instant>,
     marker_token: u64,
     /// The generation carries a durable marker adopted after a restart or a
     /// failed acknowledgment, whose earlier drops this process never counted.
@@ -783,10 +779,6 @@ struct AccountDeliveryMetrics {
     /// Counted at placement; `spilled` counts what the writer stored.
     spill_diverted_below_floor: AtomicU64,
     spill_diverted_queue_full: AtomicU64,
-    recovery_attempts: AtomicU64,
-    recovery_successes: AtomicU64,
-    recovery_failures: AtomicU64,
-    recovery_elapsed_ms: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -796,10 +788,6 @@ struct AccountDeliveryMetricsSnapshot {
     dropped: u64,
     spilled: u64,
     spill_already_seen: u64,
-    recovery_attempts: u64,
-    recovery_successes: u64,
-    recovery_failures: u64,
-    recovery_elapsed_ms: u64,
 }
 
 impl AccountDeliveryMetrics {
@@ -822,10 +810,6 @@ impl AccountDeliveryMetrics {
             dropped: self.dropped.load(Ordering::Relaxed),
             spilled: self.spilled.load(Ordering::Relaxed),
             spill_already_seen: self.spill_already_seen.load(Ordering::Relaxed),
-            recovery_attempts: self.recovery_attempts.load(Ordering::Relaxed),
-            recovery_successes: self.recovery_successes.load(Ordering::Relaxed),
-            recovery_failures: self.recovery_failures.load(Ordering::Relaxed),
-            recovery_elapsed_ms: self.recovery_elapsed_ms.load(Ordering::Relaxed),
         }
     }
 }
@@ -1387,7 +1371,7 @@ impl AccountDeliveryOverflowState {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (state.pending && !state.recovery_in_progress).then(|| Self::snapshot(&state))
+        state.pending.then(|| Self::snapshot(&state))
     }
 
     fn consume_signal(&self, generation: u64) -> AccountDeliveryOverflow {
@@ -1417,7 +1401,6 @@ impl AccountDeliveryOverflowState {
             state.marker_adopted = true;
             state.marker_durable = true;
             state.marker_closed = false;
-            state.recovery_in_progress = false;
         }
     }
 
@@ -1437,7 +1420,7 @@ impl AccountDeliveryOverflowState {
             && !state.signal_queued
     }
 
-    fn finish_recovery(&self, attempt: AccountDeliveryOverflow) -> Option<u64> {
+    fn finish_recovery(&self, attempt: AccountDeliveryOverflow) -> bool {
         let mut state = self
             .inner
             .lock()
@@ -1445,27 +1428,12 @@ impl AccountDeliveryOverflowState {
         let resolved = Self::settles(&state, &attempt);
         if resolved {
             state.pending = false;
-            state.recovery_in_progress = false;
             state.marker_in_progress = false;
             state.marker_durable = false;
             state.marker_closed = false;
             state.started_at = None;
-            let elapsed_ms = state
-                .recovery_started_at
-                .take()
-                .map(|started| started.elapsed().as_millis() as u64)
-                .unwrap_or_default();
-            return Some(elapsed_ms);
         }
-        None
-    }
-
-    fn pending_generation(&self) -> Option<AccountDeliveryOverflow> {
-        let state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending.then(|| Self::snapshot(&state))
+        resolved
     }
 
     fn blocks_ordinary_eose(&self) -> bool {
@@ -1473,7 +1441,7 @@ impl AccountDeliveryOverflowState {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending && !state.recovery_in_progress
+        state.pending
     }
 
     fn snapshot(state: &AccountDeliveryOverflowInner) -> AccountDeliveryOverflow {
@@ -1545,15 +1513,6 @@ pub struct RelayPlaneHealth {
     /// Spill candidates discarded because the account had already seen them.
     #[serde(default)]
     pub account_delivery_spill_already_seen: u64,
-    #[serde(default)]
-    pub account_delivery_recovery_attempts: u64,
-    #[serde(default)]
-    pub account_delivery_recovery_successes: u64,
-    #[serde(default)]
-    pub account_delivery_recovery_failures: u64,
-    /// Aggregate wall-clock time spent in completed/failed recovery attempts.
-    #[serde(default)]
-    pub account_delivery_recovery_elapsed_ms: u64,
     pub directory_inflight_fetches: usize,
     pub directory_active_subscriptions: usize,
     #[serde(default)]
@@ -2324,23 +2283,18 @@ impl MarmotRelayPlane {
     }
 
     /// Aggregate the device-local per-relay telemetry into one export-ready
-    /// rollup, optionally folding in engine-side reorg metrics.
+    /// rollup.
     ///
     /// Keyed by opaque relay index — no relay URLs. The single shared adapter
     /// already merges across local accounts, so today this is a near-passthrough
-    /// reshaping; it is the seam where multi-account dedup and engine metrics are
-    /// combined for export. `engine` is `None` until the parallel
-    /// `observed_reorg_rate` workstream lands.
-    pub async fn telemetry_rollup(
-        &self,
-        engine: Option<EngineReorgMetrics>,
-    ) -> RelayTelemetryRollup {
+    /// reshaping; it is the seam where multi-account dedup would happen.
+    pub async fn telemetry_rollup(&self) -> RelayTelemetryRollup {
         let adapter = &self.inner.transport.adapter;
         let spread = adapter.delivery_spread().await;
         let sync = adapter.relay_sync().await;
         let metrics = adapter.metrics().await;
         let health = self.relay_health().await;
-        rollup_from_snapshots(spread, sync, metrics, health, engine)
+        rollup_from_snapshots(spread, sync, metrics, health)
     }
 
     #[doc(hidden)]
@@ -3190,10 +3144,6 @@ impl RelayPlaneHealth {
             account_delivery_dropped: account_delivery.dropped,
             account_delivery_spilled: account_delivery.spilled,
             account_delivery_spill_already_seen: account_delivery.spill_already_seen,
-            account_delivery_recovery_attempts: account_delivery.recovery_attempts,
-            account_delivery_recovery_successes: account_delivery.recovery_successes,
-            account_delivery_recovery_failures: account_delivery.recovery_failures,
-            account_delivery_recovery_elapsed_ms: account_delivery.recovery_elapsed_ms,
             directory_inflight_fetches: directory.inflight_fetches,
             directory_active_subscriptions: directory.active_subscriptions,
             directory_auth_required_routes: directory.auth_required_routes,
@@ -4845,10 +4795,7 @@ impl MarmotRelayPlaneAccountAdapter {
     /// newer omitted delivery keeps the generation pending and forces another
     /// unfloored attempt.
     #[doc(hidden)]
-    pub fn finish_delivery_overflow_recovery(
-        &self,
-        attempt: AccountDeliveryOverflow,
-    ) -> Option<u64> {
+    pub fn finish_delivery_overflow_recovery(&self, attempt: AccountDeliveryOverflow) -> bool {
         self.delivery_overflow.finish_recovery(attempt)
     }
 
@@ -4856,12 +4803,6 @@ impl MarmotRelayPlaneAccountAdapter {
     pub fn restore_delivery_overflow_guard(&self, durable_marker_token: u64) {
         self.delivery_overflow
             .restore_recovery_guard(durable_marker_token);
-    }
-
-    /// The pending loss generation, including one a recovery attempt holds.
-    #[doc(hidden)]
-    pub fn pending_delivery_overflow_generation(&self) -> Option<AccountDeliveryOverflow> {
-        self.delivery_overflow.pending_generation()
     }
 }
 

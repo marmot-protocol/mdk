@@ -23,7 +23,7 @@ runtime. It complements the policy docs:
 | Device-local relay telemetry | Always collected by the shared Nostr relay plane while it runs: lifecycle counters, delivery-spread histograms, sync timing, and redacted relay health. | No. Exposed locally via `MarmotApp::relay_telemetry`, runtime `relay_plane().relay_telemetry()`, and `wn relay-stats`. | [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs), [`telemetry.rs`](../../crates/transport-nostr-adapter/src/telemetry.rs) |
 | Device-local app performance telemetry | The default-off `app-performance-telemetry` feature enables aggregate app and host counters, duration histograms, and runtime timings, including maintenance spans. Without it, the snapshot API returns zero counters, empty histograms, and no runtime series. | No by itself. The opt-in OTLP batch includes app metrics only in builds that enable app performance telemetry. | [`app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`runtime/mod.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
 | Opt-in telemetry export | Requires `otlp-export`, persisted opt-in settings, a runtime endpoint, a bearer token, and resource metadata. Exports relay metrics, plus app metrics when `app-performance-telemetry` is enabled. | Yes, only after the export gate passes. Relay metrics may carry only `relay`; account sync/catch-up failure counters carry only the closed `failure_stage` and `error_class` attributes. Other app-performance metrics are unlabeled population metrics. | [`relay_telemetry_export.rs`](../../crates/marmot-observability/src/relay_telemetry_export.rs), [`export_config.rs`](../../crates/marmot-observability/src/export_config.rs) |
-| Engine convergence/outbound telemetry | Implemented inside `cgka-engine` as aggregate post-settle reorg, convergence-pass, foreground deferred-peel, outbound-phase, and queued-intent counters/histograms. Exposed locally by `Engine::engine_metrics()`. The full `EngineMetricsSnapshot` is device-local only. The relay-plane/export structs accept only an optional `EngineReorgMetrics` projection, and the periodic runtime exporter passes `None`. | No via the runtime exporter today. | [`engine_metrics.rs`](../../crates/cgka-engine/src/engine_metrics.rs), [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs) |
+| Engine convergence/outbound telemetry | Implemented inside `cgka-engine` as aggregate post-settle reorg, convergence-pass, foreground deferred-peel, outbound-phase, and queued-intent counters/histograms. Exposed locally by `Engine::engine_metrics()`. | No. | [`engine_metrics.rs`](../../crates/cgka-engine/src/engine_metrics.rs) |
 | Product analytics | Stock Aptabase via the opt-in usage and diagnostics collector; approved finite observations and memory-only queues. No crash SDK is added. | Yes, with the product export feature, configuration, and combined consent. | [Usage and diagnostics](usage-diagnostics.md) |
 
 ## Source map
@@ -170,10 +170,8 @@ are no samples, and `None` if the percentile falls in overflow.
 
 ### Engine convergence and outbound metrics
 
-`EngineMetrics` lives inside `cgka-engine` and is read through `Engine::engine_metrics()`. Its full
-`EngineMetricsSnapshot` is device-local only and is not part of `RelayTelemetrySnapshot` or accepted by the exporter.
-The relay-plane export rollup accepts only an optional `EngineReorgMetrics` projection, and the current periodic
-exporter passes `None`, so no engine metrics are sent by the runtime exporter today.
+`EngineMetrics` lives inside `cgka-engine` and is read through `Engine::engine_metrics()`. Its
+`EngineMetricsSnapshot` is device-local only: neither `RelayTelemetrySnapshot` nor the exporter carries it.
 
 | Field | Meaning |
 | --- | --- |
@@ -453,7 +451,7 @@ Runtime behavior:
 - `MarmotAppRuntime::start()` reads persisted settings, combines them with runtime config and service endpoints, then
   configures the exporter after directory sync and account reconciliation.
 - When `app-performance-telemetry` is enabled, the runtime exporter snapshots `AppPerformanceTelemetry` on every push
-  and appends those app metrics to the relay batch. The periodic loop passes `None` for engine reorg metrics.
+  and appends those app metrics to the relay batch.
 - Changing settings while the runtime is running restarts the exporter with the new config.
 - Changing runtime config while the runtime is running restarts the exporter with the current persisted settings.
 - Runtime shutdown aborts the exporter task.
@@ -506,10 +504,6 @@ Unresolved relay indices are skipped rather than exported as opaque ids.
 | `message_observed` | none | Counter | `RelayDeliverySpread.observed` |
 | `message_corroborated` | none | Counter | `RelayDeliverySpread.corroborated` |
 | `message_single_source` | none | Counter | `RelayDeliverySpread.single_source` |
-| `relay_settles` | none | Counter | Optional `EngineReorgMetrics.settles`; not included by the periodic runtime exporter today |
-| `relay_post_settle_reorgs` | none | Counter | Optional `EngineReorgMetrics.post_settle_reorgs`; not included by the periodic runtime exporter today |
-| `relay_observed_reorg_rate` | none | Gauge | Optional derived rate when engine metrics have `settles > 0`; not included by the periodic runtime exporter today |
-| `relay_reorg_lateness_ms` | none | Histogram | Optional `EngineReorgMetrics.reorg_lateness_ms`; not included by the periodic runtime exporter today |
 | `app_start_duration_ms` | none | Histogram | `AppPerformanceSnapshot.app_start.duration_ms` |
 | `app_start_attempts` | none | Counter | `AppPerformanceSnapshot.app_start.attempts` |
 | `app_start_successes` | none | Counter | `AppPerformanceSnapshot.app_start.successes` |

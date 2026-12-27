@@ -7,7 +7,7 @@ use crate::app_telemetry::{
     SyncFailureClassification, SyncFailureCount, SyncFailureStage,
 };
 use crate::export_config::{RelayTelemetryResource, RelayTelemetryRuntimeConfig};
-use transport_nostr::{EngineReorgMetrics, RelayRollupEntry, RelayTelemetryRollup};
+use transport_nostr::{RelayRollupEntry, RelayTelemetryRollup};
 
 use super::*;
 
@@ -235,33 +235,6 @@ fn build_export_batch_forwards_histogram_bucket_edges() {
             assert_eq!(histogram.total(), 7);
         }
         other => panic!("expected histogram, got {other:?}"),
-    }
-}
-
-#[test]
-fn build_export_batch_folds_in_engine_metrics_when_present() {
-    let rollup = RelayTelemetryRollup {
-        engine: Some(EngineReorgMetrics {
-            settles: 4,
-            post_settle_reorgs: 1,
-            reorg_lateness_ms: hist(1),
-        }),
-        ..Default::default()
-    };
-    let batch = build_export_batch(&rollup, &RelayLabelResolution::default());
-    for (name, value) in [
-        (metric_names::SETTLES, ExportMetricValue::Counter(4)),
-        (
-            metric_names::POST_SETTLE_REORGS,
-            ExportMetricValue::Counter(1),
-        ),
-        (
-            metric_names::OBSERVED_REORG_RATE,
-            ExportMetricValue::Gauge(0.25),
-        ),
-        (metric_names::REORG_LATENESS, histogram(1, 50)),
-    ] {
-        assert_population_value(&batch, name, value);
     }
 }
 
@@ -741,7 +714,7 @@ async fn telemetry_exporter_is_gated_and_builds_population_only_batch() {
     }
 
     let exporter = exporter(&relay_plane);
-    let batch = exporter.build_batch(None).await;
+    let batch = exporter.build_batch().await;
 
     // No relay traffic yet: population points only, no relay labels leak.
     assert!(batch.relay_labels().is_empty());
@@ -762,7 +735,7 @@ async fn telemetry_exporter_is_gated_and_builds_population_only_batch() {
     // A later grant cannot revive either an old exporter or an old construction permit.
     crate::grant(&collector);
     assert!(RelayTelemetryExporter::new(&relay_plane, complete, permit).is_none());
-    assert!(exporter.build_batch(None).await.points.is_empty());
+    assert!(exporter.build_batch().await.points.is_empty());
 }
 
 #[test]
@@ -773,9 +746,6 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
     use metric_names::*;
     let batch = |total, redundant, buckets: Vec<u64>, sum| RelayTelemetryExportBatch {
         points: vec![
-            Point::population(SETTLES, Counter(total)),
-            Point::population(POST_SETTLE_REORGS, Counter(redundant)),
-            Point::population(OBSERVED_REORG_RATE, Gauge(0.99)),
             Point::population(DELIVERY_COUNT, Counter(total)),
             Point::population(REDUNDANT_COUNT, Counter(redundant)),
             Point::population(FIRST_DELIVERER_RATE, Gauge(0.99)),
@@ -798,7 +768,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
     );
     assert!(start.precise_sums_us.is_empty());
     assert!(start.omitted_sums.is_empty());
-    assert_eq!(initial.points[3].value, ExportMetricValue::Counter(0));
+    assert_eq!(initial.points[0].value, ExportMetricValue::Counter(0));
     let (later, later_start) = exporter.since_baseline(
         batch(20, 7, vec![4, 4], 110),
         &Default::default(),
@@ -806,11 +776,10 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
     );
     assert_eq!(start.started, later_start.started);
     assert_eq!(initial.points[2].value, ExportMetricValue::Gauge(0.0));
-    assert_eq!(later.points[2].value, ExportMetricValue::Gauge(0.2));
-    assert_eq!(later.points[3].value, ExportMetricValue::Counter(10));
-    assert_eq!(later.points[5].value, ExportMetricValue::Gauge(0.8));
+    assert_eq!(later.points[0].value, ExportMetricValue::Counter(10));
+    assert_eq!(later.points[2].value, ExportMetricValue::Gauge(0.8));
     assert_eq!(
-        later.points[6].value,
+        later.points[3].value,
         ExportMetricValue::Histogram(ExportHistogram {
             bounds_ms: vec![10, 20],
             bucket_counts: vec![2, 1],
@@ -826,7 +795,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
     );
     assert!(reset_start.started >= later_start.started);
     assert_eq!(reset.points[2].value, ExportMetricValue::Gauge(0.0));
-    assert_eq!(reset.points[3].value, ExportMetricValue::Counter(0));
+    assert_eq!(reset.points[0].value, ExportMetricValue::Counter(0));
     let mut next = batch(16, 6, vec![3, 5], 120);
     next.points.push(ExportMetricPoint::population(
         "new_series",
@@ -837,8 +806,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
         next.points.last().unwrap().value,
         ExportMetricValue::Counter(0)
     );
-    assert_eq!(next.points[5].value, ExportMetricValue::Gauge(1.0));
-    assert_eq!(next.points[2].value, ExportMetricValue::Gauge(0.0));
+    assert_eq!(next.points[2].value, ExportMetricValue::Gauge(1.0));
 }
 
 #[test]
@@ -1106,7 +1074,7 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     #[cfg(feature = "otlp-export")]
     {
         let (primed, _) = exporter.since_baseline(
-            exporter.build_batch(None).await,
+            exporter.build_batch().await,
             &Default::default(),
             &Default::default(),
         );
@@ -1133,7 +1101,7 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
             .expect_err("failure");
     }
     fixture.cancel_in_flight().await;
-    let batch = exporter.build_batch(None).await;
+    let batch = exporter.build_batch().await;
     for (name, count) in expected {
         assert_eq!(population_counter(&batch, name), count, "{name}");
     }
@@ -1192,7 +1160,7 @@ async fn account_activation_counters_reach_the_export_batch() {
 
     let fixture = AccountPublishFixture::activate().await;
     let exporter = exporter(&fixture.plane);
-    let batch = exporter.build_batch(None).await;
+    let batch = exporter.build_batch().await;
     let counter = |name| population_counter(&batch, name);
     assert_eq!(counter(metric_names::ACCOUNT_ACTIVATIONS_FULL), 1);
     assert_eq!(counter(metric_names::ACCOUNT_ACTIVATIONS_DEGRADED), 0);
@@ -1354,7 +1322,7 @@ async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
         let no_app_histograms = std::collections::BTreeSet::new();
         let (snapshot, sums) = telemetry.snapshot_for_export();
         let batch = exporter
-            .build_batch_with_app_performance(None, Some(snapshot))
+            .build_batch_with_app_performance(Some(snapshot))
             .await;
         exporter.since_baseline(batch, &sums, &no_app_histograms);
         for (sample_us, expected_count, expected_ms, expected_us) in
@@ -1363,7 +1331,7 @@ async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
             record(sample_us);
             let (snapshot, sums) = telemetry.snapshot_for_export();
             let batch = exporter
-                .build_batch_with_app_performance(None, Some(snapshot))
+                .build_batch_with_app_performance(Some(snapshot))
                 .await;
             let (delta, meta) = exporter.since_baseline(batch, &sums, &no_app_histograms);
             for name in [
@@ -1429,7 +1397,7 @@ async fn precise_collection_period_handles_resets_and_absence() {
         }
         let (snapshot, sums) = telemetry.snapshot_for_export();
         let mut batch = exporter
-            .build_batch_with_app_performance(None, Some(snapshot))
+            .build_batch_with_app_performance(Some(snapshot))
             .await;
         // Relay activity keeps increasing across the app-source reset.
         let relay_total = 20 + step as u64 * 3;
@@ -1539,7 +1507,7 @@ async fn precise_collection_period_handles_resets_and_absence() {
             assert_eq!(app.data_points[0].sum, expected_sum_ms);
         }
         // An absent optional source must not discard its baseline.
-        let mut absent = exporter.build_batch(None).await;
+        let mut absent = exporter.build_batch().await;
         absent
             .points
             .retain(|p| p.name != metric_names::CROSS_RELAY_SPREAD);
