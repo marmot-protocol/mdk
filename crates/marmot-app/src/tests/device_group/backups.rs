@@ -102,17 +102,25 @@ async fn converge_until(
     cursor: &mut usize,
     done: impl Fn(&mut AppClient) -> bool,
 ) {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while !done(device) {
-            deliver_new(device, relay, cursor).await;
-            if let Ok(effects) = device.runtime.advance_convergence(group).await {
-                let _ = device.observe_drained_session_events(&effects).await;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let clock = device.app.inner.test_session_clock.clone();
+    for _ in 0..400 {
+        if done(device) {
+            return;
         }
-    })
-    .await
-    .expect("the device converges");
+        deliver_new(device, relay, cursor).await;
+        if let Ok(effects) = device.runtime.advance_convergence(group).await {
+            let _ = device.observe_drained_session_events(&effects).await;
+        }
+        if done(device) {
+            return;
+        }
+        if let Some(clock) = &clock {
+            clock.advance_ms(50);
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("the device converges");
 }
 
 /// Converge `device` until the device group takes a commit from it again.
@@ -449,7 +457,8 @@ async fn a_joining_device_leaves_the_groups_backups_as_they_are() {
 /// busy and the words stay for another try.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirmed_words_wait_for_a_retry_and_a_busy_group_refuses() {
-    let (devices, group) = linked_devices().await;
+    let (devices, group) =
+        linked_devices_with_clock(Some(ManualSessionClock::from_system_now())).await;
     let (_dirs, relay, mut phone, mut laptop) = devices.into_clients();
     let mut cursors = relay_cursors(&relay);
 
@@ -504,7 +513,7 @@ async fn a_turn_on_the_relays_refuse_for_good_shows_as_off_and_is_redone() {
             ..
         },
         group,
-    ) = linked_devices().await;
+    ) = linked_devices_with_clock(Some(ManualSessionClock::from_system_now())).await;
     relay.fail_publishes_as_unavailable();
     confirm_new_words(&mut phone).await;
     settings(OFF, &mut phone);
@@ -549,7 +558,7 @@ async fn a_reissued_turn_on_is_awaited_and_a_later_turn_off_stands() {
             ..
         },
         group,
-    ) = linked_devices().await;
+    ) = linked_devices_with_clock(Some(ManualSessionClock::from_system_now())).await;
     let mut cursors = relay_cursors(&relay);
 
     let public_key = confirm_new_words(&mut phone).await;
@@ -645,24 +654,28 @@ async fn a_turn_on_whose_reissue_announcement_was_lost_is_still_in_flight() {
     edit_own_entry(&mut laptop, &group, &["macOS", "macOS 27"]).await;
     // Up to the pass that switches branches and queues the re-issue, and
     // not one pass further, which would send it.
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        loop {
-            deliver_new(&mut phone, &relay, &mut cursors.0).await;
-            if roster(&phone, &group).account == AccountEntryV1::default()
-                && phone.runtime.has_queued_outbound_intents(&group).unwrap()
-            {
-                return;
-            }
-            let effects = phone.runtime.advance_convergence(&group).await.unwrap();
-            phone
-                .observe_drained_session_events(&effects)
-                .await
-                .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let clock = phone.app.inner.test_session_clock.clone();
+    let mut switched = false;
+    for _ in 0..400 {
+        deliver_new(&mut phone, &relay, &mut cursors.0).await;
+        if roster(&phone, &group).account == AccountEntryV1::default()
+            && phone.runtime.has_queued_outbound_intents(&group).unwrap()
+        {
+            switched = true;
+            break;
         }
-    })
-    .await
-    .expect("the phone switches to the laptop's branch");
+        let effects = phone.runtime.advance_convergence(&group).await.unwrap();
+        phone
+            .observe_drained_session_events(&effects)
+            .await
+            .unwrap();
+        if let Some(clock) = &clock {
+            clock.advance_ms(50);
+        } else {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(switched, "the phone switches to the laptop's branch");
     let label = phone.state.label.clone();
     drop(phone);
     let storage = phone_app.account_storage(&label).unwrap();
@@ -795,7 +808,7 @@ async fn turning_off_waits_for_a_retry_and_a_busy_group_refuses() {
             ..
         },
         group,
-    ) = linked_devices().await;
+    ) = linked_devices_with_clock(Some(ManualSessionClock::from_system_now())).await;
     let public_key = confirm_new_words(&mut phone).await;
 
     relay.fail_publishes_as_unavailable();

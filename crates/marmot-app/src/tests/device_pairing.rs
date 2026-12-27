@@ -429,15 +429,19 @@ fn join_then_linked(
     boxed(move || async move {
         let joined = new.step(relay).await; // the Welcome, and its first commit
         assert_eq!(joined.new_device, Some(NewDeviceLinkState::Linked));
-        let give_up = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
+        let clock = existing.app.inner.test_session_clock.clone();
+        for attempt in 0..50 {
             let read = existing.step(relay).await; // that commit
             let state = read.prompt_for_slot(&new.slot_hex()).unwrap().state.clone();
-            if state == DeviceLinkPromptState::Linked || std::time::Instant::now() >= give_up {
+            if state == DeviceLinkPromptState::Linked || attempt == 49 {
                 assert_eq!(state, DeviceLinkPromptState::Linked);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(clock) = &clock {
+                clock.advance_ms(100);
+            } else {
+                tokio::task::yield_now().await;
+            }
             // The worker's timer would take the held commit once the window
             // passed.
             let group = existing.trusted_group().unwrap();
@@ -2424,21 +2428,30 @@ async fn a_slot_linked_again_keeps_its_new_label_over_an_earlier_rename() {
         "a linked entry is created with a rename id"
     );
 
-    let give_up = std::time::Instant::now() + Duration::from_secs(5);
-    while let Err(error) = phone.client.rename_linked_device(&slot, "Kitchen").await {
-        assert!(std::time::Instant::now() < give_up, "{error:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let advanced = phone
-            .client
-            .runtime
-            .advance_convergence(&group)
-            .await
-            .unwrap();
-        phone
-            .client
-            .observe_drained_session_events(&advanced)
-            .await
-            .unwrap();
+    let clock = phone.app.inner.test_session_clock.clone();
+    for attempt in 0..50 {
+        match phone.client.rename_linked_device(&slot, "Kitchen").await {
+            Ok(()) => break,
+            Err(error) => {
+                assert!(attempt < 49, "{error:?}");
+                if let Some(clock) = &clock {
+                    clock.advance_ms(100);
+                } else {
+                    tokio::task::yield_now().await;
+                }
+                let advanced = phone
+                    .client
+                    .runtime
+                    .advance_convergence(&group)
+                    .await
+                    .unwrap();
+                phone
+                    .client
+                    .observe_drained_session_events(&advanced)
+                    .await
+                    .unwrap();
+            }
+        }
     }
     let renames = |phone: &Device| phone.storage().device_renames().unwrap();
     assert_eq!(renames(&phone).len(), 1);
@@ -2722,7 +2735,7 @@ fn set_welcome_deadline(device: &Device, welcome: &cgka_traits::MessageId, deliv
 /// device stopped waiting still never reaches a relay: the Welcome's own
 /// deadline holds it on every publish path, whatever ran first. (A launch with
 /// device groups off opens nothing of the account; mdk#3012.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn startup_never_publishes_an_expired_links_welcome() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
     let (group, slot) = create_device_group_unpublished(&relay, &mut phone, &mut laptop).await;
@@ -3153,10 +3166,12 @@ async fn a_retained_link_commit_that_rolls_back_ends_the_link() {
 /// devices and its record fails once the quiet roster has gone a whole
 /// settlement window without it, since branch selection might still bring
 /// the commit back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_refused_link_commit_ends_the_link_on_both_devices() {
+    let clock = ManualSessionClock::from_system_now();
     let (relay, [mut phone, mut laptop, mut tablet]) =
-        boxed(|| alice_devices_settling_after::<3>(1_500, None)).await;
+        boxed(|| alice_devices_with_options::<3>(1_500, false, false, None, Some(clock.clone())))
+            .await;
     let (group, slot) =
         link_tablet_until_commit(&relay, &mut phone, &mut laptop, &mut tablet).await;
 
@@ -3170,7 +3185,8 @@ async fn a_refused_link_commit_ends_the_link_on_both_devices() {
         link_record(&phone, &group, &slot).outcome,
         DeviceLinkOutcome::Pending
     );
-    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    clock.advance_ms(1_600);
+    tokio::time::advance(Duration::from_millis(1_600)).await;
     phone.step(&relay).await;
     assert_link_failed(&phone, &group, &slot);
 }
