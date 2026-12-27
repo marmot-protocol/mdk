@@ -175,8 +175,8 @@ mod tests {
     use super::super::tests::media_http_context;
     use super::super::{
         AccountWorkerCatchUpContext, ActiveCatchUp, RuntimeEventSender, RuntimeSharedServices,
-        WorkerEvents, WorkerInbox, WorkerUnitGauge, run_account_worker_catch_up_slice,
-        stop_worker_runs,
+        WorkerEvents, WorkerInbox, WorkerStop, WorkerUnitGauge, run_account_worker_catch_up_slice,
+        stop_worker,
     };
     use super::*;
     use crate::client::push::triggers::{
@@ -434,53 +434,64 @@ mod tests {
         }
     }
 
-    /// L2: a stop sent to the worker alone cancels the retries before it waits
-    /// for anything. One that falls due while a Welcome wave still ends sends
+    /// L2: a stop cancels the retries before it waits for anything, whatever
+    /// its reason. One that falls due while a Welcome wave still ends sends
     /// nothing.
     #[tokio::test(start_paused = true)]
     async fn a_stop_cancels_retries_before_it_waits_for_a_welcome_wave() {
-        let mut waiting = WaitingRetry::new().await;
-        // Its task runs on a thread of its own, where an abort does not end it.
-        let (started, wave_started) = std::sync::mpsc::channel();
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        waiting
-            .client
-            .started_welcome_waves
-            .push(StartedWelcomeWave {
-                run: WelcomeWaveRun(tokio::task::spawn_blocking(move || {
-                    started.send(()).unwrap();
-                    let _ = held.recv();
-                    WelcomeWaveResults {
-                        completed: Vec::new(),
-                        remaining: None,
-                    }
-                })),
-                message_ids: Vec::new(),
-                tail: WelcomeWaveTail::Released,
-            });
-        wave_started.recv().unwrap();
+        let shared = RuntimeSharedServices::default();
+        for stop in [
+            WorkerStop::Alone(Ok(())),
+            WorkerStop::Unlinked(oneshot::channel().0),
+            WorkerStop::Shutdown {
+                deadline: Some(TokioInstant::now() + Duration::from_secs(3600)),
+                shared: &shared,
+            },
+        ] {
+            let kind = std::mem::discriminant(&stop);
+            let mut waiting = WaitingRetry::new().await;
+            // Its task runs on a thread of its own, where an abort does not end it.
+            let (started, wave_started) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            waiting
+                .client
+                .started_welcome_waves
+                .push(StartedWelcomeWave {
+                    run: WelcomeWaveRun(tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        let _ = held.recv();
+                        WelcomeWaveResults {
+                            completed: Vec::new(),
+                            remaining: None,
+                        }
+                    })),
+                    message_ids: Vec::new(),
+                    tail: WelcomeWaveTail::Released,
+                });
+            wave_started.recv().unwrap();
 
-        let (events, _) = RuntimeEventSender::channel(1);
-        let mut welcome_runs = Default::default();
-        let mut fanout_tail_runs = Default::default();
-        let mut recovery_runner = None;
-        {
-            let mut stop = std::pin::pin!(stop_worker_runs(
-                Ok(()),
-                &mut waiting.client,
-                WorkerEvents::new(&events, &waiting.account_id_hex, "alice"),
-                &mut waiting.runs,
-                &mut welcome_runs,
-                &mut fanout_tail_runs,
-                &mut recovery_runner,
-            ));
-            assert!(futures::poll!(stop.as_mut()).is_pending());
-            pass_all_retry_times().await;
-            release.send(()).unwrap();
-            stop.await;
+            let (events, _) = RuntimeEventSender::channel(1);
+            let mut welcome_runs = Default::default();
+            let mut fanout_tail_runs = Default::default();
+            let mut recovery_runner = None;
+            {
+                let mut stop = std::pin::pin!(stop_worker(
+                    stop,
+                    &mut waiting.client,
+                    WorkerEvents::new(&events, &waiting.account_id_hex, "alice"),
+                    &mut waiting.runs,
+                    &mut welcome_runs,
+                    &mut fanout_tail_runs,
+                    &mut recovery_runner,
+                ));
+                assert!(futures::poll!(stop.as_mut()).is_pending());
+                pass_all_retry_times().await;
+                release.send(()).unwrap();
+                stop.await;
+            }
+
+            assert!(!waiting.was_sent(), "{kind:?}");
         }
-
-        assert!(!waiting.was_sent());
     }
 
     /// L2: a stop can find the worker in a catch-up whose sync still waits for

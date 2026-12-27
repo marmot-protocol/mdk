@@ -616,11 +616,27 @@ fn stop_recovery_runner<'a>(
     })
 }
 
-/// Stop what runs beside the worker's writer, on a stop sent to this worker
-/// alone. An `Err` means its manager is gone, so nothing is settled. Push
-/// triggers are cancelled first, so none fires while the rest is waited for.
-async fn stop_worker_runs(
-    stop: Result<(), oneshot::error::RecvError>,
+/// Why the worker leaves its loop while it still holds its client.
+enum WorkerStop<'a> {
+    /// The account's device group removed this device. The sender asks the
+    /// runtime to deactivate the account.
+    Unlinked(oneshot::Sender<()>),
+    /// The runtime shuts down. The Welcome waves and fanout tails in flight
+    /// get until the deadline to finish (mdk#3466 L3).
+    Shutdown {
+        deadline: Option<TokioInstant>,
+        shared: &'a RuntimeSharedServices,
+    },
+    /// A stop sent to this worker alone. An `Err` means its manager is gone,
+    /// so nothing is settled.
+    Alone(Result<(), oneshot::error::RecvError>),
+}
+
+/// Stop what runs beside the worker's writer. Push triggers are cancelled
+/// first, so none fires while the rest is waited for. What the Welcome waves
+/// and fanout tails settle is recorded before the audit closes.
+async fn stop_worker(
+    stop: WorkerStop<'_>,
     client: &mut AppClient,
     publish: WorkerEvents<'_>,
     push_trigger_runs: &mut push_triggers::PushTriggerRuns,
@@ -629,13 +645,30 @@ async fn stop_worker_runs(
     recovery_runner: &mut Option<SpawnedRunner>,
 ) {
     push_trigger_runs.cancel();
-    if stop.is_ok() {
-        welcome_runs.stop(client).await;
-        fanout_tail_runs.cancel_and_join(Some(client)).await;
-        // Leaving the loop, announce what the stop settled.
-        publish.welcome_deliveries(client);
-        client.finish_audit_recording();
+    match &stop {
+        WorkerStop::Unlinked(_) => {
+            stop_recovery_runner(recovery_runner, client).await;
+            welcome_runs.stop(client).await;
+        }
+        WorkerStop::Shutdown { deadline, shared } => {
+            if let Some(deadline) = *deadline {
+                welcome_runs.settle_until(client, shared, deadline).await;
+                fanout_tail_runs.settle_until(client, deadline).await;
+            }
+            welcome_runs.cancel_and_join(Some(client), false).await;
+        }
+        WorkerStop::Alone(Ok(())) => welcome_runs.stop(client).await,
+        WorkerStop::Alone(Err(_)) => {
+            return stop_recovery_runner(recovery_runner, client).await;
+        }
     }
+    fanout_tail_runs.cancel_and_join(Some(client)).await;
+    // Leaving the loop, announce what the stop settled.
+    publish.welcome_deliveries(client);
+    if let WorkerStop::Unlinked(unlinked) = stop {
+        return stop_unlinked_worker(client, unlinked).await;
+    }
+    client.finish_audit_recording();
     stop_recovery_runner(recovery_runner, client).await;
 }
 
@@ -1264,13 +1297,13 @@ async fn run_app_runtime_account_worker(
     } else {
         None
     };
-    // The stop sent to this worker alone, once a wait below took it up.
+    // The stop that a wait below took up.
     let mut stopped = None;
     'worker: loop {
         if let Some(stop) = stopped {
             client.open_read_state_unit();
             crate::client::boxed(|| {
-                stop_worker_runs(
+                stop_worker(
                     stop,
                     &mut client,
                     publish,
@@ -1313,14 +1346,18 @@ async fn run_app_runtime_account_worker(
         // worker has exited (mdk#2628 D67).
         if client.device_unlinked() {
             client.open_read_state_unit();
-            push_trigger_runs.cancel();
-            stop_recovery_runner(&mut recovery_runner, &mut client).await;
-            // Its waves and secondary fanout tails stop before its audit recording closes.
-            welcome_runs.stop(&mut client).await;
-            fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-            // Leaving the loop, announce what the stop settled.
-            publish.welcome_deliveries(&mut client);
-            stop_unlinked_worker(&mut client, unlinked).await;
+            crate::client::boxed(|| {
+                stop_worker(
+                    WorkerStop::Unlinked(unlinked),
+                    &mut client,
+                    publish,
+                    &mut push_trigger_runs,
+                    &mut welcome_runs,
+                    &mut fanout_tail_runs,
+                    &mut recovery_runner,
+                )
+            })
+            .await;
             break 'worker;
         }
         // Take the scheduled sign-in check the last unit asked for, and
@@ -1750,30 +1787,14 @@ async fn run_app_runtime_account_worker(
         tokio::select! {
             biased;
             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                client.open_read_state_unit();
-                // Cancel sleeping push-trigger retries and lookups immediately
-                // so none can fire during the Welcome/fan-out shutdown grace
-                // period; `push_trigger_runs.end().await` joins them after the
-                // loop exits.
-                push_trigger_runs.cancel();
-                // The waves in flight get the shutdown bound to finish
-                // before exit cancels the rest (mdk#3466 L3). Their settles
-                // are recorded before the audit stop row.
-                if let Some(deadline) = lifecycle.welcome_wave_deadline() {
-                    welcome_runs.settle_until(&mut client, &shared, deadline).await;
-                    fanout_tail_runs.settle_until(&mut client, deadline).await;
-                }
-                // The rest are cancelled and joined before the audit closes.
-                welcome_runs.cancel_and_join(Some(&mut client), false).await;
-                fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-                // Leaving the loop, announce what the stop settled.
-                publish.welcome_deliveries(&mut client);
-                client.finish_audit_recording();
-                stop_recovery_runner(&mut recovery_runner, &mut client).await;
-                break 'worker;
+                stopped = Some(WorkerStop::Shutdown {
+                    deadline: lifecycle.welcome_wave_deadline(),
+                    shared: &shared,
+                });
+                continue 'worker;
             }
             stop = &mut shutdown => {
-                stopped = Some(stop);
+                stopped = Some(WorkerStop::Alone(stop));
                 continue 'worker;
             }
             // Give due scheduled jobs a fair turn after a bounded burst of
@@ -2381,8 +2402,8 @@ async fn run_app_runtime_account_worker(
                                                 &command_tx,
                                             );
                                         }
-                                        if outcome.worker_stopped.is_some() {
-                                            stopped = outcome.worker_stopped;
+                                        if let Some(stop) = outcome.worker_stopped {
+                                            stopped = Some(WorkerStop::Alone(stop));
                                             continue 'worker;
                                         }
                                     }
@@ -2729,8 +2750,8 @@ async fn run_app_runtime_account_worker(
                         &command_tx,
                     );
                 }
-                if outcome.worker_stopped.is_some() {
-                    stopped = outcome.worker_stopped;
+                if let Some(stop) = outcome.worker_stopped {
+                    stopped = Some(WorkerStop::Alone(stop));
                     continue 'worker;
                 }
             }
