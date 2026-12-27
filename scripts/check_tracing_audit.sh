@@ -19,23 +19,28 @@ fi
 out="${CARGO_TARGET_DIR:-target}/tracing-audit"
 mkdir -p "$out"
 # The audit finds the workspace root from env!("CARGO_MANIFEST_DIR"), which
-# cargo would set for the simulator crate. Cache the compiled test binary keyed
-# on rustc version, edition, manifest path, and source hash so warm runs skip
-# rustc (~1.8s -> ~0.08s) while any source/toolchain/checkout change rebuilds.
+# cargo would set for the simulator crate. Derive the binary filename directly
+# from rustc version, edition, manifest path, and source contents so concurrent
+# checkouts sharing CARGO_TARGET_DIR never race on a shared filename or stamp.
 rustc_version="$(rustc -V)"
-if command -v sha256sum >/dev/null 2>&1; then
-    src_hash="$(sha256sum "$crate/tests/tracing_audit.rs" | awk '{print $1}')"
-else
-    src_hash="$(shasum -a 256 "$crate/tests/tracing_audit.rs" | awk '{print $1}')"
-fi
-stamp="${rustc_version}|${edition}|${PWD}/${crate}|${src_hash}"
-stamp_file="$out/tracing_audit.stamp"
-if [[ ! -x "$out/tracing_audit" || ! -f "$stamp_file" || "$(cat "$stamp_file" 2>/dev/null || true)" != "$stamp" ]]; then
-    tmp_bin="$out/tracing_audit.$$.tmp"
+hash_cmd() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    else
+        shasum -a 256 | awk '{print $1}'
+    fi
+}
+cache_key="$(
+    {
+        printf '%s\0%s\0%s\0' "$rustc_version" "$edition" "$PWD/$crate"
+        cat "$crate/tests/tracing_audit.rs"
+    } | hash_cmd
+)"
+bin="$out/tracing_audit-${cache_key:0:16}"
+if [[ ! -x "$bin" ]]; then
+    tmp_bin="$bin.$$.tmp"
     CARGO_MANIFEST_DIR="$PWD/$crate" rustc --edition "$edition" --test \
         -o "$tmp_bin" "$crate/tests/tracing_audit.rs"
-    mv -f "$tmp_bin" "$out/tracing_audit"
-    printf '%s\n' "$stamp" > "$stamp_file.$$.tmp"
-    mv -f "$stamp_file.$$.tmp" "$stamp_file"
+    mv -f "$tmp_bin" "$bin"
 fi
-"$out/tracing_audit" "$@"
+"$bin" "$@"

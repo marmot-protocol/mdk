@@ -695,13 +695,17 @@ apple-privacy-gate:
 release-profile-gate:
     python3 crates/marmot-uniffi/test-release-profile.py
 
-# Run the non-cargo static and contract gates concurrently (used by `fast-ci` and `ci`).
+# Shared list of independent gates that do not compile the workspace (used by
+# `fast-ci` and `ci`, with each variant adding its own docs gate).
+static-gates-common := "fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract morning-digest-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate"
+
+# Run the independent non-compiling static and contract gates concurrently.
 static-gates-fast:
-    python3 scripts/run_static_gates.py fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract morning-digest-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate
+    python3 scripts/run_static_gates.py {{static-gates-common}} uniffi-docs-gate
     python3 scripts/test_run_static_gates.py
 
 static-gates-full:
-    python3 scripts/run_static_gates.py fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract morning-digest-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate
+    python3 scripts/run_static_gates.py {{static-gates-common}} binding-docs-gate
     python3 scripts/test_run_static_gates.py
 
 # Workspace-wide static gate: formatting, the script gates, CI's two clippy

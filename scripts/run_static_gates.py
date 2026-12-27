@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run independent `just` static-gate recipes concurrently.
 
-`just fast-ci` and `just ci` used to invoke ~25 static/contract gates serially
-(~2.5–4 min locally and on Canary), even though `.github/workflows/ci.yml`
-already runs the same checks concurrently. Running them across a bounded worker
-pool keeps output deterministic (printed in argument order) and reports every
+`just fast-ci` and `just ci` used to invoke ~25 static/contract gates serially,
+even though `.github/workflows/ci.yml` already runs the same checks
+concurrently. Running them across a bounded worker pool preserves deterministic
+argument-order output (including notices from passing gates) and reports every
 failing gate instead of stopping on the first one.
 """
 
@@ -47,23 +47,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     workers = max(1, min(args.jobs, len(args.recipes)))
+    failed: list[tuple[str, int, float]] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda r: _run_recipe(r, args.cwd), args.recipes))
-
-    failed: list[tuple[str, int, float, str]] = []
-    for recipe, rc, elapsed, output in results:
-        if rc != 0:
-            failed.append((recipe, rc, elapsed, output))
-            print(f"=== FAILED: just {recipe} (exit {rc}, {elapsed:.1f}s) ===", file=sys.stderr)
-            sys.stderr.write(output)
-            if output and not output.endswith("\n"):
-                sys.stderr.write("\n")
-        else:
-            print(f"ok: just {recipe} ({elapsed:.1f}s)")
+        for recipe, rc, elapsed, output in pool.map(lambda r: _run_recipe(r, args.cwd), args.recipes):
+            if rc != 0:
+                failed.append((recipe, rc, elapsed))
+                print(f"=== FAILED: just {recipe} (exit {rc}, {elapsed:.1f}s) ===", flush=True)
+            else:
+                print(f"=== ok: just {recipe} ({elapsed:.1f}s) ===", flush=True)
+            if output:
+                sys.stdout.write(output)
+                if not output.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
 
     if failed:
-        names = ", ".join(r for r, _, _, _ in failed)
-        print(f"static-gates: {len(failed)}/{len(results)} failed ({names})", file=sys.stderr)
+        names = ", ".join(r for r, _, _ in failed)
+        print(f"static-gates: {len(failed)}/{len(args.recipes)} failed ({names})", flush=True)
         return 1
     return 0
 
