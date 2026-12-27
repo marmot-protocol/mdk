@@ -113,7 +113,7 @@ impl AppClient {
         app: &storage_sqlite::SqliteAppStorage,
         requested: u64,
     ) -> StorageResult<bool> {
-        let now = super::host::unix_now();
+        let now = self.wall_now_seconds();
         let tails = self.recovery_runner_live_tails(app, now).await;
         let routes = self.recovery_runner_routes_at(now)?;
         repaired(

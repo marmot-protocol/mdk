@@ -1,4 +1,6 @@
 #[cfg(any(test, feature = "test-support"))]
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "test-policy-overrides")]
@@ -114,12 +116,17 @@ impl MarmotApp {
     }
 
     /// Inject a test-only manual wall and convergence clock into every
-    /// `AccountDeviceRuntime`, engine, and `MarmotApp` internal wall-clock read
-    /// under this `MarmotApp`. Call before cloning the app or opening accounts.
+    /// `AccountDeviceRuntime`, engine, `MarmotApp` internal wall-clock read,
+    /// and relay-plane adapter under this `MarmotApp`. Call before cloning the
+    /// app or opening accounts.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn with_session_clock_for_test(mut self, clock: ManualSessionClock) -> Self {
-        self.inner_mut().test_session_clock = Some(clock);
+        let inner = self.inner_mut();
+        inner
+            .relay_plane
+            .set_wall_clock_for_test(Arc::new(clock.clone()));
+        inner.test_session_clock = Some(clock);
         self
     }
 }

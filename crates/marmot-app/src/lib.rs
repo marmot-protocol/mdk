@@ -10354,6 +10354,11 @@ impl MarmotApp {
             client.clone(),
             allow_loopback,
         );
+        if let Some(clock) = &inner.test_session_clock {
+            inner
+                .relay_plane
+                .set_wall_clock_for_test(Arc::new(clock.clone()));
+        }
         inner.test_relay_client = Some(client);
         self
     }

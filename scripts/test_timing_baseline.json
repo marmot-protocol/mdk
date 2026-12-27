@@ -266,7 +266,7 @@
       "sleep": 2
     },
     "crates/marmot-app/tests/relay_runtime/offline_replay.rs": {
-      "sleep": 4
+      "sleep": 2
     },
     "crates/marmot-app/tests/relay_telemetry_otlp.rs": {
       "short_timeout": 1

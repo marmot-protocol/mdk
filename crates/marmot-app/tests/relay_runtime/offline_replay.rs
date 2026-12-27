@@ -193,7 +193,12 @@ impl Drop for OfflineReplayRelay {
 /// document names no event size, and a Welcome into the six-sender group's
 /// seven post-quantum leaves (#3973) outgrows the size an unknown relay is
 /// trusted with, while this fixture serves no ratchet tree by reference.
-fn replay_app(root: &Path, url: &str, policy: marmot_app::CursorPersistence) -> MarmotApp {
+fn replay_app(
+    root: &Path,
+    url: &str,
+    policy: marmot_app::CursorPersistence,
+    clock: &marmot_app::ManualSessionClock,
+) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         root,
         url.to_owned(),
@@ -208,10 +213,12 @@ fn replay_app(root: &Path, url: &str, policy: marmot_app::CursorPersistence) -> 
             .with_allow_loopback_relay_endpoints(true)
             .with_cursor_persistence(policy),
     )
+    .with_session_clock_for_test(clock.clone())
 }
 
 async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Duration) {
     storage_sqlite::relax_storage_for_test_process();
+    let clock = marmot_app::ManualSessionClock::from_system_now();
     let relay = OfflineReplayRelay::start(true).await;
     let roots: Vec<_> = (0..=senders)
         .map(|_| tempfile::tempdir().unwrap())
@@ -227,7 +234,7 @@ async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Du
         } else {
             marmot_app::CursorPersistence::Advance
         };
-        let runtime = MarmotAppRuntime::new(replay_app(root.path(), &relay.url, policy));
+        let runtime = MarmotAppRuntime::new(replay_app(root.path(), &relay.url, policy, &clock));
         let account = create_network_ready_identity(
             &runtime,
             AccountSetupRequest {
@@ -288,15 +295,15 @@ async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Du
 
     let mut expected = BTreeSet::from([baseline.to_owned()]);
     for sender in 0..senders {
+        if sender != 0 {
+            clock.advance_secs(1);
+        }
         for index in 0..per_sender {
             // Preserve the real 100-generation ratchet. A second's outer ids
             // are random, so keep timestamp ties below that tolerance; the
             // regression concerns ordering across the complete replay range.
             if index != 0 && index % 50 == 0 {
-                let second = NostrTimestamp::now();
-                while NostrTimestamp::now() == second {
-                    sleep(Duration::from_millis(10)).await;
-                }
+                clock.advance_secs(1);
             }
             let plaintext = format!("offline sender {sender} message {index:03}");
             let sent = runtimes[sender]
@@ -311,11 +318,11 @@ async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Du
         }
     }
     if !offline.is_zero() {
-        // Public runtime sends use wall-clock authored timestamps and expose no
-        // injectable clock. Wait the reported 150 seconds instead of adding a
-        // production timestamp override or weakening the actual long-gap case.
-        sleep(offline).await;
+        // Simulate the offline gap on the shared session, app, and transport
+        // wall clock (real relay sockets stay local).
+        clock.advance_ms(u64::try_from(offline.as_millis()).expect("offline duration fits in u64"));
     }
+    let reopen_at = clock.wall_secs();
     {
         let mut requests = relay.requests.lock().unwrap();
         *requests = ReplayRequests {
@@ -327,6 +334,7 @@ async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Du
         roots[senders].path(),
         &relay.url,
         marmot_app::CursorPersistence::Advance,
+        &clock,
     );
     receiver_app
         .set_audit_log_settings(AuditLogSettings { enabled: true })
@@ -504,6 +512,34 @@ async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Du
             assert!(
                 requests.refused_comparisons > 0,
                 "the long-gap recovery encountered a relay without NIP-77"
+            );
+            let max_group_recovery_until = receiver_app
+                .audit_log_files()
+                .unwrap()
+                .into_iter()
+                .filter(|file| file.account_ref == *receiver_account)
+                .flat_map(|file| {
+                    std::fs::read_to_string(&file.path)
+                        .unwrap()
+                        .lines()
+                        .filter_map(|line| {
+                            let row: Value = serde_json::from_str(line).ok()?;
+                            let event = row.get("event")?;
+                            if event.get("type")?.as_str()? == "recovery_runner_fetched"
+                                && event.get("route_kind")?.as_str()? == "group"
+                            {
+                                event.get("owed_until_secs")?.as_u64()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .max();
+            assert!(
+                max_group_recovery_until.is_some_and(|until| until >= reopen_at.saturating_sub(1)),
+                "reopened group recovery must leave the full simulated offline interval through {} eligible (max group owed_until_secs={max_group_recovery_until:?})",
+                reopen_at.saturating_sub(1)
             );
         }
     }
