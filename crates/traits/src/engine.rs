@@ -1394,7 +1394,8 @@ pub trait CgkaEngine: Send + Sync {
     ///
     /// **Errors.** `UnknownPending` if the ref has already been confirmed,
     /// rolled back, or was never issued. After any other error the commit is
-    /// still pending, and the call can be repeated.
+    /// still pending, and the call can be repeated, if the storage's
+    /// `with_transaction` is atomic.
     fn publish_failed(&mut self, pending: PendingStateRef) -> Result<(), EngineError>;
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
