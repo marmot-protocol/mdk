@@ -3133,6 +3133,15 @@ async fn run_app_runtime_account_worker(
                                                 &mut local_submission_retry_at,
                                             );
                                         }
+                                        if active_catch_up.is_none()
+                                            && outcome.worker_stopped.is_none()
+                                            && !lifecycle.is_stopping()
+                                        {
+                                            scheduled_push_retry.observe_pending(
+                                                client.has_pending_push_registration_work(),
+                                                &command_tx,
+                                            );
+                                        }
                                         if outcome.worker_stopped.is_some() {
                                             stopped = outcome.worker_stopped;
                                             continue 'worker;
@@ -3462,6 +3471,15 @@ async fn run_app_runtime_account_worker(
                     client.has_pending_runtime_group_subscription_refresh(),
                     &command_tx,
                 );
+                if active_catch_up.is_none()
+                    && outcome.worker_stopped.is_none()
+                    && !lifecycle.is_stopping()
+                {
+                    scheduled_push_retry.observe_pending(
+                        client.has_pending_push_registration_work(),
+                        &command_tx,
+                    );
+                }
                 if outcome.worker_stopped.is_some() {
                     stopped = outcome.worker_stopped;
                     continue 'worker;
@@ -3770,6 +3788,7 @@ async fn run_app_runtime_account_worker(
                         // session owes its own.
                         welcome_route_lookups.replace();
                         push_trigger_runs.replace();
+                        scheduled_push_retry.disarm();
                         // Cancel any in-flight check when replacing the client;
                         // persisted observations stay in `app-cache.sqlite3` and
                         // the replacement client runs a fresh automatic check.
@@ -3986,12 +4005,9 @@ async fn run_app_runtime_account_worker(
                                             );
                                         }
                                     }
-                                    let pending = crate::client::boxed(|| {
-                                        reopened.retry_pending_push_registration_shares_best_effort()
-                                    })
-                                    .await;
-                                    scheduled_push_retry
-                                        .schedule_after_attempt(pending, &command_tx);
+                                    // Automatic gossip must not postpone durable sends across
+                                    // reconnect behind unrelated network I/O; the timer is
+                                    // re-armed after any pending durable send claims its turn.
                                     publish.applied_summary(&mut reopened);
                                     // An interrupted wave's Welcomes stay owed;
                                     // maintenance's fanout retry sends them.
@@ -4030,6 +4046,23 @@ async fn run_app_runtime_account_worker(
                             &mut scheduled_convergence,
                             RetainedSendWake::BelowQuorum,
                             "reopen_retained_send_wake",
+                        );
+                        let submission_woke =
+                            local_submission_wakeups.has_changed().unwrap_or(false);
+                        if submission_woke {
+                            local_submission_wakeups.borrow_and_update();
+                        }
+                        if submission_woke || local_submission_due {
+                            wake_owed_submission(
+                                &mut commands,
+                                &mut pending,
+                                &mut local_submission_due,
+                                &mut local_submission_retry_at,
+                            );
+                        }
+                        scheduled_push_retry.observe_pending(
+                            client.has_pending_push_registration_work(),
+                            &command_tx,
                         );
                         continue 'worker;
                     }
@@ -6101,11 +6134,6 @@ async fn run_account_worker_catch_up_slice(
     } else {
         pending.append(&mut deferred);
     }
-    if !active.startup && retry_after_response && !stopped {
-        client
-            .retry_pending_push_registration_shares_best_effort()
-            .await;
-    }
     CatchUpSliceOutcome {
         active: None,
         startup_finished: active.startup.then_some(retry_after_response),
@@ -7817,6 +7845,7 @@ fn waits_for_startup_drain(command: &AccountWorkerCommand) -> bool {
         | AccountWorkerCommand::NetworkStartupSettled { .. }
         | AccountWorkerCommand::PendingWelcomeDeliveries { .. }
         | AccountWorkerCommand::RepairFullHistory { .. }
+        | AccountWorkerCommand::RetryPushRegistration { .. }
         | AccountWorkerCommand::RunDueMaintenance { .. }
         | AccountWorkerCommand::RunDueBackupPass { .. } => true,
         #[cfg(test)]
@@ -11493,14 +11522,6 @@ impl ScheduledRetry {
         } else if !self.is_armed() {
             self.arm_with_initial_delay(commands.clone(), true);
         }
-    }
-
-    fn schedule_after_attempt(&mut self, pending: bool, commands: &WorkerCommands) {
-        if !pending {
-            self.disarm();
-            return;
-        }
-        self.arm_with_initial_delay(commands.clone(), false);
     }
 
     fn arm_with_initial_delay(&mut self, commands: WorkerCommands, immediate_first: bool) {
@@ -15295,7 +15316,7 @@ mod tests {
         respond.send(false).unwrap();
         tokio::task::yield_now().await;
 
-        scheduled.schedule_after_attempt(false, &commands);
+        scheduled.observe_pending(false, &commands);
         assert!(!scheduled.is_armed());
     }
 
