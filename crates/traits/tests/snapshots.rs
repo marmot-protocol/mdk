@@ -610,6 +610,7 @@ fn snapshot_send_results() {
         app_event_id: "app-event-id".into(),
         source_epoch: EpochId(1),
         retention: cgka_traits::AppMessageRetentionDecision::new(10, 60),
+        gives_way: false,
     };
     assert_json_fixture!("result_application_message", app);
     if let SendResult::ApplicationMessage { authority, .. } = &mut app {

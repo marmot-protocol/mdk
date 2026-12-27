@@ -59,8 +59,10 @@ local submissions to use the live client. Durable submissions retain the same co
 as steady-state sends; they do not bypass an earlier deferred command. Automatic push-registration gossip after startup, worker reconnect, catch-up, or a receive/recovery pass arms the
 durable retry timer (and retries firing during startup drain wait until the drain settles) rather than awaiting the
 gossip batch before servicing sends.
-Inline activation, KeyPackage maintenance, explicit push commands and a running scheduled push retry can still delay
-sends.
+Inline activation and KeyPackage maintenance can still delay sends. A running push pass, scheduled or explicit, gives
+way to a waiting durable submission instead: it stops waiting for relays, leaves what it has already prepared to the
+outbox, and the token changes for groups it has not reached to its next retry. Direct sends still wait for the pass.
+The push gossip that a leave or a local chat deletion has to publish first does not give way.
 
 Engine-queued sends receive an ordinary worker wakeup when their group's required publication acknowledgements and
 MLS confirmation are complete, even if a secondary relay still has a later replication retry scheduled. The runtime

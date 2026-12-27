@@ -559,6 +559,7 @@ pub enum PublishWork {
         source_epoch: EpochId,
         retention: cgka_traits::app_event::AppMessageRetentionDecision,
         authority: Option<cgka_traits::app_event::AppMessageAuthority>,
+        gives_way: bool,
     },
     Proposal {
         msg: TransportMessage,
@@ -4746,6 +4747,7 @@ impl AccountDeviceSession {
                     source_epoch,
                     retention,
                     authority,
+                    gives_way,
                 } => {
                     let queued_intent = self.regenerated_intent(&msg.id);
                     effects.publish.push(PublishWork::ApplicationMessage {
@@ -4756,6 +4758,7 @@ impl AccountDeviceSession {
                         source_epoch,
                         retention,
                         authority,
+                        gives_way,
                     });
                 }
                 SendResult::Proposal { msg } => {

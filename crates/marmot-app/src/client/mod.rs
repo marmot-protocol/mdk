@@ -1453,6 +1453,9 @@ pub struct AppClient {
     /// The time during which this device could fetch, as this client has
     /// seen it; only that time counts toward a push join window.
     pub(super) push_fetch_clock: Box<push::PushFetchClock>,
+    /// Tells a push pass that a durable send waits for the account worker,
+    /// which sets it; `None` on a directly owned client.
+    pub(crate) waiting_send: Option<push::WaitingSend>,
     /// Groups where the runtime accepted a push announce into the outbox
     /// without publishing it. This client sends no other there until the
     /// outbox publishes or drops it, or a Welcome opens a new window.

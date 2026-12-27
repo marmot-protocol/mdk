@@ -598,6 +598,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
                 app_event_id: "terminal-app-event".into(),
                 source_epoch: EpochId(1),
                 retention: AppMessageRetentionDecision::new(100, 0),
+                gives_way: false,
             })
             .unwrap();
         fanout.mark_attempt_started_at(0, 100_000).unwrap();
@@ -2214,6 +2215,150 @@ async fn secondary_retry_yield_preserves_exact_fanout_and_required_quorum() {
                 .unwrap()
                 .is_empty(),
             "replication must finish after foreground pressure ends"
+        );
+    }
+}
+
+const PUSH: u64 = cgka_traits::push_notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE;
+
+fn app_message_of_kind(sender: MemberId, group: &GroupId, kind: u64) -> SendIntent {
+    let sender = hex::encode(sender.as_slice());
+    let event = MarmotAppEvent::new(sender, 1_700_000_000, kind, vec![], "content");
+    SendIntent::AppMessage {
+        group_id: group.clone(),
+        expected_epoch: None,
+        only_to_members: None,
+        payload: event.encode().unwrap(),
+    }
+}
+
+/// Push gossip ends its relay wait for a waiting send, also below quorum, and
+/// the outbox delivers it later. A chat message keeps waiting (mdk#5091).
+#[tokio::test(start_paused = true)]
+async fn push_gossip_gives_way_below_quorum() {
+    use cgka_traits::push_notifications as push;
+    for kind in [
+        MARMOT_APP_EVENT_KIND_CHAT,
+        PUSH,
+        push::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+        push::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+    ] {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = raw_test_key("push gives way key");
+        let mut alice = session(dir.path().join("alice.sqlite"), &key, b"gives-way-alice");
+        let group = confirmed_fanout_group(&mut alice, "push gives way", vec![]).await;
+        let message = app_message_of_kind(alice.self_id(), &group, kind);
+        let silent = TransportEndpoint("wss://gives-way-silent.example".into());
+        let adapter = RecordingAdapter::default();
+        let gate = adapter.gate_endpoint(silent.clone());
+        let routing = one_ack_routing(&group, vec![silent]);
+        let wall = Arc::new(TestWallClock::new(100));
+        let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
+
+        let (send_waits, waiting) = tokio::sync::oneshot::channel();
+        let pass = runtime.yield_relay_waits_to(async {
+            let _ = waiting.await;
+        });
+        {
+            let send = runtime.send(message);
+            tokio::pin!(send);
+            wait_for_publish_count(send.as_mut(), &adapter, 1).await;
+            send_waits.send(()).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(1), send.as_mut()).await;
+            if kind == MARMOT_APP_EVENT_KIND_CHAT {
+                assert!(ended.is_err(), "a chat message waits for its relay");
+                gate.add_permits(1);
+                send.await.unwrap();
+                continue;
+            }
+            ended.expect("push gossip gives way").unwrap();
+        }
+        drop(pass);
+        let retained = runtime.outbound_fanouts_for_group(&group).unwrap();
+        assert_eq!(
+            retained[0].target_status(0),
+            Some(FanoutTargetStatus::PossiblyExposed)
+        );
+        assert_retry_delay(&runtime, &group, Some(30_000));
+
+        // A pass that a send already waits for starts no attempt.
+        wall.set(130);
+        let pass = runtime.yield_relay_waits_to(std::future::ready(()));
+        runtime.advance_convergence(&group).await.unwrap();
+        drop(pass);
+        assert_eq!(adapter.publishes().len(), 1);
+        assert_retry_delay(&runtime, &group, Some(0));
+
+        gate.add_permits(1);
+        runtime.advance_convergence(&group).await.unwrap();
+        let publishes = adapter.publishes();
+        assert_eq!(publishes.len(), 2);
+        assert_eq!(publishes[1].message, publishes[0].message);
+        assert_retry_delay(&runtime, &group, None);
+
+        // Nor does it for a new message, whose record says so.
+        let message = app_message_of_kind(runtime.self_id(), &group, kind);
+        let pass = runtime.yield_relay_waits_to(std::future::ready(()));
+        runtime.send(message).await.unwrap();
+        drop(pass);
+        assert_eq!(adapter.publishes().len(), 2);
+        let retained = runtime.outbound_fanouts_for_group(&group).unwrap();
+        let staged = retained.last().unwrap();
+        assert_eq!(
+            (staged.target_status(0), staged.target_attempt_count(0)),
+            (Some(FanoutTargetStatus::NotAttempted), 0)
+        );
+    }
+}
+
+/// Unsent push gossip goes out after the other messages its group still owes,
+/// and holds back neither those nor queued sends (mdk#5091).
+#[tokio::test]
+async fn unsent_push_gossip_holds_back_no_other_send() {
+    for gossip_due in [false, true] {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = raw_test_key("push order key");
+        let mut alice = session(dir.path().join("alice.sqlite"), &key, b"push-order-alice");
+        let group = confirmed_fanout_group(&mut alice, "push order", vec![]).await;
+        let relay = TransportEndpoint("wss://push-order.example".into());
+        let adapter = RecordingAdapter::default();
+        adapter.possibly_exposed(vec![relay.clone()]);
+        let routing = one_ack_routing(&group, vec![relay]);
+        let wall = Arc::new(TestWallClock::new(100));
+        let mut runtime = fanout_runtime(alice, adapter.clone(), routing, wall.clone());
+        let alice_id = runtime.self_id();
+
+        // The gossip fails twice, so its next attempt is a minute away while
+        // the newer chat message's is half a minute away.
+        for (now, kind) in [(100, PUSH), (130, MARMOT_APP_EVENT_KIND_CHAT)] {
+            wall.set(now);
+            runtime.advance_convergence(&group).await.unwrap();
+            let message = app_message_of_kind(alice_id.clone(), &group, kind);
+            runtime.send(message).await.unwrap();
+        }
+        let failed = adapter.publishes();
+        let (gossip, chat) = (&failed[0].message, &failed[2].message);
+        assert_eq!((failed.len(), &failed[1].message), (3, gossip));
+        assert_retry_delay(&runtime, &group, Some(30_000));
+
+        adapter.possibly_exposed(vec![]);
+        wall.set(if gossip_due { 190 } else { 160 });
+        let effects = runtime.advance_convergence(&group).await.unwrap();
+        runtime
+            .acknowledge_published_app_messages(&effects.published_app_messages)
+            .unwrap();
+        let sent = adapter.publishes().split_off(3);
+        let sent = sent.iter().map(|sent| &sent.message).collect::<Vec<_>>();
+        if gossip_due {
+            assert_eq!(sent, [chat, gossip]);
+        } else {
+            assert_eq!(sent, [chat]);
+            assert_retry_delay(&runtime, &group, Some(30_000));
+        }
+        assert!(
+            !runtime
+                .queued_outbound_intents_blocked_by_fanouts(&group)
+                .unwrap()
         );
     }
 }

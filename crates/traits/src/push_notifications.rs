@@ -63,6 +63,21 @@ pub const PUSH_RECORD_V2_MAX_OWNER_TS: u64 = (1_u64 << 53) - 1;
 pub const PUSH_PLATFORM_APNS_BYTE: u8 = 0x01;
 pub const PUSH_PLATFORM_FCM_BYTE: u8 = 0x02;
 
+pub const MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE: u64 = 447;
+pub const MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST: u64 = 448;
+pub const MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL: u64 = 449;
+
+/// Whether an inner app event of this kind is push-token gossip: devices send
+/// it on their own, and nobody waits for it.
+pub fn is_push_gossip_kind(kind: u64) -> bool {
+    matches!(
+        kind,
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE
+            | MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST
+            | MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL
+    )
+}
+
 /// Canonical `PushRecordTypeV2` discriminant in `PushSignedRecordV2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]

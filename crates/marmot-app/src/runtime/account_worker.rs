@@ -781,6 +781,8 @@ async fn run_app_runtime_account_worker(
     #[cfg(any(test, feature = "app-performance-telemetry"))]
     install_storage_telemetry(&client, shared.observer.performance());
     client.runtime_telemetry = Some(shared.observer.performance().clone());
+    let waiting_send = waiting_send_signal(&app, publish, &shared, &lifecycle);
+    client.waiting_send = Some(waiting_send.clone());
     client.runtime.set_block_in_place_on_multi_thread(true);
     client
         .history_recovery
@@ -2499,13 +2501,7 @@ async fn run_app_runtime_account_worker(
                 yield_to_convergence = false;
                 maintenance_due_dirty = true;
                 let Some(group_id) = scheduled_convergence.take_ready() else { continue };
-                let local_submission_yield = wait_for_local_submission_or_shutdown(
-                    app.clone(),
-                    account_label.clone(),
-                    shared.local_submission_gate(&account_id_hex),
-                    shared.local_submission_wakeups.subscribe(),
-                    lifecycle.subscribe_shutdown(),
-                ).boxed().shared();
+                let local_submission_yield = waiting_send().shared();
                 let yield_observation = local_submission_yield.clone();
                 let (send_waiting, send_requested) = oneshot::channel();
                 let secondary_retry_yield = async move {
@@ -3207,6 +3203,7 @@ async fn run_app_runtime_account_worker(
                                     #[cfg(any(test, feature = "app-performance-telemetry"))]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());
+                                    reopened.waiting_send = Some(waiting_send.clone());
                                     reopened.runtime.set_block_in_place_on_multi_thread(true);
                                     reopened.history_recovery.set_recovery_credits(shared.recovery_credit_pool());
                                     // A reconnect open is deferred like the
@@ -8428,6 +8425,31 @@ fn local_submission_pending(
         })
         .map_err(|_| schedule::RETRY_WHILE_OWED)?;
     Ok(submission.is_some())
+}
+
+/// What a pass of this account's worker may give way to: each call returns a
+/// new [`wait_for_local_submission_or_shutdown`].
+fn waiting_send_signal(
+    app: &MarmotApp,
+    publish: WorkerEvents<'_>,
+    shared: &RuntimeSharedServices,
+    lifecycle: &RuntimeLifecycle,
+) -> crate::client::push::WaitingSend {
+    let app = app.clone();
+    let account_label = publish.account_label.to_owned();
+    let admission_gate = shared.local_submission_gate(publish.account_id_hex);
+    let wakeups = shared.local_submission_wakeups.clone();
+    let lifecycle = lifecycle.clone();
+    Arc::new(move || {
+        wait_for_local_submission_or_shutdown(
+            app.clone(),
+            account_label.clone(),
+            admission_gate.clone(),
+            wakeups.subscribe(),
+            lifecycle.subscribe_shutdown(),
+        )
+        .boxed()
+    })
 }
 
 /// Observe committed same-account work before waiting on its coalesced signal.

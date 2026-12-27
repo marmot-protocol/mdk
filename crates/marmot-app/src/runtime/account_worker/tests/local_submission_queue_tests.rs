@@ -496,40 +496,169 @@ async fn preactivation_durable_send_stays_local_and_survives_terminal_close() {
     relay.shutdown();
 }
 
-/// Best-effort push-registration gossip must wait behind startup drain so a
-/// stalled push publish cannot preempt or block eligible durable local sends
-/// during startup, then complete once startup settles.
+/// Alice with a chat on one relay, and a group on another where she can owe a
+/// share of her push token.
+struct ChatBesidePushGroup {
+    _dir: tempfile::TempDir,
+    alice: marmot_account::AccountSummary,
+    relay: Arc<ScriptedPushRelayClient>,
+    app: MarmotApp,
+    chat_group: GroupId,
+}
+
+impl ChatBesidePushGroup {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone());
+        relay.connect_relays(&["wss://relay.example"]).await;
+        let chat_group = solo_group(&app, &alice.label, "chat group").await;
+        let _push_group = solo_group_on_relays(
+            &app,
+            &alice.label,
+            "push gossip group",
+            Some(vec!["wss://index.example".into()]),
+        )
+        .await;
+        Self {
+            _dir: dir,
+            alice,
+            relay,
+            app,
+            chat_group,
+        }
+    }
+
+    /// Owe the push group a share, and leave its publishes unanswered.
+    fn owe_unanswered_push_share(&self) {
+        arm_pending_push_share_for_single_group(&self.app, &self.alice.label, &self.chat_group);
+        self.relay
+            .block_indexer_publish
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn answer_push_publishes(&self) {
+        self.relay
+            .block_indexer_publish
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.relay.indexer_publish_release.notify_waiters();
+    }
+
+    /// Answer the push publishes, and wait until the share is complete.
+    async fn complete_push_share(&self) {
+        self.answer_push_publishes();
+        timeout(Duration::from_secs(10), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            while self
+                .app
+                .has_pending_push_registration_work(&self.alice.label)
+                .unwrap()
+            {
+                tick.tick().await;
+            }
+        })
+        .await
+        .expect("pending push-registration gossip completes after release");
+    }
+
+    async fn submit(
+        &self,
+        runtime: &crate::MarmotAppRuntime,
+        token: &str,
+    ) -> crate::LocalSendAcceptance {
+        runtime
+            .submit_text(
+                &self.alice.label,
+                &self.chat_group,
+                format!("text of {token}"),
+                token.into(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Wait until a durable send is out, while the push publishes stay
+    /// unanswered.
+    async fn assert_published(
+        &self,
+        runtime: &crate::MarmotAppRuntime,
+        updates: &mut crate::RuntimeEventsSubscription,
+        accepted: &crate::LocalSendAcceptance,
+    ) {
+        let published = timeout(
+            Duration::from_secs(5),
+            wait_for_local_send_published_event(
+                &self.app,
+                updates,
+                &self.alice.label,
+                &self.chat_group,
+                &accepted.message_id_hex,
+            ),
+        )
+        .await;
+        if published.is_err() {
+            self.answer_push_publishes();
+            runtime.shutdown_and_close().await.unwrap();
+        }
+        let source = published.expect("a durable send must not wait for push-registration gossip");
+        assert!(self.relay.published_event_ids().contains(&source));
+    }
+
+    /// Wait until a push publish hangs, then send a durable message past it.
+    async fn send_past_unanswered_push_publish(
+        &self,
+        runtime: &crate::MarmotAppRuntime,
+        updates: &mut crate::RuntimeEventsSubscription,
+    ) {
+        timeout(
+            Duration::from_secs(10),
+            self.relay.wait_for_indexer_publish(),
+        )
+        .await
+        .expect("the push retry publishes the owed share");
+        let accepted = self.submit(runtime, "past-push-publish-token").await;
+        self.assert_published(runtime, updates, &accepted).await;
+    }
+
+    fn assert_completed(
+        &self,
+        runtime: &crate::MarmotAppRuntime,
+        token: &str,
+        accepted: crate::LocalSendAcceptance,
+    ) {
+        let completed = runtime
+            .local_send_status(&self.alice.label, &self.chat_group, token)
+            .unwrap();
+        let Some(crate::LocalSendStatus::Completed(summary)) = completed else {
+            panic!("expected completed durable send, got {completed:?}");
+        };
+        assert_eq!(summary.published, 1);
+        assert_eq!(summary.message_ids, vec![accepted.message_id_hex]);
+    }
+}
+
+/// Push-registration gossip owed at startup waits until the startup drain has
+/// settled, and holds back no durable send that waits there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_durable_send_does_not_wait_for_pending_push_registration_gossip() {
-    use secondary_retry_scheduler_tests::{
-        PacedNovelDeliveryConfig, PacedNovelDeliveryStream, active_group_subscription,
-        hold_startup, setup_continuous_delivery_catch_up_fixture,
-    };
-    let (_dir, _, relay, app, chat_group, events, texts) =
-        setup_continuous_delivery_catch_up_fixture(48).await;
-    let _push_group = solo_group_on_relays(
-        &app,
-        "alice",
-        "push gossip group",
-        Some(vec!["wss://index.example".into()]),
-    )
-    .await;
-    arm_pending_push_share_for_single_group(&app, "alice", &chat_group);
-    relay
-        .block_indexer_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    // Keep startup drain active on the inbox subscription while answering group
-    // EOSE so paced group deliveries run bounded startup slices.
-    relay.hold_replies(Some(|subscription, _| {
+    let fixture = ChatBesidePushGroup::new().await;
+    fixture.owe_unanswered_push_share();
+    // With this reply held, the startup drain waits out its full 750 ms, and
+    // the push retry is due after 25 ms.
+    fixture.relay.hold_replies(Some(|subscription, _| {
         matches!(
             subscription,
             transport_nostr_adapter::NostrSubscription::AccountInbox { .. }
         )
     }));
 
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let runtime = crate::MarmotAppRuntime::new(fixture.app.clone());
     let mut updates = runtime.subscribe_events();
-    let barrier = hold_startup(&runtime).await;
+    let barrier = secondary_retry_scheduler_tests::hold_startup(&runtime).await;
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     let (respond, mut network_settled) = oneshot::channel();
     commands
@@ -538,141 +667,55 @@ async fn startup_durable_send_does_not_wait_for_pending_push_registration_gossip
     crate::worker_fences::startup_sync_took_queued_commands(&runtime, "alice")
         .await
         .unwrap();
+    let token = "startup-push-gossip-token";
+    let accepted = fixture.submit(&runtime, token).await;
     barrier.wait().await;
-    timeout(Duration::from_secs(15), async {
-        while !relay
-            .accepted_subscriptions()
-            .iter()
-            .any(|subscription| subscription.carries_group(&chat_group))
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    relay.replies_handled().await;
-    let (endpoint, subscription_id) = active_group_subscription(&relay, &chat_group);
-    let chat_group_hex = hex::encode(chat_group.as_slice());
-    let started = Arc::new(tokio::sync::Notify::new());
-    let producer = PacedNovelDeliveryStream::spawn(PacedNovelDeliveryConfig {
-        app: app.clone(),
-        relay: relay.clone(),
-        endpoint,
-        subscription_id,
-        group_id_hex: chat_group_hex.clone(),
-        events,
-        batch_texts: texts.into_iter().collect(),
-        initial_sent: 0,
-        first_sent: Some(started.clone()),
-    });
 
-    // Wait past RetryWork::PushRegistration's 25ms test base delay (two 35ms
-    // delivery ticks) so a push retry timer fires while startup drain is active.
-    let published_during_startup = timeout(Duration::from_secs(15), async {
-        started.notified().await;
-        let accepted = runtime
-            .submit_text(
-                "alice",
-                &chat_group,
-                "durable during push gossip".into(),
-                "startup-push-gossip-token".into(),
-            )
-            .await
-            .unwrap();
-        let source = wait_for_local_send_published_event(
-            &app,
-            &mut updates,
-            "alice",
-            &chat_group,
-            &accepted.message_id_hex,
-        )
+    fixture
+        .assert_published(&runtime, &mut updates, &accepted)
         .await;
-        (
-            accepted,
-            source,
-            matches!(
-                network_settled.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ),
-            app.has_pending_push_registration_work("alice").unwrap(),
-        )
-    })
-    .await;
-
-    producer.stop().await;
-    relay.hold_replies(None);
-    relay.answer_held_replies().await;
-
-    if published_during_startup.is_err() {
-        relay
-            .block_indexer_publish
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        relay.indexer_publish_release.notify_waiters();
-        runtime.shutdown_and_close().await.unwrap();
-    }
-    let (accepted, source, still_starting, push_still_pending) = published_during_startup
-        .expect("durable send must not stall behind pending startup push-registration gossip");
+    timeout(
+        Duration::from_secs(10),
+        fixture.relay.wait_for_indexer_publish(),
+    )
+    .await
+    .expect("parked push-registration retry runs after startup settles");
+    // The worker answers this once startup has settled. A push publish that
+    // began before would have held the answer back: it hangs, and no other
+    // send comes in that it could give way to.
+    let settled_first = network_settled.try_recv().is_ok();
+    fixture.complete_push_share().await;
+    fixture.assert_completed(&runtime, token, accepted);
+    runtime.shutdown_and_close().await.unwrap();
     assert!(
-        still_starting,
-        "durable send must publish before startup drain settles"
-    );
-    assert!(
-        push_still_pending,
+        settled_first,
         "push-registration gossip must stay deferred until startup drain settles"
     );
-    assert!(relay.published_event_ids().contains(&source));
+}
 
-    timeout(Duration::from_secs(10), network_settled)
-        .await
-        .expect("startup settles once the relay goes quiet")
-        .unwrap();
-    timeout(Duration::from_secs(10), relay.wait_for_indexer_publish())
-        .await
-        .expect("parked push-registration retry runs after startup settles");
-    relay
-        .block_indexer_publish
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    relay.indexer_publish_release.notify_waiters();
-    timeout(Duration::from_secs(10), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
-        while app.has_pending_push_registration_work("alice").unwrap() {
-            tick.tick().await;
-        }
-    })
-    .await
-    .expect("pending push-registration gossip completes after release");
+/// After startup, a push publish that a relay leaves unanswered gives way to
+/// a durable send, and the share completes later (mdk#5091).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_send_does_not_wait_for_an_unanswered_push_publish() {
+    let fixture = ChatBesidePushGroup::new().await;
+    fixture.owe_unanswered_push_share();
+    let runtime = crate::MarmotAppRuntime::new(fixture.app.clone());
+    let mut updates = runtime.subscribe_events();
+    runtime.reconcile_accounts().await.unwrap();
 
-    let completed = runtime
-        .local_send_status("alice", &chat_group, "startup-push-gossip-token")
-        .unwrap();
-    let Some(crate::LocalSendStatus::Completed(summary)) = completed else {
-        panic!("expected completed durable send, got {completed:?}");
-    };
-    assert_eq!(summary.published, 1);
-    assert_eq!(summary.message_ids, vec![accepted.message_id_hex]);
+    fixture
+        .send_past_unanswered_push_publish(&runtime, &mut updates)
+        .await;
+    fixture.complete_push_share().await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
 async fn assert_reconnect_durable_send_does_not_wait_for_push_gossip(
     interrupt_with_catch_up: bool,
 ) {
-    let dir = tempfile::tempdir().unwrap();
-    let alice = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    relay.connect_relays(&["wss://relay.example"]).await;
-    let chat_group = solo_group(&app, &alice.label, "chat group").await;
-    let _push_group = solo_group_on_relays(
-        &app,
-        &alice.label,
-        "push gossip group",
-        Some(vec!["wss://index.example".into()]),
-    )
-    .await;
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let fixture = ChatBesidePushGroup::new().await;
+    let alice = &fixture.alice;
+    let runtime = crate::MarmotAppRuntime::new(fixture.app.clone());
     let mut updates = runtime.subscribe_events();
     runtime.reconcile_accounts().await.unwrap();
     runtime
@@ -712,25 +755,14 @@ async fn assert_reconnect_durable_send_does_not_wait_for_push_gossip(
 
     // Arm pending push gossip and hold its publish while the worker is parked
     // in reconnect backoff so only the reopened client observes them.
-    arm_pending_push_share_for_single_group(&app, &alice.label, &chat_group);
-    relay
-        .block_indexer_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    fixture.owe_unanswered_push_share();
 
     let token = if interrupt_with_catch_up {
         "reconnect-catchup-push-gossip-token"
     } else {
         "reconnect-push-gossip-token"
     };
-    let accepted = runtime
-        .submit_text(
-            &alice.label,
-            &chat_group,
-            "durable across reconnect".into(),
-            token.into(),
-        )
-        .await
-        .unwrap();
+    let accepted = fixture.submit(&runtime, token).await;
     let catch_up_reply = if interrupt_with_catch_up {
         let (respond, rx) = oneshot::channel();
         commands
@@ -745,27 +777,9 @@ async fn assert_reconnect_durable_send_does_not_wait_for_push_gossip(
         None
     };
 
-    let published = timeout(
-        Duration::from_secs(5),
-        wait_for_local_send_published_event(
-            &app,
-            &mut updates,
-            &alice.label,
-            &chat_group,
-            &accepted.message_id_hex,
-        ),
-    )
-    .await;
-    if published.is_err() {
-        relay
-            .block_indexer_publish
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        relay.indexer_publish_release.notify_waiters();
-        runtime.shutdown_and_close().await.unwrap();
-    }
-    let source = published
-        .expect("durable send must not wait for inline push-registration retry on reconnect");
-    assert!(relay.published_event_ids().contains(&source));
+    fixture
+        .assert_published(&runtime, &mut updates, &accepted)
+        .await;
     if let Some(catch_up_reply) = catch_up_reply {
         timeout(Duration::from_secs(5), catch_up_reply)
             .await
@@ -774,36 +788,15 @@ async fn assert_reconnect_durable_send_does_not_wait_for_push_gossip(
             .result
             .unwrap();
     }
-    timeout(Duration::from_secs(5), relay.wait_for_indexer_publish())
-        .await
-        .expect("deferred push-registration retry runs after reconnect");
-    relay
-        .block_indexer_publish
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    relay.indexer_publish_release.notify_waiters();
-    timeout(Duration::from_secs(5), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
-        while app
-            .has_pending_push_registration_work(&alice.label)
-            .unwrap()
-        {
-            tick.tick().await;
-        }
-    })
-    .await
-    .expect("pending push-registration gossip completes after release");
+    fixture
+        .send_past_unanswered_push_publish(&runtime, &mut updates)
+        .await;
+    fixture.complete_push_share().await;
 
     crate::worker_fences::worker_round_trip(&runtime, &alice.label)
         .await
         .unwrap();
-    let completed = runtime
-        .local_send_status(&alice.label, &chat_group, token)
-        .unwrap();
-    let Some(crate::LocalSendStatus::Completed(summary)) = completed else {
-        panic!("expected completed durable send after reconnect, got {completed:?}");
-    };
-    assert_eq!(summary.published, 1);
-    assert_eq!(summary.message_ids, vec![accepted.message_id_hex]);
+    fixture.assert_completed(&runtime, token, accepted);
     runtime.shutdown_and_close().await.unwrap();
 }
 

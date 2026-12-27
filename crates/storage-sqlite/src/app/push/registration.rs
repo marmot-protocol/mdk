@@ -329,9 +329,10 @@ impl SqliteAppStorage {
         })
     }
 
-    /// The groups owed a share of this registration revision. A share queued
-    /// for an unanswered invitation is not owed until the user accepts it
-    /// (mdk#4672).
+    /// The groups owed a share of this registration revision, the least
+    /// recently attempted first, since a push pass may stop early. A share
+    /// queued for an unanswered invitation is not owed until the user accepts
+    /// it (mdk#4672).
     pub fn pending_push_registration_shares(
         &self,
         token_fingerprint: &str,
@@ -346,7 +347,7 @@ impl SqliteAppStorage {
                  WHERE token_fingerprint = ?1
                    AND registration_updated_at_ms = ?2
                    AND pending_confirmation = 0
-                 ORDER BY group_id_hex",
+                 ORDER BY last_attempted_at_ms, group_id_hex",
             params![token_fingerprint, registration_updated_at_ms],
             |row| row.get(0),
         )
@@ -598,6 +599,8 @@ impl SqliteAppStorage {
             .storage()
     }
 
+    /// The removals owed, the least recently attempted first, since a push
+    /// pass may stop early.
     pub fn pending_push_registration_removals(
         &self,
     ) -> StorageResult<Vec<AccountPendingPushRegistrationRemoval>> {
@@ -609,8 +612,8 @@ impl SqliteAppStorage {
                         registration_created_at_ms, registration_updated_at_ms,
                         last_attempted_at_ms
                  FROM pending_push_registration_removals
-                 ORDER BY queued_at_ms, group_id_hex, platform, server_pubkey_hex,
-                          token_fingerprint, registration_updated_at_ms",
+                 ORDER BY last_attempted_at_ms, queued_at_ms, group_id_hex, platform,
+                          server_pubkey_hex, token_fingerprint, registration_updated_at_ms",
             [],
             |row| {
                 Ok(AccountPendingPushRegistrationRemoval {

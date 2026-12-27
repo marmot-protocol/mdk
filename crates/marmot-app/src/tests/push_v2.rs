@@ -2841,6 +2841,48 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
     );
 }
 
+/// A push pass gives way to a durable send that waits for the worker. The
+/// token removal before a leave or a local deletion does not, because both
+/// need it (mdk#5091).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_send_stops_a_push_pass_but_not_a_needed_removal() {
+    for leave in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = app_at_with_config(&dir, relay.clone(), default_cfg());
+        let mut alice = PushV2Device::create(&home, &app, "alice").await;
+        let mut bob = PushV2Device::create(&home, &app, "bob").await;
+        let (group, _) = alice.create_pair_group(&bob, "waiting send").await;
+        bob.join_and_update(&relay, &group, &mut alice).await;
+        let server = Keys::generate().public_key().to_hex();
+        let (_, pk) = derive_test_xwing_keypair(0x5a);
+        app.set_native_push_enabled("bob", true).unwrap();
+        let first = bob
+            .share(PushPlatform::Fcm, "first-token", &server, Some(&pk))
+            .await;
+        assert_eq!(first.share.status, PushRegistrationShareStatus::Complete);
+
+        bob.client.waiting_send = Some(Arc::new(|| Box::pin(std::future::ready(()))));
+        let published = relay.published_event_ids();
+        let second = bob
+            .share(PushPlatform::Fcm, "second-token", &server, Some(&pk))
+            .await;
+        let removal = bob.client.clear_and_share_push_registration().await;
+        for pass in [second.share, removal.unwrap()] {
+            assert_eq!(pass.status, PushRegistrationShareStatus::Pending);
+            assert_eq!((pass.attempted_groups, pass.pending_groups), (0, 1));
+        }
+        assert_eq!(relay.published_event_ids(), published);
+
+        if leave {
+            bob.client.leave_group(&group).await.unwrap();
+        } else {
+            assert!(bob.client.delete_group_local(&group).await.unwrap());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_leave_push_removal_requeues_share_and_keeps_push_wakes_working() {
     let dir = tempfile::tempdir().unwrap();

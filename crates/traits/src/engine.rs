@@ -594,6 +594,10 @@ pub enum SendResult {
         retention: AppMessageRetentionDecision,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authority: Option<crate::app_event::AppMessageAuthority>,
+        /// The message is push-token gossip, which gives way to other sends
+        /// ([`OutboundApplicationMessage::gives_way`](crate::OutboundApplicationMessage::gives_way)).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gives_way: bool,
     },
     /// The engine accepted the local intent but did not publish anything
     /// yet because the group has unresolved convergence input, or an earlier
