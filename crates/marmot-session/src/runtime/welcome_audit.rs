@@ -8,7 +8,7 @@
 //! ([`welcome_audit_operation_id`]).
 
 use super::*;
-use crate::session::{OutboundWelcomeStatus, WelcomeExpiry, WelcomeSettlement};
+use crate::session::{OutboundWelcomeStatus, WelcomeSettlement};
 
 /// The most Welcome ids remembered as already prepared in this process. A
 /// prepared row is written once per Welcome; past this many the memory is
@@ -418,147 +418,6 @@ where
             recorded.clear();
         }
         recorded.insert(welcome_id.clone());
-    }
-
-    /// Mark a still-owed Welcome delivered when its stored acceptances meet
-    /// its policy: from the attempt that met it, or after a stop interrupted
-    /// that attempt's mark.
-    pub(super) fn settle_met_welcome(
-        &self,
-        message: &TransportMessage,
-        accepted: usize,
-        required_acks: usize,
-    ) {
-        if matches!(message.envelope, TransportEnvelope::Welcome { .. })
-            && accepted >= required_acks.max(1)
-            && matches!(
-                self.session.stored_message_state(&message.id),
-                Ok(Some(MessageState::Sent))
-            )
-        {
-            self.mark_welcome_delivered_best_effort(&message.id);
-        }
-    }
-
-    /// Whether `fanout` is a Welcome's whose stored acceptances meet its
-    /// policy while a later delivered mark can still close it: the Welcome is
-    /// owed, waiting on its group or commit, or past its deadline but not yet
-    /// marked expired. The acceptance must not be dropped then; a Welcome
-    /// past its deadline is never published again to replace it. A Welcome
-    /// settled any way (marked expired, withdrawn, its commit lost,
-    /// delivered) owes nothing.
-    pub(super) fn welcome_still_owes_met_policy(
-        &self,
-        fanout: &DurableTransportFanout,
-        accepted: usize,
-    ) -> bool {
-        matches!(
-            fanout.exact_message.envelope,
-            TransportEnvelope::Welcome { .. }
-        ) && accepted >= fanout.required_acks.max(1)
-            && match self
-                .session
-                .outbound_welcome_status(&fanout.exact_message.id, self.wall_clock.now())
-            {
-                Ok(
-                    OutboundWelcomeStatus::Owed { .. }
-                    | OutboundWelcomeStatus::Waiting
-                    | OutboundWelcomeStatus::PastDeadline,
-                ) => true,
-                Ok(OutboundWelcomeStatus::Settled(_)) => false,
-                // Unreadable now: keep it for a later pass.
-                Err(_) => true,
-            }
-    }
-
-    /// Whether a Welcome past its deadline may still close as delivered, so
-    /// the watcher does not mark it expired yet: a detached pass started before the
-    /// deadline holds it and may yet be acknowledged, or its stored
-    /// acceptances meet its policy (marked here, if the mark can land now).
-    /// A fanout that cannot be read now is asked again on a later pass.
-    pub(super) fn expired_welcome_may_still_close(
-        &self,
-        welcome_id: &cgka_traits::MessageId,
-    ) -> bool {
-        if self.session.detached_welcome_publishes.contains(welcome_id) {
-            return true;
-        }
-        let fanout = match self.session.transport_fanout(welcome_id) {
-            Ok(Some(fanout)) => fanout,
-            Ok(None) => return false,
-            Err(_) => return true,
-        };
-        let accepted = accepted_fanout_targets(&fanout);
-        if accepted < fanout.required_acks.max(1) {
-            return false;
-        }
-        self.settle_met_welcome(&fanout.exact_message, accepted, fanout.required_acks);
-        true
-    }
-
-    /// Mark the Welcome `welcome_id`, past its delivery deadline at `now`,
-    /// expired, and record that once: its delivery notice, its
-    /// `welcome_withdrawn` (`expired`) row, then the mark's recorded flag
-    /// (mdk#3589). The caller has reconciled any acknowledgement it holds.
-    ///
-    /// The mark is written first and alone settles the Welcome. A stop before
-    /// the row leaves the mark unrecorded, and the next start records it; a
-    /// stop between the row and the flag records the row again on the next
-    /// start, under the same operation id.
-    ///
-    /// True once the expiry is recorded, now or before; false when a step
-    /// could not be done now, or the Welcome is not past its deadline any
-    /// more (a clock set back before the mark), so the watcher reads it again
-    /// on a later pass.
-    pub(super) fn expire_welcome(
-        &self,
-        welcome_id: &cgka_traits::MessageId,
-        now: Timestamp,
-    ) -> bool {
-        match self.session.expire_sent_welcome(welcome_id, now) {
-            Ok(Some(WelcomeExpiry::Unrecorded)) => self.record_welcome_expiry(welcome_id),
-            Ok(Some(WelcomeExpiry::Recorded)) => true,
-            Ok(None) => false,
-            Err(error) => {
-                log_unrecorded_welcome_expiry(&error);
-                false
-            }
-        }
-    }
-
-    /// Record the expiry of `welcome_id`, marked and not yet recorded: the
-    /// steps of [`Self::expire_welcome`] after the mark. False when one could
-    /// not be done now; the watcher, or else the next start, retries.
-    pub(super) fn record_welcome_expiry(&self, welcome_id: &cgka_traits::MessageId) -> bool {
-        let recorded = || {
-            self.v5_expired_welcomes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        };
-        // The notice goes first, so a retry never records the row twice; one
-        // this process already recorded only has its flag written again.
-        if !recorded().contains(welcome_id) {
-            if !self.note_welcome_delivery_changed(welcome_id)
-                || !self.record_v5_welcome_settled(welcome_id, WelcomeSettlement::Expired)
-            {
-                return false;
-            }
-            let mut rec = recorded();
-            if rec.len() >= MAX_PREPARED_WELCOMES_REMEMBERED {
-                rec.clear();
-            }
-            rec.insert(welcome_id.clone());
-        }
-        match self.session.record_sent_welcome_expiry(welcome_id) {
-            Ok(()) => {
-                recorded().remove(welcome_id);
-                true
-            }
-            Err(error) => {
-                log_unrecorded_welcome_expiry(&error);
-                false
-            }
-        }
     }
 
     /// Record `welcome_withdrawn` for a watched Welcome that settled without
@@ -1038,13 +897,4 @@ fn v5_size_class(size_class: cgka_traits::EventSizeClass) -> audit_v5::EventSize
         cgka_traits::EventSizeClass::From2To4Mib => audit_v5::EventSizeClass::From2To4Mib,
         cgka_traits::EventSizeClass::Over4Mib => audit_v5::EventSizeClass::Over4Mib,
     }
-}
-
-fn log_unrecorded_welcome_expiry(error: &crate::session::SessionError) {
-    tracing::warn!(
-        target: TRACE_TARGET,
-        method = "expire_welcome",
-        transient = error.is_transient(),
-        "Welcome expiry not written; retried on a later pass"
-    );
 }
