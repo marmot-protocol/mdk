@@ -1466,6 +1466,19 @@ impl AccountDeviceSession {
         selection
     }
 
+    /// Run a synchronous engine mutation behind the Welcome-publish fence,
+    /// always refreshing Welcome holds before releasing the fence (even if the
+    /// engine returns `Err`).
+    async fn run_engine_paused<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Engine<SqliteAccountStorage>) -> T,
+    ) -> T {
+        let _selection = self.pause_welcome_publishes().await;
+        let result = operation(&mut self.engine);
+        self.refresh_welcome_holds();
+        result
+    }
+
     fn lock_welcome_holds(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<MessageId, Option<WelcomeHold>>> {
@@ -1733,12 +1746,12 @@ impl AccountDeviceSession {
         request_id: String,
     ) -> SessionResult<SessionEffects> {
         let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
-        let _selection = self.pause_welcome_publishes().await;
-        let result =
-            self.engine
-                .send_reinit_key_package_request(group_id, target, Some(request_id));
-        self.refresh_welcome_holds();
-        Ok(self.collect_effects(vec![result?]))
+        let result = self
+            .run_engine_paused(|engine| {
+                engine.send_reinit_key_package_request(group_id, target, Some(request_id))
+            })
+            .await?;
+        Ok(self.collect_effects(vec![result]))
     }
 
     /// Answer a received `kind 462` request with this device's `kind 463`
@@ -1751,12 +1764,12 @@ impl AccountDeviceSession {
         sender: &MemberId,
         event: &cgka_traits::MarmotAppEvent,
     ) -> SessionResult<Option<SessionEffects>> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result =
-            self.engine
-                .respond_to_reinit_request(group_id, sender_leaf_index, sender, event);
-        self.refresh_welcome_holds();
-        Ok(result?.map(|result| self.collect_effects(vec![result])))
+        let result = self
+            .run_engine_paused(|engine| {
+                engine.respond_to_reinit_request(group_id, sender_leaf_index, sender, event)
+            })
+            .await?;
+        Ok(result.map(|result| self.collect_effects(vec![result])))
     }
 
     /// See
@@ -1782,17 +1795,17 @@ impl AccountDeviceSession {
         account_proof_transition: ReInitAccountProofTransition,
     ) -> SessionResult<SessionEffects> {
         let target = cgka_engine::engine::validate_configured_ciphersuite(target_ciphersuite)?;
-        let _selection = self.pause_welcome_publishes().await;
         let result = self
-            .engine
-            .prepare_reinit_commit_with_account_proof_transition(
-                group_id,
-                target,
-                None,
-                account_proof_transition,
-            );
-        self.refresh_welcome_holds();
-        Ok(self.collect_effects(vec![result?]))
+            .run_engine_paused(|engine| {
+                engine.prepare_reinit_commit_with_account_proof_transition(
+                    group_id,
+                    target,
+                    None,
+                    account_proof_transition,
+                )
+            })
+            .await?;
+        Ok(self.collect_effects(vec![result]))
     }
 
     /// Phase 2's Welcomes for a `ReInit` of `group_id` to
@@ -2468,10 +2481,7 @@ impl AccountDeviceSession {
             intent_kind = send_intent_kind(&intent),
             "sending local intent"
         );
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.send(intent);
-        self.refresh_welcome_holds();
-        let result = result?;
+        let result = self.run_engine_paused(|engine| engine.send(intent)).await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "send",
@@ -2492,10 +2502,9 @@ impl AccountDeviceSession {
             intent_kind = send_intent_kind(&intent),
             "sending local intent"
         );
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.send_with_audit_context(intent, Some(context));
-        self.refresh_welcome_holds();
-        let result = result?;
+        let result = self
+            .run_engine_paused(|engine| engine.send_with_audit_context(intent, Some(context)))
+            .await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "send_with_audit_context",
@@ -2519,16 +2528,15 @@ impl AccountDeviceSession {
             intent_kind = send_intent_kind(&intent),
             "sending host group change"
         );
-        let _selection = self.pause_welcome_publishes().await;
         let result = self
-            .engine
-            .send_host_change_with_ratchet_tree_mode_and_audit_context(
-                intent,
-                ratchet_tree_mode,
-                Some(context),
-            );
-        self.refresh_welcome_holds();
-        let result = result?;
+            .run_engine_paused(|engine| {
+                engine.send_host_change_with_ratchet_tree_mode_and_audit_context(
+                    intent,
+                    ratchet_tree_mode,
+                    Some(context),
+                )
+            })
+            .await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "send_host_change_with_audit_context",
@@ -2546,12 +2554,12 @@ impl AccountDeviceSession {
         drop_v2: bool,
         context: Option<AuditEventContext>,
     ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
         let result = self
-            .engine
-            .enable_account_identity_proof_v3_with_audit_context(group_id, drop_v2, context);
-        self.refresh_welcome_holds();
-        let result = result?;
+            .run_engine_paused(|engine| {
+                engine
+                    .enable_account_identity_proof_v3_with_audit_context(group_id, drop_v2, context)
+            })
+            .await?;
         Ok(self.collect_effects(vec![result]))
     }
 
@@ -2567,15 +2575,16 @@ impl AccountDeviceSession {
             method = "queue_app_message_with_audit_context",
             "durably queueing local application-message intent"
         );
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.queue_app_message_with_audit_context(
-            group_id,
-            payload,
-            only_to_members,
-            Some(context),
-        );
-        self.refresh_welcome_holds();
-        let result = result?;
+        let result = self
+            .run_engine_paused(|engine| {
+                engine.queue_app_message_with_audit_context(
+                    group_id,
+                    payload,
+                    only_to_members,
+                    Some(context),
+                )
+            })
+            .await?;
         Ok(self.collect_effects(vec![result]))
     }
 
@@ -2736,12 +2745,11 @@ impl AccountDeviceSession {
         peeled: cgka_traits::ingest::PeeledMessage,
         ratchet_tree: Option<&[u8]>,
     ) -> SessionResult<IngestEffects> {
-        let _selection = self.pause_welcome_publishes().await;
         let outcome = self
-            .engine
-            .ingest_unsealed_with_ratchet_tree(msg, Ok(peeled), ratchet_tree);
-        self.refresh_welcome_holds();
-        let outcome = outcome?;
+            .run_engine_paused(|engine| {
+                engine.ingest_unsealed_with_ratchet_tree(msg, Ok(peeled), ratchet_tree)
+            })
+            .await?;
         let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
         Ok(self.ingest_effects(outcome, left_object_unpersisted))
     }
@@ -2754,12 +2762,9 @@ impl AccountDeviceSession {
         peeled: Option<&cgka_traits::ingest::PeeledMessage>,
         error: EngineError,
     ) -> SessionResult<IngestEffects> {
-        let _selection = self.pause_welcome_publishes().await;
         let outcome = self
-            .engine
-            .settle_rejected_welcome_delivery(msg, peeled, error);
-        self.refresh_welcome_holds();
-        let outcome = outcome?;
+            .run_engine_paused(|engine| engine.settle_rejected_welcome_delivery(msg, peeled, error))
+            .await?;
         let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
         Ok(self.ingest_effects(outcome, left_object_unpersisted))
     }
@@ -2773,15 +2778,16 @@ impl AccountDeviceSession {
         created_at: Option<Timestamp>,
         ratchet_tree: Option<&[u8]>,
     ) -> SessionResult<SiblingWelcomeJoin> {
-        let _selection = self.pause_welcome_publishes().await;
-        let outcome = self.engine.join_sibling_welcome_with_ratchet_tree(
-            message_id,
-            welcome,
-            created_at,
-            ratchet_tree,
-        );
-        self.refresh_welcome_holds();
-        Ok(outcome?)
+        Ok(self
+            .run_engine_paused(|engine| {
+                engine.join_sibling_welcome_with_ratchet_tree(
+                    message_id,
+                    welcome,
+                    created_at,
+                    ratchet_tree,
+                )
+            })
+            .await?)
     }
 
     /// Settle a rejected `SiblingWelcomeV4` delivery, marking only its wrapper.
@@ -2790,12 +2796,9 @@ impl AccountDeviceSession {
         message_id: &MessageId,
         error: EngineError,
     ) -> SessionResult<SiblingWelcomeJoin> {
-        let _selection = self.pause_welcome_publishes().await;
-        let outcome = self
-            .engine
-            .settle_rejected_sibling_welcome(message_id, error);
-        self.refresh_welcome_holds();
-        Ok(outcome?)
+        Ok(self
+            .run_engine_paused(|engine| engine.settle_rejected_sibling_welcome(message_id, error))
+            .await?)
     }
 
     /// Join a chat from a sibling Welcome the caller admitted from the
@@ -2807,12 +2810,11 @@ impl AccountDeviceSession {
         welcome: &SiblingWelcome,
         created_at: Option<Timestamp>,
     ) -> SessionResult<SiblingWelcomeJoin> {
-        let _selection = self.pause_welcome_publishes().await;
         let outcome = self
-            .engine
-            .join_sibling_welcome(message_id, welcome, created_at);
-        self.refresh_welcome_holds();
-        let outcome = outcome?;
+            .run_engine_paused(|engine| {
+                engine.join_sibling_welcome(message_id, welcome, created_at)
+            })
+            .await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "join_sibling_welcome",
@@ -2944,12 +2946,12 @@ impl AccountDeviceSession {
             method = "advance_convergence",
             "advancing convergence"
         );
-        let _selection = self.pause_welcome_publishes().await;
         let block_in_place = self.block_in_place_on_multi_thread;
-        let results =
-            run_blocking_in_place(block_in_place, || self.engine.advance_convergence(group_id));
-        self.refresh_welcome_holds();
-        let results = results?;
+        let results = self
+            .run_engine_paused(|engine| {
+                run_blocking_in_place(block_in_place, || engine.advance_convergence(group_id))
+            })
+            .await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "advance_convergence",
@@ -2978,13 +2980,14 @@ impl AccountDeviceSession {
             method = "advance_convergence_inputs",
             "advancing convergence inputs without draining queued outbound intents"
         );
-        let _selection = self.pause_welcome_publishes().await;
         let block_in_place = self.block_in_place_on_multi_thread;
-        let settled = run_blocking_in_place(block_in_place, || {
-            self.engine.advance_convergence_inputs(group_id)
-        });
-        self.refresh_welcome_holds();
-        let settled = settled?;
+        let settled = self
+            .run_engine_paused(|engine| {
+                run_blocking_in_place(block_in_place, || {
+                    engine.advance_convergence_inputs(group_id)
+                })
+            })
+            .await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "advance_convergence_inputs",
@@ -3205,15 +3208,16 @@ impl AccountDeviceSession {
         peeled: cgka_traits::ingest::PeeledMessage,
         ratchet_tree: Option<&[u8]>,
     ) -> SessionResult<GroupId> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.confirm_group_rejoin_with_ratchet_tree(
-            welcome_id,
-            token,
-            peeled,
-            ratchet_tree,
-        );
-        self.refresh_welcome_holds();
-        Ok(result?)
+        Ok(self
+            .run_engine_paused(|engine| {
+                engine.confirm_group_rejoin_with_ratchet_tree(
+                    welcome_id,
+                    token,
+                    peeled,
+                    ratchet_tree,
+                )
+            })
+            .await?)
     }
 
     /// Retire an expired external-tree rejoin offer without recording a content
@@ -3318,17 +3322,12 @@ impl AccountDeviceSession {
             .retry_regenerated_queued_intent(&intent.group_id, &intent.intent_id);
     }
 
-    fn confirmation_effects(
-        &mut self,
-        event: Result<GroupEvent, EngineError>,
-    ) -> SessionResult<SessionEffects> {
-        self.refresh_welcome_holds();
-        let event = event?;
+    fn confirmation_effects(&mut self, event: GroupEvent) -> SessionEffects {
         let mut effects = self.collect_effects(vec![]);
         if !effects.events.contains(&event) {
             effects.events.insert(0, event);
         }
-        Ok(effects)
+        effects
     }
 
     pub async fn confirm_published(
@@ -3340,9 +3339,10 @@ impl AccountDeviceSession {
             method = "confirm_published",
             "confirming published state"
         );
-        let _selection = self.pause_welcome_publishes().await;
-        let event = self.engine.confirm_published(pending);
-        let effects = self.confirmation_effects(event)?;
+        let event = self
+            .run_engine_paused(|engine| engine.confirm_published(pending))
+            .await?;
+        let effects = self.confirmation_effects(event);
         tracing::debug!(
             target: TRACE_TARGET,
             method = "confirm_published",
@@ -3356,9 +3356,10 @@ impl AccountDeviceSession {
         pending: PendingStateRef,
         fanout: &mut OutboundFanout,
     ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
-        let event = self.engine.confirm_published_fanout(pending, fanout);
-        self.confirmation_effects(event)
+        let event = self
+            .run_engine_paused(|engine| engine.confirm_published_fanout(pending, fanout))
+            .await?;
+        Ok(self.confirmation_effects(event))
     }
 
     pub(super) async fn confirm_published_fanout_and_retire(
@@ -3366,11 +3367,10 @@ impl AccountDeviceSession {
         pending: PendingStateRef,
         fanout: &mut OutboundFanout,
     ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
         let event = self
-            .engine
-            .confirm_published_fanout_and_retire(pending, fanout);
-        self.confirmation_effects(event)
+            .run_engine_paused(|engine| engine.confirm_published_fanout_and_retire(pending, fanout))
+            .await?;
+        Ok(self.confirmation_effects(event))
     }
 
     pub async fn publish_failed(
@@ -3382,10 +3382,8 @@ impl AccountDeviceSession {
             method = "publish_failed",
             "recording publish failure"
         );
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.publish_failed(pending);
-        self.refresh_welcome_holds();
-        result?;
+        self.run_engine_paused(|engine| engine.publish_failed(pending))
+            .await?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "publish_failed",
@@ -3402,10 +3400,8 @@ impl AccountDeviceSession {
         fanout: &mut OutboundFanout,
         pass: RollbackPass,
     ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.publish_failed_fanout(pending, fanout, pass);
-        self.refresh_welcome_holds();
-        result?;
+        self.run_engine_paused(|engine| engine.publish_failed_fanout(pending, fanout, pass))
+            .await?;
         Ok(self.collect_effects(vec![]))
     }
 
@@ -3417,10 +3413,8 @@ impl AccountDeviceSession {
         fanout: &mut OutboundFanout,
         pass: RollbackPass,
     ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.publish_not_delivered(pending, fanout, pass);
-        self.refresh_welcome_holds();
-        result?;
+        self.run_engine_paused(|engine| engine.publish_not_delivered(pending, fanout, pass))
+            .await?;
         Ok(self.collect_effects(vec![]))
     }
 
@@ -3434,12 +3428,10 @@ impl AccountDeviceSession {
         size_class: cgka_traits::EventSizeClass,
         pass: RollbackPass,
     ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .publish_refused_as_too_large(pending, fanout, artifact, size_class, pass);
-        self.refresh_welcome_holds();
-        result?;
+        self.run_engine_paused(|engine| {
+            engine.publish_refused_as_too_large(pending, fanout, artifact, size_class, pass)
+        })
+        .await?;
         Ok(self.collect_effects(vec![]))
     }
 
@@ -3450,12 +3442,8 @@ impl AccountDeviceSession {
         &mut self,
         pending: PendingStateRef,
     ) -> SessionResult<SessionEffects> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .publish_failed_ratchet_tree_upload_refused(pending);
-        self.refresh_welcome_holds();
-        result?;
+        self.run_engine_paused(|engine| engine.publish_failed_ratchet_tree_upload_refused(pending))
+            .await?;
         Ok(self.collect_effects(vec![]))
     }
     /// The queued intent the drain prepared `pending` from, for its frozen
@@ -3498,12 +3486,11 @@ impl AccountDeviceSession {
         pending: PendingStateRef,
         ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
     ) -> SessionResult<SendResult> {
-        let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .restage_drained_queued_intent(pending, ratchet_tree_mode);
-        self.refresh_welcome_holds();
-        Ok(result?)
+        Ok(self
+            .run_engine_paused(|engine| {
+                engine.restage_drained_queued_intent(pending, ratchet_tree_mode)
+            })
+            .await?)
     }
 
     /// Bounded local policy recovery, driven by account maintenance.
