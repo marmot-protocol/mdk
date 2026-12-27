@@ -1,0 +1,5 @@
+### Fixed
+
+- Kept healthy idle write-only publish relays warm for 10 minutes (`SDK_PUBLISH_RELAY_IDLE_WAIT`, up from 60 seconds) and preserved slower already-`Connected` relays across quorum cancellation on the isolated anonymous publish pools instead of discarding and cold-dialing them on sparse mobile sends (`#2267`).
+- Raised the publish relay cold-dial connect budget (`SDK_RELAY_CONNECT_WAIT`) from 5 seconds to 10 seconds and aligned the overall single-event publish deadline (`SDK_RELAY_PUBLISH_OVERALL_WAIT`) to 25 seconds so mobile cold dials do not time out prematurely while keeping all retry attempts inside the outer ceiling (`#2267`).
+- Fixed publish-during-connect and post-connect/pre-send disconnect races by waking sleeping `Disconnected` relays before dialing, retrying with remaining connect budget when joining an earlier expiring attempt, verifying `Connected` status before sending so pre-send drops reconnect cleanly or report `pre_send` `RetryableUnavailable` instead of `PossiblyExposed`, and adding privacy-safe connect-phase tracing (`#2267`).

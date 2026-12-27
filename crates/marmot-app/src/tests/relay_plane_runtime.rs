@@ -722,7 +722,9 @@ async fn late_activation_liveness() {
     assert!(before.last_attempt_unix.is_some());
 
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
+    // Advance past `SDK_PUBLISH_RELAY_IDLE_WAIT` (600s) so the idle write-only
+    // relay is reaped and liveness falls back to Offline.
+    tokio::time::advance(Duration::from_secs(601)).await;
     for _ in 0..1000 {
         if sdk
             .client()

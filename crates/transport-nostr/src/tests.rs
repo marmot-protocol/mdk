@@ -6742,6 +6742,85 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
     plane.shutdown().await;
 }
 
+/// mdk#2267: quorum cancellation on the anonymous publish pool must keep an
+/// already-`Connected` slower relay warm (instead of discarding it through
+/// `ScopedPublishRelayLease::drop`) while still reporting unknown
+/// acknowledgement evidence and keeping the anonymous pool isolated from the
+/// authenticated receive pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anonymous_publish_quorum_keeps_slower_connected_relay_warm_and_isolated() {
+    use nostr_sdk::local_relay::LocalRelay;
+
+    let gate = PublicAckGate::new();
+    let held = LocalRelay::builder().write_policy(gate.clone()).build();
+    let open = LocalRelay::builder().build();
+    held.run().await.unwrap();
+    open.run().await.unwrap();
+    let endpoints = vec![
+        TransportEndpoint(held.url().await.to_string()),
+        TransportEndpoint(open.url().await.to_string()),
+    ];
+    let plane = loopback_plane();
+    let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
+    let adapter = plane.account_adapter(account_id, Arc::new(RecordingRelayClient::default()));
+    let anonymous_client = adapter
+        .anonymous_publish_client
+        .as_ref()
+        .expect("SDK plane owns anonymous publish pool");
+
+    // Pre-warm the slower relay so both relays are Connected when the race begins.
+    let warmup = EventBuilder::new(Kind::TextNote, "warmup")
+        .finalize(&Keys::generate())
+        .unwrap();
+    let warmup_event = NostrTransportEvent::from_nostr_event(&warmup).unwrap();
+    gate.release.add_permits(1);
+    adapter
+        .publish_signed_event(std::slice::from_ref(&endpoints[0]), &warmup_event, 1)
+        .await
+        .expect("warmup publish to slower relay must succeed");
+    assert_eq!(anonymous_client.relay_health().await.connected, 1);
+
+    let signed = EventBuilder::new(Kind::TextNote, "quorum keeps warm")
+        .finalize(&Keys::generate())
+        .unwrap();
+    let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
+    let outcome = timeout(
+        Duration::from_secs(4),
+        adapter.publish_signed_event(&endpoints, &event, 1),
+    )
+    .await
+    .expect("met quorum must not wait for the held relay")
+    .unwrap();
+    gate.release.add_permits(1);
+
+    assert_eq!(outcome.accepted.len(), 1);
+    assert_eq!(outcome.accepted[0].endpoint, endpoints[1]);
+    assert_eq!(outcome.failed.len(), 1, "{:?}", outcome.failed);
+    assert_eq!(outcome.failed[0].endpoint, endpoints[0]);
+    assert_eq!(
+        outcome.failed[0].kind,
+        TransportEndpointFailureKind::PossiblyExposed
+    );
+
+    // Both publish relays remain warm on the anonymous pool and never enter
+    // the receive pool.
+    assert_eq!(anonymous_client.relay_health().await.connected, 2);
+    assert_eq!(
+        plane
+            .inner
+            .transport
+            .sdk_relay_client
+            .as_ref()
+            .unwrap()
+            .relay_health()
+            .await
+            .total_relays,
+        0,
+        "anonymous publish relays must never touch the authenticated receive pool"
+    );
+    plane.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
     clippy::disallowed_methods,

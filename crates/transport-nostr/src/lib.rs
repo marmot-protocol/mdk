@@ -15,7 +15,7 @@ use cgka_traits::{
     TransportGroupSubscription, TransportGroupSync, TransportMessage, TransportPublishFailure,
     TransportPublishReport, TransportPublishRequest, TransportReadBack,
 };
-use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, Stream, StreamExt};
 use nostr_sdk::prelude::{
     Client as NostrSdkClient, ClientNotification, Event as NostrEvent, Filter, Kind, PublicKey,
     RelayMessage, RelayUrl, SingleLetterTag, SubscriptionId, Timestamp as NostrTimestamp,
@@ -127,7 +127,9 @@ const RELAY_NOTIFICATION_RESTART_HEALTHY_RUNTIME: Duration = Duration::from_secs
 /// consumer this queue replaced.
 const RELAY_NOTIFICATION_EVENT_QUEUE_CAPACITY: usize = 4096;
 
-const ACCOUNT_PUBLISH_WAIT: Duration = Duration::from_secs(20);
+/// Matches `transport_nostr_adapter`'s `SDK_RELAY_PUBLISH_OVERALL_WAIT` (`25s`).
+#[cfg(test)]
+const ACCOUNT_PUBLISH_WAIT: Duration = Duration::from_secs(25);
 
 /// The process-wide relay plane every account shares.
 ///
@@ -4182,7 +4184,6 @@ impl MarmotRelayPlaneAccountAdapter {
                 "ephemeral transport event must arrive pre-signed".to_owned(),
             ));
         }
-        let deadline = tokio::time::Instant::now() + ACCOUNT_PUBLISH_WAIT;
         let required_acks = required_acks.max(1);
         let unknown = |endpoint: &TransportEndpoint| TransportEndpointFailure {
             pre_send: false,
@@ -4193,85 +4194,62 @@ impl MarmotRelayPlaneAccountAdapter {
             kind: TransportEndpointFailureKind::PossiblyExposed,
             rejection_category: None,
         };
-        let mut outcome = NostrPublishOutcome::default();
         let mut unique_endpoints = Vec::with_capacity(endpoints.len());
-        let mut pending = HashSet::new();
-        let mut publishes = FuturesUnordered::new();
+        let mut seen = HashSet::new();
         for endpoint in endpoints {
-            if !pending.insert(endpoint) {
-                continue;
-            }
-            unique_endpoints.push(endpoint.clone());
-            // Race each endpoint independently so a slow or auth-requiring
-            // relay cannot stall quorum from healthy public relays, and keep
-            // `auth-required:` as a typed refusal rather than authenticating
-            // with the account key.
-            publishes.push(async move {
-                let result = publisher
-                    .publish_event(std::slice::from_ref(endpoint), event, 1)
-                    .await;
-                (endpoint, result)
-            });
-        }
-        let mut timed_out = false;
-        while !publishes.is_empty() {
-            match timeout_at(deadline, publishes.next()).await {
-                Ok(Some((endpoint, result))) => {
-                    pending.remove(endpoint);
-                    match result {
-                        Ok(receipt) => {
-                            outcome.message_id = receipt.message_id.or(outcome.message_id);
-                            outcome.accepted.extend(receipt.accepted);
-                            outcome.failed.extend(receipt.failed);
-                        }
-                        Err(error) => {
-                            outcome.message_id =
-                                error.publish_message_id().cloned().or(outcome.message_id);
-                            if error.publish_endpoint_failures().is_empty() {
-                                return Err(error);
-                            }
-                            outcome
-                                .failed
-                                .extend(error.publish_endpoint_failures().iter().cloned());
-                        }
-                    }
-                    if outcome.accepted.len() >= required_acks {
-                        // Quorum cancels unfinished publications; retain unknown
-                        // acknowledgement evidence for exact-event retry (mdk#2255).
-                        publishes.clear();
-                        outcome.failed.extend(pending.drain().map(unknown));
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    timed_out = true;
-                    publishes.clear();
-                    outcome.failed.extend(pending.drain().map(unknown));
-                    break;
-                }
+            if seen.insert(endpoint) {
+                unique_endpoints.push(endpoint.clone());
             }
         }
-        if outcome.accepted.len() >= required_acks {
-            return Ok(outcome);
-        }
-        let mut failure = TransportPublishFailure::with_endpoint_failures(
-            format!(
-                "insufficient publish acknowledgements: accepted {} of required {}",
-                outcome.accepted.len(),
-                required_acks
-            ),
-            outcome.failed,
-        );
-        if !timed_out && outcome.accepted.is_empty() {
-            failure.event_size_class = cgka_traits::EventSizeClass::from_rejected_targets(
-                &unique_endpoints,
-                &failure.endpoint_failures,
+        if unique_endpoints.is_empty() {
+            let mut failure = TransportPublishFailure::with_endpoint_failures(
+                format!(
+                    "insufficient publish acknowledgements: accepted 0 of required {required_acks}"
+                ),
+                Vec::new(),
             );
+            failure.message_id = hex::decode(&event.id).ok().map(MessageId::new);
+            return Err(TransportAdapterError::PublishEndpoints(failure));
         }
-        failure.message_id = outcome
-            .message_id
-            .or_else(|| hex::decode(&event.id).ok().map(cgka_traits::MessageId::new));
-        Err(TransportAdapterError::PublishEndpoints(failure))
+        // Delegate the multi-endpoint fan-out directly to the anonymous SDK
+        // publish pool instead of dropping per-endpoint futures on quorum:
+        // `publish_prepared_event` enforces `SDK_RELAY_PUBLISH_OVERALL_WAIT`
+        // across all targets and keeps slower `Connected` sockets warm instead
+        // of discarding them through `ScopedPublishRelayLease::drop`.
+        let mut outcome = publisher
+            .publish_event(&unique_endpoints, event, required_acks)
+            .await?;
+        // Quorum cancels unfinished publications; retain unknown
+        // acknowledgement evidence for exact-event retry (mdk#2255).
+        let mut settled_urls = HashSet::new();
+        for endpoint in outcome
+            .accepted
+            .iter()
+            .map(|receipt| &receipt.endpoint)
+            .chain(outcome.failed.iter().map(|failure| &failure.endpoint))
+        {
+            if let Ok(url) = RelayUrl::parse(endpoint.as_str()) {
+                settled_urls.insert(url);
+            }
+        }
+        for endpoint in &unique_endpoints {
+            if let Ok(url) = RelayUrl::parse(endpoint.as_str()) {
+                if settled_urls.insert(url) {
+                    outcome.failed.push(unknown(endpoint));
+                }
+            } else if !outcome
+                .accepted
+                .iter()
+                .any(|receipt| receipt.endpoint == *endpoint)
+                && !outcome
+                    .failed
+                    .iter()
+                    .any(|failure| failure.endpoint == *endpoint)
+            {
+                outcome.failed.push(unknown(endpoint));
+            }
+        }
+        Ok(outcome)
     }
 
     /// Explicit catch-up must reissue even settled, matching subscriptions.
