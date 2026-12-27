@@ -5255,6 +5255,11 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
          INSERT INTO private_key_packages_received VALUES ('taken','old-slot',1,999,x'',1,2);
          INSERT INTO cgka_private_key_packages VALUES (x'ff',1,x'01');
          INSERT INTO private_key_package_requests VALUES ('old-slot',1,1);
+         INSERT INTO device_heartbeat_sent VALUES (1,'cc',1);
+         INSERT INTO sibling_welcomes_received VALUES ('welcome',x'01',1,1,'bb');
+         INSERT INTO held_ratchet_tree_welcomes VALUES
+           ('sibling','sibling','sender','sha',64,1,1,1,0,'{}',0),
+           ('external','external','sender','sha',64,1,1,1,0,'{}',0);
          CREATE TRIGGER fail_repair_forget BEFORE DELETE ON cgka_groups
          WHEN OLD.id = x'cc' BEGIN SELECT RAISE(ABORT, 'repair forget failed'); END;",
     );
@@ -5310,6 +5315,9 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
         ("private_key_packages_received", 1),
         ("private_key_package_requests", 0),
         ("cgka_private_key_packages", 1),
+        ("device_heartbeat_sent", 0),
+        ("sibling_welcomes_received", 0),
+        ("held_ratchet_tree_welcomes", 1),
     ] {
         assert_eq!(
             conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row

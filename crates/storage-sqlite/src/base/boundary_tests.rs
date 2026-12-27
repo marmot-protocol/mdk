@@ -789,13 +789,14 @@ fn source_crossings() -> BTreeSet<String> {
     found
 }
 
-struct FreshSchema {
-    tables: BTreeSet<String>,
-    foreign_keys: Vec<(String, String)>,
+pub(crate) struct FreshSchema {
+    pub(crate) tables: BTreeSet<String>,
+    /// Each child and its parent.
+    pub(crate) foreign_keys: Vec<(String, String)>,
     triggers: Vec<(String, String, String)>,
 }
 
-fn fresh_schema() -> FreshSchema {
+pub(crate) fn fresh_schema() -> FreshSchema {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let conn = storage.lock().unwrap();
     let tables: BTreeSet<String> = conn

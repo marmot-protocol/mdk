@@ -1,6 +1,7 @@
 //! The owning side and class of every table in the account database. A new
 //! table needs an entry here; `boundary_tests` fails until the registry
-//! matches a freshly migrated database.
+//! matches a freshly migrated database. One that holds a group's rows also
+//! needs an entry in [`GROUP_DELETES`].
 
 /// Which side of the crate a table, file or method belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -330,3 +331,126 @@ pub(crate) fn owner(table: &str) -> Option<Side> {
         .find(|(name, ..)| *name == table)
         .map(|(_, side, _)| *side)
 }
+
+/// When a group's rows leave a table: a chat can be deleted
+/// (`delete_local_group_data`), and a group forgotten (`forget_group_local_data`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupDelete {
+    /// With the chat, so with every delete and every forget.
+    WithChat,
+    /// With the engine's copy of the group: when the chat of a group that has
+    /// ended is deleted, and with every forget. Otherwise the delete of a chat
+    /// leaves the group joined.
+    WithGroup,
+    /// Only when the group is forgotten.
+    OnForget,
+    /// With neither, for this reason.
+    Never(&'static str),
+}
+
+/// When each table that holds a group's rows loses them. A table that refers to a
+/// listed one by foreign key follows it and needs no entry.
+///
+/// Forgetting the active trusted device group also restarts the account's device
+/// sync: `cross::wipe::retire_device_sync_preparations` then empties tables of that
+/// sync for every group, whatever they say here.
+///
+/// `cross::group_delete_tests` fails for a table without an answer and for an
+/// answer that `cross::wipe` does not give. It knows the tables by their foreign
+/// keys and by the names of their columns, so add one that names a group in
+/// another way by hand.
+#[rustfmt::skip]
+pub(crate) const GROUP_DELETES: &[(&str, GroupDelete)] = &[
+    ("account_groups", GroupDelete::WithChat),
+    ("agent_item_expired_targets", GroupDelete::WithChat),
+    ("app_events", GroupDelete::WithChat),
+    ("app_group_reinit_continuity", GroupDelete::WithChat),
+    ("attachment_history", GroupDelete::WithChat),
+    ("attachment_history_versions", GroupDelete::WithChat),
+    ("blocked_notification_suppressions", GroupDelete::WithChat),
+    ("blocked_pending_invites", GroupDelete::WithChat),
+    ("content_expired_targets", GroupDelete::WithChat),
+    ("content_pruned_controls", GroupDelete::WithChat),
+    ("encrypted_media_epoch_secrets", GroupDelete::WithChat),
+    ("group_leaf_pq_keys", GroupDelete::WithChat),
+    ("group_pq_key_scans", GroupDelete::WithChat),
+    ("group_push_token_tombstones", GroupDelete::WithChat),
+    ("group_push_token_tombstones_v2", GroupDelete::WithChat),
+    ("group_push_tokens", GroupDelete::WithChat),
+    ("group_push_tokens_v2", GroupDelete::WithChat),
+    ("message_timeline", GroupDelete::WithChat),
+    ("peer_pq_key_alerts", GroupDelete::WithChat),
+    ("pending_application_events", GroupDelete::WithChat),
+    // These name no group: triggers delete what the last chat used.
+    ("attachment_chunk_bodies", GroupDelete::WithChat),
+    ("avatar_assets", GroupDelete::WithChat),
+    ("media_files", GroupDelete::WithChat),
+
+    ("account_delivery_loss_evidence_routes", GroupDelete::WithGroup),
+    ("account_recovery_copies", GroupDelete::WithGroup),
+    ("account_recovery_copy_routes", GroupDelete::WithGroup),
+    ("account_recovery_copy_units", GroupDelete::WithGroup),
+    ("account_recovery_coverage", GroupDelete::WithGroup),
+    ("account_recovery_coverage_goals", GroupDelete::WithGroup),
+    ("account_recovery_coverage_released", GroupDelete::WithGroup),
+    ("account_recovery_coverage_remainders", GroupDelete::WithGroup),
+    ("account_recovery_coverage_uncovers", GroupDelete::WithGroup),
+    ("account_recovery_epoch_gaps", GroupDelete::WithGroup),
+    ("account_recovery_route_budget", GroupDelete::WithGroup),
+    ("account_recovery_route_pacing", GroupDelete::WithGroup),
+    ("account_recovery_staged", GroupDelete::WithGroup),
+    ("account_recovery_unit_fences", GroupDelete::WithGroup),
+    ("account_recovery_unit_spans", GroupDelete::WithGroup),
+    ("account_recovery_units", GroupDelete::WithGroup),
+    ("app_invite_plans", GroupDelete::WithGroup),
+    ("cgka_groups", GroupDelete::WithGroup),
+    ("cgka_ratchet_tree_invite_custody", GroupDelete::WithGroup),
+    // Written by the delete of a chat whose group stays joined.
+    ("local_group_deletion_frontiers", GroupDelete::WithGroup),
+    ("sibling_welcome_resends", GroupDelete::WithGroup),
+    ("transport_reconciliation_items", GroupDelete::WithGroup),
+    ("transport_reconciliation_route_state", GroupDelete::WithGroup),
+    ("transport_reconciliation_scheduler", GroupDelete::WithGroup),
+
+    ("app_group_reinit_detached", GroupDelete::OnForget),
+    ("app_pending_welcome_delivery", GroupDelete::OnForget),
+    ("app_prepared_group_image_upload", GroupDelete::OnForget),
+    // Goes for every group at once.
+    ("attachment_body_removals", GroupDelete::OnForget),
+    ("cgka_disband_tombstones", GroupDelete::OnForget),
+    // The edge to the group's successor. The one from its predecessor stays.
+    ("cgka_group_reinit_lineage", GroupDelete::OnForget),
+    // The offers to re-initialize the group; their records name it.
+    ("cgka_private_key_packages", GroupDelete::OnForget),
+    ("cgka_welcomes", GroupDelete::OnForget),
+    ("device_group_joins", GroupDelete::OnForget),
+    ("device_group_messages", GroupDelete::OnForget),
+    ("device_groups", GroupDelete::OnForget),
+    ("device_links", GroupDelete::OnForget),
+    ("device_removals", GroupDelete::OnForget),
+    ("history_deliveries_owed", GroupDelete::OnForget),
+    ("history_deliveries_parked", GroupDelete::OnForget),
+    ("history_delivery_sends", GroupDelete::OnForget),
+    ("invitation_decisions", GroupDelete::OnForget),
+    ("openmls_values", GroupDelete::OnForget),
+    ("pending_application_authority", GroupDelete::OnForget),
+    ("pending_push_registration_removals", GroupDelete::OnForget),
+    ("small_state_items", GroupDelete::OnForget),
+
+    ("account_compromise_warning_baseline", GroupDelete::Never("the account has one, and the next baseline replaces it")),
+    ("account_delivery_spill", GroupDelete::Never("a delivery that nobody has read yet, for any group")),
+    ("backup_restore_catalog_chats", GroupDelete::Never("what a backup holds, whether this device has the chat or not")),
+    ("cgka_device_group_welcome_expectations", GroupDelete::Never("a device group that is still to be joined")),
+    ("cgka_outbound_ratchet_tree_blobs", GroupDelete::Never("condemned, until the copy on the server is deleted")),
+    ("chat_presentation_checkpoint", GroupDelete::Never("the account has one scan position")),
+    ("device_group_moves", GroupDelete::Never("the account's record of its moves between device groups")),
+    ("device_heartbeat_sent", GroupDelete::Never("the account has one, and the next heartbeat replaces it")),
+    ("encrypted_media_epoch_secret_retirement_watermarks", GroupDelete::Never("keeps deleted media keys from being derived again")),
+    ("held_ratchet_tree_welcomes", GroupDelete::Never("a Welcome that waits for its ratchet tree, so its group is unverified")),
+    ("link_chat_report_pages", GroupDelete::Never("expires by itself")),
+    ("link_chat_reports", GroupDelete::Never("expires by itself")),
+    ("locally_forgotten_groups", GroupDelete::Never("the mark that a forget leaves")),
+    ("outgoing_attachment_recovery_cursor", GroupDelete::Never("the account has one scan position")),
+    ("secure_delete_checkpoint_intents", GroupDelete::Never("a delete's own note, until its pages are overwritten")),
+    ("sibling_welcomes_received", GroupDelete::Never("a Welcome that waits for this copy of the chat to go")),
+];
