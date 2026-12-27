@@ -2172,7 +2172,12 @@ pub(super) fn begin_catch_up_unit(
         };
         if !plan.best_effort {
             let planned: Option<RecoveryRelayCaps> = plan.caps.map(recovery_caps);
-            app.begin_recovery_unit_attempt(&plan.key.route, &plan.key.relay, planned, now)?;
+            app.begin_recovery_unit_attempt_foreground(
+                &plan.key.route,
+                &plan.key.relay,
+                planned,
+                now,
+            )?;
         }
         Ok::<_, cgka_traits::storage::StorageError>(Some(plan))
     })?;

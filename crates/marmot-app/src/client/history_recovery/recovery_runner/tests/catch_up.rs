@@ -480,8 +480,12 @@ async fn catch_up_group_preserves_unrelated_background_windows_and_skips_broken_
     let stopped = owner
         .serve_request(
             Request::CatchUpGroup {
-                group_id: target_group.clone(),
-                start_epoch: 1,
+                request: CatchUpRequest {
+                    group_id: target_group.clone(),
+                    start_epoch: 1,
+                    reopen_gap: true,
+                    exhausted_units: BTreeSet::new(),
+                },
                 bound: PassBound::within(Duration::from_secs(5)),
                 reply: reply_tx,
             },
@@ -1034,4 +1038,268 @@ async fn catch_up_group_refreshes_in_progress_visit_covered_through_original_vis
         .unwrap();
     assert_eq!(gap_after.visits, 1);
     assert_eq!(gap_after.visit_until_seconds, visit_until);
+}
+
+/// Regression for #2283: foreground `catch_up_group` attempts must NOT charge
+/// `account_recovery_budget` and trip the shared account hourly breaker to
+/// pause unrelated groups.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_does_not_trip_shared_account_hourly_breaker() {
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let mut policy = test_policy();
+    policy.unit.max_attempts_per_hour = 1;
+    account.goal(&route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    assert!(
+        account
+            .app
+            .recovery_account_paused_until(&policy.unit, now)
+            .unwrap()
+            .is_none()
+    );
+
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let mut owned = epoch_route(&route, &[RELAY], 0x0a);
+    owned.local_epoch = Some(1);
+    let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+    let (mut owner, _) = runner(&host, policy);
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(matches!(end, CatchUpEnd::StillBehind));
+    assert!(relay.requests() >= 1);
+    assert!(
+        account
+            .app
+            .recovery_account_paused_until(&policy.unit, now)
+            .unwrap()
+            .is_none(),
+        "foreground catch_up_group must not trip the shared account hourly breaker"
+    );
+}
+
+/// Regression for #2283: when a group route has a healthy relay AND a broken
+/// unarmed sibling relay on the SAME route, `catch_up_group`'s scoped coverage
+/// uncover for the healthy relay must NOT arm a probe on the broken sibling.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_does_not_arm_unselected_broken_sibling_on_same_route() {
+    const BROKEN_RELAY: &str = "wss://broken-sibling.example";
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let policy = test_policy();
+    account.goal(&route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    // Mark BROKEN_RELAY as Broken(Refused) with a parked span overlapping the
+    // uncovered window and probe == false.
+    account
+        .app
+        .begin_recovery_unit_attempt(&route, BROKEN_RELAY, None, now - 30)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &route,
+            BROKEN_RELAY,
+            Outcome::Refused,
+            &policy.unit,
+            now - 30,
+        )
+        .unwrap();
+    let broken_before = account.unit(&route, BROKEN_RELAY);
+    assert!(matches!(broken_before.state, RecoveryUnitState::Broken(_)));
+    assert!(!broken_before.probe);
+
+    let healthy_relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let broken_relay = ModelRelay::new(BROKEN_RELAY, caps(500, false)).build();
+    let mut owned = epoch_route(&route, &[RELAY, BROKEN_RELAY], 0x0a);
+    owned.local_epoch = Some(1);
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![owned],
+        &[&healthy_relay, &broken_relay],
+    );
+    let (mut owner, _) = runner(&host, policy);
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(matches!(end, CatchUpEnd::StillBehind));
+    assert!(healthy_relay.requests() >= 1);
+    assert_eq!(
+        broken_relay.requests(),
+        0,
+        "broken unarmed sibling must not be fetched during catch-up"
+    );
+    let broken_after = account.unit(&route, BROKEN_RELAY);
+    assert_eq!(broken_after.state, broken_before.state);
+    assert!(
+        !broken_after.probe,
+        "uncovering the healthy relay on the same route must not arm a probe on the broken sibling"
+    );
+}
+
+/// Regression for #2283: a target-only admission ingest failure during
+/// `catch_up_group` must hold only the target group and must NOT set the
+/// shared account-wide `admission.paused_until` pause.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_admission_ingest_failure_holds_only_target_group_without_account_pause() {
+    struct FailingIngestHost {
+        inner: Arc<TestHost>,
+    }
+
+    #[async_trait]
+    impl RunnerHost for FailingIngestHost {
+        async fn turn<T, F>(&self, turn: F) -> Option<T>
+        where
+            F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            self.inner.turn(turn).await
+        }
+
+        async fn scoped_turn<T, F>(
+            &self,
+            routes: BTreeSet<TransportReconciliationRoute>,
+            turn: F,
+        ) -> Option<T>
+        where
+            F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            self.inner.scoped_turn(routes, turn).await
+        }
+
+        async fn debt_turn<T, F>(
+            &self,
+            paused: Option<tokio::sync::watch::Receiver<bool>>,
+            turn: F,
+        ) -> Option<StorageResult<T>>
+        where
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
+            T: Send + 'static,
+        {
+            self.inner.debt_turn(paused, turn).await
+        }
+
+        async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+        where
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
+            T: Send + 'static,
+        {
+            self.inner.begin_turn(turn).await
+        }
+
+        async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
+            self.inner.relay_caps(relay).await
+        }
+
+        fn sweep_relay(
+            &self,
+            relay: &str,
+            caps: Option<RelayCaps>,
+            request_timeout: Duration,
+        ) -> Option<Box<dyn SweepRelay>> {
+            self.inner.sweep_relay(relay, caps, request_timeout)
+        }
+
+        fn compare_relay(
+            &self,
+            relay: &str,
+            caps: RelayCaps,
+            request_timeout: Duration,
+        ) -> Option<Box<dyn CompareRelay>> {
+            self.inner.compare_relay(relay, caps, request_timeout)
+        }
+
+        async fn deliveries(&self, relay: &str, event: Event) -> Option<Vec<TransportDelivery>> {
+            self.inner.deliveries(relay, event).await
+        }
+
+        async fn admit_staged(
+            &self,
+            deliveries: Vec<TransportDelivery>,
+        ) -> Option<Vec<Result<Admitted, &'static str>>> {
+            Some(vec![Err("target_ingest_failed"); deliveries.len()])
+        }
+
+        fn now_seconds(&self) -> u64 {
+            self.inner.now_seconds()
+        }
+
+        fn surveyed(&self, catching_up: Arc<BTreeSet<TransportReconciliationRoute>>) {
+            self.inner.surveyed(catching_up);
+        }
+    }
+
+    let (account, clock, now) = timed_account();
+    let target_group = vec![0x0au8];
+    let target_route = group(0x0a);
+    let other_route = group(0x0b);
+    let policy = test_policy();
+    account.goal(&target_route, now - 300);
+    account.goal(&other_route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let event = every([0x0a; 32], now - 20, now - 19, 1).pop().unwrap();
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![event])
+        .build();
+    let mut owned_target = epoch_route(&target_route, &[RELAY], 0x0a);
+    owned_target.local_epoch = Some(1);
+    let mut owned_other = epoch_route(&other_route, &[RELAY], 0x0b);
+    owned_other.local_epoch = Some(1);
+    let inner = TestHost::new(
+        &account,
+        &clock,
+        vec![owned_target.clone(), owned_other.clone()],
+        &[&relay],
+    );
+    let host = Arc::new(FailingIngestHost { inner });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(matches!(end, CatchUpEnd::StillBehind));
+    // Verify via ordinary background admission that the account-wide pause was
+    // NOT tripped, `target_route` is held, and `other_route` remains unheld.
+    let Ok(drained) = owner.admit(None).await else {
+        panic!("background admit must run");
+    };
+    assert!(
+        drained.stalled.holds(&owned_target),
+        "target group must be held after its staged ingest failure"
+    );
+    assert!(
+        !drained.stalled.holds(&owned_other),
+        "unrelated group must not be paused by target-only catch-up admission failure"
+    );
 }

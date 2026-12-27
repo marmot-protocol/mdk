@@ -794,6 +794,10 @@ pub(crate) enum CatchUpEnd {
     /// The group's local epoch advanced past the stalled epoch or its
     /// epoch-gap catch-up hold cleared.
     CaughtUp,
+    /// Staged events for `group_id` were admitted and may have entered a
+    /// collecting/ready convergence pass; settle them before fetching another
+    /// relay (preserving `exhausted_units` across continuation passes).
+    NeedsSettle(BTreeSet<UnitKey>),
     /// Actionable work on the group's routes ran out without clearing the gap.
     StillBehind,
     /// The caller's time budget expired before the group caught up.
@@ -802,8 +806,16 @@ pub(crate) enum CatchUpEnd {
     Cancelled,
     /// The runner was shut down, or its worker is gone.
     Stopped,
-    /// A storage turn failed during preparation or survey.
+    /// A storage turn failed during preparation, survey, or admission.
     Failed(cgka_traits::storage::StorageError),
+}
+
+/// Inputs for one targeted single-group catch-up pass on the recovery runner.
+pub(crate) struct CatchUpRequest {
+    pub(crate) group_id: Vec<u8>,
+    pub(crate) start_epoch: u64,
+    pub(crate) reopen_gap: bool,
+    pub(crate) exhausted_units: BTreeSet<UnitKey>,
 }
 
 /// One explicit request a spawned runner owes a caller, served between its
@@ -819,8 +831,7 @@ enum Request {
         reply: oneshot::Sender<RepairEnd>,
     },
     CatchUpGroup {
-        group_id: Vec<u8>,
-        start_epoch: u64,
+        request: CatchUpRequest,
         bound: PassBound,
         reply: oneshot::Sender<CatchUpEnd>,
     },
@@ -964,17 +975,34 @@ impl RecoveryRunnerHandle {
     /// active background relay lanes are preemptively cancelled and drained
     /// before catch-up begins. `None` once the runner has stopped. Never await
     /// this on the account worker: catch-up runs worker turns.
+    #[cfg(test)]
     pub(crate) async fn catch_up_group(
         &self,
         group_id: Vec<u8>,
         start_epoch: u64,
         bound: PassBound,
     ) -> Option<CatchUpEnd> {
+        self.catch_up_group_pass(
+            CatchUpRequest {
+                group_id,
+                start_epoch,
+                reopen_gap: true,
+                exhausted_units: BTreeSet::new(),
+            },
+            bound,
+        )
+        .await
+    }
+
+    pub(crate) async fn catch_up_group_pass(
+        &self,
+        request: CatchUpRequest,
+        bound: PassBound,
+    ) -> Option<CatchUpEnd> {
         let (reply, end) = oneshot::channel();
         self.passes
             .send(Request::CatchUpGroup {
-                group_id,
-                start_epoch,
+                request,
                 bound,
                 reply,
             })
@@ -3048,7 +3076,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         *lane_cancel = self.cancel.child_token();
         *quiet_lane_cancel = lane_cancel.child_token();
         let scoped_group = match &request {
-            Request::CatchUpGroup { group_id, .. } => Some(group_id.clone()),
+            Request::CatchUpGroup { request, .. } => Some(request.group_id.clone()),
             _ => None,
         };
         self.serve(request).await;
@@ -3664,12 +3692,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 let _ = reply.send(self.repair(&bound).await);
             }
             Request::CatchUpGroup {
-                group_id,
-                start_epoch,
+                request,
                 bound,
                 reply,
             } => {
-                let _ = reply.send(self.catch_up_group(&group_id, start_epoch, &bound).await);
+                let _ = reply.send(self.catch_up_group_pass(request, &bound).await);
             }
         }
     }

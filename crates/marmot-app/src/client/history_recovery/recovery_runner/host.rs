@@ -1245,17 +1245,15 @@ impl AppClient {
     pub(crate) async fn catch_up_group_through_recovery_runner(
         &mut self,
         spawned: Option<&mut SpawnedRunner>,
-        group_id: Vec<u8>,
-        start_epoch: u64,
+        request: super::CatchUpRequest,
         bound: PassBound,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> CatchUpEnd {
         match spawned {
             Some(spawned) => {
                 let handle = spawned.handle.clone();
-                let request = bound.clone();
-                let catch_up =
-                    async move { handle.catch_up_group(group_id, start_epoch, request).await };
+                let pass_bound = bound.clone();
+                let catch_up = async move { handle.catch_up_group_pass(request, pass_bound).await };
                 serve_catch_up(self, catch_up, &mut spawned.turns, &bound, cancelled)
                     .await
                     .end
@@ -1267,9 +1265,8 @@ impl AppClient {
                 };
                 let served = {
                     let InPlaceRunner { runner, turns, .. } = &mut seat;
-                    let catch_up = Box::pin(async {
-                        Some(runner.catch_up_group(&group_id, start_epoch, &bound).await)
-                    });
+                    let catch_up =
+                        Box::pin(async { Some(runner.catch_up_group_pass(request, &bound).await) });
                     serve_catch_up(self, catch_up, turns, &bound, cancelled).await
                 };
                 if served.answered {

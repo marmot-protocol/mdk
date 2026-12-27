@@ -246,6 +246,14 @@ impl Group {
             .min()
     }
 
+    fn frontier_excluding(&self, skipped: &BTreeSet<UnitKey>) -> Option<u64> {
+        self.members
+            .iter()
+            .filter(|member| member.on_frontier && !skipped.contains(&member.key))
+            .filter_map(|member| member.position)
+            .min()
+    }
+
     fn release_before(&self) -> Option<u64> {
         self.members
             .iter()
@@ -924,8 +932,14 @@ impl<'t> Admission<'t> {
     }
 
     /// Whether `group_id` has any staged events ready for admission below its
-    /// current frontier, using keyed reads scoped only to `group_id`.
-    pub(super) fn has_releasable_for_group(&mut self, group_id: &[u8]) -> StorageResult<bool> {
+    /// current frontier (excluding relays in `skip_frontier` that already
+    /// failed or timed out during this catch-up call), using keyed reads scoped
+    /// only to `group_id`.
+    pub(super) fn has_releasable_for_group(
+        &mut self,
+        group_id: &[u8],
+        skip_frontier: &BTreeSet<UnitKey>,
+    ) -> StorageResult<bool> {
         let key = GroupKey::Group(group_id.to_vec());
         if !self.groups.contains_key(&key) {
             return Ok(false);
@@ -944,19 +958,23 @@ impl<'t> Admission<'t> {
             self.read_groups_inner(&keys, true, local_fences.as_ref())?;
         }
         let group = self.group(&key)?;
-        let before = group.frontier().unwrap_or(NO_FRONTIER);
+        let before = group
+            .frontier_excluding(skip_frontier)
+            .unwrap_or(NO_FRONTIER);
         let routes = group.routes.clone();
         let read = self.turn.app.staged_recovery_events(&routes, before, 1)?;
         Ok(!read.events.is_empty() || !read.undecodable.is_empty())
     }
 
-    /// Up to `per_turn` staged events below `group_id`'s admission frontier,
-    /// oldest first, discarding undecodable rows for `group_id` only.
+    /// Up to `per_turn` staged events below `group_id`'s admission frontier
+    /// (excluding relays in `skip_frontier`), oldest first, discarding
+    /// undecodable rows for `group_id` only.
     fn releasable_for_group(
         &mut self,
         group_id: &[u8],
         per_turn: usize,
         staged: &BTreeSet<TransportReconciliationRoute>,
+        skip_frontier: &BTreeSet<UnitKey>,
     ) -> StorageResult<Batch> {
         let key = GroupKey::Group(group_id.to_vec());
         let has_staged = self
@@ -975,7 +993,9 @@ impl<'t> Admission<'t> {
             self.read_groups_inner(&keys, true, local_fences.as_ref())?;
         }
         let group = self.group(&key)?;
-        let before = group.frontier().unwrap_or(NO_FRONTIER);
+        let before = group
+            .frontier_excluding(skip_frontier)
+            .unwrap_or(NO_FRONTIER);
         let routes = group.routes.clone();
         let read = self
             .turn
@@ -2173,12 +2193,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             // In order; an event the engine kept no trace of, or a failure,
             // ends the turn, so nothing newer of its group goes ahead of it.
             // One it refused for resources does not: it is let go of.
-            let settled = match self
-                .settle_admitted_batch(batch, "admit", "admission_settle")
-                .await?
-            {
+            let settled = match self.settle_admitted_batch(batch, "admit").await? {
                 Ok(settled) => settled,
-                Err(drained) => return Ok(drained),
+                Err(error) => {
+                    let kind = AppError::from(error).privacy_safe_kind();
+                    let now = self.host.now_seconds();
+                    return Ok(self
+                        .admission
+                        .failed("admission_settle", kind, now, &self.policy));
+                }
             };
             if let Some(kind) = settled.failure {
                 return Ok(self.admission.failed(
@@ -2196,8 +2219,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &mut self,
         batch: Batch,
         method: &'static str,
-        settle_stage: &'static str,
-    ) -> Result<Result<SettledBatch, Drained>, PrepareExit> {
+    ) -> Result<Result<SettledBatch, cgka_traits::storage::StorageError>, PrepareExit> {
         let settled_routes: BTreeSet<TransportReconciliationRoute> = batch
             .events
             .iter()
@@ -2249,16 +2271,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         {
             None => return Err(PrepareExit::Stopped),
             Some(Ok(removed)) => removed,
-            Some(Err(error)) => {
-                let kind = AppError::from(error).privacy_safe_kind();
-                let now = self.host.now_seconds();
-                return Ok(Err(self.admission.failed(
-                    settle_stage,
-                    kind,
-                    now,
-                    &self.policy,
-                )));
-            }
+            Some(Err(error)) => return Ok(Err(error)),
         };
         let now = self.host.now_seconds();
         // A row whose event is not in the seen index after its ingest
@@ -2302,13 +2315,17 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     }
 
     /// Admit up to one bounded batch of ready staged events for `group_id`
-    /// only, oldest first below `group_id`'s frontier (mdk#2283). Bypasses any
-    /// pre-existing in-memory admission hold on `group_id` without touching
-    /// unrelated groups' staged rows or epoch-gap schedules.
+    /// only, oldest first below `group_id`'s frontier (excluding any relays in
+    /// `skip_frontier` that already failed or timed out during this catch-up
+    /// call, mdk#2283). Bypasses any pre-existing in-memory admission hold on
+    /// `group_id` without touching unrelated groups' staged rows, epoch-gap
+    /// schedules, or account-wide admission pause state, and surfaces storage
+    /// errors directly instead of masking them as `Stalled`.
     pub(super) async fn admit_group_batch(
         &mut self,
         group_id: &[u8],
         bound: &PassBound,
+        skip_frontier: &BTreeSet<UnitKey>,
     ) -> Result<AdmitGroupBatch, PrepareExit> {
         loop {
             if self.cancel.is_cancelled() {
@@ -2319,6 +2336,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
             let target = group_id.to_vec();
             let policy = self.policy;
+            let skip = skip_frontier.clone();
             let batch = match self
                 .debt_turn(Some(bound), move |turn, admission| {
                     let group_routes: BTreeSet<TransportReconciliationRoute> = turn
@@ -2344,19 +2362,25 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         .collect();
                     admission
                         .record_fences_for_scope(policy.fences_per_unit, Some(&group_routes))?;
-                    admission.releasable_for_group(&target, policy.admission_per_turn, &staged)
+                    admission.releasable_for_group(
+                        &target,
+                        policy.admission_per_turn,
+                        &staged,
+                        &skip,
+                    )
                 })
                 .await
             {
                 None => return Err(PrepareExit::Stopped),
                 Some(Ok(batch)) => batch,
                 Some(Err(error)) => {
-                    let kind = AppError::from(error).privacy_safe_kind();
-                    let now = self.host.now_seconds();
-                    let _ =
-                        self.admission
-                            .failed("catch_up_admission_plan", kind, now, &self.policy);
-                    return Ok(AdmitGroupBatch::Stalled);
+                    tracing::warn!(
+                        target: TARGET,
+                        method = "catch_up_admission_plan",
+                        error_kind = "storage",
+                        "targeted catch-up admission planning failed"
+                    );
+                    return Ok(AdmitGroupBatch::Failed(error));
                 }
             };
             if batch.discarded > 0 {
@@ -2366,22 +2390,35 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 return Ok(AdmitGroupBatch::Empty);
             }
             let settled = match self
-                .settle_admitted_batch(batch, "admit_group_batch", "catch_up_admission_settle")
+                .settle_admitted_batch(batch, "admit_group_batch")
                 .await?
             {
                 Ok(settled) => settled,
-                Err(_) => return Ok(AdmitGroupBatch::Stalled),
+                Err(error) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        method = "catch_up_admission_settle",
+                        error_kind = "storage",
+                        "targeted catch-up admission settlement failed"
+                    );
+                    return Ok(AdmitGroupBatch::Failed(error));
+                }
             };
             let stalled = settled.had_kept_back || settled.failure.is_some();
             if let Some(kind) = settled.failure {
-                let _ = self.admission.failed(
-                    "catch_up_admission_ingest",
-                    kind,
+                // Scope the backoff hold strictly to `group_id` without
+                // tripping account-wide `self.admission.paused_until`.
+                self.admission.hold(
+                    GroupKey::Group(group_id.to_vec()),
                     settled.now,
                     &self.policy,
                 );
-            } else {
-                self.admission.failures = 0;
+                tracing::warn!(
+                    target: TARGET,
+                    method = "catch_up_admission_ingest",
+                    error_kind = kind,
+                    "targeted catch-up staged event ingest stalled"
+                );
             }
             return Ok(if stalled {
                 AdmitGroupBatch::Stalled
@@ -2404,6 +2441,7 @@ pub(super) enum AdmitGroupBatch {
     Admitted,
     Empty,
     Stalled,
+    Failed(cgka_traits::storage::StorageError),
 }
 
 #[cfg(test)]

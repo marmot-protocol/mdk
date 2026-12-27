@@ -1529,6 +1529,7 @@ fn relay_cool_down_tx(
 pub(crate) fn probe_on_uncover_tx(
     conn: &Connection,
     route: Option<&TransportReconciliationRoute>,
+    relays: Option<&[String]>,
     ranges: &[(u64, Option<u64>)],
     now_seconds: u64,
 ) -> StorageResult<()> {
@@ -1558,6 +1559,9 @@ pub(crate) fn probe_on_uncover_tx(
         None => units_tx(conn, &format!("WHERE {WITH_SPANS}"), [])?,
     };
     for unit in units {
+        if relays.is_some_and(|selected| !selected.iter().any(|relay| relay == &unit.relay)) {
+            continue;
+        }
         let (kind, id) = unit.route.storage_key();
         let retired = spans_tx(conn, &unit.route, &unit.relay, RETIRED_SPAN)?;
         let mut kept = Vec::new();
@@ -2108,8 +2112,36 @@ impl SqliteAppStorage {
         planned_caps: Option<RecoveryRelayCaps>,
         now_seconds: u64,
     ) -> StorageResult<()> {
+        self.begin_recovery_unit_attempt_inner(route, relay, planned_caps, now_seconds, true)
+    }
+
+    /// Like [`Self::begin_recovery_unit_attempt`], for a foreground
+    /// single-group catch-up (mdk#2283): records `last_served_at_seconds` and
+    /// `planned_caps` for the target unit without charging the shared
+    /// `account_recovery_budget` or route hourly budget, so repeated
+    /// single-group catch-ups cannot trip the account-wide hourly breaker and
+    /// pause unrelated groups.
+    pub fn begin_recovery_unit_attempt_foreground(
+        &self,
+        route: &TransportReconciliationRoute,
+        relay: &str,
+        planned_caps: Option<RecoveryRelayCaps>,
+        now_seconds: u64,
+    ) -> StorageResult<()> {
+        self.begin_recovery_unit_attempt_inner(route, relay, planned_caps, now_seconds, false)
+    }
+
+    fn begin_recovery_unit_attempt_inner(
+        &self,
+        route: &TransportReconciliationRoute,
+        relay: &str,
+        planned_caps: Option<RecoveryRelayCaps>,
+        now_seconds: u64,
+        charge_budget: bool,
+    ) -> StorageResult<()> {
         let (known, max_limit, negentropy) = caps_columns(planned_caps);
         let minute = now_seconds / 60;
+        let attempt_minute = charge_budget.then(|| integer(minute)).transpose()?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             ensure_unit_tx(&conn, route, relay, Some(now_seconds))?;
@@ -2124,15 +2156,18 @@ impl SqliteAppStorage {
                     id,
                     relay,
                     integer(now_seconds)?,
-                    integer(minute)?,
+                    attempt_minute,
                     known,
                     max_limit,
                     negentropy
                 ],
             )
             .storage()?;
-            budget_add_tx(&conn, minute, 1, 0)?;
-            route_budget_add_tx(&conn, route, minute, 1, 0)
+            if charge_budget {
+                budget_add_tx(&conn, minute, 1, 0)?;
+                route_budget_add_tx(&conn, route, minute, 1, 0)?;
+            }
+            Ok(())
         })
     }
 

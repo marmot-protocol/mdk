@@ -46,6 +46,7 @@ impl QueryPolicy for HideLiveGroupEvents {
 
 #[derive(Clone, Debug, Default)]
 struct HoldGroupSweeps {
+    hide_live: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
     reached: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -58,6 +59,15 @@ impl QueryPolicy for HoldGroupSweeps {
         _addr: &'a std::net::SocketAddr,
     ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
+            let is_live_group_req = query.until.is_none()
+                && query
+                    .kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains(&Kind::Custom(445)));
+            if self.hide_live.load(Ordering::SeqCst) && is_live_group_req {
+                query.ids = Some([EventId::from_byte_array([0u8; 32])].into_iter().collect());
+                return QueryPolicyResult::Accept;
+            }
             if !self.hold.load(Ordering::SeqCst) || query.until.is_none() || query.ids.is_some() {
                 return QueryPolicyResult::Accept;
             }
@@ -124,7 +134,7 @@ async fn runtime_catch_up_group_unblocks_group_change_without_acknowledgement() 
             if bob_direct.runtime.group_record(&group_id).is_ok() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await;
@@ -371,6 +381,13 @@ async fn runtime_catch_up_group_returns_not_behind_and_cancels_on_shutdown() {
         ),
         "expected Cancelled, RuntimeStopping, or TransportClosed on shutdown, got {result:?}"
     );
+    // Calling catch_up_group after shutdown has begun must also return
+    // `Ok(GroupCatchUpOutcome::Cancelled)` rather than `Err(RuntimeStopping)`.
+    let after_shutdown = runtime
+        .catch_up_group(&acc.label, &group_id, Some(Duration::from_secs(5)))
+        .await
+        .expect("catch_up_group during/after shutdown returns Cancelled");
+    assert_eq!(after_shutdown, GroupCatchUpOutcome::Cancelled);
     relay.shutdown();
 }
 
@@ -513,4 +530,174 @@ async fn runtime_catch_up_group_bounds_queue_wait_from_api_entry() {
 
     runtime.shutdown().await;
     relay.shutdown();
+}
+
+/// Regression for #2283: in a two-relay group where Relay A holds the missing
+/// real Commit and Relay B hangs on historical sweeps, `catch_up_group` must
+/// admit and converge Relay A's Commit within its 5 s budget instead of letting
+/// unresponsive Relay B burn the budget into `TimedOut`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_two_relays_settles_healthy_commit_when_second_relay_hangs() {
+    let hide_live_a = HideLiveGroupEvents::default();
+    let relay_a = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hide_live_a.clone())
+        .build();
+    relay_a.run().await.unwrap();
+    let relay_a_url = relay_a.url().await.to_string();
+
+    let sweeps_b = HoldGroupSweeps::default();
+    let relay_b = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(sweeps_b.clone())
+        .build();
+    relay_b.run().await.unwrap();
+    let relay_b_url = relay_b.url().await.to_string();
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = crate::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+
+    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), &relay_a_url, config.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_a_url, config)
+        .with_unvouched_relay_replies_for_test();
+
+    let mut bob_direct = bob_app.client(&bob_acc.label).await.unwrap();
+    bob_direct.publish_key_package().await.unwrap();
+    let mut alice_direct = alice_app.client(&alice_acc.label).await.unwrap();
+    alice_direct.publish_key_package().await.unwrap();
+    let group_id = alice_direct
+        .create_group_with_options(
+            "two-relay",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![bob_acc.account_id_hex.clone()],
+                relays: Some(vec![relay_a_url.clone(), relay_b_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob_direct.sync().await;
+            if bob_direct.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the two-relay group");
+    let _ = bob_direct.accept_group_invite(&group_id);
+
+    let bob_route = bob_direct
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(group_id.as_slice()))
+        .expect("Bob has group route")
+        .route;
+    let bob_epoch_before = bob_direct.runtime.group_record(&group_id).unwrap().epoch.0;
+    drop(bob_direct);
+
+    // Alice publishes a real commit to both relays; then we hold all sweeps on
+    // Relay B while keeping Relay A's historical sweep open.
+    alice_direct
+        .update_group_profile(&group_id, Some("alice-two-relay"), Some(""))
+        .await
+        .unwrap();
+    drop(alice_direct);
+
+    let now = unix_now_seconds();
+    let bob_storage = bob_app
+        .account_storage(&bob_acc.label)
+        .unwrap()
+        .app_storage();
+    bob_storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: bob_epoch_before,
+        }])
+        .unwrap();
+    let gap = bob_storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .expect("epoch gap armed");
+    let both_relays = vec![relay_a_url.clone(), relay_b_url.clone()];
+    bob_storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &bob_route,
+                since_seconds: now.saturating_sub(600),
+                relays: &both_relays,
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    bob_storage
+        .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+    for relay_url in [&relay_a_url, &relay_b_url] {
+        bob_storage
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route: &bob_route,
+                    relay: relay_url,
+                    since_seconds: now.saturating_sub(3_600),
+                    until_seconds: now + 60,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                now,
+            )
+            .unwrap();
+    }
+
+    hide_live_a.hide_live.store(true, Ordering::SeqCst);
+    sweeps_b.hide_live.store(true, Ordering::SeqCst);
+    sweeps_b.hold.store(true, Ordering::SeqCst);
+
+    let bob_runtime = bob_app.runtime();
+    bob_runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&bob_runtime, &bob_acc.label)
+        .await
+        .unwrap();
+
+    // Even with Relay B hanging on historical sweeps, Relay A delivers Alice's
+    // real Commit and `catch_up_group` must admit and converge it within the
+    // 5-second budget instead of timing out on Relay B.
+    let outcome = bob_runtime
+        .catch_up_group(&bob_acc.label, &group_id, Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        GroupCatchUpOutcome::CaughtUp,
+        "healthy Relay A commit must settle within budget even while Relay B hangs"
+    );
+
+    sweeps_b.hold.store(false, Ordering::SeqCst);
+    sweeps_b.release.notify_waiters();
+
+    bob_runtime
+        .update_group_profile(
+            &bob_acc.label,
+            &group_id,
+            Some("bob-after-two-relay-catch-up".to_owned()),
+            Some(String::new()),
+        )
+        .await
+        .expect("group change succeeds after two-relay catch_up_group");
+
+    bob_runtime.shutdown().await;
+    relay_a.shutdown();
+    relay_b.shutdown();
 }

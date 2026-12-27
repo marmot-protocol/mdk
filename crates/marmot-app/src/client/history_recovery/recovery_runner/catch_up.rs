@@ -45,8 +45,8 @@ use super::admission::{Admission, AdmitGroupBatch};
 use super::host::SpawnedRunner;
 use super::select::{Candidate, relay_health, suspended};
 use super::{
-    CatchUpEnd, DebtTurn, PassBound, PrepareExit, RecoveryRunner, RecoveryRunnerPolicy, RunnerHost,
-    Step, TARGET, UnitKey,
+    CatchUpEnd, CatchUpRequest, DebtTurn, PassBound, PrepareExit, RecoveryRunner,
+    RecoveryRunnerPolicy, RunnerHost, Step, TARGET, UnitKey,
 };
 use crate::client::history_recovery::recovery_coverage::epoch_gap_visit_floor;
 use crate::client::sync::ConvergenceScheduleState;
@@ -57,6 +57,10 @@ use crate::{AppError, GroupCatchUpOutcome};
 /// waiting for a collecting convergence pass to reach its quiescence cutoff.
 const CONVERGENCE_CANCEL_POLL: Duration = Duration::from_millis(50);
 
+/// Settlement tail reserved for admitting and converging already-staged events
+/// when another relay is still pending in a multi-relay group (mdk#2283).
+const CATCH_UP_SETTLE_RESERVE: Duration = Duration::from_millis(1_500);
+
 impl AppClient {
     /// Hand the account's recovery runner one bounded single-group catch-up
     /// until `deadline`, returning immediately when `group_id` is not behind.
@@ -66,7 +70,7 @@ impl AppClient {
         deadline: Instant,
         shutdown: Option<tokio::sync::watch::Receiver<bool>>,
         cancelled: &(dyn Fn() -> bool + Sync),
-        spawned: Option<&mut SpawnedRunner>,
+        mut spawned: Option<&mut SpawnedRunner>,
     ) -> Result<GroupCatchUpOutcome, AppError> {
         let group_id = self.resolve_existing_group(group_id)?;
         let start_epoch = self.runtime.group_record(&group_id)?.epoch;
@@ -87,29 +91,111 @@ impl AppClient {
         // Refresh route state before handing off to the runner, mirroring
         // `repair_full_history_through_runner`.
         self.refresh_sync_routes_recording_pending_refresh()?;
-        match self
-            .catch_up_group_through_recovery_runner(
-                spawned,
-                group_id.as_slice().to_vec(),
-                start_epoch.0,
-                bound.clone(),
-                cancelled,
-            )
-            .await
-        {
-            CatchUpEnd::CaughtUp | CatchUpEnd::StillBehind => {
-                // Newly admitted peer Commits enter a short collecting
-                // convergence pass before advancing `local_epoch`, and an
-                // epoch advance can unlock a ready deferred-peel handoff.
-                // Settle active convergence passes and drain ready local work
-                // for `group_id` within the remaining budget so an immediate
-                // retry by the caller publishes directly instead of queuing.
-                self.settle_group_convergence_within(&group_id, &bound, shutdown, cancelled)
-                    .await
+        let mut reopen_gap = true;
+        let mut exhausted_units = BTreeSet::new();
+        loop {
+            match self
+                .catch_up_group_through_recovery_runner(
+                    spawned.as_deref_mut(),
+                    CatchUpRequest {
+                        group_id: group_id.as_slice().to_vec(),
+                        start_epoch: start_epoch.0,
+                        reopen_gap,
+                        exhausted_units,
+                    },
+                    bound.clone(),
+                    cancelled,
+                )
+                .await
+            {
+                CatchUpEnd::NeedsSettle(next_exhausted) => {
+                    // Settle already-admitted target work before opening
+                    // another potentially slow relay fetch.
+                    let outcome = self
+                        .settle_group_convergence_within(
+                            &group_id,
+                            &bound,
+                            shutdown.clone(),
+                            cancelled,
+                        )
+                        .await?;
+                    match outcome {
+                        GroupCatchUpOutcome::StillBehind
+                            if !cancelled()
+                                && !bound.stop.is_cancelled()
+                                && Instant::now() < bound.deadline =>
+                        {
+                            reopen_gap = false;
+                            exhausted_units = next_exhausted;
+                        }
+                        other => return Ok(other),
+                    }
+                }
+                CatchUpEnd::CaughtUp | CatchUpEnd::StillBehind => {
+                    // Newly admitted peer Commits enter a short collecting
+                    // convergence pass before advancing `local_epoch`, and an
+                    // epoch advance can unlock a ready deferred-peel handoff.
+                    // Settle active convergence passes and drain ready local
+                    // work for `group_id` within the remaining budget so an
+                    // immediate retry by the caller publishes directly instead
+                    // of queuing.
+                    return self
+                        .settle_group_convergence_within(&group_id, &bound, shutdown, cancelled)
+                        .await;
+                }
+                CatchUpEnd::TimedOut => {
+                    // If an earlier relay already admitted a Commit whose
+                    // convergence pass is now `Ready`, settle it without
+                    // waiting for any further collecting window before
+                    // reporting `TimedOut`.
+                    return self
+                        .settle_ready_group_convergence_only(&group_id, &bound, shutdown, cancelled)
+                        .await;
+                }
+                CatchUpEnd::Cancelled | CatchUpEnd::Stopped => {
+                    return Ok(GroupCatchUpOutcome::Cancelled);
+                }
+                CatchUpEnd::Failed(error) => return Err(error.into()),
             }
-            CatchUpEnd::TimedOut => Ok(GroupCatchUpOutcome::TimedOut),
-            CatchUpEnd::Cancelled | CatchUpEnd::Stopped => Ok(GroupCatchUpOutcome::Cancelled),
-            CatchUpEnd::Failed(error) => Err(error.into()),
+        }
+    }
+
+    async fn settle_ready_group_convergence_only(
+        &mut self,
+        group_id: &GroupId,
+        bound: &PassBound,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<GroupCatchUpOutcome, AppError> {
+        loop {
+            self.queue_epoch_gap_handoff_for_group(group_id);
+            self.check_direct_epoch_handoff_for_group(group_id)?;
+            let current_epoch = self.runtime.group_record(group_id)?.epoch;
+            let now_ms = recovery::wall_now_ms()?;
+            let caught_up = !self.group_change_catching_up(group_id, current_epoch, now_ms)?;
+            if caught_up {
+                return Ok(GroupCatchUpOutcome::CaughtUp);
+            }
+            if cancelled() || bound.stop.is_cancelled() {
+                return Ok(GroupCatchUpOutcome::Cancelled);
+            }
+            if !matches!(
+                self.convergence_schedule_state(group_id)?,
+                ConvergenceScheduleState::Ready
+            ) {
+                return Ok(GroupCatchUpOutcome::TimedOut);
+            }
+            let outcome = self
+                .advance_convergence_pass_for_catch_up(
+                    group_id,
+                    convergence_yield_signal(bound, shutdown.clone()),
+                )
+                .await?;
+            let progressed = convergence_pass_progressed(&outcome);
+            self.pending_applied_sync_summary.merge(outcome.summary);
+            if !progressed {
+                return Ok(GroupCatchUpOutcome::TimedOut);
+            }
         }
     }
 
@@ -121,8 +207,8 @@ impl AppClient {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<GroupCatchUpOutcome, AppError> {
         loop {
-            self.queue_epoch_gap_handoffs();
-            self.check_direct_epoch_handoffs()?;
+            self.queue_epoch_gap_handoff_for_group(group_id);
+            self.check_direct_epoch_handoff_for_group(group_id)?;
             let current_epoch = self.runtime.group_record(group_id)?.epoch;
             let now_ms = recovery::wall_now_ms()?;
             let caught_up = !self.group_change_catching_up(group_id, current_epoch, now_ms)?;
@@ -150,40 +236,15 @@ impl AppClient {
                 ConvergenceScheduleState::Ready => {
                     // Yield dispensable secondary relay retries as soon as the
                     // catch-up deadline expires, the pass stops, or runtime
-                    // shutdown begins; mandatory below-quorum / MLS
-                    // confirmation still follows the session's convergence
-                    // boundary.
-                    let stop = bound.stop.clone();
-                    let deadline = bound.deadline;
-                    let mut shutdown_rx = shutdown.clone();
-                    let yield_requested = async move {
-                        let shutdown_wait = async move {
-                            match shutdown_rx.as_mut() {
-                                Some(rx) => {
-                                    let _ = rx.wait_for(|stopping| *stopping).await;
-                                }
-                                None => std::future::pending::<()>().await,
-                            }
-                        };
-                        tokio::select! {
-                            () = stop.cancelled() => {}
-                            () = tokio::time::sleep_until(deadline) => {}
-                            () = shutdown_wait => {}
-                        }
-                    };
+                    // shutdown begins; skip account-wide invite/auto-recovery
+                    // maintenance so catch-up stays scoped to `group_id`.
                     let outcome = self
-                        .advance_convergence_pass_with_projection_progress_and_yield(
+                        .advance_convergence_pass_for_catch_up(
                             group_id,
-                            None,
-                            yield_requested,
+                            convergence_yield_signal(bound, shutdown.clone()),
                         )
                         .await?;
-                    let progressed = outcome.made_progress
-                        || !outcome.summary.joined_groups.is_empty()
-                        || !outcome.summary.messages.is_empty()
-                        || !outcome.summary.events.is_empty()
-                        || !outcome.summary.projection_updates.is_empty()
-                        || !outcome.summary.epoch_stall_escalations.is_empty();
+                    let progressed = convergence_pass_progressed(&outcome);
                     self.pending_applied_sync_summary.merge(outcome.summary);
                     if !progressed {
                         return Ok(if caught_up {
@@ -236,6 +297,73 @@ impl AppClient {
     }
 }
 
+fn convergence_yield_signal(
+    bound: &PassBound,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let stop = bound.stop.clone();
+    let deadline = bound.deadline;
+    async move {
+        let shutdown_wait = async move {
+            match shutdown_rx.as_mut() {
+                Some(rx) => {
+                    let _ = rx.wait_for(|stopping| *stopping).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = tokio::time::sleep_until(deadline) => {}
+            () = shutdown_wait => {}
+        }
+    }
+}
+
+fn convergence_pass_progressed(
+    outcome: &crate::client::sync::ScheduledConvergencePassOutcome,
+) -> bool {
+    outcome.made_progress
+        || !outcome.summary.joined_groups.is_empty()
+        || !outcome.summary.messages.is_empty()
+        || !outcome.summary.events.is_empty()
+        || !outcome.summary.projection_updates.is_empty()
+        || !outcome.summary.epoch_stall_escalations.is_empty()
+}
+
+/// Cap a single relay fetch's sub-bound when either multiple unexhausted
+/// candidates remain (so one hung relay cannot starve healthy siblings) or
+/// earlier relays already staged events waiting behind this candidate's
+/// frontier (so enough budget remains to admit and converge them before
+/// `parent.deadline` expires).
+fn fetch_sub_bound_with_settle_reserve(
+    parent: &PassBound,
+    remaining_candidates: usize,
+    staged_any: bool,
+) -> Option<PassBound> {
+    if remaining_candidates <= 1 && !staged_any {
+        return None;
+    }
+    let now = Instant::now();
+    let remaining = parent.deadline.checked_duration_since(now)?;
+    let reserve = if staged_any {
+        CATCH_UP_SETTLE_RESERVE.min(remaining / 2)
+    } else {
+        CATCH_UP_SETTLE_RESERVE.min(remaining / 3)
+    };
+    let usable = remaining.saturating_sub(reserve);
+    let divisor = u32::try_from(remaining_candidates.max(1)).unwrap_or(u32::MAX);
+    let fetch_budget = usable / divisor;
+    if fetch_budget.is_zero() {
+        return None;
+    }
+    Some(PassBound {
+        deadline: now + fetch_budget,
+        stop: parent.stop.child_token(),
+        repair_until: parent.repair_until,
+    })
+}
+
 enum PrepareCatchUp {
     CaughtUp,
     StillBehind,
@@ -248,7 +376,10 @@ enum PrepareCatchUp {
 enum CatchUpStep {
     CaughtUp,
     Admit,
-    Fetch(Box<Candidate>),
+    Fetch {
+        candidate: Box<Candidate>,
+        remaining_candidates: usize,
+    },
     NoWork,
 }
 
@@ -256,12 +387,37 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// Serve one bounded, targeted single-group catch-up at this step boundary.
     /// Scoped strictly to `group_id`'s current and retained routes; never
     /// widens or re-arms unrelated groups.
+    #[cfg(test)]
     pub(crate) async fn catch_up_group(
         &mut self,
         group_id: &[u8],
         start_epoch: u64,
         bound: &PassBound,
     ) -> CatchUpEnd {
+        self.catch_up_group_pass(
+            CatchUpRequest {
+                group_id: group_id.to_vec(),
+                start_epoch,
+                reopen_gap: true,
+                exhausted_units: BTreeSet::new(),
+            },
+            bound,
+        )
+        .await
+    }
+
+    pub(crate) async fn catch_up_group_pass(
+        &mut self,
+        request: CatchUpRequest,
+        bound: &PassBound,
+    ) -> CatchUpEnd {
+        let CatchUpRequest {
+            group_id,
+            start_epoch,
+            reopen_gap,
+            mut exhausted_units,
+        } = request;
+        let group_id = group_id.as_slice();
         if self.cancel.is_cancelled() {
             return CatchUpEnd::Stopped;
         }
@@ -276,14 +432,23 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         // commit already sitting in staging resolves without opening a new
         // visit or issuing network I/O.
         let mut admission_stalled = false;
+        let mut admitted_any = false;
+        let mut staged_any = false;
         loop {
-            match self.admit_group_batch(group_id, bound).await {
-                Ok(AdmitGroupBatch::Admitted) => continue,
+            match self
+                .admit_group_batch(group_id, bound, &exhausted_units)
+                .await
+            {
+                Ok(AdmitGroupBatch::Admitted) => {
+                    admitted_any = true;
+                    continue;
+                }
                 Ok(AdmitGroupBatch::Empty) => break,
                 Ok(AdmitGroupBatch::Stalled) => {
                     admission_stalled = true;
                     break;
                 }
+                Ok(AdmitGroupBatch::Failed(error)) => return CatchUpEnd::Failed(error),
                 Err(PrepareExit::Stopped) => return CatchUpEnd::Stopped,
                 Err(PrepareExit::Idle { .. }) => {
                     return if bound.stop.is_cancelled() {
@@ -298,7 +463,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let target = group_id.to_vec();
         let prepared = match self
             .debt_turn(Some(bound), move |turn, admission| {
-                prepare_group_catch_up(turn, admission, &target, start_epoch)
+                prepare_group_catch_up(turn, admission, &target, start_epoch, reopen_gap)
             })
             .await
         {
@@ -316,7 +481,6 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             repair_until: Some(requested),
             ..bound.clone()
         };
-        let mut exhausted_units: BTreeSet<UnitKey> = BTreeSet::new();
 
         let end = loop {
             if self.cancel.is_cancelled() {
@@ -355,10 +519,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             match step {
                 CatchUpStep::CaughtUp => break CatchUpEnd::CaughtUp,
                 CatchUpStep::NoWork => break CatchUpEnd::StillBehind,
-                CatchUpStep::Admit => match self.admit_group_batch(group_id, &catch_up_bound).await
+                CatchUpStep::Admit => match self
+                    .admit_group_batch(group_id, &catch_up_bound, &exhausted_units)
+                    .await
                 {
-                    Ok(AdmitGroupBatch::Admitted | AdmitGroupBatch::Empty) => {}
+                    Ok(AdmitGroupBatch::Admitted) => admitted_any = true,
+                    Ok(AdmitGroupBatch::Empty) => {}
                     Ok(AdmitGroupBatch::Stalled) => admission_stalled = true,
+                    Ok(AdmitGroupBatch::Failed(error)) => break CatchUpEnd::Failed(error),
                     Err(PrepareExit::Stopped) => break CatchUpEnd::Stopped,
                     Err(PrepareExit::Idle { .. }) => {
                         break if catch_up_bound.stop.is_cancelled() {
@@ -368,16 +536,37 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         };
                     }
                 },
-                CatchUpStep::Fetch(candidate) => {
+                CatchUpStep::Fetch {
+                    candidate,
+                    remaining_candidates,
+                } => {
+                    // If we already admitted staged events for `group_id` in
+                    // this pass, yield back to settle any newly opened
+                    // convergence pass before opening another slow relay wait.
+                    if admitted_any {
+                        break CatchUpEnd::NeedsSettle(exhausted_units);
+                    }
                     let key = candidate.key.clone();
                     let compares = self.memory.compares(&key.relay);
                     let ctx = self.lane_context();
+                    let (fetch_bound, used_sub_bound) = match fetch_sub_bound_with_settle_reserve(
+                        &catch_up_bound,
+                        remaining_candidates,
+                        staged_any,
+                    ) {
+                        Some(sub) => (sub, true),
+                        None if remaining_candidates > 1 || staged_any => {
+                            exhausted_units.insert(key);
+                            continue;
+                        }
+                        None => (catch_up_bound.clone(), false),
+                    };
                     let outcome = ctx
                         .execute_catch_up(
                             *candidate,
                             compares,
                             self.seen_connectivity_restored,
-                            &catch_up_bound,
+                            &fetch_bound,
                             self.cancel.child_token(),
                         )
                         .await;
@@ -387,23 +576,34 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             exhausted_units.insert(key);
                         }
                         Step::Idle { .. } => {
-                            break if self.cancel.is_cancelled() {
-                                CatchUpEnd::Stopped
-                            } else if catch_up_bound.stop.is_cancelled() {
-                                CatchUpEnd::Cancelled
-                            } else {
-                                CatchUpEnd::TimedOut
-                            };
+                            if self.cancel.is_cancelled() {
+                                break CatchUpEnd::Stopped;
+                            }
+                            if catch_up_bound.stop.is_cancelled() {
+                                break CatchUpEnd::Cancelled;
+                            }
+                            if used_sub_bound && Instant::now() < catch_up_bound.deadline {
+                                // This relay stalled past the reserved tail;
+                                // exclude it from the frontier so already-
+                                // staged events from earlier relays admit and
+                                // converge within the remaining budget.
+                                exhausted_units.insert(key);
+                                admission_stalled = false;
+                                continue;
+                            }
+                            break CatchUpEnd::TimedOut;
                         }
                         Step::Ran(summary) => {
                             if summary.outcome == RecoveryUnitOutcome::Advanced {
                                 // Newly staged events may unblock admission.
+                                staged_any = true;
                                 admission_stalled = false;
                             } else {
                                 // Try each non-advancing unit at most once per
                                 // catch-up call so dead/cooling/empty relays
                                 // never spin within the budget.
                                 exhausted_units.insert(key);
+                                admission_stalled = false;
                             }
                         }
                     }
@@ -466,6 +666,7 @@ fn prepare_group_catch_up(
     admission: &mut Admission<'_>,
     group_id: &[u8],
     start_epoch: u64,
+    reopen_gap: bool,
 ) -> StorageResult<PrepareCatchUp> {
     if !group_still_catching_up(turn, group_id, start_epoch)? {
         return Ok(PrepareCatchUp::CaughtUp);
@@ -483,6 +684,12 @@ fn prepare_group_catch_up(
         .filter(|route| route.group_id.as_deref() == Some(group_id) && !suspended(route))
         .map(|route| route.route.clone())
         .collect();
+    if !reopen_gap {
+        return Ok(PrepareCatchUp::Ready {
+            requested: turn.now,
+            routes: group_routes,
+        });
+    }
     let mut servable_relays: Vec<(&super::RunnerRoute, Vec<String>)> = Vec::new();
     for route in turn.routes.iter().filter(|route| {
         route.group_id.as_deref() == Some(group_id)
@@ -626,7 +833,7 @@ fn survey_group_catch_up<'t>(
     if !group_still_catching_up(turn, group_id, start_epoch)? {
         return Ok(CatchUpStep::CaughtUp);
     }
-    if check_admit && admission.has_releasable_for_group(group_id)? {
+    if check_admit && admission.has_releasable_for_group(group_id, exhausted_units)? {
         return Ok(CatchUpStep::Admit);
     }
 
@@ -634,6 +841,7 @@ fn survey_group_catch_up<'t>(
     let now = turn.now;
     let mut relay_healths = BTreeMap::new();
     let mut best: Option<Candidate> = None;
+    let mut remaining_candidates = 0usize;
 
     for route in turn
         .routes
@@ -692,6 +900,7 @@ fn survey_group_catch_up<'t>(
                 blocked: false,
                 recheck: false,
             };
+            remaining_candidates += 1;
             let replace = match &best {
                 None => true,
                 Some(current) => catch_up_order(&candidate) < catch_up_order(current),
@@ -703,7 +912,10 @@ fn survey_group_catch_up<'t>(
     }
 
     Ok(match best {
-        Some(candidate) => CatchUpStep::Fetch(Box::new(candidate)),
+        Some(candidate) => CatchUpStep::Fetch {
+            candidate: Box::new(candidate),
+            remaining_candidates,
+        },
         None => CatchUpStep::NoWork,
     })
 }

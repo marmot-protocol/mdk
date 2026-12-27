@@ -525,11 +525,45 @@ fn uncover_for_catch_up_preserves_visit_budget_and_schedule_only_for_target_grou
         !app.begin_recovery_epoch_gap_retry_scoped(target_gap.ticket, &target_scope, 1_050)
             .unwrap()
     );
+    // Add an unselected broken sibling relay on the SAME target_route with a
+    // parked span overlapping [800, 1050]: uncovering only the healthy `relay`
+    // must NOT arm a probe on the unselected broken sibling.
+    let broken_sibling = "wss://broken-sibling.example".to_owned();
+    let unit_policy = crate::app::recovery_units::TEST_POLICY;
+    app.begin_recovery_unit_attempt(&target_route, &broken_sibling, None, 1_000)
+        .unwrap();
+    app.settle_recovery_unit(
+        &target_route,
+        &broken_sibling,
+        crate::RecoveryUnitOutcome::Refused,
+        &unit_policy,
+        1_000,
+    )
+    .unwrap();
+    let broken_before = app
+        .recovery_unit(&target_route, &broken_sibling)
+        .unwrap()
+        .expect("broken sibling unit");
+    assert!(matches!(
+        broken_before.state,
+        crate::RecoveryUnitState::Broken(_)
+    ));
+    assert!(!broken_before.probe);
+
     // Catch-up uncover reopens only target_group's route without spending a
     // visit, flipping in_progress, or shifting next_retry_at_seconds.
     assert!(
         app.uncover_recovery_epoch_gap_for_catch_up_scoped(target_gap.ticket, &target_scope)
             .unwrap()
+    );
+    let broken_after = app
+        .recovery_unit(&target_route, &broken_sibling)
+        .unwrap()
+        .expect("broken sibling unit");
+    assert_eq!(broken_after.state, broken_before.state);
+    assert!(
+        !broken_after.probe,
+        "scoped catch-up uncover for healthy relay must not arm probe on unselected broken sibling"
     );
     let after_backoff_uncover = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
     assert!(!after_backoff_uncover.in_progress);

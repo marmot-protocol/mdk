@@ -117,11 +117,68 @@ async fn retry_accepting_risks<F, Fut>(
     runtime: &MarmotAppRuntime,
     account_flag: Option<String>,
     accepted: AcceptedGroupChangeRisks,
-    mut run: F,
+    run: F,
 ) -> Result<CommandOutput, WnError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<CommandOutput, WnError>>,
+{
+    retry_accepting_risks_with(
+        accepted,
+        run,
+        |group_hex| {
+            let account_flag = account_flag.clone();
+            async move {
+                let account = resolve_account(account_home, account_flag)?;
+                let group_id = GroupId::new(hex::decode(&group_hex)?);
+                runtime
+                    .catch_up_group(&account.label, &group_id, None)
+                    .await
+                    .map_err(WnError::App)
+            }
+        },
+        |group_hex| {
+            let account_flag = account_flag.clone();
+            async move {
+                let account = resolve_account(account_home, account_flag)?;
+                let group_id = GroupId::new(hex::decode(&group_hex)?);
+                runtime
+                    .acknowledge_group_catching_up(&account.label, &group_id)
+                    .await?;
+                Ok(())
+            }
+        },
+        |group_hex| {
+            let account_flag = account_flag.clone();
+            async move {
+                let account = resolve_account(account_home, account_flag)?;
+                let group_id = GroupId::new(hex::decode(&group_hex)?);
+                runtime
+                    .acknowledge_group_commit_undelivered(&account.label, &group_id)
+                    .await?;
+                Ok(())
+            }
+        },
+    )
+    .await
+}
+
+async fn retry_accepting_risks_with<F, Fut, C, CFut, S, SFut, U, UFut>(
+    accepted: AcceptedGroupChangeRisks,
+    mut run: F,
+    mut catch_up: C,
+    mut acknowledge_stale: S,
+    mut acknowledge_undelivered: U,
+) -> Result<CommandOutput, WnError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<CommandOutput, WnError>>,
+    C: FnMut(String) -> CFut,
+    CFut: std::future::Future<Output = Result<GroupCatchUpOutcome, WnError>>,
+    S: FnMut(String) -> SFut,
+    SFut: std::future::Future<Output = Result<(), WnError>>,
+    U: FnMut(String) -> UFut,
+    UFut: std::future::Future<Output = Result<(), WnError>>,
 {
     let mut tried_catch_up = false;
     let mut acknowledged_stale = false;
@@ -130,28 +187,34 @@ where
     loop {
         match result {
             Err(WnError::App(AppError::GroupCatchingUp(group_hex))) => {
-                let account = resolve_account(account_home, account_flag.clone())?;
-                let group_id = GroupId::new(hex::decode(&group_hex)?);
                 if !tried_catch_up {
                     tried_catch_up = true;
-                    match runtime
-                        .catch_up_group(&account.label, &group_id, None)
-                        .await?
-                    {
-                        GroupCatchUpOutcome::CaughtUp | GroupCatchUpOutcome::NotBehind => {
+                    match catch_up(group_hex.clone()).await {
+                        Ok(GroupCatchUpOutcome::CaughtUp | GroupCatchUpOutcome::NotBehind) => {
                             result = run().await;
                             continue;
                         }
-                        GroupCatchUpOutcome::StillBehind
-                        | GroupCatchUpOutcome::TimedOut
-                        | GroupCatchUpOutcome::Cancelled => {}
+                        Ok(
+                            GroupCatchUpOutcome::StillBehind
+                            | GroupCatchUpOutcome::TimedOut
+                            | GroupCatchUpOutcome::Cancelled,
+                        ) => {}
+                        Err(WnError::App(
+                            err @ (AppError::RuntimeStopping
+                            | AppError::TransportClosed
+                            | AppError::AccountHome(_)
+                            | AppError::UnknownGroup(_)),
+                        )) => return Err(WnError::App(err)),
+                        Err(_) => {
+                            // Keep `--accept-stale` and the original
+                            // `GroupCatchingUp` refusal intact on transient
+                            // catch-up failures.
+                        }
                     }
                 }
                 if accepted.stale && !acknowledged_stale {
                     acknowledged_stale = true;
-                    runtime
-                        .acknowledge_group_catching_up(&account.label, &group_id)
-                        .await?;
+                    acknowledge_stale(group_hex).await?;
                     result = run().await;
                     continue;
                 }
@@ -161,11 +224,7 @@ where
                 if accepted.undelivered && !acknowledged_undelivered =>
             {
                 acknowledged_undelivered = true;
-                let account = resolve_account(account_home, account_flag.clone())?;
-                let group_id = GroupId::new(hex::decode(&group_hex)?);
-                runtime
-                    .acknowledge_group_commit_undelivered(&account.label, &group_id)
-                    .await?;
+                acknowledge_undelivered(group_hex).await?;
                 result = run().await;
             }
             result => return result,
@@ -1989,16 +2048,17 @@ mod tests {
     async fn groups_rename_catches_up_behind_epoch_gap_and_retries_once() {
         use std::pin::Pin;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        use nostr::prelude::{EventId, Filter, Kind, Timestamp};
+        use nostr::prelude::{EventId, Filter, Kind};
         use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
 
         #[derive(Clone, Debug, Default)]
         struct GroupQueryGate {
-            min_live_since: Arc<AtomicU64>,
+            hide_live_stored: Arc<AtomicBool>,
             hide_sweeps: Arc<AtomicBool>,
             hidden_sweeps: Arc<AtomicUsize>,
+            hidden_sweep_notify: Arc<tokio::sync::Notify>,
         }
 
         impl QueryPolicy for GroupQueryGate {
@@ -2014,14 +2074,14 @@ mod tests {
                     .is_some_and(|kinds| kinds.contains(&Kind::Custom(445)));
                 if is_group_query {
                     if query.until.is_none() {
-                        let min_since = self.min_live_since.load(Ordering::SeqCst);
-                        if min_since > 0 {
-                            query.since = Some(Timestamp::from_secs(min_since));
+                        if self.hide_live_stored.load(Ordering::SeqCst) {
+                            query.limit = Some(0);
                         }
                     } else if self.hide_sweeps.load(Ordering::SeqCst) {
                         query.ids =
                             Some([EventId::from_byte_array([0u8; 32])].into_iter().collect());
                         self.hidden_sweeps.fetch_add(1, Ordering::SeqCst);
+                        self.hidden_sweep_notify.notify_waiters();
                     }
                 }
                 Box::pin(async { QueryPolicyResult::Accept })
@@ -2071,6 +2131,7 @@ mod tests {
         // Bob joins and syncs through the promotion commit (epoch 1 -> 2), so
         // Bob is a co-admin.
         let bob_initial = bob_app.runtime();
+        let mut bob_events = bob_initial.subscribe();
         bob_initial.start().await.unwrap();
         marmot_app::worker_fences::worker_startup_finished(&bob_initial, "bob")
             .await
@@ -2088,7 +2149,7 @@ mod tests {
                         break;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = bob_events.recv().await;
             }
         })
         .await;
@@ -2103,18 +2164,15 @@ mod tests {
             .update_group_profile(&group, Some("bob-v2"), None)
             .await
             .unwrap();
-        let after_commit_ts = Timestamp::now().as_secs() + 1;
-        while Timestamp::now().as_secs() < after_commit_ts {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
 
-        // Clamp Alice's live subscription `since` past Bob's commit and hide
-        // historical sweeps so Alice misses Bob's commit on startup, while
-        // still receiving Bob's upcoming live epoch-3 messages.
-        gate.min_live_since.store(after_commit_ts, Ordering::SeqCst);
+        // Suppress stored-event replay on Alice's live subscription (`limit=0`)
+        // and hide historical sweeps so Alice misses Bob's commit on startup,
+        // while still receiving Bob's upcoming live epoch-3 messages.
+        gate.hide_live_stored.store(true, Ordering::SeqCst);
         gate.hide_sweeps.store(true, Ordering::SeqCst);
 
         let alice = alice_app.runtime();
+        let mut alice_events = alice.subscribe();
         alice.start().await.unwrap();
         marmot_app::worker_fences::worker_startup_finished(&alice, "alice")
             .await
@@ -2128,7 +2186,7 @@ mod tests {
                 if !status.catching_up_group_ids_hex.contains(&group_hex) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = alice_events.recv().await;
             }
         })
         .await;
@@ -2149,13 +2207,19 @@ mod tests {
         // Wait for the epoch-gap initial visit to run and settle into backoff.
         let held = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
+                let notified = gate.hidden_sweep_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if gate.hidden_sweeps.load(Ordering::SeqCst) > sweeps_before {
                     let status = alice.account_recovery_status("alice").await.unwrap();
                     if !status.catching_up_group_ids_hex.contains(&group_hex) {
                         break;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::select! {
+                    () = notified => {}
+                    _ = alice_events.recv() => {}
+                }
             }
         })
         .await;
@@ -2222,6 +2286,110 @@ mod tests {
         alice.shutdown().await;
         drop(bob_direct);
         relay.shutdown();
+    }
+
+    #[tokio::test]
+    async fn retry_accepting_risks_preserves_group_catching_up_and_accept_stale_on_transient_catch_up_error()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let group_hex = "0102030405060708090a0b0c0d0e0f10".to_owned();
+
+        // 1. `--accept-stale` off: transient catch-up error must preserve the
+        //    original `GroupCatchingUp` refusal.
+        let acks = Arc::new(AtomicUsize::new(0));
+        let acks_ref = Arc::clone(&acks);
+        let group_for_run = group_hex.clone();
+        let err = retry_accepting_risks_with(
+            AcceptedGroupChangeRisks::default(),
+            move || {
+                let g = group_for_run.clone();
+                async move { Err(WnError::App(AppError::GroupCatchingUp(g))) }
+            },
+            |_g| async {
+                Err(WnError::App(AppError::RelayDirectory(
+                    "transient relay failure".into(),
+                )))
+            },
+            move |_g| {
+                let acks = Arc::clone(&acks_ref);
+                async move {
+                    acks.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            |_g| async { Ok(()) },
+        )
+        .await
+        .expect_err("must still refuse with GroupCatchingUp");
+        assert!(matches!(err, WnError::App(AppError::GroupCatchingUp(g)) if g == group_hex));
+        assert_eq!(acks.load(Ordering::SeqCst), 0);
+
+        // 2. `--accept-stale` on: transient catch-up error must fall through to
+        //    `acknowledge_group_catching_up` and retry cleanly.
+        let runs = Arc::new(AtomicUsize::new(0));
+        let acks = Arc::new(AtomicUsize::new(0));
+        let runs_ref = Arc::clone(&runs);
+        let acks_ref = Arc::clone(&acks);
+        let group_for_run = group_hex.clone();
+        let ok = retry_accepting_risks_with(
+            AcceptedGroupChangeRisks {
+                stale: true,
+                undelivered: false,
+            },
+            move || {
+                let runs = Arc::clone(&runs_ref);
+                let g = group_for_run.clone();
+                async move {
+                    if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(WnError::App(AppError::GroupCatchingUp(g)))
+                    } else {
+                        Ok(CommandOutput {
+                            plain: "ok".into(),
+                            json: json!({ "ok": true }),
+                        })
+                    }
+                }
+            },
+            |_g| async {
+                Err(WnError::App(AppError::RelayDirectory(
+                    "transient relay failure".into(),
+                )))
+            },
+            move |_g| {
+                let acks = Arc::clone(&acks_ref);
+                async move {
+                    acks.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            |_g| async { Ok(()) },
+        )
+        .await
+        .expect("must acknowledge stale and succeed on retry");
+        assert_eq!(ok.plain, "ok");
+        assert_eq!(acks.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        // 3. Fatal shutdown error propagates even with `--accept-stale` on.
+        let group_for_run = group_hex.clone();
+        let fatal = retry_accepting_risks_with(
+            AcceptedGroupChangeRisks {
+                stale: true,
+                undelivered: false,
+            },
+            move || {
+                let g = group_for_run.clone();
+                async move { Err(WnError::App(AppError::GroupCatchingUp(g))) }
+            },
+            |_g| async { Err(WnError::App(AppError::RuntimeStopping)) },
+            |_g| async { panic!("must not acknowledge on fatal shutdown") },
+            |_g| async { Ok(()) },
+        )
+        .await
+        .expect_err("fatal RuntimeStopping must propagate");
+        assert!(matches!(fatal, WnError::App(AppError::RuntimeStopping)));
     }
 
     #[test]

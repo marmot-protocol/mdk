@@ -2235,7 +2235,13 @@ impl AccountManager {
         }
         let mut shutdown = self.shared.lifecycle().subscribe_shutdown();
         let commands = tokio::select! {
-            result = self.worker_commands(account_ref) => result?,
+            result = self.worker_commands(account_ref) => match result {
+                Ok(commands) => commands,
+                Err(AppError::RuntimeStopping) => {
+                    return Ok(crate::GroupCatchUpOutcome::Cancelled);
+                }
+                Err(error) => return Err(error),
+            },
             _ = tokio::time::sleep_until(deadline) => {
                 return Ok(crate::GroupCatchUpOutcome::TimedOut);
             }
@@ -2269,6 +2275,7 @@ impl AccountManager {
         }
         tokio::select! {
             result = response => match result {
+                Ok(Err(AppError::RuntimeStopping)) => Ok(crate::GroupCatchUpOutcome::Cancelled),
                 Ok(outcome) => outcome,
                 Err(_) => {
                     if self.shared.lifecycle().is_stopping() {
