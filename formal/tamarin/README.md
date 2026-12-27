@@ -47,7 +47,9 @@ composition at the convergence boundary:
 - app messages tied only to a losing branch are invalidated and never delivered as normal application output,
 - stale rewind status is derived from retained anchor, branch fork epoch, rewind distance, configured limit, and the
   distance ordering fact,
-- outbound intents are queued while convergence is syncing and released after the settlement gate opens,
+- outbound intents requested while convergence is syncing are queued (never published directly) and released only after
+  queueing, while intents requested in a settled/stable state publish directly (`ConvergenceLifecycle.tla` owns the
+  temporal freeze/settle transition itself),
 - three-branch candidate sets converge when one branch dominates both alternatives across pairwise derivations,
 - reordered, duplicated, and delayed delivery after peeling must normalize all pending inputs before releasing candidate
   views to selection and never duplicate the logical pending input or app output/disposition emission,

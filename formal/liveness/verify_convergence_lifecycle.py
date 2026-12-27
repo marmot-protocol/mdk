@@ -17,32 +17,22 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ("unfair", model, unfair_cfg, "Temporal properties were violated.", True),
     ]
 
-    CONSTANTS_BLOCK = (
-        "CONSTANTS\n"
-        "    FairRun = FALSE\n"
-        "    MaxPassFailures = 2\n"
-        "    MaxSliceYields = 1\n"
-        "    MaxOwnCommitReissues = 2\n"
-        "SPECIFICATION Spec\n"
-    )
+    def extract_constants_spec(cfg: str, *, fair_run: bool | None = None) -> str:
+        marker = "\nSPECIFICATION Spec\n"
+        idx = cfg.find(marker)
+        assert idx != -1, "missing SPECIFICATION Spec header in .cfg"
+        block = cfg[: idx + len(marker)]
+        if fair_run is not None:
+            target = "FairRun = TRUE" if fair_run else "FairRun = FALSE"
+            other = "FairRun = FALSE" if fair_run else "FairRun = TRUE"
+            if other in block:
+                block = block.replace(other, target, 1)
+            assert target in block, f"missing {target} in extracted CONSTANTS block"
+        return block
 
-    REINIT_LOSING_CONSTANTS_BLOCK = (
-        "CONSTANTS\n"
-        "    FairRun = FALSE\n"
-        "    MaxPassFailures = 2\n"
-        "    MaxSliceYields = 1\n"
-        "    MaxOwnCommitReissues = 0\n"
-        "SPECIFICATION Spec\n"
-    )
-
-    FAIR_CONSTANTS_BLOCK = (
-        "CONSTANTS\n"
-        "    FairRun = TRUE\n"
-        "    MaxPassFailures = 2\n"
-        "    MaxSliceYields = 1\n"
-        "    MaxOwnCommitReissues = 2\n"
-        "SPECIFICATION Spec\n"
-    )
+    CONSTANTS_BLOCK = extract_constants_spec(unfair_cfg)
+    REINIT_LOSING_CONSTANTS_BLOCK = extract_constants_spec(reinit_losing_cfg, fair_run=False)
+    FAIR_CONSTANTS_BLOCK = extract_constants_spec(fair_cfg)
 
     def apply_replacements(source: str, replacements: list[tuple[str, str]], name: str) -> str:
         mutated = source
