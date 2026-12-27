@@ -6742,6 +6742,189 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
     plane.shutdown().await;
 }
 
+/// mdk#2267: quorum cancellation on the anonymous publish pool must keep an
+/// already-`Connected` slower relay warm (instead of discarding it through
+/// `ScopedPublishRelayLease::drop`) while still reporting unknown
+/// acknowledgement evidence and keeping the anonymous pool isolated from the
+/// authenticated receive pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anonymous_publish_quorum_keeps_slower_connected_relay_warm_and_isolated() {
+    use nostr_sdk::local_relay::LocalRelay;
+
+    let gate = PublicAckGate::new();
+    let held = LocalRelay::builder().write_policy(gate.clone()).build();
+    let open = LocalRelay::builder().build();
+    held.run().await.unwrap();
+    open.run().await.unwrap();
+    let endpoints = vec![
+        TransportEndpoint(held.url().await.to_string()),
+        TransportEndpoint(open.url().await.to_string()),
+    ];
+    let plane = loopback_plane();
+    let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
+    let adapter = plane.account_adapter(account_id, Arc::new(RecordingRelayClient::default()));
+    let anonymous_client = adapter
+        .anonymous_publish_client
+        .as_ref()
+        .expect("SDK plane owns anonymous publish pool");
+
+    // Pre-warm the slower relay so both relays are Connected when the race begins.
+    let warmup = EventBuilder::new(Kind::TextNote, "warmup")
+        .finalize(&Keys::generate())
+        .unwrap();
+    let warmup_event = NostrTransportEvent::from_nostr_event(&warmup).unwrap();
+    gate.release.add_permits(1);
+    adapter
+        .publish_signed_event(std::slice::from_ref(&endpoints[0]), &warmup_event, 1)
+        .await
+        .expect("warmup publish to slower relay must succeed");
+    assert_eq!(anonymous_client.relay_health().await.connected, 1);
+
+    let signed = EventBuilder::new(Kind::TextNote, "quorum keeps warm")
+        .finalize(&Keys::generate())
+        .unwrap();
+    let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
+    let outcome = timeout(
+        Duration::from_secs(4),
+        adapter.publish_signed_event(&endpoints, &event, 1),
+    )
+    .await
+    .expect("met quorum must not wait for the held relay")
+    .unwrap();
+    gate.release.add_permits(1);
+
+    assert_eq!(outcome.accepted.len(), 1);
+    assert_eq!(outcome.accepted[0].endpoint, endpoints[1]);
+    assert_eq!(outcome.failed.len(), 1, "{:?}", outcome.failed);
+    assert_eq!(outcome.failed[0].endpoint, endpoints[0]);
+    assert_eq!(
+        outcome.failed[0].kind,
+        TransportEndpointFailureKind::PossiblyExposed
+    );
+
+    // Both publish relays remain warm on the anonymous pool and never enter
+    // the receive pool.
+    assert_eq!(anonymous_client.relay_health().await.connected, 2);
+    assert_eq!(
+        plane
+            .inner
+            .transport
+            .sdk_relay_client
+            .as_ref()
+            .unwrap()
+            .relay_health()
+            .await
+            .total_relays,
+        0,
+        "anonymous publish relays must never touch the authenticated receive pool"
+    );
+    plane.shutdown().await;
+}
+
+/// mdk#2267: after a network change (`ConnectivityRestored`), an idle warm
+/// publish socket may be silently blackholed while still reading `Connected`.
+/// `wake_account_disconnected_relays` must evict idle anonymous publish sockets
+/// so the next send immediately cold-dials a fresh connection instead of timing
+/// out as `PossiblyExposed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connectivity_wake_evicts_silently_dead_idle_anonymous_publish_socket() {
+    use futures::SinkExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server_connections = connections.clone();
+    let server = tokio::spawn(async move {
+        // Connection 1 accepts event #1, then silently drops all later events
+        // without closing the TCP/WS socket (simulating a half-open mobile NAT
+        // transition after Wi-Fi -> cellular).
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut first = tokio_tungstenite::accept_async(stream).await.unwrap();
+        server_connections.fetch_add(1, Ordering::Relaxed);
+        while let Some(Ok(message)) = first.next().await {
+            let Ok(text) = message.into_text() else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if value[0] == "EVENT" {
+                let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                let _ = first.send(ok.to_string().into()).await;
+                break;
+            }
+        }
+        // Keep connection 1 open and silent until the client drops it.
+        let silent_task =
+            tokio::spawn(async move { while let Some(Ok(_)) = first.next().await {} });
+
+        // Connection 2 is healthy and acknowledges events immediately.
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut second = tokio_tungstenite::accept_async(stream).await.unwrap();
+        server_connections.fetch_add(1, Ordering::Relaxed);
+        while let Some(Ok(message)) = second.next().await {
+            let Ok(text) = message.into_text() else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if value[0] == "EVENT" {
+                let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                if second.send(ok.to_string().into()).await.is_err() {
+                    break;
+                }
+            }
+        }
+        silent_task.abort();
+    });
+
+    let plane = loopback_plane();
+    let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
+    let adapter = plane.account_adapter(
+        account_id.clone(),
+        Arc::new(RecordingRelayClient::default()),
+    );
+    let anonymous_client = adapter
+        .anonymous_publish_client
+        .as_ref()
+        .expect("SDK plane owns anonymous publish pool");
+
+    let first_signed = EventBuilder::new(Kind::TextNote, "before network switch")
+        .finalize(&Keys::generate())
+        .unwrap();
+    let first_event = NostrTransportEvent::from_nostr_event(&first_signed).unwrap();
+    adapter
+        .publish_signed_event(std::slice::from_ref(&endpoint), &first_event, 1)
+        .await
+        .expect("first publish warms the anonymous socket");
+    assert_eq!(anonymous_client.relay_health().await.connected, 1);
+    assert_eq!(connections.load(Ordering::Relaxed), 1);
+
+    // Host reports ConnectivityRestored: idle anonymous socket must be evicted
+    // even though nostr-sdk still reports it as Connected.
+    plane.wake_account_disconnected_relays(&account_id).await;
+    assert_eq!(anonymous_client.relay_health().await.total_relays, 0);
+
+    let second_signed = EventBuilder::new(Kind::TextNote, "after network switch")
+        .finalize(&Keys::generate())
+        .unwrap();
+    let second_event = NostrTransportEvent::from_nostr_event(&second_signed).unwrap();
+    let outcome = timeout(
+        Duration::from_secs(3),
+        adapter.publish_signed_event(std::slice::from_ref(&endpoint), &second_event, 1),
+    )
+    .await
+    .expect("publish after connectivity wake must dial fresh instead of stalling on stale socket")
+    .expect("publish over fresh connection must succeed");
+    assert_eq!(outcome.accepted.len(), 1);
+    assert_eq!(connections.load(Ordering::Relaxed), 2);
+
+    server.abort();
+    plane.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
     clippy::disallowed_methods,

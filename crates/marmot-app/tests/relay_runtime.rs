@@ -8692,7 +8692,7 @@ async fn unresolved_send_keeps_local_message_read_marker_and_inbound_unread() {
     }
 
     // No relay remains to confirm whether bob's message was accepted. The
-    // attempt can take up to the adapter's ~20s publish overall-wait
+    // attempt can take up to the adapter's ~25s publish overall-wait
     // (SDK_RELAY_PUBLISH_OVERALL_WAIT) before it reports completion unknown.
     // Dropping the fixture closes its listener and every connection.
     drop(relay);

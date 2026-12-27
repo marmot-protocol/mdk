@@ -549,6 +549,50 @@ pub fn nostr_builder(config: Result<Option<Arc<ProxyConfig>>, &'static str>) -> 
     builder.websocket_transport(NativeRelayTransport { authenticated })
 }
 
+/// Typed DNS resolution failure carried inside `io::Error` so connect
+/// diagnostics can classify DNS failures without parsing error strings.
+#[derive(Debug)]
+pub(crate) struct DnsLookupError(io::Error);
+
+impl DnsLookupError {
+    #[cfg(test)]
+    pub(crate) fn new(error: io::Error) -> Self {
+        Self(error)
+    }
+}
+
+impl std::fmt::Display for DnsLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DnsLookupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Typed proxy configuration or dial failure carried inside `io::Error` so
+/// connect diagnostics can classify proxy failures without parsing strings.
+#[derive(Debug)]
+pub(crate) struct ProxyConnectError(&'static str);
+
+impl ProxyConnectError {
+    #[cfg(test)]
+    pub(crate) fn new(message: &'static str) -> Self {
+        Self(message)
+    }
+}
+
+impl std::fmt::Display for ProxyConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ProxyConnectError {}
+
 #[derive(Debug)]
 struct BlockedTransport(&'static str);
 
@@ -565,7 +609,7 @@ impl WebSocketTransport for BlockedTransport {
         Box::pin(async {
             Err(Error::transport(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                self.0,
+                ProxyConnectError(self.0),
             )))
         })
     }
@@ -687,9 +731,9 @@ impl NativeRelayTransport {
                 connected
                     .await
                     .map_err(|_| {
-                        Error::transport(std::io::Error::other(
+                        Error::transport(std::io::Error::other(ProxyConnectError(
                             "SOCKS5 connection or authentication failed",
-                        ))
+                        )))
                     })?
                     .into_inner()
             }
@@ -739,12 +783,16 @@ async fn dial_direct_relay(url: &Url, target: (&str, u16)) -> io::Result<TcpStre
         RelayAddrScope::Public
     };
     let mut resolved = tokio::net::lookup_host(target)
-        .await?
+        .await
+        .map_err(|error| io::Error::new(error.kind(), DnsLookupError(error)))?
         .map(|addr| check_relay_addr(addr, scope));
     let first = resolved.next().transpose()?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::AddrNotAvailable,
-            "relay resolved no addresses",
+            DnsLookupError(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "relay resolved no addresses",
+            )),
         )
     })?;
     let Some(second) = resolved.next().transpose()? else {

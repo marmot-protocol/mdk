@@ -21,10 +21,10 @@ use futures::{Stream, StreamExt};
 use nostr::nips::nip67::EoseHint;
 use nostr_gossip::NostrGossip;
 use nostr_sdk::prelude::{
-    Client, ClientBuilder, ClientNotification, ErrorKind as SdkErrorKind, Event, EventBuilder,
-    EventId, Filter, FinalizeEventAsync, Kind, PublicKey, Relay, RelayCapabilities, RelayMessage,
-    RelayStatus, RelayUrl, ReqTarget, SingleLetterTag, SubscriptionId, SyncOptions, Tag,
-    Timestamp as NostrTimestamp,
+    Client, ClientBuilder, ClientNotification, Error as SdkError, ErrorKind as SdkErrorKind, Event,
+    EventBuilder, EventId, Filter, FinalizeEventAsync, Kind, PublicKey, Relay, RelayCapabilities,
+    RelayMessage, RelayStatus, RelayUrl, ReqTarget, SingleLetterTag, SubscriptionId, SyncOptions,
+    Tag, Timestamp as NostrTimestamp,
 };
 use nostr_sdk::relay::{EventSendStatus, RelayNotification};
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
@@ -48,7 +48,13 @@ use crate::{
     SubscriptionRefusalDisposition,
 };
 
-const SDK_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
+/// Cold-dial budget for establishing a publish relay WebSocket (DNS + TCP +
+/// TLS + WS handshake). Sized at 10s for high-latency mobile networks while
+/// staying strictly inside `SDK_RELAY_PUBLISH_OVERALL_WAIT` alongside all send
+/// attempts and retry backoff.
+const SDK_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(10);
+/// Public `reconnect_relay` observation bound (kept at 5s per binding guides).
+const SDK_RELAY_RECONNECT_WAIT: Duration = Duration::from_secs(5);
 /// Starting SDK reconnect sleep for transient drops. Adaptive backoff with
 /// jitter (`adjust_retry_interval(true)`) scales persistently unreachable
 /// relays up to the SDK's 60-second ceiling so dead group relays do not hammer
@@ -69,9 +75,9 @@ const SDK_RELAY_PUBLISH_ATTEMPTS: usize = 2;
 const SDK_RELAY_PUBLISH_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// Overall wall-clock ceiling for a single `publish_event` fan-out. Sized
 /// strictly above the worst-case single-relay connect + all send attempts +
-/// retry backoffs (`5s + 2 * 7s + 0.5s = 19.5s < 20s`) so a silent relay
+/// retry backoffs (`10s + 2 * 7s + 0.5s = 24.5s < 25s`) so a silent relay
 /// finishes its retry loop cleanly instead of being aborted mid-attempt.
-const SDK_RELAY_PUBLISH_OVERALL_WAIT: Duration = Duration::from_secs(20);
+const SDK_RELAY_PUBLISH_OVERALL_WAIT: Duration = Duration::from_secs(25);
 
 // Pin the publish timeout hierarchy at compile time so inner retries can never
 // exceed the outer ceiling and force mid-flight socket teardown.
@@ -83,7 +89,7 @@ const _: () = {
         + SDK_RELAY_PUBLISH_RETRY_BACKOFF.as_millis() * ((SDK_RELAY_PUBLISH_ATTEMPTS - 1) as u128);
     assert!(per_relay_worst_ms < SDK_RELAY_PUBLISH_OVERALL_WAIT.as_millis());
 };
-/// Whole-batch ceiling. Individual events retain the existing 20-second
+/// Whole-batch ceiling. Individual events retain the existing 25-second
 /// ceiling, while a pathological multi-event teardown cannot multiply that
 /// bound without limit.
 const SDK_RELAY_BATCH_OVERALL_WAIT: Duration = Duration::from_secs(60);
@@ -94,7 +100,11 @@ const SDK_RELAY_BATCH_OVERALL_WAIT: Duration = Duration::from_secs(60);
 const SDK_RELAY_BATCH_MAX_IN_FLIGHT: usize = 4;
 /// Only idle WRITE-only sockets count toward this per-client cache bound.
 const SDK_PUBLISH_RELAY_IDLE_LIMIT: usize = 16;
-const SDK_PUBLISH_RELAY_IDLE_WAIT: Duration = Duration::from_secs(60);
+/// Keep healthy idle WRITE-only publish relays warm across sparse mobile send
+/// cadences (10 minutes). Unhealthy / disconnected relays are still evicted
+/// within 1s by `evict_idle`, and total idle sockets stay bounded by
+/// `SDK_PUBLISH_RELAY_IDLE_LIMIT`.
+const SDK_PUBLISH_RELAY_IDLE_WAIT: Duration = Duration::from_secs(600);
 /// Concurrent NIP-77 comparisons allowed per canonical relay on one SDK pool.
 const SDK_NEG_CONCURRENT_SESSIONS: usize = 8;
 
@@ -1571,6 +1581,92 @@ impl PublishRelayCache {
     }
 }
 
+/// Privacy-safe connect failure class derived from typed error kinds and the
+/// `std::error::Error::source` chain (never formatting URLs or remote text).
+fn classify_io_connect_error(error: &std::io::Error) -> &'static str {
+    if let Some(inner) = error.get_ref() {
+        if inner
+            .downcast_ref::<process_proxy::DnsLookupError>()
+            .is_some()
+        {
+            return "dns";
+        }
+        if inner
+            .downcast_ref::<process_proxy::ProxyConnectError>()
+            .is_some()
+        {
+            return "proxy";
+        }
+        if inner.downcast_ref::<rustls::Error>().is_some() {
+            return "tls";
+        }
+    }
+    match error.kind() {
+        std::io::ErrorKind::ConnectionRefused => "connection_refused",
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::UnexpectedEof => "connection_reset",
+        std::io::ErrorKind::TimedOut => "timeout",
+        std::io::ErrorKind::HostUnreachable
+        | std::io::ErrorKind::NetworkUnreachable
+        | std::io::ErrorKind::AddrNotAvailable => "unreachable",
+        std::io::ErrorKind::PermissionDenied => "policy_denied",
+        _ => "io",
+    }
+}
+
+fn classify_publish_connect_error(error: &SdkError) -> &'static str {
+    match error.kind() {
+        SdkErrorKind::Timeout => return "timeout",
+        SdkErrorKind::Rejected => return "rejected",
+        SdkErrorKind::State => return "state",
+        _ => {}
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(source) = current {
+        if source
+            .downcast_ref::<process_proxy::DnsLookupError>()
+            .is_some()
+        {
+            return "dns";
+        }
+        if source
+            .downcast_ref::<process_proxy::ProxyConnectError>()
+            .is_some()
+            || source.downcast_ref::<tokio_socks::Error>().is_some()
+        {
+            return "proxy";
+        }
+        if source.downcast_ref::<rustls::Error>().is_some() {
+            return "tls";
+        }
+        if let Some(ws_err) = source.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
+            return match ws_err {
+                tokio_tungstenite::tungstenite::Error::Tls(_) => "tls",
+                tokio_tungstenite::tungstenite::Error::Http(_)
+                | tokio_tungstenite::tungstenite::Error::HttpFormat(_)
+                | tokio_tungstenite::tungstenite::Error::Protocol(_) => "websocket",
+                tokio_tungstenite::tungstenite::Error::Url(_) => "invalid_url",
+                tokio_tungstenite::tungstenite::Error::Io(io_err) => {
+                    classify_io_connect_error(io_err)
+                }
+                _ => "websocket",
+            };
+        }
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            return classify_io_connect_error(io_err);
+        }
+        current = source.source();
+    }
+    match error.kind() {
+        SdkErrorKind::Transport => "transport",
+        SdkErrorKind::IO => "io",
+        SdkErrorKind::Policy => "policy_denied",
+        _ => "other",
+    }
+}
+
 /// A connect that reached no relay, so sent nothing: retryable, with
 /// `timed_out` telling a handshake that outlived the connect budget from an
 /// immediate dial error, for audit. The reason never embeds the nostr-sdk
@@ -2221,6 +2317,42 @@ impl NostrSdkRelayClient {
         woken
     }
 
+    /// Discard every idle (unleased) WRITE-only publish relay so the next
+    /// publish after a host network transition (e.g. `ConnectivityRestored`)
+    /// dials fresh instead of hitting a silently blackholed socket. Active
+    /// leases and subscription/manual/acquisition-owned relays are untouched.
+    pub async fn evict_idle_publish_relays(&self) -> usize {
+        if self.require_account_context {
+            return 0;
+        }
+        let mut state = self.publish_relay_cache.lifecycle.lock().await;
+        if self.frontier.observations.state().shutdown {
+            return 0;
+        }
+        let mut candidates = Vec::new();
+        {
+            let state = &mut *state;
+            for (endpoint, entry) in &mut state.relays {
+                if entry.leases == 0
+                    && !state.subscription_owned.contains(endpoint)
+                    && !state.manual_owned.contains(endpoint)
+                    && !state.acquisition_retained.contains(endpoint)
+                {
+                    entry.discard = true;
+                    candidates.push(endpoint.clone());
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        self.publish_relay_cache.evict_idle(&mut state).await;
+        candidates
+            .into_iter()
+            .filter(|endpoint| !state.relays.contains_key(endpoint))
+            .count()
+    }
+
     /// Restart one relay after the caller's safety check. A missing relay joins
     /// this account's configured manual pool without READ or WRITE capability.
     /// Existing sockets keep their owners and capabilities. Returns the next observed attempt's
@@ -2235,7 +2367,7 @@ impl NostrSdkRelayClient {
         }
         let endpoint =
             RelayUrl::parse(endpoint.as_str()).map_err(|_| failure("invalid relay endpoint"))?;
-        timeout(SDK_RELAY_CONNECT_WAIT, async {
+        timeout(SDK_RELAY_RECONNECT_WAIT, async {
             let mut changes = self.liveness_changes();
             let previous_attempts = {
                 let mut lifecycle = self.publish_relay_cache.lifecycle.lock().await;
@@ -2892,6 +3024,7 @@ impl NostrSdkRelayClient {
     async fn connect_publish_relay(
         &self,
         endpoint: RelayUrl,
+        deadline: tokio::time::Instant,
     ) -> Result<RelayUrl, TransportEndpointFailure> {
         #[cfg(test)]
         {
@@ -2903,6 +3036,7 @@ impl NostrSdkRelayClient {
                 .or_default() += 1;
         }
         let transport_endpoint = TransportEndpoint(endpoint.to_string());
+        let started_at = tokio::time::Instant::now();
         // `Client::connect_relay` only starts a background task and returns
         // before the WebSocket handshake completes. Sending immediately after
         // that call can therefore turn a proven offline connection failure
@@ -2913,28 +3047,124 @@ impl NostrSdkRelayClient {
         // immediately.
         // Own the relay before awaiting its handshake. The pool helper keeps
         // a read lock that blocks registering other concurrent publish targets.
-        // `Err(true)` is a handshake that outlived the connect budget, kept
-        // apart from immediate dial errors so audit can tell them apart.
-        let connected = match self.pool_relay(&endpoint).await {
-            Some(relay) => relay
-                .try_connect()
-                .timeout(SDK_RELAY_CONNECT_WAIT)
-                .await
-                .map_err(|error| error.kind() == SdkErrorKind::Timeout),
-            None => Err(false),
+        let Some(relay) = self.pool_relay(&endpoint).await else {
+            tracing::debug!(
+                target: "transport_nostr_adapter::sdk_client",
+                method = "connect_publish_relay",
+                dial_class = "cold",
+                elapsed_ms = 0u64,
+                outcome = "failed",
+                connect_error_class = "missing_relay",
+                "publish relay connect failed"
+            );
+            return Err(publish_connect_failure(transport_endpoint, false));
         };
-        match connected {
-            Ok(()) => Ok(endpoint),
-            Err(timed_out) => Err(publish_connect_failure(transport_endpoint, timed_out)),
+        let dial_class = if relay.status() == RelayStatus::Connected {
+            "warm"
+        } else {
+            "cold"
+        };
+
+        const MAX_CONNECT_ATTEMPTS: usize = 3;
+        const MIN_RETRY_REMAINING: Duration = Duration::from_millis(50);
+
+        let mut last_error: Option<SdkError> = None;
+        for attempt in 0..MAX_CONNECT_ATTEMPTS {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                last_error = None;
+                break;
+            }
+            if relay.status() == RelayStatus::Disconnected {
+                // A `Disconnected` relay holds a sleeping `Background`
+                // reconnect attempt (5s..60s backoff). `nostr-sdk`'s
+                // `try_connect` joins that sleeping attempt without waking it
+                // and would time out without dialing. Serialize the
+                // `Disconnected -> Idle` wake under `lifecycle` so two
+                // concurrent publishers cannot cancel each other's fresh
+                // `Connecting` attempt. For READ-capable relays, immediately
+                // restart `relay.connect()` (`Background` attempt) before
+                // joining via `try_connect`, so a failed dial resumes
+                // `Disconnected` backoff instead of stranding subscriptions
+                // in `Idle`.
+                let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
+                if relay.status() == RelayStatus::Disconnected {
+                    relay.disconnect();
+                    if relay.capabilities().can_read() {
+                        relay.connect();
+                    }
+                }
+            } else if relay.capabilities().can_read()
+                && matches!(relay.status(), RelayStatus::Initialized | RelayStatus::Idle)
+            {
+                let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
+                if matches!(relay.status(), RelayStatus::Initialized | RelayStatus::Idle) {
+                    relay.connect();
+                }
+            }
+            match relay.try_connect().timeout(remaining).await {
+                Ok(()) => {
+                    let elapsed_ms =
+                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    tracing::debug!(
+                        target: "transport_nostr_adapter::sdk_client",
+                        method = "connect_publish_relay",
+                        dial_class,
+                        elapsed_ms,
+                        outcome = "connected",
+                        "publish relay connected"
+                    );
+                    return Ok(endpoint);
+                }
+                Err(error) => {
+                    let remaining_after =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let can_retry = attempt + 1 < MAX_CONNECT_ATTEMPTS
+                        && remaining_after >= MIN_RETRY_REMAINING;
+                    // Joining an earlier `WaitForResult` attempt inherits its
+                    // shorter remaining deadline; if it expires while we still
+                    // have budget left, start our own fresh dial. Likewise, if
+                    // we joined a `Background` attempt that another caller
+                    // woke via `disconnect()`, retry with our remaining budget.
+                    let joined_earlier_timeout = error.kind() == SdkErrorKind::Timeout;
+                    let joined_woken_attempt = error.kind() == SdkErrorKind::Rejected
+                        && !matches!(relay.status(), RelayStatus::Banned | RelayStatus::Shutdown)
+                        && error.to_string() == "received termination request";
+                    if can_retry && (joined_earlier_timeout || joined_woken_attempt) {
+                        continue;
+                    }
+                    last_error = Some(error);
+                    break;
+                }
+            }
         }
+
+        let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (timed_out, connect_error_class) = match &last_error {
+            Some(error) => (
+                error.kind() == SdkErrorKind::Timeout,
+                classify_publish_connect_error(error),
+            ),
+            None => (true, "timeout"),
+        };
+        tracing::debug!(
+            target: "transport_nostr_adapter::sdk_client",
+            method = "connect_publish_relay",
+            dial_class,
+            elapsed_ms,
+            outcome = "failed",
+            connect_error_class,
+            "publish relay connect failed"
+        );
+        Err(publish_connect_failure(transport_endpoint, timed_out))
     }
 
     /// Wait until `endpoint`'s socket is `Connected`, up to `deadline`.
-    /// `try_connect` returns at once for a relay another operation is already
-    /// connecting or reconnecting, without that handshake's result, so its
-    /// success alone does not show the relay was reached (mdk#2332). A
-    /// handshake that fails or outlives the deadline is the same pre-send
-    /// failure as a connect of its own.
+    /// Pinned `nostr-sdk` (`try_connect`) awaits the shared `ConnectionAttempt`
+    /// to `Connected`, and this check additionally guards `connect_for_publish`
+    /// if the socket transitions away from `Connected` immediately after the
+    /// handshake completes (mdk#2332). A handshake that fails or outlives the
+    /// deadline is the same pre-send failure as a connect of its own.
     async fn await_publish_connection(
         &self,
         endpoint: &RelayUrl,
@@ -3056,6 +3286,7 @@ impl NostrSdkRelayClient {
         &self,
         endpoint: RelayUrl,
         event: Event,
+        deadline: tokio::time::Instant,
     ) -> Result<TransportEndpointReceipt, TransportEndpointFailure> {
         let transport_endpoint = TransportEndpoint(endpoint.to_string());
         let mut last_failure =
@@ -3063,6 +3294,41 @@ impl NostrSdkRelayClient {
         let mut earlier_ambiguous_attempt = false;
         let mut earlier_retryable_answer = false;
         for attempt in 1..=SDK_RELAY_PUBLISH_ATTEMPTS {
+            // `nostr-sdk`'s `ensure_operational()` accepts `Disconnected` and
+            // `Idle` sockets while attempt count / success rate remain high,
+            // which would queue `EVENT` into `channels.nostr` and hang in
+            // `wait_for_ok` before misclassifying a post-connect / pre-send
+            // drop as `PossiblyExposed`. Verify `Connected` before every send
+            // attempt and reconnect cleanly when the socket has dropped.
+            let needs_reconnect = self
+                .pool_relay(&endpoint)
+                .await
+                .is_none_or(|relay| relay.status() != RelayStatus::Connected);
+            if needs_reconnect {
+                // Budget in-loop reconnects against the remaining send
+                // attempts and retry backoffs so a slow initial connect plus
+                // mid-publish reconnect never starves attempt 2 inside the
+                // outer `SDK_RELAY_PUBLISH_OVERALL_WAIT` ceiling.
+                let now = tokio::time::Instant::now();
+                let remaining_attempts = (SDK_RELAY_PUBLISH_ATTEMPTS - attempt + 1) as u32;
+                let reserved_for_sends = SDK_RELAY_PUBLISH_WAIT * remaining_attempts
+                    + SDK_RELAY_PUBLISH_RETRY_BACKOFF * remaining_attempts.saturating_sub(1);
+                let budget_deadline = deadline.checked_sub(reserved_for_sends).unwrap_or(now);
+                let connect_deadline = (now + SDK_RELAY_CONNECT_WAIT).min(budget_deadline);
+                if let Err(mut failure) = self
+                    .connect_publish_relay(endpoint.clone(), connect_deadline)
+                    .await
+                {
+                    if earlier_ambiguous_attempt {
+                        failure.kind = TransportEndpointFailureKind::PossiblyExposed;
+                        failure.pre_send = false;
+                        failure.size_class = None;
+                    } else if earlier_retryable_answer {
+                        failure.pre_send = false;
+                    }
+                    return Err(failure);
+                }
+            }
             match timeout(
                 SDK_RELAY_PUBLISH_WAIT,
                 self.send_event_attempt(&endpoint, &event, &transport_endpoint),
@@ -3167,9 +3433,12 @@ impl NostrSdkRelayClient {
             let event = request.event.clone();
             publishes.spawn(async move {
                 if connect_before_send {
-                    sdk.connect_publish_relay(endpoint.clone()).await?;
+                    let connect_deadline =
+                        (tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT).min(deadline);
+                    sdk.connect_publish_relay(endpoint.clone(), connect_deadline)
+                        .await?;
                 }
-                sdk.send_event_to_relay(endpoint, event).await
+                sdk.send_event_to_relay(endpoint, event, deadline).await
             });
         }
 
@@ -3202,20 +3471,42 @@ impl NostrSdkRelayClient {
         // releasing the batch lease so no send future can race cleanup.
         if timed_out || quorum {
             while publishes.join_next().await.is_some() {}
-            // Quorum cancellation is not an acknowledgement from the losing
-            // relays. Do not cache their possibly unfinished transports, but
-            // let overlapping leases finish before removing the socket.
-            let mut state = self.publish_relay_cache.lifecycle.lock().await;
+            // On deadline expiry, discard every unfinished relay. On quorum
+            // cancellation, keep already-`Connected` sockets warm so slower
+            // healthy relays are not torn down and cold-dialed on every send:
+            // `nostr-sdk`'s `sender_message_handler` owns full WebSocket frame
+            // writes independently of dropped `SendEvent` futures, and
+            // `wait_for_ok` filters `OK` frames strictly by `event_id`, so late
+            // `OK` frames from a cancelled send cannot corrupt subsequent sends.
+            // Any silently half-dead socket is still evicted on its next
+            // `PossiblyExposed` timeout (`reset_ambiguous_publish_relays`) or
+            // `nostr-sdk`'s 55s WebSocket ping timeout. Discard unfinished
+            // relays that are not `Connected` (e.g. still `Connecting`).
+            let mut to_discard = Vec::new();
             for endpoint in &attempted_endpoints {
                 if accepted.iter().any(|receipt| receipt.endpoint == *endpoint)
                     || failed.iter().any(|failure| failure.endpoint == *endpoint)
                 {
                     continue;
                 }
-                if let Ok(endpoint) = RelayUrl::parse(endpoint.as_str())
-                    && let Some(entry) = state.relays.get_mut(&endpoint)
-                {
-                    entry.discard = true;
+                let Ok(relay_url) = RelayUrl::parse(endpoint.as_str()) else {
+                    continue;
+                };
+                let keep_warm = !timed_out
+                    && self
+                        .pool_relay(&relay_url)
+                        .await
+                        .is_some_and(|relay| relay.status() == RelayStatus::Connected);
+                if !keep_warm {
+                    to_discard.push(relay_url);
+                }
+            }
+            if !to_discard.is_empty() {
+                let mut state = self.publish_relay_cache.lifecycle.lock().await;
+                for endpoint in to_discard {
+                    if let Some(entry) = state.relays.get_mut(&endpoint) {
+                        entry.discard = true;
+                    }
                 }
             }
         }
@@ -3248,6 +3539,7 @@ impl NostrSdkRelayClient {
         &self,
         request: PreparedPublish,
     ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+        let deadline = tokio::time::Instant::now() + SDK_RELAY_PUBLISH_OVERALL_WAIT;
         let mut lease = ScopedPublishRelayLease::new(self.clone());
         let mut unavailable = HashMap::new();
         for endpoint in &request.endpoints {
@@ -3261,7 +3553,6 @@ impl NostrSdkRelayClient {
         // goal aborts relays that are still connecting. The multi-event path
         // below may pre-connect because it amortizes those connections across
         // the batch.
-        let deadline = tokio::time::Instant::now() + SDK_RELAY_PUBLISH_OVERALL_WAIT;
         let outcome = self
             .publish_prepared_event(request, &unavailable, true, deadline)
             .await;
@@ -3277,7 +3568,7 @@ impl NostrSdkRelayClient {
         let publish_started_at = tokio::time::Instant::now();
         // The first concurrent request window starts before shared relay
         // connection. A bounded `try_connect_relay` must not silently extend
-        // the existing end-to-end event budget from 20s to 25s.
+        // the existing end-to-end event budget from 25s to 35s.
         let initial_request_deadline = publish_started_at + SDK_RELAY_PUBLISH_OVERALL_WAIT;
         let batch_deadline = publish_started_at + SDK_RELAY_BATCH_OVERALL_WAIT;
         let mut lease = ScopedPublishRelayLease::new(self.clone());
@@ -3305,7 +3596,13 @@ impl NostrSdkRelayClient {
         let mut connects = JoinSet::new();
         for endpoint in connectable {
             let client = self.clone();
-            connects.spawn(async move { client.connect_publish_relay(endpoint).await });
+            let connect_deadline =
+                (tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT).min(batch_deadline);
+            connects.spawn(async move {
+                client
+                    .connect_publish_relay(endpoint, connect_deadline)
+                    .await
+            });
         }
         loop {
             let remaining = batch_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -4028,7 +4325,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
         let mut lease = ScopedPublishRelayLease::new(self.clone());
         let connected = async {
             lease.retain(&relay).await?;
-            self.connect_publish_relay(relay.clone()).await?;
+            self.connect_publish_relay(relay.clone(), deadline).await?;
             self.await_publish_connection(&relay, deadline).await
         }
         .await;
@@ -8881,14 +9178,16 @@ mod tests {
             .await
             .expect("publish should return as soon as the required ack arrives")
             .expect("one good relay should satisfy the publish");
-        assert_relay_removed(&sdk, &silent).await;
         assert_eq!(outcome.accepted.len(), 1);
         assert_eq!(outcome.accepted[0].endpoint, reachable);
         assert!(
             outcome.failed.is_empty(),
             "aborted fan-out tasks must not add failures after quorum"
         );
-        assert_eq!(sdk.relay_health().await.total_relays, 1);
+        // The slower relay was already Connected when quorum finished, so it
+        // stays warm in the idle cache rather than forcing a cold dial on the
+        // next publish.
+        assert_eq!(sdk.relay_health().await.connected, 2);
     }
 
     #[tokio::test]
@@ -9489,7 +9788,12 @@ mod tests {
         let mut second = ScopedPublishRelayLease::new(sdk.clone());
         first.retain(&relay_url).await.unwrap();
         second.retain(&relay_url).await.unwrap();
-        sdk.connect_publish_relay(relay_url.clone()).await.unwrap();
+        sdk.connect_publish_relay(
+            relay_url.clone(),
+            tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT,
+        )
+        .await
+        .unwrap();
         drop(first);
         for _ in 0..100 {
             if sdk
@@ -9518,7 +9822,12 @@ mod tests {
         let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let mut lease = ScopedPublishRelayLease::new(sdk.clone());
         lease.retain(&relay_url).await.unwrap();
-        sdk.connect_publish_relay(relay_url.clone()).await.unwrap();
+        sdk.connect_publish_relay(
+            relay_url.clone(),
+            tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT,
+        )
+        .await
+        .unwrap();
         sdk.client()
             .disconnect_relay(relay_url.clone())
             .await
@@ -12464,5 +12773,972 @@ mod tests {
             requested_after, requested_before,
             "delayed reconnect handling across a manual clock jump must not raise requested_at to {jumped_to}"
         );
+    }
+
+    #[tokio::test]
+    async fn publish_during_slow_connect_waits_for_connected_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let tcp_accepted = Arc::new(tokio::sync::Notify::new());
+        let allow_handshake = Arc::new(tokio::sync::Notify::new());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_tcp_accepted = tcp_accepted.clone();
+        let server_allow_handshake = allow_handshake.clone();
+        let server_connections = connections.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                server_tcp_accepted.notify_waiters();
+                let allow = server_allow_handshake.clone();
+                let connections = server_connections.clone();
+                tokio::spawn(async move {
+                    allow.notified().await;
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    connections.fetch_add(1, Ordering::Relaxed);
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Ok(text) = message.into_text() else {
+                            continue;
+                        };
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if value[0] == "EVENT" {
+                            let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                            if socket.send(ok.to_string().into()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let first_sdk = sdk.clone();
+        let first_endpoint = endpoint.clone();
+        let first =
+            tokio::spawn(async move { publish_group_event(&first_sdk, &first_endpoint).await });
+
+        timeout(Duration::from_secs(2), tcp_accepted.notified())
+            .await
+            .expect("first publish must start TCP dial");
+        let relay = physical_relay(&sdk, &endpoint).await;
+        assert_eq!(relay.status(), RelayStatus::Connecting);
+
+        let second_sdk = sdk.clone();
+        let second_endpoint = endpoint.clone();
+        let second =
+            tokio::spawn(async move { publish_group_event(&second_sdk, &second_endpoint).await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !second.is_finished(),
+            "second publish must wait for the in-flight handshake instead of failing early"
+        );
+
+        allow_handshake.notify_waiters();
+        let (first_outcome, second_outcome) = timeout(Duration::from_secs(3), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("both concurrent publishes must complete once handshake finishes");
+        assert_eq!(first_outcome.unwrap().unwrap().accepted.len(), 1);
+        assert_eq!(second_outcome.unwrap().unwrap().accepted.len(), 1);
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+
+        server.abort();
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn publish_joining_sleeping_disconnected_reconnect_wakes_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_connections = connections.clone();
+        let server = tokio::spawn(async move {
+            // First connection closes immediately after handshake so the relay
+            // enters `Disconnected` sleeping in its 60s reconnect backoff.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut first = tokio_tungstenite::accept_async(stream).await.unwrap();
+            server_connections.fetch_add(1, Ordering::Relaxed);
+            let _ = first.close(None).await;
+            drop(first);
+
+            // Second connection stays open and acknowledges events.
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                server_connections.fetch_add(1, Ordering::Relaxed);
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(text) = message.into_text() else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if value[0] == "EVENT" {
+                        let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                        if socket.send(ok.to_string().into()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        sdk.retry_override = Some((Duration::from_secs(60), false));
+        let mut lease = ScopedPublishRelayLease::new(sdk.clone());
+        lease.retain(&relay_url).await.unwrap();
+        sdk.connect_publish_relay(
+            relay_url.clone(),
+            tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT,
+        )
+        .await
+        .unwrap();
+        let relay = physical_relay(&sdk, &endpoint).await;
+        let mut notifications = crate::with_gaps(relay.notifications());
+        timeout(Duration::from_secs(3), async {
+            while relay.status() != RelayStatus::Disconnected {
+                if notifications.next().await.is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("relay must transition to Disconnected backoff after peer close");
+        assert_eq!(relay.status(), RelayStatus::Disconnected);
+
+        let outcome = timeout(
+            Duration::from_secs(3),
+            publish_group_event(&sdk, &endpoint),
+        )
+        .await
+        .expect("publish must wake a sleeping Disconnected relay instead of waiting out 60s backoff")
+        .expect("publish must succeed after waking Disconnected relay");
+        assert_eq!(outcome.accepted.len(), 1);
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+
+        lease.release().await;
+        server.abort();
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn publish_joining_expiring_connect_attempt_uses_own_budget_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
+        let first_accepted = Arc::new(tokio::sync::Notify::new());
+        let server_first_accepted = first_accepted.clone();
+        let server = tokio::spawn(async move {
+            // First dial hangs the WebSocket handshake until the first caller times out.
+            let (_stalled_stream, _) = listener.accept().await.unwrap();
+            server_first_accepted.notify_waiters();
+
+            // Second dial completes immediately and acknowledges the event.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if value[0] == "EVENT" {
+                    let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                    let _ = socket.send(ok.to_string().into()).await;
+                }
+            }
+        });
+
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let mut lease = ScopedPublishRelayLease::new(sdk.clone());
+        lease.retain(&relay_url).await.unwrap();
+        let relay = physical_relay(&sdk, &endpoint).await;
+
+        // Caller 1 starts a short 2s try_connect that stalls on the first dial.
+        let short_relay = relay.clone();
+        let short_connect = tokio::spawn(async move {
+            short_relay
+                .try_connect()
+                .timeout(Duration::from_secs(2))
+                .await
+        });
+        timeout(Duration::from_secs(2), first_accepted.notified())
+            .await
+            .expect("first caller must start TCP dial");
+        assert_eq!(relay.status(), RelayStatus::Connecting);
+
+        // Pause the clock once the first TCP handshake is stalled, advance 1s,
+        // and start Publish 2 which joins Caller 1's expiring attempt while
+        // still having its full connect budget remaining.
+        tokio::time::pause();
+        advance(Duration::from_secs(1)).await;
+        let publish_sdk = sdk.clone();
+        let publish_endpoint = endpoint.clone();
+        let publish =
+            tokio::spawn(async move { publish_group_event(&publish_sdk, &publish_endpoint).await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        // Caller 1 times out at t=2s; resume real time for the fast second
+        // loopback dial and verify Publish 2 redials with its remaining budget.
+        advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        let short_err = timeout(Duration::from_secs(2), short_connect)
+            .await
+            .expect("first caller must finish")
+            .unwrap()
+            .expect_err("first caller's 2s connect must time out");
+        assert_eq!(short_err.kind(), SdkErrorKind::Timeout);
+
+        let outcome = timeout(Duration::from_secs(3), publish)
+            .await
+            .expect("second publisher must finish promptly after redialing")
+            .unwrap()
+            .expect(
+                "second publisher must retry with its own remaining connect budget and succeed",
+            );
+        assert_eq!(outcome.accepted.len(), 1);
+
+        lease.release().await;
+        server.abort();
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn post_connect_pre_send_drop_reconnects_and_reports_pre_send_when_down() {
+        // Part A: post-connect / pre-send drop while relay is reachable recovers cleanly
+        // even when `connect_before_send = false` (batch publish between items).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut first = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = first.close(None).await;
+            drop(first);
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut second = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = second.next().await {
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if value[0] == "EVENT" {
+                    let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                    let _ = second.send(ok.to_string().into()).await;
+                }
+            }
+        });
+
+        let mut sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        sdk.retry_override = Some((Duration::from_secs(60), false));
+        let mut lease = ScopedPublishRelayLease::new(sdk.clone());
+        lease.retain(&relay_url).await.unwrap();
+        sdk.connect_publish_relay(
+            relay_url.clone(),
+            tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT,
+        )
+        .await
+        .unwrap();
+        let relay = physical_relay(&sdk, &endpoint).await;
+        let mut notifications = crate::with_gaps(relay.notifications());
+        timeout(Duration::from_secs(3), async {
+            while relay.status() != RelayStatus::Disconnected {
+                if notifications.next().await.is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("relay must drop to Disconnected before send");
+
+        let request = sdk
+            .prepare_publish(&NostrEventPublishRequest {
+                endpoints: vec![endpoint.clone()],
+                event: signed_group_event_dto(),
+                required_acks: 1,
+            })
+            .await
+            .unwrap();
+        let unavailable = HashMap::new();
+        let deadline = tokio::time::Instant::now() + SDK_RELAY_PUBLISH_OVERALL_WAIT;
+        let outcome = timeout(
+            Duration::from_secs(3),
+            sdk.publish_prepared_event(request, &unavailable, false, deadline),
+        )
+        .await
+        .expect("pre-send drop must reconnect immediately instead of hanging in wait_for_ok")
+        .expect("pre-send drop to a reachable relay must recover and succeed");
+        assert_eq!(outcome.accepted.len(), 1);
+        lease.release().await;
+        server.abort();
+        sdk.shutdown().await;
+
+        // Part B: post-connect / pre-send drop when relay is now down must report
+        // pre_send RetryableUnavailable rather than PossiblyExposed.
+        let down_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down_endpoint =
+            TransportEndpoint(format!("ws://{}", down_listener.local_addr().unwrap()));
+        let down_url = RelayUrl::parse(down_endpoint.as_str()).unwrap();
+        let down_server = tokio::spawn(async move {
+            let (stream, _) = down_listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = socket.close(None).await;
+            drop(socket);
+            drop(down_listener);
+        });
+
+        let mut down_sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        down_sdk.retry_override = Some((Duration::from_secs(60), false));
+        let mut down_lease = ScopedPublishRelayLease::new(down_sdk.clone());
+        down_lease.retain(&down_url).await.unwrap();
+        down_sdk
+            .connect_publish_relay(
+                down_url.clone(),
+                tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT,
+            )
+            .await
+            .unwrap();
+        let down_relay = physical_relay(&down_sdk, &down_endpoint).await;
+        let mut down_notifications = crate::with_gaps(down_relay.notifications());
+        timeout(Duration::from_secs(3), async {
+            while down_relay.status() != RelayStatus::Disconnected {
+                if down_notifications.next().await.is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("relay must drop to Disconnected before send");
+        down_server.await.unwrap();
+
+        let request = down_sdk
+            .prepare_publish(&NostrEventPublishRequest {
+                endpoints: vec![down_endpoint.clone()],
+                event: signed_group_event_dto(),
+                required_acks: 1,
+            })
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + SDK_RELAY_PUBLISH_OVERALL_WAIT;
+        let err = timeout(
+            Duration::from_secs(3),
+            down_sdk.publish_prepared_event(request, &HashMap::new(), false, deadline),
+        )
+        .await
+        .expect("pre-send drop to a down relay must fail promptly without waiting for OK")
+        .expect_err("down relay must fail publish");
+        let failures = err.publish_endpoint_failures();
+        assert_eq!(failures.len(), 1);
+        assert!(
+            failures[0].pre_send,
+            "dropped socket before send proves event was never sent: {:?}",
+            failures[0]
+        );
+        assert_eq!(
+            failures[0].kind,
+            TransportEndpointFailureKind::RetryableUnavailable,
+            "pre-send drop must not be misclassified as PossiblyExposed: {:?}",
+            failures[0]
+        );
+        down_lease.release().await;
+        down_sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quorum_cancelled_connected_publish_relay_stays_warm_and_ignores_late_ok() {
+        let (fast, fast_listener) = publish_listener().await;
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow = TransportEndpoint(format!("ws://{}", slow_listener.local_addr().unwrap()));
+        let slow_connections = Arc::new(AtomicUsize::new(0));
+        let slow_first_received = Arc::new(tokio::sync::Notify::new());
+        let slow_second_received = Arc::new(tokio::sync::Notify::new());
+        let slow_send_late_ok = Arc::new(tokio::sync::Notify::new());
+        let slow_send_second_ok = Arc::new(tokio::sync::Notify::new());
+        let server_connections = slow_connections.clone();
+        let server_first_received = slow_first_received.clone();
+        let server_second_received = slow_second_received.clone();
+        let server_send_late_ok = slow_send_late_ok.clone();
+        let server_send_second_ok = slow_send_second_ok.clone();
+        let slow_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = slow_listener.accept().await {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                server_connections.fetch_add(1, Ordering::Relaxed);
+                let mut first_id: Option<String> = None;
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(text) = message.into_text() else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if value[0] != "EVENT" {
+                        continue;
+                    }
+                    let id = value[1]["id"].as_str().unwrap().to_owned();
+                    if first_id.is_none() {
+                        first_id = Some(id);
+                        server_first_received.notify_waiters();
+                        continue;
+                    }
+                    // Second event arrived on the reused socket: hold both OKs
+                    // so the test can deliver event #1's late OK first, verify
+                    // publish #2 ignores it, then deliver event #2's OK.
+                    server_second_received.notify_waiters();
+                    server_send_late_ok.notified().await;
+                    let late_ok = serde_json::json!(["OK", first_id.as_deref().unwrap(), true, ""]);
+                    if socket.send(late_ok.to_string().into()).await.is_err() {
+                        break;
+                    }
+                    server_send_second_ok.notified().await;
+                    let second_ok = serde_json::json!(["OK", id, true, ""]);
+                    if socket.send(second_ok.to_string().into()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let first_dto = signed_group_event_dto();
+        let endpoints = [slow.clone(), fast.clone()];
+        let publish = sdk.publish_event(&endpoints, &first_dto, 1);
+        tokio::pin!(publish);
+        let mut fast_socket = tokio::select! {
+            result = &mut publish => panic!("completed before fast relay acked: {result:?}"),
+            sockets = timeout(Duration::from_secs(2), async {
+                let (fast_socket, ()) = tokio::join!(
+                    receive_publish(fast_listener, &first_dto.id),
+                    slow_first_received.notified(),
+                );
+                fast_socket
+            }) => sockets.expect("both relays must connect and receive the first event"),
+        };
+        let ok = serde_json::json!(["OK", first_dto.id, true, ""]);
+        fast_socket.send(ok.to_string().into()).await.unwrap();
+        let first_outcome = timeout(Duration::from_secs(2), publish)
+            .await
+            .expect("publish must finish once quorum is met")
+            .expect("fast relay satisfies quorum");
+        assert_eq!(first_outcome.accepted.len(), 1);
+        assert_eq!(first_outcome.accepted[0].endpoint, fast);
+
+        // Slower Connected relay must remain warm in the pool.
+        assert_eq!(sdk.relay_health().await.connected, 2);
+
+        // Start publish #2 on the slower relay, wait until the relay receives
+        // event #2, deliver event #1's late OK first, verify publish #2 stays
+        // pending (does not consume event #1's OK), then deliver event #2's OK.
+        let second_sdk = sdk.clone();
+        let second_endpoint = slow.clone();
+        let second_publish =
+            tokio::spawn(async move { publish_group_event(&second_sdk, &second_endpoint).await });
+        timeout(Duration::from_secs(2), slow_second_received.notified())
+            .await
+            .expect("slower relay must receive event #2 over the warm socket");
+        slow_send_late_ok.notify_waiters();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !second_publish.is_finished(),
+            "late OK for cancelled event #1 must not satisfy publish #2"
+        );
+        slow_send_second_ok.notify_waiters();
+        let second_outcome = timeout(Duration::from_secs(2), second_publish)
+            .await
+            .expect("second publish to slower relay must complete promptly")
+            .unwrap()
+            .expect("second publish to slower relay must succeed");
+        assert_eq!(second_outcome.accepted.len(), 1);
+        assert_eq!(second_outcome.accepted[0].endpoint, slow);
+        assert_eq!(
+            slow_connections.load(Ordering::Relaxed),
+            1,
+            "slower healthy relay must stay warm across quorum cancel instead of cold-dialing"
+        );
+
+        slow_server.abort();
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn warm_write_socket_survives_past_sixty_seconds() {
+        let (endpoint, connections, _) =
+            counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        publish_group_event(&sdk, &endpoint).await.unwrap();
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+
+        tokio::time::pause();
+        advance(Duration::from_secs(120)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sdk.relay_health().await.connected,
+            1,
+            "healthy write-only relay must stay warm past the old 60s idle limit"
+        );
+        tokio::time::resume();
+
+        publish_group_event(&sdk, &endpoint).await.unwrap();
+        assert_eq!(
+            connections.load(Ordering::Relaxed),
+            1,
+            "sparse mobile sends past 60s must reuse the warm write-only socket"
+        );
+
+        tokio::time::pause();
+        advance(SDK_PUBLISH_RELAY_IDLE_WAIT + Duration::from_secs(2)).await;
+        yield_until_idle(&sdk).await;
+        assert_eq!(sdk.relay_health().await.total_relays, 0);
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cold_dial_connect_budget_exceeds_five_seconds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let tcp_accepted = Arc::new(tokio::sync::Notify::new());
+        let allow_handshake = Arc::new(tokio::sync::Notify::new());
+        let server_tcp_accepted = tcp_accepted.clone();
+        let server_allow_handshake = allow_handshake.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            server_tcp_accepted.notify_waiters();
+            server_allow_handshake.notified().await;
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if value[0] == "EVENT" {
+                    let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                    let _ = socket.send(ok.to_string().into()).await;
+                }
+            }
+        });
+
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let publish_sdk = sdk.clone();
+        let publish_endpoint = endpoint.clone();
+        let publish =
+            tokio::spawn(async move { publish_group_event(&publish_sdk, &publish_endpoint).await });
+
+        timeout(Duration::from_secs(2), tcp_accepted.notified())
+            .await
+            .expect("cold dial must reach TCP accept");
+        tokio::time::pause();
+        advance(Duration::from_secs(7)).await;
+        tokio::time::resume();
+        allow_handshake.notify_waiters();
+
+        let outcome = timeout(Duration::from_secs(3), publish)
+            .await
+            .expect("cold dial must complete once handshake finishes")
+            .unwrap()
+            .expect("a 7s mobile cold dial must succeed within the enlarged connect budget");
+        assert_eq!(outcome.accepted.len(), 1);
+
+        server.abort();
+        sdk.shutdown().await;
+    }
+
+    #[test]
+    fn classify_publish_connect_error_distinguishes_dial_failure_classes() {
+        assert_eq!(
+            classify_publish_connect_error(&SdkError::simple(SdkErrorKind::Timeout)),
+            "timeout"
+        );
+        assert_eq!(
+            classify_publish_connect_error(&SdkError::simple(SdkErrorKind::Rejected)),
+            "rejected"
+        );
+        assert_eq!(
+            classify_publish_connect_error(&SdkError::simple(SdkErrorKind::State)),
+            "state"
+        );
+
+        let refused = SdkError::transport(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert_eq!(
+            classify_publish_connect_error(&refused),
+            "connection_refused"
+        );
+
+        // Joined `try_connect` attempts wrap `Arc<SdkError>` inside a fresh
+        // `SdkError`, so classification must walk the source chain.
+        let joined = SdkError::new(refused.kind(), Arc::new(refused));
+        assert_eq!(
+            classify_publish_connect_error(&joined),
+            "connection_refused"
+        );
+
+        let dns = SdkError::transport(std::io::Error::other(process_proxy::DnsLookupError::new(
+            std::io::Error::other("nxdomain"),
+        )));
+        assert_eq!(classify_publish_connect_error(&dns), "dns");
+
+        let proxy = SdkError::transport(std::io::Error::other(
+            process_proxy::ProxyConnectError::new("proxy failed"),
+        ));
+        assert_eq!(classify_publish_connect_error(&proxy), "proxy");
+
+        let reset = SdkError::transport(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        ));
+        assert_eq!(classify_publish_connect_error(&reset), "connection_reset");
+
+        let denied = SdkError::transport(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-public ip",
+        ));
+        assert_eq!(classify_publish_connect_error(&denied), "policy_denied");
+
+        let socks = SdkError::transport(tokio_socks::Error::ProxyServerUnreachable);
+        assert_eq!(classify_publish_connect_error(&socks), "proxy");
+
+        let tls_io = SdkError::transport(tokio_tungstenite::tungstenite::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::InappropriateHandshakeMessage {
+                    expect_types: Vec::new(),
+                    got_type: rustls::HandshakeType::ClientHello,
+                },
+            ),
+        ));
+        assert_eq!(classify_publish_connect_error(&tls_io), "tls");
+
+        let ws_proto = SdkError::transport(tokio_tungstenite::tungstenite::Error::Protocol(
+            tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        ));
+        assert_eq!(classify_publish_connect_error(&ws_proto), "websocket");
+    }
+
+    #[tokio::test]
+    async fn publish_waking_disconnected_read_relay_preserves_background_reconnect_on_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{addr}"));
+        let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
+        let first_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = socket.close(None).await;
+            drop(socket);
+            drop(listener);
+        });
+
+        let mut sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        sdk.retry_override = Some((Duration::from_millis(100), false));
+        let sub_id = SubscriptionId::new("read-sub-recovery");
+        sdk.add_subscription_relay(relay_url.clone(), &sub_id)
+            .await
+            .unwrap();
+        let relay = physical_relay(&sdk, &endpoint).await;
+        assert!(relay.capabilities().can_read());
+        relay.connect();
+
+        // Wait until first connection closes and relay enters Disconnected backoff.
+        let mut notifications = crate::with_gaps(relay.notifications());
+        timeout(Duration::from_secs(3), async {
+            while relay.status() != RelayStatus::Disconnected {
+                if notifications.next().await.is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("subscription relay must enter Disconnected after peer close");
+        first_server.await.unwrap();
+
+        // Publish while the relay is down: waking the Disconnected READ relay
+        // must fail cleanly AND keep it in Disconnected (Background reconnect),
+        // never stranding it Idle.
+        let err = timeout(Duration::from_secs(3), publish_group_event(&sdk, &endpoint))
+            .await
+            .expect("failed dial to down relay must return promptly")
+            .expect_err("down relay cannot accept publish");
+        assert_eq!(
+            err.publish_endpoint_failures()[0].kind,
+            TransportEndpointFailureKind::RetryableUnavailable
+        );
+        assert_eq!(
+            relay.status(),
+            RelayStatus::Disconnected,
+            "failed publish dial on a READ-capable relay must preserve Background reconnect instead of leaving it Idle"
+        );
+
+        // Bring the relay back up and verify automatic subscription reconnect succeeds.
+        let recovery_listener = TcpListener::bind(addr).await.unwrap();
+        let recovery_server = tokio::spawn(async move {
+            let (stream, _) = recovery_listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        timeout(Duration::from_secs(3), async {
+            while relay.status() != RelayStatus::Connected {
+                if notifications.next().await.is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("READ-capable relay must automatically reconnect after a failed publish wake");
+        assert_eq!(relay.status(), RelayStatus::Connected);
+
+        recovery_server.abort();
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn publish_joining_woken_connect_attempt_retries_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
+        let first_accepted = Arc::new(tokio::sync::Notify::new());
+        let server_first_accepted = first_accepted.clone();
+        let server = tokio::spawn(async move {
+            // First dial hangs until woken via `relay.disconnect()`.
+            let (_stalled_stream, _) = listener.accept().await.unwrap();
+            server_first_accepted.notify_waiters();
+
+            // Second dial completes immediately and acknowledges the event.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if value[0] == "EVENT" {
+                    let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                    let _ = socket.send(ok.to_string().into()).await;
+                }
+            }
+        });
+
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let mut lease = ScopedPublishRelayLease::new(sdk.clone());
+        lease.retain(&relay_url).await.unwrap();
+        let relay = physical_relay(&sdk, &endpoint).await;
+
+        let publish_sdk = sdk.clone();
+        let publish_endpoint = endpoint.clone();
+        let publish =
+            tokio::spawn(async move { publish_group_event(&publish_sdk, &publish_endpoint).await });
+        timeout(Duration::from_secs(2), first_accepted.notified())
+            .await
+            .expect("publish must enter stalled first dial");
+        assert_eq!(relay.status(), RelayStatus::Connecting);
+
+        // Simulate a concurrent wake terminating the stalled attempt.
+        relay.disconnect();
+
+        let outcome = timeout(Duration::from_secs(3), publish)
+            .await
+            .expect("publish must recover after its joined connect attempt is woken")
+            .unwrap()
+            .expect("publish must retry with remaining budget and succeed");
+        assert_eq!(outcome.accepted.len(), 1);
+
+        lease.release().await;
+        server.abort();
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn post_attempt_one_drop_and_failed_reconnect_preserves_exposure_flags() {
+        for (mode, expected_kind) in [
+            ("silent_drop", TransportEndpointFailureKind::PossiblyExposed),
+            (
+                "rate_limited_drop",
+                TransportEndpointFailureKind::RetryableUnavailable,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(text) = message.into_text() else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if value[0] == "EVENT" {
+                        if mode == "rate_limited_drop" {
+                            let ok = serde_json::json!([
+                                "OK",
+                                value[1]["id"],
+                                false,
+                                "rate-limited: try later"
+                            ]);
+                            let _ = socket.send(ok.to_string().into()).await;
+                        }
+                        let _ = socket.close(None).await;
+                        drop(socket);
+                        drop(listener);
+                        return;
+                    }
+                }
+            });
+
+            let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+            let err = timeout(Duration::from_secs(4), publish_group_event(&sdk, &endpoint))
+                .await
+                .expect("post-attempt-1 drop and refused reconnect must finish promptly")
+                .expect_err("down relay cannot accept attempt 2");
+            server.await.unwrap();
+
+            let failures = err.publish_endpoint_failures();
+            assert_eq!(failures.len(), 1, "{mode}: {failures:?}");
+            assert!(
+                !failures[0].pre_send,
+                "{mode}: failed reconnect after attempt 1 reached the relay must never claim pre_send: {:?}",
+                failures[0]
+            );
+            assert_eq!(
+                failures[0].kind, expected_kind,
+                "{mode}: unexpected failure kind: {:?}",
+                failures[0]
+            );
+            sdk.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_initial_dial_and_attempt_one_drop_caps_reconnect_to_preserve_attempt_two_window()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let first_tcp_accepted = Arc::new(tokio::sync::Notify::new());
+        let allow_first_handshake = Arc::new(tokio::sync::Notify::new());
+        let first_event_received = Arc::new(tokio::sync::Notify::new());
+        let close_first_socket = Arc::new(tokio::sync::Notify::new());
+        let second_tcp_accepted = Arc::new(tokio::sync::Notify::new());
+        let s_first_tcp = first_tcp_accepted.clone();
+        let s_allow_first = allow_first_handshake.clone();
+        let s_first_event = first_event_received.clone();
+        let s_close_first = close_first_socket.clone();
+        let s_second_tcp = second_tcp_accepted.clone();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: slow 9s handshake, receives event #1 without OK, then closes.
+            let (stream, _) = listener.accept().await.unwrap();
+            s_first_tcp.notify_waiters();
+            s_allow_first.notified().await;
+            let mut first = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = first.next().await {
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if value[0] == "EVENT" {
+                    s_first_event.notify_waiters();
+                    s_close_first.notified().await;
+                    let _ = first.close(None).await;
+                    drop(first);
+                    break;
+                }
+            }
+
+            // Connection 2: stalls TCP handshake so reconnect hits its capped
+            // budget (2.5s) instead of running 10s past the 25s outer ceiling.
+            let (_stalled_second, _) = listener.accept().await.unwrap();
+            s_second_tcp.notify_waiters();
+            std::future::pending::<()>().await;
+        });
+
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let publish_sdk = sdk.clone();
+        let publish_endpoint = endpoint.clone();
+        let publish =
+            tokio::spawn(async move { publish_group_event(&publish_sdk, &publish_endpoint).await });
+
+        // 9s initial cold dial (inside 10s connect wait).
+        timeout(Duration::from_secs(2), first_tcp_accepted.notified())
+            .await
+            .expect("initial dial must reach TCP accept");
+        tokio::time::pause();
+        let started_at = tokio::time::Instant::now();
+        advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        allow_first_handshake.notify_waiters();
+
+        timeout(Duration::from_secs(2), first_event_received.notified())
+            .await
+            .expect("attempt 1 must send EVENT on first connection");
+
+        // Attempt 1 withholds OK for 6s (`SDK_RELAY_SDK_OK_WAIT`), then closes
+        // during the 500ms retry backoff before attempt 2.
+        tokio::time::pause();
+        advance(SDK_RELAY_SDK_OK_WAIT + Duration::from_millis(100)).await;
+        tokio::time::resume();
+        close_first_socket.notify_waiters();
+
+        timeout(Duration::from_secs(2), second_tcp_accepted.notified())
+            .await
+            .expect("attempt 2 must start reconnect after post-attempt-1 drop");
+
+        // Reconnect budget is capped at `deadline - SDK_RELAY_PUBLISH_WAIT`
+        // (~2.4s left), so advancing 3s must finish the publish cleanly as
+        // `PossiblyExposed` well before the 25s overall ceiling fires.
+        tokio::time::pause();
+        advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+        let err = timeout(Duration::from_secs(2), publish)
+            .await
+            .expect("capped reconnect must complete before the outer ceiling")
+            .unwrap()
+            .expect_err("stalled reconnect cannot confirm publish");
+
+        assert!(
+            started_at.elapsed() < SDK_RELAY_PUBLISH_OVERALL_WAIT,
+            "capped reconnect must leave room for attempt 2 instead of hitting outer ceiling (elapsed {:?})",
+            started_at.elapsed()
+        );
+        assert!(
+            !err.to_string().contains("publish timed out"),
+            "outer ceiling must not abort the retry loop mid-flight: {err}"
+        );
+        let failures = err.publish_endpoint_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].kind,
+            TransportEndpointFailureKind::PossiblyExposed
+        );
+        assert!(!failures[0].pre_send);
+
+        server.abort();
+        sdk.shutdown().await;
     }
 }

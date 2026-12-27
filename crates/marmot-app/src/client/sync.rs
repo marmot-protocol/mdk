@@ -731,17 +731,15 @@ impl AppClient {
         Ok(woken_targets)
     }
 
-    /// Wake every `Disconnected` relay in this account's SDK pool out of
-    /// adaptive reconnect backoff after a host `ConnectivityRestored` edge.
+    /// Wake every `Disconnected` relay in this account's receive pool out of
+    /// adaptive reconnect backoff and evict idle publish sockets after a host
+    /// `ConnectivityRestored` edge so subsequent sends dial fresh on the new
+    /// network interface.
     pub(crate) async fn wake_disconnected_relays(&self) {
         let account_id = self.adapter.account_id().clone();
-        if let Some(sdk) = self
-            .relay_plane
-            .account_history_relay_client(&account_id)
-            .await
-        {
-            sdk.wake_disconnected_relays().await;
-        }
+        self.relay_plane
+            .wake_account_disconnected_relays(&account_id)
+            .await;
     }
 
     /// Clear the retry clock of every retryable target of a retained send, then
