@@ -496,6 +496,12 @@ pub struct OutboundApplicationMessage {
     pub retention: AppMessageRetentionDecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority: Option<crate::app_event::AppMessageAuthority>,
+    /// The message gives way to the account's other sends: a waiting one ends
+    /// its relay wait, also before any relay accepted it, and from the outbox
+    /// it goes out after everything else its group owes, holding none of it
+    /// back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gives_way: bool,
 }
 
 fn record_once<T: PartialEq<U>, U: Into<T>>(
@@ -651,6 +657,14 @@ impl OutboundFanout {
 
     pub fn application_message(&self) -> Option<&OutboundApplicationMessage> {
         self.application_message.as_ref()
+    }
+
+    /// Whether this is an application message that
+    /// [gives way](OutboundApplicationMessage::gives_way) to other sends.
+    pub fn gives_way(&self) -> bool {
+        self.application_message
+            .as_ref()
+            .is_some_and(|message| message.gives_way)
     }
 
     pub fn set_application_message(
@@ -3990,12 +4004,22 @@ mod tests {
             app_event_id: "app-event-1".into(),
             source_epoch: EpochId(7),
             retention: AppMessageRetentionDecision::new(100, 30),
+            gives_way: true,
         };
         fanout.set_application_message(application.clone()).unwrap();
 
         let encoded = serde_json::to_vec(&fanout).unwrap();
         let restored: OutboundFanout = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(restored.application_message(), Some(&application));
+
+        // A record stored before the mark existed gives way to nothing.
+        let mut unmarked = serde_json::to_value(&fanout).unwrap();
+        unmarked["application_message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("gives_way");
+        let unmarked: OutboundFanout = serde_json::from_value(unmarked).unwrap();
+        assert!(restored.gives_way() && !unmarked.gives_way());
 
         let mut legacy = serde_json::to_value(fanout).unwrap();
         legacy

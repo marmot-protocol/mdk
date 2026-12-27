@@ -40,6 +40,9 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     commits and accepted application messages use bounded exponential backoff (`5s -> 10s -> 20s -> ... -> 1h`) for
     `RetryableUnavailable` secondary catch-up targets, (`30s -> 60s -> ... -> 1h`) for `PossiblyExposed`, and a 24h
     secondary catch-up retention TTL measured from first acceptance (`OutboundFanout::abandon_secondary_targets`).
+    A message that gives way (push-token gossip, `OutboundFanout::gives_way`) goes out after its group's other
+    retained events, is no barrier for them or for queued sends, and ends its relay wait for a waiting send at any
+    quorum.
   - `runtime/legacy_fanout.rs` — legacy `DurableTransportFanout` publication, Welcome publish task types
     (`PreparedWelcomePublishTask`, `CompletedWelcomePublishTask`), and pre-`#2255` evolution retry helpers
     (`legacy_evolution_fanout`, `prepare_legacy_publish`, `finish_prepared_legacy_publish`,

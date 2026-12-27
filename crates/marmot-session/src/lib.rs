@@ -45,11 +45,11 @@ pub use runtime::{
     MaintenanceActivity, MaintenanceAttemptDuration, MaintenanceDue, MaintenanceTiming,
     OversizedArtifact, OversizedEvent, PendingCommit, PendingCommitState, PendingResolution,
     PreparedOutboundFanoutTail, PreparedSessionCommit, PreparedSessionSend,
-    PreparedWelcomePublishTask, PublishFailure, PublishedApplicationMessage,
-    QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS, ReInitAutoUpgradeTiers, UndeliveredCommit,
-    UnresolvedApplicationMessage, UnresolvedPublish, UnresolvedPublishReason, WallClockWindow,
-    WelcomeDeliveryFailure, WelcomeDeliveryOutcome, WelcomeRouteLookup, WelcomeRouteLookupPlan,
-    reinit_upgrade_target,
+    PreparedWelcomePublishTask, PublicationProgressGuard, PublishFailure,
+    PublishedApplicationMessage, QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS, ReInitAutoUpgradeTiers,
+    UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish, UnresolvedPublishReason,
+    WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome, WelcomeRouteLookup,
+    WelcomeRouteLookupPlan, reinit_upgrade_target,
 };
 pub use session::{
     CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,

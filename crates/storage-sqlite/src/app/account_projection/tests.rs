@@ -3187,6 +3187,36 @@ fn push_registration_removal_outbox_preserves_same_server_revisions() {
     );
 }
 
+/// A push pass may stop early, so the next one starts with the groups it left
+/// out and not with the same first group again (mdk#5091).
+#[test]
+fn owed_push_gossip_lists_the_least_recently_attempted_group_first() {
+    let groups = ["aa", "bb", "cc"].map(|id| group(id, id)).to_vec();
+    let (store, _) = initial_push_registration(groups, "first");
+    for (group, at) in [("aa", 21), ("bb", 20)] {
+        store
+            .mark_push_registration_share_attempted(group, "first", 10, at)
+            .unwrap();
+    }
+    assert_eq!(pending_shares(&store, "first", 10), ["cc", "bb", "aa"]);
+
+    store.clear_push_registration("alice").unwrap();
+    let removals = store.pending_push_registration_removals().unwrap();
+    for (removal, at) in removals.iter().zip([21, 20]) {
+        store
+            .mark_push_registration_removal_attempted(removal, at)
+            .unwrap();
+    }
+    let removals = store.pending_push_registration_removals().unwrap();
+    assert_eq!(
+        removals
+            .iter()
+            .map(|removal| removal.group_id_hex.as_str())
+            .collect::<Vec<_>>(),
+        ["cc", "bb", "aa"]
+    );
+}
+
 #[test]
 fn local_group_delete_preserves_exact_prior_nostr_routes_across_reopen() {
     let dir = tempfile::tempdir().unwrap();

@@ -1802,6 +1802,7 @@ impl<S: StorageProvider> Engine<S> {
             source_epoch,
             retention,
             authority,
+            gives_way: cgka_traits::push_notifications::is_push_gossip_kind(app_event.kind),
         })
     }
 }

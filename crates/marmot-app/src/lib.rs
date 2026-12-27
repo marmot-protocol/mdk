@@ -3051,6 +3051,7 @@ impl MarmotApp {
             pending_own_add_push_snapshots: Default::default(),
             push_announce_timing: Default::default(),
             push_fetch_clock: Box::new(client::PushFetchClock::new(self.wall_now_ms())),
+            waiting_send: None,
             accepted_push_announces: Default::default(),
             push_repairs,
             push_join_window_jitter: std::sync::Mutex::new(HashMap::new()),

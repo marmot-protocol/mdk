@@ -1164,26 +1164,47 @@ where
         .await
     }
 
-    /// Yield only dispensable secondary relay waits when the owner has foreground work.
-    /// The signal is latched for this pass. Below-quorum publications and pending MLS
-    /// confirmation remain mandatory; cancelled secondary attempts retain exact bytes
-    /// and conservative exposure evidence through the ordinary durable retry path.
+    /// As above, and yield relay waits as [`Self::yield_relay_waits_to`] does
+    /// when the owner has foreground work.
     pub async fn advance_convergence_with_publication_progress_and_yield(
         &mut self,
         group_id: &GroupId,
         observe: PublicationProgressObserver,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> AccountResult<AccountDeviceEffects> {
+        let _pass = self.begin_publication_pass(observe, yield_requested);
+        self.advance_convergence(group_id).await
+    }
+
+    /// Yield only dispensable relay waits, until the returned guard drops, once
+    /// `yield_requested` resolves, which it does when a send waits for this
+    /// runtime's owner. The signal is latched for this pass. Dispensable are the
+    /// waits of secondary retries, and those of a message that gives way
+    /// ([`OutboundFanout::gives_way`]), also below its quorum. Other below-quorum
+    /// publications and pending MLS confirmation remain mandatory; cancelled
+    /// attempts retain exact bytes and conservative exposure evidence through the
+    /// ordinary durable retry path.
+    pub fn yield_relay_waits_to(
+        &self,
+        yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> PublicationProgressGuard {
+        self.begin_publication_pass(Arc::new(|_, _| {}), yield_requested)
+    }
+
+    fn begin_publication_pass(
+        &self,
+        observe: PublicationProgressObserver,
+        yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> PublicationProgressGuard {
         let slot = self.publication_progress.clone();
         let previous = slot
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .replace(PublicationProgress {
                 observe,
-                secondary_retry_yield: yield_requested.boxed().shared(),
+                relay_wait_yield: yield_requested.boxed().shared(),
             });
-        let _guard = PublicationProgressGuard { slot, previous };
-        self.advance_convergence(group_id).await
+        PublicationProgressGuard { slot, previous }
     }
 
     pub async fn advance_convergence(
@@ -1397,6 +1418,7 @@ where
                     source_epoch,
                     retention,
                     authority,
+                    gives_way,
                 } => {
                     let status = Box::pin(self.publish_one(
                         msg,
@@ -1407,6 +1429,7 @@ where
                             source_epoch,
                             retention,
                             authority,
+                            gives_way,
                         }),
                         output,
                         queue,

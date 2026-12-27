@@ -63,9 +63,11 @@ use crate::{
 };
 use storage_sqlite::{SqliteAppStorage, TimelineMessageTarget};
 
-pub const MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE: u64 = 447;
-pub const MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST: u64 = 448;
-pub const MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL: u64 = 449;
+pub(crate) use cgka_traits::push_notifications::is_push_gossip_kind;
+pub use cgka_traits::push_notifications::{
+    MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
+    MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+};
 pub const KIND_MARMOT_NOTIFICATION_RUMOR: u64 = 446;
 pub const KIND_MARMOT_NOTIFICATION_SERVER_RELAYS: u64 = 10050;
 pub const PUSH_VERSION: &str = "marmot-push-v1";
@@ -1687,15 +1689,6 @@ fn validate_fingerprint(value: &str) -> Result<(), AppError> {
         ));
     }
     Ok(())
-}
-
-pub(crate) fn is_push_gossip_kind(kind: u64) -> bool {
-    matches!(
-        kind,
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE
-            | MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST
-            | MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL
-    )
 }
 
 struct CachedNotificationSettings {

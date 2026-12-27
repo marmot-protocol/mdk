@@ -422,9 +422,10 @@ where
     /// Whether retained publications still prevent staging queued sends.
     ///
     /// Pending MLS confirmation and outstanding targets below required quorum
-    /// are barriers; secondary replication after quorum is not. This inspects
-    /// every retained fanout, including newer work behind an older retry. It
-    /// does not establish that convergence inputs or other engine gates cleared.
+    /// are barriers; secondary replication after quorum is not, nor is a
+    /// message that gives way. This inspects every retained fanout, including
+    /// newer work behind an older retry. It does not establish that convergence
+    /// inputs or other engine gates cleared.
     /// Unhydrated or unavailable group state is an error, never an empty outbox.
     pub fn queued_outbound_intents_blocked_by_fanouts(
         &self,
@@ -438,7 +439,8 @@ where
             .any(|fanout| {
                 let outcome = fanout.outcome();
                 matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
-                    || (outcome.outstanding_targets > 0
+                    || (!fanout.gives_way()
+                        && outcome.outstanding_targets > 0
                         && outcome.accepted_targets < fanout.request().required_acks.max(1))
             }))
     }
@@ -464,6 +466,21 @@ where
             }))
     }
 
+    /// Retained fanouts, one group's or all, in the order a pass sends them:
+    /// as staged, but messages that give way after everything else, so that
+    /// one of them below quorum holds back only others of its kind.
+    fn outbound_fanouts_in_send_order(
+        &self,
+        group_id: Option<&GroupId>,
+    ) -> AccountResult<Vec<OutboundFanout>> {
+        let mut fanouts = match group_id {
+            Some(group_id) => self.session.outbound_fanouts_for_group(group_id)?,
+            None => self.session.outbound_fanouts()?,
+        };
+        fanouts.sort_by_key(OutboundFanout::gives_way);
+        Ok(fanouts)
+    }
+
     /// Return the earliest durable retry cutoff up to the first fanout below
     /// quorum or awaiting MLS confirmation, including earlier retained Welcomes.
     ///
@@ -476,7 +493,7 @@ where
     pub fn outbound_fanout_retry_delay_ms(&self, group_id: &GroupId) -> AccountResult<Option<u64>> {
         let now_ms = self.wall_clock.now_ms();
         let mut earliest = None;
-        for fanout in self.session.outbound_fanouts_for_group(group_id)? {
+        for fanout in self.outbound_fanouts_in_send_order(Some(group_id))? {
             let outcome = fanout.outcome();
             if outcome.accepted_targets > 0
                 && outcome.fanout_complete
@@ -560,7 +577,8 @@ where
         Ok(earliest)
     }
 
-    /// Resume every incomplete frozen fanout in original staging order.
+    /// Resume every incomplete frozen fanout, as
+    /// [`Self::outbound_fanouts_in_send_order`] lists them.
     pub async fn resume_outbound_fanouts(&mut self) -> AccountResult<AccountDeviceEffects> {
         self.resume_outbound_fanouts_for_group(None)
             .await
@@ -637,20 +655,22 @@ where
         Ok(())
     }
 
-    /// Whether the owner has asked the current pass to yield dispensable
-    /// secondary relay work to a waiting foreground send.
-    fn secondary_retry_yield_requested(&self) -> bool {
+    /// The signal by which the owner of the current pass asks it to yield to
+    /// a waiting send, if the pass has one.
+    fn relay_wait_yield(&self) -> Option<RelayWaitYield> {
         self.publication_progress
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .is_some_and(|progress| {
-                progress
-                    .secondary_retry_yield
-                    .clone()
-                    .now_or_never()
-                    .is_some()
-            })
+            .map(|progress| progress.relay_wait_yield.clone())
+    }
+
+    /// Whether the owner has asked the current pass to yield the work that
+    /// may wait, secondary retries and messages that give way, to a waiting
+    /// send.
+    pub fn relay_wait_yield_requested(&self) -> bool {
+        self.relay_wait_yield()
+            .is_some_and(|signal| signal.now_or_never().is_some())
     }
 
     /// Whether `delivery` is a group relay's copy of this account's own commit
@@ -773,10 +793,7 @@ where
         &mut self,
         group_id: Option<&GroupId>,
     ) -> AccountResult<(AccountDeviceEffects, HashSet<GroupId>)> {
-        let fanouts = match group_id {
-            Some(group_id) => self.session.outbound_fanouts_for_group(group_id)?,
-            None => self.session.outbound_fanouts()?,
-        };
+        let fanouts = self.outbound_fanouts_in_send_order(group_id)?;
         let mut output = AccountDeviceEffects::default();
         let mut queue = VecDeque::new();
         let mut blocked_groups = HashSet::new();
@@ -800,7 +817,7 @@ where
                 ))
                 .await?;
                 if status.retry_deferred
-                    && (!status.met_required_acks || self.secondary_retry_yield_requested())
+                    && (!status.met_required_acks || self.relay_wait_yield_requested())
                     && let Some(fanout_group) = fanout_group
                 {
                     // Preserve per-group staging order. An older exact event
@@ -1175,8 +1192,14 @@ where
         // size checks and start sending immediately after freezing, so mark
         // their initial due targets `Attempting` before the first durable
         // write to avoid an immediate back-to-back rewrite of the same row.
+        // A message that gives way is not marked here, because it may not be
+        // sent now.
         let mut pre_marked_due: Option<Vec<usize>> = None;
-        if bind.sealed.is_empty() && pending.is_none() && !is_group_commit(&fanout) {
+        if bind.sealed.is_empty()
+            && pending.is_none()
+            && !is_group_commit(&fanout)
+            && !fanout.gives_way()
+        {
             let now_ms = self.wall_clock.now_ms();
             if !is_secondary_retention_expired(&fanout, now_ms)
                 && !is_secondary_retention_eligible(&fanout)
@@ -1455,16 +1478,10 @@ where
                 self.session.put_outbound_fanout(&fanout)?;
             }
         }
-        let secondary_retry_yield = is_secondary_retention_eligible(&fanout)
-            .then(|| {
-                self.publication_progress
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .as_ref()
-                    .map(|progress| progress.secondary_retry_yield.clone())
-            })
+        let relay_wait_yield = (fanout.gives_way() || is_secondary_retention_eligible(&fanout))
+            .then(|| self.relay_wait_yield())
             .flatten();
-        let yield_before_attempt = secondary_retry_yield
+        let yield_before_attempt = relay_wait_yield
             .as_ref()
             .is_some_and(|signal| signal.clone().now_or_never().is_some());
         let due = if yield_before_attempt {
@@ -1646,7 +1663,7 @@ where
                         break;
                     }
                     if ready.is_empty() {
-                        if let Some(signal) = &secondary_retry_yield {
+                        if let Some(signal) = &relay_wait_yield {
                             // Only relay futures are yielded/cancelled. No engine
                             // transaction or confirmation future is dropped, and
                             // ready receipts win ties.

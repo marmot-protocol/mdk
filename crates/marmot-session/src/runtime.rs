@@ -246,16 +246,18 @@ const PENDING_COMMIT_REACHABILITY_READ_INTERVAL_MS: u64 = 60 * 60 * 1_000;
 
 type PublicationProgressObserver =
     Arc<dyn Fn(GroupAuthorityView<'_>, &PublishedApplicationMessage) + Send + Sync>;
-type SecondaryRetryYield = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+type RelayWaitYield = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
 #[derive(Clone)]
 struct PublicationProgress {
     observe: PublicationProgressObserver,
-    secondary_retry_yield: SecondaryRetryYield,
+    relay_wait_yield: RelayWaitYield,
 }
 type PublicationProgressSlot = Arc<std::sync::Mutex<Option<PublicationProgress>>>;
 
-/// Restore the previous observer even when the owning convergence future is dropped.
-struct PublicationProgressGuard {
+/// Restores the previous observer and yield signal when a pass ends, also
+/// when its future is dropped. Passes nest, so the inner guard drops first.
+#[must_use = "the pass ends when this drops"]
+pub struct PublicationProgressGuard {
     slot: PublicationProgressSlot,
     previous: Option<PublicationProgress>,
 }

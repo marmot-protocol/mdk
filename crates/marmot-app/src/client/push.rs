@@ -16,6 +16,11 @@ mod repair;
 mod tests;
 pub(crate) mod triggers;
 
+/// A future for each push pass that resolves once a durable send waits for
+/// the account worker, or the account stops.
+pub(crate) type WaitingSend =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 use announce::PushShareTarget;
 pub(crate) use announce::{AcceptedPushAnnounce, PushAnnounceTiming, PushFetchClock};
 #[cfg(test)]
@@ -784,9 +789,18 @@ impl AppClient {
             })
     }
 
+    /// Let this push pass give way to a durable send that waits for the
+    /// worker, until the returned guard drops. A push pass that a command
+    /// needs finished, such as the removal before a leave, takes none.
+    fn give_way_to_durable_sends(&self) -> Option<marmot_session::PublicationProgressGuard> {
+        let waiting_send = self.waiting_send.as_ref()?;
+        Some(self.runtime.yield_relay_waits_to(waiting_send()))
+    }
+
     pub(crate) async fn share_push_registration(
         &mut self,
     ) -> Result<notifications::PushRegistrationShareOutcome, AppError> {
+        let _pass = self.give_way_to_durable_sends();
         self.share_push_registration_inner(None)
             .await
             .map(|(outcome, _)| outcome)
@@ -831,6 +845,9 @@ impl AppClient {
         for (removal_idx, (group_id_hex, retired_registration)) in
             pending_removals.iter().enumerate()
         {
+            if self.runtime.relay_wait_yield_requested() {
+                break;
+            }
             attempted_groups.insert(group_id_hex.clone());
             self.app.mark_push_registration_removal_attempted(
                 &account.label,
@@ -1157,6 +1174,9 @@ impl AppClient {
                     )?;
                     continue;
                 }
+                if self.runtime.relay_wait_yield_requested() {
+                    break;
+                }
                 attempted_groups.insert(group_id_hex.clone());
                 self.app.mark_push_registration_share_attempted(
                     &account.label,
@@ -1444,6 +1464,7 @@ impl AppClient {
         if self.push_gossip_held() {
             return false;
         }
+        let _pass = self.give_way_to_durable_sends();
         let snapshots_pending = self.send_owed_push_snapshots().await;
         let shares_pending = self.retry_pending_push_registration_shares().await;
         // After the shares: one sent after a join window ends is the announce.

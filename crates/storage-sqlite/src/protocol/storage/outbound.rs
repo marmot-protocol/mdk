@@ -594,6 +594,7 @@ mod tests {
                         app_event_id: app_event_id.into(),
                         source_epoch: EpochId(0),
                         retention: AppMessageRetentionDecision::new(100, 30),
+                        gives_way: false,
                     })
                     .unwrap();
                 let json: serde_json::Value =
@@ -636,6 +637,7 @@ mod tests {
                 app_event_id: "durable-app-event".into(),
                 source_epoch: EpochId(7),
                 retention: AppMessageRetentionDecision::new(100, 30),
+                gives_way: false,
             })
             .unwrap();
 
