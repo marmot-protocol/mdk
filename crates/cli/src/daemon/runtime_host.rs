@@ -15,12 +15,22 @@ pub(crate) struct DaemonState {
     pub(crate) last_runtime_activity: Option<DaemonRuntimeActivityReport>,
 }
 
+/// The daemon's runtime, with the app and the account home it was made from.
+/// Hosted commands read through that app. One of their own would open every
+/// database again.
+#[derive(Clone)]
+pub(crate) struct HostedRuntime {
+    pub(crate) account_home: marmot_account::AccountHome,
+    pub(crate) app: marmot_app::MarmotApp,
+    pub(crate) runtime: marmot_app::MarmotAppRuntime,
+}
+
 #[derive(Default)]
 pub(crate) struct AppRuntimeHost {
     /// Kept from the moment it is open, so that a start that fails for one
     /// account leaves the others served, and `abort_all` can shut a runtime
     /// down whose start was cancelled.
-    pub(crate) runtime: Option<marmot_app::MarmotAppRuntime>,
+    pub(crate) runtime: Option<HostedRuntime>,
     /// Whether `runtime` has started completely. A start ends early at an account that fails.
     pub(crate) started: bool,
     pub(crate) bridge: Option<JoinHandle<()>>,
@@ -51,8 +61,8 @@ impl Default for StartGate {
 
 impl AppRuntimeHost {
     pub(crate) async fn abort_all(&mut self) {
-        if let Some(runtime) = &self.runtime {
-            runtime.shutdown().await;
+        if let Some(hosted) = &self.runtime {
+            hosted.runtime.shutdown().await;
         }
         if let Some(handle) = self.bridge.take() {
             handle.abort();
@@ -80,22 +90,9 @@ impl DaemonDefaults {
         let keychain_service = crate::resolve_keychain_service(self.keychain_service.clone());
         crate::open_account_home(self.root.as_path(), secret_store, &keychain_service)
     }
-
-    fn command_app(
-        &self,
-    ) -> Result<(marmot_account::AccountHome, marmot_app::MarmotApp), crate::WnError> {
-        let account_home = self.account_home()?;
-        let app = crate::app_for(
-            &self.root,
-            Some(self.relay.clone()),
-            self.discovery_relays.clone(),
-            account_home.clone(),
-        )?;
-        Ok((account_home, app))
-    }
 }
 
-/// Reconcile the app runtime under the workers lock and return a cloned runtime handle so the
+/// Reconcile the app runtime under the workers lock and return a clone of it so the
 /// caller can perform relay I/O WITHOUT holding the lock. The lock is held only for the
 /// host-mutating reconcile (runtime create / bridge spawn / account reconcile), matching the
 /// subscription handlers and fixing the head-of-line blocking in #633. Fails when no runtime could
@@ -104,7 +101,7 @@ pub(crate) async fn reconcile_and_clone_runtime(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
-) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
+) -> Result<HostedRuntime, crate::WnError> {
     reconcile_app_runtime(defaults, state, &mut workers.lock().await.runtime).await
 }
 
@@ -126,14 +123,14 @@ pub(crate) async fn handle_app_runtime_nip46_request(
             Err(crate::WnError::MissingNip46Mode { command: "nip46" }),
         ));
     }
-    let runtime = match reconcile_and_clone_runtime(defaults, state, workers).await {
-        Ok(runtime) => runtime,
+    let hosted = match reconcile_and_clone_runtime(defaults, state, workers).await {
+        Ok(hosted) => hosted,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
     let output = dispatch_hosted_nip46_pairing(
         cli,
         defaults,
-        &runtime,
+        &hosted,
         import_bunker.take(),
         Box::new(|_uri| {
             Box::pin(async move { Err(crate::WnError::MissingNip46Mode { command: "nip46" }) })
@@ -162,8 +159,8 @@ pub(crate) async fn handle_nip46_pair_connection(
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let runtime = match reconcile_and_clone_runtime(defaults, state, workers).await {
-        Ok(runtime) => runtime,
+    let hosted = match reconcile_and_clone_runtime(defaults, state, workers).await {
+        Ok(hosted) => hosted,
         Err(err) => {
             let output = crate::command_output_result(cli.json, Err(err));
             let _ = write_stream_response(
@@ -183,7 +180,7 @@ pub(crate) async fn handle_nip46_pair_connection(
     let pairing_fut = dispatch_hosted_nip46_pairing(
         cli_ref,
         defaults,
-        &runtime,
+        &hosted,
         None,
         Box::new(move |uri| {
             let tx = offer_tx.clone();
@@ -234,11 +231,10 @@ pub(crate) async fn handle_nip46_pair_connection(
 async fn dispatch_hosted_nip46_pairing<'a>(
     cli: &Cli,
     defaults: &DaemonDefaults,
-    runtime: &marmot_app::MarmotAppRuntime,
+    hosted: &HostedRuntime,
     import_bunker: Option<ImportBunkerUri>,
     on_pairing_offer: crate::commands::nip46::PairingOfferCallback<'a>,
 ) -> Result<crate::CommandOutput, crate::WnError> {
-    let (account_home, app) = defaults.command_app()?;
     match cli.command.clone() {
         crate::Command::Login {
             nip46,
@@ -248,9 +244,9 @@ async fn dispatch_hosted_nip46_pairing<'a>(
             ..
         } => {
             crate::commands::nip46::nip46_login_with_runtime(
-                &account_home,
-                &app,
-                runtime,
+                &hosted.account_home,
+                &hosted.app,
+                &hosted.runtime,
                 crate::commands::nip46::Nip46LoginOptions {
                     command: "login",
                     pair: nip46,
@@ -272,9 +268,9 @@ async fn dispatch_hosted_nip46_pairing<'a>(
             command: crate::AccountCommand::Nip46 { command },
         } => {
             crate::commands::nip46::nip46_command_with_runtime(
-                &account_home,
-                &app,
-                runtime,
+                &hosted.account_home,
+                &hosted.app,
+                &hosted.runtime,
                 command,
                 crate::commands::account::AccountCommandContext {
                     account_flag: cli.account.clone(),
@@ -303,14 +299,15 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
         Ok(None) => return None,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
-    let runtime = match reconcile_and_clone_runtime(defaults, state, workers).await {
-        Ok(runtime) => runtime,
+    let hosted = match reconcile_and_clone_runtime(defaults, state, workers).await {
+        Ok(hosted) => hosted,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
     request.import_nsec = import_nsec.take().map(ImportNsec::into_inner);
     // create_or_import_account drives relay I/O through the cloned runtime handle (internally
     // synchronized), so it runs off the workers lock.
-    let output = runtime
+    let output = hosted
+        .runtime
         .create_or_import_account(request)
         .await
         .map_err(crate::commands::account::map_account_setup_error)
@@ -333,36 +330,36 @@ pub(crate) async fn handle_app_runtime_command_request(
         return None;
     }
     if is_local_only_hosted_command(cli) {
-        let (existing_runtime, relay_list_edits) = {
+        let (existing, relay_list_edits) = {
             let guard = workers.lock().await;
             (
                 guard.runtime.runtime.clone(),
                 guard.relay_list_edits.clone(),
             )
         };
-        if let Some(runtime) = existing_runtime {
-            return Some(run_hosted_command(cli, defaults, &runtime, &relay_list_edits).await);
+        if let Some(hosted) = existing {
+            return Some(run_hosted_command(cli, &hosted, &relay_list_edits).await);
         }
-        let runtime = match open_app_runtime(defaults) {
-            Ok(runtime) => runtime,
+        let hosted = match open_app_runtime(defaults) {
+            Ok(hosted) => hosted,
             Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
         };
-        let output = run_hosted_command(cli, defaults, &runtime, &relay_list_edits).await;
-        runtime.shutdown().await;
+        let output = run_hosted_command(cli, &hosted, &relay_list_edits).await;
+        hosted.runtime.shutdown().await;
         return Some(output);
     }
-    let (runtime, relay_list_edits) = {
+    let (hosted, relay_list_edits) = {
         let mut guard = workers.lock().await;
         (
             reconcile_app_runtime(defaults, state, &mut guard.runtime).await,
             guard.relay_list_edits.clone(),
         )
     };
-    let runtime = match runtime {
-        Ok(runtime) => runtime,
+    let hosted = match hosted {
+        Ok(hosted) => hosted,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
-    Some(run_hosted_command(cli, defaults, &runtime, &relay_list_edits).await)
+    Some(run_hosted_command(cli, &hosted, &relay_list_edits).await)
 }
 
 fn is_local_only_hosted_command(cli: &Cli) -> bool {
@@ -378,18 +375,13 @@ fn is_local_only_hosted_command(cli: &Cli) -> bool {
 /// so callers run it off the workers lock.
 async fn run_hosted_command(
     cli: &Cli,
-    defaults: &DaemonDefaults,
-    runtime: &marmot_app::MarmotAppRuntime,
+    hosted: &HostedRuntime,
     relay_list_edits: &RelayListEdits,
 ) -> CliOutput {
-    let (account_home, app) = match defaults.command_app() {
-        Ok(context) => context,
-        Err(err) => return crate::command_output_result(cli.json, Err(err)),
-    };
     let ctx = CommandContext {
-        account_home: &account_home,
-        app: &app,
-        runtime,
+        account_home: &hosted.account_home,
+        app: &hosted.app,
+        runtime: &hosted.runtime,
         account_flag: cli.account.clone(),
         relay: cli.relay.clone(),
         host: RuntimeHost::Daemon(relay_list_edits),
@@ -492,7 +484,7 @@ pub(crate) async fn restart_synced_account(
 ) {
     // Without a runtime there is no worker to restart: bringing it up is enough. Otherwise
     // clone the handle and restart off the lock.
-    let runtime = {
+    let hosted = {
         let mut guard = workers.lock().await;
         if guard.runtime.runtime.is_none() {
             let _ = reconcile_app_runtime(defaults, state.clone(), &mut guard.runtime).await;
@@ -501,25 +493,20 @@ pub(crate) async fn restart_synced_account(
             guard.runtime.runtime.clone()
         }
     };
-    let Some(runtime) = runtime else {
+    let Some(hosted) = hosted else {
         return;
     };
-    if let Some(account_id) = resolve_app_runtime_account_id(defaults, selector).await {
-        if let Err(err) = runtime.restart_account(&account_id).await {
+    if let Ok(account) = crate::resolve_account(&hosted.account_home, selector) {
+        if let Err(err) = hosted
+            .runtime
+            .restart_account(&account.account_id_hex)
+            .await
+        {
             record_runtime_activity_error(&state, err.to_string());
         }
     } else {
         let _ = reconcile_and_clone_runtime(defaults, state, workers).await;
     }
-}
-
-pub(crate) async fn resolve_app_runtime_account_id(
-    defaults: &DaemonDefaults,
-    selector: Option<String>,
-) -> Option<String> {
-    crate::resolve_account(&defaults.account_home().ok()?, selector)
-        .ok()
-        .map(|account| account.account_id_hex)
 }
 
 /// Bring the daemon's runtime and its accounts' workers up, and return the runtime.
@@ -530,17 +517,18 @@ pub(crate) async fn reconcile_app_runtime(
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     host: &mut AppRuntimeHost,
-) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
+) -> Result<HostedRuntime, crate::WnError> {
     let first_start = host.runtime.is_none();
-    let runtime = match &host.runtime {
-        Some(runtime) => runtime.clone(),
+    let hosted = match &host.runtime {
+        Some(hosted) => hosted.clone(),
         None => {
-            let runtime = open_app_runtime(defaults)
+            let hosted = open_app_runtime(defaults)
                 .inspect_err(|err| record_runtime_activity_error(&state, err.to_string()))?;
-            host.runtime = Some(runtime.clone());
-            runtime
+            host.runtime = Some(hosted.clone());
+            hosted
         }
     };
+    let runtime = &hosted.runtime;
     if host
         .bridge
         .as_ref()
@@ -571,23 +559,25 @@ pub(crate) async fn reconcile_app_runtime(
     if let Err(err) = result {
         record_runtime_activity_error(&state, err.to_string());
     }
-    Ok(runtime)
+    Ok(hosted)
 }
 
-pub(crate) fn open_app_runtime(
-    defaults: &DaemonDefaults,
-) -> Result<marmot_app::MarmotAppRuntime, crate::WnError> {
+pub(crate) fn open_app_runtime(defaults: &DaemonDefaults) -> Result<HostedRuntime, crate::WnError> {
     let account_home = defaults.account_home()?;
-    let app = crate::app_for_role(
+    let app = crate::app_for(
         &defaults.root,
         Some(defaults.relay.clone()),
         defaults.discovery_relays.clone(),
-        account_home,
+        account_home.clone(),
         false,
     )?;
     let runtime = app.runtime();
     marmot_app::configure_product_analytics_from_environment(&runtime, "daemon");
-    Ok(runtime)
+    Ok(HostedRuntime {
+        account_home,
+        app,
+        runtime,
+    })
 }
 
 pub(crate) fn spawn_app_runtime_bridge(

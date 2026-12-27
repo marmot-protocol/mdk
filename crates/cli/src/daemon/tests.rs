@@ -1731,7 +1731,8 @@ async fn abort_all_shuts_down_a_runtime_whose_start_was_cancelled() {
         .runtime
         .runtime
         .clone()
-        .expect("a cancelled start leaves its runtime for abort_all");
+        .expect("a cancelled start leaves its runtime for abort_all")
+        .runtime;
     workers.abort_all().await;
     assert!(runtime.is_stopping());
     assert!(workers.runtime.runtime.is_none());
@@ -1759,7 +1760,8 @@ async fn a_start_that_one_account_fails_serves_the_others_and_completes_without_
 
     let runtime = reconcile_app_runtime(&defaults, state.clone(), &mut host)
         .await
-        .expect("the runtime stays");
+        .expect("the runtime stays")
+        .runtime;
     assert_eq!(
         recorded_errors(),
         ["backend failure: file is not a database"]
@@ -2854,7 +2856,11 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
     // without reconciling workers or dialing any relay.
     let runtime = app.runtime();
     let workers = SharedDaemonWorkers::default();
-    workers.lock().await.runtime.runtime = Some(runtime.clone());
+    workers.lock().await.runtime.runtime = Some(HostedRuntime {
+        account_home,
+        app,
+        runtime: runtime.clone(),
+    });
     let state = Arc::new(Mutex::new(DaemonState {
         pid: std::process::id(),
         started_at: 0,

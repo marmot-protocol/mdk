@@ -43,9 +43,9 @@ Each top-level command maps to a `*Command` enum in `src/args.rs` and a handler 
 behavior and JSON fields are documented in the README; the rules below are the ones to preserve when editing.
 
 - A command that works with an app runtime has one handler, `foo_command(ctx, command)`, and one arm in
-  `commands::run_command`. `wnd` calls that table with the runtime it hosts, and `wn` without a daemon with one of its
-  own. A handler looks at `ctx.host` only where the two have to differ. Both programs ask `runs_on_runtime` which
-  commands the table answers; every new command goes there on one side or the other.
+  `commands::run_command`. `wnd` calls that table with the runtime it hosts and the app behind it, and `wn` without a
+  daemon with a pair of its own. A handler looks at `ctx.host` only where the two have to differ. Both programs ask
+  `runs_on_runtime` which commands the table answers; every new command goes there on one side or the other.
 - Whoever opens an app runtime calls `runtime.shutdown()` before `wn` exits, whatever the command's result. For the
   table `run_one_shot` does it; account setup, remote-signer login and `sync` open their own. The runtime hosts every
   local account's worker. Exiting without shutdown cuts a recovery request in flight, and that cut persists as the
