@@ -14,7 +14,7 @@ use futures::future::{BoxFuture, join_all};
 use marmot_observability::{PerformanceRecorder, RuntimePerformanceSnapshot};
 
 use super::*;
-use crate::AccountManager;
+use crate::{AccountManager, MarmotAppRuntime};
 
 const SETTLE: Duration = Duration::from_secs(10);
 
@@ -150,7 +150,7 @@ fn host_reads(
 /// series nor the unit's counts it. The group reads find their group hydrated, so
 /// they send no hydration request.
 async fn reads_from_published_state(
-    accounts: &AccountManager,
+    runtime: &MarmotAppRuntime,
     account: &str,
     telemetry: &PerformanceRecorder,
     group: &GroupId,
@@ -176,7 +176,7 @@ async fn reads_from_published_state(
             answers!(stringify!($read); $read $(, $arg)*)
         };
         ($label:expr; $read:ident $(, $arg:expr)*) => {
-            timeout(SETTLE, accounts.$read(account $(, $arg)*))
+            timeout(SETTLE, runtime.$read(account $(, $arg)*))
                 .await
                 .unwrap_or_else(|_| panic!("a held {behind:?} keeps {} waiting", $label))
         };
@@ -474,7 +474,7 @@ async fn host_reads_wait_behind_held_worker_units() {
     )
     .await;
     reads_from_published_state(
-        &runtime.accounts(),
+        &runtime,
         "alice",
         &telemetry,
         &group,
@@ -527,7 +527,7 @@ async fn host_reads_wait_behind_held_worker_units() {
         probe_held_unit(&lane, &telemetry, &group, RuntimeOp::ReadQueueBehindCatchUp).await;
     held.earlier = 1;
     reads_from_published_state(
-        &runtime.accounts(),
+        &runtime,
         "alice",
         &telemetry,
         &group,
@@ -587,7 +587,7 @@ async fn host_reads_wait_behind_held_worker_units() {
     // The reads of A answer although the lane is full, and so does a member
     // read whose profile load fails.
     reads_from_published_state(
-        &runtime.accounts(),
+        &runtime,
         "alice",
         &telemetry,
         &group,
@@ -715,7 +715,7 @@ async fn host_reads_wait_behind_a_held_convergence_pass() {
     )
     .await;
     reads_from_published_state(
-        &runtime.accounts(),
+        &runtime,
         "bob",
         &telemetry,
         &group,

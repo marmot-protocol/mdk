@@ -235,6 +235,24 @@ class ReadClassesDoc(TreeTest):
         self.assertTrue(any("`listed`" in f and "R3 from A" in f for f in found))
         self.assertTrue(any("`worker_read` is listed from A" in f for f in found))
 
+    def test_a_read_in_a_feature_file_is_checked(self):
+        write(self.root, "crates/marmot-app/src/runtime/devices.rs", """
+impl MarmotAppRuntime {
+    pub async fn listed(&self) {
+        self.accounts
+            .read_from_state(account_ref, ReadClass::R2, f)
+    }
+    pub async fn unlisted(&self) {
+        self.accounts
+            .read_command(account_ref, ReadClass::R6, f)
+    }
+}
+""")
+        self.doc("| R2, x | from A: `listed` |")
+        found = rules.check_read_classes_doc(self.root)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("`unlisted`", found[0])
+
 
 if __name__ == "__main__":
     unittest.main()

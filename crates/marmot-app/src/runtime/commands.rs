@@ -1,6 +1,6 @@
-//! [`AccountManager`] command-RPC wrappers: each sends an
-//! [`AccountWorkerCommand`] to the per-account worker and awaits its oneshot
-//! reply.
+//! How the runtime asks an account's worker: [`AccountManager`]'s helpers that
+//! send an [`AccountWorkerCommand`], or read the worker's published state, and
+//! await the answer, and the operations that no feature file holds yet.
 
 use crate::RuntimePerformanceOperation as RuntimeOp;
 use zeroize::Zeroizing;
@@ -39,7 +39,7 @@ use marmot_observability::AppPerformanceOperation;
 /// How a read answered from A behaves where its worker command differs: the
 /// wait a request to the worker takes, and whether a failure is counted.
 #[derive(Clone, Copy)]
-enum StateRead {
+pub(super) enum StateRead {
     /// An in-memory read the worker answers through `reply`, within the
     /// local wait.
     Local,
@@ -121,7 +121,7 @@ impl WorkerCommands {
 }
 
 impl AccountManager {
-    async fn read_command<T>(
+    pub(super) async fn read_command<T>(
         &self,
         account_ref: &str,
         class: ReadClass,
@@ -133,7 +133,7 @@ impl AccountManager {
             .await
     }
 
-    async fn send_command<T>(
+    pub(super) async fn send_command<T>(
         &self,
         account_ref: &str,
         command: impl FnOnce(oneshot::Sender<Result<T, AppError>>) -> AccountWorkerCommand,
@@ -161,7 +161,7 @@ impl AccountManager {
     /// with no queue wait. The worker answers instead, through `command`,
     /// before its first publish and for a published failure that has no
     /// exact copy ([`reissue`]).
-    async fn read_from_state<T>(
+    pub(super) async fn read_from_state<T>(
         &self,
         account_ref: &str,
         class: ReadClass,
@@ -1759,210 +1759,6 @@ impl AccountManager {
         .await
     }
 
-    pub async fn linked_devices(
-        &self,
-        account_ref: &str,
-    ) -> Result<Vec<crate::LinkedDevice>, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            DeviceSyncCommand::LinkedDevices { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn chat_history_imports(
-        &self,
-        account_ref: &str,
-    ) -> Result<Vec<crate::ChatHistoryImport>, AppError> {
-        self.read_from_state(
-            account_ref,
-            ReadClass::R2,
-            StateRead::DiagnosedLocal,
-            ReadState::chat_history_imports,
-            |respond| DeviceSyncCommand::ChatHistoryImports { respond }.into(),
-        )
-        .await
-    }
-
-    pub async fn key_package_refresh_overdue(&self, account_ref: &str) -> Result<bool, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            MaintenanceCommand::KeyPackageRefreshOverdue { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn unrecognized_sign_ins(
-        &self,
-        account_ref: &str,
-    ) -> Result<Vec<crate::UnrecognizedSignIn>, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            DeviceSyncCommand::UnrecognizedSignIns { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn answer_sign_in(
-        &self,
-        account_ref: &str,
-        slot_id_hex: &str,
-        response: crate::SignInResponse,
-    ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::AnswerSignIn {
-                slot_id_hex: slot_id_hex.to_owned(),
-                response,
-                respond,
-            }
-            .into()
-        })
-        .await
-    }
-
-    pub async fn check_sign_ins(
-        &self,
-        account_ref: &str,
-    ) -> Result<Vec<crate::UnrecognizedSignIn>, AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::CheckSignIns { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn start_fresh(&self, account_ref: &str) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::StartFresh { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn started_fresh(&self, account_ref: &str) -> Result<bool, AppError> {
-        self.read_from_state(
-            account_ref,
-            ReadClass::R2,
-            StateRead::DiagnosedLocal,
-            ReadState::started_fresh,
-            |respond| DeviceSyncCommand::StartedFresh { respond }.into(),
-        )
-        .await
-    }
-
-    pub async fn compromise_warning(
-        &self,
-        account_ref: &str,
-    ) -> Result<Vec<crate::CompromiseWarningItem>, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            DeviceSyncCommand::CompromiseWarning { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn dismiss_compromise_warning(&self, account_ref: &str) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::DismissCompromiseWarning { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn peer_pq_key_alerts(
-        &self,
-        account_ref: &str,
-    ) -> Result<Vec<crate::PeerPqKeyAlert>, AppError> {
-        self.read_from_state(
-            account_ref,
-            ReadClass::R6,
-            StateRead::DiagnosedLocal,
-            ReadState::peer_pq_key_alerts,
-            |respond| DeviceSyncCommand::PeerPqKeyAlerts { respond }.into(),
-        )
-        .await
-    }
-
-    pub async fn confirm_peer_pq_key(
-        &self,
-        account_ref: &str,
-        peer_account_id_hex: &str,
-        observed_pq_key_hash_hex: Option<&str>,
-    ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::ConfirmPeerPqKey {
-                account_id_hex: peer_account_id_hex.to_owned(),
-                observed_pq_key_hash_hex: observed_pq_key_hash_hex.map(str::to_owned),
-                respond,
-            }
-            .into()
-        })
-        .await
-    }
-
-    pub async fn dismiss_peer_pq_key_alert(
-        &self,
-        account_ref: &str,
-        peer_account_id_hex: &str,
-        observed_pq_key_hash_hex: Option<&str>,
-    ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::DismissPeerPqKeyAlert {
-                account_id_hex: peer_account_id_hex.to_owned(),
-                observed_pq_key_hash_hex: observed_pq_key_hash_hex.map(str::to_owned),
-                respond,
-            }
-            .into()
-        })
-        .await
-    }
-
-    pub async fn rename_linked_device(
-        &self,
-        account_ref: &str,
-        slot_id_hex: String,
-        label: String,
-    ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::RenameLinkedDevice {
-                slot_id_hex,
-                label,
-                respond,
-            }
-            .into()
-        })
-        .await
-    }
-
-    pub async fn update_linked_device_settings(
-        &self,
-        account_ref: &str,
-        slot_id_hex: String,
-        add_to_all_chats: Option<bool>,
-        bring_history: Option<bool>,
-        keep_while_inactive: Option<bool>,
-    ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::UpdateLinkedDeviceSettings {
-                slot_id_hex,
-                add_to_all_chats,
-                bring_history,
-                keep_while_inactive,
-                respond,
-            }
-            .into()
-        })
-        .await
-    }
-
-    pub async fn remove_linked_device(
-        &self,
-        account_ref: &str,
-        slot_id_hex: String,
-    ) -> Result<(), AppError> {
-        self.send_command(account_ref, |respond| {
-            DeviceSyncCommand::RemoveLinkedDevice {
-                slot_id_hex,
-                respond,
-            }
-            .into()
-        })
-        .await
-    }
-
     /// One step of signing out through siblings (mdk#2628 D67), run in the
     /// account's worker so deliveries keep settling between steps.
     pub(crate) async fn sign_out_through_siblings_step(
@@ -1987,33 +1783,6 @@ impl AccountManager {
                 respond,
             }
             .into()
-        })
-        .await
-    }
-
-    pub async fn removed_device_leftover_chats(&self, account_ref: &str) -> Result<u32, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            DeviceSyncCommand::RemovedDeviceLeftoverChats { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn chats_closed_to_linked_devices(
-        &self,
-        account_ref: &str,
-    ) -> Result<Vec<crate::ChatClosedToLinkedDevices>, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            DeviceSyncCommand::ChatsClosedToLinkedDevices { respond }.into()
-        })
-        .await
-    }
-
-    pub async fn device_security_status(
-        &self,
-        account_ref: &str,
-    ) -> Result<crate::DeviceSecurityStatus, AppError> {
-        self.read_command(account_ref, ReadClass::R6, StateRead::Local, |respond| {
-            DeviceSyncCommand::DeviceSecurityStatus { respond }.into()
         })
         .await
     }
