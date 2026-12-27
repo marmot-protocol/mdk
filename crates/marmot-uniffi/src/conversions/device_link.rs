@@ -81,7 +81,8 @@ pub enum NewDeviceLinkStateFfi {
     /// Waiting for a device already signed in to answer. Ask the user to
     /// open the app there.
     WaitingForAnswer,
-    /// Both screens show `code`. Offer "They match" and cancel.
+    /// Both screens show `code`. Offer "They match", "They don't match" and
+    /// cancel.
     Comparing {
         code: Vec<DeviceLinkEmojiFfi>,
     },
@@ -120,7 +121,8 @@ impl From<NewDeviceLinkState> for NewDeviceLinkStateFfi {
 pub enum DeviceLinkPromptStateFfi {
     /// Checking the sign-in's KeyPackage, or waiting for the code.
     Preparing,
-    /// Both screens show `code`. Offer Link device and Not now.
+    /// Both screens show `code`. Offer Link device, "They don't match" and Not
+    /// now.
     Comparing {
         code: Vec<DeviceLinkEmojiFfi>,
     },
@@ -195,7 +197,8 @@ impl From<DeviceLinkPromptState> for DeviceLinkPromptStateFfi {
 /// A new sign-in this device can link, as its prompt shows it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceLinkPromptFfi {
-    /// Opaque local id that `link_device` and `decline_device_link` take.
+    /// Opaque local id that `link_device`, `report_device_link_prompt_mismatch`
+    /// and `decline_device_link` take.
     pub prompt_id: String,
     /// The sign-in's KeyPackage slot, 64 lowercase hex characters, once its
     /// KeyPackage was found.

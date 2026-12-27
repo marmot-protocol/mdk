@@ -48,6 +48,19 @@ impl Marmot {
             .into())
     }
 
+    /// On the new device: the user says the emoji differ, which can mean that
+    /// someone is interfering. Both devices then show `CodesDiffer`.
+    pub async fn report_device_link_mismatch(
+        &self,
+        account_ref: String,
+    ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .report_device_link_mismatch(&account_ref)
+            .await?
+            .into())
+    }
+
     /// On the new device: cancel the link.
     pub async fn cancel_device_link(
         &self,
@@ -76,6 +89,20 @@ impl Marmot {
         Ok(self
             .runtime
             .link_device(&account_ref, &prompt_id, choices)
+            .await?
+            .into())
+    }
+
+    /// On a device already signed in: the user says the emoji differ. The
+    /// prompt stays and shows `CodesDiffer`, like the new device.
+    pub async fn report_device_link_prompt_mismatch(
+        &self,
+        account_ref: String,
+        prompt_id: String,
+    ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .report_device_link_prompt_mismatch(&account_ref, &prompt_id)
             .await?
             .into())
     }

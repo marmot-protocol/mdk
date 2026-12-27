@@ -858,10 +858,11 @@ joining banner while `remaining` is positive. On the approver the count measures
 approver's chats that take no device of this account, which `total` leaves out; the approver lists them through
 `marmot_chats_closed_to_linked_devices`. An empty list means progress is unavailable. Re-read on `MARMOT_EVENT_DEVICE_LINK_CHANGED`.
 
-`marmot_start_device_link`, `marmot_confirm_device_link_match` and `marmot_cancel_device_link` (on the new device),
-`marmot_link_device` and `marmot_decline_device_link` (on a device already signed in) and
-`marmot_device_link_snapshot` each block on the account worker and write an owned `MarmotDeviceLinkSnapshot`; free it
-with `marmot_device_link_snapshot_free`. `new_device` is NULL unless this device asked to be linked. Both
+`marmot_start_device_link`, `marmot_confirm_device_link_match`, `marmot_report_device_link_mismatch` and
+`marmot_cancel_device_link` (on the new device), `marmot_link_device`, `marmot_report_device_link_prompt_mismatch` and
+`marmot_decline_device_link` (on a device already signed in) and `marmot_device_link_snapshot` each block on the
+account worker and write an owned `MarmotDeviceLinkSnapshot`; free it with `marmot_device_link_snapshot_free`.
+`new_device` is NULL unless this device asked to be linked. Both
 `MarmotNewDeviceLinkState` and each prompt's `MarmotDeviceLinkPromptState` are tagged unions: `Comparing` carries
 `code`/`code_len` emoji with screen-reader descriptions, `CannotLink` carries `missing`/`missing_len`,
 `UpdateNewDevice`/`UpdateThisDevice` (and the end reason `UpdateOtherDevice`) name the device whose

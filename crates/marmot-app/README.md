@@ -1214,6 +1214,8 @@ link (`new_device`) and the prompts for sign-ins this device can link (`prompts`
   group arrives, which the new device makes as soon as it joins; with none within an hour, this device removes it
   again and both sides show `LinkFailed`. A prompt also says when the sign-in can't be linked, when the account has
   20 devices, when several sign-ins compete, and who added the device on another device.
+- When the user says the emoji differ, `report_device_link_mismatch` on the new device, or
+  `report_device_link_prompt_mismatch` on the other one, ends the link with `CodesDiffer` on both.
 - For explicit local repair, `reset_device_group_for_repair` follows the [shared reset contract](../marmot-uniffi/README.md#explicit-local-device-group-reset-before-fresh-pairing)
   before fresh pairing: it preserves ordinary data but discards this copy's device-group continuity, may refuse while
   busy, and does not guarantee fresh admission. Offer it when the snapshot's `device_group_stalled` is set: this device
