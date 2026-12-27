@@ -440,14 +440,30 @@ impl SettlementEscalation {
     }
 }
 
+fn cooldown_duration(policy: &storage_sqlite::RecoveryUnitPolicy, step: u32) -> u64 {
+    policy
+        .cooldown_base_seconds
+        .saturating_mul(1u64.checked_shl(step).unwrap_or(u64::MAX))
+        .min(policy.cooldown_cap_seconds)
+}
+
 pub(super) fn cooldown_escalation(
     before: Option<&storage_sqlite::RecoveryRelayHealth>,
     after: Option<&storage_sqlite::RecoveryRelayHealth>,
+    policy: &storage_sqlite::RecoveryUnitPolicy,
     now: u64,
 ) -> Option<CooldownEscalation> {
     let after = after?;
     let before_step = before.map_or(0, |health| health.cooldown_step);
     if after.cooldown_step <= before_step {
+        return None;
+    }
+    // Emit on entry into cooldown (`before_step == 0`) or while the cooldown
+    // duration is still growing toward `cooldown_cap_seconds`. Once a relay is
+    // already at the cap, further failures keep incrementing
+    // `recovery_failures` without re-escalating or repeating warnings.
+    if before_step > 0 && cooldown_duration(policy, before_step - 1) >= policy.cooldown_cap_seconds
+    {
         return None;
     }
     let cooldown_seconds = after

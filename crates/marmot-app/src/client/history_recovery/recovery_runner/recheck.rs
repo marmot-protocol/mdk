@@ -547,8 +547,12 @@ pub(super) fn settle(
         } else {
             None
         };
-        let cooldown =
-            super::cooldown_escalation(before_health.as_ref(), after_health.as_ref(), turn.now);
+        let cooldown = super::cooldown_escalation(
+            before_health.as_ref(),
+            after_health.as_ref(),
+            &policy.unit,
+            turn.now,
+        );
         if moved {
             turn.app.record_recovery_recheck(
                 &key.route,

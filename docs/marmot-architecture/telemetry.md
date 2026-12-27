@@ -135,7 +135,7 @@ Its snapshot is `RelayTelemetrySnapshot.recovery: Vec<RelayRecoveryStats>`.
 | --- | --- | --- |
 | `recovery[].relay_index` | Opaque device-local relay index. | Local-only index; not a URL. |
 | `recovery[].failures` | Required-relay recovery quanta that failed on this relay (`Unreachable`, `RateLimited`, `Refused`, debt `NoProgress`, or zero-progress re-check failure). | Count by opaque index. |
-| `recovery[].cooldown_escalations` | Transitions where this relay entered or stepped up persistent recovery cooldown (`cooldown_step` increased). | Count by opaque index. |
+| `recovery[].cooldown_escalations` | Transitions where this relay entered recovery cooldown or stepped up its cooldown duration toward the cap. | Count by opaque index. |
 | `recovery[].unit_breaks` | Transitions where a `(route, relay)` recovery unit broke (`NoProgress` or `Refused`). | Count by opaque index. |
 
 Best-effort relays, healthy advances, and normal completed NIP-77 re-check passes do not increment these counters.

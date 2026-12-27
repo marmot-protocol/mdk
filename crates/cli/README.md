@@ -717,8 +717,10 @@ wn usage-diagnostics disable
   `inbox_changes`, `nip65_changes`, `adding`, `removing`, `retaining`), and `outcome` (`null` for preview or
   non-applicable proposals).
 - `relay-stats` prints device-local relay telemetry: aggregate lifecycle counters, cross-relay arrival spread,
-  per-relay first-deliverer and first-event/EOSE timing, and redacted relay health. It reads the live `wnd` runtime
-  when a daemon socket exists. Per-relay rows use opaque device-local indices, never relay URLs.
+  per-relay first-deliverer, first-event/EOSE timing, and history-recovery failure counters (`failures`,
+  `cooldown_escalations`, `unit_breaks`), plus redacted relay health. With `--json`, per-relay recovery failure
+  counters appear in `recovery` (omitted when empty). It reads the live `wnd` runtime when a daemon socket exists.
+  Per-relay rows use opaque device-local indices, never relay URLs.
 - `usage-diagnostics show|enable|disable` manages the local combined "Share usage and diagnostics" permission. An active
   `wnd` owns the update. Audit consent is separate. See the
   [host and operator contract](../../docs/marmot-architecture/usage-diagnostics.md) for disclosure, endpoint/key

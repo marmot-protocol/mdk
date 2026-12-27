@@ -1835,22 +1835,39 @@ async fn epoch_gap_sweep_pages_past_256_events_oldest_first_and_never_certifies_
     let (mut owner, partial) = stepping.await.unwrap();
     assert_eq!(ran(partial).outcome, Outcome::Advanced);
 
-    // Failed/unfetched suffix must NEVER be certified as covered.
+    // Pages 1 and 2 (`[floor, floor + 179]`) were proved; the failed 3rd page
+    // and unfetched 4th page (`[floor + 180, start - 1]`) must NEVER be
+    // certified as covered.
+    assert!(
+        account.covers(&route, RELAY, floor, floor + 179),
+        "first two completed pages must be certified"
+    );
     assert!(
         !account.covers(&route, RELAY, floor, start - 1),
         "partial/failed multi-page sweep must never certify the unfetched suffix"
     );
     let remaining_debt = account.debt(&route, RELAY, start - 1);
-    assert!(
-        !remaining_debt.is_empty(),
-        "unfetched suffix past the failed page must remain owed"
+    assert_eq!(
+        remaining_debt,
+        vec![RecoveryCoverageRange {
+            since_seconds: floor + 180,
+            until_seconds: start - 1,
+        }],
+        "exact failed 3rd page and unfetched 4th page must remain owed"
     );
 
     // Admitting staged history delivers the older missing commit first, in
     // strict oldest-first order, even while the newer suffix is still owed.
-    while account.admitted_events() == 0 {
+    for _ in 0..32 {
+        if account.admitted_events() > 0 {
+            break;
+        }
         owner.step().await;
     }
+    assert!(
+        account.admitted_events() > 0,
+        "staged history from pages 1-2 must admit promptly"
+    );
     let partial_admitted = account.admitted();
     assert!(
         partial_admitted.is_sorted(),

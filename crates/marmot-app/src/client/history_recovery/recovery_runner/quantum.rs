@@ -1117,8 +1117,12 @@ pub(super) fn settle(
         } else {
             None
         };
-        let cooldown =
-            super::cooldown_escalation(before_health.as_ref(), after_health.as_ref(), turn.now);
+        let cooldown = super::cooldown_escalation(
+            before_health.as_ref(),
+            after_health.as_ref(),
+            &policy.unit,
+            turn.now,
+        );
         let was_broken = before_unit
             .as_ref()
             .is_some_and(|u| matches!(u.state, storage_sqlite::RecoveryUnitState::Broken(_)));
@@ -1126,19 +1130,23 @@ pub(super) fn settle(
             matches!(u.state, storage_sqlite::RecoveryUnitState::Broken(_)) && u.probe
         });
         let before_backoff = before_unit.as_ref().map_or(0, |u| u.backoff_step);
-        let (unit_broken, probes_exhausted) = match unit.state {
-            storage_sqlite::RecoveryUnitState::Broken(reason) if !was_broken => {
-                (Some(reason), None)
+        let (unit_broken, probes_exhausted) = if relay_failure {
+            match unit.state {
+                storage_sqlite::RecoveryUnitState::Broken(reason) if !was_broken => {
+                    (Some(reason), None)
+                }
+                storage_sqlite::RecoveryUnitState::Broken(reason)
+                    if was_probing
+                        && !unit.probe
+                        && before_backoff <= policy.unit.max_broken_probes
+                        && unit.backoff_step > policy.unit.max_broken_probes =>
+                {
+                    (None, Some((reason, unit.backoff_step.saturating_sub(1))))
+                }
+                _ => (None, None),
             }
-            storage_sqlite::RecoveryUnitState::Broken(reason)
-                if was_probing
-                    && !unit.probe
-                    && before_backoff <= policy.unit.max_broken_probes
-                    && unit.backoff_step > policy.unit.max_broken_probes =>
-            {
-                (None, Some((reason, unit.backoff_step)))
-            }
-            _ => (None, None),
+        } else {
+            (None, None)
         };
         let escalation = SettlementEscalation {
             outcome: Some(outcome),
