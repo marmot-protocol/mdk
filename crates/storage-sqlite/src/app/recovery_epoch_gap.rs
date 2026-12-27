@@ -511,6 +511,30 @@ impl SqliteAppStorage {
         scopes: &[RecoveryEpochGapScope<'_>],
         now_seconds: u64,
     ) -> StorageResult<bool> {
+        self.begin_recovery_epoch_gap_retry_scoped_inner(ticket, scopes, now_seconds, false)
+    }
+
+    /// Begin one visit immediately for a caller-triggered single-group
+    /// catch-up (mdk#2283), bypassing `next_retry_at_seconds` backoff while
+    /// still refusing retired, exhausted, already-in-progress, or
+    /// stale-revision rows. Un-covers only the named group's scopes, clamped
+    /// by any rejoin copy floor.
+    pub fn begin_recovery_epoch_gap_retry_now_scoped(
+        &self,
+        ticket: RecoveryDemandTicket,
+        scopes: &[RecoveryEpochGapScope<'_>],
+        now_seconds: u64,
+    ) -> StorageResult<bool> {
+        self.begin_recovery_epoch_gap_retry_scoped_inner(ticket, scopes, now_seconds, true)
+    }
+
+    fn begin_recovery_epoch_gap_retry_scoped_inner(
+        &self,
+        ticket: RecoveryDemandTicket,
+        scopes: &[RecoveryEpochGapScope<'_>],
+        now_seconds: u64,
+        bypass_backoff: bool,
+    ) -> StorageResult<bool> {
         if scopes.is_empty()
             || scopes
                 .iter()
@@ -536,7 +560,10 @@ impl SqliteAppStorage {
             let Some((visits, in_progress, exhausted, next_retry)) = current else {
                 return Ok(false);
             };
-            if exhausted || in_progress || i64_to_u64(next_retry)? > now_seconds {
+            if exhausted
+                || in_progress
+                || (!bypass_backoff && i64_to_u64(next_retry)? > now_seconds)
+            {
                 return Ok(false);
             }
             let next_visits = i64_to_u64(visits)?.saturating_add(1);
@@ -554,6 +581,59 @@ impl SqliteAppStorage {
                         ticket.id.as_slice(),
                         integer(ticket.revision)?,
                         integer(next_visits)?,
+                        integer(now_seconds)?
+                    ],
+                )
+                .storage()?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            for scope in scopes {
+                uncover_route_relays_tx(
+                    &conn,
+                    scope.route,
+                    scope.relays,
+                    scope.since_seconds,
+                    CopyFloorReason::Clamp,
+                    uncover_now,
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Re-open already-covered scopes of an active, in-progress epoch-gap
+    /// visit for a caller-triggered single-group catch-up (mdk#2283) without
+    /// consuming an extra visit or bumping `revision`. Advances
+    /// `visit_until_seconds` to at least `now_seconds` and un-covers only the
+    /// named `(route, relays)` scopes (clamped by any rejoin copy floor).
+    pub fn refresh_recovery_epoch_gap_visit_scoped(
+        &self,
+        ticket: RecoveryDemandTicket,
+        scopes: &[RecoveryEpochGapScope<'_>],
+        now_seconds: u64,
+    ) -> StorageResult<bool> {
+        if scopes.is_empty()
+            || scopes
+                .iter()
+                .any(|scope| matches!(scope.route, TransportReconciliationRoute::Inbox))
+        {
+            return Err(StorageError::Serialization(
+                "epoch-gap retry requires group routes".into(),
+            ));
+        }
+        let uncover_now = i64_to_u64(crate::base::codec::unix_now_seconds_i64())?;
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let changed = conn
+                .execute_cached(
+                    "UPDATE account_recovery_epoch_gaps
+                     SET visit_until_seconds = MAX(visit_until_seconds, ?3)
+                     WHERE id = ?1 AND revision = ?2 AND retired = 0
+                       AND exhausted = 0 AND in_progress = 1",
+                    params![
+                        ticket.id.as_slice(),
+                        integer(ticket.revision)?,
                         integer(now_seconds)?
                     ],
                 )

@@ -9,7 +9,8 @@ use marmot_account::AccountHome;
 use marmot_app::{
     AppCreateGroupOptions, AppDisbandRequest, AppError, AppGroupImageComponent,
     AppGroupLifecycleState, AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord,
-    AppInitialGroupImage, MarmotApp, MarmotAppRuntime, PendingWelcomeDelivery, SendSummary,
+    AppInitialGroupImage, GroupCatchUpOutcome, MarmotApp, MarmotAppRuntime, PendingWelcomeDelivery,
+    SendSummary,
 };
 use serde_json::{Value, json};
 
@@ -103,11 +104,14 @@ pub(crate) struct AcceptedGroupChangeRisks {
     pub(crate) undelivered: bool,
 }
 
-/// Run a group command. For each advisory refusal the caller accepted, the
-/// refusal is acknowledged for the group it names and the command runs once
-/// more in the same runtime, which holds the acknowledgement. A change can be
-/// refused by both gates in turn; an acknowledgement survives the other
-/// gate's refusal.
+/// Run a group command. When the group is held by an unresolved epoch gap
+/// (`GroupCatchingUp`), run one bounded targeted catch-up (`catch_up_group`)
+/// and retry the command once if the group catches up (mdk#2283). For each
+/// advisory refusal the caller accepted (`--accept-stale`,
+/// `--accept-undelivered`), acknowledge it once for the group it names and
+/// retry in the same runtime, which holds the acknowledgement. A change can be
+/// refused by both gates in turn; an acknowledgement survives the other gate's
+/// refusal.
 async fn retry_accepting_risks<F, Fut>(
     account_home: &AccountHome,
     runtime: &MarmotAppRuntime,
@@ -119,30 +123,54 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<CommandOutput, WnError>>,
 {
+    let mut tried_catch_up = false;
+    let mut acknowledged_stale = false;
+    let mut acknowledged_undelivered = false;
     let mut result = run().await;
-    for _ in 0..2 {
+    loop {
         match result {
-            Err(WnError::App(AppError::GroupCatchingUp(group_hex))) if accepted.stale => {
+            Err(WnError::App(AppError::GroupCatchingUp(group_hex))) => {
                 let account = resolve_account(account_home, account_flag.clone())?;
                 let group_id = GroupId::new(hex::decode(&group_hex)?);
-                runtime
-                    .acknowledge_group_catching_up(&account.label, &group_id)
-                    .await?;
+                if !tried_catch_up {
+                    tried_catch_up = true;
+                    match runtime
+                        .catch_up_group(&account.label, &group_id, None)
+                        .await?
+                    {
+                        GroupCatchUpOutcome::CaughtUp | GroupCatchUpOutcome::NotBehind => {
+                            result = run().await;
+                            continue;
+                        }
+                        GroupCatchUpOutcome::StillBehind
+                        | GroupCatchUpOutcome::TimedOut
+                        | GroupCatchUpOutcome::Cancelled => {}
+                    }
+                }
+                if accepted.stale && !acknowledged_stale {
+                    acknowledged_stale = true;
+                    runtime
+                        .acknowledge_group_catching_up(&account.label, &group_id)
+                        .await?;
+                    result = run().await;
+                    continue;
+                }
+                return Err(WnError::App(AppError::GroupCatchingUp(group_hex)));
             }
             Err(WnError::App(AppError::GroupCommitUndelivered(group_hex)))
-                if accepted.undelivered =>
+                if accepted.undelivered && !acknowledged_undelivered =>
             {
+                acknowledged_undelivered = true;
                 let account = resolve_account(account_home, account_flag.clone())?;
                 let group_id = GroupId::new(hex::decode(&group_hex)?);
                 runtime
                     .acknowledge_group_commit_undelivered(&account.label, &group_id)
                     .await?;
+                result = run().await;
             }
             result => return result,
         }
-        result = run().await;
     }
-    result
 }
 
 pub(crate) async fn group_command_with_runtime(
@@ -1955,6 +1983,245 @@ mod tests {
         assert_eq!(accepted.profile.name, "invite still in flight");
         assert!(!accepted.pending_confirmation);
         assert!(!accepted.archived);
+    }
+
+    #[tokio::test]
+    async fn groups_rename_catches_up_behind_epoch_gap_and_retries_once() {
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        use nostr::prelude::{EventId, Filter, Kind, Timestamp};
+        use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+
+        #[derive(Clone, Debug, Default)]
+        struct GroupQueryGate {
+            min_live_since: Arc<AtomicU64>,
+            hide_sweeps: Arc<AtomicBool>,
+            hidden_sweeps: Arc<AtomicUsize>,
+        }
+
+        impl QueryPolicy for GroupQueryGate {
+            fn admit_query<'a>(
+                &'a self,
+                query: &'a mut Filter,
+                _addr: &'a std::net::SocketAddr,
+            ) -> Pin<Box<dyn std::future::Future<Output = QueryPolicyResult> + Send + 'a>>
+            {
+                let is_group_query = query
+                    .kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains(&Kind::Custom(445)));
+                if is_group_query {
+                    if query.until.is_none() {
+                        let min_since = self.min_live_since.load(Ordering::SeqCst);
+                        if min_since > 0 {
+                            query.since = Some(Timestamp::from_secs(min_since));
+                        }
+                    } else if self.hide_sweeps.load(Ordering::SeqCst) {
+                        query.ids =
+                            Some([EventId::from_byte_array([0u8; 32])].into_iter().collect());
+                        self.hidden_sweeps.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                Box::pin(async { QueryPolicyResult::Accept })
+            }
+        }
+
+        let gate = GroupQueryGate::default();
+        let relay = LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .query_policy(gate.clone())
+            .build();
+        relay.run().await.unwrap();
+        let url = relay.url().await.to_string();
+
+        let alice_home_dir = tempfile::tempdir().unwrap();
+        let bob_home_dir = tempfile::tempdir().unwrap();
+        let alice_home = AccountHome::open(alice_home_dir.path());
+        let bob_home = AccountHome::open(bob_home_dir.path());
+        let alice_id = alice_home.create_account("alice").unwrap().account_id_hex;
+        let bob_id = bob_home.create_account("bob").unwrap().account_id_hex;
+
+        let config =
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let alice_app =
+            MarmotApp::with_relay_and_config(alice_home_dir.path(), url.clone(), config.clone());
+        let bob_app = MarmotApp::with_relay_and_config(bob_home_dir.path(), url, config);
+
+        bob_app
+            .client("bob")
+            .await
+            .unwrap()
+            .publish_key_package()
+            .await
+            .unwrap();
+
+        let mut alice = alice_app.client("alice").await.unwrap();
+        let group = alice
+            .create_group("initial", &[&bob_id])
+            .await
+            .unwrap()
+            .operation
+            .expect("group created");
+        let group_hex = hex::encode(group.as_slice());
+        alice.promote_admin(&group, &bob_id).await.unwrap();
+        drop(alice);
+
+        // Bob joins and syncs through the promotion commit (epoch 1 -> 2), so
+        // Bob is a co-admin.
+        let bob_initial = bob_app.runtime();
+        bob_initial.start().await.unwrap();
+        marmot_app::worker_fences::worker_startup_finished(&bob_initial, "bob")
+            .await
+            .unwrap();
+        accept_group_invite_retrying_busy(&bob_initial, "bob", &group)
+            .await
+            .unwrap();
+        let synced_promoted = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(rec) = bob_app.group("bob", &group_hex).unwrap()
+                    && rec.admin_policy.admins.contains(&bob_id)
+                {
+                    let status = bob_initial.account_recovery_status("bob").await.unwrap();
+                    if !status.catching_up_group_ids_hex.contains(&group_hex) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(synced_promoted.is_ok(), "bob should sync admin promotion");
+        bob_initial.shutdown().await;
+
+        // While Alice (the group creator, whose `local_copy_welcome_created_at`
+        // is `None` so new traffic is never filtered by pre-Welcome clock skew)
+        // is offline, Bob advances the group (epoch 2 -> 3).
+        let mut bob_direct = bob_app.client("bob").await.unwrap();
+        bob_direct
+            .update_group_profile(&group, Some("bob-v2"), None)
+            .await
+            .unwrap();
+        let after_commit_ts = Timestamp::now().as_secs() + 1;
+        while Timestamp::now().as_secs() < after_commit_ts {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Clamp Alice's live subscription `since` past Bob's commit and hide
+        // historical sweeps so Alice misses Bob's commit on startup, while
+        // still receiving Bob's upcoming live epoch-3 messages.
+        gate.min_live_since.store(after_commit_ts, Ordering::SeqCst);
+        gate.hide_sweeps.store(true, Ordering::SeqCst);
+
+        let alice = alice_app.runtime();
+        alice.start().await.unwrap();
+        marmot_app::worker_fences::worker_startup_finished(&alice, "alice")
+            .await
+            .unwrap();
+        // Wait for Alice's initial startup recovery (if any) to settle before
+        // sending Bob's 8 live epoch-3 messages so the live subscription is
+        // active and unfenced.
+        let startup_idle = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let status = alice.account_recovery_status("alice").await.unwrap();
+                if !status.catching_up_group_ids_hex.contains(&group_hex) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(startup_idle.is_ok(), "alice startup recovery should settle");
+
+        // Now deliver 8 live epoch-3 messages while keeping historical sweeps
+        // hidden: Alice's stall detector (`EPOCH_STALL_BACKFILL_THRESHOLD = 8`)
+        // organically opens an epoch gap and its initial visit enters 30s
+        // backoff after getting an empty sweep.
+        let sweeps_before = gate.hidden_sweeps.load(Ordering::SeqCst);
+        for i in 0..8 {
+            bob_direct
+                .send_custom_event(&group, 9999, Vec::new(), format!("future-epoch-msg-{i}"))
+                .await
+                .unwrap();
+        }
+
+        // Wait for the epoch-gap initial visit to run and settle into backoff.
+        let held = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if gate.hidden_sweeps.load(Ordering::SeqCst) > sweeps_before {
+                    let status = alice.account_recovery_status("alice").await.unwrap();
+                    if !status.catching_up_group_ids_hex.contains(&group_hex) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            held.is_ok(),
+            "alice should open an epoch gap and run initial visit into backoff"
+        );
+        marmot_app::worker_fences::worker_round_trip(&alice, "alice")
+            .await
+            .unwrap();
+
+        // While Bob's commit is still hidden, `wn groups rename` runs one
+        // bounded catch-up, gets StillBehind (without waiting out the full
+        // 5-second budget on deferred-peel residence TTLs), and returns
+        // GroupCatchingUp.
+        let still_behind = groups_command_with_runtime(
+            &alice_home,
+            &alice_app,
+            &alice,
+            GroupsCommand::Rename {
+                group_id: group_hex.clone(),
+                name: "too-early".to_owned(),
+            },
+            Some(alice_id.clone()),
+            AcceptedGroupChangeRisks::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                still_behind,
+                Err(WnError::App(AppError::GroupCatchingUp(_)))
+            ),
+            "expected GroupCatchingUp while commit is missing, got {still_behind:?}"
+        );
+
+        // Make Bob's commit visible again. Epoch-gap recovery is in 30s
+        // backoff, so background recovery will not fetch it yet; `wn groups
+        // rename` catches up via `catch_up_group` and succeeds on retry without
+        // `--accept-stale`.
+        gate.hide_sweeps.store(false, Ordering::SeqCst);
+        let renamed = groups_command_with_runtime(
+            &alice_home,
+            &alice_app,
+            &alice,
+            GroupsCommand::Rename {
+                group_id: group_hex.clone(),
+                name: "alice-after-catch-up".to_owned(),
+            },
+            Some(alice_id.clone()),
+            AcceptedGroupChangeRisks::default(),
+        )
+        .await
+        .expect("rename should catch up and succeed without --accept-stale");
+        assert_eq!(
+            renamed.json["published"], 1,
+            "unexpected renamed json: {}",
+            renamed.json
+        );
+        assert_eq!(
+            renamed.json["group"]["profile"]["name"],
+            "alice-after-catch-up"
+        );
+
+        alice.shutdown().await;
+        drop(bob_direct);
+        relay.shutdown();
     }
 
     #[test]

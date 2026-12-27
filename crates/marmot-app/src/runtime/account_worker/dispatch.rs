@@ -402,6 +402,7 @@ fn handle_group_command<'a>(
         shared,
         media_http,
         scheduled_convergence,
+        recovery_runner,
         unit,
         sign_in_held,
         ..
@@ -930,6 +931,36 @@ fn handle_group_command<'a>(
                 client.acknowledge_group_catching_up(&group_id)
             })
         }
+        GroupCommand::CatchUpGroup {
+            group_id,
+            budget,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let _unit = unit.enter(WorkerUnit::CatchUp);
+            let published = publish_before_unit(client);
+            let cancelled = || respond.is_closed() || shared.lifecycle().is_stopping();
+            let result = crate::client::boxed(|| {
+                defer_commands_until(
+                    published,
+                    client.catch_up_group_cancellable(
+                        &group_id,
+                        budget,
+                        &cancelled,
+                        recovery_runner,
+                    ),
+                    commands,
+                    pending,
+                    None,
+                    sign_in_held,
+                )
+            })
+            .await;
+            let summary = client.take_pending_applied_sync_summary();
+            publish.summary_with_audit(client, &summary, shared, "catch_up_group");
+            super::schedule_pending_convergence_groups(scheduled_convergence, client);
+            diagnostics.respond(respond, result, client);
+            true
+        }),
         GroupCommand::AcknowledgeGroupCommitUndelivered { group_id, respond } => {
             diagnostics.run(client, respond, move |client| {
                 client.acknowledge_group_commit_undelivered(&group_id)

@@ -2223,6 +2223,23 @@ impl AccountManager {
         .await
     }
 
+    pub async fn catch_up_group(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        budget: Option<Duration>,
+    ) -> Result<crate::GroupCatchUpOutcome, AppError> {
+        self.send_command(account_ref, |respond| {
+            GroupCommand::CatchUpGroup {
+                group_id: group_id.clone(),
+                budget,
+                respond,
+            }
+            .into()
+        })
+        .await
+    }
+
     pub async fn acknowledge_group_commit_undelivered(
         &self,
         account_ref: &str,

@@ -3297,6 +3297,43 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Clear durable per-route slow pacing and rolling-hour route budget rows
+    /// only for `routes` (ignoring `Inbox`), leaving unrelated groups' route
+    /// pacing/budgets and the account-wide budget intact (mdk#2283).
+    pub fn clear_recovery_route_pacing_and_budget_for_routes(
+        &self,
+        routes: &[TransportReconciliationRoute],
+    ) -> StorageResult<()> {
+        if routes
+            .iter()
+            .all(|route| matches!(route, TransportReconciliationRoute::Inbox))
+        {
+            return Ok(());
+        }
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            for route in routes {
+                if matches!(route, TransportReconciliationRoute::Inbox) {
+                    continue;
+                }
+                let (kind, id) = route.storage_key();
+                conn.execute_cached(
+                    "DELETE FROM account_recovery_route_pacing
+                     WHERE route_kind = ?1 AND route_id = ?2",
+                    params![kind, id],
+                )
+                .storage()?;
+                conn.execute_cached(
+                    "DELETE FROM account_recovery_route_budget
+                     WHERE route_kind = ?1 AND route_id = ?2",
+                    params![kind, id],
+                )
+                .storage()?;
+            }
+            Ok(())
+        })
+    }
+
     /// Charge fetched wire bytes from one multi-`#h` batch request to the
     /// account's rolling hour once (`total_account_bytes`) and to each
     /// participating group route's rolling hour (`route_bytes`, `Inbox` exempt)

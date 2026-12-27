@@ -50,6 +50,7 @@
 
 mod admission;
 pub(crate) mod audit;
+mod catch_up;
 mod compare;
 mod epoch_gap;
 pub(crate) mod host;
@@ -782,6 +783,24 @@ pub(crate) enum RepairEnd {
     Failed(cgka_traits::storage::StorageError),
 }
 
+/// How a runner-owned single-group catch-up ended
+/// ([`RecoveryRunner::catch_up_group`]). Not `Debug`.
+pub(crate) enum CatchUpEnd {
+    /// The group's local epoch advanced past the stalled epoch or its
+    /// epoch-gap catch-up hold cleared.
+    CaughtUp,
+    /// Actionable work on the group's routes ran out without clearing the gap.
+    StillBehind,
+    /// The caller's time budget expired before the group caught up.
+    TimedOut,
+    /// The caller tripped `bound.stop`.
+    Cancelled,
+    /// The runner was shut down, or its worker is gone.
+    Stopped,
+    /// A storage turn failed during preparation or survey.
+    Failed(cgka_traits::storage::StorageError),
+}
+
 /// One explicit request a spawned runner owes a caller, served between its
 /// own steps.
 enum Request {
@@ -793,6 +812,12 @@ enum Request {
     Repair {
         bound: PassBound,
         reply: oneshot::Sender<RepairEnd>,
+    },
+    CatchUpGroup {
+        group_id: Vec<u8>,
+        start_epoch: u64,
+        bound: PassBound,
+        reply: oneshot::Sender<CatchUpEnd>,
     },
 }
 
@@ -924,6 +949,30 @@ impl RecoveryRunnerHandle {
         let (reply, end) = oneshot::channel();
         self.passes
             .send(Request::Repair { bound, reply })
+            .await
+            .ok()?;
+        end.await.ok()
+    }
+
+    /// Have the spawned task serve one bounded, targeted single-group catch-up
+    /// ([`RecoveryRunner::catch_up_group`]) and wait for how it ended. Any
+    /// active background relay lanes are preemptively cancelled and drained
+    /// before catch-up begins. `None` once the runner has stopped. Never await
+    /// this on the account worker: catch-up runs worker turns.
+    pub(crate) async fn catch_up_group(
+        &self,
+        group_id: Vec<u8>,
+        start_epoch: u64,
+        bound: PassBound,
+    ) -> Option<CatchUpEnd> {
+        let (reply, end) = oneshot::channel();
+        self.passes
+            .send(Request::CatchUpGroup {
+                group_id,
+                start_epoch,
+                bound,
+                reply,
+            })
             .await
             .ok()?;
         end.await.ok()
@@ -1913,6 +1962,126 @@ impl<H: RunnerHost> LaneContext<H> {
         outcome
     }
 
+    /// Execute one single-route debt quantum for a caller-triggered
+    /// single-group catch-up (mdk#2283). Uses `probe_since = None` and
+    /// `heard_retry = false` so bypassing a relay cooldown during catch-up
+    /// never consumes background `reconnect_probes`, while an answered outcome
+    /// still settles any cleared outage spell.
+    async fn execute_catch_up(
+        self,
+        candidate: Candidate,
+        compares: bool,
+        connectivity_gen: u64,
+        bound: &PassBound,
+        cancel: CancellationToken,
+    ) -> LaneOutcome {
+        let meta = LaneMeta {
+            relay: candidate.key.relay.clone(),
+            groups: select::route_group_key(&candidate).into_iter().collect(),
+            probe_since: None,
+            heard_retry: false,
+            connectivity_gen,
+        };
+        // Bound optional NIP-11 HTTP discovery during single-group catch-up so
+        // a slow or non-HTTP relay endpoint cannot consume the caller's catch-up
+        // budget before sweeping over the already-connected WebSocket.
+        const CATCH_UP_RELAY_CAPS_WAIT: Duration = Duration::from_millis(500);
+        let caps = match bounded_cancel_or_paused(&cancel, Some(bound), None, async {
+            tokio::time::timeout(CATCH_UP_RELAY_CAPS_WAIT, self.host.relay_caps(&meta.relay))
+                .await
+                .ok()
+                .flatten()
+        })
+        .await
+        {
+            Ok(caps) => caps,
+            Err(BoundedEnd::Stopped) => return self.cancelled_outcome(meta),
+            Err(BoundedEnd::PassEnded) => return LaneOutcome::idle(meta),
+        };
+        let credit = match bounded_cancel_or_paused(
+            &cancel,
+            Some(bound),
+            None,
+            recovery_credits::acquire_recovery_credit(&self.credits),
+        )
+        .await
+        {
+            Ok(credit) => credit,
+            Err(BoundedEnd::Stopped) => return self.cancelled_outcome(meta),
+            Err(BoundedEnd::PassEnded) => return LaneOutcome::idle(meta),
+        };
+
+        let policy = self.policy;
+        let open = self.open.clone();
+        let candidate_for_turn = candidate.clone();
+        let cancel_for_turn = cancel.clone();
+        let bound_for_turn = bound.clone();
+        let begun = match self
+            .begin_turn(Some(bound), move |turn, admission| {
+                if cancel_for_turn.is_cancelled() {
+                    return Ok(BeginGate::Cancelled);
+                }
+                if bound_for_turn.ended() {
+                    return Ok(BeginGate::PausedOrEnded);
+                }
+                let Some(plan) = select::begin_catch_up_unit(
+                    turn,
+                    admission,
+                    &candidate_for_turn,
+                    caps,
+                    compares,
+                    &policy,
+                )?
+                else {
+                    return Ok(BeginGate::Raced);
+                };
+                let fetch_audit = track_begun_debt(turn, &open, &plan, false, false);
+                Ok(BeginGate::Begun((plan, fetch_audit)))
+            })
+            .await
+        {
+            None => {
+                drop(credit);
+                return LaneOutcome::stopped(meta);
+            }
+            Some(Ok(BeginGate::Cancelled)) => {
+                drop(credit);
+                return self.cancelled_outcome(meta);
+            }
+            Some(Ok(BeginGate::PausedOrEnded)) => {
+                drop(credit);
+                return LaneOutcome::idle(meta);
+            }
+            Some(Ok(BeginGate::Raced)) => {
+                drop(credit);
+                return LaneOutcome::raced(meta, candidate);
+            }
+            Some(Ok(BeginGate::Begun(begun))) => begun,
+            Some(Err(error)) => {
+                let outcome = self
+                    .handle_begin_failure("catch_up_begin", error, meta, candidate, &[])
+                    .await;
+                drop(credit);
+                return outcome;
+            }
+        };
+
+        let (plan, fetch_audit) = begun;
+        let outcome = self
+            .execute_single_debt_plan(
+                meta,
+                candidate,
+                plan,
+                fetch_audit,
+                Some(bound),
+                &cancel,
+                None,
+            )
+            .await;
+        drop(credit);
+        outcome
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "lane metadata, candidate, plan, audit, pass bound, cancel token, and pause watch are distinct inputs"
@@ -2873,8 +3042,19 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         }
         *lane_cancel = self.cancel.child_token();
         *quiet_lane_cancel = lane_cancel.child_token();
+        let scoped_group = match &request {
+            Request::CatchUpGroup { group_id, .. } => Some(group_id.clone()),
+            _ => None,
+        };
         self.serve(request).await;
-        self.windows.clear();
+        match scoped_group {
+            Some(group_id) => {
+                // Single-group catch-up leaves unrelated groups' passive
+                // background windows completely untouched (mdk#2283).
+                self.windows.remove(&Some(group_id));
+            }
+            None => self.windows.clear(),
+        }
         false
     }
 
@@ -3477,6 +3657,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
             Request::Repair { bound, reply } => {
                 let _ = reply.send(self.repair(&bound).await);
+            }
+            Request::CatchUpGroup {
+                group_id,
+                start_epoch,
+                bound,
+                reply,
+            } => {
+                let _ = reply.send(self.catch_up_group(&group_id, start_epoch, &bound).await);
             }
         }
     }

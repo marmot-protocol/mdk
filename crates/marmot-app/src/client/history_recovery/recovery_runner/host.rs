@@ -33,7 +33,7 @@ use transport_nostr_adapter::{NostrRelayEvent, NostrSdkRelayClient, ReplayFenceT
 use transport_nostr_peeler::NostrTransportEvent;
 
 use super::{
-    Admission, Admitted, DebtTurn, OpenAttempts, PassBound, PassReport, RecoveryRunner,
+    Admission, Admitted, CatchUpEnd, DebtTurn, OpenAttempts, PassBound, PassReport, RecoveryRunner,
     RecoveryRunnerHandle, RecoveryRunnerPolicy, RepairEnd, RunnerHost, TARGET, WakeScope,
     WorkerTurn,
 };
@@ -1238,6 +1238,49 @@ impl AppClient {
         }
     }
 
+    /// Have the account's runner serve one bounded single-group catch-up under
+    /// `bound` ([`RecoveryRunner::catch_up_group`]): `spawned`, the worker's,
+    /// once its current step ends, or else this client's in-place one. Its
+    /// turns run on this client meanwhile. `Stopped` without a runner.
+    pub(crate) async fn catch_up_group_through_recovery_runner(
+        &mut self,
+        spawned: Option<&mut SpawnedRunner>,
+        group_id: Vec<u8>,
+        start_epoch: u64,
+        bound: PassBound,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> CatchUpEnd {
+        match spawned {
+            Some(spawned) => {
+                let handle = spawned.handle.clone();
+                let request = bound.clone();
+                let catch_up =
+                    async move { handle.catch_up_group(group_id, start_epoch, request).await };
+                serve_catch_up(self, catch_up, &mut spawned.turns, &bound, cancelled)
+                    .await
+                    .end
+            }
+            None => {
+                self.history_recovery.state.direct_handoffs_checked.clear();
+                let Some(mut seat) = self.take_in_place_runner().await else {
+                    return CatchUpEnd::Stopped;
+                };
+                let served = {
+                    let InPlaceRunner { runner, turns, .. } = &mut seat;
+                    let catch_up = Box::pin(async {
+                        Some(runner.catch_up_group(&group_id, start_epoch, &bound).await)
+                    });
+                    serve_catch_up(self, catch_up, turns, &bound, cancelled).await
+                };
+                if served.answered {
+                    self.history_recovery.state.recovery_runner =
+                        RunnerSeat::InPlace(Box::new(Some(seat)));
+                }
+                served.end
+            }
+        }
+    }
+
     /// Whether this directly owned client runs a recovery runner in place.
     pub(crate) fn has_in_place_recovery_runner(&self) -> bool {
         matches!(
@@ -1371,39 +1414,44 @@ impl Drop for SpawnedRunner {
     }
 }
 
-/// How a repair ended for its caller.
-struct ServedRepair {
-    end: RepairEnd,
+/// How a bounded foreground runner request ended for its caller.
+struct ServedRequest<E> {
+    end: E,
     /// The runner answered; one that did not is gone or overstayed.
     answered: bool,
 }
 
-/// Serve `turns` on `client` until `repair` answers. Whenever `cancelled`
+/// Serve `turns` on `client` until `request` answers. Whenever `cancelled`
 /// says so, trip `bound`'s stop; once it is tripped or the deadline passes,
 /// on which the runner ends by itself, give up after [`CANCEL_WAIT`] more.
 /// What the runner sent by then is still served, so a settle that came in
-/// time keeps its verdict and its bytes. The caller decides `Cancelled`
-/// first, as today's path does: a repair whose caller cancelled is
-/// `Cancelled` however the runner ended, so the stop only preempts, and a
-/// late trip changes no end. A storage failure still outranks it, as today.
-/// Nothing but the caller's cancel trips the stop, so a repair the clock
-/// ended is never `Cancelled`. An answer of `None`, the runner gone, is
-/// `Stopped`; no answer by the backstop is `Deadline`.
-async fn serve_repair(
+/// time keeps its verdict and its bytes. The caller decides `cancelled_end`
+/// first (except over a storage failure), so the stop only preempts and a late
+/// trip changes no end. An answer of `None`, the runner gone, is `stopped_end`;
+/// no answer by the backstop is `deadline_end`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "client, request future, turns channel, bound, cancellation predicate, and outcome mappers stay distinct"
+)]
+async fn serve_bounded<E>(
     client: &mut AppClient,
-    repair: impl Future<Output = Option<RepairEnd>>,
+    request: impl Future<Output = Option<E>>,
     turns: &mut mpsc::Receiver<RunnerTurn>,
     bound: &PassBound,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> ServedRepair {
-    tokio::pin!(repair);
+    stopped_end: E,
+    deadline_end: E,
+    cancelled_end: E,
+    is_failed: fn(&E) -> bool,
+) -> ServedRequest<E> {
+    tokio::pin!(request);
     let mut poll = tokio::time::interval(CANCEL_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stopping_by = None;
     let answer = loop {
         tokio::select! {
             biased;
-            end = &mut repair => break Some(end.unwrap_or(RepairEnd::Stopped)),
+            end = &mut request => break Some(end.unwrap_or(stopped_end)),
             Some(turn) = turns.recv() => turn.serve(client).await,
             _ = poll.tick() => {}
         }
@@ -1432,12 +1480,54 @@ async fn serve_repair(
         }
     }
     let end = match answer {
-        Some(RepairEnd::Failed(error)) => RepairEnd::Failed(error),
-        _ if cancelled() => RepairEnd::Cancelled,
+        Some(end) if is_failed(&end) => end,
+        _ if cancelled() => cancelled_end,
         Some(end) => end,
-        None => RepairEnd::Deadline,
+        None => deadline_end,
     };
-    ServedRepair { end, answered }
+    ServedRequest { end, answered }
+}
+
+async fn serve_repair(
+    client: &mut AppClient,
+    repair: impl Future<Output = Option<RepairEnd>>,
+    turns: &mut mpsc::Receiver<RunnerTurn>,
+    bound: &PassBound,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> ServedRequest<RepairEnd> {
+    serve_bounded(
+        client,
+        repair,
+        turns,
+        bound,
+        cancelled,
+        RepairEnd::Stopped,
+        RepairEnd::Deadline,
+        RepairEnd::Cancelled,
+        |end| matches!(end, RepairEnd::Failed(_)),
+    )
+    .await
+}
+
+async fn serve_catch_up(
+    client: &mut AppClient,
+    catch_up: impl Future<Output = Option<CatchUpEnd>>,
+    turns: &mut mpsc::Receiver<RunnerTurn>,
+    bound: &PassBound,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> ServedRequest<CatchUpEnd> {
+    serve_bounded(
+        client,
+        catch_up,
+        turns,
+        bound,
+        cancelled,
+        CatchUpEnd::Stopped,
+        CatchUpEnd::TimedOut,
+        CatchUpEnd::Cancelled,
+        |end| matches!(end, CatchUpEnd::Failed(_)),
+    )
+    .await
 }
 
 /// The worker's runner, if it has one: the next turn its runner sends.

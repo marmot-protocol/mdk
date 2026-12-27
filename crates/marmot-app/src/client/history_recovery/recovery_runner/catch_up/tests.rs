@@ -1,0 +1,375 @@
+//! End-to-end `MarmotAppRuntime::catch_up_group` integration tests (mdk#2283):
+//!
+//! 1. A group change refused with `GroupCatchingUp` catches up from the relay
+//!    via `runtime.catch_up_group(...)`, and re-invoking the normal group
+//!    change succeeds cleanly without `acknowledge_group_catching_up`.
+//! 2. `NotBehind` returns immediately when no epoch gap gates the group, and
+//!    runtime shutdown cancels an in-flight `catch_up_group` promptly.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use nostr::prelude::{EventId, Kind};
+use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
+use nostr_sdk::prelude::Filter;
+use storage_sqlite::{RecoveryEpochGapScope, StoredEpochBackfillIntent};
+
+use crate::{AppError, GroupCatchUpOutcome, MarmotApp, MarmotAppConfig, unix_now_seconds};
+
+/// Keeps live group subscriptions from replaying Alice's already-published
+/// commit during startup, so only the targeted historical sweep inside
+/// `catch_up_group` can fetch it.
+#[derive(Clone, Debug, Default)]
+struct HideLiveGroupEvents {
+    hide_live: Arc<AtomicBool>,
+}
+
+impl QueryPolicy for HideLiveGroupEvents {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut Filter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> BoxFuture<'a, QueryPolicyResult> {
+        let is_live_group_req = query.until.is_none()
+            && query
+                .kinds
+                .as_ref()
+                .is_some_and(|kinds| kinds.contains(&Kind::Custom(445)));
+        if self.hide_live.load(Ordering::SeqCst) && is_live_group_req {
+            query.ids = Some([EventId::from_byte_array([0u8; 32])].into_iter().collect());
+        }
+        Box::pin(async { QueryPolicyResult::Accept })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct HoldGroupSweeps {
+    hold: Arc<AtomicBool>,
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl QueryPolicy for HoldGroupSweeps {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut Filter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> BoxFuture<'a, QueryPolicyResult> {
+        Box::pin(async move {
+            if !self.hold.load(Ordering::SeqCst) || query.until.is_none() || query.ids.is_some() {
+                return QueryPolicyResult::Accept;
+            }
+            let released = self.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.reached.notify_one();
+            released.await;
+            QueryPolicyResult::Accept
+        })
+    }
+}
+
+/// Full `MarmotAppRuntime::catch_up_group` journey: Bob is stalled at an older
+/// epoch with an active epoch gap in long backoff, his group rename is refused
+/// with `GroupCatchingUp`, calling `catch_up_group` fetches Alice's commit from
+/// the relay and advances Bob's epoch, and re-invoking `update_group_profile`
+/// succeeds without calling `acknowledge_group_catching_up`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_unblocks_group_change_without_acknowledgement() {
+    let hide_live = HideLiveGroupEvents::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hide_live.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_home = crate::AccountHome::open(alice_dir.path());
+    let bob_home = crate::AccountHome::open(bob_dir.path());
+    let alice_acc = alice_home.create_account("alice").unwrap();
+    let bob_acc = bob_home.create_account("bob").unwrap();
+
+    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), &relay_url, config.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_url, config)
+        .with_unvouched_relay_replies_for_test();
+
+    // Publish Bob's KeyPackage so Alice can invite him, create the group with
+    // both as admins, and have Bob join at epoch 1.
+    let mut bob_direct = bob_app.client(&bob_acc.label).await.unwrap();
+    bob_direct.publish_key_package().await.unwrap();
+    let mut alice_direct = alice_app.client(&alice_acc.label).await.unwrap();
+    alice_direct.publish_key_package().await.unwrap();
+    let group_id = alice_direct
+        .create_group_with_options(
+            "initial",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![bob_acc.account_id_hex.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    // Wait for Bob to receive and accept the Welcome.
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob_direct.sync().await;
+            if bob_direct.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the group");
+    let _ = bob_direct.accept_group_invite(&group_id);
+
+    let bob_route = bob_direct
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(group_id.as_slice()))
+        .expect("Bob has group route")
+        .route;
+    let bob_epoch_before = bob_direct.runtime.group_record(&group_id).unwrap().epoch.0;
+
+    // Drop Bob's direct client before Alice commits so Bob misses Alice's
+    // commit over live subscriptions.
+    drop(bob_direct);
+
+    // Alice makes a group change (advancing the group on the relay).
+    alice_direct
+        .update_group_profile(&group_id, Some("alice-renamed"), Some(""))
+        .await
+        .unwrap();
+    drop(alice_direct);
+
+    // Seed an unresolved epoch gap for Bob at `bob_epoch_before` and put it in
+    // long backoff (`next_retry_at_seconds = now + 3600`) so background
+    // recovery will NOT fetch it on its own.
+    let now = unix_now_seconds();
+    let bob_storage = bob_app
+        .account_storage(&bob_acc.label)
+        .unwrap()
+        .app_storage();
+    bob_storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: bob_epoch_before,
+        }])
+        .unwrap();
+    let gap = bob_storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .expect("epoch gap armed");
+    bob_storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &bob_route,
+                since_seconds: now.saturating_sub(600),
+                relays: std::slice::from_ref(&relay_url),
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    bob_storage
+        .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+    // Mark the route covered so only `catch_up_group` bypassing the epoch-gap
+    // backoff reopens and fetches Alice's commit.
+    bob_storage
+        .record_recovery_coverage(
+            &[storage_sqlite::RecoveryCoverageSlice {
+                route: &bob_route,
+                relay: &relay_url,
+                since_seconds: now.saturating_sub(3_600),
+                until_seconds: now + 60,
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+            }],
+            now,
+        )
+        .unwrap();
+
+    // Prevent Bob's live subscription from replaying Alice's commit on startup;
+    // historical recovery sweeps (`query.until.is_some()`) remain open, so only
+    // `catch_up_group` bypassing the 3600s epoch-gap backoff can fetch it.
+    hide_live.hide_live.store(true, Ordering::SeqCst);
+
+    // Open Bob's managed runtime and wait for startup to settle.
+    let bob_runtime = bob_app.runtime();
+    bob_runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&bob_runtime, &bob_acc.label)
+        .await
+        .unwrap();
+
+    // 1. Bob's normal group change is refused with GroupCatchingUp.
+    let refused = bob_runtime
+        .update_group_profile(
+            &bob_acc.label,
+            &group_id,
+            Some("bob-renamed".to_owned()),
+            Some(String::new()),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(AppError::GroupCatchingUp(_))),
+        "expected GroupCatchingUp before catch-up, got {refused:?}"
+    );
+
+    // 2. Bounded single-group catch-up bypasses the backoff, fetches Alice's
+    //    commit, drains it, advances Bob's epoch, and returns CaughtUp.
+    let outcome = bob_runtime
+        .catch_up_group(&bob_acc.label, &group_id, Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, GroupCatchUpOutcome::CaughtUp);
+
+    // 3. Re-invoking the normal group change succeeds WITHOUT calling
+    //    acknowledge_group_catching_up.
+    bob_runtime
+        .update_group_profile(
+            &bob_acc.label,
+            &group_id,
+            Some("bob-renamed".to_owned()),
+            Some(String::new()),
+        )
+        .await
+        .expect("group change succeeds after catch_up_group without fork-risk ack");
+    let group = bob_app
+        .group(&bob_acc.label, &hex::encode(group_id.as_slice()))
+        .unwrap()
+        .expect("Bob group record");
+    assert_eq!(group.profile.name, "bob-renamed");
+
+    // 4. Calling catch_up_group again when no longer behind returns NotBehind.
+    let second = bob_runtime
+        .catch_up_group(&bob_acc.label, &group_id, Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(second, GroupCatchUpOutcome::NotBehind);
+
+    bob_runtime.shutdown().await;
+    relay.shutdown();
+}
+
+/// Calling `catch_up_group` on a healthy group returns `NotBehind`, and
+/// runtime shutdown cancels an in-flight `catch_up_group` cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_returns_not_behind_and_cancels_on_shutdown() {
+    let sweeps = HoldGroupSweeps::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(sweeps.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let acc = crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        &relay_url,
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    )
+    .with_unvouched_relay_replies_for_test();
+
+    let runtime = app.runtime();
+    runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, &acc.label)
+        .await
+        .unwrap();
+
+    let group_id = runtime
+        .create_group(&acc.label, "shutdown-test", &[], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    // Healthy group -> NotBehind immediately.
+    assert_eq!(
+        runtime
+            .catch_up_group(&acc.label, &group_id, Some(Duration::from_secs(5)))
+            .await
+            .unwrap(),
+        GroupCatchUpOutcome::NotBehind
+    );
+
+    // Arm an epoch gap in backoff so catch_up_group starts a held sweep on the relay.
+    let now = unix_now_seconds();
+    let storage = app.account_storage(&acc.label).unwrap().app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: 10,
+        }])
+        .unwrap();
+    let gap = storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .unwrap();
+    let route_bytes: [u8; 32] = hex::decode(
+        app.group(&acc.label, &hex::encode(group_id.as_slice()))
+            .unwrap()
+            .expect("group record")
+            .nostr_routing
+            .nostr_group_id_hex,
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let route = storage_sqlite::TransportReconciliationRoute::Group(route_bytes);
+    storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &route,
+                since_seconds: now.saturating_sub(600),
+                relays: std::slice::from_ref(&relay_url),
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    storage
+        .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+
+    sweeps.hold.store(true, Ordering::SeqCst);
+    let runtime_for_call = runtime.clone();
+    let label = acc.label.clone();
+    let gid = group_id.clone();
+    let call = tokio::spawn(async move {
+        runtime_for_call
+            .catch_up_group(&label, &gid, Some(Duration::from_secs(30)))
+            .await
+    });
+
+    // Wait until the catch-up sweep reaches the relay, then trigger shutdown.
+    tokio::time::timeout(Duration::from_secs(10), sweeps.reached.notified())
+        .await
+        .expect("catch-up sweep reaches relay");
+    runtime.shutdown().await;
+    sweeps.release.notify_waiters();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("catch_up_group exits promptly on shutdown")
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            Ok(GroupCatchUpOutcome::Cancelled)
+                | Err(AppError::RuntimeStopping | AppError::TransportClosed)
+        ),
+        "expected Cancelled, RuntimeStopping, or TransportClosed on shutdown, got {result:?}"
+    );
+    relay.shutdown();
+}

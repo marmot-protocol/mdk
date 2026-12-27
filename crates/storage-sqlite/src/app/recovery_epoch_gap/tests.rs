@@ -448,3 +448,132 @@ fn given_up_epoch_gaps_tracks_parked_and_retired_and_respects_epoch_advance() {
             .unwrap()
     );
 }
+
+#[test]
+fn begin_now_and_refresh_visit_bypass_backoff_only_for_target_group() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let target_group = [11u8; 16];
+    let other_group = [22u8; 16];
+    let target_route = TransportReconciliationRoute::Group([11; 32]);
+    let other_route = TransportReconciliationRoute::Group([22; 32]);
+    let relay = "wss://relay.example".to_owned();
+    let relays = [relay.clone()];
+
+    for (group, route) in [(target_group, &target_route), (other_group, &other_route)] {
+        app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group),
+            stalled_epoch: 3,
+        }])
+        .unwrap();
+        app.widen_recovery_coverage_goals(std::slice::from_ref(route), 100, CopyFloorReason::Clamp)
+            .unwrap();
+        record(
+            &app,
+            route,
+            &relay,
+            100,
+            1_000,
+            RecoveryCoverageProof::SweepSlice,
+            1_000,
+        );
+    }
+
+    // Complete visit 1 on both groups so both are in backoff until t = 1_600.
+    let target_gap = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
+    let other_gap = app.recovery_epoch_gap(&other_group).unwrap().unwrap();
+    let target_scope = [RecoveryEpochGapScope {
+        route: &target_route,
+        since_seconds: 800,
+        relays: &relays,
+    }];
+    let other_scope = [RecoveryEpochGapScope {
+        route: &other_route,
+        since_seconds: 800,
+        relays: &relays,
+    }];
+    assert!(
+        app.begin_recovery_epoch_gap_retry_scoped(target_gap.ticket, &target_scope, 1_000)
+            .unwrap()
+    );
+    assert!(
+        app.begin_recovery_epoch_gap_retry_scoped(other_gap.ticket, &other_scope, 1_000)
+            .unwrap()
+    );
+    assert!(
+        app.finish_recovery_epoch_gap_retry(target_gap.ticket, 1, 1_000, 600, false)
+            .unwrap()
+    );
+    assert!(
+        app.finish_recovery_epoch_gap_retry(other_gap.ticket, 1, 1_000, 600, false)
+            .unwrap()
+    );
+    // Re-cover both routes so we can verify uncovering.
+    for route in [&target_route, &other_route] {
+        record(
+            &app,
+            route,
+            &relay,
+            800,
+            1_050,
+            RecoveryCoverageProof::SweepSlice,
+            1_050,
+        );
+    }
+
+    // Ordinary begin at t = 1_050 respects next_retry_at_seconds = 1_600.
+    assert!(
+        !app.begin_recovery_epoch_gap_retry_scoped(target_gap.ticket, &target_scope, 1_050)
+            .unwrap()
+    );
+    // Immediate begin bypasses backoff only for target_group.
+    assert!(
+        app.begin_recovery_epoch_gap_retry_now_scoped(target_gap.ticket, &target_scope, 1_050)
+            .unwrap()
+    );
+    let after_begin = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
+    assert!(after_begin.in_progress);
+    assert_eq!(after_begin.visits, 2);
+    assert_eq!(after_begin.visit_until_seconds, 1_050);
+    assert!(
+        !app.recovery_coverage_covers(&target_route, &relays, 800, 1_050)
+            .unwrap()
+    );
+    // Unrelated group remains in backoff and covered.
+    let other_after = app.recovery_epoch_gap(&other_group).unwrap().unwrap();
+    assert!(!other_after.in_progress);
+    assert_eq!(other_after.next_retry_at_seconds, 1_600);
+    assert!(
+        app.recovery_coverage_covers(&other_route, &relays, 800, 1_050)
+            .unwrap()
+    );
+
+    // Re-cover target and refresh the already-in-progress visit without burning visit 3.
+    record(
+        &app,
+        &target_route,
+        &relay,
+        800,
+        1_060,
+        RecoveryCoverageProof::SweepSlice,
+        1_060,
+    );
+    assert!(
+        app.refresh_recovery_epoch_gap_visit_scoped(after_begin.ticket, &target_scope, 1_060)
+            .unwrap()
+    );
+    let after_refresh = app.recovery_epoch_gap(&target_group).unwrap().unwrap();
+    assert!(after_refresh.in_progress);
+    assert_eq!(after_refresh.visits, 2);
+    assert!(after_refresh.ticket == after_begin.ticket);
+    assert_eq!(after_refresh.visit_until_seconds, 1_060);
+    assert!(
+        !app.recovery_coverage_covers(&target_route, &relays, 800, 1_060)
+            .unwrap()
+    );
+    // Refresh refuses a non-in-progress row.
+    assert!(
+        !app.refresh_recovery_epoch_gap_visit_scoped(other_after.ticket, &other_scope, 1_060)
+            .unwrap()
+    );
+}
