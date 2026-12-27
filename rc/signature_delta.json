@@ -423,11 +423,12 @@
     "crates/storage-sqlite/src/base/migrations/0266_chat_list_write_epoch.rs",
     "crates/storage-sqlite/src/base/migrations/0267_mobile_push_gossip_resilience.rs",
     "crates/storage-sqlite/src/base/migrations/0268_chat_notification_modes.rs",
+    "crates/storage-sqlite/src/base/migrations/0269_openmls_key_packages_v3.rs",
     "crates/storage-sqlite/src/base/migrations/baseline.sql",
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.25.0",
-  "target_sha": "4523478ce966a84ee85cd45c3da2d3b56c093d1c",
+  "target_sha": "9ec3bd72c78d12e94660b0de78a6d613ff70a1c3",
   "uniffi": {
     "breaking": [
       "changed UniFFI signature `Marmot::create_identity`",
