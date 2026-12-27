@@ -2691,21 +2691,97 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         for suite in suites:
             self.assertIn("--locked", suite["run"])
         engine_run = suites[1]["run"]
-        engine_modules = sorted(
-            {
-                token.split("::", 1)[0]
-                for token in engine_run.split()
-                if "::" in token and not token.startswith("-")
-            }
-        )
-        self.assertGreaterEqual(len(engine_modules), 16)
-        for module in engine_modules:
-            src_root = ROOT / "crates/cgka-engine/src"
-            self.assertTrue(
-                (src_root / f"{module}.rs").is_file()
-                or (src_root / module / "mod.rs").is_file(),
-                f"Miri cgka-engine filter {module}:: has no matching source module under {src_root}",
+        tokens = [tok for tok in engine_run.split() if tok != "\\"]
+        sep_idx = tokens.index("--")
+        before_sep = tokens[:sep_idx]
+        after_sep = tokens[sep_idx + 1 :]
+        enabled_features: set[str] = set()
+        idx = 0
+        while idx < len(before_sep):
+            token = before_sep[idx]
+            if token in ("--features", "-F") and idx + 1 < len(before_sep):
+                enabled_features.update(
+                    feat for feat in re.split(r"[,\s]+", before_sep[idx + 1]) if feat
+                )
+                idx += 2
+                continue
+            if token.startswith("--features="):
+                enabled_features.update(
+                    feat
+                    for feat in re.split(r"[,\s]+", token.split("=", 1)[1])
+                    if feat
+                )
+                idx += 1
+                continue
+            idx += 1
+        positive_filters: list[str] = []
+        idx = 0
+        while idx < len(after_sep):
+            token = after_sep[idx]
+            if token == "--skip":
+                idx += 2
+                continue
+            if token.startswith("--skip="):
+                idx += 1
+                continue
+            if not token.startswith("-") and "::" in token:
+                positive_filters.append(token)
+            idx += 1
+        expected_filters = {
+            "auto_committer::",
+            "bounded_id_set::",
+            "change_generation::",
+            "commit_class::",
+            "conformance_snapshot::",
+            "convergence::",
+            "convergence_input::",
+            "device_tag::",
+            "engine_metrics::",
+            "epoch_manager::",
+            "group_context_view::",
+            "group_state_changes::",
+            "invitation_admission::",
+            "own_commit_intent::",
+            "roster_key_binding::",
+            "wire_format::tests::application_data_wire::",
+        }
+        self.assertEqual(len(positive_filters), len(expected_filters))
+        self.assertEqual(set(positive_filters), expected_filters)
+        src_root = ROOT / "crates/cgka-engine/src"
+        lib_rs_text = (src_root / "lib.rs").read_text()
+        gated_modules = {
+            match.group("mod"): match.group("feat")
+            for match in re.finditer(
+                r'#\[cfg\(feature\s*=\s*"(?P<feat>[^"]+)"\)\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<mod>[a-zA-Z0-9_]+)\s*;',
+                lib_rs_text,
             )
+        }
+        self.assertIn("conformance_snapshot", gated_modules)
+        for filt in positive_filters:
+            parts = [part for part in filt.split("::") if part]
+            module = parts[0]
+            module_file = src_root / f"{module}.rs"
+            module_dir_mod = src_root / module / "mod.rs"
+            self.assertTrue(
+                module_file.is_file() or module_dir_mod.is_file(),
+                f"Miri cgka-engine filter {filt} has no matching source module under {src_root}",
+            )
+            if module in gated_modules:
+                required_feature = gated_modules[module]
+                self.assertIn(
+                    required_feature,
+                    enabled_features,
+                    f"Miri cgka-engine filter {filt} is gated by feature `{required_feature}` in lib.rs, "
+                    f"but `--features` only enables {sorted(enabled_features)}",
+                )
+            if len(parts) >= 3 and parts[1] == "tests":
+                submod = parts[2]
+                source_path = module_file if module_file.is_file() else module_dir_mod
+                self.assertTrue(
+                    (src_root / module / f"{submod}.rs").is_file()
+                    or re.search(rf"\bmod\s+{re.escape(submod)}\b", source_path.read_text()) is not None,
+                    f"Miri cgka-engine nested filter {filt} has no matching test submodule `{submod}`",
+                )
 
 
 def _load_workflow_yaml(rel_path: str) -> dict:

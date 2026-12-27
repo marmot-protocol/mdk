@@ -196,7 +196,7 @@ jobs:
         timeout-minutes: 25
         run: |
           set -euo pipefail
-          cargo +nightly miri test --locked --lib -p cgka-engine -- \
+          cargo +nightly miri test --locked --lib -p cgka-engine --features test-conformance-snapshot -- \
             auto_committer:: \
             bounded_id_set:: \
             change_generation:: \
