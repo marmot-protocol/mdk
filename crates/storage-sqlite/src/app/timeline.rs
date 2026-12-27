@@ -2403,84 +2403,55 @@ fn chain_contains_message_tx(
     .storage()
 }
 
+/// Which rows a secure retention prune selects within one group.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::app) enum SecurePruneAppEventsMode {
+    /// Rows with `recorded_at < cutoff`.
+    RecordedBefore(u64),
+    /// Rows whose source-epoch retention decision has reached its exact expiry
+    /// (`retention_expires_at <= now`). Rows with no decision, disabled
+    /// retention, or a non-finite overflow result have NULL expiry and survive.
+    ExpiredAt(u64),
+    /// Like [`Self::ExpiredAt`], but excludes rows still protected as unread
+    /// (and `kind IN (7, 1009, 1018)` modifiers targeting an expired unread row)
+    /// so unread messages never block pruning of eligible already-read expired
+    /// rows in the same group (mdk#4433).
+    ReadExpiredAt(u64),
+}
+
+impl SecurePruneAppEventsMode {
+    pub(in crate::app) fn trace_method(self) -> &'static str {
+        match self {
+            Self::RecordedBefore(_) => "secure_prune_app_events_before",
+            Self::ExpiredAt(_) => "secure_prune_expired_app_events",
+            Self::ReadExpiredAt(_) => "secure_prune_read_expired_app_events",
+        }
+    }
+}
+
 /// Prune body. The caller must have set `PRAGMA secure_delete = ON` on the
 /// connection *before* opening this transaction: SQLite does not guarantee
 /// zero-on-free for pages freed in the same transaction that toggles the
 /// pragma, so an in-transaction toggle would silently degrade the prune's
 /// guarantee on connections configured with `secure_delete: false`.
-pub(crate) fn secure_prune_app_events_before_tx(
+pub(in crate::app) fn secure_prune_app_events_tx(
     tx: &Connection,
     group_id_hex: &str,
-    cutoff_recorded_at: u64,
+    mode: SecurePruneAppEventsMode,
     local_account_id_hex: &str,
     mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
 ) -> StorageResult<SecurePruneAppEventsResult> {
     let group_id_hex = canonical_group_id_hex(group_id_hex);
     let group_id_hex = group_id_hex.as_ref();
-    debug_assert_eq!(
-        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0),
-        1,
-        "secure_delete must be ON before the prune transaction is opened"
-    );
-    let pruned_events = app_events_before_cutoff_tx(tx, group_id_hex, cutoff_recorded_at)?;
-    secure_prune_selected_app_events_tx(
-        tx,
-        group_id_hex,
-        pruned_events,
-        local_account_id_hex,
-        mention_classifier,
-    )
-}
-
-/// Securely prune only rows whose source-epoch retention decision has reached
-/// its exact expiry. Rows with no decision (legacy/unrecoverable), disabled
-/// retention, or a non-finite overflow result have NULL expiry and survive.
-pub(crate) fn secure_prune_expired_app_events_tx(
-    tx: &Connection,
-    group_id_hex: &str,
-    now: u64,
-    local_account_id_hex: &str,
-    mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
-) -> StorageResult<SecurePruneAppEventsResult> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let group_id_hex = group_id_hex.as_ref();
-    debug_assert_eq!(
-        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0),
-        1,
-        "secure_delete must be ON before the prune transaction is opened"
-    );
-    let pruned_events = expired_app_events_tx(tx, group_id_hex, now)?;
-    secure_prune_selected_app_events_tx(
-        tx,
-        group_id_hex,
-        pruned_events,
-        local_account_id_hex,
-        mention_classifier,
-    )
-}
-
-/// Like [`secure_prune_expired_app_events_tx`], but excludes rows still
-/// protected as unread (and `kind IN (7, 1009, 1018)` modifiers targeting an
-/// expired unread row) so unread messages never block pruning of eligible
-/// already-read expired rows in the same group (mdk#4433).
-pub(crate) fn secure_prune_read_expired_app_events_tx(
-    tx: &Connection,
-    group_id_hex: &str,
-    now: u64,
-    local_account_id_hex: &str,
-    mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
-) -> StorageResult<SecurePruneAppEventsResult> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let group_id_hex = group_id_hex.as_ref();
-    debug_assert_eq!(
-        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0),
-        1,
-        "secure_delete must be ON before the prune transaction is opened"
-    );
-    let pruned_events = read_expired_app_events_tx(tx, group_id_hex, now, local_account_id_hex)?;
+    let pruned_events = match mode {
+        SecurePruneAppEventsMode::RecordedBefore(cutoff_recorded_at) => {
+            app_events_before_cutoff_tx(tx, group_id_hex, cutoff_recorded_at)?
+        }
+        SecurePruneAppEventsMode::ExpiredAt(now) => expired_app_events_tx(tx, group_id_hex, now)?,
+        SecurePruneAppEventsMode::ReadExpiredAt(now) => {
+            read_expired_app_events_tx(tx, group_id_hex, now, local_account_id_hex)?
+        }
+    };
     secure_prune_selected_app_events_tx(
         tx,
         group_id_hex,
@@ -2586,6 +2557,12 @@ fn secure_prune_selected_app_events_tx(
     local_account_id_hex: &str,
     mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
 ) -> StorageResult<SecurePruneAppEventsResult> {
+    debug_assert_eq!(
+        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0),
+        1,
+        "secure_delete must be ON before the prune transaction is opened"
+    );
     if pruned_events.is_empty() {
         return Ok(SecurePruneAppEventsResult::default());
     }

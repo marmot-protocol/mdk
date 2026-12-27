@@ -2,8 +2,10 @@ use crate::app::push::{
     registration::queue_push_registration_share_on_join_tx, retire_group_push_state_tx,
 };
 use crate::app::query_rows;
+use crate::app::timeline::SecurePruneAppEventsMode;
 use crate::base::connection::{
-    CachedSql, ConnectionGuard, canonical_group_id_hex, canonical_group_id_hex_opt,
+    CachedSql, ConnectionGuard, SharedConnection, canonical_group_id_hex,
+    canonical_group_id_hex_opt,
 };
 use crate::{
     SQLITE_BIND_PARAMETER_CHUNK, SqliteAppStorage, SqliteResultExt,
@@ -326,23 +328,6 @@ enum AppMessageRead {
     RawReplay,
     VisibleReplay,
     VisibleAfter(i64),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SecurePruneAppEventsMode {
-    RecordedBefore(u64),
-    ExpiredAt(u64),
-    ReadExpiredAt(u64),
-}
-
-impl SecurePruneAppEventsMode {
-    fn trace_method(self) -> &'static str {
-        match self {
-            Self::RecordedBefore(_) => "secure_prune_app_events_before",
-            Self::ExpiredAt(_) => "secure_prune_expired_app_events",
-            Self::ReadExpiredAt(_) => "secure_prune_read_expired_app_events",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2207,32 +2192,21 @@ impl SqliteAppStorage {
             return Ok(crate::app::timeline::ScrubDeletedAppEventsResult::default());
         }
         let mut outcome = if work_needed {
-            retry_on_busy(|| {
-                let mut conn = self.lock()?;
-                let original = secure_delete_pragma(&conn)?;
-                conn.execute_batch("PRAGMA secure_delete = ON;").storage()?;
-                let scrub_outcome = (|| {
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)
-                        .storage()?;
-                    let outcome = scrub(&tx)?;
-                    if outcome.did_work() {
-                        merge_checkpoint_intent_tx(
-                            &tx,
-                            SECURE_DELETE_SCRUB_OPERATION,
-                            &group_id_hex,
-                            &outcome,
-                            |merged, other| {
-                                merged.merge_from(other);
-                                merged.erasure_pending = false;
-                            },
-                        )?;
-                    }
-                    tx.commit().storage()?;
-                    Ok(outcome)
-                })();
-                let restore = restore_secure_delete_pragma(&conn, original);
-                combine_secure_delete_operation_and_restore(scrub_outcome, restore)
+            run_with_secure_delete_immediate_tx(&self.connection, |tx| {
+                let outcome = scrub(tx)?;
+                if outcome.did_work() {
+                    merge_checkpoint_intent_tx(
+                        tx,
+                        SECURE_DELETE_SCRUB_OPERATION,
+                        &group_id_hex,
+                        &outcome,
+                        |merged, other| {
+                            merged.merge_from(other);
+                            merged.erasure_pending = false;
+                        },
+                    )?;
+                }
+                Ok(outcome)
             })?
         } else {
             crate::app::timeline::ScrubDeletedAppEventsResult::default()
@@ -2305,35 +2279,13 @@ impl SqliteAppStorage {
         on_commit: impl Fn(),
     ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
         self.secure_prune_with(group_id_hex, mode.trace_method(), on_commit, |tx| {
-            let outcome = match mode {
-                SecurePruneAppEventsMode::RecordedBefore(cutoff) => {
-                    crate::app::timeline::secure_prune_app_events_before_tx(
-                        tx,
-                        group_id_hex,
-                        cutoff,
-                        local_account_id_hex,
-                        mention_classifier,
-                    )?
-                }
-                SecurePruneAppEventsMode::ExpiredAt(now) => {
-                    crate::app::timeline::secure_prune_expired_app_events_tx(
-                        tx,
-                        group_id_hex,
-                        now,
-                        local_account_id_hex,
-                        mention_classifier,
-                    )?
-                }
-                SecurePruneAppEventsMode::ReadExpiredAt(now) => {
-                    crate::app::timeline::secure_prune_read_expired_app_events_tx(
-                        tx,
-                        group_id_hex,
-                        now,
-                        local_account_id_hex,
-                        mention_classifier,
-                    )?
-                }
-            };
+            let outcome = crate::app::timeline::secure_prune_app_events_tx(
+                tx,
+                group_id_hex,
+                mode,
+                local_account_id_hex,
+                mention_classifier,
+            )?;
             Ok((outcome, ()))
         })
         .map(|(outcome, ())| outcome)
@@ -2351,42 +2303,27 @@ impl SqliteAppStorage {
         ) -> StorageResult<(crate::app::timeline::SecurePruneAppEventsResult, T)>,
     ) -> StorageResult<(crate::app::timeline::SecurePruneAppEventsResult, T)> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        // `secure_delete` must be ON *before* the prune transaction begins:
-        // SQLite does not guarantee zero-on-free for pages freed in the same
-        // transaction that toggles the pragma, so setting it inside the
-        // transaction (the previous shape) silently weakened the prune on
-        // connections opened with `secure_delete: false`.
-        let (outcome, value) = retry_on_busy(|| {
-            // Keep the connection mutex for the entire save/set/prune/restore
-            // sequence. `secure_delete` is connection-global, so releasing it
-            // between those steps lets concurrent prunes save each other's
-            // temporary ON value and restore the wrong configuration.
-            let mut conn = self.lock()?;
-            let original = secure_delete_pragma(&conn)?;
-            conn.execute_batch("PRAGMA secure_delete = ON;").storage()?;
-            let prune_outcome = (|| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .storage()?;
-                let (outcome, value) = prune(&tx)?;
+        let (outcome, value) = run_with_secure_delete_immediate_tx_with_commit(
+            &self.connection,
+            |tx| {
+                let (outcome, value) = prune(tx)?;
                 if outcome.pruned_messages > 0 || outcome.pruned_media_epoch_secrets > 0 {
                     merge_checkpoint_intent_tx(
-                        &tx,
+                        tx,
                         SECURE_DELETE_RETENTION_OPERATION,
                         &group_id_hex,
                         &outcome,
                         MergeCheckpointResult::merge_from,
                     )?;
                 }
-                tx.commit().storage()?;
+                Ok((outcome, value))
+            },
+            |(outcome, _)| {
                 if outcome.pruned_messages != 0 {
                     on_commit();
                 }
-                Ok((outcome, value))
-            })();
-            let restore = restore_secure_delete_pragma(&conn, original);
-            combine_secure_delete_operation_and_restore(prune_outcome, restore)
-        })?;
+            },
+        )?;
         let finish = finish_secure_delete_checkpoint_intent::<
             crate::app::timeline::SecurePruneAppEventsResult,
         >(self, SECURE_DELETE_RETENTION_OPERATION, &group_id_hex)?;
@@ -2481,17 +2418,55 @@ fn merged_transport_timestamp(
     }
 }
 
-pub(crate) fn secure_delete_pragma(conn: &Connection) -> StorageResult<i64> {
+/// Run `op` inside an `IMMEDIATE` transaction with `PRAGMA secure_delete = ON`
+/// enabled beforehand, retrying on `SQLITE_BUSY` and restoring the previous
+/// pragma value under the same connection lock.
+///
+/// `secure_delete` must be ON *before* the transaction begins: SQLite does not
+/// guarantee zero-on-free for pages freed in the same transaction that toggles
+/// the pragma. Holding the connection mutex across save/set/commit/restore
+/// keeps concurrent operations from observing a temporary `ON` value.
+pub(crate) fn run_with_secure_delete_immediate_tx<T>(
+    connection: &SharedConnection,
+    op: impl Fn(&rusqlite::Transaction<'_>) -> StorageResult<T>,
+) -> StorageResult<T> {
+    run_with_secure_delete_immediate_tx_with_commit(connection, op, |_| {})
+}
+
+fn run_with_secure_delete_immediate_tx_with_commit<T>(
+    connection: &SharedConnection,
+    op: impl Fn(&rusqlite::Transaction<'_>) -> StorageResult<T>,
+    after_commit: impl Fn(&T),
+) -> StorageResult<T> {
+    retry_on_busy(|| {
+        let mut conn = connection.lock()?;
+        let original = secure_delete_pragma(&conn)?;
+        conn.execute_batch("PRAGMA secure_delete = ON;").storage()?;
+        let outcome = (|| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .storage()?;
+            let value = op(&tx)?;
+            tx.commit().storage()?;
+            after_commit(&value);
+            Ok(value)
+        })();
+        let restore = restore_secure_delete_pragma(&conn, original);
+        combine_secure_delete_operation_and_restore(outcome, restore)
+    })
+}
+
+fn secure_delete_pragma(conn: &Connection) -> StorageResult<i64> {
     conn.query_row_cached("PRAGMA secure_delete", [], |row| row.get(0))
         .storage()
 }
 
-pub(crate) fn restore_secure_delete_pragma(conn: &Connection, original: i64) -> StorageResult<()> {
+fn restore_secure_delete_pragma(conn: &Connection, original: i64) -> StorageResult<()> {
     conn.execute_batch(&format!("PRAGMA secure_delete = {original};"))
         .storage()
 }
 
-pub(crate) fn combine_secure_delete_operation_and_restore<T>(
+fn combine_secure_delete_operation_and_restore<T>(
     operation: StorageResult<T>,
     restore: StorageResult<()>,
 ) -> StorageResult<T> {
