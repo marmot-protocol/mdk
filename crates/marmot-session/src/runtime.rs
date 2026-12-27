@@ -5564,24 +5564,15 @@ where
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
         let recipients = key_package_recipients(&request.members);
-        self.warm_size_check_limits(None, &recipients).await;
-        let welcome_pow =
-            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, &recipients);
-        let sealer = Arc::clone(&self.session.sealer);
-        let limits = self.adapter.event_size_limits();
-        let welcome_sizes = WelcomeSizes {
-            limits: limits.as_ref(),
-            routing: &self.routing,
-            sealer: sealer.as_ref(),
-            pow_targets: &welcome_pow,
-        };
+        let welcome_check = self.prepare_welcome_size_check(&recipients).await;
+        let welcome_sizes = welcome_check.sizes(&self.routing);
         let created = self
             .session
             .create_group_with_optional_app_components_and_pow_and_audit_context(
                 request,
                 optional_app_components,
                 Some(&welcome_sizes),
-                &welcome_pow,
+                &welcome_check.pow_targets,
                 context,
             )
             .await?;
@@ -5645,17 +5636,8 @@ where
         if !siblings.is_empty() {
             recipients.push(self.session.self_id());
         }
-        self.warm_size_check_limits(None, &recipients).await;
-        let welcome_pow =
-            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, &recipients);
-        let sealer = Arc::clone(&self.session.sealer);
-        let limits = self.adapter.event_size_limits();
-        let welcome_sizes = WelcomeSizes {
-            limits: limits.as_ref(),
-            routing: &self.routing,
-            sealer: sealer.as_ref(),
-            pow_targets: &welcome_pow,
-        };
+        let welcome_check = self.prepare_welcome_size_check(&recipients).await;
+        let welcome_sizes = welcome_check.sizes(&self.routing);
         let created = self
             .session
             .prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_pow_and_audit_context(
@@ -5666,7 +5648,7 @@ where
                 chosen_group_id,
                 crate::session::FoundingWelcomeOptions {
                     size_check: Some(&welcome_sizes),
-                    pow_targets: &welcome_pow,
+                    pow_targets: &welcome_check.pow_targets,
                 },
                 context,
             )
@@ -5728,23 +5710,14 @@ where
         recipients: &[MemberId],
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
-        self.warm_size_check_limits(None, recipients).await;
-        let welcome_pow =
-            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, recipients);
-        let sealer = Arc::clone(&self.session.sealer);
-        let limits = self.adapter.event_size_limits();
-        let welcome_sizes = WelcomeSizes {
-            limits: limits.as_ref(),
-            routing: &self.routing,
-            sealer: sealer.as_ref(),
-            pow_targets: &welcome_pow,
-        };
+        let welcome_check = self.prepare_welcome_size_check(recipients).await;
+        let welcome_sizes = welcome_check.sizes(&self.routing);
         let created = self
             .session
             .commit_prepared_founding_create_with_pow_and_audit_context(
                 prepared,
                 Some(&welcome_sizes),
-                &welcome_pow,
+                &welcome_check.pow_targets,
                 context,
             )
             .await?;
@@ -6294,6 +6267,22 @@ where
         let endpoints = size_check_endpoints(&self.routing, group_id, recipients);
         if !endpoints.is_empty() {
             self.adapter.warm_event_limits(&endpoints).await;
+        }
+    }
+
+    async fn prepare_welcome_size_check(
+        &self,
+        recipients: &[MemberId],
+    ) -> PreparedWelcomeSizeCheck {
+        self.warm_size_check_limits(None, recipients).await;
+        PreparedWelcomeSizeCheck {
+            pow_targets: welcome_pow::welcome_pow_targets_for(
+                &self.adapter,
+                &self.routing,
+                recipients,
+            ),
+            sealer: Arc::clone(&self.session.sealer),
+            limits: self.adapter.event_size_limits(),
         }
     }
 
@@ -7312,18 +7301,10 @@ where
         recipients: &[MemberId],
         welcomes: &[OutboundWelcome],
     ) -> Option<cgka_traits::EventSizeClass> {
-        self.warm_size_check_limits(None, recipients).await;
-        let welcome_pow =
-            welcome_pow::welcome_pow_targets_for(&self.adapter, &self.routing, recipients);
-        let sealer = Arc::clone(&self.session.sealer);
-        let limits = self.adapter.event_size_limits();
-        let sizes = WelcomeSizes {
-            limits: limits.as_ref(),
-            routing: &self.routing,
-            sealer: sealer.as_ref(),
-            pow_targets: &welcome_pow,
-        };
-        sizes.oversized_welcome(welcomes)
+        let welcome_check = self.prepare_welcome_size_check(recipients).await;
+        welcome_check
+            .sizes(&self.routing)
+            .oversized_welcome(welcomes)
     }
 
     pub fn record_staged_ratchet_tree_attempted_locators(
@@ -12130,11 +12111,24 @@ fn persist_higher_pow_wrap(
 /// would reach: each by the inbox target the routing policy resolves for its
 /// recipient, and the adapter's endpoint rule and cached limits for that
 /// target (mdk#2334, mdk#3499).
+struct PreparedWelcomeSizeCheck {
+    limits: Arc<dyn cgka_traits::EventSizeLimits>,
+    sealer: Arc<dyn InboxSealer>,
+    pow_targets: std::collections::HashMap<MemberId, u8>,
+}
+
+impl PreparedWelcomeSizeCheck {
+    fn sizes<'a, R>(&'a self, routing: &'a R) -> WelcomeSizes<'a, R> {
+        WelcomeSizes {
+            check: self,
+            routing,
+        }
+    }
+}
+
 struct WelcomeSizes<'a, R> {
-    limits: &'a dyn cgka_traits::EventSizeLimits,
+    check: &'a PreparedWelcomeSizeCheck,
     routing: &'a R,
-    sealer: &'a dyn InboxSealer,
-    pow_targets: &'a std::collections::HashMap<MemberId, u8>,
 }
 
 impl<R: TransportRoutingPolicy> WelcomeSizeCheck for WelcomeSizes<'_, R> {
@@ -12146,13 +12140,14 @@ impl<R: TransportRoutingPolicy> WelcomeSizeCheck for WelcomeSizes<'_, R> {
             // A Welcome without a route fails when it is published.
             let target = self.routing.inbox_target(&welcome.recipient).ok()?;
             let pow = self
+                .check
                 .pow_targets
                 .get(&welcome.recipient)
                 .copied()
                 .unwrap_or(0);
-            self.limits.welcome_size_class_over(
-                self.sealer.sealed_welcome_len_with_pow(welcome, pow),
-                self.sealer.sealed_welcome_content_len(welcome),
+            self.check.limits.welcome_size_class_over(
+                self.check.sealer.sealed_welcome_len_with_pow(welcome, pow),
+                self.check.sealer.sealed_welcome_content_len(welcome),
                 &target,
             )
         })
