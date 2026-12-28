@@ -586,6 +586,24 @@ const CACHED_PREVIEWS_BATCH_SELECT_SQL: &str =
 const CACHED_PREVIEWS_BATCH_TOUCH_SQL: &str = "UPDATE public_event_previews SET touched_at = ?2
      WHERE cache_key IN (SELECT value FROM json_each(?1)) AND touched_at < ?3";
 
+struct CachedPreviewRow {
+    cache_key: String,
+    event_json: Option<String>,
+    fetched_at: i64,
+    share_reference: Option<String>,
+    touched_at: i64,
+}
+
+fn read_cached_preview_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedPreviewRow> {
+    Ok(CachedPreviewRow {
+        cache_key: row.get(0)?,
+        event_json: row.get(1)?,
+        fetched_at: row.get(2)?,
+        share_reference: row.get(3)?,
+        touched_at: row.get(4)?,
+    })
+}
+
 fn preview_from_columns(
     event_json: Option<String>,
     fetched_at: i64,
@@ -902,46 +920,30 @@ impl<R: DirectoryResources> Directory<R> {
             let now_i64 = i64_secs(now);
             let touch_cutoff = i64_secs(now.saturating_sub(TOUCH_INTERVAL_SECONDS));
             let mut stale_keys = Vec::new();
-            let raw_rows: Vec<(String, Option<String>, i64, Option<String>, i64)> =
-                if let [single] = unique.as_slice() {
-                    let mut statement = conn.prepare_cached(
-                        "SELECT cache_key, event_json, fetched_at, share_reference, touched_at
-                         FROM public_event_previews
-                         WHERE cache_key = ?1",
-                    )?;
-                    statement
-                        .query_row([single], |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                            ))
-                        })
-                        .optional()?
-                        .into_iter()
-                        .collect()
-                } else {
-                    let keys_json = serde_json::to_string(&unique)?;
-                    let mut statement = conn.prepare_cached(CACHED_PREVIEWS_BATCH_SELECT_SQL)?;
-                    let rows = statement.query_map([&keys_json], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    })?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                };
-            for (cache_key, event_json, fetched_at, share_reference, touched_at) in raw_rows {
-                let preview = preview_from_columns(event_json, fetched_at, share_reference)?;
-                if touched_at < touch_cutoff {
-                    stale_keys.push(cache_key.clone());
+            let raw_rows: Vec<CachedPreviewRow> = if let [single] = unique.as_slice() {
+                let mut statement = conn.prepare_cached(
+                    "SELECT cache_key, event_json, fetched_at, share_reference, touched_at
+                     FROM public_event_previews
+                     WHERE cache_key = ?1",
+                )?;
+                statement
+                    .query_row([single], read_cached_preview_row)
+                    .optional()?
+                    .into_iter()
+                    .collect()
+            } else {
+                let keys_json = serde_json::to_string(&unique)?;
+                let mut statement = conn.prepare_cached(CACHED_PREVIEWS_BATCH_SELECT_SQL)?;
+                let rows = statement.query_map([&keys_json], read_cached_preview_row)?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for row in raw_rows {
+                let preview =
+                    preview_from_columns(row.event_json, row.fetched_at, row.share_reference)?;
+                if row.touched_at < touch_cutoff {
+                    stale_keys.push(row.cache_key.clone());
                 }
-                found.insert(cache_key, preview);
+                found.insert(row.cache_key, preview);
             }
             match stale_keys.as_slice() {
                 [] => {}
