@@ -45,7 +45,6 @@ use tokio_util::sync::CancellationToken;
 use super::admission::{Admission, AdmitGroupBatch};
 use super::host::SpawnedRunner;
 use super::select::{Candidate, relay_health, suspended};
-use super::tails::{LiveTailRead as _, OwedBound};
 use super::{
     CatchUpEnd, CatchUpRequest, DebtTurn, PassBound, PrepareExit, RecoveryRunner,
     RecoveryRunnerPolicy, RunnerHost, Step, TARGET, UnitKey,
@@ -218,7 +217,11 @@ impl AppClient {
             let progressed = convergence_pass_progressed(&outcome);
             self.pending_applied_sync_summary.merge(outcome.summary);
             if !progressed {
-                return Ok(GroupCatchUpOutcome::TimedOut);
+                return Ok(if bound.stop.is_cancelled() {
+                    GroupCatchUpOutcome::Cancelled
+                } else {
+                    GroupCatchUpOutcome::TimedOut
+                });
             }
         }
     }
@@ -272,6 +275,10 @@ impl AppClient {
                     if !progressed {
                         return Ok(if caught_up {
                             GroupCatchUpOutcome::CaughtUp
+                        } else if bound.stop.is_cancelled() {
+                            GroupCatchUpOutcome::Cancelled
+                        } else if Instant::now() >= bound.deadline {
+                            GroupCatchUpOutcome::TimedOut
                         } else {
                             GroupCatchUpOutcome::StillBehind
                         });
@@ -789,23 +796,27 @@ fn prepare_group_catch_up(
         // rather than `turn.now`, so elapsed time past `visit_until_seconds`
         // never prevents refreshing a relay that already finished the visit,
         // while relays with remaining cursor progress keep resuming in place.
-        // Use the bounded catch-up repair ceiling (`OwedBound::Repair(turn.now)`)
-        // rather than `turn.owed_until` (which reads `OwedBound::Live` before
-        // `catch_up_bound` is set), so a standing live tail predating the visit
-        // floor cannot collapse the check range to empty and skip reopening a
-        // relay whose stored history holds the late Commit.
-        let repair_bound = OwedBound::Repair(turn.now);
+        // Keep the live-tail ceiling (`turn.owed_until`) when it leaves a
+        // non-empty history window (e.g. a live subscription starting inside
+        // the visit window); fall back to the route-capped repair ceiling
+        // (`turn.checked_until(route)`, respecting retained `goal_until`) only
+        // when a standing live tail predating `effective_since` collapses the
+        // live check range to empty (mdk#5128).
         let copy_floor = app.recovery_copy_floor(group_id)?.unwrap_or(0);
         let mut refresh_entries: Vec<(&TransportReconciliationRoute, u64, Vec<String>)> =
             Vec::new();
         for ((route, relays), (_, since)) in servable_relays.iter().zip(&floors) {
             let effective_since = (*since).max(copy_floor);
             let visit_until = gap.visit_until_seconds.max(effective_since);
+            let repair_ceiling = turn.checked_until(route).min(visit_until);
             let mut covered_relays = Vec::new();
             for relay in relays {
-                let ceiling = repair_bound
-                    .owed_until(&route.route, relay, turn.now)
-                    .min(visit_until);
+                let live_ceiling = turn.owed_until(route, relay).min(visit_until);
+                let ceiling = if effective_since <= live_ceiling {
+                    live_ceiling
+                } else {
+                    repair_ceiling
+                };
                 if effective_since <= ceiling
                     && app.recovery_coverage_covers(
                         &route.route,

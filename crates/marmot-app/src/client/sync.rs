@@ -33,6 +33,8 @@ use marmot_observability::PerformanceRecorder;
 use marmot_observability::{AppPerformanceOperation, SyncFailureStage};
 
 use super::{AppClient, InventoryWrite};
+
+type ScopedSyncYield = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
 use crate::config::CursorPersistence;
 
 #[cfg(test)]
@@ -2296,7 +2298,12 @@ impl AppClient {
     }
 
     /// Finish a projected drain while its event progress remains queued.
-    async fn checkpoint_drained_effects(&mut self, routes_dirty: bool) -> Result<(), AppError> {
+    async fn checkpoint_drained_effects_for_scope(
+        &mut self,
+        routes_dirty: bool,
+        scope_group: Option<&GroupId>,
+        scoped_sync_yield: Option<&ScopedSyncYield>,
+    ) -> Result<(), AppError> {
         #[cfg(test)]
         if self.fail_drained_effect_checkpoints {
             return Err(AppError::BlockingTask(
@@ -2305,24 +2312,37 @@ impl AppClient {
         }
         // Reconcile transport routes once after the batch drains instead of per
         // membership-changing event. This installs a join's current route and
-        // retains any still-live address displaced by a routing rotation.
-        let routes_changed = self.refresh_group_routes()?.routing_changed;
-        if (routes_dirty || routes_changed)
-            && let Err(error) = self.sync_runtime_groups().await
+        // retains any still-live address displaced by a routing rotation. When
+        // scoped to a single catch-up target, leave unrelated groups' route
+        // retirement to ordinary account sync and arm the retry flag for any
+        // other projected group (mdk#5128).
+        if let Some(target) = scope_group
+            && self.has_pending_group_projection_update_outside(target)
         {
-            // Retain an explicit retry edge, as the catch-up checkpoint does
-            // after its own post-persistence rebuild failure. Neither edge that
-            // reached this rebuild survives the failure: `drain()` emptied the
-            // engine's event buffer one-shot, so the `routes_dirty` event is
-            // gone, and `refresh_group_routes` reports a change only while the
-            // in-memory routing table is actually mutating, which it already
-            // did. Without this the account keeps stale group subscriptions
-            // until unrelated traffic dirties the routes again — traffic those
-            // same stale subscriptions are what stop from arriving. The save
-            // below owes no arm: when either edge was set the rebuild above
-            // already succeeded, and when neither was set nothing is owed.
             self.pending_runtime_group_subscription_refresh = true;
-            return Err(error);
+        }
+        let routes_changed = self
+            .refresh_group_routes_for_scope(scope_group)?
+            .routing_changed;
+        if routes_dirty || routes_changed {
+            if let Some(target) = scope_group {
+                self.sync_scoped_group_routes(target, routes_dirty, scoped_sync_yield)
+                    .await?;
+            } else if let Err(error) = self.sync_runtime_groups().await {
+                // Retain an explicit retry edge, as the catch-up checkpoint does
+                // after its own post-persistence rebuild failure. Neither edge that
+                // reached this rebuild survives the failure: `drain()` emptied the
+                // engine's event buffer one-shot, so the `routes_dirty` event is
+                // gone, and `refresh_group_routes` reports a change only while the
+                // in-memory routing table is actually mutating, which it already
+                // did. Without this the account keeps stale group subscriptions
+                // until unrelated traffic dirties the routes again — traffic those
+                // same stale subscriptions are what stop from arriving. The save
+                // below owes no arm: when either edge was set the rebuild above
+                // already succeeded, and when neither was set nothing is owed.
+                self.pending_runtime_group_subscription_refresh = true;
+                return Err(error);
+            }
         }
         // A failed checkpoint leaves the engine outbox unacknowledged;
         // retain this batch's progress and notifications for the next retry.
@@ -2376,22 +2396,56 @@ impl AppClient {
 
     /// Finish retained projection and routes without enqueuing the batch twice.
     async fn flush_send_applied_effects(&mut self) -> Result<(), AppError> {
-        self.flush_send_applied_effects_for_scope(None).await
+        self.flush_send_applied_effects_for_scope(None, None).await
+    }
+
+    fn has_pending_group_projection_update_outside(&self, target: &GroupId) -> bool {
+        if self.pending_group_projection_updates.is_empty() {
+            return false;
+        }
+        let target_hex = hex::encode(target.as_slice());
+        self.pending_group_projection_updates
+            .iter()
+            .any(|hex| hex != &target_hex)
     }
 
     async fn sync_scoped_group_routes(
         &mut self,
         target: &GroupId,
         routes_dirty: bool,
+        scoped_sync_yield: Option<&ScopedSyncYield>,
     ) -> Result<(), AppError> {
+        use futures::FutureExt as _;
+
         // Replaying retained projections may have touched another group's
-        // route, and a failed scoped sync leaves the updated route already
-        // installed in memory; arm the account-wide retry flag for both cases
+        // route, and a failed, dropped, or stop-yielded scoped sync leaves the
+        // updated route already installed in memory; arm before the await and
+        // preserve any prior or dirty-route refresh obligation on success
         // (mdk#5128).
-        self.pending_runtime_group_subscription_refresh |= routes_dirty;
+        let keep_armed_on_ok = self.pending_runtime_group_subscription_refresh || routes_dirty;
+        self.pending_runtime_group_subscription_refresh = true;
+        if let Some(yield_signal) = scoped_sync_yield {
+            let mut yield_signal = yield_signal.clone();
+            if yield_signal.clone().now_or_never().is_some() {
+                return Ok(());
+            }
+            let result = {
+                let sync = self.sync_runtime_group_for_send(Some(target));
+                tokio::pin!(sync);
+                tokio::select! {
+                    biased;
+                    () = &mut yield_signal => return Ok(()),
+                    result = &mut sync => result,
+                }
+            };
+            if result.is_ok() {
+                self.pending_runtime_group_subscription_refresh = keep_armed_on_ok;
+            }
+            return result;
+        }
         let result = self.sync_runtime_group_for_send(Some(target)).await;
-        if result.is_err() {
-            self.pending_runtime_group_subscription_refresh = true;
+        if result.is_ok() {
+            self.pending_runtime_group_subscription_refresh = keep_armed_on_ok;
         }
         result
     }
@@ -2399,14 +2453,28 @@ impl AppClient {
     async fn flush_send_applied_effects_for_scope(
         &mut self,
         scope_group: Option<&GroupId>,
+        scoped_sync_yield: Option<&ScopedSyncYield>,
     ) -> Result<(), AppError> {
-        let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
+        let routes_dirty = self
+            .retry_applied_effect_projections_buffered_for_scope(scope_group, scoped_sync_yield)
+            .await?;
+        if let Some(target) = scope_group
+            && self.has_pending_group_projection_update_outside(target)
+        {
+            // A replayed retained batch (for example an `EpochChanged` routing
+            // component update with `routes_dirty == false`) updated another
+            // group's stored record while this pass only reconciles `target`;
+            // arm the account-wide refresh so the worker installs it without
+            // retiring unrelated expired routes here (mdk#5128).
+            self.pending_runtime_group_subscription_refresh = true;
+        }
         let routes_changed = self
             .refresh_group_routes_for_scope(scope_group)?
             .routing_changed;
         if routes_dirty || routes_changed {
             if let Some(target) = scope_group {
-                self.sync_scoped_group_routes(target, routes_dirty).await?;
+                self.sync_scoped_group_routes(target, routes_dirty, scoped_sync_yield)
+                    .await?;
             } else {
                 self.sync_runtime_groups().await?;
             }
@@ -2851,6 +2919,16 @@ impl AppClient {
         &mut self,
         summary: &mut SyncSummary,
     ) -> Result<bool, AppError> {
+        self.retry_applied_effect_projections_for_scope(summary, None, None)
+            .await
+    }
+
+    async fn retry_applied_effect_projections_for_scope(
+        &mut self,
+        summary: &mut SyncSummary,
+        scope_group: Option<&GroupId>,
+        scoped_sync_yield: Option<&ScopedSyncYield>,
+    ) -> Result<bool, AppError> {
         let mut routes_dirty = false;
         let mut unused_released = Vec::new();
         while let Some((batch_routes_dirty, needs_drained_checkpoint)) =
@@ -2866,7 +2944,11 @@ impl AppClient {
                 self.pending_applied_sync_summary
                     .merge(std::mem::take(summary));
                 let checkpoint = self
-                    .checkpoint_drained_effects(pending.progress.routes_dirty)
+                    .checkpoint_drained_effects_for_scope(
+                        pending.progress.routes_dirty,
+                        scope_group,
+                        scoped_sync_yield,
+                    )
                     .await;
                 self.prepend_pending_applied_summary(summary);
                 // A failed checkpoint keeps this batch retained, and receives
@@ -3018,8 +3100,23 @@ impl AppClient {
     pub(super) async fn retry_applied_effect_projections_buffered(
         &mut self,
     ) -> Result<bool, AppError> {
+        self.retry_applied_effect_projections_buffered_for_scope(None, None)
+            .await
+    }
+
+    async fn retry_applied_effect_projections_buffered_for_scope(
+        &mut self,
+        scope_group: Option<&GroupId>,
+        scoped_sync_yield: Option<&ScopedSyncYield>,
+    ) -> Result<bool, AppError> {
         let mut summary = self.take_pending_applied_sync_summary();
-        let result = self.retry_applied_effect_projections(&mut summary).await;
+        let result = self
+            .retry_applied_effect_projections_for_scope(
+                &mut summary,
+                scope_group,
+                scoped_sync_yield,
+            )
+            .await;
         self.pending_applied_sync_summary.merge(summary);
         result
     }
@@ -3629,6 +3726,11 @@ impl AppClient {
         &mut self,
         scope_group: Option<&GroupId>,
     ) -> Result<(), AppError> {
+        if let Some(target) = scope_group
+            && self.has_pending_group_projection_update_outside(target)
+        {
+            self.pending_runtime_group_subscription_refresh = true;
+        }
         let had_group_updates = !self.pending_group_projection_updates.is_empty();
         if had_group_updates {
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
@@ -3691,19 +3793,25 @@ impl AppClient {
             self.adapter.release_account_delivery(&message_id);
             return Ok((summary, RecoveredDelivery::AlreadyHeld, None, false));
         }
-        let ingested = Self::ingest_delivery(receipts, delivery, &mut summary, inventory_write)
-            .await
-            .map_err(|error| {
-                // Projection may have repaired an older durable prefix before
-                // this delivery failed. Its caller owns that prefix now.
-                (
-                    Box::new(std::mem::take(&mut summary)),
-                    false,
-                    false,
-                    error,
-                    SyncFailureStage::CgkaIngest,
-                )
-            })?;
+        let ingested = Self::ingest_delivery_for_scope(
+            receipts,
+            delivery,
+            &mut summary,
+            inventory_write,
+            scope_group,
+        )
+        .await
+        .map_err(|error| {
+            // Projection may have repaired an older durable prefix before
+            // this delivery failed. Its caller owns that prefix now.
+            (
+                Box::new(std::mem::take(&mut summary)),
+                false,
+                false,
+                error,
+                SyncFailureStage::CgkaIngest,
+            )
+        })?;
         // The ingest is durable, or dropped on purpose: its delivery must not
         // hold back the cursor the saves below commit. A failed ingest never
         // gets here, so it keeps capping every later commit, including the
@@ -3738,6 +3846,11 @@ impl AppClient {
             || self.device_unlinked()
             || self.has_pending_effect_projections();
         if flush_now {
+            if let Some(target) = scope_group
+                && self.has_pending_group_projection_update_outside(target)
+            {
+                self.pending_runtime_group_subscription_refresh = true;
+            }
             let mut persist_failure = |error| {
                 (
                     Box::new(std::mem::take(&mut summary)),
@@ -4467,6 +4580,16 @@ impl AppClient {
         summary: &mut SyncSummary,
         inventory_write: InventoryWrite,
     ) -> Result<DeliveryIngest, AppError> {
+        Self::ingest_delivery_for_scope(receipts, delivery, summary, inventory_write, None).await
+    }
+
+    async fn ingest_delivery_for_scope(
+        receipts: super::receipts::SynchronizedTransportReceipts<'_>,
+        delivery: &cgka_traits::TransportDelivery,
+        summary: &mut SyncSummary,
+        inventory_write: InventoryWrite,
+        scope_group: Option<&GroupId>,
+    ) -> Result<DeliveryIngest, AppError> {
         let client = receipts.into_client();
         #[cfg(test)]
         if client.fail_ingest_of.as_ref() == Some(&delivery.message.id) {
@@ -4862,7 +4985,10 @@ impl AppClient {
             if write_inventory_now && let Some((route, item)) = &reconciliation_record {
                 client.record_reconciliation_items(std::iter::once((route, item)));
             }
-            match client.retry_applied_effect_projections(summary).await {
+            match client
+                .retry_applied_effect_projections_for_scope(summary, scope_group, None)
+                .await
+            {
                 Ok(routes_dirty) => routes_dirty,
                 Err(error) => {
                     for event_id in new_application_event_ack_candidates {
@@ -5314,12 +5440,14 @@ impl AppClient {
         };
         // The worker retries dirty subscription state before this pass. An
         // unchanged group set requires no account-wide refresh per group.
+        use futures::FutureExt as _;
+        let yield_signal: ScopedSyncYield = yield_requested.boxed().shared();
         let effects = self
             .runtime
             .advance_convergence_with_publication_progress_and_yield(
                 group_id,
                 observe,
-                yield_requested,
+                yield_signal.clone(),
             )
             .await;
         drop(retain_progress);
@@ -5330,8 +5458,13 @@ impl AppClient {
             self.finish_scheduled_convergence_effects(group_id, &effects)
                 .await?
         } else {
-            self.observe_scheduled_convergence_effects_inner(group_id, &effects, true)
-                .await?;
+            self.observe_scheduled_convergence_effects_inner(
+                group_id,
+                &effects,
+                true,
+                Some(&yield_signal),
+            )
+            .await?;
             self.take_pending_applied_sync_summary()
         };
         self.drain_epoch_stall_escalations(&mut summary);
@@ -5368,7 +5501,7 @@ impl AppClient {
         group_id: &cgka_traits::GroupId,
         effects: &marmot_session::AccountDeviceEffects,
     ) -> Result<(), AppError> {
-        self.observe_scheduled_convergence_effects_inner(group_id, effects, false)
+        self.observe_scheduled_convergence_effects_inner(group_id, effects, false, None)
             .await
     }
 
@@ -5377,6 +5510,7 @@ impl AppClient {
         group_id: &cgka_traits::GroupId,
         effects: &marmot_session::AccountDeviceEffects,
         scoped_to_group: bool,
+        scoped_sync_yield: Option<&ScopedSyncYield>,
     ) -> Result<(), AppError> {
         for published in &effects.published_app_messages {
             self.pending_resumed_message_notifications
@@ -5402,7 +5536,7 @@ impl AppClient {
             // The primary publish error must not skip committed route/state
             // checkpoints or consume their one-shot scheduling edge.
             if self
-                .flush_send_applied_effects_for_scope(scoped_group)
+                .flush_send_applied_effects_for_scope(scoped_group, scoped_sync_yield)
                 .await
                 .and_then(|()| self.save_state_with_pending_local_group_deletion_frontier_clears())
                 .is_err()
@@ -5429,6 +5563,8 @@ impl AppClient {
                     &mut released_deliveries,
                     &mut deferred_prunes,
                 )?;
+                let other_group_projected = scoped_group
+                    .is_some_and(|target| this.has_pending_group_projection_update_outside(target));
                 let route_refresh = this.refresh_group_routes_for_scope(scoped_group);
                 let routes_changed = match route_refresh {
                     Ok(refresh) => refresh.routing_changed,
@@ -5442,18 +5578,22 @@ impl AppClient {
                 if !needs_sync {
                     this.save_state_with_pending_local_group_deletion_frontier_clears()?;
                 }
-                Ok((needs_sync, routes_dirty))
+                Ok((needs_sync, routes_dirty, other_group_projected))
             });
             match tx_result {
-                Ok((needs_sync, routes_dirty)) => {
+                Ok((needs_sync, routes_dirty, other_group_projected)) => {
                     for id in released_deliveries {
                         self.adapter.release_account_delivery(&id);
                     }
                     self.queue_retention_prune_groups(deferred_prunes);
                     self.drain_ready_settled_scrub_groups();
+                    if other_group_projected {
+                        self.pending_runtime_group_subscription_refresh = true;
+                    }
                     if needs_sync {
                         if let Some(target) = scoped_group {
-                            self.sync_scoped_group_routes(target, routes_dirty).await?;
+                            self.sync_scoped_group_routes(target, routes_dirty, scoped_sync_yield)
+                                .await?;
                         } else {
                             self.sync_runtime_groups().await?;
                         }
@@ -5484,7 +5624,17 @@ impl AppClient {
 
             // Completed deltas stay in the client through route, notification and
             // invitation awaits; only the returning caller transfers their owner.
-            let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
+            let routes_dirty = self
+                .retry_applied_effect_projections_buffered_for_scope(
+                    scoped_group,
+                    scoped_sync_yield,
+                )
+                .await?;
+            if let Some(target) = scoped_group
+                && self.has_pending_group_projection_update_outside(target)
+            {
+                self.pending_runtime_group_subscription_refresh = true;
+            }
             let route_refresh = self.refresh_group_routes_for_scope(scoped_group);
             let routes_changed = match route_refresh {
                 Ok(refresh) => refresh.routing_changed,
@@ -5495,7 +5645,8 @@ impl AppClient {
             };
             if routes_dirty || routes_changed {
                 if let Some(target) = scoped_group {
-                    self.sync_scoped_group_routes(target, routes_dirty).await?;
+                    self.sync_scoped_group_routes(target, routes_dirty, scoped_sync_yield)
+                        .await?;
                 } else {
                     self.sync_runtime_groups().await?;
                 }
@@ -7682,11 +7833,16 @@ mod runtime_group_subscription_refresh_tests {
 
             relay.fail_next_subscribe();
             let err = client
-                .observe_scheduled_convergence_effects_inner(&group_id, &effects, true)
+                .observe_scheduled_convergence_effects_inner(&group_id, &effects, true, None)
                 .await;
             assert!(
-                err.is_err(),
-                "failed scoped subscribe must return an error to the caller"
+                matches!(
+                    err,
+                    Err(crate::AppError::Transport(
+                        cgka_traits::TransportAdapterError::Subscription(_)
+                    ))
+                ),
+                "failed scoped subscribe must return the injected subscription error, got {err:?}"
             );
             assert!(
                 client.has_pending_runtime_group_subscription_refresh(),
@@ -7738,7 +7894,7 @@ mod runtime_group_subscription_refresh_tests {
 
             let empty = marmot_session::AccountDeviceEffects::default();
             client
-                .observe_scheduled_convergence_effects_inner(&target_group, &empty, true)
+                .observe_scheduled_convergence_effects_inner(&target_group, &empty, true, None)
                 .await
                 .unwrap();
             assert!(!client.has_pending_effect_projections());
@@ -7746,6 +7902,269 @@ mod runtime_group_subscription_refresh_tests {
                 client.has_pending_runtime_group_subscription_refresh(),
                 "replaying a retained dirty batch during scoped convergence must keep account subscription refresh armed"
             );
+        }
+
+        // Case 3: a retained `EpochChanged` routing rotation for an unrelated
+        // group (`routes_dirty == false`) replayed during scoped observation
+        // (both success and publish-failure paths) must arm the account-wide
+        // subscription refresh so the worker installs the rotated route without
+        // retiring unrelated expired routes during catch-up.
+        for publish_fails in [false, true] {
+            let (_dir, _, relay, app) = scripted_account("wss://old.example");
+            let mut client = app.client("alice").await.unwrap();
+            let target_group = solo_group(&mut client, "scoped target").await;
+            let other_group = solo_group(&mut client, "other routing rotation").await;
+            let subscriptions_before = relay.subscription_count();
+
+            let next_route =
+                NostrRoutingV1::new([0x44; 32], vec!["wss://rotated-other.example".into()])
+                    .unwrap();
+            let other_effects = client
+                .runtime
+                .send(SendIntent::UpdateAppComponents {
+                    group_id: other_group.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&next_route).unwrap(),
+                    }],
+                })
+                .await
+                .unwrap();
+            assert!(other_effects.failures.is_empty());
+            assert!(!other_effects.events.is_empty());
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            client.retain_applied_effects(&other_effects);
+            assert!(client.has_pending_effect_projections());
+
+            let mut target_effects = marmot_session::AccountDeviceEffects::default();
+            if publish_fails {
+                target_effects
+                    .failures
+                    .push(marmot_session::PublishFailure {
+                        message_id: cgka_traits::MessageId::new([0x66u8; 32].to_vec()),
+                        reason: "injected target publish refusal".to_owned(),
+                        oversized: None,
+                        no_usable_relay: false,
+                    });
+            }
+            let outcome = client
+                .observe_scheduled_convergence_effects_inner(
+                    &target_group,
+                    &target_effects,
+                    true,
+                    None,
+                )
+                .await;
+            if publish_fails {
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(crate::AppError::Publish(ref message))
+                            if message.contains("injected target publish refusal")
+                    ),
+                    "expected injected publish failure, got {outcome:?}"
+                );
+            } else {
+                outcome.unwrap();
+            }
+            assert!(!client.has_pending_effect_projections());
+            assert!(
+                client.has_pending_runtime_group_subscription_refresh(),
+                "replaying an unrelated group's EpochChanged routing update during scoped observation (publish_fails={publish_fails}) must arm account-wide subscription refresh"
+            );
+
+            // Ordinary account-wide retry installs `other_group`'s rotated route.
+            client
+                .retry_pending_runtime_group_subscription_refresh()
+                .await
+                .unwrap();
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            assert!(client.routing.snapshot().group_routes.iter().any(|route| {
+                route.group_id == other_group
+                    && route.transport_group_id == vec![0x44; 32]
+                    && route.endpoints
+                        == vec![TransportEndpoint("wss://rotated-other.example".into())]
+            }));
+            assert!(relay.subscription_count() > subscriptions_before);
+        }
+
+        // Case 4: a retained ordinary drained batch (`drained = true`) replayed
+        // during scoped convergence must stay scoped to `target_group` without
+        // retiring an unrelated group's expired prior route, while preserving
+        // durable checkpointing and arming account-wide subscription refresh
+        // for the unrelated group's rotated route.
+        {
+            let (_dir, _, relay, app) = scripted_account("wss://old.example");
+            let mut client = app.client("alice").await.unwrap();
+            let target_group = solo_group(&mut client, "scoped target drain").await;
+            let other_group = solo_group(&mut client, "unrelated expired drain").await;
+
+            // Advance `other_group` past the prior-route retention window so an
+            // epoch-0 retained route is expired for account-wide `refresh_group_routes`.
+            let policy = marmot_session::CanonicalizationPolicy::default();
+            let retained_depth = policy
+                .convergence
+                .max_rewind_commits
+                .max(policy.app_message_past_epoch_limit);
+            for step in 0..=retained_depth {
+                client
+                    .update_group_profile(&other_group, Some(&format!("other-{step}")), None)
+                    .await
+                    .unwrap();
+            }
+            let expired_route = crate::AppPriorNostrRoute {
+                nostr_group_id_hex: hex::encode([0x55u8; 32]),
+                relays: vec!["wss://old.example".to_owned()],
+                last_epoch: 0,
+                replaced_at: Some(crate::unix_now_seconds().saturating_sub(60)),
+            };
+            {
+                let other = client
+                    .state
+                    .groups
+                    .get_mut(&other_group)
+                    .expect("other group in state");
+                let epoch = client.runtime.group_record(&other_group).unwrap().epoch.0;
+                other.prior_nostr_routes = vec![expired_route.clone()];
+                assert!(other.has_expired_prior_nostr_routes(epoch));
+            }
+            app.save_state(&client.state).unwrap();
+
+            // Queue a retained ordinary drained batch (`drained = true`) for
+            // `other_group` containing an `EpochChanged` routing update.
+            let next_route =
+                NostrRoutingV1::new([0x56; 32], vec!["wss://drained-other.example".into()])
+                    .unwrap();
+            let drained_effects = client
+                .runtime
+                .send(SendIntent::UpdateAppComponents {
+                    group_id: other_group.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&next_route).unwrap(),
+                    }],
+                })
+                .await
+                .unwrap();
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            client.retain_effect_projection(&drained_effects, "", crate::unix_now_seconds(), true);
+            assert!(client.has_pending_effect_projections());
+
+            let empty = marmot_session::AccountDeviceEffects::default();
+            client
+                .observe_scheduled_convergence_effects_inner(&target_group, &empty, true, None)
+                .await
+                .unwrap();
+            assert!(!client.has_pending_effect_projections());
+            assert!(
+                client.has_pending_runtime_group_subscription_refresh(),
+                "scoped replay of a retained drained batch must arm account-wide subscription refresh"
+            );
+            assert!(
+                client
+                    .state
+                    .groups
+                    .get(&other_group)
+                    .expect("other group in memory")
+                    .prior_nostr_routes
+                    .contains(&expired_route),
+                "scoped retained drain checkpoint must not prune unrelated group's expired prior route in memory"
+            );
+            assert!(
+                app.load_state("alice")
+                    .unwrap()
+                    .groups
+                    .get(&other_group)
+                    .expect("other group on disk")
+                    .prior_nostr_routes
+                    .contains(&expired_route),
+                "scoped retained drain checkpoint must not retire unrelated group's expired prior route on disk"
+            );
+
+            // Ordinary account-wide retry installs `other_group`'s rotated route.
+            let subs_before = relay.subscription_count();
+            client
+                .retry_pending_runtime_group_subscription_refresh()
+                .await
+                .unwrap();
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            assert!(client.routing.snapshot().group_routes.iter().any(|route| {
+                route.group_id == other_group
+                    && route.transport_group_id == vec![0x56; 32]
+                    && route.endpoints
+                        == vec![TransportEndpoint("wss://drained-other.example".into())]
+            }));
+            assert!(relay.subscription_count() > subs_before);
+        }
+
+        // Case 5: a blocked scoped subscription rebuild must yield promptly
+        // when the catch-up pass's stop/deadline signal fires and leave
+        // `pending_runtime_group_subscription_refresh` armed for ordinary retry.
+        {
+            use futures::FutureExt as _;
+
+            let (_dir, _, relay, app) = scripted_account("wss://old.example");
+            let mut client = app.client("alice").await.unwrap();
+            let group_id = solo_group(&mut client, "blocked scoped subscribe").await;
+            let subscriptions_before = relay.subscription_count();
+            let next_route =
+                NostrRoutingV1::new([0x77; 32], vec!["wss://blocked-next.example".into()]).unwrap();
+            let effects = client
+                .runtime
+                .send(SendIntent::UpdateAppComponents {
+                    group_id: group_id.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&next_route).unwrap(),
+                    }],
+                })
+                .await
+                .unwrap();
+            assert!(effects.failures.is_empty());
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+
+            relay.block_next_subscribe();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let yield_signal: super::ScopedSyncYield = async move {
+                let _ = stop_rx.await;
+            }
+            .boxed()
+            .shared();
+
+            {
+                let observe = client.observe_scheduled_convergence_effects_inner(
+                    &group_id,
+                    &effects,
+                    true,
+                    Some(&yield_signal),
+                );
+                tokio::pin!(observe);
+
+                tokio::select! {
+                    res = &mut observe => panic!("scoped observe unexpectedly finished before subscribe blocked: {res:?}"),
+                    () = relay.wait_for_blocked_subscribe() => {}
+                }
+
+                // Trigger stop/deadline while subscribe is blocked on the relay.
+                stop_tx.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(2), observe)
+                    .await
+                    .expect("blocked scoped subscribe must yield promptly on stop/deadline")
+                    .unwrap();
+            }
+            assert!(
+                client.has_pending_runtime_group_subscription_refresh(),
+                "yielded scoped subscribe must leave pending_runtime_group_subscription_refresh armed"
+            );
+
+            // Release the blocked relay and verify ordinary retry finishes the rebuild.
+            relay.release_subscribe();
+            client
+                .retry_pending_runtime_group_subscription_refresh()
+                .await
+                .unwrap();
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            assert!(relay.subscription_count() > subscriptions_before);
         }
     }
 

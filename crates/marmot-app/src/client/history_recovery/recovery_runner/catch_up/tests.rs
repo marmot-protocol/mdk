@@ -731,7 +731,10 @@ async fn runtime_catch_up_group_two_relays_settles_healthy_commit_when_second_re
 /// pending recovery obligation untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untouched() {
-    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    let hide_live = HideLiveGroupEvents::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hide_live.clone())
+        .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
 
@@ -1039,7 +1042,7 @@ async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
     // 2. Scoped convergence observation success path.
     let empty_effects = marmot_session::AccountDeviceEffects::default();
     client
-        .observe_scheduled_convergence_effects_inner(&target_group, &empty_effects, true)
+        .observe_scheduled_convergence_effects_inner(&target_group, &empty_effects, true, None)
         .await
         .unwrap();
     assert_unrelated_route_preserved(&client, "scoped convergence observation");
@@ -1055,7 +1058,7 @@ async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
             no_usable_relay: false,
         });
     let err = client
-        .observe_scheduled_convergence_effects_inner(&target_group, &failed_effects, true)
+        .observe_scheduled_convergence_effects_inner(&target_group, &failed_effects, true, None)
         .await;
     assert!(
         matches!(
@@ -1405,4 +1408,150 @@ async fn runtime_catch_up_group_stalled_size_limit_warmup_releases_worker_after_
 
     run_case(StopMode::CallerDrop).await;
     run_case(StopMode::DeadlineTimeout).await;
+}
+
+/// Regression for PR #5153 follow-up: when `bound.stop` cancels while a `Ready`
+/// convergence pass is running and the yielded pass produces `!progressed`
+/// (e.g. a due `SelfRemove` auto-commit skipped by `advance_convergence_inputs`
+/// after cancelling while parked on the Welcome-selection fence), both
+/// `settle_group_convergence_within` and `settle_ready_group_convergence_only`
+/// must return `GroupCatchUpOutcome::Cancelled` rather than `StillBehind` or
+/// `TimedOut` so `wn-cli --accept-stale` cannot treat shutdown as stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_group_convergence_within_returns_cancelled_when_unprogressed_pass_yields_on_stop() {
+    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+
+    let clock = crate::test_support::ManualSessionClock::from_system_now();
+    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = MarmotApp::with_relay_and_config(dir.path(), &relay_url, config)
+        .with_unvouched_relay_replies_for_test()
+        .with_session_clock_for_test(clock.clone());
+
+    let mut alice = app.client(&alice_acc.label).await.unwrap();
+    alice.publish_key_package().await.unwrap();
+    let mut bob = app.client(&bob_acc.label).await.unwrap();
+    bob.publish_key_package().await.unwrap();
+
+    let group_id = alice
+        .create_group("cancel-unprogressed", &[bob_acc.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob.sync().await;
+            if bob.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the group");
+    bob.accept_group_invite(&group_id).unwrap();
+
+    // Bob leaves the group, scheduling Alice's `SelfRemove` auto-commit.
+    bob.leave_group(&group_id).await.unwrap();
+    let saw_self_remove = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = alice.sync().await;
+            if alice
+                .runtime
+                .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        saw_self_remove.is_ok(),
+        "Alice schedules Bob's SelfRemove auto-commit"
+    );
+    let delay = alice
+        .runtime
+        .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+        .unwrap()
+        .expect("SelfRemove delay");
+    clock.advance_ms(delay + 1_000);
+
+    // Arm an epoch gap ahead of Alice's epoch so `caught_up == false`.
+    let alice_epoch = alice.runtime.group_record(&group_id).unwrap().epoch.0;
+    let now = unix_now_seconds();
+    let storage = app.account_storage(&alice_acc.label).unwrap().app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: alice_epoch + 10,
+        }])
+        .unwrap();
+    assert_eq!(
+        alice.convergence_schedule_state(&group_id).unwrap(),
+        crate::client::sync::ConvergenceScheduleState::Ready,
+    );
+
+    // 1. `settle_group_convergence_within` must return `Cancelled`, not `StillBehind`.
+    {
+        let welcome_fence = alice.runtime.pause_welcome_starts_for_forget().await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let bound = super::PassBound {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            stop: stop.clone(),
+            repair_until: Some(now),
+        };
+        let settle = alice.settle_group_convergence_within(&group_id, &bound);
+        tokio::pin!(settle);
+        tokio::select! {
+            biased;
+            res = &mut settle => panic!("settle_group_convergence_within passed held Welcome fence: {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        stop.cancel();
+        drop(welcome_fence);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), settle)
+            .await
+            .expect("settle_group_convergence_within exits promptly on cancel")
+            .unwrap();
+        assert_eq!(outcome, GroupCatchUpOutcome::Cancelled);
+    }
+
+    // 2. `settle_ready_group_convergence_only` must return `Cancelled`, not `TimedOut`.
+    {
+        let welcome_fence = alice.runtime.pause_welcome_starts_for_forget().await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let bound = super::PassBound {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            stop: stop.clone(),
+            repair_until: Some(now),
+        };
+        let settle = alice.settle_ready_group_convergence_only(&group_id, &bound);
+        tokio::pin!(settle);
+        tokio::select! {
+            biased;
+            res = &mut settle => panic!("settle_ready_group_convergence_only passed held Welcome fence: {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        stop.cancel();
+        drop(welcome_fence);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), settle)
+            .await
+            .expect("settle_ready_group_convergence_only exits promptly on cancel")
+            .unwrap();
+        assert_eq!(outcome, GroupCatchUpOutcome::Cancelled);
+    }
+
+    drop(alice);
+    drop(bob);
+    relay.shutdown();
 }

@@ -4451,3 +4451,95 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
         "queued invite must drain on the next quiet convergence pass"
     );
 }
+
+/// Regression for #5128 follow-up: if the convergence yield signal fires while
+/// `advance_convergence_with_publication_progress_and_yield` is parked waiting
+/// on the Welcome-selection fence (`pause_welcome_publishes`), it must recheck
+/// the yield signal after acquiring the fence and settle inbound inputs without
+/// draining new queued outbound intents.
+#[tokio::test]
+async fn advance_convergence_skips_queued_outbound_drain_when_yield_fires_at_welcome_fence() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("welcome fence yield key");
+    let conv_clock = manual_convergence_clock();
+    let mut alice = session_with_convergence_clock(
+        dir.path().join("alice.sqlite"),
+        &key,
+        b"fence-alice",
+        Arc::clone(&conv_clock),
+    );
+    let mut bob = session(dir.path().join("bob.sqlite"), &key, b"fence-bob");
+    let mut carol = session(dir.path().join("carol.sqlite"), &key, b"fence-carol");
+
+    let group = joined_fanout_group(&mut alice, &mut bob, "welcome fence yield").await;
+    let epoch_before = alice.group_record(&group).unwrap().epoch;
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+
+    buffer_peer_update(&mut alice, &mut bob, &group).await;
+    let queued = alice
+        .send(SendIntent::Invite {
+            group_id: group.clone(),
+            key_packages: vec![carol_kp],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(!queued.queued.is_empty(), "Carol invite must be queued");
+    conv_clock.advance_ms(60_000);
+
+    let relay = TransportEndpoint("wss://fence-group.example".into());
+    let carol_inbox = TransportEndpoint("wss://fence-carol-inbox.example".into());
+    let routing = one_ack_routing(&group, vec![relay])
+        .with_inbox_route(carol.self_id(), vec![carol_inbox]);
+
+    let adapter = RecordingAdapter::default();
+    let wall = Arc::new(TestWallClock::new(300_000));
+    let mut runtime = fanout_runtime(alice, adapter, routing, wall);
+
+    // Hold the Welcome-selection fence before starting `advance_convergence`,
+    // so `advance` passes `warm_size_check_limits` and parks on the fence.
+    let welcome_fence = runtime.pause_welcome_starts_for_forget().await;
+    let (yield_tx, yield_rx) = tokio::sync::oneshot::channel();
+    {
+        let advance = runtime.advance_convergence_with_publication_progress_and_yield(
+            &group,
+            Arc::new(|_, _| {}),
+            async move {
+                let _ = yield_rx.await;
+            },
+        );
+        tokio::pin!(advance);
+
+        // Poll `advance` until it parks on `pause_welcome_publishes`.
+        tokio::select! {
+            biased;
+            res = &mut advance => panic!("advance_convergence unexpectedly passed held Welcome fence: {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        // Fire yield while `advance` is waiting on the fence, then release the fence.
+        yield_tx.send(()).unwrap();
+        drop(welcome_fence);
+
+        tokio::time::timeout(Duration::from_secs(2), advance)
+            .await
+            .expect("advance_convergence finishes promptly once Welcome fence releases")
+            .unwrap();
+    }
+
+    assert!(
+        runtime.has_queued_outbound_intents(&group).unwrap(),
+        "queued invite must remain pending when yield fired while waiting on the Welcome-selection fence"
+    );
+    assert!(
+        runtime.group_record(&group).unwrap().epoch > epoch_before,
+        "inbound convergence inputs must still settle after acquiring the Welcome-selection fence"
+    );
+
+    // A subsequent quiet pass drains the deferred queued invite cleanly.
+    runtime.advance_convergence(&group).await.unwrap();
+    assert!(
+        !runtime.has_queued_outbound_intents(&group).unwrap(),
+        "queued invite must drain on the next quiet convergence pass"
+    );
+}

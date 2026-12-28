@@ -1108,12 +1108,18 @@ where
             self.warm_size_check_limits(Some(group_id), &invitees).await;
         }
         // Required publication barriers — or a yield requested before draining
-        // new outbound work — must not prevent inbound convergence from
-        // settling, even while a relay or optional limit lookup is stalled.
+        // new outbound work (including while waiting on the Welcome-selection
+        // fence) — must not prevent inbound convergence from settling, even
+        // while a relay or optional limit lookup is stalled.
         let effects = if queued_intents_blocked || self.relay_wait_yield_requested() {
             self.session.advance_convergence_inputs(group_id).await?
         } else {
-            self.session.advance_convergence(group_id).await?
+            let yield_requested = self.relay_wait_yield();
+            self.session
+                .advance_convergence_with_outbound_gate(group_id, move || {
+                    !yield_requested.is_some_and(|signal| signal.now_or_never().is_some())
+                })
+                .await?
         };
         output.extend(self.publish_session_effects(effects).await?);
         Ok(output)

@@ -1648,6 +1648,228 @@ async fn catch_up_group_refreshes_in_progress_visit_despite_older_standing_live_
     );
 }
 
+/// Regression for #5128 item 4 follow-up: when a standing live subscription
+/// starts INSIDE the continued visit window (`visit_floor < live_start <
+/// visit_until`), the relay already covered only `[visit_floor, live_start - 1]`
+/// (never past `live_start`). Continued-visit refresh must keep that live-tail
+/// ceiling rather than demanding coverage past `live_start` up to `visit_until`.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_refreshes_in_progress_visit_with_live_tail_starting_inside_window() {
+    const RELAY_B: &str = "wss://relay-b.example";
+    let (account, clock, now) = timed_account();
+    let target_group = vec![0x0au8];
+    let route = TransportReconciliationRoute::Group([1u8; 32]);
+    let visit_floor = now - 600;
+    let visit_until = now - 10;
+    let live_start = visit_floor + 200;
+    let live_ceiling = live_start - 1;
+    let commit_ts = visit_floor + 120;
+    let policy = RecoveryRunnerPolicy::default();
+
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let gap = account
+        .app
+        .recovery_epoch_gap(&target_group)
+        .unwrap()
+        .expect("epoch gap armed");
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(
+                gap.ticket,
+                &[RecoveryEpochGapScope {
+                    route: &route,
+                    since_seconds: visit_floor,
+                    relays: &[RELAY.to_owned(), RELAY_B.to_owned()],
+                }],
+                visit_until,
+            )
+            .unwrap()
+    );
+    // Healthy RELAY covered `[visit_floor, live_ceiling]` (stopping at the
+    // live subscription start inside the visit window), while RELAY_B stalled
+    // into cooldown.
+    record_boundary(
+        &account.app,
+        &route,
+        RELAY,
+        visit_floor,
+        live_ceiling,
+        visit_until,
+    );
+    for step in 0..policy.unit.cooldown_after_unreachable {
+        let at = visit_until + u64::from(step);
+        account
+            .app
+            .begin_recovery_unit_attempt(&route, RELAY_B, None, at)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(&route, RELAY_B, Outcome::Unreachable, &policy.unit, at)
+            .unwrap();
+    }
+
+    let missing_commit = every([1u8; 32], commit_ts, commit_ts + 1, 1).pop().unwrap();
+    let trigger_id = missing_commit.id.as_bytes().to_vec();
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![missing_commit])
+        .build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false))
+        .unreachable()
+        .build();
+    let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+    owned.local_epoch = Some(1);
+    let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+    // Standing live tail starts inside the visit window at `live_start`.
+    inner.tails.stand(&route, RELAY, live_start);
+    let admitted_order: AdmittedOrder = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(EpochAdvancingHost {
+        inner,
+        target_group: target_group.clone(),
+        trigger_event_id: trigger_id.clone(),
+        new_epoch: 2,
+        admitted_order: admitted_order.clone(),
+    });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(end, CatchUpEnd::CaughtUp),
+        "live subscription starting inside the visit window must not prevent refreshing the finished relay"
+    );
+    assert!(
+        admitted_order
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ts, id)| *ts == commit_ts && id == &trigger_id),
+        "late-arriving commit before the in-window live tail start must be fetched and admitted"
+    );
+}
+
+/// Regression for #5128 item 4 follow-up: a retained prior route whose
+/// `goal_until` precedes `visit_until_seconds` can never have coverage past
+/// `goal_until`. Continued-visit refresh must cap the repair ceiling by
+/// `route.goal_until` so the retained prior route is reopened cleanly.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_refreshes_retained_prior_route_capped_by_goal_until() {
+    const RELAY_B: &str = "wss://relay-b.example";
+    let (account, clock, now) = timed_account();
+    let target_group = vec![0x0au8];
+    let route = TransportReconciliationRoute::Group([2u8; 32]);
+    let visit_floor = now - 600;
+    let goal_until = now - 250;
+    let visit_until = now - 10;
+    let commit_ts = visit_floor + 120;
+    let policy = RecoveryRunnerPolicy::default();
+
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let gap = account
+        .app
+        .recovery_epoch_gap(&target_group)
+        .unwrap()
+        .expect("epoch gap armed");
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(
+                gap.ticket,
+                &[RecoveryEpochGapScope {
+                    route: &route,
+                    since_seconds: visit_floor,
+                    relays: &[RELAY.to_owned(), RELAY_B.to_owned()],
+                }],
+                visit_until,
+            )
+            .unwrap()
+    );
+    // Healthy RELAY covered `[visit_floor, goal_until]` (the retained prior
+    // route's entire goal range, stopping before `visit_until`), while RELAY_B
+    // stalled into cooldown.
+    record_boundary(
+        &account.app,
+        &route,
+        RELAY,
+        visit_floor,
+        goal_until,
+        visit_until,
+    );
+    for step in 0..policy.unit.cooldown_after_unreachable {
+        let at = visit_until + u64::from(step);
+        account
+            .app
+            .begin_recovery_unit_attempt(&route, RELAY_B, None, at)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(&route, RELAY_B, Outcome::Unreachable, &policy.unit, at)
+            .unwrap();
+    }
+
+    let missing_commit = every([2u8; 32], commit_ts, commit_ts + 1, 1).pop().unwrap();
+    let trigger_id = missing_commit.id.as_bytes().to_vec();
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![missing_commit])
+        .build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false))
+        .unreachable()
+        .build();
+    let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+    owned.local_epoch = Some(1);
+    owned.goal_until = Some(goal_until);
+    let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+    // Standing live tail predates `visit_floor` so the repair-ceiling branch
+    // runs and must respect `owned.goal_until`.
+    inner.tails.stand(&route, RELAY, visit_floor - 100);
+    let admitted_order: AdmittedOrder = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(EpochAdvancingHost {
+        inner,
+        target_group: target_group.clone(),
+        trigger_event_id: trigger_id.clone(),
+        new_epoch: 2,
+        admitted_order: admitted_order.clone(),
+    });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(end, CatchUpEnd::CaughtUp),
+        "retained prior route capped by goal_until must still reopen on continued visit"
+    );
+    assert!(
+        admitted_order
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ts, id)| *ts == commit_ts && id == &trigger_id),
+        "late-arriving commit inside retained route goal_until must be fetched and admitted"
+    );
+}
+
 /// Regression for #5128 item 6: an ingest error whose event remains staged
 /// must advance the per-group failure count once (first retry delay), not
 /// twice across batch settlement and the targeted catch-up failure branch.
