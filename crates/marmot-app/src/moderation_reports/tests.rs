@@ -1558,6 +1558,10 @@ mod runtime {
             "resubmission must replace doomed pre-fix queued row instead of deduplicating against it"
         );
 
+        let slot = reopened_app
+            .account_context("alice")
+            .moderation_reports
+            .clone();
         let _ = reopened_runtime.catch_up_accounts().await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while !reopened_app
@@ -1567,12 +1571,13 @@ mod runtime {
                 .pending_moderation_reports(100)
                 .unwrap()
                 .is_empty()
+                || slot.retrying.load(std::sync::atomic::Ordering::Acquire)
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("catch-up abandoned the legacy pre-fix wrap");
+        .expect("catch-up abandoned the legacy pre-fix wrap and finished its retry pass");
 
         let events = reopened_publisher.events();
         assert_eq!(
