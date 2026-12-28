@@ -6073,30 +6073,81 @@ fn future_pass_base_epoch_reopens_at_the_current_tip_instead_of_halting() {
 
 #[test]
 fn frozen_pass_member_tampering_fails_closed_to_unrecoverable() {
-    let BufferedPassFixture {
-        mut carol,
-        storage: carol_storage,
-        group_id,
-        commit,
-        ..
-    } = buffered_convergence_pass_fixture(
-        "engine-convergence-member-integrity",
-        client_and_storage(b"carol"),
-    );
-    let id = content_id(&commit);
-    let mut record = carol_storage.get_message(&id).unwrap();
-    record.payload = vec![0xff];
-    carol_storage.put_message(&record).unwrap();
+    use marmot_forensics::{AuditEventKind, ConvergencePhase};
 
-    let result = carol
-        .converge_stored_openmls_messages_at(&group_id, 2_000)
-        .expect("integrity failure is a classified halt");
-    assert_eq!(result.convergence_status, ConvergenceStatus::Blocked);
-    assert!(carol_storage.get_group(&group_id).unwrap().unrecoverable);
-    assert!(carol.drain_events().iter().any(|event| matches!(
-        event,
-        GroupEvent::GroupUnrecoverable { group_id: halted } if halted == &group_id
-    )));
+    for undecodable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut alice = client(b"alice");
+        let mut david = client(b"david");
+        let mut erin = client(b"erin");
+        let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut carol = build_client_with_storage_and_recorder(
+            b"carol",
+            carol_storage.clone(),
+            crate::support::open_test_audit_recorder(&path, "carol-engine"),
+        );
+        let group_id = joined_group(
+            "engine-convergence-member-integrity",
+            vec![],
+            &mut alice,
+            &mut [&mut carol],
+        );
+        let (commit, pending) =
+            stage_invite(&mut alice, &group_id, david.fresh_key_package().unwrap());
+        alice.publish_failed(pending).unwrap();
+        let (rival, _) = stage_invite(&mut alice, &group_id, erin.fresh_key_package().unwrap());
+        buffer_at(&mut carol, &group_id, commit.clone(), 1_000);
+
+        // The rival decodes with the admitted commit's role and source epoch,
+        // so member verification can refuse it only by its digest. Without that
+        // check Carol applies it and adds Erin.
+        let admitted = project_mls_message(&commit.payload).unwrap();
+        let swapped = project_mls_message(&rival.payload).unwrap();
+        assert_eq!(swapped.kind, admitted.kind);
+        assert_eq!(swapped.source_epoch, admitted.source_epoch);
+        assert_ne!(swapped.message_digest, admitted.message_digest);
+
+        let tip = carol.epoch(&group_id).unwrap();
+        let mut record = carol_storage.get_message(&content_id(&commit)).unwrap();
+        record.payload = if undecodable {
+            vec![0xff]
+        } else {
+            let stored = StoredMessagePayload::decode(&record.payload).unwrap();
+            StoredMessagePayload::openmls_wire(TransportMessage {
+                payload: rival.payload,
+                ..stored.as_openmls_wire().unwrap().clone()
+            })
+            .encode()
+            .unwrap()
+        };
+        carol_storage.put_message(&record).unwrap();
+
+        let result = carol
+            .converge_stored_openmls_messages_at(&group_id, 2_000)
+            .expect("integrity failure is a classified halt");
+        assert_eq!(result.convergence_status, ConvergenceStatus::Blocked);
+        assert_eq!(carol.epoch(&group_id).unwrap(), tip);
+        assert!(carol_storage.get_group(&group_id).unwrap().unrecoverable);
+        assert!(carol.drain_events().iter().any(|event| matches!(
+            event,
+            GroupEvent::GroupUnrecoverable { group_id: halted } if halted == &group_id
+        )));
+
+        drop(carol);
+        let halts: Vec<_> = crate::support::read_operational_audit_rows(&path)
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                AuditEventKind::ConvergenceRunState {
+                    phase: ConvergencePhase::Unrecoverable,
+                    reason,
+                    ..
+                } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(halts, [Some("frozen_pass_integrity_failure".to_owned())]);
+    }
 }
 
 #[test]

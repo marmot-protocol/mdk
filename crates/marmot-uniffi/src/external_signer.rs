@@ -596,6 +596,45 @@ mod tests {
         host.assert_call("nip44_decrypt", Some(&hex), "rejected44", Some(caller));
     }
 
+    #[tokio::test]
+    async fn foreign_signer_refuses_an_event_it_did_not_request_or_a_bad_signature() {
+        let keys = Keys::parse(&"01".repeat(32)).unwrap();
+        let other = Keys::parse(&"02".repeat(32)).unwrap();
+        let request = |content: &str, signer: &Keys| {
+            let mut unsigned = EventBuilder::new(Kind::TextNote, content)
+                .custom_created_at(Timestamp::from_secs(17))
+                .finalize_unsigned(signer.public_key());
+            unsigned.ensure_id();
+            unsigned
+        };
+        let unsigned = request("requested", &keys);
+        let signed = unsigned.clone().finalize(&keys).unwrap();
+        let altered = request("altered", &keys).finalize(&keys).unwrap();
+        let other_account = request("requested", &other).finalize(&other).unwrap();
+        // The requested id under another account's key: only the pubkey differs.
+        let mut other_key = signed.clone();
+        other_key.pubkey = other.public_key();
+        let mut bad_signature = signed.clone();
+        bad_signature.sig = altered.sig;
+
+        let host = host(&keys, signed.as_json());
+        let adapter = ExternalAccountSignerAdapter::new(host.clone());
+        assert_eq!(adapter.sign_event(unsigned.clone()).await.unwrap(), signed);
+
+        let different = "external signer returned a different event than requested";
+        let invalid = bad_signature.verify().unwrap_err().to_string();
+        for (returned, expected) in [
+            (altered, different),
+            (other_account, different),
+            (other_key, different),
+            (bad_signature, invalid.as_str()),
+        ] {
+            *host.reply.lock().unwrap() = Reply::Json(returned.as_json());
+            let error = adapter.sign_event(unsigned.clone()).await.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
     #[test]
     fn foreign_proof_signer_preserves_requested_json_signature_and_rejection() {
         let keys = Keys::parse(&"03".repeat(32)).unwrap();
