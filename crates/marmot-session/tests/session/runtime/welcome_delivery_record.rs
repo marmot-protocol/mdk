@@ -1374,7 +1374,8 @@ async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
 
 /// Founding size preflight must account for the NIP-13 `nonce` tag overhead so
 /// a Welcome that fits at PoW 0 but exceeds the inbox relay's limit with PoW
-/// refuses the create cleanly before committing any group state.
+/// refuses the create cleanly before committing any group state. So does the
+/// Welcome of a device link's group.
 #[tokio::test]
 async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
     let dir = relaxed_storage_dir().unwrap();
@@ -1427,27 +1428,30 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
         .insert(inbox.clone(), base_len);
     adapter.inner.cached_pow.lock().unwrap().insert(inbox, 16);
 
-    let err = runtime
-        .prepare_create_group(
-            pow_founding_request("pow boundary", carol_kp_pow),
-            CreateGroupOptions::default(),
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .expect_err("founding create must fail preflight when PoW overhead crosses relay limit");
-    assert!(
-        matches!(
-            err,
-            marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
-                cgka_traits::EngineError::EventTooLarge { .. }
-            ))
-        ),
-        "expected EventTooLarge, got {err:?}"
-    );
-    assert!(
-        runtime.session().live_group_ids().unwrap().is_empty(),
-        "preflight refusal must write no group state"
-    );
+    let device_link = under_id(GroupId::new(vec![0xd5; 16]), None, Timestamp(1_700_000_600));
+    for options in [CreateGroupOptions::default(), device_link] {
+        let err = runtime
+            .prepare_create_group(
+                pow_founding_request("pow boundary", carol_kp_pow.clone()),
+                options,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .expect_err("founding create must fail preflight when PoW overhead crosses relay limit");
+        assert!(
+            matches!(
+                err,
+                marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                    cgka_traits::EngineError::EventTooLarge { .. }
+                ))
+            ),
+            "expected EventTooLarge, got {err:?}"
+        );
+        assert!(
+            runtime.session().live_group_ids().unwrap().is_empty(),
+            "preflight refusal must write no group state"
+        );
+    }
 }
 
 /// Sender v5 Welcome audit must correlate with the recipient on the actual
