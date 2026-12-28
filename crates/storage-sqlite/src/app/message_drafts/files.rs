@@ -155,11 +155,11 @@ impl MessageDraftAttachmentStage {
 }
 
 impl StageTarget for MessageDraftAttachmentStage {
-    fn commit_staged(&self, id: FileId, digest: &[u8; 32]) -> CatalogResult<StagedOutcome> {
+    fn commit_staged(&self, file: media_store::SyncedMediaFile) -> CatalogResult<StagedOutcome> {
         self.refusal.set(None);
         self.storage
             .connection
-            .with_transaction(|| self.commit(id, digest))
+            .with_transaction(|| self.commit(file.id(), file.digest()))
             .map_err(catalog_error)
     }
 

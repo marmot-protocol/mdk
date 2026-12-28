@@ -330,11 +330,12 @@ impl PublishTarget for MemoryTarget {
 
     fn commit_ready(
         &self,
-        id: FileId,
+        file: crate::SyncedMediaFile,
         category: Category,
-        digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ReadyOutcome> {
+        let id = file.id();
+        let digest = file.digest();
         let mut state = self.catalog.state()?;
         if !state
             .rows
@@ -407,7 +408,9 @@ impl CheckpointTarget for MemoryCheckpoint {
         Ok(Some(CheckpointStart { wire, replaced }))
     }
 
-    fn record(&self, wire: FileId, received: u64) -> CatalogResult<bool> {
+    fn record(&self, append: crate::SyncedWireAppend) -> CatalogResult<bool> {
+        let wire = append.wire();
+        let received = append.received();
         let mut state = self.catalog.state()?;
         if !self.owns(&state) {
             return Ok(false);
@@ -437,7 +440,9 @@ pub struct MemoryStage {
 }
 
 impl StageTarget for MemoryStage {
-    fn commit_staged(&self, id: FileId, digest: &[u8; 32]) -> CatalogResult<StagedOutcome> {
+    fn commit_staged(&self, file: crate::SyncedMediaFile) -> CatalogResult<StagedOutcome> {
+        let id = file.id();
+        let digest = file.digest();
         let mut state = self.catalog.state()?;
         if !state.stage_owners.contains_key(&self.slot) {
             return Ok(StagedOutcome::Superseded);

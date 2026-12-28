@@ -500,10 +500,10 @@ impl CheckpointTarget for Hooked {
         self.inner.begin()
     }
 
-    fn record(&self, wire: FileId, received: u64) -> CatalogResult<bool> {
+    fn record(&self, append: crate::SyncedWireAppend) -> CatalogResult<bool> {
         run(&self.before_record);
         match self.record {
-            Record::Pass => self.inner.record(wire, received),
+            Record::Pass => self.inner.record(append),
             Record::Refuse => Ok(false),
             Record::Full => Err(CatalogError::Capacity),
         }

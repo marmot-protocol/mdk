@@ -108,9 +108,10 @@ account database stays the authority: each file's random key and state live in i
   creating, writing and syncing it need no lock. Writers serialize on the database row instead. This keeps media out of
   the suspension rules below: a suspended process can hold no lock on a media file.
 - **Row first, then file, then commit.** A `pending` row commits before the file is exclusively created at 0600 and
-  written. The file is synced once and then one transaction marks it `ready`. There is no temporary name, rename or
-  directory sync, because the `pending` row already marks the file unfinished. A power loss that drops a new file's
-  directory entry after the `ready` commit surfaces as a *lost* row, never as wrong bytes.
+  written. The file is synced once and closed, minting a `media_store::SyncedMediaFile` proof that the ready or staged
+  commit transaction consumes (`commit_ready` / `commit_staged`). There is no temporary name, rename or directory sync,
+  because the `pending` row already marks the file unfinished. A power loss that drops a new file's directory entry
+  after the `ready` commit surfaces as a *lost* row, never as wrong bytes.
 - **Plain `fsync`.** On Apple platforms media files sync with plain `fsync`, which is SQLite's own durability there,
   not Rust's `sync_all` (`F_FULLFSYNC`). Other platforms use `fsync`.
 - **Delete the key, then the file.** Deleting the row under `secure_delete` is the real erase. The unlink that follows

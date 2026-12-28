@@ -100,12 +100,19 @@ impl CheckpointTarget for AttachmentCheckpoint {
             .map_err(catalog_error)
     }
 
-    fn record(&self, wire: FileId, received: u64) -> CatalogResult<bool> {
+    fn record(&self, append: media_store::SyncedWireAppend) -> CatalogResult<bool> {
         let Some(identity) = self.identity() else {
             return Ok(false);
         };
+        let wire = append.wire();
         self.storage
-            .record_attachment_partial(&self.job, identity, &wire, received, (self.clock)())
+            .record_attachment_partial(
+                &self.job,
+                identity,
+                &wire,
+                append.received(),
+                (self.clock)(),
+            )
             .map_err(catalog_error)
     }
 

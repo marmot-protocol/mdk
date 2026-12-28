@@ -7,6 +7,7 @@
 //! makes one publication's ready commit atomic.
 
 use crate::format::{FILE_ID_BYTES, FILE_KEY_BYTES, FileKey};
+use crate::synced::{SyncedMediaFile, SyncedWireAppend};
 
 /// Random 16-byte file id. It names the file and says nothing about the
 /// message, group or content.
@@ -187,17 +188,18 @@ pub trait PublishTarget {
         digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ExistingOutcome>;
-    /// Step 3 of publish. If `id` is no longer pending → `Superseded`. Apply
-    /// the target's fences (refused → `Superseded`, row left pending). If a
-    /// ready twin with this category and digest is `Present`, delete `id`'s
-    /// row and attach the twin → `Existing(twin)`; an `Absent` twin is marked
-    /// lost; a presence error is returned and nothing changes. Otherwise mark
-    /// `id` ready and attach it → `Ready`.
+    /// Step 3 of publish. `file` is proof that the sealed file was synced and
+    /// closed, carrying its id and plaintext digest. If `file.id()` is no
+    /// longer pending → `Superseded`. Apply the target's fences (refused →
+    /// `Superseded`, row left pending). If a ready twin with this category and
+    /// `file.digest()` is `Present`, delete `file.id()`'s row and attach the
+    /// twin → `Existing(twin)`; an `Absent` twin is marked lost; a presence
+    /// error is returned and nothing changes. Otherwise mark `file.id()` ready
+    /// and attach it → `Ready`.
     fn commit_ready(
         &self,
-        id: FileId,
+        file: SyncedMediaFile,
         category: Category,
-        digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ReadyOutcome>;
 }
@@ -232,9 +234,10 @@ pub trait CheckpointTarget {
     /// Starts a new checkpoint with nothing recorded, replacing any earlier
     /// one, and commits it before its wire file exists.
     fn begin(&self) -> CatalogResult<Option<CheckpointStart>>;
-    /// Records that `wire` durably holds the first `received` bytes. Only
+    /// Records that `append.wire()` durably holds the first `append.received()`
+    /// bytes. `append` is proof that the wire file was written and synced. Only
     /// growth of this target's own checkpoint is accepted.
-    fn record(&self, wire: FileId, received: u64) -> CatalogResult<bool>;
+    fn record(&self, append: SyncedWireAppend) -> CatalogResult<bool>;
     /// Deletes this target's checkpoint row and returns its wire file, which
     /// the store unlinks after the commit.
     fn clear(&self) -> CatalogResult<Option<FileId>>;
@@ -253,9 +256,10 @@ pub enum StagedOutcome {
 /// before and during the upload. Each method is **one transaction** and does
 /// no file I/O.
 pub trait StageTarget {
-    /// If `id` is still pending and the owner still accepts it, records the
-    /// body's `digest`, marks the row staged and records `id` on the owner.
-    fn commit_staged(&self, id: FileId, digest: &[u8; 32]) -> CatalogResult<StagedOutcome>;
+    /// If `file.id()` is still pending and the owner still accepts it, records
+    /// `file.digest()`, marks the row staged and records `file.id()` on the
+    /// owner. `file` is proof that the sealed file was synced and closed.
+    fn commit_staged(&self, file: SyncedMediaFile) -> CatalogResult<StagedOutcome>;
     /// Detaches the owner from its staged file `id` and deletes that row (its
     /// key). Returns whether it deleted one; the store unlinks the file. A
     /// file already promoted to ready is not deleted.

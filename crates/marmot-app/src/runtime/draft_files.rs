@@ -79,8 +79,7 @@ struct CheckedStage<'a> {
 impl media_store::StageTarget for CheckedStage<'_> {
     fn commit_staged(
         &self,
-        id: media_store::FileId,
-        digest: &[u8; 32],
+        file: media_store::SyncedMediaFile,
     ) -> media_store::CatalogResult<media_store::StagedOutcome> {
         if let Err(error) = self.control.check() {
             self.refused.set(Some(error));
@@ -92,7 +91,7 @@ impl media_store::StageTarget for CheckedStage<'_> {
             )));
             return Ok(media_store::StagedOutcome::Superseded);
         }
-        self.target.commit_staged(id, digest)
+        self.target.commit_staged(file)
     }
 
     fn release_staged(&self, id: media_store::FileId) -> media_store::CatalogResult<bool> {
