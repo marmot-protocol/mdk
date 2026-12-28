@@ -2816,6 +2816,7 @@ impl AccountDeviceSession {
             }))
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn advance_convergence(
         &mut self,
         group_id: &GroupId,
