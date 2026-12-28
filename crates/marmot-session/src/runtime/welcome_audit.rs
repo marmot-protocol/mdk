@@ -31,6 +31,16 @@ pub(super) struct V5Welcome {
     pub(super) facts: cgka_engine::engine::OutboundWelcomeAuditFacts,
 }
 
+/// Observed relay publish results carried into v5 Welcome finish bookkeeping
+/// and audit rows.
+#[derive(Clone, Copy)]
+pub(super) struct WelcomePassAuditOutcome<'a> {
+    pub(super) report: Option<&'a TransportPublishReport>,
+    pub(super) attempted: &'a [TransportEndpoint],
+    pub(super) pow_wraps: Option<&'a welcome_pow::PowWrapCache>,
+    pub(super) owned_endpoints: &'a [TransportEndpoint],
+}
+
 /// Why an invite is refused as too large: the event the host is told of,
 /// and each Welcome the size check itself refused, with its own size.
 #[derive(Clone, Debug)]
@@ -544,24 +554,18 @@ where
     /// bookkeeping could not be saved; retention is the Welcome's delivery
     /// status as the pass left it.
     ///
-    /// When `pow_wraps` recorded reactive PoW retries for `owned_endpoints`,
-    /// the pass's own finished row truthfully reports Attempt 1's outcome for
-    /// its outer event id, and each reactive PoW retry is recorded as its own
+    /// When `outcome.pow_wraps` recorded reactive PoW retries for
+    /// `outcome.owned_endpoints`, the pass's own finished row truthfully
+    /// reports Attempt 1's outcome for its outer event id, and each reactive
+    /// PoW retry is recorded as its own
     /// `(WelcomePublishStarted, WelcomePublishFinished)` pair with the mined
     /// outer event id under the same canonical `op_id`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "v5 publish-finished recording needs the pass, observed report, endpoints, stored total, policy, PoW retry cache, and pass-owned endpoints"
-    )]
     pub(super) fn record_v5_welcome_publish_finished(
         &self,
         pass: &Option<V5WelcomePass>,
-        report: Option<&TransportPublishReport>,
-        attempted: &[TransportEndpoint],
+        outcome: WelcomePassAuditOutcome<'_>,
         accepted_total: Option<usize>,
         required_acks: usize,
-        pow_wraps: Option<&welcome_pow::PowWrapCache>,
-        owned_endpoints: &[TransportEndpoint],
     ) {
         let Some(pass) = pass.as_ref().filter(|pass| pass.recorded) else {
             return;
@@ -576,16 +580,7 @@ where
                     .ok()
             })
             .flatten();
-        pass.record_finished(
-            &self.audit,
-            report,
-            attempted,
-            accepted_total,
-            required_acks,
-            status,
-            pow_wraps,
-            owned_endpoints,
-        );
+        pass.record_finished(&self.audit, outcome, accepted_total, required_acks, status);
     }
 }
 
@@ -667,36 +662,37 @@ impl V5WelcomePass {
         };
         self.record_finished(
             audit,
-            report,
-            attempted,
+            WelcomePassAuditOutcome {
+                report,
+                attempted,
+                pow_wraps,
+                owned_endpoints,
+            },
             None,
             required_acks,
             None,
-            pow_wraps,
-            owned_endpoints,
         );
     }
 
     /// The finished row; `status` is the Welcome's delivery status after
     /// the pass, read only when `accepted_total` was stored.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "v5 publish-finished recording needs the recorder, report, endpoints, stored total, policy, status, PoW retry cache, and pass-owned endpoints"
-    )]
     fn record_finished(
         &self,
         audit: &SharedRecorder,
-        report: Option<&TransportPublishReport>,
-        attempted: &[TransportEndpoint],
+        outcome: WelcomePassAuditOutcome<'_>,
         accepted_total: Option<usize>,
         required_acks: usize,
         mut status: Option<OutboundWelcomeStatus>,
-        pow_wraps: Option<&welcome_pow::PowWrapCache>,
-        owned_endpoints: &[TransportEndpoint],
     ) {
         if !self.recorded {
             return;
         }
+        let WelcomePassAuditOutcome {
+            report,
+            attempted,
+            pow_wraps,
+            owned_endpoints,
+        } = outcome;
         let delta = pow_wraps
             .map(|cache| cache.take_audit_delta_for(owned_endpoints))
             .unwrap_or_default();

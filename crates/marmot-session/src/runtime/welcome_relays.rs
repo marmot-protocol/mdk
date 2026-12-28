@@ -450,6 +450,12 @@ where
         pass: RemainingPass,
     ) -> AccountResult<PublishStatus> {
         let report = pass.report();
+        let outcome = WelcomePassAuditOutcome {
+            report: Some(&report),
+            attempted: &pass.endpoints,
+            pow_wraps: Some(&pass.pow_wraps),
+            owned_endpoints: &pass.endpoints,
+        };
         let met = PublishStatus {
             met_required_acks: true,
             accepted_by_any_endpoint: true,
@@ -461,12 +467,9 @@ where
         let Ok(Some(mut fanout)) = read else {
             self.record_v5_welcome_publish_finished(
                 &pass.v5_welcome,
-                Some(&report),
-                &pass.endpoints,
+                outcome,
                 None,
                 pass.required_acks,
-                Some(&pass.pow_wraps),
-                &pass.endpoints,
             );
             return read.map(|_| met).map_err(Into::into);
         };
@@ -550,26 +553,20 @@ where
         self.put_pass_fanout_counting(
             &fanout,
             &pass.v5_welcome,
-            Some(&report),
-            &pass.endpoints,
+            outcome,
             welcome_outcomes::PassCounts {
                 attempted: &pass.first_attempted,
                 report: Some(&whole_attempt),
                 counts_attempt: first_pass_unsaved,
             },
-            Some(&pass.pow_wraps),
-            &pass.endpoints,
         )?;
         self.settle_met_welcome(&fanout.exact_message, accepted_total, fanout.required_acks);
         self.update_welcome_route_refresh_state(&fanout, report.accepted.len());
         self.record_v5_welcome_publish_finished(
             &pass.v5_welcome,
-            Some(&report),
-            &pass.endpoints,
+            outcome,
             Some(accepted_total),
             fanout.required_acks,
-            Some(&pass.pow_wraps),
-            &pass.endpoints,
         );
         Ok(PublishStatus {
             possible_ambiguous_exposure: fanout.possible_exposure,
