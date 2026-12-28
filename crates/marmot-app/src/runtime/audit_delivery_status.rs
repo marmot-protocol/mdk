@@ -335,15 +335,19 @@ fn store(state_dir: &Path, stored: &StoredStatus) -> Result<(), AppError> {
     #[cfg(not(unix))]
     fs_private::create_dir_all_private(state_dir)?;
     let path = state_dir.join(STATUS_FILE);
-    let staged = state_dir.join(format!("{STATUS_FILE}.tmp"));
-    fs_private::write_private(&staged, &serde_json::to_vec(stored)?)?;
-    // `rename` replaces the target on Windows too (`MoveFileExW`).
-    if let Err(error) = std::fs::rename(&staged, &path) {
-        let _ = std::fs::remove_file(&staged);
+    let staged_path = state_dir.join(format!("{STATUS_FILE}.tmp"));
+    let bytes = serde_json::to_vec(stored)?;
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut staged = fs_private::replace::StagedFile::open_truncate(&staged_path)?;
+        staged.write_all(&bytes)?;
+        // `rename` replaces the target on Windows too (`MoveFileExW`).
+        staged.sync()?.rename(&path)?.sync_dir()
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&staged_path);
         return Err(error.into());
     }
-    #[cfg(unix)]
-    std::fs::File::open(state_dir)?.sync_all()?;
     Ok(())
 }
 

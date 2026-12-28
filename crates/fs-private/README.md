@@ -25,6 +25,9 @@ these helpers is
   Unix directory. Keep the lock file in place so every holder uses the same inode.
 - Binds Unix sockets through a private staging directory and hard-links them into the final path
   (`bind_unix_listener_private`, `bind_unix_listener_private_tracked`, `verify_unix_socket_inode`).
+- Replaces and renames files through a typestate durability sequence (`replace::StagedFile` → `SyncedFile` →
+  `Renamed::sync_dir` / `dir_unsynced`), plus explicit-opt-out helpers (`replace::rename_existing`,
+  `replace::rename_unsynced`, `replace::sync_parent_dir`).
 - Publishes a complete staging file without replacing a concurrent publisher's destination, on platforms that forbid
   hard links such as Android (`rename_noreplace_with_lock`).
 - Reports available bytes and total capacity for an existing path (`disk_space`). On Windows, both values in

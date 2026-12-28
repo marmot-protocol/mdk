@@ -87,7 +87,11 @@ fn publish(opened: &OpenedAccount, template: &Path) {
             .run_to_completion(c_int::MAX, Duration::ZERO, None)
             .storage()
     })();
-    if written.is_err() || std::fs::rename(&staging, template).is_err() {
+    if written.is_err()
+        || fs_private::replace::rename_unsynced(&staging, template)
+            .map(fs_private::replace::Renamed::dir_unsynced)
+            .is_err()
+    {
         let _ = std::fs::remove_file(&staging);
         return;
     }

@@ -331,7 +331,6 @@ fn cleanup_worker_temporary_artifacts(paths: &CaseArtifactPaths, worker_pid: u32
     let Some(parent) = paths.report.parent() else {
         return vec!["temporary_artifact_parent_missing".into()];
     };
-    let marker = format!(".tmp-{worker_pid}-");
     let prefixes = [
         &paths.report,
         &paths.failure_capsule,
@@ -340,9 +339,9 @@ fn cleanup_worker_temporary_artifacts(paths: &CaseArtifactPaths, worker_pid: u32
     .into_iter()
     .filter_map(|path| path.file_name())
     .map(|name| {
-        let mut prefix = name.as_encoded_bytes().to_vec();
-        prefix.extend_from_slice(marker.as_bytes());
-        prefix
+        fs_private::replace::unique_staging_prefix(name, worker_pid)
+            .as_encoded_bytes()
+            .to_vec()
     })
     .collect::<Vec<_>>();
     let entries = match std::fs::read_dir(parent) {
@@ -1001,15 +1000,22 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary campaign root");
         let case = generate_family_case("send-leave/v1", 42, 0).expect("case generates");
         let paths = case_artifact_paths(root.path(), &case);
-        let report_temporary = replacement_temporary_path(&paths.report, 4242, 0);
-        let replay_temporary = replacement_temporary_path(&paths.sensitive_replay_capsule, 4242, 1);
-        let unrelated_temporary = replacement_temporary_path(&paths.report, 7777, 0);
-        for path in [&report_temporary, &replay_temporary, &unrelated_temporary] {
-            fs_private::write_private(path, b"private temporary artifact")
-                .expect("temporary artifact writes");
-        }
+        let worker_pid = std::process::id();
+        let other_pid = worker_pid.wrapping_add(1);
+        let report_temporary = fs_private::replace::StagedFile::create_unique(&paths.report)
+            .expect("report temporary stages")
+            .path()
+            .to_path_buf();
+        let replay_temporary =
+            fs_private::replace::StagedFile::create_unique(&paths.sensitive_replay_capsule)
+                .expect("replay temporary stages")
+                .path()
+                .to_path_buf();
+        let unrelated_temporary = replacement_temporary_path(&paths.report, other_pid, 0);
+        fs_private::write_private(&unrelated_temporary, b"private temporary artifact")
+            .expect("unrelated temporary artifact writes");
 
-        assert!(cleanup_worker_temporary_artifacts(&paths, 4242).is_empty());
+        assert!(cleanup_worker_temporary_artifacts(&paths, worker_pid).is_empty());
         assert!(!report_temporary.exists());
         assert!(!replay_temporary.exists());
         assert!(unrelated_temporary.exists());
@@ -1129,11 +1135,11 @@ mod tests {
     }
 
     fn replacement_temporary_path(target: &Path, worker_pid: u32, id: u64) -> PathBuf {
-        let mut name = target
-            .file_name()
-            .expect("artifact target names a file")
-            .to_os_string();
-        name.push(format!(".tmp-{worker_pid}-{id}"));
+        let mut name = fs_private::replace::unique_staging_prefix(
+            target.file_name().expect("artifact target names a file"),
+            worker_pid,
+        );
+        name.push(id.to_string());
         target
             .parent()
             .expect("artifact target has a parent")

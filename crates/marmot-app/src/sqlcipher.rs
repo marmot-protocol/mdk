@@ -504,7 +504,7 @@ fn write_private_new(path: &Path, contents: &[u8]) -> Result<(), AppError> {
 
 // The publisher consumes the staging pathname on success. Never unlink it a
 // second time: after rename (or unlink), another thread can reuse that name.
-pub(crate) fn write_private_new_using(
+fn write_private_new_using(
     path: &Path,
     contents: &[u8],
     publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,

@@ -37,4 +37,6 @@ disallowed-methods = [
     { path = "std::fs::OpenOptions::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
     { path = "tokio::fs::OpenOptions::create", reason = "create files through fs-private (0600 at creation)" },
     { path = "tokio::fs::OpenOptions::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "std::fs::rename", reason = "rename files through fs_private::replace so sync and directory durability stay explicit" },
+    { path = "tokio::fs::rename", reason = "rename files through fs_private::replace so sync and directory durability stay explicit" },
 ]

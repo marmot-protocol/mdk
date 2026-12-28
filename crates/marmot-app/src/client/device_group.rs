@@ -1388,10 +1388,17 @@ impl AppClient {
             version: DEVICE_LINK_CANCEL_VERSION,
             group_id_hex: hex::encode(group_id.as_slice()),
         })?;
-        crate::sqlcipher::write_private_new_using(&path, &payload, |from, to| {
-            std::fs::rename(from, to)
-        })?;
-        crate::sqlcipher::sync_sqlcipher_directory(&path)?;
+        let mut staged = fs_private::replace::StagedFile::create_unique(&path)?;
+        let temp_path = staged.path().to_path_buf();
+        let publish = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            staged.write_all(&payload)?;
+            staged.sync()?.rename(&path)?.sync_dir()
+        })();
+        if let Err(error) = publish {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
         Ok(())
     }
 

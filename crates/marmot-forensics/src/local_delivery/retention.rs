@@ -246,10 +246,10 @@ pub(super) fn expire_with(
                 fs::symlink_metadata(candidate).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
             })
             .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-        if let Err(error) = commit_rename(path, &target) {
+        if let Err(error) = commit_existing_rename(path, &target) {
             // A directory-sync failure may follow the applied rename.
             if target.exists() {
-                let _ = commit_rename(&target, path);
+                let _ = commit_existing_rename(&target, path);
             }
             return Err(error);
         }
@@ -300,7 +300,7 @@ pub(super) fn expire_with(
         delivery.state = original;
         let _ = fs::remove_file(delivery.state_path.with_extension("json.tmp"));
         if delivery.publish_inner().is_ok() && renamed {
-            let _ = commit_rename(&target, path);
+            let _ = commit_existing_rename(&target, path);
         }
         return Err(error);
     }

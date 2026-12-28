@@ -1253,17 +1253,20 @@ impl LocalAuditDelivery {
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(invalid("delivery cursor exceeds size limit"));
         }
-        let mut file = fs_private::create_new_private(&temp)?;
-        if let Err(error) = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()
+        let mut staged = fs_private::replace::StagedFile::create_new(&temp)?;
+        let synced = match (|| {
+            staged.write_all(&bytes)?;
+            staged.sync()
         })() {
+            Ok(synced) => synced,
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                self.invalidate_cache();
+                return Err(error);
+            }
+        };
+        if let Err(error) = commit_staged_rename(synced, &self.state_path) {
             let _ = fs::remove_file(&temp);
-            self.invalidate_cache();
-            return Err(error);
-        }
-        drop(file);
-        if let Err(error) = commit_rename(&temp, &self.state_path) {
             self.invalidate_cache();
             return Err(error);
         }
@@ -1896,18 +1899,30 @@ fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     Ok((u64::from(info.volume_serial), index))
 }
 
-/// Replace `target` with the fully synced `temp`; this is the cursor's
+/// Replace `target` with the fully synced `synced`; this is the cursor's
 /// commit point, so the rename itself must be durable before returning.
 #[cfg(unix)]
-fn commit_rename(temp: &Path, target: &Path) -> io::Result<()> {
-    fs::rename(temp, target)?;
-    File::open(target.parent().unwrap_or(Path::new(".")))?.sync_all()
+fn commit_staged_rename(synced: fs_private::replace::SyncedFile, target: &Path) -> io::Result<()> {
+    synced.rename(target)?.sync_dir()
+}
+
+/// Durably move an already-existing file onto `target`.
+#[cfg(unix)]
+fn commit_existing_rename(from: &Path, target: &Path) -> io::Result<()> {
+    fs_private::replace::rename_existing(from, target)?.sync_dir()
 }
 
 /// Windows cannot fsync a directory; MOVEFILE_WRITE_THROUGH returns only
 /// after the rename is flushed to disk.
 #[cfg(windows)]
-fn commit_rename(temp: &Path, target: &Path) -> io::Result<()> {
+fn commit_staged_rename(synced: fs_private::replace::SyncedFile, target: &Path) -> io::Result<()> {
+    commit_existing_rename(synced.path(), target)
+}
+
+/// Windows cannot fsync a directory; MOVEFILE_WRITE_THROUGH returns only
+/// after the rename is flushed to disk.
+#[cfg(windows)]
+fn commit_existing_rename(from: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -1921,7 +1936,7 @@ fn commit_rename(temp: &Path, target: &Path) -> io::Result<()> {
             .chain(std::iter::once(0))
             .collect()
     };
-    let (from, to) = (wide(temp), wide(target));
+    let (from, to) = (wide(from), wide(target));
     // SAFETY: both buffers are NUL-terminated UTF-16 paths that outlive the call.
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {

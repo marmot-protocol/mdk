@@ -812,7 +812,9 @@ mod tests {
         app.forget_unlinked_publish_stop(&bob.account_id_hex);
         let bob_db = app.account_storage_path(&bob.label);
         let bob_db_backup = bob_db.with_extension("sqlite.bak");
-        std::fs::rename(&bob_db, &bob_db_backup).unwrap();
+        fs_private::replace::rename_existing(&bob_db, &bob_db_backup)
+            .unwrap()
+            .dir_unsynced();
         std::os::unix::fs::symlink(&bob_db, &bob_db).unwrap();
         let bob_stop = app.account_publish_stop(&bob.account_id_hex);
         assert!(
@@ -820,7 +822,9 @@ mod tests {
             "transient failure must arm the stop bit"
         );
         std::fs::remove_file(&bob_db).unwrap();
-        std::fs::rename(&bob_db_backup, &bob_db).unwrap();
+        fs_private::replace::rename_existing(&bob_db_backup, &bob_db)
+            .unwrap()
+            .dir_unsynced();
         bob_client
             .drive_device_pairing_at(crate::unix_now_seconds())
             .await;
