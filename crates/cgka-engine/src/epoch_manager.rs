@@ -538,6 +538,11 @@ impl EpochManager {
         Ok(())
     }
 
+    /// Whether the named group is loaded and `Stable`.
+    pub(crate) fn is_stable(&self, group_id: &GroupId) -> bool {
+        self.states.get(group_id).is_some_and(EpochState::is_stable)
+    }
+
     /// Whether the named group is currently `Unrecoverable`.
     pub(crate) fn is_unrecoverable(&self, group_id: &GroupId) -> bool {
         self.states
