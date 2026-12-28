@@ -308,18 +308,18 @@ mod tests {
         })
         .unwrap();
         engine
-            .stage_commit_with_app_data_updates(
+            .stage_app_data_commit(
                 &mut group,
                 &provider,
-                vec![],
-                vec![],
-                vec![Proposal::AppDataUpdate(Box::new(
-                    openmls::prelude::AppDataUpdateProposal::update(
-                        GROUP_AVATAR_URL_COMPONENT_ID,
-                        avatar,
-                    ),
-                ))],
-                "legacy_unknown_profile_avatar_test",
+                crate::update_group_data::AppDataCommit::new(
+                    vec![Proposal::AppDataUpdate(Box::new(
+                        openmls::prelude::AppDataUpdateProposal::update(
+                            GROUP_AVATAR_URL_COMPONENT_ID,
+                            avatar,
+                        ),
+                    ))],
+                    "legacy_unknown_profile_avatar_test",
+                ),
             )
             .unwrap();
         group.merge_pending_commit(&provider).unwrap();
@@ -340,18 +340,18 @@ mod tests {
         // This is the same staging helper the author uses, rather than a
         // fabricated before/after name pair.
         engine
-            .stage_commit_with_app_data_updates(
+            .stage_app_data_commit(
                 &mut group,
                 &provider,
-                vec![],
-                vec![],
-                vec![Proposal::AppDataUpdate(Box::new(
-                    openmls::prelude::AppDataUpdateProposal::update(
-                        GROUP_PROFILE_COMPONENT_ID,
-                        crate::app_components::encode_group_profile("repaired", "").unwrap(),
-                    ),
-                ))],
-                "legacy_profile_repair_test",
+                crate::update_group_data::AppDataCommit::new(
+                    vec![Proposal::AppDataUpdate(Box::new(
+                        openmls::prelude::AppDataUpdateProposal::update(
+                            GROUP_PROFILE_COMPONENT_ID,
+                            crate::app_components::encode_group_profile("repaired", "").unwrap(),
+                        ),
+                    ))],
+                    "legacy_profile_repair_test",
+                ),
             )
             .unwrap();
         group.merge_pending_commit(&provider).unwrap();

@@ -1175,16 +1175,18 @@ impl<S: StorageProvider> Engine<S> {
                             DEVICE_ROSTER_COMPONENT_ID,
                             roster_update.to_vec(),
                         )));
-                    let (_commit_out, welcome_out) = self
-                        .stage_exact_commit_with_app_data_updates_with_ratchet_tree(
-                            &mut mls_group,
-                            &provider,
-                            Vec::new(),
-                            setup.parsed_kps.clone(),
-                            vec![roster_proposal],
-                            "found_device_group",
+                    let (_commit_out, welcome_out) = self.stage_app_data_commit(
+                        &mut mls_group,
+                        &provider,
+                        crate::update_group_data::AppDataCommit {
+                            adds: setup.parsed_kps.clone(),
                             include_ratchet_tree,
-                        )?;
+                            ..crate::update_group_data::AppDataCommit::exact(
+                                vec![roster_proposal],
+                                "found_device_group",
+                            )
+                        },
+                    )?;
                     welcome_out.ok_or_else(|| {
                         EngineError::Backend("founding add produced no Welcome".into())
                     })?
@@ -1867,14 +1869,16 @@ impl<S: StorageProvider> Engine<S> {
         let (blob, custody_records) =
             crate::ratchet_tree_custody::build_blob_and_custody_from_staged_commit(
                 &self.crypto,
-                &group_id,
-                EpochId(0),
-                EpochId(1),
-                None,
                 &mls_group,
                 staged,
-                &added_leaves,
-                now,
+                crate::ratchet_tree_custody::StagedRatchetTreeCustody {
+                    group_id: &group_id,
+                    source_epoch: EpochId(0),
+                    target_epoch: EpochId(1),
+                    origin_commit_id: None,
+                    added_leaves: &added_leaves,
+                    created_at: now,
+                },
             )?;
         let blob_sha256 = blob.blob_sha256;
         self.storage.put_outbound_ratchet_tree_blob(&blob)?;

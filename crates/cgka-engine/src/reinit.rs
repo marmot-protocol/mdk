@@ -3313,14 +3313,16 @@ impl<S: StorageProvider> Engine<S> {
         let (blob, custody_records) =
             crate::ratchet_tree_custody::build_blob_and_custody_from_staged_commit(
                 &self.crypto,
-                &plan.new_group_id,
-                EpochId(0),
-                EpochId(1),
-                None,
                 &mls_group,
                 staged,
-                &added_leaves,
-                plan.enrolled_at.0,
+                crate::ratchet_tree_custody::StagedRatchetTreeCustody {
+                    group_id: &plan.new_group_id,
+                    source_epoch: EpochId(0),
+                    target_epoch: EpochId(1),
+                    origin_commit_id: None,
+                    added_leaves: &added_leaves,
+                    created_at: plan.enrolled_at.0,
+                },
             )?;
         self.storage.put_outbound_ratchet_tree_blob(&blob)?;
         let in_flight = std::sync::Arc::new(());

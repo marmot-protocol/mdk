@@ -73,22 +73,24 @@ pub(crate) fn generate_ephemeral_upload_secret_key(
     ))
 }
 
+/// Inputs identifying a staged Add Commit and its newly added leaves for
+/// out-of-band ratchet-tree blob encryption and initial custody recording.
+pub(crate) struct StagedRatchetTreeCustody<'a> {
+    pub(crate) group_id: &'a GroupId,
+    pub(crate) source_epoch: EpochId,
+    pub(crate) target_epoch: EpochId,
+    pub(crate) origin_commit_id: Option<MessageId>,
+    pub(crate) added_leaves: &'a [StagedAddedLeafInput],
+    pub(crate) created_at: u64,
+}
+
 /// Build an unreleased [`OutboundRatchetTreeBlob`] and per-invitee custody rows
 /// from a staged (pre-merge) Add Commit (`MLS-Exporter` + `export_ratchet_tree`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "constructs an OutboundRatchetTreeBlob and initial custody rows from one staged commit"
-)]
 pub(crate) fn build_blob_and_custody_from_staged_commit(
     crypto: &EngineCrypto,
-    group_id: &GroupId,
-    source_epoch: EpochId,
-    target_epoch: EpochId,
-    origin_commit_id: Option<MessageId>,
     mls_group: &MlsGroup,
     staged_commit: &StagedCommit,
-    added_leaves: &[StagedAddedLeafInput],
-    created_at: u64,
+    input: StagedRatchetTreeCustody<'_>,
 ) -> Result<(OutboundRatchetTreeBlob, Vec<RatchetTreeInviteCustodyRecord>), EngineError> {
     let exported_tree = staged_commit
         .export_ratchet_tree(crypto, mls_group.export_ratchet_tree())
@@ -109,39 +111,19 @@ pub(crate) fn build_blob_and_custody_from_staged_commit(
             32,
         )
         .map_err(|e| EngineError::Backend(format!("staged ratchet_tree export_secret: {e:?}")))?;
-    build_blob_and_custody_from_tree_bytes(
-        crypto,
+    let StagedRatchetTreeCustody {
         group_id,
         source_epoch,
         target_epoch,
         origin_commit_id,
-        &tree_tls,
-        exported_secret.as_slice(),
         added_leaves,
         created_at,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "constructs an OutboundRatchetTreeBlob and initial custody rows from raw tree bytes and exporter secret"
-)]
-pub(crate) fn build_blob_and_custody_from_tree_bytes(
-    crypto: &EngineCrypto,
-    group_id: &GroupId,
-    source_epoch: EpochId,
-    target_epoch: EpochId,
-    origin_commit_id: Option<MessageId>,
-    tree_tls: &[u8],
-    exporter_secret: &[u8],
-    added_leaves: &[StagedAddedLeafInput],
-    created_at: u64,
-) -> Result<(OutboundRatchetTreeBlob, Vec<RatchetTreeInviteCustodyRecord>), EngineError> {
-    let tree_key = RatchetTreeBlobKey::try_from_slice(exporter_secret)?;
+    } = input;
+    let tree_key = RatchetTreeBlobKey::try_from_slice(exported_secret.as_slice())?;
     let nonce = crypto
         .random_array::<12>()
         .map_err(|e| EngineError::Backend(format!("ratchet tree nonce rng: {e:?}")))?;
-    let ciphertext = encrypt_ratchet_tree_blob(tree_tls, &tree_key, nonce)?;
+    let ciphertext = encrypt_ratchet_tree_blob(&tree_tls, &tree_key, nonce)?;
     let blob_size = u32::try_from(ciphertext.len())
         .map_err(|_| EngineError::Serialize("ratchet tree ciphertext exceeds u32 size".into()))?;
     let blob_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
@@ -169,7 +151,7 @@ pub(crate) fn build_blob_and_custody_from_tree_bytes(
         condemn_reason: None,
     };
 
-    let tree_in = RatchetTreeIn::tls_deserialize_exact(tree_tls)
+    let tree_in = RatchetTreeIn::tls_deserialize_exact(&tree_tls)
         .map_err(|e| EngineError::Serialize(format!("inspect exported ratchet tree: {e:?}")))?;
     let group_hex = hex::encode(group_id.as_slice());
     let blob_hex = hex::encode(blob_sha256);
