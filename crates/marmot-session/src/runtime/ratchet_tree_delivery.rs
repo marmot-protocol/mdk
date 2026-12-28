@@ -48,6 +48,15 @@ use super::{
     OversizedEvent, PendingResolution, PreparedSessionCommit, PreparedSessionSend, PublishWork,
     QueuedSealRefusal, TRACE_TARGET,
 };
+
+struct DrainedQueuedRestage<'a> {
+    group_id: &'a GroupId,
+    intent_id: &'a MessageId,
+    pending: PendingStateRef,
+    endpoints: &'a [String],
+    probe_recipients: Option<&'a [MemberId]>,
+    inline_explicitly_admitted: bool,
+}
 use crate::key_package::KeyPackagePublisher;
 use crate::routing::TransportRoutingPolicy;
 use crate::session::SessionPreparedFoundingCreate;
@@ -766,21 +775,20 @@ where
     /// Shared restage -> optional probe check -> Blossom upload -> locator
     /// attach -> failure/backoff tail for drained queued `Invite` and
     /// `AddOwnAccountDevices` commits.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "restaging and uploading a drained queued commit threads group, intent id, pending ref, endpoints, optional invite probe recipients, explicit-room admission, output, and publish queue"
-    )]
     async fn restage_and_upload_drained_queued_intent(
         &mut self,
-        group_id: &GroupId,
-        intent_id: &MessageId,
-        pending: PendingStateRef,
-        endpoints: &[String],
-        probe_recipients: Option<&[MemberId]>,
-        inline_explicitly_admitted: bool,
+        request: DrainedQueuedRestage<'_>,
         output: &mut AccountDeviceEffects,
         queue: &mut VecDeque<PublishWork>,
     ) -> AccountResult<DrainedQueuedInviteAction> {
+        let DrainedQueuedRestage {
+            group_id,
+            intent_id,
+            pending,
+            endpoints,
+            probe_recipients,
+            inline_explicitly_admitted,
+        } = request;
         let restaged = match self
             .session
             .restage_drained_queued_intent(pending, OutboundRatchetTreeMode::ExternalReference)
@@ -977,12 +985,14 @@ where
                 }
 
                 self.restage_and_upload_drained_queued_intent(
-                    group_id,
-                    &intent_id,
-                    pending,
-                    &endpoints,
-                    Some(&recipients),
-                    decision.inline_explicitly_admitted,
+                    DrainedQueuedRestage {
+                        group_id,
+                        intent_id: &intent_id,
+                        pending,
+                        endpoints: &endpoints,
+                        probe_recipients: Some(&recipients),
+                        inline_explicitly_admitted: decision.inline_explicitly_admitted,
+                    },
                     output,
                     queue,
                 )
@@ -1031,12 +1041,14 @@ where
                 }
 
                 self.restage_and_upload_drained_queued_intent(
-                    group_id,
-                    &intent_id,
-                    pending,
-                    &endpoints,
-                    None,
-                    inline_explicitly_admitted,
+                    DrainedQueuedRestage {
+                        group_id,
+                        intent_id: &intent_id,
+                        pending,
+                        endpoints: &endpoints,
+                        probe_recipients: None,
+                        inline_explicitly_admitted,
+                    },
                     output,
                     queue,
                 )

@@ -143,7 +143,7 @@ mod welcome_outcomes;
 mod welcome_pow;
 mod welcome_relays;
 mod welcome_routes;
-use welcome_audit::{InviteRefusal, V5WelcomePass};
+use welcome_audit::{InviteRefusal, V5WelcomePass, WelcomePassAuditOutcome};
 pub use welcome_outcomes::{INVITE_DELIVERY_RETENTION_SECS, WelcomeDeliveryOutcome};
 use welcome_relays::{
     RelayPublish, RemainingPass, RemainingWelcomeSends, join_relay_answers, relay_sends, until_met,

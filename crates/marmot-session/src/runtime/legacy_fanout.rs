@@ -1161,14 +1161,13 @@ where
                 }
             }
             persist_higher_pow_wrap(&mut fanout, &pow_wraps, self.session.sealer.as_ref());
-            self.put_pass_fanout(
-                &fanout,
-                &v5_welcome,
-                Some(&pass_report),
-                &remaining,
-                Some(&pow_wraps),
-                &remaining,
-            )?;
+            let outcome = WelcomePassAuditOutcome {
+                report: Some(&pass_report),
+                attempted: &remaining,
+                pow_wraps: Some(&pow_wraps),
+                owned_endpoints: &remaining,
+            };
+            self.put_pass_fanout(&fanout, &v5_welcome, outcome)?;
             let accepted_total = accepted_fanout_targets(&fanout);
             self.record_audit_event(
                 audit_group_id.as_ref(),
@@ -1197,12 +1196,9 @@ where
             // After the mark, so retention is what this pass left stored.
             self.record_v5_welcome_publish_finished(
                 &v5_welcome,
-                Some(&pass_report),
-                &remaining,
+                outcome,
                 Some(accepted_total),
                 required_acks,
-                Some(&pow_wraps),
-                &remaining,
             );
         }
         Ok(())
@@ -1548,41 +1544,28 @@ where
         &self,
         fanout: &DurableTransportFanout,
         v5_welcome: &Option<V5WelcomePass>,
-        report: Option<&TransportPublishReport>,
-        attempted: &[TransportEndpoint],
-        pow_wraps: Option<&welcome_pow::PowWrapCache>,
-        owned_endpoints: &[TransportEndpoint],
+        outcome: WelcomePassAuditOutcome<'_>,
     ) -> AccountResult<()> {
         self.put_pass_fanout_counting(
             fanout,
             v5_welcome,
-            report,
-            attempted,
+            outcome,
             welcome_outcomes::PassCounts {
-                attempted,
-                report,
+                attempted: outcome.attempted,
+                report: outcome.report,
                 counts_attempt: true,
             },
-            pow_wraps,
-            owned_endpoints,
         )
     }
 
     /// [`Self::put_pass_fanout`], counting the pass on the delivery record
     /// as `counts` says.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "saving fanout bookkeeping and recording fallback v5 publish-finished rows requires fanout, pass, report, endpoints, counts, PoW cache, and owned endpoints"
-    )]
     pub(super) fn put_pass_fanout_counting(
         &self,
         fanout: &DurableTransportFanout,
         v5_welcome: &Option<V5WelcomePass>,
-        report: Option<&TransportPublishReport>,
-        attempted: &[TransportEndpoint],
+        outcome: WelcomePassAuditOutcome<'_>,
         counts: welcome_outcomes::PassCounts<'_>,
-        pow_wraps: Option<&welcome_pow::PowWrapCache>,
-        owned_endpoints: &[TransportEndpoint],
     ) -> AccountResult<()> {
         // Test-only fault injection (`arm_finish_stage_failure`): the write
         // fails with transient contention.
@@ -1623,12 +1606,9 @@ where
         if written.is_err() {
             self.record_v5_welcome_publish_finished(
                 v5_welcome,
-                report,
-                attempted,
+                outcome,
                 None,
                 fanout.required_acks,
-                pow_wraps,
-                owned_endpoints,
             );
         }
         written
@@ -1739,15 +1719,14 @@ where
                     .map_or(secondary_until, |existing| existing.min(secondary_until)),
             );
         }
+        let outcome = WelcomePassAuditOutcome {
+            report,
+            attempted: &retry_endpoints,
+            pow_wraps: Some(&pow_wraps),
+            owned_endpoints,
+        };
         let persist = || -> AccountResult<()> {
-            self.put_pass_fanout(
-                &fanout,
-                &v5_welcome,
-                report,
-                &retry_endpoints,
-                Some(&pow_wraps),
-                owned_endpoints,
-            )?;
+            self.put_pass_fanout(&fanout, &v5_welcome, outcome)?;
             // Whichever attempt meets a Welcome's policy marks it
             // delivered in the same transaction; the finished row then
             // reports what the mark left stored.
@@ -1764,12 +1743,9 @@ where
         }
         self.record_v5_welcome_publish_finished(
             &v5_welcome,
-            report,
-            &retry_endpoints,
+            outcome,
             Some(accepted_total),
             required_acks,
-            Some(&pow_wraps),
-            owned_endpoints,
         );
         if let Some(report) = report {
             self.record_audit_event(
