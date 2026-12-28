@@ -318,9 +318,11 @@ impl TestBlossom {
                 }
                 match listener.accept() {
                     Ok((stream, _peer)) => {
-                        stream
-                            .set_nonblocking(false)
-                            .expect("blocking blossom stream");
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         handle_blossom_connection(stream, &server_url, &server_blobs)
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -370,7 +372,9 @@ fn handle_blossom_connection(
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
     let header_end = loop {
-        let read = stream.read(&mut buffer).expect("read blossom request");
+        let Ok(read) = stream.read(&mut buffer) else {
+            return;
+        };
         if read == 0 {
             return;
         }
@@ -400,7 +404,9 @@ fn handle_blossom_connection(
         }
     }
     while request.len() < header_end + content_length {
-        let read = stream.read(&mut buffer).expect("read blossom body");
+        let Ok(read) = stream.read(&mut buffer) else {
+            return;
+        };
         if read == 0 {
             return;
         }
@@ -441,9 +447,7 @@ fn handle_blossom_connection(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     blob.len()
                 );
-                stream
-                    .write_all(head.as_bytes())
-                    .expect("write head response");
+                let _ = stream.write_all(head.as_bytes());
             } else {
                 write_blossom_response(&mut stream, 404, "text/plain", b"");
             }
@@ -476,10 +480,61 @@ fn write_blossom_response(stream: &mut TcpStream, status: u16, content_type: &st
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream
-        .write_all(head.as_bytes())
-        .expect("write response head");
-    stream.write_all(body).expect("write response body");
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.write_all(body);
+}
+
+#[test]
+fn test_blossom_survives_client_disconnect_mid_response() {
+    let blossom = TestBlossom::new();
+    let hash = "a".repeat(64);
+    // Larger than loopback socket buffers so `write_all(body)` observes the
+    // peer closing mid-response.
+    let payload = vec![0x5a_u8; 8 * 1024 * 1024];
+    blossom
+        .blobs
+        .lock()
+        .expect("blossom blobs")
+        .insert(hash.clone(), payload.clone());
+    let addr = blossom
+        .url()
+        .strip_prefix("http://")
+        .expect("http blossom url");
+
+    {
+        let mut aborted = TcpStream::connect(addr).expect("connect aborted client");
+        aborted
+            .write_all(format!("GET /{hash}.bin HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .expect("send aborted GET");
+        let mut first = [0_u8; 1];
+        aborted
+            .read_exact(&mut first)
+            .expect("read first response byte");
+        // Drop `aborted` with unread response bytes still buffered so the kernel
+        // resets the connection while `TestBlossom` is writing the body.
+    }
+
+    let mut follow_up = TcpStream::connect(addr).expect("follow-up client must still connect");
+    follow_up
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    follow_up
+        .write_all(format!("GET /{hash}.bin HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .expect("send follow-up GET");
+    let mut response = Vec::new();
+    follow_up
+        .read_to_end(&mut response)
+        .expect("read follow-up response");
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP response header terminator")
+        + 4;
+    let headers = String::from_utf8_lossy(&response[..header_end]);
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert_eq!(&response[header_end..], payload.as_slice());
 }
 
 fn test_relay_url() -> &'static str {
