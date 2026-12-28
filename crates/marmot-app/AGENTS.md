@@ -1196,17 +1196,18 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   are missing (decided with Jeff, 2026-11-13; mdk#3308). Keep `HistoryNoticeCause::UnprovenHistory` for
   compatibility, never emitted. A broken unit probes quietly instead: every debt turn first arms the probes whose
   time passed (`arm_due_recovery_probes(now, max_broken_probes)`, in each host's `debt_turn`), a failed probe (`NoProgress`,
-  `Refused`, `Unreachable`, or `RateLimited`, while `Unanswered`/`LocalFailure` preserve the probe grant) re-parks under the same
+  `Refused`, `Unreachable`, or `RateLimited`, while `Narrowed`/`Unanswered`/`LocalFailure` preserve the probe grant) re-parks under the same
   revision on a doubling interval (`RUNNER_PROBE_BASE_SECS` to `RUNNER_PROBE_CAP_SECS`) for at most `RUNNER_MAX_BROKEN_PROBES` (10)
   failed probes before going quiescent until fresh loss, explicit repair, or retention pruning clears its last
   `PARKED_SPAN`, and the survey's `probe_due` wakes an idle runner only for uncapped, non-quiesced probes.
   Durable per-route slow-group pacing and rolling-hour budgets (`account_recovery_route_pacing`, `account_recovery_route_budget`,
   migration 0236; `Inbox`, open conversation windows `route.window`, and explicit `repair_full_history` exempt, with repair clearing
   route pacing/budget on every post-rearm exit) isolate noisy or slow-crawling groups (pacing aggregates per route across its relays):
-  progressing `DeadlineReached` debt quanta and progressing incomplete high-byte/deadline re-check quanta (`DemoteOnly`) increment
+  progressing or `Narrowed` `DeadlineReached` debt quanta and progressing incomplete high-byte/deadline re-check quanta (`DemoteOnly`) increment
   `slow_streak` to demote background routes to class 4 behind healthy class 3, exclude them from quiet-sweep `batch_peers`, and cap
   each demoted group via `InFlightLanes` to at most 1 concurrent relay lane after `RUNNER_SLOW_ROUTE_DEMOTE_STREAK = 2` without
-  imposing sleep backoff; `NoProgress`, non-moving re-check, or low-yield (`>= 1 MiB && < 60 s`) debt quanta (`Slow`) additionally
+  imposing sleep backoff (a partial reply without progress says the connection is slow, not the group, and changes nothing);
+  `NoProgress`, non-moving re-check, or low-yield (`>= 1 MiB && < 60 s`) debt quanta (`Slow`) additionally
   start exponential backoff (`30 s -> 30 m`) after `RUNNER_SLOW_ROUTE_BACKOFF_STREAK = 4`; proven and saturated (`FallbackToPrimary`)
   quiet-sweep batches charge their single account total and per-route demultiplexed shares once via `charge_recovery_batch_bytes`
   (preserving the single account total even across partial sibling storage faults, and attributing saturated batch bytes to busy

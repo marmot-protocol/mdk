@@ -23,7 +23,8 @@
 //! The relay wrapper also keeps whether the last reply was a `rate-limited:`
 //! CLOSED. A quantum that reaches its deadline right after one was rate
 //! limited and never cleared, whatever answers came before: an interrupted
-//! request is no answer.
+//! request is no answer, unless its events were still arriving after a whole
+//! wait: they are staged and clear the limit ([`QuantumReport::answered`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -43,9 +44,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::sweep::{
     ClosedReason, CoveredSlice, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SecondReply,
-    SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd, SweepRelay, SweepRequest,
-    SweepRoute, SweepSink, SweepSinkError, SweepStoreError, UnreachableKind, run_sweep,
-    slice_count_proof,
+    SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd, SweepRange, SweepRelay,
+    SweepRequest, SweepRoute, SweepSink, SweepSinkError, SweepStoreError, UnreachableKind,
+    narrowed_width, run_sweep, slice_count_proof,
 };
 
 use super::select::{BegunBatchEntry, SweepPlan};
@@ -88,6 +89,9 @@ pub(super) struct QuantumReport {
     pub(super) end: SweepEnd,
     pub(super) requests: u32,
     pub(super) answers: u32,
+    /// Its last reply was cut while its events were still arriving, by its own
+    /// time or by the quantum's end: the connection was slow, not the group.
+    pub(super) partial: bool,
     /// The last reply was a `rate-limited:` CLOSED.
     pub(super) rate_limited: bool,
     /// Event bytes the relay returned that no staged slice charged.
@@ -107,10 +111,25 @@ pub(super) struct QuantumReport {
     /// only in the bytes charged.
     pub(super) events_fetched: u64,
     pub(super) events_staged: u64,
+    /// The most seconds a request in its last range could span at the width the
+    /// unit had stored, against which `delta` counts as narrower: a range can
+    /// be shorter than that width.
+    pub(super) asked: u64,
     /// The slice width and observed cap it ended with.
     pub(super) delta: u64,
     pub(super) observed_cap: Option<u32>,
     pub(super) stop: Option<SinkStop>,
+}
+
+impl QuantumReport {
+    /// Whether the relay answered in this quantum. A partial reply counts even
+    /// when the quantum's own deadline cut it, since it had a whole wait: a
+    /// second that never fits would otherwise be asked for back to back, with
+    /// no strike and no backoff. A preemption (a pass's end, a sibling's turn,
+    /// shutdown) settles as [`RecoveryUnitOutcome::Unanswered`] either way.
+    pub(super) fn answered(&self) -> bool {
+        self.answers > 0 || self.partial
+    }
 }
 
 /// The sweep's cursor store. The resume point comes from the ledger, so this
@@ -176,6 +195,13 @@ impl Metered<'_> {
                 .store(rate_limited, Ordering::Relaxed);
         }
     }
+
+    /// Read a reply that ran out of time while its events were still arriving.
+    /// Cut or not, the relay was sending them, so it limits no rate.
+    fn read_partial(&self, kept: &[Event]) {
+        self.read(kept, false);
+        self.meter.rate_limited.store(false, Ordering::Relaxed);
+    }
 }
 
 #[async_trait]
@@ -188,6 +214,7 @@ impl SweepRelay for Metered<'_> {
         let reply = self.relay.fetch_slice(query).await;
         match &reply {
             SliceReply::Answered { events, .. } => self.read(events, false),
+            SliceReply::Partial(events) => self.read_partial(events),
             SliceReply::Closed(reason) => self.read(&[], is_rate_limit(reason)),
             SliceReply::Unreachable(_) | SliceReply::Busy => self.read(&[], false),
         }
@@ -202,6 +229,7 @@ impl SweepRelay for Metered<'_> {
         let reply = self.relay.fetch_group_batch_slice(query).await?;
         match &reply {
             SliceReply::Answered { events, .. } => self.read(events, false),
+            SliceReply::Partial(events) => self.read_partial(events),
             SliceReply::Closed(reason) => self.read(&[], is_rate_limit(reason)),
             SliceReply::Unreachable(_) | SliceReply::Busy => self.read(&[], false),
         }
@@ -212,6 +240,7 @@ impl SweepRelay for Metered<'_> {
         let reply = self.relay.fetch_second(route, second, cap).await;
         match &reply {
             SecondReply::Complete(events) => self.read(events, false),
+            SecondReply::Partial(events) => self.read_partial(events),
             SecondReply::Closed(reason) => self.read(&[], is_rate_limit(reason)),
             SecondReply::Unproven
             | SecondReply::Inconclusive
@@ -238,8 +267,8 @@ fn event_bytes(events: &[Event]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-/// Stages each proven slice in its own worker turn and counts the seconds it
-/// newly covered.
+/// Stages each reply in its own worker turn and counts the seconds it newly
+/// covered.
 struct StageSink<'a, H> {
     host: &'a H,
     plan: &'a SweepPlan,
@@ -256,6 +285,33 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
         &mut self,
         slice: CoveredSlice,
         events: Vec<Event>,
+    ) -> Result<(), SweepSinkError> {
+        self.stage(
+            events,
+            Some(RecoveryCoverageRange {
+                since_seconds: slice.since,
+                until_seconds: slice.until,
+            }),
+        )
+        .await
+    }
+
+    async fn admit_partial(
+        &mut self,
+        _range: SweepRange,
+        events: Vec<Event>,
+    ) -> Result<(), SweepSinkError> {
+        self.stage(events, None).await
+    }
+}
+
+impl<H: RunnerHost> StageSink<'_, H> {
+    /// Stage one reply's events: `covered` when it proved the slice, nothing
+    /// when it ran out of time.
+    async fn stage(
+        &mut self,
+        events: Vec<Event>,
+        covered: Option<RecoveryCoverageRange>,
     ) -> Result<(), SweepSinkError> {
         let fetched_bytes = if self.plan.best_effort {
             0
@@ -276,14 +332,10 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
         let key = self.plan.key.clone();
         let routes = std::collections::BTreeSet::from([key.route.clone()]);
         let mark = self.plan.mark;
-        let range = RecoveryCoverageRange {
-            since_seconds: slice.since,
-            until_seconds: slice.until,
-        };
         let staged = self
             .host
             .scoped_turn(routes, move |turn| {
-                stage(turn, &key, &deliveries, charged_bytes, range, mark)
+                stage(turn, &key, &deliveries, charged_bytes, covered, mark)
             })
             .await;
         let stop = match staged {
@@ -314,15 +366,16 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
     }
 }
 
-/// Stage one proven slice and return the seconds it newly covered on its
-/// (route, relay), `None` when the mark is too old to record the coverage,
-/// and the events it newly staged, which stay staged either way.
+/// Stage one reply and return the seconds it newly covered on its (route,
+/// relay), none for a reply that proved nothing and `None` when the mark is
+/// too old to record the coverage, and the events it newly staged, which stay
+/// staged either way.
 fn stage(
     turn: &WorkerTurn<'_>,
     key: &UnitKey,
     deliveries: &[TransportDelivery],
     fetched_bytes: u64,
-    range: RecoveryCoverageRange,
+    covered: Option<RecoveryCoverageRange>,
     mark: RecoveryCoverageMark,
 ) -> StorageResult<(Option<u64>, u64)> {
     let staged = turn.app.stage_recovery_slice(
@@ -331,13 +384,16 @@ fn stage(
             relay: &key.relay,
             events: deliveries,
             fetched_bytes,
-            covered: &[range],
+            covered: covered.as_slice(),
             proof: RecoveryCoverageProof::SweepSlice,
             mark,
         },
         turn.now,
     )?;
     let events = staged.staged as u64;
+    if covered.is_none() {
+        return Ok((Some(0), events));
+    }
     if !staged.covered {
         return Ok((None, events));
     }
@@ -357,6 +413,7 @@ pub(super) async fn run<H: RunnerHost>(
         end: SweepEnd::Finished,
         requests: 0,
         answers: 0,
+        partial: false,
         rate_limited: false,
         unstaged_bytes: 0,
         fetched_bytes: 0,
@@ -365,6 +422,7 @@ pub(super) async fn run<H: RunnerHost>(
         proved_events: 0,
         events_fetched: 0,
         events_staged: 0,
+        asked: plan.delta,
         delta: plan.delta,
         observed_cap: plan.observed_cap,
         stop: None,
@@ -389,6 +447,7 @@ pub(super) async fn run<H: RunnerHost>(
         stop: None,
     };
     for range in &plan.ranges {
+        report.asked = plan.delta.min(range.until - range.since + 1);
         let store = PlannedCursor(Mutex::new(SweepCursor {
             next_since: range.since,
             delta: report.delta,
@@ -409,6 +468,7 @@ pub(super) async fn run<H: RunnerHost>(
         .await;
         report.requests = report.requests.saturating_add(swept.stats.requests);
         report.answers = report.answers.saturating_add(swept.stats.answers);
+        report.partial = swept.stats.partial_replies > 0;
         for slice in &swept.covered {
             report.proved_seconds = report
                 .proved_seconds
@@ -442,12 +502,16 @@ pub(super) async fn run<H: RunnerHost>(
     report
 }
 
-/// Per-route staging payload produced by a proven batched quiet sweep.
+/// Per-route staging payload produced by a batched quiet sweep that was proven,
+/// or ran out of time while its events were still arriving.
 pub(super) struct BatchRouteStage {
     /// Routed deliveries strictly matching this route's `#h` tag and proven
     /// subranges; `None` when a valid event routed nowhere yet (`Unrouted`).
     pub(super) deliveries: Option<Vec<TransportDelivery>>,
+    /// What the reply proved for this route: nothing for a partial one.
     pub(super) covered: Vec<RecoveryCoverageRange>,
+    /// [`SweepEnd::Finished`]; [`SweepEnd::PartialReply`], or what cut one.
+    pub(super) end: SweepEnd,
     /// Share of the batched REQ's fetched wire bytes attributed to this route
     /// from its demultiplexed events (shares sum to the exact batch total).
     pub(super) fetched_bytes: u64,
@@ -456,6 +520,16 @@ pub(super) struct BatchRouteStage {
     pub(super) events_fetched: u64,
     pub(super) delta: u64,
     pub(super) observed_cap: Option<u32>,
+}
+
+impl BatchRouteStage {
+    /// The answers its reply counts as: none for one the quantum's end cut.
+    pub(super) fn answers(&self) -> u32 {
+        u32::from(matches!(
+            self.end,
+            SweepEnd::Finished | SweepEnd::PartialReply
+        ))
+    }
 }
 
 /// Split `total_bytes` across batched routes proportionally to their
@@ -628,6 +702,9 @@ pub(super) async fn run_batch<H: RunnerHost>(
         limit: Some(limit),
     };
 
+    let asked = Instant::now();
+    // What cut the request, when its partial reply is kept all the same.
+    let mut cut = None;
     let raw_reply = {
         let request = metered.fetch_group_batch_slice(query);
         tokio::pin!(request);
@@ -637,12 +714,22 @@ pub(super) async fn run_batch<H: RunnerHost>(
             () = tokio::time::sleep_until(deadline) => Err(SweepEnd::DeadlineReached),
             reply = &mut request => Ok(reply),
         };
+        // As in a sweep, a cut request's reply is used only when it is partial.
+        let outcome = match outcome {
+            Err(end) if metered.interrupt() => {
+                match tokio::time::timeout(INTERRUPT_GRACE, request).await {
+                    Ok(reply @ Some(SliceReply::Partial(_))) => {
+                        cut = Some(end);
+                        Ok(reply)
+                    }
+                    _ => Err(end),
+                }
+            }
+            outcome => outcome,
+        };
         match outcome {
             Ok(reply) => reply,
             Err(end) => {
-                if metered.interrupt() {
-                    let _ = tokio::time::timeout(INTERRUPT_GRACE, request).await;
-                }
                 meter
                     .bytes
                     .fetch_add(relay.take_fetched_bytes(), Ordering::Relaxed);
@@ -666,7 +753,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
         batch_requests: 1,
         rate_limited,
     };
-    let (events, received, more) = match raw_reply {
+    let (events, received, more, partial) = match raw_reply {
         None => {
             return BatchExecution::fallback_without_answer(batch_bytes, 0, BatchSuppression::None);
         }
@@ -688,12 +775,20 @@ pub(super) async fn run_batch<H: RunnerHost>(
             events,
             received,
             more,
-        }) => (events, received, more),
+        }) => (events, received, more, false),
+        Some(SliceReply::Partial(events)) => (events, 0, false, true),
     };
     let received_u32 = u32::try_from(received.max(events.len())).unwrap_or(u32::MAX);
-    if slice_count_proof(caps, batch_observed_cap, received_u32, more).is_none() {
+    // One second cannot narrow: it says which routes are too much for a batch.
+    // A preempted one says nothing, so what came is kept and they stay in it.
+    let unprovable = if partial {
+        query_since == query_until && cut != Some(SweepEnd::Cancelled)
+    } else {
+        slice_count_proof(caps, batch_observed_cap, received_u32, more).is_none()
+    };
+    if unprovable {
         // Capped / truncated / saturated / unproven: NEVER certify any second.
-        let learned_cap = (!more && caps.max_limit.is_none()).then_some(received_u32);
+        let learned_cap = (!partial && !more && caps.max_limit.is_none()).then_some(received_u32);
         let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
         let mut group_bytes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         for event in &events {
@@ -733,7 +828,9 @@ pub(super) async fn run_batch<H: RunnerHost>(
             primary_batch_bytes,
             route_bytes,
             batch_requests: 1,
-            batch_answers: 1,
+            // Partial, it leaves the primary little time: only an answer of its
+            // own may count against it.
+            batch_answers: u32::from(!partial),
             batch_events: meter.events.into_inner(),
             rate_limited: meter.rate_limited.into_inner(),
             observed_cap: learned_cap,
@@ -741,7 +838,19 @@ pub(super) async fn run_batch<H: RunnerHost>(
         };
     }
 
-    // Proven complete! Strictly demux events to their matching `#h` route.
+    // Proven complete, or a reply that ran out of time while its events were
+    // still arriving. That one proves nothing: every route keeps its own events
+    // of it and asks for a narrower window next time.
+    let narrowed = partial.then(|| {
+        narrowed_width(
+            SweepRange {
+                since: query_since,
+                until: query_until,
+            },
+            &events,
+        )
+    });
+    // Strictly demux events to their matching `#h` route.
     let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
     let mut by_group: BTreeMap<[u8; 32], Vec<Event>> = nostr_group_ids
         .iter()
@@ -761,14 +870,15 @@ pub(super) async fn run_batch<H: RunnerHost>(
     }
 
     let cap_for_growth = caps.max_limit.or(batch_observed_cap).unwrap_or(0);
-    let grows = u64::from(received_u32) * u64::from(policy.sweep.grow_below.max(1))
-        < u64::from(cap_for_growth)
+    let grows = (received_u32 == 0 || asked.elapsed() < policy.sweep.slow_answer)
+        && u64::from(received_u32) * u64::from(policy.sweep.grow_below.max(1))
+            < u64::from(cap_for_growth)
         || received_u32 == 0;
 
     let mut routes = Vec::with_capacity(entries.len());
     let mut raw_weights = Vec::with_capacity(entries.len());
     for (entry, group_id) in entries.iter().zip(nostr_group_ids) {
-        let covered: Vec<RecoveryCoverageRange> = entry
+        let mut covered: Vec<RecoveryCoverageRange> = entry
             .plan
             .ranges
             .iter()
@@ -781,10 +891,6 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 })
             })
             .collect();
-        let proved_seconds = covered
-            .iter()
-            .map(|range| range.until_seconds - range.since_seconds + 1)
-            .fold(0u64, u64::saturating_add);
         let mut matched: Vec<Event> = by_group
             .remove(&group_id)
             .unwrap_or_default()
@@ -799,12 +905,21 @@ pub(super) async fn run_batch<H: RunnerHost>(
         matched.sort_by_key(|event| (event.created_at, event.id));
         matched.dedup_by_key(|event| event.id);
         let events_fetched = matched.len() as u64;
-        let proved_events = events_fetched;
+        if partial {
+            covered.clear();
+        }
+        let proved_seconds = covered
+            .iter()
+            .map(|range| range.until_seconds - range.since_seconds + 1)
+            .fold(0u64, u64::saturating_add);
+        let proved_events = if partial { 0 } else { events_fetched };
         raw_weights.push(event_bytes(&matched));
 
         let deliveries = route_events(host, &entry.plan.key.relay, matched).await;
 
-        let delta = if grows {
+        let delta = if let Some(narrowed) = narrowed {
+            narrowed.min(entry.plan.delta)
+        } else if grows {
             entry
                 .plan
                 .delta
@@ -824,6 +939,11 @@ pub(super) async fn run_batch<H: RunnerHost>(
             events_fetched,
             delta,
             observed_cap: entry.plan.observed_cap,
+            end: match cut {
+                Some(end) => end,
+                None if partial => SweepEnd::PartialReply,
+                None => SweepEnd::Finished,
+            },
         });
     }
 
@@ -889,9 +1009,10 @@ pub(super) fn stage_and_settle_batch_route(
         fetched_bytes
     };
     let mut report = QuantumReport {
-        end: SweepEnd::Finished,
+        end: staged_input.end,
         requests: 1,
-        answers: 1,
+        answers: staged_input.answers(),
+        partial: staged_input.end != SweepEnd::Finished,
         rate_limited: false,
         unstaged_bytes: 0,
         fetched_bytes,
@@ -900,6 +1021,9 @@ pub(super) fn stage_and_settle_batch_route(
         proved_events: staged_input.proved_events,
         events_fetched: staged_input.events_fetched,
         events_staged: 0,
+        // A partial batch for a single second gets here only when it was
+        // preempted, which counts against no route.
+        asked: plan.delta,
         delta: staged_input.delta,
         observed_cap: staged_input.observed_cap,
         stop: None,
@@ -921,7 +1045,7 @@ pub(super) fn stage_and_settle_batch_route(
                     turn.now,
                 )?;
                 report.events_staged = staged.staged as u64;
-                if !staged.covered {
+                if !staged_input.covered.is_empty() && !staged.covered {
                     report.stop = Some(SinkStop::StaleMark);
                     report.end = SweepEnd::SinkFailed;
                 } else {
@@ -942,7 +1066,9 @@ pub(super) fn stage_and_settle_batch_route(
 /// The outcome table (section 3 of the plan) for one quantum. `rate_limited`
 /// says the last reply was a `rate-limited:` CLOSED. `still_owed` says whether
 /// the planned ranges still owe anything on this relay; it only matters for a
-/// quantum that finished without newly covering anything.
+/// quantum that finished without newly covering anything. `narrowed` says the
+/// next quantum asks for less: at most half as many seconds, or only the events
+/// this one did not bring.
 pub(super) fn classify(
     end: SweepEnd,
     answered: bool,
@@ -950,6 +1076,7 @@ pub(super) fn classify(
     newly_covered_seconds: u64,
     stop: Option<SinkStop>,
     still_owed: bool,
+    narrowed: bool,
 ) -> RecoveryUnitOutcome {
     use RecoveryUnitOutcome as Outcome;
     let local = match end {
@@ -979,7 +1106,11 @@ pub(super) fn classify(
         // rate limited and never cleared.
         SweepEnd::DeadlineReached if rate_limited => Outcome::RateLimited,
         SweepEnd::DeadlineReached if !answered => Outcome::Unanswered,
+        // The relay answered, slower than asked for. Each request for less is a
+        // step towards one it can finish, and a sweep of one second has none.
+        SweepEnd::DeadlineReached | SweepEnd::PartialReply if narrowed => Outcome::Narrowed,
         SweepEnd::DeadlineReached
+        | SweepEnd::PartialReply
         | SweepEnd::SaturatedSecond { .. }
         | SweepEnd::InconclusiveSecond { .. } => Outcome::NoProgress,
         SweepEnd::RateLimited => Outcome::RateLimited,
@@ -1002,6 +1133,12 @@ fn classify_route_pacing(
         | Outcome::Unanswered
         | Outcome::LocalFailure
         | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
+        // The connection was slow, not the group.
+        Outcome::NoProgress | Outcome::Narrowed if report.partial => {
+            RecoveryRoutePacingUpdate::Unchanged
+        }
+        // It took a whole quantum, but the next one asks for less.
+        Outcome::Narrowed => RecoveryRoutePacingUpdate::DemoteOnly,
         Outcome::NoProgress => RecoveryRoutePacingUpdate::Slow,
         Outcome::Advanced | Outcome::NothingOwed => {
             let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes
@@ -1046,16 +1183,28 @@ pub(super) fn settle(
         && report.proved_seconds > 0
         && still_owed
         && turn.app.recovery_coverage_mark()? != plan.mark;
+    // Only a request at most half as wide is a step: a few of those reach one
+    // second. A best-effort relay keeps no width, so its next is as wide.
+    let narrower = !plan.best_effort
+        && report.delta > 0
+        && report.delta < report.asked
+        && report.delta <= (report.asked / 2).max(1);
+    // A comparison that brought missing events is one at any width: the account
+    // holds them from now on, so the next names only the rest. A sweep of the
+    // same second gets the same page again.
+    let fewer_missing = plan.compare.is_some() && report.events_staged > 0;
+    let narrowed = narrower || fewer_missing;
     let outcome = if taken_back {
         RecoveryUnitOutcome::Unanswered
     } else {
         classify(
             report.end,
-            report.answers > 0,
+            report.answered(),
             report.rate_limited,
             report.newly_covered_seconds,
             report.stop,
             still_owed,
+            narrowed,
         )
     };
     if plan.best_effort {
@@ -1220,6 +1369,7 @@ pub(super) fn end_label(end: SweepEnd) -> &'static str {
         SweepEnd::RateLimited => "rate_limited",
         SweepEnd::Refused(_) => "refused",
         SweepEnd::Unreachable(_) => "unreachable",
+        SweepEnd::PartialReply => "partial_reply",
         SweepEnd::LocalBusy => "local_busy",
         SweepEnd::SinkFailed => "sink_failed",
         SweepEnd::StoreFailed => "store_failed",
@@ -1283,15 +1433,15 @@ mod tests {
 
         // Single-slice staging: fresh, partial overlap, repeat, and mid-fetch uncover.
         assert_eq!(
-            stage(&turn, &key, &[], 0, range(100, 199), mark).unwrap(),
+            stage(&turn, &key, &[], 0, Some(range(100, 199)), mark).unwrap(),
             (Some(100), 0)
         );
         assert_eq!(
-            stage(&turn, &key, &[], 0, range(150, 249), mark).unwrap(),
+            stage(&turn, &key, &[], 0, Some(range(150, 249)), mark).unwrap(),
             (Some(50), 0)
         );
         assert_eq!(
-            stage(&turn, &key, &[], 0, range(100, 249), mark).unwrap(),
+            stage(&turn, &key, &[], 0, Some(range(100, 249)), mark).unwrap(),
             (Some(0), 0)
         );
 
@@ -1299,7 +1449,7 @@ mod tests {
         app.uncover_recovery_coverage(std::slice::from_ref(&route), 350, CopyFloorReason::Loss)
             .unwrap();
         assert_eq!(
-            stage(&turn, &key, &[], 0, range(300, 399), pre_loss_mark).unwrap(),
+            stage(&turn, &key, &[], 0, Some(range(300, 399)), pre_loss_mark).unwrap(),
             (Some(50), 0)
         );
 
@@ -1348,6 +1498,7 @@ mod tests {
             foreground: false,
         };
         let staged_input = BatchRouteStage {
+            end: SweepEnd::Finished,
             deliveries: Some(Vec::new()),
             covered: vec![range(500, 509), range(520, 529)],
             fetched_bytes: 0,

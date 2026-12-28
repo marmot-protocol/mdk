@@ -108,6 +108,10 @@ A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNN
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES
 A19|crates/marmot-app/src/client/history_recovery/recovery_coverage.rs|EPOCH_GAP_UNCOVER_LOOKBACK_SECS
 A19|crates/transport-nostr-adapter/src/sweep/mod.rs|INTERRUPT_GRACE
+A19|crates/transport-nostr-adapter/src/sweep/mod.rs|MAX_NARROWING
+A19|crates/transport-nostr-adapter/src/finite_req.rs|LEFTOVER_LIMIT
+A19|crates/transport-nostr-adapter/src/sweep/sdk.rs|REPLIES_AT_ONCE
+A19|crates/transport-nostr-adapter/src/sweep/sdk.rs|REPLY_MAX_BYTES
 # A20 is the runner's comparison windows and re-check schedule.
 A20|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_RECHECK_INTERVAL_SECS
 A20|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_RECHECK_AFTER_COOLDOWN_SECS

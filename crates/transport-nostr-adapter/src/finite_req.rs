@@ -73,7 +73,7 @@ pub(crate) const ID_PREFIX: &str = "~f";
 /// The largest frame any request takes, whatever the client's message limit:
 /// nostr-sdk's default message ceiling. Each request's queue holds this much
 /// past its byte budget, however low the client's own message limit.
-const MAX_FRAME_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_FRAME_BYTES: usize = 5 * 1024 * 1024;
 
 /// Global cap on queued bytes reserved concurrently across all active finite
 /// requests (byte budget plus one frame per unshared request, or one shared
@@ -83,7 +83,7 @@ const MAX_FRAME_BYTES: usize = 5 * 1024 * 1024;
 /// worst-case queued frame memory under fan-out. A single request larger than
 /// this capacity still runs exclusively when nothing else is active so it never
 /// deadlocks.
-const DEFAULT_GLOBAL_QUEUE_BYTES: usize = 192 * 1024 * 1024;
+pub(crate) const DEFAULT_GLOBAL_QUEUE_BYTES: usize = 192 * 1024 * 1024;
 
 /// Bounded wait for tracked `send_msg(req)` and `CLOSE` cleanup tasks during
 /// [`FiniteRequests::shutdown`].
@@ -105,6 +105,10 @@ const MATCH: MatchEventOptions = MatchEventOptions::new().nip50(false);
 /// `auth` hint for a relay to send a NIP-42 `AUTH` challenge before treating
 /// the refusal as final (mdk#3724).
 pub const AUTH_CHALLENGE_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest the rest of one cut reply counts, so a relay that trickles a
+/// closed request forever is judged by its silence again.
+const LEFTOVER_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// What one request may take from its relay.
 #[derive(Clone, Copy, Debug)]
@@ -135,8 +139,9 @@ pub enum FiniteEnd {
     InvalidMessage,
     /// The REQ could not be queued.
     SetupFailed,
-    /// Local finite-request queue capacity stayed full until the request's
-    /// deadline before any REQ went out; the relay was never asked.
+    /// Not the relay's silence: local finite-request queue capacity stayed
+    /// full until the request's deadline before any REQ went out, or the
+    /// connection was still taking in the rest of a history reply cut earlier.
     Busy,
 }
 
@@ -234,10 +239,17 @@ impl FiniteReply {
 #[derive(Debug)]
 pub(crate) struct FiniteFetchOutcome {
     pub(crate) reply: FiniteReply,
+    /// Its last attempt kept at least one event and then ran out of time, or
+    /// was cancelled after a whole wait: the relay was sending, and a smaller
+    /// request may complete. An authentication that ran out of time after a
+    /// complete page is not this.
+    pub(crate) partial: bool,
     /// `true` only when a post-AUTH retry ran and the first attempt received
     /// at least one EVENT frame (`first.raw_items > 0`), meaning `reply` joins
     /// two attempts' pages and ran its retry on a reduced leftover budget.
     pub(crate) merged_pre_auth_page: bool,
+    /// How long it waited for the queue budget.
+    pub(crate) queued: Duration,
 }
 
 /// The finite requests of one client, shared by its clones and its
@@ -277,6 +289,14 @@ struct Registry {
     next_connection: AtomicU64,
     requests: OrderedMutex<HashMap<String, ActiveRequest>>,
     verified: OrderedMutex<Verified>,
+    /// Cut history replies whose rest may still come in, or came lately, by
+    /// request id.
+    leftovers: OrderedMutex<HashMap<String, Leftover>>,
+    /// Wakes [`FiniteRequests::drained`] when one of them ends.
+    leftover_ended: Notify,
+    /// The most events a slice REQ asks a relay for, by relay URL, while its
+    /// connection carries less than the relay's own page in one wait.
+    pages: OrderedMutex<HashMap<String, usize>>,
     /// Synchronizes `shutdown.cancel()` with tracked `send_msg(req)` and
     /// `Registered::drop` `CLOSE` tasks so no cleanup task can be spawned
     /// after [`FiniteRequests::begin_shutdown`] or missed by `join_shutdown`.
@@ -288,6 +308,76 @@ struct Registry {
     /// of waiting for an SDK reconnect that will never happen.
     single_connection: bool,
     single_disconnected: CancellationToken,
+}
+
+/// The rest of a history reply cut while its relay was still sending it. A
+/// relay usually has the whole page queued on the connection by then, and a
+/// CLOSE does not take it back, so on a slow connection the next reply waits
+/// behind it, and a relay that is sending would read as silent (mdk#5118).
+/// Only a reply that delivered an event has one: a relay that answers too late
+/// every time is still judged by its silence.
+struct Leftover {
+    /// The relay URL as the transport connects to it.
+    relay: String,
+    connection: u64,
+    /// Later history requests wait for it. Not once its end came.
+    waited_for: bool,
+    /// When the last frame of it came, or it was cut.
+    last_frame: Instant,
+    /// It is over once this long passes without a frame of it.
+    quiet: Duration,
+    /// [`LEFTOVER_LIMIT`] after the cut.
+    limit: Instant,
+}
+
+impl Leftover {
+    /// When it is over unless another frame comes first.
+    fn until(&self) -> Instant {
+        (self.last_frame + self.quiet).min(self.limit)
+    }
+}
+
+/// How long a request waits for its relay.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// The end of the current wait: for the queue budget, then for the REQ and
+    /// the first event.
+    wait: Instant,
+    /// Each event kept restarts the wait for this long, never past this
+    /// instant. `None` ends the request at `wait` whatever came.
+    renewal: Option<(Duration, Instant)>,
+}
+
+impl Patience {
+    fn until(deadline: Instant) -> Self {
+        Self {
+            wait: deadline,
+            renewal: None,
+        }
+    }
+
+    /// The wait as an event kept now restarts it.
+    fn renewed(self) -> Self {
+        match self.renewal {
+            Some((wait, end)) => Self {
+                wait: (Instant::now() + wait).min(end),
+                ..self
+            },
+            None => self,
+        }
+    }
+
+    /// The wait of a history request that waited `queued` for the queue budget:
+    /// this client's other requests held it up, not its relay.
+    fn after_queue(self, queued: Duration) -> Self {
+        match self.renewal {
+            Some((wait, end)) => Self {
+                wait: self.wait + queued,
+                renewal: Some((wait, end + queued)),
+            },
+            None => self,
+        }
+    }
 }
 
 /// Shared kept-event and queued-frame budget for one [`FiniteRequests::sharing`]
@@ -821,6 +911,23 @@ impl FiniteRequests {
         Self::for_builder_with_budget_and_mode(builder, queue_budget, false)
     }
 
+    /// With a queue budget of its own that holds one request.
+    #[cfg(test)]
+    pub(crate) fn one_at_a_time(builder: &ClientBuilder) -> Self {
+        Self::for_builder_with_budget(builder, Arc::new(QueueBudget::new(1)))
+    }
+
+    /// Take the whole queue budget until the permit is dropped.
+    #[cfg(test)]
+    pub(crate) async fn fill_queue(&self) -> Box<dyn Send> {
+        let budget = &self.0.queue_budget;
+        let cancel = CancellationToken::new();
+        let permit = budget
+            .admit(budget.capacity, Instant::now(), &cancel, &self.0)
+            .await;
+        Box::new(permit.unwrap_or_else(|end| panic!("the queue budget is not free: {end:?}")))
+    }
+
     fn for_builder_with_budget_and_mode(
         builder: &ClientBuilder,
         queue_budget: Arc<QueueBudget>,
@@ -842,6 +949,9 @@ impl FiniteRequests {
                 next_connection: AtomicU64::new(0),
                 requests: OrderedMutex::new(FiniteLockRank::Requests, HashMap::new()),
                 verified: OrderedMutex::new(FiniteLockRank::Verified, Verified::default()),
+                leftovers: OrderedMutex::new(FiniteLockRank::Leftovers, HashMap::new()),
+                leftover_ended: Notify::new(),
+                pages: OrderedMutex::new(FiniteLockRank::Pages, HashMap::new()),
                 cleanup: OrderedMutex::new(FiniteLockRank::Cleanup, Vec::new()),
                 shutdown: CancellationToken::new(),
                 single_connection,
@@ -956,9 +1066,11 @@ impl FiniteRequests {
         limits: FiniteLimits,
         cancel: &CancellationToken,
     ) -> FiniteReply {
-        self.fetch_outcome(relay, filters, limits, cancel)
+        // Subscribed before the REQ, so an authentication the SDK finishes
+        // while the relay answers is still in the stream.
+        let mut auth = self.watch_auth(relay);
+        self.fetch_watching(relay, filters, limits, cancel, &mut auth)
             .await
-            .reply
     }
 
     /// Like [`Self::fetch`], but cannot spend time beyond an outer deadline
@@ -973,28 +1085,106 @@ impl FiniteRequests {
         cancel: &CancellationToken,
     ) -> FiniteReply {
         let mut auth = self.watch_auth(relay);
-        let deadline = deadline.min(Instant::now() + limits.timeout);
-        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, deadline)
+        let patience = Patience::until(deadline.min(Instant::now() + limits.timeout));
+        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, patience)
             .await
             .reply
     }
 
-    /// [`Self::fetch`], returning [`FiniteFetchOutcome`] so crate-internal
-    /// callers can distinguish a clean zero-item post-AUTH retry from a reply
-    /// that merged pre-AUTH and post-AUTH pages.
-    pub(crate) async fn fetch_outcome(
+    /// [`Self::fetch`] for history, returning [`FiniteFetchOutcome`] so a
+    /// caller can tell a clean zero-item post-AUTH retry from a reply that
+    /// merged pre-AUTH and post-AUTH pages.
+    ///
+    /// `limits.timeout` bounds each wait for the relay, not the reply: every
+    /// event kept restarts it, up to `total` in all, so a slow connection that
+    /// keeps delivering is not cut like a silent relay (mdk#5118).
+    ///
+    /// The rest of a reply cut earlier is waited out first, and then a place
+    /// in the queue budget, each up to one more `limits.timeout`. Neither
+    /// counts against the relay. A request that cannot start by then, or that
+    /// heard nothing while such a rest kept coming, ends [`FiniteEnd::Busy`].
+    pub(crate) async fn fetch_history(
         &self,
         relay: &Relay,
         filters: Vec<Filter>,
         limits: FiniteLimits,
+        total: Duration,
         cancel: &CancellationToken,
     ) -> FiniteFetchOutcome {
+        if !self.drained(relay, limits.timeout, cancel).await {
+            return FiniteFetchOutcome {
+                reply: FiniteReply::ended(FiniteEnd::Busy),
+                partial: false,
+                merged_pre_auth_page: false,
+                queued: Duration::ZERO,
+            };
+        }
         // Subscribed before the REQ, so an authentication the SDK finishes
         // while the relay answers is still in the stream.
         let mut auth = self.watch_auth(relay);
-        let deadline = Instant::now() + limits.timeout;
-        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, deadline)
+        let now = Instant::now();
+        let patience = Patience {
+            wait: now + limits.timeout,
+            renewal: Some((limits.timeout, now + total.max(limits.timeout))),
+        };
+        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, patience)
             .await
+    }
+
+    /// Wait up to `wait` for the rest of `relay`'s cut history replies. False
+    /// when it is still coming in; true when `cancel` fires or this client
+    /// shuts down first, which the request that follows reports itself.
+    pub(crate) async fn drained(
+        &self,
+        relay: &Relay,
+        wait: Duration,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let relay = transport_url(relay);
+        let deadline = Instant::now() + wait;
+        loop {
+            let ended = self.0.leftover_ended.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let now = Instant::now();
+            let Some(until) = self.0.draining_until(relay, now) else {
+                return true;
+            };
+            if now >= deadline {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return true,
+                () = self.0.shutdown.cancelled() => return true,
+                () = ended => {}
+                () = tokio::time::sleep_until(until.min(deadline)) => {}
+            }
+        }
+    }
+
+    /// Whether a frame of a cut history reply came in from `relay` after
+    /// `since`: its silence since then may be the connection's.
+    pub(crate) fn heard_leftovers_since(&self, relay: &Relay, since: Instant) -> bool {
+        self.0.heard_leftovers_since(transport_url(relay), since)
+    }
+
+    /// The most events a slice REQ should ask `relay` for: about what its
+    /// connection lately carried, so a cut leaves little on it.
+    pub(crate) fn page(&self, relay: &Relay) -> Option<usize> {
+        self.0.pages().get(transport_url(relay)).copied()
+    }
+
+    /// Ask `relay` for at most `page` events in a slice REQ.
+    pub(crate) fn set_page(&self, relay: &Relay, page: usize) {
+        self.0
+            .pages()
+            .insert(transport_url(relay).to_owned(), page.max(1));
+    }
+
+    /// `relay`'s connection carries more again: ask for whole pages.
+    pub(crate) fn forget_page(&self, relay: &Relay) {
+        self.0.pages().remove(transport_url(relay));
     }
 
     /// [`Self::fetch`], reading the authentication outcome from `auth`, a
@@ -1009,8 +1199,8 @@ impl FiniteRequests {
         cancel: &CancellationToken,
         auth: &mut Option<AuthWatch>,
     ) -> FiniteReply {
-        let deadline = Instant::now() + limits.timeout;
-        self.fetch_watching_outcome(relay, filters, limits, cancel, auth, deadline)
+        let patience = Patience::until(Instant::now() + limits.timeout);
+        self.fetch_watching_outcome(relay, filters, limits, cancel, auth, patience)
             .await
             .reply
     }
@@ -1022,16 +1212,26 @@ impl FiniteRequests {
         limits: FiniteLimits,
         cancel: &CancellationToken,
         auth: &mut Option<AuthWatch>,
-        deadline: Instant,
+        mut patience: Patience,
     ) -> FiniteFetchOutcome {
-        // Admission, wire execution and any NIP-42 retry share this deadline.
+        // Admission, wire execution and any NIP-42 retry share this patience.
+        let mut queued = Duration::ZERO;
+        let (reply, partial) = self
+            .request(relay, &filters, limits, &mut patience, &mut queued, cancel)
+            .await;
         let mut outcome = FiniteFetchOutcome {
-            reply: self
-                .request(relay, &filters, limits, deadline, cancel)
-                .await,
+            reply,
+            partial,
             merged_pre_auth_page: false,
+            queued,
         };
         let first = &outcome.reply;
+        // A first attempt that delivered may have outrun its own wait.
+        let mut patience = if first.events.is_empty() {
+            patience
+        } else {
+            patience.renewed()
+        };
         let auth_required = match &first.end {
             FiniteEnd::Closed(reason) => is_auth_required(reason),
             FiniteEnd::Eose => first.auth,
@@ -1042,7 +1242,7 @@ impl FiniteRequests {
         };
         match authenticated(
             &mut watch.notifications,
-            deadline,
+            patience.wait,
             watch.challenge_wait,
             cancel,
             &self.0.shutdown,
@@ -1056,7 +1256,11 @@ impl FiniteRequests {
                     max_event_bytes: limits.max_event_bytes.saturating_sub(first.event_bytes),
                     ..limits
                 };
-                let retry = self.request(relay, &filters, left, deadline, cancel).await;
+                let (retry, partial) = self
+                    .request(relay, &filters, left, &mut patience, &mut queued, cancel)
+                    .await;
+                outcome.partial = partial;
+                outcome.queued = queued;
                 outcome.merged_pre_auth_page = first.raw_items > 0;
                 outcome.reply = outcome.reply.then(retry);
             }
@@ -1067,22 +1271,28 @@ impl FiniteRequests {
         outcome
     }
 
+    /// One REQ and its reply, and whether the reply is
+    /// [`FiniteFetchOutcome::partial`]. Adds its wait for the queue budget to
+    /// `queued`.
     async fn request(
         &self,
         relay: &Relay,
         filters: &[Filter],
         limits: FiniteLimits,
-        request_deadline: Instant,
+        patience: &mut Patience,
+        queued: &mut Duration,
         cancel: &CancellationToken,
-    ) -> FiniteReply {
+    ) -> (FiniteReply, bool) {
+        let request_deadline = patience.wait;
         if let Err(end) = self.0.check_admission(cancel) {
-            return FiniteReply::ended(end);
+            return (FiniteReply::ended(end), false);
         }
         // Expiry before local queue admission reports `FiniteEnd::Busy` (never
         // a relay timeout); expiry after admission reports `FiniteEnd::TimedOut`.
         if Instant::now() >= request_deadline {
-            return FiniteReply::ended(FiniteEnd::Busy);
+            return (FiniteReply::ended(FiniteEnd::Busy), false);
         }
+        let admitting = Instant::now();
         let admission = match &self.1 {
             Some(shared) => shared.admit(request_deadline, cancel, &self.0).await,
             None => {
@@ -1099,10 +1309,14 @@ impl FiniteRequests {
         };
         let permit = match admission {
             Ok(permit) => permit,
-            Err(end) => return FiniteReply::ended(end),
+            Err(end) => return (FiniteReply::ended(end), false),
         };
+        let waited = admitting.elapsed();
+        *queued += waited;
+        *patience = patience.after_queue(waited);
+        let request_deadline = patience.wait;
         if Instant::now() >= request_deadline {
-            return FiniteReply::ended(FiniteEnd::TimedOut);
+            return (FiniteReply::ended(FiniteEnd::TimedOut), false);
         }
         let mut deadline = std::pin::pin!(tokio::time::sleep_until(request_deadline));
         let id = format!(
@@ -1115,7 +1329,7 @@ impl FiniteRequests {
             self.1.clone(),
         );
         let Some(registered) = Registered::new(&self.0, id, slot, relay.clone(), permit) else {
-            return FiniteReply::ended(FiniteEnd::Disconnected);
+            return (FiniteReply::ended(FiniteEnd::Disconnected), false);
         };
         let slot = &registered.slot;
         let subscription_id = SubscriptionId::new(&registered.id);
@@ -1126,6 +1340,9 @@ impl FiniteRequests {
         // so a caller that stops polling does not hold up live frames, and
         // `shutdown()` cannot miss an in-flight send task on any scheduler.
         let (send_tx, mut send_rx) = oneshot::channel();
+        // Before the REQ goes out: the rest of a cut reply can come in before
+        // this task learns that it did.
+        let sending = Instant::now();
         let spawned = self.0.spawn_cleanup(&tokio::runtime::Handle::current(), {
             let relay = relay.clone();
             async move {
@@ -1140,7 +1357,7 @@ impl FiniteRequests {
                 let _ = send_tx.send(sent);
             }
         });
-        let queued = if !spawned {
+        let sent = if !spawned {
             Err(FiniteEnd::Disconnected)
         } else {
             let mut watch_disconnect = self.0.single_connection;
@@ -1170,7 +1387,9 @@ impl FiniteRequests {
         // cancellation and the deadline, so neither waits on a slow admission
         // check or a long page.
         let mut rest = VecDeque::<String>::new();
-        let (end, read_to_end) = match queued {
+        let asked = Instant::now();
+        let mut kept = 0;
+        let (end, read_to_end) = match sent {
             Err(end) => (end, false),
             Ok(()) => loop {
                 if let Some(frame) = rest.front() {
@@ -1183,6 +1402,11 @@ impl FiniteRequests {
                             rest.pop_front();
                             if let Some(end) = end {
                                 break (end, true);
+                            }
+                            if patience.renewal.is_some() && collector.events.len() > kept {
+                                kept = collector.events.len();
+                                *patience = patience.renewed();
+                                deadline.as_mut().reset(patience.wait);
                             }
                             tokio::task::coop::consume_budget().await;
                         }
@@ -1202,14 +1426,54 @@ impl FiniteRequests {
                 }
             },
         };
+        let history = patience.renewal.is_some();
+        let cut = history
+            && !collector.events.is_empty()
+            && matches!(end, FiniteEnd::TimedOut | FiniteEnd::Cancelled);
+        let partial = cut && (end == FiniteEnd::TimedOut || asked.elapsed() >= limits.timeout);
+        let end = if history
+            && end == FiniteEnd::TimedOut
+            && collector.raw_items == 0
+            && self.0.heard_leftovers_since(&slot.relay, sending)
+        {
+            FiniteEnd::Busy
+        } else {
+            end
+        };
+        let id = registered.id.clone();
+        if cut {
+            // Before the request retires, so no frame of its reply, and not
+            // its end, can go by unseen in between.
+            //
+            // Two fifths of a wait (2 of 5 seconds) tell a slow relay from a
+            // quick one cut early, which has little left to send, and a rest
+            // that is over from one still coming in.
+            let quiet = limits.timeout.mul_f64(0.4);
+            self.0
+                .leave_rest(&id, slot, asked.elapsed() >= quiet, quiet);
+        }
         let (req_sent, unread) = registered.retire().await;
+        if cut
+            && rest
+                .iter()
+                .chain(&unread.frames)
+                .any(|frame| head_verb(frame).as_deref() != Some("EVENT"))
+        {
+            // The reply had ended, unread: nothing more of it will come.
+            self.0.end_leftover(&id);
+        }
         if !read_to_end {
             collector.fetched_bytes += unread_event_bytes(rest);
             collector.fetched_bytes += unread_event_bytes(unread.frames);
             collector.fetched_bytes += unread.dropped_event_bytes;
         }
-        collector.reply(end, req_sent)
+        (collector.reply(end, req_sent), partial)
     }
+}
+
+/// `relay`'s URL as the transport connects to it.
+fn transport_url(relay: &Relay) -> &str {
+    <&Url>::from(relay.url()).as_str()
 }
 
 /// Whether a `CLOSED` reason asks for NIP-42 authentication. Some relays put
@@ -1694,6 +1958,7 @@ impl Registry {
                 Some(text)
             }
             Inbound::Owned { event, id } => {
+                self.leftover_frame(connection, &id, event);
                 // Unknown: a request that already ended. Dropped unread.
                 if let Some(slot) = self.slot(&id) {
                     slot.receive(connection, event, text);
@@ -1701,6 +1966,80 @@ impl Registry {
                 None
             }
         }
+    }
+
+    fn pages(&self) -> OrderedMutexGuard<'_, HashMap<String, usize>> {
+        self.pages.lock()
+    }
+
+    fn leftovers(&self) -> OrderedMutexGuard<'_, HashMap<String, Leftover>> {
+        self.leftovers.lock()
+    }
+
+    /// The request `id` was cut while its relay was still sending its reply.
+    fn leave_rest(&self, id: &str, slot: &Slot, waited_for: bool, quiet: Duration) {
+        let Binding::Sent(connection) = slot.lock().binding else {
+            return;
+        };
+        let now = Instant::now();
+        let mut leftovers = self.leftovers();
+        leftovers.retain(|_, leftover| leftover.limit > now);
+        leftovers.insert(
+            id.to_owned(),
+            Leftover {
+                relay: slot.relay.clone(),
+                connection,
+                waited_for,
+                last_frame: now,
+                quiet,
+                limit: now + LEFTOVER_LIMIT,
+            },
+        );
+    }
+
+    /// Nothing more of the reply to `id` will come. It keeps its last frame: a
+    /// request sent meanwhile heard nothing because of it (mdk#5118).
+    fn end_leftover(&self, id: &str) {
+        let ended = self
+            .leftovers()
+            .get_mut(id)
+            .map(|leftover| leftover.waited_for = false);
+        if ended.is_some() {
+            self.leftover_ended.notify_waiters();
+        }
+    }
+
+    /// A frame under a finite request's id: on the connection its reply was cut
+    /// on, an EVENT is one more of the rest, and an EOSE or CLOSED ends it.
+    fn leftover_frame(&self, connection: u64, id: &str, event: bool) {
+        match self.leftovers().get_mut(id) {
+            Some(leftover) if leftover.connection == connection => {
+                leftover.last_frame = Instant::now();
+                if event {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.end_leftover(id);
+    }
+
+    /// When a request to `relay` should look again whether its cut replies are
+    /// over; `None` when none is still coming in.
+    fn draining_until(&self, relay: &str, now: Instant) -> Option<Instant> {
+        self.leftovers()
+            .values()
+            .filter(|leftover| leftover.waited_for && leftover.relay == relay)
+            .map(Leftover::until)
+            .filter(|until| *until > now)
+            .min()
+    }
+
+    fn heard_leftovers_since(&self, relay: &str, since: Instant) -> bool {
+        let now = Instant::now();
+        self.leftovers().values().any(|leftover| {
+            leftover.relay == relay && leftover.last_frame > since && leftover.limit > now
+        })
     }
 
     /// A frame on `connection` that may have been any request's.
@@ -1747,6 +2086,9 @@ impl Registry {
         for slot in slots {
             slot.end_from_wire(connection, FiniteEnd::Disconnected, self.single_connection);
         }
+        self.leftovers()
+            .retain(|_, leftover| leftover.connection != connection);
+        self.leftover_ended.notify_waiters();
     }
 }
 
@@ -2216,6 +2558,145 @@ mod tests {
         })
         .await
         .expect("entire page must buffer inside the reserved queue");
+    }
+
+    /// Only frames on the connection a history reply was cut on are its rest:
+    /// ids are easy to guess, and another relay may send them.
+    #[test]
+    fn a_cut_replys_rest_comes_only_on_its_own_connection() {
+        let registry = requests().0;
+        let slot = register(&registry, "~f1", limits(10, 1 << 20));
+        assert!(registry.sending(RELAY, 2, &req("~f1")));
+        registry.leave_rest("~f1", &slot, true, Duration::from_secs(2));
+        let asked = Instant::now();
+        let draining = || registry.draining_until(RELAY, Instant::now()).is_some();
+
+        registry.received(1, frame("EVENT", "~f1"));
+        registry.received(1, frame("EOSE", "~f1"));
+        assert!(!registry.heard_leftovers_since(RELAY, asked));
+        assert!(draining(), "another connection ended it");
+        registry.received(2, frame("EVENT", "~f1"));
+        assert!(registry.heard_leftovers_since(RELAY, asked));
+        registry.received(2, frame("EOSE", "~f1"));
+        assert!(!draining());
+        assert!(
+            registry.heard_leftovers_since(RELAY, asked),
+            "its end hid it"
+        );
+        assert!(!registry.heard_leftovers_since(RELAY, Instant::now()));
+    }
+
+    /// The rest of a cut reply comes to its end while the next request waits
+    /// behind it: that request ends as busy, and its relay is not blamed. One
+    /// sent after that end finds the relay silent (mdk#5118).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_end_of_a_cut_reply_still_excuses_the_request_behind_it() {
+        let (listener, url) = listen().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            let keys = Keys::generate();
+            let mut cut: Option<String> = None;
+            while let Some(frame) = next_frame(&mut socket).await {
+                let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) else {
+                    continue;
+                };
+                let rest = cut.is_some();
+                let first = cut.get_or_insert_with(|| id.to_owned());
+                let mut frames = vec![serde_json::json!(["EVENT", first, note(&keys, "slow")])];
+                if rest {
+                    frames.push(serde_json::json!(["EOSE", first]));
+                }
+                for frame in frames {
+                    let _ = socket.send(Ws::Text(frame.to_string().into())).await;
+                }
+                if rest {
+                    break;
+                }
+            }
+            // Silent from here on.
+            while next_frame(&mut socket).await.is_some() {}
+        });
+        let (finite, client) = client_on(None, &url).await;
+        let relay = client.relay(&url).await.unwrap().unwrap();
+        let wait = Duration::from_millis(1_500);
+        let history = FiniteLimits {
+            timeout: wait,
+            ..limits(10, 1 << 20)
+        };
+        let cancel = CancellationToken::new();
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            let notes = vec![Filter::new().kind(Kind::TextNote)];
+            let outcome = finite
+                .fetch_history(&relay, notes, history, wait, &cancel)
+                .await;
+            ends.push((outcome.reply.end, outcome.partial));
+        }
+        client.shutdown().await;
+        server.abort();
+        assert_eq!(
+            ends,
+            [
+                (FiniteEnd::TimedOut, true),
+                (FiniteEnd::Busy, false),
+                (FiniteEnd::TimedOut, false),
+            ]
+        );
+    }
+
+    /// A request that waits behind a cut reply whose rest keeps coming ends with
+    /// the client's shutdown, not when its own wait is over (mdk#5118).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_ends_a_request_waiting_behind_a_cut_reply() {
+        let (listener, url) = listen().await;
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            let keys = Keys::generate();
+            let id = loop {
+                let frame = next_frame(&mut socket).await.unwrap();
+                if frame[0] == "REQ" {
+                    break frame[1].clone();
+                }
+            };
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                let event = serde_json::json!(["EVENT", id, note(&keys, "slow")]);
+                if socket
+                    .send(Ws::Text(event.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let (finite, client) = client_on(None, &url).await;
+        let relay = client.relay(&url).await.unwrap().unwrap();
+        let wait = Duration::from_millis(1_500);
+        let history = FiniteLimits {
+            timeout: wait,
+            ..limits(1_000, 1 << 20)
+        };
+        let cancel = CancellationToken::new();
+        let notes = || vec![Filter::new().kind(Kind::TextNote)];
+        let cut = finite
+            .fetch_history(&relay, notes(), history, wait, &cancel)
+            .await;
+        assert_eq!(
+            (cut.reply.end, cut.partial),
+            (FiniteEnd::TimedOut, true),
+            "the relay's reply is cut"
+        );
+
+        let mut waiting =
+            std::pin::pin!(finite.fetch_history(&relay, notes(), history, wait, &cancel));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        finite.begin_shutdown();
+        let ended = waiting.await.reply.end;
+        client.shutdown().await;
+        server.abort();
+        assert_eq!(ended, FiniteEnd::Disconnected);
     }
 
     /// A request takes frames only from the connection its REQ went out on,
@@ -2800,10 +3281,11 @@ mod tests {
             let (finite, client) = client_on(Some(Keys::generate()), &url).await;
             let relay = client.relay(&url).await.unwrap().unwrap();
             let outcome = finite
-                .fetch_outcome(
+                .fetch_history(
                     &relay,
                     vec![Filter::new().kind(Kind::TextNote)],
                     limits(max_items, 1 << 20),
+                    Duration::ZERO,
                     &CancellationToken::new(),
                 )
                 .await;
@@ -2932,10 +3414,11 @@ mod tests {
         let (finite, client) = client_on(Some(keys.clone()), &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
         let outcome = finite
-            .fetch_outcome(
+            .fetch_history(
                 &sdk_relay,
                 vec![filter.clone()],
                 limits(10, 1 << 20),
+                Duration::ZERO,
                 &cancel,
             )
             .await;
@@ -3065,6 +3548,91 @@ mod tests {
                 Ok(AdmitStatus::Success)
             })
         }
+    }
+
+    /// Holds every event until it is released.
+    #[derive(Debug, Default)]
+    struct GateEach {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl AdmitPolicy for GateEach {
+        fn admit_event<'a>(
+            &'a self,
+            _: &'a RelayUrl,
+            _: &'a SubscriptionId,
+            _: &'a Event,
+        ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, nostr_sdk::error::Error>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(AdmitStatus::Success)
+            })
+        }
+    }
+
+    /// A history request that waited for this client's own requests still
+    /// gives its relay a whole wait (mdk#5118).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_history_request_does_not_charge_its_relay_for_the_queue() {
+        let relay = LocalRelay::builder().build();
+        relay.run().await.unwrap();
+        let url = relay.url().await;
+        let event = note(&Keys::generate(), "queued");
+        relay.add_event(event.clone()).await.unwrap();
+
+        let gate = GateEach::default();
+        let (entered, release) = (gate.entered.clone(), gate.release.clone());
+        // Room for one request at a time.
+        let budget = Arc::new(QueueBudget::new(MAX_FRAME_BYTES + 2_048));
+        let builder = crate::network_proxy::nostr_builder(Ok(None)).admit_policy(gate);
+        let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
+        let client = client_with(builder, &finite, &url).await;
+        let sdk_relay = client.relay(&url).await.unwrap().unwrap();
+        let cancel = CancellationToken::new();
+        let all = limits(10, 1_500);
+        let first = spawn_notes(&finite, &sdk_relay, all, &cancel);
+        entered.notified().await;
+
+        let wait = Duration::from_millis(1_500);
+        let history = FiniteLimits {
+            timeout: wait,
+            ..all
+        };
+        let second = tokio::spawn({
+            let (finite, sdk_relay, cancel) = (finite.clone(), sdk_relay.clone(), cancel.clone());
+            async move {
+                let notes = vec![Filter::new().kind(Kind::TextNote)];
+                finite
+                    .fetch_history(&sdk_relay, notes, history, wait, &cancel)
+                    .await
+            }
+        });
+        while budget.state.lock().waiters.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        // Two thirds of a wait: a request that gets no place in that time.
+        let most_of_a_wait = async || {
+            let short = FiniteLimits {
+                timeout: wait * 2 / 3,
+                ..all
+            };
+            let reply = spawn_notes(&finite, &sdk_relay, short, &cancel).await;
+            assert_eq!(reply.unwrap().end, FiniteEnd::Busy);
+        };
+
+        most_of_a_wait().await;
+        release.notify_one();
+        assert_eq!(first.await.unwrap().end, FiniteEnd::Eose);
+        entered.notified().await;
+        most_of_a_wait().await;
+        release.notify_one();
+        let outcome = second.await.unwrap();
+        assert_eq!(outcome.reply.end, FiniteEnd::Eose);
+        assert_eq!(outcome.reply.events, [event]);
+        assert!(outcome.queued >= wait / 2);
     }
 
     /// Global queued-byte admission bounds concurrent reservations in FIFO

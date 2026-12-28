@@ -443,6 +443,8 @@ pub(super) fn begin(
             best_effort: false,
             caps,
             ranges,
+            width: None,
+            observed_cap: None,
             covered_ranges,
             local,
             mark,
@@ -467,7 +469,9 @@ fn classify_route_pacing(
         | Outcome::Unanswered
         | Outcome::LocalFailure
         | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
-        Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress => {
+        // The connection was slow, not the group.
+        Outcome::NoProgress if report.partial => RecoveryRoutePacingUpdate::Unchanged,
+        Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress | Outcome::Narrowed => {
             let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes && !complete;
             if !moved {
                 RecoveryRoutePacingUpdate::Slow
@@ -496,11 +500,14 @@ pub(super) fn settle(
     // A re-check's ranges are not debt: a finished pass is an answer.
     let outcome = classify(
         report.end,
-        report.answers > 0,
+        report.answered(),
         report.rate_limited,
         report.newly_covered_seconds,
         report.stop,
         true,
+        // A re-check keeps no width. What came is held by the next one, which
+        // asks for that much less.
+        false,
     );
     let complete = facts.end == CompareEnd::Finished && report.stop.is_none();
     let moved = complete || facts.checked_through.is_some();

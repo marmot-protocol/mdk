@@ -49,6 +49,10 @@ struct ModelRelay {
     /// Every fetch by id reads `read_until_cut` bytes and waits to be
     /// interrupted before it answers.
     hold_fetches: bool,
+    /// Its fetches by id run out of time after this many events.
+    partial_after: Option<usize>,
+    /// What each request takes.
+    latency: Duration,
     fetch_waiting: tokio::sync::Notify,
     read_until_cut: u64,
     /// What [`CompareRelay::interrupt`] answers.
@@ -92,6 +96,13 @@ impl ModelRelay {
         matching.sort_by_key(|event| std::cmp::Reverse((event.created_at, event.id)));
         matching
     }
+
+    /// Needs paused time.
+    async fn take_its_time(&self) {
+        if !self.latency.is_zero() {
+            tokio::time::advance(self.latency).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -110,6 +121,7 @@ impl CompareRelay for ModelRelay {
         local: &[LocalItem],
         limit: usize,
     ) -> CompareReply {
+        self.take_its_time().await;
         self.comparisons.lock().unwrap().push((window, limit));
         if let Some(reason) = self.arrive() {
             return CompareReply::Closed(reason);
@@ -134,6 +146,7 @@ impl CompareRelay for ModelRelay {
     }
 
     async fn fetch_ids(&self, _route: SweepRoute, window: SweepRange, ids: &[EventId]) -> IdsReply {
+        self.take_its_time().await;
         self.fetch_chunks.lock().unwrap().push(ids.to_vec());
         if let Some(reason) = self.arrive() {
             return IdsReply::Closed(reason);
@@ -149,13 +162,19 @@ impl CompareRelay for ModelRelay {
                 .fetch_add(self.read_until_cut, Ordering::SeqCst);
         }
         let asked = ids.iter().collect::<HashSet<_>>();
-        IdsReply::Answered(
-            self.in_window(window)
-                .into_iter()
-                .filter(|event| asked.contains(&event.id) && !self.withheld.contains(&event.id))
-                .cloned()
-                .collect(),
-        )
+        let mut found = self
+            .in_window(window)
+            .into_iter()
+            .filter(|event| asked.contains(&event.id) && !self.withheld.contains(&event.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        match self.partial_after {
+            Some(after) if found.len() > after => {
+                found.truncate(after);
+                IdsReply::Partial(found)
+            }
+            _ => IdsReply::Answered(found),
+        }
     }
 
     fn take_fetched_bytes(&self) -> u64 {
@@ -739,6 +758,105 @@ async fn a_cut_fetch_reports_what_it_read() {
         );
         assert_eq!(started.elapsed(), Duration::from_secs(2));
     }
+}
+
+/// A fetch that ran out of time hands over what came, uncertified, and the
+/// next comparison spans less, by the share of the ids that arrived
+/// (mdk#5118). One the call cut does the same, and the call still ends as what
+/// cut it says.
+#[tokio::test(start_paused = true)]
+async fn a_partial_fetch_is_kept_uncertified_and_narrows() {
+    for (end, answers) in [
+        (CompareEnd::PartialReply, 2),
+        (CompareEnd::DeadlineReached, 1),
+        (CompareEnd::Cancelled, 1),
+    ] {
+        let cut = end != CompareEnd::PartialReply;
+        let events = EventFactory::new().spread(GROUP, day(), 20);
+        let relay = ModelRelay {
+            hold_fetches: cut,
+            interruptible: true,
+            partial_after: Some(5),
+            ..ModelRelay::holding(events)
+        };
+        let mut sink = RecordingSink::default();
+        let at = Instant::now() + Duration::from_secs(10);
+        let cancel = CancellationToken::new();
+        let (report, ()) = tokio::join!(
+            run_comparison(
+                CompareRequest {
+                    deadline: (end != CompareEnd::Cancelled).then_some(at),
+                    ..request(day(), policy(2_048))
+                },
+                &relay,
+                &mut sink,
+                &cancel,
+            ),
+            async {
+                if end == CompareEnd::Cancelled {
+                    tokio::time::sleep_until(at).await;
+                    cancel.cancel();
+                }
+            }
+        );
+        assert_eq!(report.end, end);
+        assert_eq!(
+            (report.stats.answers, report.stats.partial_replies),
+            (answers, 1),
+            "{end:?}"
+        );
+        assert!(report.certified.is_empty());
+        assert_eq!((sink.batches.len(), sink.event_count()), (1, 5));
+        assert!(!sink.batches[0].certified);
+        assert_eq!(report.next_width, DAY / 8, "half of the quarter that came");
+
+        // The next comparison starts at that width.
+        let next = ModelRelay::holding(relay.events.clone());
+        run_comparison(
+            CompareRequest {
+                policy: ComparePolicy {
+                    first_width: report.next_width,
+                    ..policy(2_048)
+                },
+                ..request(day(), policy(2_048))
+            },
+            &next,
+            &mut sink,
+            &CancellationToken::new(),
+        )
+        .await;
+        let first = next.comparisons.lock().unwrap()[0].0;
+        assert_eq!(first.until - first.since + 1, DAY / 8);
+    }
+}
+
+/// Whole chunks that came before the deadline cut the next one narrow the next
+/// comparison as a partial one does, or it would end the same way.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_between_chunks_narrows_the_next_comparison() {
+    let relay = ModelRelay {
+        latency: Duration::from_secs(4),
+        ..ModelRelay::holding(EventFactory::new().spread(GROUP, day(), 1_500))
+    };
+    let mut sink = RecordingSink::default();
+    let report = run_comparison(
+        CompareRequest {
+            deadline: Some(Instant::now() + Duration::from_millis(12_500)),
+            policy: ComparePolicy {
+                ids_per_request: 100,
+                ..policy(2_048)
+            },
+            ..request(day(), policy(2_048))
+        },
+        &relay,
+        &mut sink,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.end, CompareEnd::DeadlineReached);
+    assert!(report.certified.is_empty());
+    assert_eq!(sink.event_count(), 200);
+    assert_eq!(report.next_width, DAY * 200 / 1_500 / 2);
 }
 
 #[tokio::test(start_paused = true)]

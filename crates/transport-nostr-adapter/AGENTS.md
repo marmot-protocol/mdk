@@ -38,7 +38,7 @@ for reconnect/backoff and relay status mechanics.
 | `src/tls.rs` | Optional `sdk`-gated explicit `rustls` + `ring` + `libcrux-ml-kem` provider and `ClientConfig` builders offering `X25519MLKEM768` (`0x11EC`, RFC 10024) first with 1-RTT `X25519` fallback. |
 | `tests/adapter/inbound_routing.rs` | Public behavior tests for group delivery, welcome delivery, group sync, and publish. |
 | `tests/adapter/publish_accounting.rs` | Direct-adapter publish admission, classification, and cancellation tests, with or without `sdk`. |
-| `tests/adapter/time_sliced_sweep.rs` | `sdk`-gated sweep over the wire through `limit_relay.rs`: 500 clamp including raw500/validated499 with1,200valid events (#2885), NIP-77 saturated second, an inconclusive second (a listed id withheld, a malformed NEG-MSG, or repeated id-fetch events that cut a one-id reply; retried and never saturated), resume, rate-limited CLOSED, NIP-67 hints (the proxy's wok mode): `more` splits, `finish` changes nothing, `auth` leaves the slice owed, and a slice retried after authentication proves nothing (a scripted auth-gated relay with an unpublished cap); replies cut mid-stream (the proxy's stall) report every byte read, a comparison's fetch included. |
+| `tests/adapter/time_sliced_sweep.rs` | `sdk`-gated sweep over the wire through `limit_relay.rs`: 500 clamp including raw500/validated499 with1,200valid events (#2885), NIP-77 saturated second, an inconclusive second (a listed id withheld, a malformed NEG-MSG, or repeated id-fetch events that cut a one-id reply; retried and never saturated), resume, rate-limited CLOSED, NIP-67 hints (the proxy's wok mode): `more` splits, `finish` changes nothing, `auth` leaves the slice owed, and a slice retried after authentication proves nothing (a scripted auth-gated relay with an unpublished cap); replies cut mid-stream (the proxy's stall) report every byte read, a comparison's fetch included; a slow link (`LimitRelay::throttle`, mdk#5118): slices, group batches and fetches by id that finish past one wait or narrow until they do, a silent relay, and one that trickles forever. |
 | `tests/adapter/relay_limit_subscriptions.rs` | `sdk`-gated subscription behavior against `tests/support/limit_relay.rs`, a proxy enforcing strfry 1.1.3's per-connection limits (REQ and NEG caps, filter shape, 500 limit clamp). |
 
 ## Invariants
@@ -249,7 +249,7 @@ for reconnect/backoff and relay status mechanics.
   comparison and ids REQ an explicit `limit`, and a comparison that fills it proves nothing. `SdkSweepRelay` dials nothing: its endpoint must already be in the client's pool.
 - Never drop a request its relay can end itself (mdk#2719). Both drivers run each request through `ask_until_cut`: on
   its deadline or cancellation it calls the relay's `interrupt`, and when that returns `true` awaits the request for
-  up to `INTERRUPT_GRACE` before dropping it, and never uses its reply. `SdkSweepRelay` cancels its finite request
+  up to `INTERRUPT_GRACE` before dropping it, and keeps its events only when it is partial (below). `SdkSweepRelay` cancels its finite request
   through its cancellation token (dropping the request would discard its reply), so the partial reply still meters
   every event byte it was sent, and once interrupted it starts no further request, a second's next id chunk
   included. Its NIP-77 exchanges carry ids, not events, and are dropped.
@@ -262,6 +262,17 @@ for reconnect/backoff and relay status mechanics.
   direct bounded uncertified fetch at the narrowing cap) so bursty windows never binary-search thrash, while never
   certifying any window whose missing ids were not all fetched.
   A relay without NIP-77 or a refused comparison proves nothing and ends the call; never read it as an empty set.
+- A history reply that ran out of time after delivering events is partial, not a relay failure (mdk#5118):
+  `SliceReply::Partial`, `SecondReply::Partial`, `IdsReply::Partial`. Admit its events (`SweepSink::admit_partial`, or
+  uncertified for a comparison), never certify anything from it, keep the cursor's `next_since`, ask for less next time
+  (`narrowed_width`; `CompareReport::next_width`) and end the call `PartialReply`, which is "answered, no progress"
+  (the recovery runner counts no strike while the next request asks for less). A page filled slowly is partial too.
+  Only a relay that delivered nothing reads as `TimedOut`, and its wait starts after the request's own wait for the
+  queue budget (`Patience::after_queue`). A request its caller cut counts as partial only after a
+  whole wait, or for the fetches by id already complete within it, so a preempted quick relay is not narrowed. Its
+  events are kept and the next request narrows alike, but the call ends as what cut it says (`DeadlineReached`,
+  `Cancelled`) and it is no answer: the caller's own cut must not count against the relay. Do not widen after an answer with events that took
+  `SweepPolicy::slow_answer`: twice as many would be cut.
 - Never start a NIP-77 exchange on a relay that is not connected, and end one with the connection it began on
   (mdk#4966). nostr-sdk queues the NEG-OPEN for the next connection and does not watch the socket before the first
   reply, so either would read as `TimedOut`. A caller waits out an open handshake first
@@ -294,7 +305,17 @@ for reconnect/backoff and relay status mechanics.
   default, FIFO reservation per unshared request, or one shared group budget plus one private 5 MiB frame per active
   relay under `FiniteRequests::sharing` so peer relays in a directory fan-out never multiply the shared budget; an
   individual oversized request clamps to global capacity so it runs exclusively without deadlocking). One total
-  deadline covers admission and wire execution: expiry during local admission ends `FiniteEnd::Busy` (never a relay
+  deadline covers admission and wire execution, except in `fetch_history` (sweeps and comparisons): there the timeout
+  bounds each wait, every event kept restarts it, and `SdkSweepRelay` ends the whole request at half as long again,
+  both counted from admission.
+  A CLOSE does not take back what a relay already queued, so the rest of a cut history reply (`Leftover`) can hold up
+  the next answer on a slow connection: the next history request, a saturated second's NIP-77 exchange included, first
+  waits for that rest, up to one timeout, and ends `Busy` when it is still coming in. Silence while a rest came in is
+  `Busy` too. A rest exists only for a reply that had delivered an event, so a relay that always answers too late is
+  still timed out. After a partial slice reply, slice REQs to that relay ask for at most what it delivered
+  (`FiniteRequests::page`). A page filled to such a limit never counts as proof: filled slowly it is partial and the
+  next asks for twice as many, filled quickly the whole page is asked for at once. A one-second slice always asks for
+  the whole page, since it cannot split. In every case expiry during local admission ends `FiniteEnd::Busy` (never a relay
   timeout), which callers map to local backpressure (`SweepEnd::LocalBusy` / `CompareEnd::LocalBusy` /
   `DirectoryInspectionError::LocalBusy` / plain-lookup error) rather than blaming a healthy relay as `Unreachable` or
   reading records as absent. The collector applies the builder's relay limits (frame, event size, tags; a frame

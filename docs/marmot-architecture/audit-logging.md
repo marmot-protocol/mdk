@@ -1384,7 +1384,7 @@ One debt or re-check quantum on one (route, relay) unit, written in its settle t
 | `ranges` | Owed ranges the begin turn planned. |
 | `owed_secs` | Seconds those ranges hold: what the unit owed after its live tail as the quantum began (for a re-check, what it still checks). |
 | `owed_since_secs` / `owed_until_secs` | The first and last planned second: the debt window. |
-| `outcome` | The runner's settlement: `advanced`, `nothing_owed`, `no_progress`, `unreachable`, `rate_limited`, `refused`, `unanswered` (preempted), `local_failure`. |
+| `outcome` | The runner's settlement: `advanced`, `nothing_owed`, `no_progress` (nothing newly covered; no strike when the next request asks for less, which the row does not say), `unreachable`, `rate_limited`, `refused`, `unanswered` (preempted), `local_failure`. |
 | `end` | How the last relay call ended: `finished`, `deadline`, `cancelled`, `budget_spent`, `withheld`, `saturated_second`, `saturated_window`, `inconclusive_second`, `rate_limited`, `refused`, `unsupported`, `timed_out`, `disconnected`, `sink_failed`, `store_failed`. |
 | `duration_ms` | From the end of the begin turn to the end of the fetch, before settlement. |
 | `requests` / `answers` | Requests sent and answers the relay gave. |

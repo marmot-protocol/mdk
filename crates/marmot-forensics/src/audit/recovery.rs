@@ -337,7 +337,8 @@ pub enum RecoveryRunnerPurpose {
     Debt,
 }
 
-/// One quantum's outcome: `storage_sqlite::RecoveryUnitOutcome`, one to one.
+/// One quantum's outcome: `storage_sqlite::RecoveryUnitOutcome`, one to one
+/// except its `Narrowed`, which [`Self::NoProgress`] includes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryRunnerOutcome {
@@ -345,7 +346,9 @@ pub enum RecoveryRunnerOutcome {
     Advanced,
     /// The planned ranges were already covered.
     NothingOwed,
-    /// The relay answered and nothing was newly covered.
+    /// The relay answered and nothing was newly covered. The row does not say
+    /// whether the next request asks for less, which is no strike against the
+    /// unit.
     NoProgress,
     /// The relay could not be reached or timed out.
     Unreachable,
@@ -387,7 +390,8 @@ pub enum RecoveryRunnerFetchEnd {
     Refused,
     /// The relay does not speak NIP-77.
     Unsupported,
-    /// The relay did not answer before the request's deadline.
+    /// The relay did not answer before the request's deadline, or was still
+    /// sending or filled its page slowly: `answers` then counts the reply.
     TimedOut,
     /// The relay's connection dropped or never came up.
     Disconnected,

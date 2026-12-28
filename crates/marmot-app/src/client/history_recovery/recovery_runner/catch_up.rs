@@ -614,21 +614,28 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             if used_sub_bound
                                 && matches!(
                                     summary.outcome,
-                                    RecoveryUnitOutcome::Unanswered | RecoveryUnitOutcome::Advanced
+                                    RecoveryUnitOutcome::Unanswered
+                                        | RecoveryUnitOutcome::Advanced
+                                        | RecoveryUnitOutcome::Narrowed
                                 )
                                 && Instant::now() >= fetch_bound.deadline
                                 && Instant::now() < catch_up_bound.deadline
                             {
                                 // Cut by our sibling-fairness sub-deadline
                                 // (`SweepEnd::Cancelled` settles as
-                                // `Unanswered`, or `Advanced` if partial
-                                // slices landed first): keep it on the
-                                // frontier and retry with the remaining budget
-                                // after untried siblings run.
+                                // `Unanswered`, with a partial reply's events
+                                // staged, or `Advanced` if slices landed
+                                // first): keep it on the frontier and retry
+                                // with the remaining budget after untried
+                                // siblings run.
                                 cut_units.insert(key);
                                 admission_stalled = false;
-                            } else if summary.outcome == RecoveryUnitOutcome::Advanced {
-                                // Newly staged events may unblock admission.
+                            } else if matches!(
+                                summary.outcome,
+                                RecoveryUnitOutcome::Advanced | RecoveryUnitOutcome::Narrowed
+                            ) {
+                                // Newly staged events may unblock admission,
+                                // and a narrower request may be proven.
                                 admission_stalled = false;
                             } else {
                                 // Try each non-advancing unit at most once per

@@ -55,6 +55,13 @@ pub(super) struct ComparePlan {
     pub(super) caps: RelayCaps,
     /// Disjoint merged comparison windows, oldest first.
     pub(super) ranges: Vec<SweepRange>,
+    /// The seconds its first comparison may span: the unit's slice width once
+    /// that is below a sweep's first one, else as wide as the range. A partial
+    /// reply narrowed it to what the connection carries, or a dense route's
+    /// full pages did.
+    pub(super) width: Option<u64>,
+    /// The unit's observed cap, which a comparison leaves as it is.
+    pub(super) observed_cap: Option<u32>,
     /// Sorted, disjoint ranges that were already covered when planned (empty
     /// for debt/inbox comparisons). Events staged inside these count as late
     /// findings without splitting contiguous `covered ∪ retired` comparisons
@@ -216,6 +223,7 @@ fn verdict(end: CompareEnd, first_unproven: u64, sweeps_otherwise: bool) -> Swee
         CompareEnd::SaturatedWindow { second } => SweepEnd::SaturatedSecond { second },
         CompareEnd::RateLimited => SweepEnd::RateLimited,
         CompareEnd::Unreachable(kind) => SweepEnd::Unreachable(kind),
+        CompareEnd::PartialReply => SweepEnd::PartialReply,
         CompareEnd::LocalBusy => SweepEnd::LocalBusy,
         CompareEnd::SinkFailed => SweepEnd::SinkFailed,
     }
@@ -246,7 +254,7 @@ impl CompareRelay for Counted<'_> {
 
     async fn fetch_ids(&self, route: SweepRoute, window: SweepRange, ids: &[EventId]) -> IdsReply {
         let reply = self.relay.fetch_ids(route, window, ids).await;
-        if let IdsReply::Answered(events) = &reply {
+        if let IdsReply::Answered(events) | IdsReply::Partial(events) = &reply {
             self.events
                 .fetch_add(events.len() as u64, Ordering::Relaxed);
         }
@@ -437,6 +445,7 @@ pub(super) async fn run<H: RunnerHost>(
         end: SweepEnd::Finished,
         requests: 0,
         answers: 0,
+        partial: false,
         rate_limited: false,
         unstaged_bytes: 0,
         fetched_bytes: 0,
@@ -445,8 +454,10 @@ pub(super) async fn run<H: RunnerHost>(
         proved_events: 0,
         events_fetched: 0,
         events_staged: 0,
-        delta: 0,
-        observed_cap: None,
+        asked: plan.width.unwrap_or(u64::MAX),
+        // Zero leaves the unit's slicing as it is.
+        delta: plan.width.unwrap_or(0),
+        observed_cap: plan.observed_cap,
         stop: None,
     };
     let mut facts = CompareFacts {
@@ -486,12 +497,17 @@ pub(super) async fn run<H: RunnerHost>(
         unstaged_bytes: 0,
         stop: None,
     };
+    let mut width = plan.width;
     for &range in &plan.ranges {
         if events_left == 0 || bytes_left == 0 {
             facts.end = CompareEnd::BudgetSpent;
             report.end = verdict(facts.end, range.since, sweeps_otherwise);
             break;
         }
+        report.asked = plan
+            .width
+            .unwrap_or(u64::MAX)
+            .min(range.until - range.since + 1);
         let bytes_before = sink.staged_bytes.saturating_add(sink.unstaged_bytes);
         let compared = run_comparison(
             CompareRequest {
@@ -502,6 +518,7 @@ pub(super) async fn run<H: RunnerHost>(
                 policy: ComparePolicy {
                     max_events: events_left,
                     max_bytes: bytes_left,
+                    first_width: width.unwrap_or(limits.first_width),
                     ..limits
                 },
             },
@@ -512,6 +529,7 @@ pub(super) async fn run<H: RunnerHost>(
         .await;
         report.requests = report.requests.saturating_add(compared.stats.requests);
         report.answers = report.answers.saturating_add(compared.stats.answers);
+        report.partial = compared.stats.partial_replies > 0;
         report.rate_limited = compared.rate_limited;
         sink.unstaged_bytes = sink
             .unstaged_bytes
@@ -536,12 +554,27 @@ pub(super) async fn run<H: RunnerHost>(
             .certified
             .last()
             .map_or(range.since, |window| window.until.saturating_add(1));
+        // A partial reply narrows the next request, after a restart too, and so
+        // does running out of time before anything was certified; a
+        // narrowed unit widens again as its comparisons do. Only a width below a
+        // sweep's first one is used (`ComparePlan::width`), so a long range
+        // narrows at least that far.
+        let cut = compared.end == CompareEnd::DeadlineReached && compared.certified.is_empty();
+        if report.partial
+            || cut && compared.next_width < width.unwrap_or(range.until - range.since + 1)
+        {
+            let narrow = policy.sweep.initial_delta.saturating_sub(1).max(1);
+            width = Some(compared.next_width.min(narrow));
+        } else if let Some(width) = &mut width {
+            *width = compared.next_width.max(*width);
+        }
         facts.end = compared.end;
         report.end = verdict(compared.end, first_unproven, sweeps_otherwise);
         if compared.end != CompareEnd::Finished {
             break;
         }
     }
+    report.delta = width.map_or(0, |width| width.min(policy.sweep.max_delta));
     report.newly_covered_seconds = sink.newly_covered_seconds;
     report.events_fetched = relay.events.into_inner();
     report.events_staged = sink.staged_events;

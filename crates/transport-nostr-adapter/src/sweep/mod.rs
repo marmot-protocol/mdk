@@ -9,7 +9,14 @@
 //!   [`SweepCursorStore`]. Nothing is held across slices, and a later call
 //!   resumes at the stored cursor, so no completed slice is fetched twice.
 //! - A full reply halves Δ and asks again; a nearly empty one doubles Δ for
-//!   the next slice.
+//!   the next slice, unless its events were slow to come
+//!   ([`SweepPolicy::slow_answer`]).
+//! - A reply that ran out of time while its events were still arriving covers
+//!   nothing. What came goes to [`SweepSink::admit_partial`], Δ narrows to
+//!   about half of what the connection carried ([`narrowed_width`]) and the call ends
+//!   ([`SweepEnd::PartialReply`]), so the next one asks for less (mdk#5118).
+//!   The same when the end of the call cut it after a whole wait, but the call
+//!   ends as that says.
 //! - A full one-second slice cannot be paged: both strfry and wok order events
 //!   of one second by local insertion, not id. That second goes to
 //!   [`SweepRelay::fetch_second`] (NIP-77 ids, then an ids fetch).
@@ -262,12 +269,17 @@ pub enum SliceReply {
         /// or a reply past the requested limit. It splits the slice.
         more: bool,
     },
+    /// The request ran out of time while the relay was still sending, or its
+    /// page filled slowly, so a wider one would: the valid events that came,
+    /// at least one. It proves nothing.
+    Partial(Vec<Event>),
     /// The relay sent `CLOSED` before EOSE.
     Closed(ClosedReason),
     /// The relay never answered.
     Unreachable(UnreachableKind),
-    /// Local finite-request queue capacity stayed full before any REQ went out;
-    /// the relay was never asked.
+    /// Not the relay's silence: local finite-request queue capacity stayed full
+    /// before a REQ could go out, or the rest of a history reply cut earlier
+    /// kept coming in, before the request or ahead of its answer.
     Busy,
 }
 
@@ -288,10 +300,15 @@ pub enum SecondReply {
     /// malformed message, or a one-id fetch was cut (duplicate frames count
     /// against the reply budget). A later attempt may prove it.
     Inconclusive,
+    /// A fetch of its ids ran out of time while the relay was still sending, or
+    /// the call cut it with others already complete: the second's events that
+    /// came, at least one.
+    Partial(Vec<Event>),
     Closed(ClosedReason),
     Unreachable(UnreachableKind),
-    /// Local finite-request queue capacity stayed full before any REQ went out;
-    /// the relay was never asked.
+    /// Not the relay's silence: local finite-request queue capacity stayed full
+    /// before a REQ could go out, or the rest of a history reply cut earlier
+    /// kept coming in, before the request or ahead of its answer.
     Busy,
 }
 
@@ -429,6 +446,45 @@ pub trait SweepSink: Send {
         slice: CoveredSlice,
         events: Vec<Event>,
     ) -> Result<(), SweepSinkError>;
+
+    /// The events, oldest first, of a reply that ran out of time in `range`, or
+    /// that the end of the call cut after a whole wait.
+    /// They prove nothing about it: the range stays owed and is asked for
+    /// again. The default drops them.
+    async fn admit_partial(
+        &mut self,
+        _range: SweepRange,
+        _events: Vec<Event>,
+    ) -> Result<(), SweepSinkError> {
+        Ok(())
+    }
+}
+
+/// The most one partial reply narrows a request, so a single early cut cannot
+/// shrink it to one second.
+const MAX_NARROWING: u64 = 32;
+
+/// How many seconds to ask for after a request for `range` ran out of time
+/// having delivered `events`: those the older half of them span, so about half
+/// of what one wait carries where events come as densely as there. The next
+/// request starts at that end, and a few scattered events after a burst do not
+/// hide it. At most half of `range`, at least 1/32 and never under one second.
+pub fn narrowed_width(range: SweepRange, events: &[Event]) -> u64 {
+    let width = range.until.saturating_sub(range.since).saturating_add(1);
+    let mut times: Vec<u64> = events
+        .iter()
+        .map(|event| event.created_at.as_secs())
+        .collect();
+    times.sort_unstable();
+    let older_half = times
+        .get(times.len() / 2)
+        .map_or(width, |median| median - times[0]);
+    narrowed(width, older_half)
+}
+
+/// `carried` seconds, as the next width after a request `width` wide.
+pub(crate) fn narrowed(width: u64, carried: u64) -> u64 {
+    carried.clamp(width / MAX_NARROWING, width / 2).max(1)
 }
 
 /// Tunables. The defaults suit strfry and wok as deployed.
@@ -439,6 +495,10 @@ pub struct SweepPolicy {
     pub max_delta: u64,
     /// A reply under `cap / grow_below` events doubles Δ.
     pub grow_below: u32,
+    /// An answer with events that took this long doubles nothing: twice as
+    /// many would take about one whole wait for the relay (mdk#5118). Half the
+    /// request timeout.
+    pub slow_answer: Duration,
     /// `limit` to request from a relay that publishes no cap.
     pub unknown_cap_limit: u32,
     /// Least time between two REQs. wok's marmot preset allows 50 REQ/s per
@@ -460,6 +520,7 @@ impl Default for SweepPolicy {
             initial_delta: 24 * 60 * 60,
             max_delta: 32 * 24 * 60 * 60,
             grow_below: 4,
+            slow_answer: Duration::from_millis(2_500),
             unknown_cap_limit: 500,
             min_request_interval: Duration::from_millis(100),
             rate_limit_backoff: Duration::from_secs(1),
@@ -502,8 +563,15 @@ pub enum SweepEnd {
     RateLimited,
     Refused(ClosedReason),
     Unreachable(UnreachableKind),
-    /// Local finite-request queue capacity stayed full before a REQ could be
-    /// admitted; neither the relay's nor the route's fault.
+    /// A reply ran out of its own time while its events were still arriving.
+    /// The cursor's width is narrower for the next call, unless it is one
+    /// second. One the call cut keeps its events and narrows alike, and ends
+    /// as [`Self::DeadlineReached`] or [`Self::Cancelled`].
+    PartialReply,
+    /// Local finite-request queue capacity stayed full before a REQ could go
+    /// out, or the rest of a history reply cut earlier kept coming in, before
+    /// the request or ahead of its answer; neither the relay's nor the route's
+    /// fault.
     LocalBusy,
     SinkFailed,
     StoreFailed,
@@ -520,6 +588,7 @@ impl SweepEnd {
             Self::RateLimited => "rate_limited",
             Self::Refused(_) => "refused",
             Self::Unreachable(_) => "unreachable",
+            Self::PartialReply => "partial_reply",
             Self::LocalBusy => "local_busy",
             Self::SinkFailed => "sink_failed",
             Self::StoreFailed => "store_failed",
@@ -561,8 +630,12 @@ pub struct SweepStats {
     pub rate_limited_waits: u32,
     pub blocked_waits: u32,
     pub saturated_seconds: u32,
-    /// Answers the relay gave (slice replies and saturated-second replies).
+    /// Answers the relay gave (slice replies and saturated-second replies). A
+    /// request the call itself cut is not one.
     pub answers: u32,
+    /// Replies cut while their events were still arriving, by their own time or
+    /// by the end of the call: at most one, the call's last.
+    pub partial_replies: u32,
     pub events: u64,
 }
 
@@ -590,6 +663,7 @@ impl SweepReport {
             SweepEnd::LocalBusy => SweepOutcomeKind::Unanswered,
             SweepEnd::DeadlineReached if self.stats.answers == 0 => SweepOutcomeKind::Unanswered,
             SweepEnd::DeadlineReached
+            | SweepEnd::PartialReply
             | SweepEnd::SaturatedSecond { .. }
             | SweepEnd::InconclusiveSecond { .. } => SweepOutcomeKind::AnsweredNoProgress,
         }
@@ -604,26 +678,49 @@ pub(crate) enum Interrupt {
     Refused(ClosedReason),
 }
 
+/// A request that never answered: the call cut it, or never sent it.
+pub(crate) struct Cut {
+    pub(crate) by: Interrupt,
+    /// The events of its partial reply, to keep though they prove nothing and
+    /// are no answer: whoever cut the request, not the relay, ended it.
+    pub(crate) events: Vec<Event>,
+}
+
+impl From<Interrupt> for Cut {
+    fn from(by: Interrupt) -> Self {
+        Self {
+            by,
+            events: Vec::new(),
+        }
+    }
+}
+
 /// Run one relay request under a call's cancellation and deadline. A request
 /// either cuts is interrupted rather than dropped when its relay can end it
 /// (`interrupt` returns `true`): it then has [`INTERRUPT_GRACE`] to return,
 /// so the relay meters the reply it was reading, and is dropped after that,
-/// which closes its REQ. A cut request's reply is never used.
+/// which closes its REQ. Of a cut request's reply only its `partial` events
+/// are kept: the request had a whole wait and they were still arriving
+/// (mdk#5118).
 async fn ask_until_cut<T>(
     request: impl Future<Output = T>,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
     interrupt: impl FnOnce() -> bool,
-) -> Result<T, Interrupt> {
+    partial: impl FnOnce(T) -> Vec<Event>,
+) -> Result<T, Cut> {
     let mut request = std::pin::pin!(request);
-    let cut = tokio::select! {
+    let by = tokio::select! {
         biased;
         () = cancel.cancelled() => Interrupt::Cancelled,
         () = sleep_until_deadline(deadline) => Interrupt::Deadline,
         reply = &mut request => return Ok(reply),
     };
-    if interrupt() {
-        let _ = tokio::time::timeout(INTERRUPT_GRACE, request).await;
+    let mut cut = Cut::from(by);
+    if interrupt()
+        && let Ok(reply) = tokio::time::timeout(INTERRUPT_GRACE, request).await
+    {
+        cut.events = partial(reply);
     }
     Err(cut)
 }
@@ -683,6 +780,11 @@ impl<'a> RequestPacer<'a> {
 
     pub(crate) fn answered(&mut self, answers: &mut u32) {
         *answers += 1;
+        self.sending();
+    }
+
+    /// The relay sends events: it refuses nothing now.
+    fn sending(&mut self) {
         self.rate_limited_in_a_row = 0;
         self.blocked_in_a_row = 0;
     }
@@ -724,14 +826,19 @@ impl<'a> RequestPacer<'a> {
         requests: &mut u32,
         request: impl Future<Output = T>,
         interrupt: impl FnOnce() -> bool,
-    ) -> Result<T, Interrupt> {
+        partial: impl FnOnce(T) -> Vec<Event>,
+    ) -> Result<T, Cut> {
         if let Some(last) = self.last_request {
             self.wait_until(last + self.policy.min_request_interval)
                 .await?;
         }
         self.last_request = Some(Instant::now());
         *requests += 1;
-        ask_until_cut(request, self.cancel, self.deadline, interrupt).await
+        let asked = ask_until_cut(request, self.cancel, self.deadline, interrupt, partial).await;
+        if asked.as_ref().is_err_and(|cut| !cut.events.is_empty()) {
+            self.sending();
+        }
+        asked
     }
 
     async fn wait_until(&self, at: Instant) -> Result<(), Interrupt> {
@@ -849,6 +956,7 @@ fn finish(
         blocked_waits = stats.blocked_waits,
         saturated_seconds = stats.saturated_seconds,
         answers = stats.answers,
+        partial_replies = stats.partial_replies,
         events = stats.events,
     );
     report
@@ -877,9 +985,16 @@ where
                 until,
                 limit: Some(self.request_limit()),
             };
-            let reply = match self.ask(self.relay.fetch_slice(query)).await {
+            let asked = Instant::now();
+            let reply = match self
+                .ask(self.relay.fetch_slice(query), |reply| match reply {
+                    SliceReply::Partial(events) => events,
+                    _ => Vec::new(),
+                })
+                .await
+            {
                 Ok(reply) => reply,
-                Err(interrupt) => return interrupt.into(),
+                Err(cut) => return self.cut(SweepRange { since, until }, cut).await,
             };
             let step = match reply {
                 SliceReply::Closed(reason) => match self.refused(reason).await {
@@ -887,6 +1002,12 @@ where
                     Err(end) => return end,
                 },
                 SliceReply::Unreachable(kind) => return SweepEnd::Unreachable(kind),
+                SliceReply::Partial(events) => {
+                    self.pacer.answered(&mut self.stats.answers);
+                    return self
+                        .partial_reply(SweepRange { since, until }, events, SweepEnd::PartialReply)
+                        .await;
+                }
                 SliceReply::Busy => return SweepEnd::LocalBusy,
                 SliceReply::Answered {
                     events,
@@ -894,7 +1015,8 @@ where
                     more,
                 } => {
                     self.pacer.answered(&mut self.stats.answers);
-                    self.slice_answered(since, until, events, received, more)
+                    let slow = asked.elapsed() >= self.request.policy.slow_answer;
+                    self.slice_answered(since, until, events, received, more, slow)
                         .await
                 }
             };
@@ -912,6 +1034,7 @@ where
         events: Vec<Event>,
         received: usize,
         more: bool,
+        slow: bool,
     ) -> Option<SweepEnd> {
         let received = u32::try_from(received.max(events.len())).unwrap_or(u32::MAX);
         let proof = if more {
@@ -946,7 +1069,7 @@ where
             self.cursor.delta = guided.unwrap_or_else(|| (until - since).div_ceil(2).max(1));
             return self.save().await.err();
         };
-        if self.grows(received) {
+        if self.grows(received) && (received == 0 || !slow) {
             let grown = self
                 .cursor
                 .delta
@@ -960,16 +1083,76 @@ where
         self.cover(since, until, proof, events).await
     }
 
+    /// End the call as what cut its request says, with that request's partial
+    /// reply kept.
+    async fn cut(&mut self, range: SweepRange, cut: Cut) -> SweepEnd {
+        let end = cut.by.into();
+        if cut.events.is_empty() {
+            return end;
+        }
+        self.partial_reply(range, cut.events, end).await
+    }
+
+    /// Keep what a reply that ran out of time delivered, ask for less next time
+    /// and end the call with `end`. This call asks no more: its deadline would
+    /// cut the next request too, behind the rest of this reply.
+    async fn partial_reply(
+        &mut self,
+        range: SweepRange,
+        events: Vec<Event>,
+        end: SweepEnd,
+    ) -> SweepEnd {
+        self.stats.partial_replies += 1;
+        let width = narrowed_width(range, &events);
+        let events = self.wanted(range, events);
+        let kept = events.len() as u64;
+        if !events.is_empty() && self.sink.admit_partial(range, events).await.is_err() {
+            return SweepEnd::SinkFailed;
+        }
+        self.stats.events += kept;
+        if width < self.cursor.delta {
+            self.stats.halvings += 1;
+            self.cursor.delta = width;
+            if let Err(end) = self.save().await {
+                return end;
+            }
+        }
+        end
+    }
+
+    /// `events` of the sweep's route in `range`, oldest first, each once.
+    fn wanted(&self, range: SweepRange, mut events: Vec<Event>) -> Vec<Event> {
+        let route = self.request.route;
+        events.retain(|event| {
+            let at = event.created_at.as_secs();
+            at >= range.since && at <= range.until && route.matches(event)
+        });
+        events.sort_by_key(|event| (event.created_at, event.id));
+        events.dedup_by_key(|event| event.id);
+        events
+    }
+
     async fn saturated_second(&mut self, second: u64) -> Option<SweepEnd> {
         self.stats.saturated_seconds += 1;
+        let range = SweepRange {
+            since: second,
+            until: second,
+        };
         loop {
             let cap = self.caps.max_limit;
             let reply = match self
-                .ask(self.relay.fetch_second(self.request.route, second, cap))
+                .ask(
+                    self.relay.fetch_second(self.request.route, second, cap),
+                    |reply| match reply {
+                        // Whole only after the cut: kept, and not proven.
+                        SecondReply::Partial(events) | SecondReply::Complete(events) => events,
+                        _ => Vec::new(),
+                    },
+                )
                 .await
             {
                 Ok(reply) => reply,
-                Err(interrupt) => return Some(interrupt.into()),
+                Err(cut) => return Some(self.cut(range, cut).await),
             };
             return match reply {
                 SecondReply::Complete(events) => {
@@ -984,6 +1167,13 @@ where
                 SecondReply::Inconclusive => {
                     self.pacer.answered(&mut self.stats.answers);
                     Some(SweepEnd::InconclusiveSecond { second })
+                }
+                SecondReply::Partial(events) => {
+                    self.pacer.answered(&mut self.stats.answers);
+                    Some(
+                        self.partial_reply(range, events, SweepEnd::PartialReply)
+                            .await,
+                    )
                 }
                 SecondReply::Closed(reason) => match self.refused(reason).await {
                     Ok(()) => continue,
@@ -1003,16 +1193,7 @@ where
         proof: SliceProof,
         events: Vec<Event>,
     ) -> Option<SweepEnd> {
-        let route = self.request.route;
-        let mut events = events
-            .into_iter()
-            .filter(|event| {
-                let at = event.created_at.as_secs();
-                at >= since && at <= until && route.matches(event)
-            })
-            .collect::<Vec<_>>();
-        events.sort_by_key(|event| (event.created_at, event.id));
-        events.dedup_by_key(|event| event.id);
+        let events = self.wanted(SweepRange { since, until }, events);
         let slice = CoveredSlice {
             since,
             until,
@@ -1079,10 +1260,19 @@ where
             .map_err(Into::into)
     }
 
-    async fn ask<T>(&mut self, request: impl Future<Output = T>) -> Result<T, Interrupt> {
+    async fn ask<T>(
+        &mut self,
+        request: impl Future<Output = T>,
+        partial: impl FnOnce(T) -> Vec<Event>,
+    ) -> Result<T, Cut> {
         let relay = self.relay;
         self.pacer
-            .ask(&mut self.stats.requests, request, || relay.interrupt())
+            .ask(
+                &mut self.stats.requests,
+                request,
+                || relay.interrupt(),
+                partial,
+            )
             .await
     }
 

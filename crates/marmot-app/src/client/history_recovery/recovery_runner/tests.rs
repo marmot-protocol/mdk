@@ -52,6 +52,7 @@ mod comparison;
 mod epoch_gap;
 mod held_frames_priority;
 mod inbox;
+mod slow_link;
 
 const RELAY: &str = "wss://a.example";
 const OTHER_RELAY: &str = "wss://b.example";
@@ -821,9 +822,17 @@ struct ModelRelay {
     /// reports `read_until_cut` more bytes: what it read before the cut.
     interruptible: bool,
     read_until_cut: u64,
+    /// An interrupted request that had a whole wait hands over what its
+    /// connection carries, as a partial reply.
+    sending_when_cut: bool,
     /// Bytes read that `take_fetched_bytes` has not reported yet.
     unreported: AtomicU64,
     latency: Duration,
+    /// Events its connection carries before a request runs out of time: a
+    /// larger reply is partial.
+    carries: AtomicUsize,
+    /// Every event it sent, in order.
+    delivered: Mutex<Vec<EventId>>,
     /// What a comparison takes on top of `latency`.
     comparison_latency: Duration,
     requests: AtomicUsize,
@@ -872,8 +881,11 @@ impl ModelRelay {
             read_before_reply: 0,
             interruptible: false,
             read_until_cut: 0,
+            sending_when_cut: false,
             unreported: AtomicU64::new(0),
             latency: Duration::ZERO,
+            carries: AtomicUsize::new(usize::MAX),
+            delivered: Mutex::new(Vec::new()),
             comparison_latency: Duration::ZERO,
             requests: AtomicUsize::new(0),
             queries: Mutex::new(Vec::new()),
@@ -932,6 +944,24 @@ impl ModelRelay {
         self
     }
 
+    fn carrying(self, events: usize) -> Self {
+        self.carries.store(events, Ordering::SeqCst);
+        self
+    }
+
+    /// What of `reply` arrives before the request runs out of time, and
+    /// whether that is not all of it.
+    fn carry(&self, mut reply: Vec<Event>) -> (Vec<Event>, bool) {
+        let carries = self.carries.load(Ordering::SeqCst);
+        let cut = reply.len() > carries;
+        reply.truncate(carries);
+        self.delivered
+            .lock()
+            .unwrap()
+            .extend(reply.iter().map(|event| event.id));
+        (reply, cut)
+    }
+
     fn comparing_slower_by(mut self, latency: Duration) -> Self {
         self.comparison_latency = latency;
         self
@@ -965,6 +995,12 @@ impl ModelRelay {
         self.interruptible = true;
         self.read_until_cut = read_until_cut;
         self
+    }
+
+    /// Slow, not silent: see [`Self::sending_when_cut`].
+    fn sending_when_cut(mut self) -> Self {
+        self.sending_when_cut = true;
+        self.interruptible(0)
     }
 
     fn checking(mut self, account: &Account) -> Self {
@@ -1055,6 +1091,7 @@ impl ModelRelay {
         let index = self.requests.fetch_add(1, Ordering::SeqCst);
         self.unreported
             .fetch_add(self.read_before_reply, Ordering::SeqCst);
+        let asked = tokio::time::Instant::now();
         let wait = async {
             self.gate.pass(index).await;
             if !latency.is_zero() {
@@ -1066,7 +1103,12 @@ impl ModelRelay {
             () = cut.cancelled(), if self.interruptible => {
                 self.unreported
                     .fetch_add(self.read_until_cut, Ordering::SeqCst);
-                return Some(ClosedOrUnreachable::Unreachable);
+                let partial = self.sending_when_cut && asked.elapsed() >= RUNNER_REQUEST_TIMEOUT;
+                return Some(if partial {
+                    ClosedOrUnreachable::CutMidReply
+                } else {
+                    ClosedOrUnreachable::Unreachable
+                });
             }
         }
         if !self.reachable.load(Ordering::SeqCst) {
@@ -1082,23 +1124,28 @@ impl ModelRelay {
         let _flight = self.in_flight.enter();
         self.check_uncovered(query.route, query.since);
         self.queries.lock().unwrap().push(query);
-        match self.arrive(cut).await {
+        let interrupted = match self.arrive(cut).await {
             Some(ClosedOrUnreachable::Unreachable) => {
                 return SliceReply::Unreachable(UnreachableKind::TimedOut);
             }
             Some(ClosedOrUnreachable::RateLimited) => return SliceReply::Closed(rate_limited()),
-            None => {}
-        }
+            cut @ (Some(ClosedOrUnreachable::CutMidReply) | None) => cut.is_some(),
+        };
         let matching = self.matching(query.route, query.since, query.until);
         let limit = query
             .limit
             .map_or(usize::MAX, |limit| limit as usize)
             .min(self.cap);
         let received = matching.len().min(limit);
-        SliceReply::Answered {
-            events: matching.into_iter().take(limit).collect(),
-            received,
-            more: false,
+        match self.carry(matching.into_iter().take(limit).collect()) {
+            (events, partial) if partial || interrupted && !events.is_empty() => {
+                SliceReply::Partial(events)
+            }
+            (events, _) => SliceReply::Answered {
+                events,
+                received,
+                more: false,
+            },
         }
     }
 
@@ -1109,13 +1156,13 @@ impl ModelRelay {
     ) -> SliceReply {
         let _flight = self.in_flight.enter();
         self.batch_queries.lock().unwrap().push(query.clone());
-        match self.arrive(cut).await {
+        let interrupted = match self.arrive(cut).await {
             Some(ClosedOrUnreachable::Unreachable) => {
                 return SliceReply::Unreachable(UnreachableKind::TimedOut);
             }
             Some(ClosedOrUnreachable::RateLimited) => return SliceReply::Closed(rate_limited()),
-            None => {}
-        }
+            cut @ (Some(ClosedOrUnreachable::CutMidReply) | None) => cut.is_some(),
+        };
         let mut matching = Vec::new();
         for &group_id in &query.nostr_group_ids {
             matching.extend(self.matching(
@@ -1138,10 +1185,15 @@ impl ModelRelay {
             .min(self.cap);
         let received = matching.len().min(limit);
         let more = self.force_batch_more.swap(false, Ordering::SeqCst);
-        SliceReply::Answered {
-            events: matching.into_iter().take(limit).collect(),
-            received,
-            more,
+        match self.carry(matching.into_iter().take(limit).collect()) {
+            (events, partial) if partial || interrupted && !events.is_empty() => {
+                SliceReply::Partial(events)
+            }
+            (events, _) => SliceReply::Answered {
+                events,
+                received,
+                more,
+            },
         }
     }
 
@@ -1154,7 +1206,7 @@ impl ModelRelay {
         let _flight = self.in_flight.enter();
         self.seconds.lock().unwrap().push(second);
         match self.arrive(cut).await {
-            Some(ClosedOrUnreachable::Unreachable) => {
+            Some(ClosedOrUnreachable::Unreachable | ClosedOrUnreachable::CutMidReply) => {
                 return SecondReply::Unreachable(UnreachableKind::TimedOut);
             }
             Some(ClosedOrUnreachable::RateLimited) => return SecondReply::Closed(rate_limited()),
@@ -1191,7 +1243,7 @@ impl ModelRelay {
         self.comparisons.lock().unwrap().push(window);
         let latency = self.latency + self.comparison_latency;
         match self.arrive_after(latency, cut).await {
-            Some(ClosedOrUnreachable::Unreachable) => {
+            Some(ClosedOrUnreachable::Unreachable | ClosedOrUnreachable::CutMidReply) => {
                 return CompareReply::Unreachable(UnreachableKind::TimedOut);
             }
             Some(ClosedOrUnreachable::RateLimited) => return CompareReply::Closed(rate_limited()),
@@ -1228,26 +1280,34 @@ impl ModelRelay {
     ) -> IdsReply {
         let _flight = self.in_flight.enter();
         self.fetched_ids.lock().unwrap().extend_from_slice(ids);
-        match self.arrive(cut).await {
+        let interrupted = match self.arrive(cut).await {
             Some(ClosedOrUnreachable::Unreachable) => {
                 return IdsReply::Unreachable(UnreachableKind::TimedOut);
             }
             Some(ClosedOrUnreachable::RateLimited) => return IdsReply::Closed(rate_limited()),
-            None => {}
-        }
+            cut @ (Some(ClosedOrUnreachable::CutMidReply) | None) => cut.is_some(),
+        };
         let asked = ids.iter().collect::<BTreeSet<_>>();
-        IdsReply::Answered(
-            self.matching(route, window.since, window.until)
-                .into_iter()
-                .filter(|event| asked.contains(&event.id))
-                .collect(),
-        )
+        let found = self
+            .matching(route, window.since, window.until)
+            .into_iter()
+            .filter(|event| asked.contains(&event.id))
+            .collect();
+        match self.carry(found) {
+            (events, partial) if partial || interrupted && !events.is_empty() => {
+                IdsReply::Partial(events)
+            }
+            (events, _) => IdsReply::Answered(events),
+        }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ClosedOrUnreachable {
     RateLimited,
     Unreachable,
+    /// Interrupted with events of its reply already there.
+    CutMidReply,
 }
 
 fn rate_limited() -> ClosedReason {
@@ -3332,17 +3392,18 @@ async fn recovery_runner_cools_a_relay_rate_limited_after_an_answer() {
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_settles_an_answer_after_a_rate_limit_as_answered() {
     // The first request is rate limited, the second answers, and the third
-    // is still in flight when the quantum runs out.
+    // is still in flight when the quantum runs out. The full answer halved the
+    // next request, so it is no strike either.
     let (account, relay, summary) = step_against_rate_limits(0..1, Some(2)).await;
 
-    assert_eq!(summary.outcome, Outcome::NoProgress);
+    assert_eq!(summary.outcome, Outcome::Narrowed);
     assert_eq!(relay.gate.waiting(), 0, "the cut request was dropped");
     let health = account.health(RELAY);
     assert!(
         health.cooldown.is_none(),
         "an answer cleared the rate limit"
     );
-    assert_eq!(account.unit(&group(1), RELAY).no_progress, 1);
+    assert_eq!(account.unit(&group(1), RELAY).no_progress, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3869,6 +3930,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         end: SweepEnd::Finished,
         requests: 1,
         answers: 1,
+        partial: false,
         rate_limited: false,
         unstaged_bytes: 0,
         fetched_bytes: 0,
@@ -3877,6 +3939,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         proved_events: 0,
         events_fetched: 0,
         events_staged: 0,
+        asked: HOUR,
         delta: HOUR,
         observed_cap: None,
         stop: None,
@@ -4234,12 +4297,42 @@ fn recovery_runner_classifies_every_sweep_end() {
     let disconnected = End::Unreachable(UnreachableKind::Disconnected);
     let check = |end, answered, rate_limited, newly, stop, still_owed, expected| {
         assert_eq!(
-            classify(end, answered, rate_limited, newly, stop, still_owed),
+            classify(end, answered, rate_limited, newly, stop, still_owed, false),
             expected,
             "{end:?}, answered {answered}, rate limited {rate_limited}, newly {newly}, \
          stop {stop:?}, owed {still_owed}"
         );
     };
+    // Only a request cut for asking too much is excused by a narrower next one.
+    for (end, answered, newly, expected) in [
+        (End::PartialReply, true, 0, Outcome::Narrowed),
+        (End::DeadlineReached, true, 0, Outcome::Narrowed),
+        (End::DeadlineReached, false, 0, Outcome::Unanswered),
+        (End::PartialReply, true, 9, Outcome::Advanced),
+        (End::Finished, true, 0, Outcome::NoProgress),
+        (
+            End::SaturatedSecond { second: 7 },
+            true,
+            0,
+            Outcome::NoProgress,
+        ),
+        (timed_out, true, 0, Outcome::Unreachable),
+    ] {
+        assert_eq!(
+            classify(end, answered, false, newly, None, true, true),
+            expected,
+            "narrowed, {end:?}"
+        );
+    }
+    check(
+        End::PartialReply,
+        true,
+        false,
+        0,
+        None,
+        true,
+        Outcome::NoProgress,
+    );
     for (newly, owed, expected) in [
         (0, true, Outcome::NoProgress),
         (0, false, Outcome::NothingOwed),
@@ -4349,6 +4442,11 @@ fn recovery_runner_classifies_every_sweep_end() {
 #[test]
 fn recovery_runner_policy_holds_the_starting_values() {
     let policy = RecoveryRunnerPolicy::default();
+    assert_eq!(
+        policy.sweep.slow_answer,
+        RUNNER_REQUEST_TIMEOUT / 2,
+        "a wider request than a slow answer's would be cut"
+    );
     assert!(
         RUNNER_QUANTUM > RUNNER_REQUEST_TIMEOUT,
         "a cut before any answer is a preemption, never a slow relay"

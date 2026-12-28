@@ -1463,6 +1463,124 @@ async fn catch_up_group_retries_slow_cut_relay_with_remaining_budget_and_admits_
     );
 }
 
+/// Catch-up cuts a relay's turn while its events are still arriving, on a
+/// request for one second that cannot get narrower (mdk#5118): what came is
+/// kept, the sibling gets its turn, and the relay is asked again within the
+/// parent deadline without a strike. Cut there too, it still has none.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_retries_a_relay_cut_mid_reply_and_adds_no_strike() {
+    const RELAY_B: &str = "wss://b.example";
+    for recovers in [true, false] {
+        let (account, clock, now, route) = epoch_group();
+        let target_group = vec![0x0au8];
+        let policy = test_policy();
+        account.goal(&route, now - 300);
+        account
+            .app
+            .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(&target_group),
+                stalled_epoch: 1,
+            }])
+            .unwrap();
+        // A strike each long before, A's first so its turn comes first, and a
+        // width of one second.
+        for (relay, at) in [(RELAY, now - 2 * HOUR), (RELAY_B, now - HOUR)] {
+            record_attempt(
+                &account.app,
+                &route,
+                relay,
+                Outcome::NoProgress,
+                &policy.unit,
+                at,
+            );
+        }
+        account
+            .app
+            .record_recovery_unit_slicing(&route, RELAY, 1, None)
+            .unwrap();
+        let events = every([1u8; 32], now - 300, now - 19, 1);
+        let commit_id = events.last().unwrap().id.as_bytes().to_vec();
+        let relay_a = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(events)
+            .sending_when_cut()
+            .build();
+        relay_a.gate.hold_from(0);
+        let relay_b = ModelRelay::new(RELAY_B, caps(500, false)).build();
+        let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+        owned.local_epoch = Some(1);
+        let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+        let admitted: AdmittedOrder = Arc::default();
+        let host = Arc::new(EpochAdvancingHost {
+            inner,
+            target_group: target_group.clone(),
+            trigger_event_id: commit_id,
+            new_epoch: 2,
+            admitted_order: admitted.clone(),
+        });
+        let (mut owner, _) = RecoveryRunner::new(
+            Arc::clone(&host),
+            policy,
+            crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(
+            ),
+        );
+
+        // Half of 14 s, less the settle reserve, is a turn of 6.25 s: a whole
+        // wait, and under what a request may take in all.
+        let bound = PassBound::within(Duration::from_secs(14));
+        let catch_up = async {
+            let mut request = CatchUpRequest {
+                group_id: target_group.clone(),
+                start_epoch: 1,
+                reopen_gap: true,
+                exhausted_units: BTreeSet::new(),
+                cut_units: BTreeSet::new(),
+            };
+            // Resumed after admitting what came, as the session does.
+            loop {
+                match owner.catch_up_group_pass(request, &bound).await {
+                    CatchUpEnd::NeedsSettle {
+                        exhausted_units,
+                        cut_units,
+                    } => {
+                        request = CatchUpRequest {
+                            group_id: target_group.clone(),
+                            start_epoch: 1,
+                            reopen_gap: false,
+                            exhausted_units,
+                            cut_units,
+                        };
+                    }
+                    end => break end,
+                }
+            }
+        };
+        let (end, (cut, retried)) = tokio::join!(catch_up, async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let kept = account.staged_events(&route) + admitted.lock().unwrap().len() as u64;
+            let strikes = account.unit(&route, RELAY).no_progress;
+            if recovers {
+                relay_a.gate.open();
+            }
+            ((kept, relay_b.requests() > 0, relay_a.requests()), strikes)
+        });
+        assert_eq!(cut, (1, true, 2), "kept, then the sibling, then a retry");
+        assert_eq!(retried, 1, "its turn's end is no strike");
+        let asked = relay_a.queries();
+        assert_eq!(asked[0].since, asked[0].until);
+        assert_eq!(
+            (asked[1].since, asked[1].until),
+            (asked[0].since, asked[0].until)
+        );
+        if recovers {
+            assert!(matches!(end, CatchUpEnd::CaughtUp));
+        } else {
+            assert!(matches!(end, CatchUpEnd::TimedOut));
+            assert_eq!(relay_a.requests(), 2);
+            assert_eq!(account.unit(&route, RELAY).no_progress, 1);
+        }
+    }
+}
+
 /// Regression for #5128 item 1: when a slow healthy first relay is cut by the
 /// sibling-fairness sub-bound and the final untried sibling is hung and
 /// already under cooldown, the hung cooling sibling must NOT receive the

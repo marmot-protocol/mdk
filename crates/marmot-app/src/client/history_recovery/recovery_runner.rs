@@ -1853,7 +1853,8 @@ impl<H: RunnerHost> LaneContext<H> {
                     |staged_input: &quantum::BatchRouteStage| quantum::QuantumReport {
                         end: SweepEnd::SinkFailed,
                         requests: 1,
-                        answers: 1,
+                        answers: staged_input.answers(),
+                        partial: staged_input.end != SweepEnd::Finished,
                         rate_limited: false,
                         unstaged_bytes: 0,
                         fetched_bytes: staged_input.fetched_bytes,
@@ -1862,6 +1863,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         proved_events: staged_input.proved_events,
                         events_fetched: staged_input.events_fetched,
                         events_staged: 0,
+                        asked: staged_input.delta,
                         delta: staged_input.delta,
                         observed_cap: staged_input.observed_cap,
                         stop: Some(quantum::SinkStop::Local),
@@ -2491,6 +2493,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         end,
                         requests: batch_requests,
                         answers: 0,
+                        partial: false,
                         rate_limited,
                         unstaged_bytes: 0,
                         fetched_bytes: 0,
@@ -2499,6 +2502,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         proved_events: 0,
                         events_fetched: 0,
                         events_staged: 0,
+                        asked: primary_entry.plan.delta,
                         delta: primary_entry.plan.delta,
                         observed_cap: primary_entry.plan.observed_cap,
                         stop: None,
@@ -3021,7 +3025,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     }
                     if matches!(
                         unit.outcome,
-                        RecoveryUnitOutcome::Advanced | RecoveryUnitOutcome::NoProgress
+                        RecoveryUnitOutcome::Advanced
+                            | RecoveryUnitOutcome::NoProgress
+                            | RecoveryUnitOutcome::Narrowed
                     ) {
                         any_answered_outcome = Some(unit.outcome);
                     }
@@ -4463,6 +4469,7 @@ fn outcome_label(outcome: RecoveryUnitOutcome) -> &'static str {
         RecoveryUnitOutcome::Advanced => "advanced",
         RecoveryUnitOutcome::NothingOwed => "nothing_owed",
         RecoveryUnitOutcome::NoProgress => "no_progress",
+        RecoveryUnitOutcome::Narrowed => "narrowed",
         RecoveryUnitOutcome::Unreachable => "unreachable",
         RecoveryUnitOutcome::RateLimited => "rate_limited",
         RecoveryUnitOutcome::Refused => "refused",

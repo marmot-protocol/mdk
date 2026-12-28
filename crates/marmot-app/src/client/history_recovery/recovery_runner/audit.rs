@@ -57,7 +57,10 @@ pub(super) fn outcome(outcome: RecoveryUnitOutcome) -> RecoveryRunnerOutcome {
     match outcome {
         RecoveryUnitOutcome::Advanced => RecoveryRunnerOutcome::Advanced,
         RecoveryUnitOutcome::NothingOwed => RecoveryRunnerOutcome::NothingOwed,
-        RecoveryUnitOutcome::NoProgress => RecoveryRunnerOutcome::NoProgress,
+        // One value for both: the row does not say what is asked next.
+        RecoveryUnitOutcome::NoProgress | RecoveryUnitOutcome::Narrowed => {
+            RecoveryRunnerOutcome::NoProgress
+        }
         RecoveryUnitOutcome::Unreachable => RecoveryRunnerOutcome::Unreachable,
         RecoveryUnitOutcome::RateLimited => RecoveryRunnerOutcome::RateLimited,
         RecoveryUnitOutcome::Refused => RecoveryRunnerOutcome::Refused,
@@ -84,6 +87,7 @@ pub(super) fn sweep_end(end: SweepEnd) -> RecoveryRunnerFetchEnd {
         SweepEnd::RateLimited => RecoveryRunnerFetchEnd::RateLimited,
         SweepEnd::Refused(_) => RecoveryRunnerFetchEnd::Refused,
         SweepEnd::Unreachable(kind) => unreachable(kind),
+        SweepEnd::PartialReply => RecoveryRunnerFetchEnd::TimedOut,
         SweepEnd::LocalBusy => RecoveryRunnerFetchEnd::Deadline,
         SweepEnd::SinkFailed => RecoveryRunnerFetchEnd::SinkFailed,
         SweepEnd::StoreFailed => RecoveryRunnerFetchEnd::StoreFailed,
@@ -103,6 +107,7 @@ pub(super) fn compare_end(end: CompareEnd) -> RecoveryRunnerFetchEnd {
         CompareEnd::Refused(_) => RecoveryRunnerFetchEnd::Refused,
         CompareEnd::Unsupported => RecoveryRunnerFetchEnd::Unsupported,
         CompareEnd::Unreachable(kind) => unreachable(kind),
+        CompareEnd::PartialReply => RecoveryRunnerFetchEnd::TimedOut,
         CompareEnd::LocalBusy => RecoveryRunnerFetchEnd::Deadline,
         CompareEnd::SinkFailed => RecoveryRunnerFetchEnd::SinkFailed,
     }

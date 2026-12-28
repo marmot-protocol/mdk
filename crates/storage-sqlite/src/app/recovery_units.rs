@@ -140,6 +140,13 @@ pub enum RecoveryUnitOutcome {
     NothingOwed,
     /// The relay answered and nothing was newly covered.
     NoProgress,
+    /// The relay answered and nothing was newly covered, but the next request
+    /// asks for less: at most half the span, or, comparing, only the events
+    /// this one did not bring. When it can ask for no less, as a sweep of one
+    /// second cannot, the caller must report [`Self::NoProgress`] instead. It
+    /// adds no strike and no backoff, and the relay answered: the unit's retry
+    /// state stays as it was.
+    Narrowed,
     /// The relay could not be reached or timed out.
     Unreachable,
     /// The relay kept rate-limiting.
@@ -2188,7 +2195,7 @@ impl SqliteAppStorage {
     /// As [`Self::settle_recovery_unit`], with `saturated_second` the second
     /// the quantum stopped on because its relay cannot prove it, if it did
     /// ([`RecoveryUnit::saturated_second`]). Only an answered outcome
-    /// (advanced, nothing owed or no progress) records it, in the same
+    /// (advanced, nothing owed, no progress or narrowed) records it, in the same
     /// transaction; any other outcome leaves the unit's as it was.
     pub fn settle_recovery_unit_saturated(
         &self,
@@ -2312,7 +2319,7 @@ impl SqliteAppStorage {
             let unit = unit_tx(&conn, route, relay)?.ok_or_else(invalid)?;
             if matches!(
                 outcome,
-                Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress
+                Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress | Outcome::Narrowed
             ) {
                 conn.execute_cached(
                     "UPDATE account_recovery_units SET saturated_second = ?4
@@ -2389,6 +2396,7 @@ impl SqliteAppStorage {
                         _ => {}
                     }
                 }
+                Outcome::Narrowed => relay_answered_tx(&conn, relay, policy, now_seconds)?,
                 Outcome::Unreachable => {
                     if !already_cooling {
                         relay_unreachable_tx(&conn, relay, policy, now_seconds)?;
@@ -2478,7 +2486,7 @@ impl SqliteAppStorage {
             settle_attempt_tx(&conn, route, relay, outcome)?;
             apply_route_pacing_tx(&conn, route, route_pacing, policy, now_seconds)?;
             match outcome {
-                Outcome::Advanced | Outcome::NoProgress => {
+                Outcome::Advanced | Outcome::NoProgress | Outcome::Narrowed => {
                     relay_answered_tx(&conn, relay, policy, now_seconds)?
                 }
                 Outcome::Unreachable => {

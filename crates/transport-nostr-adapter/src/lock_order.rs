@@ -31,10 +31,14 @@ pub(crate) enum FiniteLockRank {
     QueueBudget = 4,
     /// `Registry::verified` — verified `(EventId, Signature)` cache.
     Verified = 5,
+    /// `Registry::leftovers` — cut history replies still coming in.
+    Leftovers = 6,
+    /// `Registry::pages` — reduced slice REQ limits by relay.
+    Pages = 7,
 }
 
 impl FiniteLockRank {
-    const COUNT: usize = 6;
+    const COUNT: usize = 8;
 
     const fn from_index(index: usize) -> Self {
         match index {
@@ -44,6 +48,8 @@ impl FiniteLockRank {
             3 => Self::SharedPermit,
             4 => Self::QueueBudget,
             5 => Self::Verified,
+            6 => Self::Leftovers,
+            7 => Self::Pages,
             _ => unreachable!(),
         }
     }
