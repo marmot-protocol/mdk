@@ -2379,6 +2379,23 @@ impl AppClient {
         self.flush_send_applied_effects_for_scope(None).await
     }
 
+    async fn sync_scoped_group_routes(
+        &mut self,
+        target: &GroupId,
+        routes_dirty: bool,
+    ) -> Result<(), AppError> {
+        // Replaying retained projections may have touched another group's
+        // route, and a failed scoped sync leaves the updated route already
+        // installed in memory; arm the account-wide retry flag for both cases
+        // (mdk#5128).
+        self.pending_runtime_group_subscription_refresh |= routes_dirty;
+        let result = self.sync_runtime_group_for_send(Some(target)).await;
+        if result.is_err() {
+            self.pending_runtime_group_subscription_refresh = true;
+        }
+        result
+    }
+
     async fn flush_send_applied_effects_for_scope(
         &mut self,
         scope_group: Option<&GroupId>,
@@ -2389,13 +2406,7 @@ impl AppClient {
             .routing_changed;
         if routes_dirty || routes_changed {
             if let Some(target) = scope_group {
-                if routes_dirty {
-                    // Replaying retained projections may have touched another
-                    // group's route; keep the account-wide refresh armed while
-                    // syncing `target` now.
-                    self.pending_runtime_group_subscription_refresh = true;
-                }
-                self.sync_runtime_group_for_send(Some(target)).await?;
+                self.sync_scoped_group_routes(target, routes_dirty).await?;
             } else {
                 self.sync_runtime_groups().await?;
             }
@@ -5442,10 +5453,7 @@ impl AppClient {
                     self.drain_ready_settled_scrub_groups();
                     if needs_sync {
                         if let Some(target) = scoped_group {
-                            if routes_dirty {
-                                self.pending_runtime_group_subscription_refresh = true;
-                            }
-                            self.sync_runtime_group_for_send(Some(target)).await?;
+                            self.sync_scoped_group_routes(target, routes_dirty).await?;
                         } else {
                             self.sync_runtime_groups().await?;
                         }
@@ -5487,10 +5495,7 @@ impl AppClient {
             };
             if routes_dirty || routes_changed {
                 if let Some(target) = scoped_group {
-                    if routes_dirty {
-                        self.pending_runtime_group_subscription_refresh = true;
-                    }
-                    self.sync_runtime_group_for_send(Some(target)).await?;
+                    self.sync_scoped_group_routes(target, routes_dirty).await?;
                 } else {
                     self.sync_runtime_groups().await?;
                 }
@@ -7633,6 +7638,114 @@ mod runtime_group_subscription_refresh_tests {
                 assert!(!client.has_pending_runtime_group_subscription_refresh());
             }
             assert!(relay.subscription_count() > subscriptions_before);
+        }
+    }
+
+    /// Regression for #5128: scoped convergence observation (`scoped_to_group =
+    /// true`) must arm `pending_runtime_group_subscription_refresh` both when a
+    /// target route rotation fails to subscribe (`routes_changed &&
+    /// !routes_dirty`) and when a retained batch dirties another group's route
+    /// while the target group's scoped sync succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_convergence_observation_arms_subscription_refresh_on_failure_and_retained_dirty_batch()
+     {
+        use cgka_traits::TransportEndpoint;
+        use cgka_traits::app_components::{
+            AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1,
+        };
+        use cgka_traits::engine::{GroupEvent, SendIntent};
+
+        // Case 1: target routing rotation (`routes_changed = true`,
+        // `routes_dirty = false`) whose scoped subscribe fails must arm the
+        // retry flag and recover on retry.
+        {
+            let (_dir, _, relay, app) = scripted_account("wss://old.example");
+            let mut client = app.client("alice").await.unwrap();
+            let group_id = solo_group(&mut client, "scoped routing rotation").await;
+            let subscriptions_before = relay.subscription_count();
+            let next_route =
+                NostrRoutingV1::new([0x33; 32], vec!["wss://next.example".into()]).unwrap();
+            let effects = client
+                .runtime
+                .send(SendIntent::UpdateAppComponents {
+                    group_id: group_id.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&next_route).unwrap(),
+                    }],
+                })
+                .await
+                .unwrap();
+            assert!(effects.failures.is_empty());
+            assert!(!effects.events.is_empty());
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+
+            relay.fail_next_subscribe();
+            let err = client
+                .observe_scheduled_convergence_effects_inner(&group_id, &effects, true)
+                .await;
+            assert!(
+                err.is_err(),
+                "failed scoped subscribe must return an error to the caller"
+            );
+            assert!(
+                client.has_pending_runtime_group_subscription_refresh(),
+                "failed scoped subscribe on a routing-only change must arm retry"
+            );
+            assert!(
+                !client
+                    .refresh_group_route(&group_id)
+                    .unwrap()
+                    .routing_changed,
+                "routing table already reflects the new route, so the retry flag is required"
+            );
+
+            client
+                .retry_pending_runtime_group_subscription_refresh()
+                .await
+                .unwrap();
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            assert!(client.routing.snapshot().group_routes.iter().any(|route| {
+                route.group_id == group_id
+                    && route.transport_group_id == vec![0x33; 32]
+                    && route.endpoints == vec![TransportEndpoint("wss://next.example".into())]
+            }));
+            assert!(relay.subscription_count() > subscriptions_before);
+        }
+
+        // Case 2: a retained batch that dirties an unrelated group's route
+        // replayed during a succeeding scoped pass on `target_group` must leave
+        // `pending_runtime_group_subscription_refresh` armed for the other group.
+        {
+            let (_dir, _, _, app) = scripted_account("wss://relay.example");
+            let mut client = app.client("alice").await.unwrap();
+            let target_group = solo_group(&mut client, "scoped target").await;
+            let other_group = solo_group(&mut client, "other dirty group").await;
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+
+            let retained = marmot_session::AccountDeviceEffects {
+                events: vec![GroupEvent::GroupStateChanged {
+                    group_id: other_group.clone(),
+                    epoch: cgka_traits::EpochId(1),
+                    actor: None,
+                    change: cgka_traits::engine::GroupStateChange::GroupDisbanded,
+                    origin_commit_id: None,
+                }],
+                ..Default::default()
+            };
+            client.retain_applied_effects(&retained);
+            assert!(client.has_pending_effect_projections());
+
+            let empty = marmot_session::AccountDeviceEffects::default();
+            client
+                .observe_scheduled_convergence_effects_inner(&target_group, &empty, true)
+                .await
+                .unwrap();
+            assert!(!client.has_pending_effect_projections());
+            assert!(
+                client.has_pending_runtime_group_subscription_refresh(),
+                "replaying a retained dirty batch during scoped convergence must keep account subscription refresh armed"
+            );
         }
     }
 

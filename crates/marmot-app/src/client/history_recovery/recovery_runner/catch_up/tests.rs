@@ -1058,8 +1058,11 @@ async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
         .observe_scheduled_convergence_effects_inner(&target_group, &failed_effects, true)
         .await;
     assert!(
-        err.is_err(),
-        "publish failure effects must return Err from observe_scheduled_convergence_effects_inner"
+        matches!(
+            err,
+            Err(AppError::Publish(ref message)) if message.contains("terminal relay refusal")
+        ),
+        "publish failure effects must return the injected AppError::Publish, got {err:?}"
     );
     assert_unrelated_route_preserved(&client, "scoped convergence publish-failure flush");
 
