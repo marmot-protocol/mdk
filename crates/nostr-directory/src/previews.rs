@@ -578,29 +578,50 @@ fn read_row(conn: &Connection, key: &str) -> Result<Option<Stored>, DirectoryErr
     }))
 }
 
-/// The host-facing state of one row, without parsing its stored event.
-fn read_preview(
-    conn: &Connection,
-    key: &str,
-) -> Result<Option<PublicEventPreview>, DirectoryError> {
-    let row = conn
-        .query_row(
-            "SELECT event_json, fetched_at, share_reference FROM public_event_previews WHERE cache_key = ?1",
-            [key],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
-        )
-        .optional()?;
-    let Some((event_json, fetched_at, share_reference)) = row else {
-        return Ok(None);
-    };
-    Ok(Some(match event_json {
+const CACHED_PREVIEWS_BATCH_SELECT_SQL: &str =
+    "SELECT cache_key, event_json, fetched_at, share_reference, touched_at
+     FROM public_event_previews
+     WHERE cache_key IN (SELECT value FROM json_each(?1))";
+
+const CACHED_PREVIEWS_BATCH_TOUCH_SQL: &str = "UPDATE public_event_previews SET touched_at = ?2
+     WHERE cache_key IN (SELECT value FROM json_each(?1)) AND touched_at < ?3";
+
+fn preview_from_columns(
+    event_json: Option<String>,
+    fetched_at: i64,
+    share_reference: Option<String>,
+) -> Result<PublicEventPreview, DirectoryError> {
+    Ok(match event_json {
         None => PublicEventPreview::Deleted,
         Some(event_json) => PublicEventPreview::Present {
             event_json,
             fetched_at: u64::try_from(fetched_at).map_err(|_| corrupt_row())?,
             share_reference: share_reference.filter(|value| !value.is_empty()),
         },
-    }))
+    })
+}
+
+/// The host-facing state of one row, without parsing its stored event.
+fn read_preview(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<PublicEventPreview>, DirectoryError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT event_json, fetched_at, share_reference FROM public_event_previews WHERE cache_key = ?1",
+    )?;
+    let row = statement
+        .query_row([key], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .optional()?;
+    let Some((event_json, fetched_at, share_reference)) = row else {
+        return Ok(None);
+    };
+    preview_from_columns(event_json, fetched_at, share_reference).map(Some)
 }
 
 /// Encode the admitted target using only event-specific public relay hints.
@@ -868,31 +889,75 @@ impl<R: DirectoryResources> Directory<R> {
             .map(|reference| parse_reference(reference).map(|parsed| parsed.target.cache_key()))
             .collect::<Vec<_>>();
         let mut found = HashMap::new();
-        if keys.iter().any(Option::is_some) {
-            let cache = self.resources.cache_for_account(account)?;
-            let mut conn = cache.lock()?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let now = unix_now_seconds();
-            let unique = keys.iter().flatten().collect::<HashSet<_>>();
-            for key in unique {
-                if let Some(preview) = read_preview(&tx, key)? {
-                    found.insert(key.clone(), preview);
-                }
+        let mut unique = Vec::with_capacity(keys.len());
+        for key in keys.iter().flatten() {
+            if !unique.contains(&key.as_str()) {
+                unique.push(key.as_str());
             }
-            if !found.is_empty() {
-                for key in found.keys() {
-                    tx.execute(
+        }
+        if !unique.is_empty() {
+            let cache = self.resources.cache_for_account(account)?;
+            let conn = cache.lock()?;
+            let now = unix_now_seconds();
+            let now_i64 = i64_secs(now);
+            let touch_cutoff = i64_secs(now.saturating_sub(TOUCH_INTERVAL_SECONDS));
+            let mut stale_keys = Vec::new();
+            let raw_rows: Vec<(String, Option<String>, i64, Option<String>, i64)> =
+                if let [single] = unique.as_slice() {
+                    let mut statement = conn.prepare_cached(
+                        "SELECT cache_key, event_json, fetched_at, share_reference, touched_at
+                         FROM public_event_previews
+                         WHERE cache_key = ?1",
+                    )?;
+                    statement
+                        .query_row([single], |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        })
+                        .optional()?
+                        .into_iter()
+                        .collect()
+                } else {
+                    let keys_json = serde_json::to_string(&unique)?;
+                    let mut statement = conn.prepare_cached(CACHED_PREVIEWS_BATCH_SELECT_SQL)?;
+                    let rows = statement.query_map([&keys_json], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+            for (cache_key, event_json, fetched_at, share_reference, touched_at) in raw_rows {
+                let preview = preview_from_columns(event_json, fetched_at, share_reference)?;
+                if touched_at < touch_cutoff {
+                    stale_keys.push(cache_key.clone());
+                }
+                found.insert(cache_key, preview);
+            }
+            match stale_keys.as_slice() {
+                [] => {}
+                [single] => {
+                    let mut statement = conn.prepare_cached(
                         "UPDATE public_event_previews SET touched_at = ?2
                          WHERE cache_key = ?1 AND touched_at < ?3",
-                        params![
-                            key,
-                            i64_secs(now),
-                            i64_secs(now.saturating_sub(TOUCH_INTERVAL_SECONDS))
-                        ],
                     )?;
+                    statement.execute(params![single, now_i64, touch_cutoff])?;
+                }
+                many => {
+                    let stale_json = serde_json::to_string(many)?;
+                    let mut statement = conn.prepare_cached(CACHED_PREVIEWS_BATCH_TOUCH_SQL)?;
+                    statement.execute(params![&stale_json, now_i64, touch_cutoff])?;
                 }
             }
-            tx.commit()?;
         }
         Ok(references
             .iter()
