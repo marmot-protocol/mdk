@@ -245,6 +245,33 @@ impl From<marmot_app::WelcomeCancelReason> for InviteCancelReasonFfi {
     }
 }
 
+/// Outcome of a bounded single-group catch-up (`Marmot::catch_up_group`, mdk#2283).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum GroupCatchUpOutcomeFfi {
+    /// The group was not held by an unresolved epoch gap when catch-up started.
+    NotBehind,
+    /// The group's local epoch advanced or its epoch-gap hold cleared within the budget.
+    CaughtUp,
+    /// Targeted catch-up ran out of actionable progress without clearing the hold.
+    StillBehind,
+    /// The wait budget expired before the group caught up.
+    TimedOut,
+    /// The wait was cancelled or the runtime began shutting down.
+    Cancelled,
+}
+
+impl From<marmot_app::GroupCatchUpOutcome> for GroupCatchUpOutcomeFfi {
+    fn from(value: marmot_app::GroupCatchUpOutcome) -> Self {
+        match value {
+            marmot_app::GroupCatchUpOutcome::NotBehind => Self::NotBehind,
+            marmot_app::GroupCatchUpOutcome::CaughtUp => Self::CaughtUp,
+            marmot_app::GroupCatchUpOutcome::StillBehind => Self::StillBehind,
+            marmot_app::GroupCatchUpOutcome::TimedOut => Self::TimedOut,
+            marmot_app::GroupCatchUpOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
 /// A group change of yours that was not applied (mdk#2332): its call
 /// answered `CompletionUnknown`, or `AcceptedPending` for a queued change, and
 /// MDK then gave its commit up. Nothing reached members and nothing sends it

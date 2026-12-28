@@ -14,8 +14,8 @@ use crate::conversions::{
     AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppExpiredInvitationFfi, AppGroupMemberIdsFfi,
     AppGroupMemberRecordFfi, AppGroupMlsStateFfi, AppGroupRecordFfi, AppInvitePlanFfi,
     AppQuarantinedGroupFfi, DetailedGroupCreationResultFfi, DisbandRequestFfi,
-    ExternalTreeInviteAcceptOutcomeFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi,
-    GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
+    ExternalTreeInviteAcceptOutcomeFfi, GroupAppComponentFfi, GroupCatchUpOutcomeFfi,
+    GroupCommitDeliveryFfi, GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
     GroupInviteDeclineResultFfi, GroupInviteResultFfi, GroupMaintenanceStatusFfi,
     GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMutationResultFfi, GroupRosterFfi,
     InviteMembersResultFfi, InviteMembersWithPlanResultFfi, KeyPackageMaintenanceStatusFfi,
@@ -1175,6 +1175,29 @@ impl Marmot {
             .update_message_retention(&account_ref, &group_id, disappearing_message_secs)
             .await?;
         Ok(summary.into())
+    }
+
+    /// Run a bounded, targeted history catch-up for a single group's routes
+    /// (mdk#2283), bypassing per-route/relay recovery backoff and cooldowns for
+    /// that group alone. Call after a group change fails with `GroupCatchingUp`
+    /// (or proactively before a group change): if this returns `CaughtUp` or
+    /// `NotBehind`, re-invoke the normal group-change command once; otherwise
+    /// wait or ask the user before calling `acknowledge_group_catching_up`.
+    /// `max_wait_ms` defaults to 5000 ms when `None` and is clamped to at most
+    /// 30000 ms.
+    pub async fn catch_up_group(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        max_wait_ms: Option<u32>,
+    ) -> Result<GroupCatchUpOutcomeFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        let budget = max_wait_ms.map(|ms| std::time::Duration::from_millis(u64::from(ms)));
+        Ok(self
+            .runtime
+            .catch_up_group(&account_ref, &group_id, budget)
+            .await?
+            .into())
     }
 
     /// After a group change fails with `GroupCatchingUp`, record that the user

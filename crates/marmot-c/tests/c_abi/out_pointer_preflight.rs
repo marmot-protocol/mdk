@@ -11,7 +11,7 @@ use marmot_c::commands::marmot_notification_subscription_event_free;
 use marmot_c::commands::{
     marmot_account_selected_relays_only, marmot_begin_onboarding,
     marmot_begin_onboarding_with_options, marmot_catch_up_accounts,
-    marmot_catch_up_accounts_with_id, marmot_group_app_component,
+    marmot_catch_up_accounts_with_id, marmot_catch_up_group, marmot_group_app_component,
     marmot_pending_welcome_deliveries, marmot_send_prepared_media_reply_with_client_token,
     marmot_send_prepared_media_with_client_token, marmot_set_group_archived,
     marmot_update_app_component,
@@ -1171,4 +1171,65 @@ fn catch_up_accounts_and_notification_next_event_preflight_and_emit_drain_marker
     unsafe { marmot_notification_subscription_event_free(event2) };
 
     unsafe { marmot_notifications_subscription_free(sub) };
+}
+
+#[test]
+fn catch_up_group_preflights_null_out_and_returns_not_behind_on_healthy_group() {
+    let mut fixture = ClientFixture::new();
+    fixture.populate();
+
+    // NULL out-pointer is rejected before dispatching.
+    assert_eq!(
+        unsafe {
+            marmot_catch_up_group(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        },
+        MarmotStatus::NullPointer
+    );
+
+    // Default budget (`has_max_wait_ms = 0`) on a healthy group returns `NotBehind`.
+    let mut default_outcome = marmot_c::types::group::MarmotGroupCatchUpOutcome::TimedOut;
+    assert_eq!(
+        unsafe {
+            marmot_catch_up_group(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                0,
+                0,
+                &raw mut default_outcome,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    assert_eq!(
+        default_outcome,
+        marmot_c::types::group::MarmotGroupCatchUpOutcome::NotBehind
+    );
+
+    // Explicit budget (`has_max_wait_ms = 1, max_wait_ms = 500`) forwards cleanly and returns `NotBehind`.
+    let mut bounded_outcome = marmot_c::types::group::MarmotGroupCatchUpOutcome::TimedOut;
+    assert_eq!(
+        unsafe {
+            marmot_catch_up_group(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                1,
+                500,
+                &raw mut bounded_outcome,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    assert_eq!(
+        bounded_outcome,
+        marmot_c::types::group::MarmotGroupCatchUpOutcome::NotBehind
+    );
 }

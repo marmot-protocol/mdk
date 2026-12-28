@@ -315,9 +315,11 @@ The hidden legacy `group` namespace keeps `create`, `members`, `invite` (with `-
 `set-avatar-url` working.
 
 **Groups that are still catching up.** While this device's epoch-gap recovery says the group may have moved on without it,
-group changes (membership, admins, profile, image, retention, disbanding) fail with JSON error code
-`group_catching_up`. A change from a stale epoch can split the group for everyone. Retry once the group syncs, or pass
-`--accept-stale` to make the change anyway; scheduled self-updates wait up to a day for the group to catch up.
+group changes (membership, admins, profile, image, retention, disbanding) first run a single bounded catch-up for that
+group's routes and retry the change once if the group catches up. If the group is still behind after that catch-up, the
+command fails with JSON error code `group_catching_up`. A change from a stale epoch can split the group for everyone.
+Retry once the group syncs, or pass `--accept-stale` to make the change anyway; scheduled self-updates wait up to a day
+for the group to catch up.
 
 **Changes not yet on every relay.** A group change counts as published once one group relay accepts it; MDK keeps
 retrying the others with the same event. Until they accept it, members who read only those relays cannot follow it, so

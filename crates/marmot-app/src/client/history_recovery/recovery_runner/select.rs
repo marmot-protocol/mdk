@@ -1738,6 +1738,11 @@ pub(super) struct SweepPlan {
     /// settlement's audit row compares against. `None` for a unit storage has
     /// no row for yet.
     pub(super) prior: Option<RecoveryUnit>,
+    /// True for foreground single-group catch-up (`catch_up_group`, mdk#2283):
+    /// exempts fetched bytes from the shared `account_recovery_budget` hourly
+    /// breaker and preserves active relay cooldowns on failure while keeping
+    /// audit byte measurements intact.
+    pub(super) foreground: bool,
 }
 
 /// One route begun inside a quiet-sweep batch.
@@ -1772,6 +1777,7 @@ fn plan_unit(
     fetch_until: Option<u64>,
     relay_observed_cap: Option<u32>,
     allow_cooldown_probe_since: Option<u64>,
+    bypass_backoffs: bool,
 ) -> StorageResult<Option<SweepPlan>> {
     let app = turn.app;
     let now = turn.now;
@@ -1790,7 +1796,8 @@ fn plan_unit(
     {
         return Ok(None);
     }
-    if !best_effort
+    if !bypass_backoffs
+        && !best_effort
         && turn.repair_until.is_none()
         && !route.window
         && app
@@ -1800,18 +1807,19 @@ fn plan_unit(
     {
         return Ok(None);
     }
-    if app
-        .recovery_account_paused_until(&policy.unit, now)?
-        .is_some_and(|until| until > now)
-        || relay_health(app, &mut BTreeMap::new(), &key.relay, &policy.unit, now)?
-            .blocks_attempt(allow_cooldown_probe_since)
+    if !bypass_backoffs
+        && (app
+            .recovery_account_paused_until(&policy.unit, now)?
+            .is_some_and(|until| until > now)
+            || relay_health(app, &mut BTreeMap::new(), &key.relay, &policy.unit, now)?
+                .blocks_attempt(allow_cooldown_probe_since))
     {
         return Ok(None);
     }
     let unit = app.recovery_unit(&key.route, &key.relay)?;
     if !best_effort
         && unit.as_ref().is_some_and(|unit| {
-            unit.next_attempt_at_seconds > now
+            (!bypass_backoffs && unit.next_attempt_at_seconds > now)
                 || matches!(unit.state, RecoveryUnitState::Broken(_)) && !unit.probe
         })
     {
@@ -1857,6 +1865,7 @@ fn plan_unit(
         local,
         mark,
         recheck: false,
+        foreground: bypass_backoffs,
     });
     let read = caps;
     let caps = match read {
@@ -1887,6 +1896,7 @@ fn plan_unit(
         mark,
         compare,
         prior: unit,
+        foreground: bypass_backoffs,
     }))
 }
 
@@ -1974,6 +1984,7 @@ pub(super) fn begin_batch(
             primary.fetch_until,
             current_relay_observed_cap,
             allow_cooldown_probe_since,
+            false,
         )?
         else {
             return Ok((rearmed, None));
@@ -2047,6 +2058,7 @@ pub(super) fn begin_batch(
                 peer.fetch_until,
                 current_relay_observed_cap,
                 allow_cooldown_probe_since,
+                false,
             )?
             else {
                 continue;
@@ -2112,6 +2124,70 @@ pub(super) fn begin_batch(
             rearmed as u64,
         );
     }
+    Ok(begun)
+}
+
+/// Begin one single-route debt quantum for a caller-triggered single-group
+/// catch-up (mdk#2283), bypassing unit backoff, route pacing/quota, relay
+/// cooldown, and account hourly breaker caps while still skipping `Broken`
+/// units without a live probe (to avoid thrashing permanently broken/refused
+/// relays) and honoring staging backpressure.
+pub(super) fn begin_catch_up_unit(
+    turn: &DebtTurn<'_>,
+    admission: &mut Admission<'_>,
+    candidate: &Candidate,
+    caps: Option<RelayCaps>,
+    compares: bool,
+    policy: &RecoveryRunnerPolicy,
+) -> StorageResult<Option<SweepPlan>> {
+    let app = turn.app;
+    let now = turn.now;
+    let relay = candidate.key.relay.as_str();
+    let is_inbox = matches!(candidate.key.route, TransportReconciliationRoute::Inbox);
+    let current_relay_observed_cap =
+        relay_observed_cap_for_current_routes(app, turn.routes, is_inbox, relay)?;
+    let begun = app.with_transaction(|| {
+        let has_route = turn.routes.iter().any(|route| {
+            route.route == candidate.key.route
+                && !suspended(route)
+                && route
+                    .relays()
+                    .any(|(r, effort)| r == relay && effort == candidate.best_effort)
+        });
+        if !has_route {
+            return Ok(None);
+        }
+        // Intentionally do NOT call `record_recovery_relay_caps` here: that
+        // scans every broken/saturated unit sharing `relay` across all groups
+        // and re-arms them. Use discovered `caps` strictly for this target
+        // group's plan so unrelated groups' units stay untouched.
+        let Some(plan) = plan_unit(
+            turn,
+            admission,
+            &candidate.key,
+            candidate.best_effort,
+            caps,
+            compares,
+            policy,
+            candidate.fetch_until,
+            current_relay_observed_cap,
+            None,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !plan.best_effort {
+            let planned: Option<RecoveryRelayCaps> = plan.caps.map(recovery_caps);
+            app.begin_recovery_unit_attempt_foreground(
+                &plan.key.route,
+                &plan.key.relay,
+                planned,
+                now,
+            )?;
+        }
+        Ok::<_, cgka_traits::storage::StorageError>(Some(plan))
+    })?;
     Ok(begun)
 }
 

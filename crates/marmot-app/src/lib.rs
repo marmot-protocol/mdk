@@ -1664,6 +1664,50 @@ pub enum GroupPendingCommitState {
     Stuck,
 }
 
+/// Minimum time budget honored by [`MarmotAppRuntime::catch_up_group`]
+/// (mdk#2283). Smaller caller values (including zero) are clamped to this floor.
+pub const MIN_GROUP_CATCH_UP_BUDGET: Duration = Duration::from_millis(1);
+
+/// Default time budget for a caller-triggered single-group catch-up
+/// (`MarmotAppRuntime::catch_up_group`, mdk#2283).
+pub const DEFAULT_GROUP_CATCH_UP_BUDGET: Duration = Duration::from_secs(5);
+
+/// Maximum time budget honored by [`MarmotAppRuntime::catch_up_group`]
+/// (mdk#2283). Larger caller values are clamped to this ceiling.
+pub const MAX_GROUP_CATCH_UP_BUDGET: Duration = Duration::from_secs(30);
+
+/// Clamp an optional caller budget for [`MarmotAppRuntime::catch_up_group`] to
+/// `[MIN_GROUP_CATCH_UP_BUDGET, MAX_GROUP_CATCH_UP_BUDGET]`, defaulting to
+/// [`DEFAULT_GROUP_CATCH_UP_BUDGET`] when `None`.
+pub(crate) fn clamp_group_catch_up_budget(budget: Option<Duration>) -> Duration {
+    budget
+        .unwrap_or(DEFAULT_GROUP_CATCH_UP_BUDGET)
+        .clamp(MIN_GROUP_CATCH_UP_BUDGET, MAX_GROUP_CATCH_UP_BUDGET)
+}
+
+/// Result of a bounded, targeted single-group catch-up attempt
+/// (`MarmotAppRuntime::catch_up_group`, mdk#2283).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupCatchUpOutcome {
+    /// The group was not held behind an active epoch-gap catch-up gate when
+    /// the call began; no targeted fetch was started.
+    NotBehind,
+    /// The group's local epoch advanced past the stalled epoch or its
+    /// epoch-gap catch-up gate cleared. The caller may retry the group change
+    /// once without acknowledging fork risk.
+    CaughtUp,
+    /// Targeted catch-up exhausted the actionable work on the group's routes
+    /// without clearing the epoch gap (for example, relays returned nothing
+    /// new, failed or refused, or the group has no servable required relays).
+    StillBehind,
+    /// The catch-up budget expired before the group caught up.
+    TimedOut,
+    /// The caller cancelled the wait or runtime shutdown began before catch-up
+    /// finished.
+    Cancelled,
+}
+
 impl From<marmot_session::PendingCommit> for GroupPendingCommit {
     fn from(commit: marmot_session::PendingCommit) -> Self {
         let urls = |endpoints: Vec<cgka_traits::TransportEndpoint>| {

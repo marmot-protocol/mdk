@@ -175,7 +175,7 @@ pub(crate) fn future_size<F: Future>(_: impl FnOnce() -> F) -> usize {
     std::mem::size_of::<F>()
 }
 
-fn self_update_waits_for_epoch_gap(open_since_ms: u64, now_ms: u64) -> bool {
+pub(crate) fn self_update_waits_for_epoch_gap(open_since_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(open_since_ms) < EPOCH_GAP_SELF_UPDATE_HOLD_MS
 }
 
@@ -8643,6 +8643,38 @@ impl AppClient {
         }
     }
 
+    /// Run one bounded, targeted catch-up for `group_id` when it is currently
+    /// held behind an active epoch-gap gate (`GroupCatchingUp`, mdk#2283).
+    ///
+    /// Returns [`GroupCatchUpOutcome::NotBehind`] immediately when the group is
+    /// not behind. Otherwise wakes a single-group, backoff-bypassing fetch +
+    /// drain inside the existing recovery runner scoped strictly to `group_id`'s
+    /// current and retained routes, returning as soon as the epoch advances /
+    /// gap clears, no actionable work remains, the clamped `budget` expires, or
+    /// cancellation/shutdown begins.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn catch_up_group(
+        &mut self,
+        group_id: &GroupId,
+        budget: Option<Duration>,
+    ) -> Result<crate::GroupCatchUpOutcome, AppError> {
+        let deadline = tokio::time::Instant::now() + crate::clamp_group_catch_up_budget(budget);
+        self.catch_up_group_until_cancellable(group_id, deadline, None, &|| false, None)
+            .await
+    }
+
+    pub(crate) async fn catch_up_group_until_cancellable(
+        &mut self,
+        group_id: &GroupId,
+        deadline: tokio::time::Instant,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        spawned: Option<&mut history_recovery::recovery_runner::host::SpawnedRunner>,
+    ) -> Result<crate::GroupCatchUpOutcome, AppError> {
+        self.catch_up_group_through_runner(group_id, deadline, shutdown, cancelled, spawned)
+            .await
+    }
+
     /// Record that the user accepts the fork risk of changing a group that is
     /// still catching up, after [`AppError::GroupCatchingUp`]. The next group
     /// change attempt at the current local epoch proceeds; the attempt
@@ -8953,7 +8985,7 @@ impl AppClient {
     /// [`EPOCH_GAP_SELF_UPDATE_HOLD_MS`] (24 hours) and lifted once automatic
     /// epoch-gap recovery has given up (parked after exhausting visits or
     /// retired via `dismiss_history_notice`).
-    fn group_change_catching_up(
+    pub(crate) fn group_change_catching_up(
         &self,
         group_id: &GroupId,
         epoch: cgka_traits::EpochId,

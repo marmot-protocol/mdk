@@ -262,6 +262,11 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
         } else {
             self.meter.bytes.swap(0, Ordering::Relaxed)
         };
+        let charged_bytes = if self.plan.foreground {
+            0
+        } else {
+            fetched_bytes
+        };
         let Some(deliveries) = route_events(self.host, &self.plan.key.relay, events).await else {
             // Nothing was written: settlement charges these bytes instead.
             self.meter.bytes.fetch_add(fetched_bytes, Ordering::Relaxed);
@@ -278,7 +283,7 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
         let staged = self
             .host
             .scoped_turn(routes, move |turn| {
-                stage(turn, &key, &deliveries, fetched_bytes, range, mark)
+                stage(turn, &key, &deliveries, charged_bytes, range, mark)
             })
             .await;
         let stop = match staged {
@@ -1088,8 +1093,10 @@ pub(super) fn settle(
         } else {
             None
         };
-        if report.unstaged_bytes > 0 {
-            // A slice that proves nothing: the bytes alone.
+        if report.unstaged_bytes > 0 && !plan.foreground {
+            // A slice that proves nothing: the bytes alone (exempt for
+            // foreground single-group catch-up so it cannot trip the shared
+            // account hourly byte breaker).
             turn.app.stage_recovery_slice(
                 &RecoveryStagedSlice {
                     route: &key.route,
@@ -1103,15 +1110,27 @@ pub(super) fn settle(
                 turn.now,
             )?;
         }
-        let unit = turn.app.settle_recovery_unit_with_pacing(
-            &key.route,
-            &key.relay,
-            outcome,
-            saturated_second,
-            route_pacing,
-            &policy.unit,
-            turn.now,
-        )?;
+        let unit = if plan.foreground {
+            turn.app.settle_recovery_unit_foreground(
+                &key.route,
+                &key.relay,
+                outcome,
+                saturated_second,
+                route_pacing,
+                &policy.unit,
+                turn.now,
+            )?
+        } else {
+            turn.app.settle_recovery_unit_with_pacing(
+                &key.route,
+                &key.relay,
+                outcome,
+                saturated_second,
+                route_pacing,
+                &policy.unit,
+                turn.now,
+            )?
+        };
         let after_health = if checks_cooldown {
             turn.app.recovery_relay_health(&key.relay)?
         } else {
@@ -1326,6 +1345,7 @@ mod tests {
             mark: batch_mark,
             compare: None,
             prior: None,
+            foreground: false,
         };
         let staged_input = BatchRouteStage {
             deliveries: Some(Vec::new()),

@@ -3996,3 +3996,151 @@ fn observed_caps_cache_bounds_churned_negative_entries_while_keeping_active_unit
         .trace_queries_for_test(TraceEventCodes::empty(), None)
         .unwrap();
 }
+
+#[test]
+fn clear_recovery_route_pacing_and_budget_for_routes_spares_unrelated_routes() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let policy = RecoveryUnitPolicy {
+        slow_route_demote_streak: 2,
+        slow_route_backoff_streak: 2,
+        slow_route_backoff_base_seconds: 30,
+        slow_route_backoff_cap_seconds: 300,
+        ..POLICY
+    };
+    let target_a = TransportReconciliationRoute::Group([0xaa; 32]);
+    let target_b = TransportReconciliationRoute::Group([0xab; 32]);
+    let unrelated = TransportReconciliationRoute::Group([0xcc; 32]);
+
+    for route in [&target_a, &target_b, &unrelated] {
+        for step in 0..2u64 {
+            let now = NOW + step;
+            app.begin_recovery_unit_attempt(route, RELAY, None, now)
+                .unwrap();
+            app.settle_recovery_unit_with_pacing(
+                route,
+                RELAY,
+                RecoveryUnitOutcome::NoProgress,
+                None,
+                RecoveryRoutePacingUpdate::Slow,
+                &policy,
+                now,
+            )
+            .unwrap();
+        }
+    }
+
+    let account_before = app.recovery_account_usage(NOW + 5).unwrap();
+    assert!(account_before.attempts >= 6);
+    assert!(
+        app.recovery_route_schedule(&target_a, &policy, NOW + 5)
+            .unwrap()
+            .route_due_at()
+            > NOW + 5
+    );
+    assert!(
+        app.recovery_route_schedule(&unrelated, &policy, NOW + 5)
+            .unwrap()
+            .route_due_at()
+            > NOW + 5
+    );
+
+    app.clear_recovery_route_pacing_and_budget_for_routes(&[
+        target_a.clone(),
+        target_b.clone(),
+        TransportReconciliationRoute::Inbox,
+    ])
+    .unwrap();
+
+    assert_eq!(
+        app.recovery_route_schedule(&target_a, &policy, NOW + 5)
+            .unwrap(),
+        RecoveryRouteSchedule::default()
+    );
+    assert_eq!(
+        app.recovery_route_schedule(&target_b, &policy, NOW + 5)
+            .unwrap(),
+        RecoveryRouteSchedule::default()
+    );
+    assert!(
+        app.recovery_route_schedule(&unrelated, &policy, NOW + 5)
+            .unwrap()
+            .route_due_at()
+            > NOW + 5,
+        "clearing target group routes must leave unrelated group pacing intact"
+    );
+    assert!(
+        app.recovery_route_usage(&unrelated, NOW + 5)
+            .unwrap()
+            .attempts
+            >= 2,
+        "clearing target group routes must leave unrelated group route budget intact"
+    );
+    assert_eq!(
+        app.recovery_account_usage(NOW + 5).unwrap(),
+        account_before,
+        "clearing target group routes must preserve account_recovery_budget"
+    );
+}
+
+#[test]
+fn settle_recovery_unit_foreground_preserves_active_cooldown_on_unreachable_and_rate_limited() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let route = TransportReconciliationRoute::Group([0x99u8; 32]);
+    let policy = TEST_POLICY;
+
+    // Put the relay into an active durable cooldown via normal background
+    // unreachable attempts.
+    for i in 0..policy.cooldown_after_unreachable {
+        let now = NOW + i as u64;
+        app.begin_recovery_unit_attempt(&route, RELAY, None, now)
+            .unwrap();
+        app.settle_recovery_unit(
+            &route,
+            RELAY,
+            RecoveryUnitOutcome::Unreachable,
+            &policy,
+            now,
+        )
+        .unwrap();
+    }
+    let before = app
+        .recovery_relay_health(RELAY)
+        .unwrap()
+        .expect("relay health row")
+        .cooldown
+        .expect("relay should be cooling down");
+    assert!(before.1 > NOW + 10);
+
+    // Foreground `Unreachable` and `RateLimited` settlements while the relay is
+    // already cooling must preserve both `since` and `until` rather than
+    // escalating the shared cooldown.
+    for (offset, outcome) in [
+        (10, RecoveryUnitOutcome::Unreachable),
+        (11, RecoveryUnitOutcome::RateLimited),
+    ] {
+        app.begin_recovery_unit_attempt_foreground(&route, RELAY, None, NOW + offset)
+            .unwrap();
+        app.settle_recovery_unit_foreground(
+            &route,
+            RELAY,
+            outcome,
+            None,
+            RecoveryRoutePacingUpdate::Unchanged,
+            &policy,
+            NOW + offset,
+        )
+        .unwrap();
+        let after = app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .expect("relay health row")
+            .cooldown
+            .expect("cooldown must remain active");
+        assert_eq!(
+            after, before,
+            "foreground {outcome:?} must not escalate an active shared relay cooldown"
+        );
+    }
+}

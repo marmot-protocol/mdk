@@ -1369,6 +1369,12 @@ Replace one optional application-owned component through an admin-authorized MLS
 
 Set the per-group disappearing-message retention, wrapping the engine's `update_message_retention`. `disappearing_message_secs` of `0` disables expiry; any positive value is the retention window in seconds. Thin passthrough over the already-public engine API (mdk#571).
 
+### `Marmot::catch_up_group`
+
+**Current.**
+
+Run a bounded, targeted history catch-up for one group's current and retained routes (mdk#2283). Preempts background recovery lanes inside the account's existing recovery runner, bypasses epoch-gap retry backoff, unit backoff, route pacing, relay cooldown, local failure backoff, and the account hourly breaker for that group's routes alone (leaving unrelated groups' recovery debt and windows untouched, and skipping permanently broken relays), drains staged events for the group oldest-first, and settles any pending convergence pass within the remaining budget. Returns `GroupCatchUpOutcomeFfi`: `NotBehind` if the group is not actively held by an epoch gap, `CaughtUp` as soon as the local epoch advances or the hold clears, `StillBehind` when no actionable progress remains, `TimedOut` when the budget expires, or `Cancelled` when runtime shutdown begins or an internal catch-up wait is cancelled. Host-side Swift `Task` cancellation throws `CancellationError` (via `uniffi_async_export`), distinct from returning `GroupCatchUpOutcomeFfi.cancelled`. `max_wait_ms` defaults to 5000 ms when `None` and is clamped to `[1 ms, 30000 ms]`. After a group change fails with `GroupCatchingUp`, call `catch_up_group` once and re-invoke the normal group-change method if it returns `CaughtUp` or `NotBehind`; only prompt the user and call `acknowledge_group_catching_up` if the group remains behind. Runs on the account worker; performs network I/O against the group's relays.
+
 ### `Marmot::acknowledge_group_catching_up`
 
 **Current.**

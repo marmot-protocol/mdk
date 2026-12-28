@@ -438,7 +438,13 @@ fn uncover_on_route_tx(
     let _route_local_uncover = crate::cross::handles::enter_route_local_uncover();
     remove_coverage_tx(conn, Some(route), relays, since, until_seconds)?;
     goal_tx(conn, route, since, reopen_settled)?;
-    log_uncover_tx(conn, Some(route), &[(since, until_seconds)], now_seconds)?;
+    log_uncover_tx(
+        conn,
+        Some(route),
+        relays,
+        &[(since, until_seconds)],
+        now_seconds,
+    )?;
     match opened {
         Some(gap) => retire_opened_before_copy_tx(conn, route, gap),
         None => Ok(()),
@@ -570,6 +576,7 @@ fn remove_coverage_tx(
 fn log_uncover_tx(
     conn: &Connection,
     route: Option<&TransportReconciliationRoute>,
+    relays: Option<&[String]>,
     ranges: &[(u64, Option<u64>)],
     now_seconds: u64,
 ) -> StorageResult<()> {
@@ -604,7 +611,7 @@ fn log_uncover_tx(
         )
         .storage()?;
     }
-    crate::app::recovery_units::probe_on_uncover_tx(conn, route, ranges, now_seconds)?;
+    crate::app::recovery_units::probe_on_uncover_tx(conn, route, relays, ranges, now_seconds)?;
     prune_uncover_log_tx(conn, None)
 }
 
@@ -681,7 +688,7 @@ pub(crate) fn uncover_loss_tx(
     )
     .storage()?;
     remove_coverage_tx(conn, None, None, floor_seconds, None)?;
-    log_uncover_tx(conn, None, &[(floor_seconds, None)], now_seconds)
+    log_uncover_tx(conn, None, None, &[(floor_seconds, None)], now_seconds)
 }
 
 /// Every route is settled below `floor_seconds`: its goal starts no lower,
@@ -2939,6 +2946,7 @@ mod tests {
             .with_transaction(|| {
                 log_uncover_tx(
                     &*storage.lock()?,
+                    None,
                     None,
                     &[(now.saturating_sub(120), None)],
                     now,
