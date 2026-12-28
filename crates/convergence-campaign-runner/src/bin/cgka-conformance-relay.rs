@@ -17,6 +17,7 @@ use cgka_conformance_simulator::{
 use convergence_campaign_runner::file_control_relay_builder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 // A NIP-11 request or WebSocket upgrade head is far smaller.
@@ -73,7 +74,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .trim_end_matches('/')
         .parse::<SocketAddr>()?;
     let listener = TcpListener::bind(options.bind).await?;
-    tokio::spawn(serve_front(listener, upstream));
     let _blossom = if let Some(blossom_bind) = options.blossom_bind {
         let blossom_listener = TcpListener::bind(blossom_bind).await?;
         Some(LoopbackBlossomServer::from_listener(
@@ -90,13 +90,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         state = "ready",
         loopback_advertisement = options.advertise_ip.is_loopback()
     );
-    std::future::pending::<()>().await;
+    serve_front(listener, upstream).await;
     Ok(())
 }
 
 async fn serve_front(listener: TcpListener, upstream: SocketAddr) {
+    let mut connections = JoinSet::new();
     loop {
-        let (inbound, _) = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+        };
+        let (inbound, _) = match accepted {
             Ok(accepted) => accepted,
             Err(_) => {
                 tracing::warn!(
@@ -108,7 +113,7 @@ async fn serve_front(listener: TcpListener, upstream: SocketAddr) {
                 continue;
             }
         };
-        tokio::spawn(serve_connection(inbound, upstream));
+        connections.spawn(serve_connection(inbound, upstream));
     }
 }
 
@@ -209,17 +214,17 @@ fn parse_relay_options(
 mod tests {
     use super::*;
 
-    async fn front_with_upstream() -> (SocketAddr, TcpListener) {
+    async fn front_with_upstream() -> (SocketAddr, TcpListener, tokio::task::JoinHandle<()>) {
         let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let front = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = front.local_addr().unwrap();
-        tokio::spawn(serve_front(front, upstream.local_addr().unwrap()));
-        (address, upstream)
+        let task = tokio::spawn(serve_front(front, upstream.local_addr().unwrap()));
+        (address, upstream, task)
     }
 
     #[tokio::test]
     async fn campaign_relay_front_serves_the_production_information_document() {
-        let (front, upstream) = front_with_upstream().await;
+        let (front, upstream, task) = front_with_upstream().await;
         let mut client = TcpStream::connect(front).await.unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: relay\r\nAccept: application/nostr+json\r\n\r\n")
@@ -240,11 +245,12 @@ mod tests {
                 .is_err(),
             "a NIP-11 request must not open a relay connection"
         );
+        task.abort();
     }
 
     #[tokio::test]
     async fn campaign_relay_front_passes_other_connections_through_unchanged() {
-        let (front, upstream) = front_with_upstream().await;
+        let (front, upstream, task) = front_with_upstream().await;
         let opening = b"GET / HTTP/1.1\r\nHost: relay\r\nUpgrade: websocket\r\nAccept: application/nostr+json\r\n\r\nframe";
         let mut client = TcpStream::connect(front).await.unwrap();
         client.write_all(opening).await.unwrap();
@@ -256,6 +262,33 @@ mod tests {
         let mut reply = [0; 5];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"reply");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn aborting_campaign_relay_front_closes_active_proxied_connections() {
+        let (front, upstream, task) = front_with_upstream().await;
+        let opening = b"GET / HTTP/1.1\r\nHost: relay\r\nUpgrade: websocket\r\n\r\n";
+        let mut client = TcpStream::connect(front).await.unwrap();
+        client.write_all(opening).await.unwrap();
+        let (mut relay, _) = upstream.accept().await.unwrap();
+        let mut received = vec![0; opening.len()];
+        relay.read_exact(&mut received).await.unwrap();
+
+        task.abort();
+        let _ = task.await;
+
+        let mut buf = [0u8; 1];
+        let client_eof = timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("client socket must close when serve_front is aborted")
+            .unwrap();
+        assert_eq!(client_eof, 0);
+        let relay_eof = timeout(Duration::from_secs(2), relay.read(&mut buf))
+            .await
+            .expect("upstream socket must close when serve_front is aborted")
+            .unwrap();
+        assert_eq!(relay_eof, 0);
     }
 
     #[test]
