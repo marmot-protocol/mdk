@@ -58,6 +58,7 @@ pub struct RuntimeAccountAttentionSubscription {
     pub snapshot: AccountAttentionSnapshot,
     updates: watch::Receiver<Result<AccountAttentionSnapshot, Arc<AppError>>>,
     stopping: watch::Receiver<bool>,
+    _task: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl RuntimeAccountAttentionSubscription {
     /// A catalog read failure is explicit at the stream level. Individual account
@@ -228,7 +229,7 @@ impl MarmotAppRuntime {
             accounts: entries(&states),
         };
         let (updates, receiver) = watch::channel(Ok(snapshot.clone()));
-        tokio::spawn(run(
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run(
             self.accounts.clone(),
             accounts,
             states,
@@ -236,11 +237,12 @@ impl MarmotAppRuntime {
             sources,
             stopping.clone(),
             updates,
-        ));
+        )));
         Ok(RuntimeAccountAttentionSubscription {
             snapshot,
             updates: receiver,
             stopping,
+            _task: task,
         })
     }
 }

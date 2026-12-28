@@ -141,6 +141,7 @@ pub struct RuntimeChatListWindowSubscription {
     handle: ChatListWindowHandle,
     updates: watch::Receiver<Result<ChatListWindowSnapshot, ChatListWindowError>>,
     stopping: watch::Receiver<bool>,
+    _task: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl RuntimeChatListWindowSubscription {
     pub fn window_handle(&self) -> ChatListWindowHandle {
@@ -280,7 +281,7 @@ impl MarmotAppRuntime {
         let snapshot = snapshot(read, &position, generation, 0, view);
         let (updates, rx) = watch::channel(Ok(snapshot.clone()));
         let (commands, command_rx) = mpsc::channel(8);
-        tokio::spawn(run(
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run(
             reader,
             position,
             (snapshot.clone(), mute_wake),
@@ -295,12 +296,13 @@ impl MarmotAppRuntime {
             resets,
             command_rx,
             updates,
-        ));
+        )));
         Ok(RuntimeChatListWindowSubscription {
             snapshot,
             handle: ChatListWindowHandle { commands },
             updates: rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
+            _task: task,
         })
     }
 }

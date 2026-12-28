@@ -3000,6 +3000,7 @@ async fn message_subscription_recv_ends_when_runtime_shutdown_begins() {
         snapshot: Vec::new(),
         updates,
         stopping: lifecycle.subscribe_shutdown(),
+        _task: None,
     };
 
     lifecycle.begin_shutdown();
@@ -3286,6 +3287,7 @@ fn timeline_subscription_with(
         published_revision: Default::default(),
         deferred_signal: None,
         closed: false,
+        _task: None,
     };
     (block_policy, subscription)
 }
