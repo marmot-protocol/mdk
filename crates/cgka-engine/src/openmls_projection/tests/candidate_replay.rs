@@ -4,7 +4,7 @@
 
 use super::{
     CANDIDATE_REPLAY_BUDGET_FLOOR, CANDIDATE_REPLAY_BUDGET_SLACK, CandidateBranchPeel,
-    ReplayProfilePolicy, candidate_branch_peel, own_commit_checkpoint_id,
+    ReplayProfilePolicy, own_commit_checkpoint_id,
 };
 // Stands still at zero: a zero deadline has passed, and a later one never comes.
 use super::resumable::StoppedClock;
@@ -628,6 +628,26 @@ fn graph_inputs(
     .unwrap()
 }
 
+/// Every candidate path of `inputs`, searched in one go.
+fn search_paths(
+    ctx: super::ReplayContext<'_, SqliteAccountStorage>,
+    inputs: &super::StoredOpenMlsGraphInputs,
+    budget: &mut super::ReplayBudget,
+) -> super::StoredOpenMlsCandidatePathResult {
+    let mut search = super::resumable::CandidateSearch::new(
+        inputs.commit_messages.clone(),
+        &inputs.pending_messages,
+        inputs.replay_start_epoch,
+    )
+    .unwrap();
+    assert!(
+        search
+            .advance(ctx, budget, &mut super::ReplaySlice::unlimited())
+            .unwrap()
+    );
+    search.finish()
+}
+
 fn retained_intent(group_id: &GroupId, id: &[u8]) -> QueuedOutboundIntent {
     QueuedOutboundIntent {
         id: MessageId::new(id.to_vec()),
@@ -667,16 +687,34 @@ fn peel(
     max_rewind_commits: u64,
 ) -> CandidateBranchPeel {
     let epoch = storage.get_group(group_id).unwrap().epoch.0;
-    candidate_branch_peel(
+    survey(
         storage,
-        &crate::snapshot_guard::Rewinds::default(),
         group_id,
         epoch.saturating_sub(max_rewind_commits),
         max_rewind_commits,
-        ReplayProfilePolicy::default(),
-        MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
     )
     .expect("a branch survey over healthy storage")
+}
+
+/// One survey from nothing to its end.
+fn survey(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    anchor: u64,
+    max_rewind_commits: u64,
+) -> Result<CandidateBranchPeel, super::CandidateBranchPeelFailure> {
+    super::candidate_peel_slice(
+        storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        group_id,
+        anchor,
+        max_rewind_commits,
+        ReplayProfilePolicy::default(),
+        MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
+        &mut None,
+        &mut super::ReplaySlice::unlimited(),
+    )
+    .map(|survey| survey.expect("an unlimited slice finishes"))
 }
 
 fn sliced_peel(
@@ -1058,6 +1096,8 @@ impl OneProbeTurns {
         let clock = crate::ManualConvergenceClock::new(1_000_000, 1_800_000_000_000);
         let mut engine = client_builder(b"transaction-observer", storage.clone())
             .convergence_clock(Arc::new(clock.clone()))
+            // Only the probe limit ends a turn, however slow the machine is.
+            .monotonic_clock(Arc::new(StoppedClock))
             .build()
             .unwrap();
         engine.hydrate_all_stored_groups().unwrap();
@@ -1143,13 +1183,12 @@ fn probes_in(run: impl FnOnce()) -> u64 {
 }
 
 /// Sending waits for an open decision and goes on with the background's work.
+/// Four background turns and one send start `from_nothing` probes between them.
 #[cfg(feature = "test-policy-overrides")]
-#[test]
-fn sending_finishes_the_selection_that_the_background_began() {
-    let mut observer = OneProbeTurns::new();
-    let from_nothing = probes_in(|| {
-        select_at(&observer.storage, &observer.group_id, 1);
-    });
+fn assert_sending_finishes_what_the_background_began(
+    observer: &mut OneProbeTurns,
+    from_nothing: u64,
+) {
     let begun = probes_in(|| {
         for _ in 0..4 {
             assert!(!observer.turn(), "the background finished by itself");
@@ -1162,12 +1201,50 @@ fn sending_finishes_the_selection_that_the_background_began() {
         send_application(&mut observer.engine, &observer.group_id, payload);
     });
     assert_eq!(observer.stored_epoch(), EpochId(4));
-    assert!(observer.engine.canonical_replays.is_empty());
     assert_eq!(
         begun + sending,
         from_nothing,
         "sending repeated probes of the background"
     );
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[test]
+fn sending_finishes_the_selection_that_the_background_began() {
+    let mut observer = OneProbeTurns::new();
+    let from_nothing = probes_in(|| {
+        select_at(&observer.storage, &observer.group_id, 1);
+    });
+    assert_sending_finishes_what_the_background_began(&mut observer, from_nothing);
+    assert!(observer.engine.canonical_replays.is_empty());
+}
+
+/// A row that nothing could read yet puts a survey of the rival branches ahead
+/// of the selection.
+#[cfg(feature = "test-policy-overrides")]
+#[test]
+fn sending_finishes_the_survey_that_the_background_began() {
+    let mut observer = OneProbeTurns::new();
+    let unread = group_message(&observer.group_id, b"sealed on another branch");
+    observer
+        .storage
+        .put_message(&MessageRecord {
+            id: unread.id.clone(),
+            group_id: observer.group_id.clone(),
+            epoch: EpochId(1),
+            state: MessageState::PeelDeferred,
+            payload: StoredMessagePayload::raw_transport(unread)
+                .encode()
+                .unwrap(),
+            deferred_peel: None,
+        })
+        .unwrap();
+    let from_nothing = probes_in(|| {
+        peel(&observer.storage, &observer.group_id, V1_MAX_REWIND_COMMITS);
+        select_at(&observer.storage, &observer.group_id, 1);
+    });
+    assert_sending_finishes_what_the_background_began(&mut observer, from_nothing);
+    assert!(observer.engine.peel_replays.is_empty());
 }
 
 /// A rejection that arrives while a selection is open does not undo the probe
@@ -1465,14 +1542,7 @@ fn candidate_reconstruction_measurement() {
                 own_commits: &inputs.own_commits,
                 profile_policy: ReplayProfilePolicy::default(),
             };
-            let result = super::build_stored_openmls_candidate_paths(
-                ctx,
-                inputs.commit_messages.clone(),
-                &inputs.pending_messages,
-                inputs.replay_start_epoch,
-                &mut budget,
-            )
-            .unwrap();
+            let result = search_paths(ctx, &inputs, &mut budget);
             let elapsed = start.elapsed().as_micros();
             assert_eq!(result.candidate_paths.len(), width);
             assert!(
@@ -2871,14 +2941,7 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
         own_commits: &inputs.own_commits,
         profile_policy: ReplayProfilePolicy::default(),
     };
-    let paths = super::build_stored_openmls_candidate_paths(
-        ctx,
-        inputs.commit_messages,
-        &inputs.pending_messages,
-        inputs.replay_start_epoch,
-        &mut budget,
-    )
-    .unwrap();
+    let paths = search_paths(ctx, &inputs, &mut budget);
     assert_eq!(paths.materialized.len(), 2);
     let path = &paths.candidate_paths[0];
     let pending = super::pending_proposal_messages(&inputs.pending_messages).unwrap();
@@ -2943,17 +3006,7 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
     assert!(fingerprint.is_some());
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let queued = storage.list_queued_outbound_intents(&group_id).unwrap();
-    let survey = || {
-        super::candidate_branch_peel(
-            &storage,
-            &crate::snapshot_guard::Rewinds::default(),
-            &group_id,
-            0,
-            V1_MAX_REWIND_COMMITS,
-            ReplayProfilePolicy::default(),
-            MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
-        )
-    };
+    let survey = || survey(&storage, &group_id, 0, V1_MAX_REWIND_COMMITS);
     let healthy = survey().unwrap();
     assert!(healthy.contested && healthy.contexts.len() >= 2);
     assert!(healthy.replay_probe_count > 0);
@@ -2984,7 +3037,7 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
     assert_eq!(capture_native_fingerprint(&observer), native_before);
     assert!(replay_state(&storage, &group_id) == before);
 
-    // An anchor-rewind failure inside the savepoint must surface as a snapshot
+    // An anchor-rewind failure inside the savepoint must surface as a storage
     // error, preserve exact live state and work rows, and leave recovery clean.
     storage.fail_snapshot_restores_for_test(Some(std::sync::Arc::new(|_, name, _| {
         if name.starts_with("openmls-retained-anchor-") {
@@ -3000,7 +3053,7 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
     };
     storage.fail_snapshot_restores_for_test(None);
     assert!(
-        matches!(&failed.error, super::OpenMlsProjectionError::Snapshot(detail)
+        matches!(&failed.error, super::OpenMlsProjectionError::Storage(detail)
         if detail.contains("candidate-survey-anchor-fault"))
     );
     assert_eq!(failed.replay_probe_count, 0);

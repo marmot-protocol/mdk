@@ -142,7 +142,7 @@ writes through another connection do not discard progress; other tracking backen
 equality, and backends without mutation tracking evaluate in one call. Invalidation or restart discards scratch work
 while durable input remains available. A proposal rejected after a commit was found to wait for it discards nothing:
 that commit stays deferred, and the next pass drops it. Explicit-time convergence entry points and foreground preflight
-have no slice limit: selection goes on with the retained progress and finishes in that call.
+have no slice limit: selection and deferred peeling go on with the retained progress and finish in that call.
 
 **Own-commit recovery.** Selection and application reconstruct confirmed local commits through the same
 commit-addressed checkpoints, including local commits after remote commits. Before restoring a checkpoint, replay

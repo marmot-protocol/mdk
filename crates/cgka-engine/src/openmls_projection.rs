@@ -1462,7 +1462,7 @@ pub(crate) fn process_current_openmls_application<S: StorageProvider>(
 /// Stored rows classified into the inputs the candidate-path BFS consumes.
 ///
 /// Seeding is shared by the canonicalization pass and by
-/// [`candidate_branch_peel`], so both classify a given row identically.
+/// [`candidate_peel_slice`], so both classify a given row identically.
 /// They do not necessarily see the same rows: the pass passes its frozen
 /// batch as `admitted_message_ids` and context collection passes `None`, so
 /// context collection may enumerate branches off commits the pass in flight has
@@ -2441,20 +2441,6 @@ impl CandidateBranchPeel {
         contexts: Vec::new(),
         replay_probe_count: 0,
     };
-
-    /// Whatever enumeration captured from a graph already known to be split.
-    fn contested_over(enumeration: CandidateBranchPeelEnumeration) -> Self {
-        Self {
-            contested: true,
-            contexts: enumeration.contexts,
-            replay_probe_count: enumeration.replay_probe_count,
-        }
-    }
-}
-
-struct CandidateBranchPeelEnumeration {
-    contexts: Vec<CandidateBranchPeelContext>,
-    replay_probe_count: u64,
 }
 
 #[derive(Debug)]
@@ -2469,111 +2455,6 @@ impl CandidateBranchPeelFailure {
             error,
             replay_probe_count,
         }
-    }
-}
-
-/// Survey the branches a convergence graph offers: whether it is contested, and
-/// the peel context of each candidate branch tip that could be materialized.
-///
-/// Best-effort by contract for the CONTEXTS: the pass — not this helper — owns
-/// every verdict, so an inability to enumerate branches (no retained anchor, no
-/// own-commit checkpoint, exhausted replay budget) yields no contexts rather
-/// than an error. Storage and snapshot faults still propagate; they mean the
-/// caller's own state is in doubt.
-///
-/// Contested-ness is NOT best-effort. It is decided by the shared-source-epoch
-/// check below, ahead of every path that can lose contexts.
-pub(crate) fn candidate_branch_peel<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
-    retained_anchor_epoch: u64,
-    max_rewind_commits: u64,
-    profile_policy: ReplayProfilePolicy,
-    max_contexts: usize,
-) -> Result<CandidateBranchPeel, CandidateBranchPeelFailure> {
-    let inputs =
-        seed_stored_openmls_graph_inputs(storage, rewinds, group_id, retained_anchor_epoch, None)
-            .map_err(|error| CandidateBranchPeelFailure::new(error, 0))?;
-    // Cheap contested-graph gate ahead of any replay: competing branches exist
-    // only where two commits share a source epoch. An uncontested graph pays
-    // the seeding scan and nothing more. This is also the ONLY answer to
-    // "contested?"; everything past it can only lose contexts.
-    if !commits_share_a_source_epoch(&inputs.commit_messages) {
-        return Ok(CandidateBranchPeel::UNCONTESTED);
-    }
-    if inputs.replay_start_epoch >= inputs.current_epoch {
-        return candidate_branch_peel_contexts_from_current(
-            storage,
-            rewinds,
-            group_id,
-            inputs,
-            max_rewind_commits,
-            profile_policy,
-            max_contexts,
-        )
-        .map(CandidateBranchPeel::contested_over);
-    }
-
-    // Same rewind shape as the pass: on backends with atomic savepoints this
-    // rolls back cleanly without writing a guard snapshot; elsewhere it opens a
-    // committing guard snapshot recovered by `recover_interrupted_rewind_guard`.
-    let snapshot_failure = |error, replay_probe_count| {
-        CandidateBranchPeelFailure::new(
-            OpenMlsProjectionError::Snapshot(format!("{error:?}")),
-            replay_probe_count,
-        )
-    };
-    enum SweepWindowError {
-        Failure(CandidateBranchPeelFailure),
-        Snapshot(StorageError),
-    }
-    impl From<StorageError> for SweepWindowError {
-        fn from(error: StorageError) -> Self {
-            Self::Snapshot(error)
-        }
-    }
-    let anchor_snapshot = retained_anchor_snapshot_name(inputs.replay_start_epoch);
-    let suffix = rewind_probe_snapshot_suffix(group_id, inputs.replay_start_epoch);
-    let mut replay_probe_count = 0;
-    let rewound = crate::snapshot_guard::with_rewound_anchor_speculative!(
-        storage,
-        rewinds,
-        group_id,
-        RewindSite::CandidateBranchSweep,
-        &suffix,
-        &anchor_snapshot,
-        |storage| {
-            crate::test_crash_hooks::pause_if_requested("candidate-branch-after-rewind");
-            let contexts = candidate_branch_peel_contexts_from_current(
-                storage,
-                rewinds,
-                group_id,
-                inputs,
-                max_rewind_commits,
-                profile_policy,
-                max_contexts,
-            );
-            replay_probe_count = contexts.as_ref().map_or_else(
-                |failure| failure.replay_probe_count,
-                |enumeration| enumeration.replay_probe_count,
-            );
-            contexts.map_err(SweepWindowError::Failure)
-        }
-    )
-    .map_err(|error| match error {
-        SweepWindowError::Failure(failure) => failure,
-        SweepWindowError::Snapshot(error) => snapshot_failure(error, replay_probe_count),
-    })?;
-    match rewound {
-        Ok(enumeration) => Ok(CandidateBranchPeel::contested_over(enumeration)),
-        Err(StorageError::SnapshotMissing(_)) => Ok(CandidateBranchPeel::contested_over(
-            CandidateBranchPeelEnumeration {
-                contexts: Vec::new(),
-                replay_probe_count: 0,
-            },
-        )),
-        Err(error) => Err(snapshot_failure(error, 0)),
     }
 }
 
@@ -2617,102 +2498,6 @@ fn commits_share_a_source_epoch(commits: &[StoredCommitMessage]) -> bool {
             .iter()
             .map(|commit| (commit.source_epoch, commit.digest)),
     )
-}
-
-/// Enumerate and capture branch tips from the state currently restored.
-///
-/// Only ever called once the graph is known contested, so every early return
-/// here means "captured nothing", never "nothing to capture" — the caller
-/// stamps `contested` on whatever comes back.
-fn candidate_branch_peel_contexts_from_current<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
-    inputs: StoredOpenMlsGraphInputs,
-    max_rewind_commits: u64,
-    profile_policy: ReplayProfilePolicy,
-    max_contexts: usize,
-) -> Result<CandidateBranchPeelEnumeration, CandidateBranchPeelFailure> {
-    let mut budget = ReplayBudget::for_pass(inputs.commit_messages.len(), max_rewind_commits);
-    let ctx = ReplayContext {
-        storage,
-        rewinds,
-        group_id,
-        own_commits: &inputs.own_commits,
-        profile_policy,
-    };
-    let path_result = match build_stored_openmls_candidate_paths(
-        ctx,
-        inputs.commit_messages,
-        &inputs.pending_messages,
-        inputs.replay_start_epoch,
-        &mut budget,
-    ) {
-        Ok(result) => result,
-        // The pass, not this helper, owns every verdict, so an inability to
-        // enumerate branches yields no contexts. The graph stays contested
-        // either way — the caller reads that from the source-epoch check, not
-        // from this set — but a halt is still worth a greppable line, because
-        // it is the fork this device has stopped being able to see.
-        Err(
-            err @ (OpenMlsProjectionError::MissingOwnCommitCheckpoint
-            | OpenMlsProjectionError::ReplayBudgetExceeded),
-        ) => {
-            tracing::debug!(
-                target: "cgka_engine::openmls_projection",
-                method = "candidate_branch_peel",
-                reason = candidate_branch_enumeration_halt_reason(&err),
-                "no candidate branch peel contexts: branch enumeration halted"
-            );
-            return Ok(CandidateBranchPeelEnumeration {
-                contexts: Vec::new(),
-                replay_probe_count: budget.consumed,
-            });
-        }
-        Err(error) => {
-            return Err(CandidateBranchPeelFailure::new(error, budget.consumed));
-        }
-    };
-    if path_result.candidate_paths.len() < 2 {
-        return Ok(CandidateBranchPeelEnumeration {
-            contexts: Vec::new(),
-            replay_probe_count: budget.consumed,
-        });
-    }
-
-    let pending_proposals = pending_proposal_messages(&inputs.pending_messages)
-        .map_err(|error| CandidateBranchPeelFailure::new(error, budget.consumed))?;
-    let ranked =
-        candidate_paths_ranked_for_peel(&path_result.candidate_paths, &path_result.materialized);
-    let mut contexts = Vec::with_capacity(max_contexts.min(ranked.len()));
-    // Each tip context costs one replay of its path. The BFS already replayed
-    // every node to enumerate the paths; capturing the contexts inside that
-    // walk would have to carry exporter material through
-    // `OpenMlsMaterializedCandidate` and into every canonicalization result, so
-    // this pays a bounded second replay to keep secrets out of those types.
-    for path in ranked.into_iter().take(max_contexts) {
-        match candidate_path_peel_context(ctx, path, &pending_proposals, &mut budget) {
-            Ok(Some(context)) => contexts.push(context),
-            Ok(None) => {}
-            Err(err @ OpenMlsProjectionError::ReplayBudgetExceeded) => {
-                tracing::debug!(
-                    target: "cgka_engine::openmls_projection",
-                    method = "candidate_branch_peel",
-                    reason = candidate_branch_enumeration_halt_reason(&err),
-                    captured = contexts.len() as u64,
-                    "candidate branch peel contexts truncated"
-                );
-                break;
-            }
-            Err(error) => {
-                return Err(CandidateBranchPeelFailure::new(error, budget.consumed));
-            }
-        }
-    }
-    Ok(CandidateBranchPeelEnumeration {
-        contexts,
-        replay_probe_count: budget.consumed,
-    })
 }
 
 /// Order candidate paths by how much a peel context on each is worth, so the
@@ -2865,19 +2650,6 @@ fn capture_candidate_tip_context<S: StorageProvider>(
         context,
         epoch: mls_group.epoch().as_u64(),
     }))
-}
-
-fn build_stored_openmls_candidate_paths<S: StorageProvider>(
-    ctx: ReplayContext<'_, S>,
-    commits: Vec<StoredCommitMessage>,
-    pending_messages: &[TransportMessage],
-    starting_epoch: u64,
-    budget: &mut ReplayBudget,
-) -> Result<StoredOpenMlsCandidatePathResult, OpenMlsProjectionError> {
-    let mut search = resumable::CandidateSearch::new(commits, pending_messages, starting_epoch)?;
-    let complete = search.advance(ctx, budget, &mut resumable::ReplaySlice::unlimited())?;
-    debug_assert!(complete);
-    Ok(search.finish())
 }
 
 // Frozen pre-continuation BFS: deliberately independent of CandidateSearch to
@@ -5871,19 +5643,19 @@ mod replay_budget_tests {
                 .unwrap();
         }
         let rewinds = super::Rewinds::default();
-        let inputs =
-            super::seed_stored_openmls_graph_inputs(&storage, &rewinds, &group_id, epoch.0, None)
-                .unwrap();
         let enumerate = || {
-            super::candidate_branch_peel_contexts_from_current(
+            super::candidate_peel_slice(
                 &storage,
                 &rewinds,
                 &group_id,
-                inputs.clone(),
+                epoch.0,
                 crate::convergence::V1_MAX_REWIND_COMMITS,
                 super::ReplayProfilePolicy::default(),
                 2,
+                &mut None,
+                &mut super::ReplaySlice::unlimited(),
             )
+            .map(|survey| survey.expect("an unlimited slice finishes"))
         };
 
         let observer = rusqlite::Connection::open(path).unwrap();
@@ -5905,7 +5677,8 @@ mod replay_budget_tests {
                 Some(|event| {
                     if let TraceEvent::Stmt(_, "BEGIN DEFERRED") = event {
                         PROBES.set(PROBES.get() + 1);
-                        if PROBES.get() == 3 {
+                        // Reading the graph, both branches, then the first tip.
+                        if PROBES.get() == 4 {
                             let observer = FAULT.take().unwrap();
                             observer
                                 .execute_batch(
@@ -5984,7 +5757,7 @@ mod unresolved_commit_state_tests {
 
     /// `Processed` staying OUT of this set is load-bearing well past the BFS.
     ///
-    /// `build_stored_openmls_candidate_paths` filters `unresolved_commit_ids`
+    /// `CandidateSearch` filters `unresolved_commit_ids`
     /// through this predicate, and whatever the BFS then fails to materialize
     /// becomes a `MissingCandidateParent` deferral in
     /// `append_missing_parent_deferred_commits`. Excluding `Processed` is what
@@ -6027,7 +5800,7 @@ mod unresolved_commit_state_tests {
     }
 }
 
-/// Producer-side coverage for [`candidate_branch_peel`]: a stored graph that is
+/// Producer-side coverage for [`candidate_peel_slice`]: a stored graph that is
 /// contested stays contested through every enumeration halt.
 ///
 /// These fixtures build a real forked graph out of real OpenMLS commits and

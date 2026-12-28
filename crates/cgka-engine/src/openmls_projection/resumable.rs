@@ -741,6 +741,18 @@ pub(crate) struct PeelReplay {
     budget: ReplayBudget,
 }
 
+/// Survey the branches a convergence graph offers: whether it is contested, and
+/// the peel context of each candidate branch tip that could be materialized.
+/// `slice` and `slot` work as in [`canonicalize_stored_slice`].
+///
+/// Best-effort by contract for the CONTEXTS: the pass — not this helper — owns
+/// every verdict, so an inability to enumerate branches (no retained anchor, no
+/// own-commit checkpoint, exhausted replay budget) yields no contexts rather
+/// than an error. Storage and snapshot faults still propagate; they mean the
+/// caller's own state is in doubt.
+///
+/// Contested-ness is NOT best-effort. It is decided by the shared-source-epoch
+/// check below, ahead of every path that can lose contexts.
 #[expect(
     clippy::too_many_arguments,
     reason = "each input is a distinct piece of peel context plus the resumable slice state"
@@ -757,20 +769,18 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     slice: &mut ReplaySlice<'_>,
 ) -> Result<Option<CandidateBranchPeel>, CandidateBranchPeelFailure> {
     let fail = |error| CandidateBranchPeelFailure::new(error, 0);
-    if storage.past_peel_context_generation().is_none() {
-        *slot = None;
-        return candidate_branch_peel(
-            storage,
-            rewinds,
-            group,
-            anchor,
-            max_rewind,
-            profile_policy,
-            max_contexts,
-        )
-        .map(Some);
-    }
     let mut source = ReplaySource::load(storage, rewinds, group, anchor, None).map_err(fail)?;
+    // Without a generation no kept work is ever valid again, so finish it now.
+    let mut unlimited = ReplaySlice::unlimited();
+    let slice = if source.generation.is_some() {
+        slice
+    } else {
+        &mut unlimited
+    };
+    // Cheap contested-graph gate ahead of any replay: competing branches exist
+    // only where two commits share a source epoch. An uncontested graph pays
+    // the seeding scan and nothing more. This is also the ONLY answer to
+    // "contested?"; everything past it can only lose contexts.
     if !commits_share_a_source_epoch(&source.graph.commit_messages) {
         *slot = None;
         return Ok(Some(CandidateBranchPeel::UNCONTESTED));
@@ -846,6 +856,11 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
                         .collect();
             }
         }
+        // Each tip context costs one replay of its path. The search already
+        // replayed every node to enumerate the paths; capturing the contexts
+        // inside that walk would have to carry exporter material through
+        // `OpenMlsMaterializedCandidate` and into every canonicalization result,
+        // so this pays a bounded second replay to keep secrets out of those types.
         while work.next_path < work.ranked.len() {
             if !slice.start_probe() {
                 return Ok(false);
@@ -858,7 +873,16 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
             ) {
                 Ok(Some(context)) => work.contexts.push(context),
                 Ok(None) => {}
-                Err(OpenMlsProjectionError::ReplayBudgetExceeded) => break,
+                Err(halt @ OpenMlsProjectionError::ReplayBudgetExceeded) => {
+                    tracing::debug!(
+                        target: "cgka_engine::replay_slice",
+                        method = "candidate_peel_slice",
+                        reason = candidate_branch_enumeration_halt_reason(&halt),
+                        captured = work.contexts.len() as u64,
+                        "candidate branch peel contexts truncated"
+                    );
+                    break;
+                }
                 Err(error) => return Err(error),
             }
             work.next_path += 1;
@@ -874,29 +898,34 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
         complete = matches!(&result, Ok(Some(true))),
         "candidate reconstruction slice restored"
     );
-    match result {
+    let contexts = match result {
         Ok(Some(false)) => {
             work.source.retain(storage, group).map_err(fail)?;
             *slot = Some(work);
             crate::test_crash_hooks::pause_if_requested("candidate-peel-slice-restored");
-            Ok(None)
+            return Ok(None);
         }
-        Ok(Some(true)) => Ok(Some(CandidateBranchPeel::contested_over(
-            CandidateBranchPeelEnumeration {
-                contexts: work.contexts,
-                replay_probe_count: work.budget.consumed,
-            },
-        ))),
-        Ok(None)
-        | Err(
-            OpenMlsProjectionError::MissingOwnCommitCheckpoint
-            | OpenMlsProjectionError::ReplayBudgetExceeded,
-        ) => Ok(Some(CandidateBranchPeel::contested_over(
-            CandidateBranchPeelEnumeration {
-                contexts: Vec::new(),
-                replay_probe_count: work.budget.consumed,
-            },
-        ))),
-        Err(error) => Err(CandidateBranchPeelFailure::new(error, work.budget.consumed)),
-    }
+        Ok(Some(true)) => work.contexts,
+        Ok(None) => Vec::new(),
+        // The graph stays contested, but a halt is worth a greppable line: it is
+        // the fork this device has stopped being able to see.
+        Err(
+            halt @ (OpenMlsProjectionError::MissingOwnCommitCheckpoint
+            | OpenMlsProjectionError::ReplayBudgetExceeded),
+        ) => {
+            tracing::debug!(
+                target: "cgka_engine::replay_slice",
+                method = "candidate_peel_slice",
+                reason = candidate_branch_enumeration_halt_reason(&halt),
+                "no candidate branch peel contexts: branch enumeration halted"
+            );
+            Vec::new()
+        }
+        Err(error) => return Err(CandidateBranchPeelFailure::new(error, work.budget.consumed)),
+    };
+    Ok(Some(CandidateBranchPeel {
+        contested: true,
+        contexts,
+        replay_probe_count: work.budget.consumed,
+    }))
 }

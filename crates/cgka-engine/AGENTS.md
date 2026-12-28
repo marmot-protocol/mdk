@@ -94,7 +94,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `convergence_input.rs` | Role-aware scheduling classification (commit edges, proposal deps, app witnesses); `PASS_OPENING_STATES`, `OUTBOUND_GATING_STATES` |
 | `convergence_clock.rs` | Injectable dual clock: monotonic for live scheduling, persisted wall clock for restart deadlines |
 | `distributed_convergence.rs` | Engine entry point for stored-message distributed convergence and its event emitters |
-| `openmls_projection.rs` | Bytes-first OpenMLS projection/replay, Marmot record refresh on replay, `candidate_branch_peel`. `openmls_projection/resumable.rs`: shared candidate search + slice continuations. `openmls_projection/tests/candidate_replay.rs`: forked-graph, restoration, parity and measurement fixtures |
+| `openmls_projection.rs` | Bytes-first OpenMLS projection/replay, Marmot record refresh on replay. `openmls_projection/resumable.rs`: shared candidate search + slice continuations, `candidate_peel_slice`. `openmls_projection/tests/candidate_replay.rs`: forked-graph, restoration, parity and measurement fixtures |
 | `engine_metrics.rs` | Diagnostic telemetry for post-settle convergence reorgs |
 | `audit_helpers.rs` | Stable, low-cardinality forensic audit-log strings |
 | `conformance_snapshot.rs` | Feature `test-conformance-snapshot` only: privacy-safe canonical-state and aggregate pending-work projections for the simulator. Structural progress counts completed distinct-context attempts; terminal equality excludes device-local authorship metadata. Never feeds protocol selection or production telemetry |
@@ -177,7 +177,7 @@ route-equivalence family.
 message is sealed under the sender's current-epoch exporter secret with no epoch hint. Without help, each branch's
 later traffic stays `PeelDeferred` on devices that adopted the other branch, contributes nothing, and the fork never
 heals. So candidate branch states are part of a group's *peel context*:
-`openmls_projection::candidate_branch_peel` materializes each candidate under a `SnapshotRollbackGuard`, captures its
+`openmls_projection::candidate_peel_slice` materializes each candidate under a `SnapshotRollbackGuard`, captures its
 tip's owned `GroupContextSnapshot` (exporter secret derived while the state exists), and rolls back before the
 sweep peels. `Engine::retry_deferred_peels` offers those contexts to every retained row through the ordinary ingest seam.
 

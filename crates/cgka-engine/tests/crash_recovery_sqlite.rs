@@ -75,7 +75,6 @@ const DATABASE_KEY: [u8; 32] = [0x31; 32];
 const READY_PREFIX: &str = "MDK_CGKA_TEST_CRASH_READY:";
 const H5_POINT: &str = "historical-apply-before-commit";
 const LEGACY_H6_POINT: &str = "legacy-retained-anchor-after-rewind";
-const CANDIDATE_BRANCH_POINT: &str = "candidate-branch-after-rewind";
 const LEGACY_CANDIDATE_BRANCH_POINT: &str = "legacy-candidate-branch-after-rewind";
 const PAST_PEEL_POINT: &str = "past-peel-after-rewind";
 const LEGACY_PAST_PEEL_POINT: &str = "legacy-past-peel-after-rewind";
@@ -159,14 +158,6 @@ fn h5_kill_before_historical_apply_commit_preserves_live_inputs() {
 #[test]
 fn legacy_retained_anchor_guard_recovers() {
     run_parent_case(LEGACY_H6_POINT, EpochId(1), Some("openmls-retained-probe-"));
-}
-
-// Candidate-branch sweeps run inside rolled-back SQLite savepoints, so a kill
-// mid-rewind strands no guard snapshot and leaves the committed live state
-// intact.
-#[test]
-fn candidate_branch_kill_after_rewind_recovers_live_state_and_work_rows() {
-    run_parent_case(CANDIDATE_BRANCH_POINT, EpochId(2), None);
 }
 
 #[test]
@@ -437,7 +428,6 @@ fn run_parent_case(point: &str, stranded_epoch: EpochId, stranded_snapshot: Opti
     }
     let snapshot_prefix = stranded_snapshot.unwrap_or(match point {
         PAST_PEEL_POINT => "peel-restore-",
-        CANDIDATE_BRANCH_POINT => "openmls-branch-probe-",
         _ => "openmls-apply-",
     });
     assert_eq!(
@@ -825,11 +815,10 @@ fn run_child_case(database: &Path) {
         loop {
             std::thread::park();
         }
-    } else if let Some(point @ (CANDIDATE_BRANCH_POINT | PAST_PEEL_POINT)) = crash_point.as_deref()
-    {
+    } else if crash_point.as_deref() == Some(PAST_PEEL_POINT) {
         let deferred = TransportMessage {
-            id: MessageId::new(b"candidate-branch-deferred".to_vec()),
-            payload: b"opaque candidate-branch traffic".to_vec(),
+            id: MessageId::new(b"past-peel-deferred".to_vec()),
+            payload: b"opaque historical traffic".to_vec(),
             timestamp: Timestamp(2_200),
             causal_deps: Vec::new(),
             source: TransportSource("crash-test".into()),
@@ -852,17 +841,15 @@ fn run_child_case(database: &Path) {
         // The past-peel rewind is only reached by a row the LIVE context cannot
         // read, which is the production shape of post-fork traffic. Reopen the
         // same database behind a peeler that models it.
-        if point == PAST_PEEL_POINT {
-            carol = build_client_with_peeler(
-                CAROL_SEED,
-                carol_storage.clone(),
-                Box::new(UnreadablePeeler),
-            );
-            carol
-                .hydrate_all_stored_groups()
-                .expect("hydrate before the past-peel sweep");
-            store_past_expected(&carol_storage, &group_id);
-        }
+        carol = build_client_with_peeler(
+            CAROL_SEED,
+            carol_storage.clone(),
+            Box::new(UnreadablePeeler),
+        );
+        carol
+            .hydrate_all_stored_groups()
+            .expect("hydrate before the past-peel sweep");
+        store_past_expected(&carol_storage, &group_id);
         carol
             .retry_deferred_peels(&group_id)
             .expect("normalize deferred crash input");
