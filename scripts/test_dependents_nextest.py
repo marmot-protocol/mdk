@@ -138,6 +138,30 @@ class DependentsNextestTests(unittest.TestCase):
         markdown = nextest_command(["crates/marmot-markdown/src/lib.rs"], WORKSPACE, FEATURES, full=True)
         self.assertNotIn("--features", markdown)
 
+    def test_public_configuration_runs_for_production_and_test_edits(self):
+        graph = metadata({
+            "marmot-app": ("crates/marmot-app", []),
+            "marmot-app-tests": ("crates/marmot-app/tests", ["marmot-app"]),
+        })
+        integration = "crates/marmot-app/tests/app/configuration.rs"
+        for owner in ("config", "deployment", "notifications"):
+            source = f"crates/marmot-app/src/{owner}.rs"
+            for files in ([source], [integration], [source, integration]):
+                for full in (False, True):
+                    with self.subTest(files=files, full=full):
+                        commands = nextest_commands(files, graph, justfile_test_features(), full=full)
+                        runs = [cmd for cmd in commands if "marmot-app-tests" in packages(cmd)]
+                        self.assertEqual(len(runs), 1)
+                        self.assertIn("marmot-app-tests/test-policy-overrides", features(runs[0]))
+                        if files == [source] and not full:
+                            self.assertEqual(packages(commands[0]), ["marmot-app"])
+                            self.assertEqual(runs[0][-4:], ["--test", "app", "-E", "test(/^configuration::/)"])
+                        else:
+                            self.assertNotIn("--test", runs[0])
+                            self.assertEqual(packages(runs[0]), sorted(
+                                ["marmot-app-tests"] + (["marmot-app"] if source in files else [])
+                            ))
+
     def test_a_nested_crate_change_belongs_to_the_innermost_crate(self):
         command = nextest_command(["crates/marmot-app/tests/app/main.rs"], WORKSPACE, FEATURES, full=True)
         self.assertEqual(packages(command), ["marmot-app-tests"])

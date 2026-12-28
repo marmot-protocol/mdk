@@ -242,7 +242,8 @@ just dependents-nextest                                                        #
   diff touches their owning modules) plus `cargo check --locked --lib --bins --tests` with default features on shipped
   reverse-dependent crates (skipping offline `marmot-fuzz` and `convergence-campaign-runner` harnesses unless directly
   touched or on simulator-only edits; feature-gated `test-policy-overrides` code in reverse dependents is checked under
-  `--full` and post-merge Canary). Pass `--full`
+  `--full` and post-merge Canary). In fast mode, edits to `crates/marmot-app/src/{config,deployment,notifications}.rs`
+  also run `configuration::` in the `marmot-app-tests` package's `app` binary. Pass `--full`
   (`just dependents-nextest --full`) when changing a cross-crate `pub` item or core engine/storage invariants (shared
   build inputs select the full workspace automatically). The default `origin/master` base already resolves to the
   correct merge-base for branches cut from `origin/canary` or `origin/master`. Record `just dependents-nextest` in

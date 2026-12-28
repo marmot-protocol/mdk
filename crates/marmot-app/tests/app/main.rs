@@ -2,6 +2,7 @@
 mod limited_relay;
 
 mod audit_logs;
+mod configuration;
 mod create_dm_scaling;
 mod cursor_persistence;
 mod epoch_stall_backfill_audit;

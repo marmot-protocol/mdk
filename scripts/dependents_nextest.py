@@ -9,7 +9,9 @@ reverse-dependent crates (skipping heavy offline `marmot-fuzz` and
 `convergence-campaign-runner` harnesses unless directly touched or when no
 direct crate is testable), so cross-crate API/signature breaks fail locally
 without recompiling extra feature graphs or running 15 minutes of downstream
-e2e suites on leaf changes. Pass `--full` (or touch a shared build input) to
+e2e suites on leaf changes. Changes to app configuration, deployment or
+notification code also run the public configuration tests in the integration
+package. Pass `--full` (or touch a shared build input) to
 run full `nextest` with Canary's test features across the entire
 reverse-dependency closure, including `wn-cli`'s subprocess-heavy `cli` binary
 when `wn-cli` is in scope. It leaves out `cgka-conformance-simulator` (the
@@ -250,6 +252,16 @@ def nextest_commands(
         return command + (["--features", ",".join(kept)] if kept else [])
 
     commands = [run(selected) + ["-E", test_filter(files, selected, full=full)]]
+    # These public configuration tests used to run in marmot-app's unit suite.
+    # In fast mode the integration package would otherwise only be typechecked.
+    # A direct test edit or a full run already includes the whole package.
+    configuration_sources = {
+        "crates/marmot-app/src/config.rs",
+        "crates/marmot-app/src/deployment.rs",
+        "crates/marmot-app/src/notifications.rs",  # validates the preset's push server keys
+    }
+    if configuration_sources.intersection(files) and "marmot-app-tests" not in selected:
+        commands.append(run(["marmot-app-tests"]) + ["--test", "app", "-E", "test(/^configuration::/)"])
     if "wn-cli" in selected:
         commands.append(run(["wn-cli"]) + ["--test", "cli"])
     return commands
