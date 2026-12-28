@@ -97,7 +97,13 @@ jobs:
           # process enough memlock headroom so the runner does not amplify one
           # warning per allocation when its inherited limit is exhausted.
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          # Later builds select other packages and features, so `cargo run` would
+          # keep rebuilding the observer. A copy outside target/ survives them and
+          # stays out of the measured disk usage. Build it in this step so that a
+          # hung compile hits the step timeout and still gets reported.
+          cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked
+          cp target/debug/cgka-distributed-campaign "$RUNNER_TEMP/"
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name nightly-core \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/nightly-core.json" \
@@ -124,7 +130,7 @@ jobs:
 
       - name: Run simulator doctests
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name simulator-doctests \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/simulator-doctests.json" \
@@ -132,7 +138,7 @@ jobs:
 
       - name: Build current distributed campaign image
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name distributed-image-build \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/distributed-image-build.json" \
@@ -143,7 +149,7 @@ jobs:
           CGKA_CONVERGENCE_IMAGE: marmot-conformance:local
           CGKA_DISTRIBUTED_ARTIFACTS_DIR: ${{ github.workspace }}/target/cgka-distributed-container-evidence
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name selected-container-campaigns \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/selected-container-campaigns.json" \
@@ -153,7 +159,7 @@ jobs:
 
       - name: Run encrypted file-backed vector report
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name file-backed-vector-report \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/file-backed-vector-report.json" \
@@ -178,7 +184,7 @@ jobs:
       - name: Collect nightly lane observation
         if: always()
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             collect-observation \
             --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
             --artifact-root target/cgka-adversarial-reliability-ci \
@@ -190,7 +196,7 @@ jobs:
       - name: Enforce nightly lane budget
         if: always()
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             check-budget nightly "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \
             --output "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json"
 
@@ -265,12 +271,14 @@ jobs:
         timeout-minutes: 30
         run: |
           cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked
+          # Keep the observer from being rebuilt or overwritten by later builds.
+          cp target/debug/cgka-distributed-campaign "$RUNNER_TEMP/"
           cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked --no-run
 
       - name: Build fast-maintenance distributed campaign image
         timeout-minutes: 30
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name distributed-fast-image-build \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/distributed-fast-image-build.json" \
@@ -284,7 +292,7 @@ jobs:
           CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast
           CGKA_DISTRIBUTED_ARTIFACTS_DIR: ${{ github.workspace }}/target/cgka-distributed-container-evidence
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name rolling-upgrade-pq-container-campaign \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/rolling-upgrade-pq-container-campaign.json" \
@@ -295,7 +303,7 @@ jobs:
       - name: Collect rolling-upgrade PQ container observation
         if: always() && steps.build_host.outcome == 'success'
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             collect-observation \
             --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
             --artifact-root target/cgka-distributed-container-evidence \
@@ -305,7 +313,7 @@ jobs:
       - name: Enforce rolling-upgrade PQ container lane budget
         if: always() && steps.build_host.outcome == 'success'
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             check-budget nightly "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \
             --output "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json"
 

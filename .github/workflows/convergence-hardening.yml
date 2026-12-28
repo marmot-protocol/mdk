@@ -103,9 +103,17 @@ jobs:
             target/cgka-adversarial-reliability-ci \
             target/cgka-distributed-container-evidence
 
+      # Later builds select other packages and features, so `cargo run` would keep
+      # rebuilding the observer. A copy outside target/ survives them and stays
+      # out of the measured disk usage.
+      - name: Build campaign observer
+        run: |
+          cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked
+          cp target/debug/cgka-distributed-campaign "$RUNNER_TEMP/"
+
       - name: Build current distributed campaign image
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name distributed-image-build \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/distributed-image-build.json" \
@@ -142,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C baseline-source rev-parse HEAD)" = "$BASELINE_REVISION"
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name baseline-image-build \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/baseline-image-build.json" \
@@ -161,7 +169,7 @@ jobs:
           current_image="$(docker image inspect --format '{{.Id}}' marmot-conformance:local)"
           baseline_image="$(docker image inspect --format '{{.Id}}' marmot-conformance:baseline)"
           release_input_dir="$CGKA_LANE_EVIDENCE_DIR/release-inputs"
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             materialize-release-campaign \
             --output-dir "$release_input_dir" \
             --current-revision "$TARGET_SHA" \
@@ -172,7 +180,7 @@ jobs:
       - name: Run weekly/manual lane
         if: github.event_name == 'schedule' || inputs.lane == 'weekly_manual'
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name weekly-core \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/weekly-core.json" \
@@ -184,7 +192,7 @@ jobs:
           CGKA_CONVERGENCE_IMAGE: marmot-conformance:local
           CGKA_DISTRIBUTED_ARTIFACTS_DIR: ${{ github.workspace }}/target/cgka-distributed-container-evidence
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name weekly-container-campaigns \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/weekly-container-campaigns.json" \
@@ -194,7 +202,7 @@ jobs:
       - name: Run release-hardening lane
         if: inputs.lane == 'release_hardening'
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             observe-step \
             --name release-hardening-core \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/release-hardening-core.json" \
@@ -203,7 +211,7 @@ jobs:
       - name: Collect weekly/manual lane observation
         if: always() && (github.event_name == 'schedule' || inputs.lane == 'weekly_manual')
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             collect-observation \
             --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
             --artifact-root target/cgka-adversarial-reliability-ci \
@@ -214,7 +222,7 @@ jobs:
       - name: Enforce weekly/manual lane budget
         if: always() && (github.event_name == 'schedule' || inputs.lane == 'weekly_manual')
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             check-budget weekly_manual "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \
             --output "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json"
 
@@ -225,7 +233,7 @@ jobs:
           if [[ -f "$DISTRIBUTED_MANIFEST" ]]; then
             manifest_args=(--campaign-manifest "$DISTRIBUTED_MANIFEST")
           fi
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             collect-observation \
             --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
             --artifact-root target/cgka-adversarial-reliability-ci \
@@ -237,7 +245,7 @@ jobs:
       - name: Enforce release-hardening lane budget
         if: always() && inputs.lane == 'release_hardening'
         run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             check-budget release_hardening "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \
             --output "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json"
 
@@ -247,7 +255,7 @@ jobs:
           TARGET_SHA: ${{ inputs.source_sha || github.sha }}
         run: |
           bundle="$CGKA_LANE_EVIDENCE_DIR/release-bundle/convergence-evidence.v1.json"
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             assemble-release-evidence \
             --claim crates/convergence-campaign-runner/release-claims/cross-route-mixed-build.v1.json \
             --source-revision "$TARGET_SHA" \
@@ -256,7 +264,7 @@ jobs:
             --budget "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json" \
             --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
             --output "$bundle"
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+          "$RUNNER_TEMP/cgka-distributed-campaign" \
             check-evidence "$bundle"
 
       - name: Upload convergence evidence inputs
