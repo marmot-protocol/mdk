@@ -25015,6 +25015,74 @@ async fn encrypted_media_warm_skips_a_declined_invite() {
     }
 }
 
+/// Declining clears `pending_confirmation` as accepting does, but must not queue
+/// the declined inviter's attachments: fetching one shows its media server this
+/// device's address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declining_an_invite_announces_no_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_without_device_groups(dir.path()).with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
+    let plane = MarmotRelayPlane::new(None, relay.clone());
+    let (mut alice, mut bob_client) = clients_for_invite(&app, &plane).await;
+    let mut invites = Vec::new();
+    for name in ["Declined", "Accepted"] {
+        let group = alice
+            .create_group_with_options(
+                name,
+                &[&bob.account_id_hex],
+                AppCreateGroupOptions::default(),
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        invites.push(group);
+    }
+    bob_client.sync().await.unwrap();
+    let storage = app.account_storage("bob").unwrap().app_storage();
+    for (index, group) in invites.iter().enumerate() {
+        let id = format!("{index:064x}");
+        storage
+            .record_app_event(&storage_sqlite::StoredAppEvent {
+                group_id_hex: hex::encode(group.as_slice()),
+                message_id_hex: id.clone(),
+                source_message_id_hex: Some(id),
+                source_epoch: Some(1),
+                direction: "received".into(),
+                sender: "72".repeat(32),
+                plaintext: String::new(),
+                kind: 9,
+                tags: vec![vec!["imeta".into(), "m image/jpeg".into()]],
+                recorded_at: 10,
+                received_at: 10,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+    }
+    let announced = || {
+        storage
+            .attachment_worker_demands(16)
+            .unwrap()
+            .into_iter()
+            .map(|demand| demand.group_id_hex)
+            .collect::<Vec<_>>()
+    };
+    assert!(announced().is_empty());
+    let [declined, accepted] = invites.as_slice() else {
+        unreachable!()
+    };
+    bob_client.decline_group_invite(declined).await.unwrap();
+    assert!(announced().is_empty());
+    bob_client.accept_group_invite(accepted).unwrap();
+    assert_eq!(announced(), [hex::encode(accepted.as_slice())]);
+}
+
 /// A convergence pass merges every commit it adopts before the applications
 /// replayed between them are drained, and a delayed message is read from
 /// retained past-epoch secrets, so a media message can be projected after its

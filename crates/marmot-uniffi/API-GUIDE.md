@@ -3252,7 +3252,7 @@ Clear all explicitly trusted sender public keys for this account. Returns whethe
 
 ### `Marmot::request_automatic_attachment`
 
-Submit idempotent automatic demand for an authoritative original source slot. Returns current status plus whether work was newly queued; preserves suppression, history, deadlines and retry budgets. Use from foreground and restored workers; never substitute explicit download-again or legacy downloadMedia after a local miss. See [Android migration](ATTACHMENT-ACCESS.md#android-migration).
+Submit idempotent automatic demand for an authoritative original source slot. Returns current status plus whether work was newly queued; preserves suppression, history, deadlines and retry budgets. A chat the account declined, left or was removed from queues nothing new. Use from foreground and restored workers; never substitute explicit download-again or legacy downloadMedia after a local miss. See [Android migration](ATTACHMENT-ACCESS.md#android-migration).
 
 ### `Marmot::set_attachment_automatic_permission`
 

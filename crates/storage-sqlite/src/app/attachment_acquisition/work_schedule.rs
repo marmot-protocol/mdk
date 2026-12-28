@@ -13,9 +13,10 @@ pub struct AttachmentWorkSchedule {
     /// candidates the pass would take, an acquisition's expiry, or a
     /// partial's prune time. `None` when no row is timed.
     pub next_at: Option<u64>,
-    /// Work no time column announces, which the pass has to look for: a
-    /// staged upload (recovery, promotion and pruning advance it on each
-    /// pass), or a row parked for free disk space, which nothing signals.
+    /// Work no time column announces, which the pass has to look for: an
+    /// accepted chat's staged upload (recovery, promotion and pruning advance it on each
+    /// pass), or an accepted chat's row parked for free disk space, which
+    /// nothing signals.
     pub polling: bool,
     /// Event-created work waiting now: an admission demand.
     pub pending_now: bool,
@@ -36,7 +37,7 @@ impl SqliteAppStorage {
         };
         let candidates = format!(
             "SELECT MIN(due) FROM attachment_acquisition AS q
-             WHERE due IS NOT NULL AND cancelled=0{explicit_filter} AND {}",
+             WHERE due IS NOT NULL AND cancelled=0{explicit_filter} AND {ACCEPTED} AND {}",
             super::outgoing::STAGED_UPLOAD_MATCH
         );
         let conn = self.lock()?;
@@ -74,10 +75,16 @@ impl SqliteAppStorage {
         .min();
         let (polling, pending_now): (bool, bool) = conn
             .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM outgoing_attachment_uploads)
-                     OR EXISTS(SELECT 1 FROM attachment_acquisition
-                         WHERE state=4 AND storage_blocked_headroom IS NOT NULL AND cancelled=0),
-                     EXISTS(SELECT 1 FROM attachment_worker_demand)",
+                concat!(
+                    "SELECT EXISTS(SELECT 1 FROM outgoing_attachment_uploads u WHERE ",
+                    accepted_attachment_chat!("u.group_id_hex"),
+                    ")
+                         OR EXISTS(SELECT 1 FROM attachment_acquisition q
+                             WHERE state=4 AND storage_blocked_headroom IS NOT NULL AND cancelled=0 AND ",
+                    accepted_attachment_chat!("q.group_id_hex"),
+                    "),
+                         EXISTS(SELECT 1 FROM attachment_worker_demand)"
+                ),
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

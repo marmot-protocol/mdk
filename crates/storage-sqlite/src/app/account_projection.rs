@@ -1600,6 +1600,29 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Record that the account is a member again without a new invitation: a
+    /// cancelled leave or a withdrawn removal. The departure withdrew the
+    /// chat's announced attachments, so `announce` offers the ones not acquired
+    /// yet for automatic download again. Pass `false` while the saved row
+    /// predates the group's current invitation, whose answer decides instead.
+    pub fn restore_canonical_self_membership(
+        &self,
+        group_id_hex: &str,
+        announce: bool,
+    ) -> StorageResult<()> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.connection.with_transaction(|| {
+            self.set_group_self_membership(&group_id_hex, SelfMembership::Member)?;
+            if announce {
+                super::attachment_acquisition::announce_unacquired_attachments_tx(
+                    &*self.lock()?,
+                    &group_id_hex,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Record the local account's own membership in `group_id_hex` so the
     /// chat list and removed-group-suppressed unread aggregate reflect whether
     /// the account is still in the group and, if not, how it left. Every

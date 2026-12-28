@@ -774,7 +774,18 @@ impl AppClient {
                 }
             }
             if leave_requested || !native_member {
-                if group.is_some() {
+                if let Some(group) = &group {
+                    // The Leave records `Left` only once it published, and a
+                    // disbanded copy never does. Record it before the pending
+                    // flag clears, or the clear reads as an acceptance and
+                    // downloads the declined invitation's attachments.
+                    if group.self_membership == SelfMembership::Member {
+                        self.app.set_group_self_membership(
+                            &self.state.label,
+                            &decision.group_id_hex,
+                            SelfMembership::Left,
+                        )?;
+                    }
                     self.set_group_invite_confirmation(&group_id, false, true)?;
                     self.invitations_settled.push(group_id.clone());
                 }

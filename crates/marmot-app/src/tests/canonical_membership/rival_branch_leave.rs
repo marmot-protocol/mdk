@@ -516,11 +516,19 @@ fn the_last_admin_after_a_rival_step_down_has_a_blocked_leave_until_it_cancels()
             "a leave that can finish is not cancelled: {refused:?}"
         );
 
+        let group_hex = hex::encode(fork.group.as_slice());
+        receive_attachment(&fork.app, LABELS[blocked], &group_hex, "while-leaving");
+        assert!(announced_attachments(&fork.app, LABELS[blocked]).is_empty());
         fork.clients[blocked].cancel_leave(&fork.group).unwrap();
         assert!(!fork.leaving(blocked));
         let record = fork.record(blocked);
         assert_eq!(record.leave_requested_at_ms, None);
         assert!(!record.leave_blocked);
+        assert_eq!(
+            announced_attachments(&fork.app, LABELS[blocked]),
+            ["while-leaving"],
+            "staying offers what arrived meanwhile"
+        );
         assert_eq!(
             record.self_membership,
             SelfMembership::Member,

@@ -1,0 +1,4 @@
+### Fixed
+
+- Account migration `0270_attachment_head_invitation`: declining an invitation no longer announces its attachments for automatic download, so the inviter's media server does not learn this device's address. Attachments are announced only while the account is a member of the chat, and leaving it withdraws those not queued yet. `request_automatic_attachment` and `request_automatic_acquisition` follow the same rule and queue nothing new there. Explicit requests and downloads already queued still work in chats the account left or was removed from.
+- In a chat continued through a `ReInit`, the newest group's invitation now decides for every earlier group's attachments. While it is pending, requests, queued and running downloads, readmission of downloads parked for disk space, promotion of sent media, and reaction artwork wait. Accepting it announces and continues them, including those of an earlier group the user never answered.

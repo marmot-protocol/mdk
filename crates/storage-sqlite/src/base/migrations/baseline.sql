@@ -2317,11 +2317,6 @@ CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
 CREATE VIEW visible_chat_list_rows AS SELECT * FROM chat_list_rows
             WHERE group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
-CREATE VIEW attachment_worker_eligible AS
-    SELECT h.group_id_hex,h.message_id_hex,h.attachment_index FROM attachment_history h
-    JOIN account_groups g USING(group_id_hex)
-    JOIN app_events a USING(group_id_hex,message_id_hex)
-    WHERE h.visible=1 AND h.source_epoch>=0 AND g.pending_confirmation=0;
 CREATE VIEW reaction_attachment_history_source AS
 SELECT a.group_id_hex,a.message_id_hex,CAST(j.key AS INTEGER) AS attachment_index,
        COALESCE(a.source_message_id_hex,a.message_id_hex) AS source_message_id_hex,
@@ -2400,6 +2395,17 @@ CREATE VIEW chat_attachment_history_source AS
               SELECT 1 FROM app_event_imports i
               WHERE i.group_id_hex=t.group_id_hex AND i.message_id_hex=t.message_id_hex))
           AND t.deleted=0 AND t.invalidation_status IS NULL;
+CREATE VIEW attachment_worker_eligible AS
+    SELECT h.group_id_hex,h.message_id_hex,h.attachment_index FROM attachment_history h
+    JOIN app_events a USING(group_id_hex,message_id_hex)
+    WHERE h.visible=1 AND h.source_epoch>=0 AND EXISTS(
+        WITH RECURSIVE hops(id) AS (SELECT h.group_id_hex
+            UNION SELECT c.successor_group_id_hex FROM hops
+                JOIN app_group_reinit_continuity c ON c.predecessor_group_id_hex=hops.id)
+        SELECT 1 FROM hops JOIN account_groups g ON g.group_id_hex=hops.id
+        WHERE g.pending_confirmation=0 AND g.self_membership='member'
+          AND NOT EXISTS(SELECT 1 FROM app_group_reinit_continuity n
+              WHERE n.predecessor_group_id_hex=hops.id));
 INSERT INTO "account_attachment_history_version" ("id", "revision", "additions") VALUES (1,0,0);
 INSERT INTO "account_recovery_coverage_uncover_state" ("singleton", "generation", "pruned_through") VALUES (1,0,0);
 INSERT INTO "account_recovery_park_revision" ("singleton", "revision") VALUES (1,0);
@@ -2685,27 +2691,11 @@ CREATE TRIGGER attachment_worker_source_INSERT AFTER INSERT ON attachment_histor
         ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
         DO UPDATE SET generation=excluded.generation;
 END;
-CREATE TRIGGER attachment_worker_accept_INSERT AFTER INSERT ON account_groups
-WHEN NEW.pending_confirmation=0 BEGIN
-    INSERT INTO attachment_worker_demand
-        SELECT *,randomblob(16) FROM attachment_worker_eligible
-        WHERE group_id_hex=NEW.group_id_hex
-        ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
-        DO UPDATE SET generation=excluded.generation;
-END;
 CREATE TRIGGER attachment_worker_source_UPDATE AFTER UPDATE ON attachment_history BEGIN
     INSERT INTO attachment_worker_demand
         SELECT *,randomblob(16) FROM attachment_worker_eligible
         WHERE group_id_hex=NEW.group_id_hex AND message_id_hex=NEW.message_id_hex
           AND attachment_index=NEW.attachment_index
-        ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
-        DO UPDATE SET generation=excluded.generation;
-END;
-CREATE TRIGGER attachment_worker_accept_UPDATE AFTER UPDATE ON account_groups
-WHEN NEW.pending_confirmation=0 AND OLD.pending_confirmation<>0 BEGIN
-    INSERT INTO attachment_worker_demand
-        SELECT *,randomblob(16) FROM attachment_worker_eligible
-        WHERE group_id_hex=NEW.group_id_hex
         ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
         DO UPDATE SET generation=excluded.generation;
 END;
@@ -3510,3 +3500,61 @@ CREATE TRIGGER chat_list_keys_app_group_reinit_continuity_DELETE
         OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0 THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
         list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.predecessor_group_id_hex;
         END;
+CREATE TRIGGER attachment_worker_accept_INSERT AFTER INSERT ON account_groups
+WHEN NEW.pending_confirmation=0 BEGIN
+    INSERT INTO attachment_worker_demand
+        SELECT *,randomblob(16) FROM attachment_worker_eligible
+        WHERE group_id_hex IN (WITH RECURSIVE hops(id) AS (SELECT NEW.group_id_hex
+            UNION SELECT c.predecessor_group_id_hex FROM hops
+                JOIN app_group_reinit_continuity c ON c.successor_group_id_hex=hops.id)
+          SELECT id FROM hops)
+        ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
+        DO UPDATE SET generation=excluded.generation;
+END;
+CREATE TRIGGER attachment_worker_accept_UPDATE AFTER UPDATE ON account_groups
+WHEN NEW.pending_confirmation=0 AND (OLD.pending_confirmation<>0
+    OR NEW.via_welcome_message_id_hex IS NOT OLD.via_welcome_message_id_hex) BEGIN
+    INSERT INTO attachment_worker_demand
+        SELECT *,randomblob(16) FROM attachment_worker_eligible
+        WHERE group_id_hex IN (WITH RECURSIVE hops(id) AS (SELECT NEW.group_id_hex
+            UNION SELECT c.predecessor_group_id_hex FROM hops
+                JOIN app_group_reinit_continuity c ON c.successor_group_id_hex=hops.id)
+          SELECT id FROM hops)
+        ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
+        DO UPDATE SET generation=excluded.generation;
+END;
+CREATE TRIGGER attachment_worker_hold AFTER UPDATE ON account_groups
+WHEN (NEW.pending_confirmation<>0 AND OLD.pending_confirmation=0)
+    OR (NEW.self_membership<>'member' AND OLD.self_membership='member') BEGIN
+    DELETE FROM attachment_worker_demand
+        WHERE group_id_hex IN (WITH RECURSIVE hops(id) AS (SELECT NEW.group_id_hex
+            UNION SELECT c.predecessor_group_id_hex FROM hops
+                JOIN app_group_reinit_continuity c ON c.successor_group_id_hex=hops.id)
+          SELECT id FROM hops) AND NOT EXISTS(SELECT 1 FROM attachment_worker_eligible e
+            WHERE e.group_id_hex=attachment_worker_demand.group_id_hex
+              AND e.message_id_hex=attachment_worker_demand.message_id_hex
+              AND e.attachment_index=attachment_worker_demand.attachment_index);
+END;
+CREATE TRIGGER attachment_worker_stitch_hold AFTER INSERT ON app_group_reinit_continuity BEGIN
+    DELETE FROM attachment_worker_demand
+        WHERE group_id_hex IN (WITH RECURSIVE hops(id) AS (SELECT NEW.predecessor_group_id_hex
+            UNION SELECT c.predecessor_group_id_hex FROM hops
+                JOIN app_group_reinit_continuity c ON c.successor_group_id_hex=hops.id)
+          SELECT id FROM hops) AND NOT EXISTS(SELECT 1 FROM attachment_worker_eligible e
+            WHERE e.group_id_hex=attachment_worker_demand.group_id_hex
+              AND e.message_id_hex=attachment_worker_demand.message_id_hex
+              AND e.attachment_index=attachment_worker_demand.attachment_index);
+END;
+CREATE TRIGGER attachment_worker_stitch_release AFTER INSERT ON app_group_reinit_continuity
+WHEN NOT EXISTS(SELECT 1 FROM account_groups g
+    WHERE g.group_id_hex=NEW.predecessor_group_id_hex
+      AND g.pending_confirmation=0 AND g.self_membership='member') BEGIN
+    INSERT INTO attachment_worker_demand
+        SELECT *,randomblob(16) FROM attachment_worker_eligible
+        WHERE group_id_hex IN (WITH RECURSIVE hops(id) AS (SELECT NEW.predecessor_group_id_hex
+            UNION SELECT c.predecessor_group_id_hex FROM hops
+                JOIN app_group_reinit_continuity c ON c.successor_group_id_hex=hops.id)
+          SELECT id FROM hops)
+        ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
+        DO UPDATE SET generation=excluded.generation;
+END;

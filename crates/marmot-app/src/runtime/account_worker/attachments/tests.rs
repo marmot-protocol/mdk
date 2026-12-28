@@ -4168,6 +4168,55 @@ async fn unified_automatic_fetch_policy_enforces_host_sender_network_and_revocat
     );
 }
 
+/// A Welcome back into a departed chat restores the membership before the
+/// projection saves the new invitation. If that save fails, the row reads as an
+/// accepted chat while the worker knows it is a pending invitation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsaved_invitation_admits_no_attachments() {
+    let (_dir, mut client, storage, _) = offline_fixture().await;
+    let app_storage = storage.app_storage();
+    let store_id = app_storage.attachment_store_identity().unwrap();
+    let fetch_policy = app_storage.automatic_fetch_policy().unwrap();
+    let shared = RuntimeSharedServices::default();
+    let now = crate::unix_now_seconds();
+    let group = GroupId::new(hex::decode(GROUP).unwrap());
+    client
+        .state
+        .groups
+        .get_mut(&group)
+        .unwrap()
+        .pending_confirmation = true;
+    assert!(
+        !app_storage
+            .attachment_worker_demands(32)
+            .unwrap()
+            .is_empty()
+    );
+    admit_demands_with_policy(
+        &client,
+        &shared,
+        &app_storage,
+        &store_id,
+        true,
+        fetch_policy,
+        now,
+        true,
+    )
+    .unwrap();
+    assert!(
+        app_storage
+            .attachment_worker_demands(32)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app_storage
+            .attachment_transfer_candidates(now, 8, true)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Regression tests for review-local round 1 findings:
 /// 1. NativeAutomatic parks blocked demands (e.g. video on Metered) instead of
 ///    discarding them, surfaces `PolicyBlockReason` in snapshots, and
