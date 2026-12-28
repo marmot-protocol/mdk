@@ -38,9 +38,6 @@
     "crates/cgka-conformance-simulator/tests/simulator/app_large_group.rs": {
       "sleep": 1
     },
-    "crates/cgka-conformance-simulator/tests/simulator/issue_494_admin_promote_delivery.rs": {
-      "sleep": 3
-    },
     "crates/cgka-conformance-simulator/tests/simulator/node_protocol.rs": {
       "sleep": 1
     },

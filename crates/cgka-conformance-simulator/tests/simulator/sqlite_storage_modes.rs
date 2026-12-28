@@ -186,12 +186,27 @@ async fn encrypted_file_harness_write_retries_a_busy_writer() {
 
 #[test]
 fn storage_mode_parser_accepts_cli_names() {
-    assert_eq!(
-        HarnessStorageMode::parse("memory").expect("memory parses"),
-        HarnessStorageMode::InMemorySqlite
-    );
-    assert_eq!(
-        HarnessStorageMode::parse("file").expect("file parses"),
-        HarnessStorageMode::TempFileBackedSqlite
-    );
+    for alias in ["memory", "in-memory", "sqlite-memory"] {
+        assert_eq!(
+            HarnessStorageMode::parse(alias).unwrap_or_else(|err| panic!("{alias}: {err}")),
+            HarnessStorageMode::InMemorySqlite,
+            "alias {alias:?} must map to in-memory sqlite"
+        );
+    }
+    for alias in ["file", "file-backed", "tempfile"] {
+        assert_eq!(
+            HarnessStorageMode::parse(alias).unwrap_or_else(|err| panic!("{alias}: {err}")),
+            HarnessStorageMode::TempFileBackedSqlite,
+            "alias {alias:?} must map to file-backed sqlite"
+        );
+    }
+    for invalid in ["", "MEMORY", "disk", "memory "] {
+        let err = HarnessStorageMode::parse(invalid).expect_err(&format!(
+            "invalid storage mode {invalid:?} must be rejected"
+        ));
+        assert!(
+            err.contains("--storage") && err.contains(&format!("{invalid:?}")),
+            "rejection for {invalid:?} must name accepted modes and input: {err}"
+        );
+    }
 }
