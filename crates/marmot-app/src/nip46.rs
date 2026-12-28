@@ -329,7 +329,7 @@ struct Shared {
     data: Mutex<Data>,
     owner: Weak<()>,
     storage_closed: Arc<std::sync::atomic::AtomicBool>,
-    storage_lifecycle: Arc<std::sync::RwLock<()>>,
+    storage_lifecycle: Arc<crate::lock_order::OrderedRwLock<()>>,
     sessions: Weak<Mutex<HashMap<String, Nip46Session>>>,
     signers: Weak<Mutex<HashMap<String, crate::RegisteredExternalSigner>>>,
     home: AccountHome,
@@ -956,10 +956,7 @@ impl Nip46Session {
         // Close cancels actors under the write lock. Admit storage work before
         // taking the session lock and finish it before the root lease can move.
         let shared = &self.core.shared;
-        let _storage = shared
-            .storage_lifecycle
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let _storage = shared.storage_lifecycle.read();
         let mut data = lock(&shared.data);
         if data.account.is_some()
             && shared

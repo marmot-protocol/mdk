@@ -3091,7 +3091,7 @@ fn timeline_window_handle(
 ) -> TimelineWindowHandle {
     let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
     let context = Arc::new(crate::account_context::AccountContext::default());
-    *context.open.storage.lock().unwrap() = Some(storage.clone());
+    *context.open.storage.lock() = Some(storage.clone());
     TimelineWindowHandle {
         inner: Arc::new(StdMutex::new(timeline_window(store, page, window_limit))),
         source: Arc::new(super::subscriptions::TimelineWindowSource {
@@ -3409,7 +3409,7 @@ fn timeline_subscription_receive_timeout() {
                         let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
                         let mut paginate = std::pin::pin!(window.paginate_backwards(1));
                         assert!(futures::poll!(&mut paginate).is_pending());
-                        *window.source.context.open.storage.lock().unwrap() = Some(
+                        *window.source.context.open.storage.lock() = Some(
                             storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap(),
                         );
                         release.send(()).unwrap();
@@ -9707,7 +9707,7 @@ async fn setup_rollback_waiting_for_readiness_does_not_block_external_storage_op
         .unwrap();
 
     let (opened_while_ready_held, rollback) = std::thread::scope(|scope| {
-        let ready = app.inner.account_preparation.lock().unwrap();
+        let ready = app.inner.account_preparation.lock();
         let (requested, wait_requested) = channel();
         let rollback = scope.spawn(|| {
             crate::ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.set(Some(requested));

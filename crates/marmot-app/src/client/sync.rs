@@ -10759,7 +10759,7 @@ mod idle_checkpoint_tests {
         async fn idle_checkpoint(app: &crate::MarmotApp, client: &mut crate::AppClient) -> bool {
             {
                 let context = app.account_context("alice");
-                let mut list = context.open.chat_list.lock().unwrap();
+                let mut list = context.open.chat_list.lock();
                 let generation = list.generation();
                 list.record_prepared(generation);
             }
@@ -10773,7 +10773,6 @@ mod idle_checkpoint_tests {
                 .open
                 .chat_list
                 .lock()
-                .unwrap()
                 .is_stale()
         }
         // Settle what the open and the create left pending.

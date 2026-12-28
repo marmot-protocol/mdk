@@ -86,13 +86,13 @@ impl Fixture {
     fn assert_not_warmed(&self) {
         for label in ["alice", self.bob.label.as_str()] {
             let context = self.app().account_context(label);
-            assert!(!context.open.chat_list.lock().unwrap().was_ever_prepared());
+            assert!(!context.open.chat_list.lock().was_ever_prepared());
         }
     }
 
     fn evict_alice(&self) {
         let context = self.app().account_context("alice");
-        *context.open.storage.lock().unwrap() = None;
+        *context.open.storage.lock() = None;
     }
 
     fn corrupt_bob_record(&self) -> (std::path::PathBuf, Vec<u8>) {

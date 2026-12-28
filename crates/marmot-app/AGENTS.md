@@ -1632,6 +1632,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   state of one account is a field there, not another map on `MarmotAppInner`. Removing the account drops it. Only state
   about what an identity publishes stays keyed by account id: one identity can be stored under two labels),
   `close_registry.rs` (terminal-close closures for runtime-owned handles outside the storage caches),
+  `lock_order.rs` (runtime-enforced `StorageLockRank` / `OrderedMutex` / `OrderedRwLock` hierarchy for storage lifecycle, database open, cache, and closer locks; new `std::sync` locks in this hierarchy take a rank here, and out-of-order or same-rank blocking acquisitions panic in debug and release builds),
   `ids.rs` (group-id and admin-key helpers; it wraps the npub/nprofile/account-ref helpers in `nostr-directory`'s `ids.rs`), `drafts.rs` (encrypted per-account composer drafts),
   `chat_presentation.rs` + `chat_presentation/` (shared selected-chat presentation policy and maintenance),
   `conversation_presentation/` (C5 header, capability, and window selectors; they never subscribe, acknowledge

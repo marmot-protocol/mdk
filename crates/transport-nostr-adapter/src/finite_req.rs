@@ -42,11 +42,12 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::NotificationUpdate;
+use crate::lock_order::{FiniteLockRank, OrderedMutex, OrderedMutexGuard};
 use async_wsocket::Message;
 use futures::{SinkExt, Stream, StreamExt, stream};
 use nostr::filter::MatchEventOptions;
@@ -274,12 +275,12 @@ struct Registry {
     queue_budget: Arc<QueueBudget>,
     next_id: AtomicU64,
     next_connection: AtomicU64,
-    requests: Mutex<HashMap<String, ActiveRequest>>,
-    verified: Mutex<Verified>,
+    requests: OrderedMutex<HashMap<String, ActiveRequest>>,
+    verified: OrderedMutex<Verified>,
     /// Synchronizes `shutdown.cancel()` with tracked `send_msg(req)` and
     /// `Registered::drop` `CLOSE` tasks so no cleanup task can be spawned
     /// after [`FiniteRequests::begin_shutdown`] or missed by `join_shutdown`.
-    cleanup: Mutex<Vec<JoinHandle<()>>>,
+    cleanup: OrderedMutex<Vec<JoinHandle<()>>>,
     shutdown: CancellationToken,
     /// When true (`FiniteRequests::install_single_connection`, used for
     /// `reconnect(false)` pooled sockets), the first connection drop cancels
@@ -302,7 +303,7 @@ struct SharedBudget {
     max_kept_event_bytes: usize,
     kept_left: AtomicUsize,
     queue_used: AtomicUsize,
-    permit_state: Mutex<SharedPermitState>,
+    permit_state: OrderedMutex<SharedPermitState>,
     init_lock: tokio::sync::Mutex<()>,
 }
 
@@ -342,13 +343,16 @@ impl SharedBudget {
             max_kept_event_bytes,
             kept_left: AtomicUsize::new(max_kept_event_bytes),
             queue_used: AtomicUsize::new(0),
-            permit_state: Mutex::default(),
+            permit_state: OrderedMutex::new(
+                FiniteLockRank::SharedPermit,
+                SharedPermitState::default(),
+            ),
             init_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn permits(&self) -> MutexGuard<'_, SharedPermitState> {
-        self.permit_state.lock().unwrap_or_else(|e| e.into_inner())
+    fn permits(&self) -> OrderedMutexGuard<'_, SharedPermitState> {
+        self.permit_state.lock()
     }
 
     fn try_reserve_queue_bytes(&self, delta: usize) -> bool {
@@ -429,7 +433,7 @@ impl SharedBudget {
 /// another request's traffic.
 struct QueueBudget {
     capacity: usize,
-    state: Mutex<QueueBudgetState>,
+    state: OrderedMutex<QueueBudgetState>,
     notify: Notify,
 }
 
@@ -460,7 +464,7 @@ impl QueuePermit {
 
 impl Drop for QueuePermit {
     fn drop(&mut self) {
-        let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.budget.state.lock();
         state.reserved = state.reserved.saturating_sub(self.reserved);
         drop(state);
         self.budget.notify.notify_waiters();
@@ -478,7 +482,7 @@ impl Drop for WaiterTicket<'_> {
         if !self.active {
             return;
         }
-        let mut state = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.budget.state.lock();
         if let Some(pos) = state.waiters.iter().position(|t| *t == self.ticket) {
             state.waiters.remove(pos);
         }
@@ -491,7 +495,7 @@ impl QueueBudget {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            state: Mutex::default(),
+            state: OrderedMutex::new(FiniteLockRank::QueueBudget, QueueBudgetState::default()),
             notify: Notify::new(),
         }
     }
@@ -508,7 +512,7 @@ impl QueueBudget {
         // exclusively when `reserved == 0` instead of deadlocking forever.
         let reservation = requested_bytes.min(self.capacity);
         let ticket = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock();
             if state.waiters.is_empty()
                 && state.reserved.saturating_add(reservation) <= self.capacity
             {
@@ -535,7 +539,7 @@ impl QueueBudget {
             budget_notified.as_mut().enable();
             registry.check_admission(cancel)?;
             {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.state.lock();
                 if state.waiters.front() == Some(&waiter.ticket)
                     && state.reserved.saturating_add(reservation) <= self.capacity
                 {
@@ -597,7 +601,7 @@ struct Slot {
     max_frame: usize,
     queue_bytes: usize,
     shared_queue: Option<Arc<SharedBudget>>,
-    state: Mutex<SlotState>,
+    state: OrderedMutex<SlotState>,
     ready: Notify,
 }
 
@@ -626,8 +630,8 @@ enum Binding {
 }
 
 impl Slot {
-    fn lock(&self) -> MutexGuard<'_, SlotState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> OrderedMutexGuard<'_, SlotState> {
+        self.state.lock()
     }
 
     /// A frame for this request, read on `connection`; `event` for an EVENT.
@@ -836,9 +840,9 @@ impl FiniteRequests {
                 queue_budget,
                 next_id: AtomicU64::new(0),
                 next_connection: AtomicU64::new(0),
-                requests: Mutex::default(),
-                verified: Mutex::default(),
-                cleanup: Mutex::default(),
+                requests: OrderedMutex::new(FiniteLockRank::Requests, HashMap::new()),
+                verified: OrderedMutex::new(FiniteLockRank::Verified, Verified::default()),
+                cleanup: OrderedMutex::new(FiniteLockRank::Cleanup, Vec::new()),
                 shutdown: CancellationToken::new(),
                 single_connection,
                 single_disconnected: CancellationToken::new(),
@@ -857,10 +861,10 @@ impl FiniteRequests {
         // `Registered::drop`). Holding `cleanup` across slot retirement ensures
         // a concurrent `Registered::drop()` cannot mark a `Sent` slot `Retired`
         // and skip spawning `CLOSE` before we capture every `CLOSE` obligation.
-        let _cleanup = self.0.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+        let _cleanup = self.0.cleanup.lock();
         self.0.shutdown.cancel();
         let active = {
-            let mut requests = self.0.requests.lock().unwrap_or_else(|e| e.into_inner());
+            let mut requests = self.0.requests.lock();
             std::mem::take(&mut *requests)
         };
         for (id, entry) in active {
@@ -879,7 +883,7 @@ impl FiniteRequests {
     pub(crate) async fn join_shutdown(&self) {
         let deadline = Instant::now() + FINITE_SHUTDOWN_WAIT;
         let tasks = {
-            let mut cleanup = self.0.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cleanup = self.0.cleanup.lock();
             std::mem::take(&mut *cleanup)
         };
         if tasks.is_empty() {
@@ -1329,7 +1333,7 @@ impl Registered {
         relay: Relay,
         permit: RequestPermit,
     ) -> Option<Self> {
-        let mut requests = registry.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let mut requests = registry.requests.lock();
         if registry.is_shutting_down() || registry.is_single_disconnected() {
             return None;
         }
@@ -1365,11 +1369,7 @@ impl Registered {
 
     fn unregister(&mut self) -> (bool, Unread) {
         self.retired = true;
-        self.registry
-            .requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        self.registry.requests.lock().remove(&self.id);
         let mut state = self.slot.lock();
         let sent = matches!(state.binding, Binding::Sent(_));
         state.binding = Binding::Retired;
@@ -1391,7 +1391,7 @@ impl Drop for Registered {
         // `cleanup` -> `requests` lock order) so a concurrent shutdown cannot
         // miss a `Sent` slot removed here before its `CLOSE` task is registered.
         let registry = self.registry.clone();
-        let mut cleanup = registry.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cleanup = registry.cleanup.lock();
         let (sent, _) = self.unregister();
         if sent
             && !registry.is_shutting_down()
@@ -1535,12 +1535,7 @@ impl<'a> Collector<'a> {
             return false;
         }
         let pair = (event.id, event.sig);
-        let lock = || {
-            self.registry
-                .verified
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        };
+        let lock = || self.registry.verified.lock();
         if lock().contains(&pair) {
             return true;
         }
@@ -1647,7 +1642,7 @@ impl Registry {
         runtime: &tokio::runtime::Handle,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
-        let mut cleanup = self.cleanup.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cleanup = self.cleanup.lock();
         if self.is_shutting_down() {
             return false;
         }
@@ -1670,23 +1665,18 @@ impl Registry {
             max_frame: self.max_frame,
             queue_bytes,
             shared_queue,
-            state: Mutex::default(),
+            state: OrderedMutex::new(FiniteLockRank::Slot, SlotState::default()),
             ready: Notify::new(),
         })
     }
 
     fn slot(&self, id: &str) -> Option<Arc<Slot>> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .map(|entry| entry.slot.clone())
+        self.requests.lock().get(id).map(|entry| entry.slot.clone())
     }
 
     fn slots(&self) -> Vec<Arc<Slot>> {
         self.requests
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|entry| entry.slot.clone())
             .collect()
@@ -1745,7 +1735,7 @@ impl Registry {
     /// on a `single_connection` client every unsent request too.
     fn disconnected(&self, connection: u64) {
         let slots = {
-            let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            let requests = self.requests.lock();
             if self.single_connection {
                 self.single_disconnected.cancel();
             }
@@ -1873,6 +1863,7 @@ impl Drop for Diverted {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
@@ -2054,14 +2045,7 @@ mod tests {
             &id,
         );
         assert!(collector.checked(&good, good.as_json().len()));
-        assert!(
-            finite
-                .0
-                .verified
-                .lock()
-                .unwrap()
-                .contains(&(good.id, good.sig))
-        );
+        assert!(finite.0.verified.lock().contains(&(good.id, good.sig)));
         let mut tampered = good.clone();
         tampered.content = "tampered".to_owned();
         assert!(!collector.checked(&tampered, tampered.as_json().len()));
@@ -2202,7 +2186,7 @@ mod tests {
     /// one before queuing its REQ.
     fn register(registry: &Registry, id: &str, limits: FiniteLimits) -> Arc<Slot> {
         let slot = registry.new_slot(RELAY.to_owned(), limits, None);
-        registry.requests.lock().unwrap().insert(
+        registry.requests.lock().insert(
             id.to_owned(),
             ActiveRequest {
                 slot: slot.clone(),
@@ -3132,7 +3116,7 @@ mod tests {
         let timed_out_task = spawn_notes(&finite, &sdk_relay, short, &cancel_all);
         let third_task = spawn_notes(&finite, &sdk_relay, req_limits, &cancel_all);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while budget.state.lock().unwrap().waiters.len() < 3 {
+            while budget.state.lock().waiters.len() < 3 {
                 tokio::task::yield_now().await;
             }
         })
@@ -3167,7 +3151,7 @@ mod tests {
         assert_eq!(first_reply.events, vec![event.clone()]);
         assert_eq!(third_reply.end, FiniteEnd::Eose);
         assert_eq!(third_reply.events, vec![event.clone()]);
-        assert_eq!(budget.state.lock().unwrap().reserved, 0);
+        assert_eq!(budget.state.lock().reserved, 0);
 
         // Single request larger than global capacity runs exclusively without
         // deadlocking.
@@ -3181,7 +3165,7 @@ mod tests {
             .await;
         assert_eq!(oversized.end, FiniteEnd::Eose);
         assert_eq!(oversized.events, vec![event]);
-        assert_eq!(budget.state.lock().unwrap().reserved, 0);
+        assert_eq!(budget.state.lock().reserved, 0);
 
         finite.shutdown().await;
         client.shutdown().await;
@@ -3391,7 +3375,7 @@ mod tests {
             }
         }
         assert!(
-            !finite.0.cleanup.lock().unwrap().is_empty(),
+            !finite.0.cleanup.lock().is_empty(),
             "dropping a live fetch must track its background CLOSE task"
         );
 
@@ -3410,7 +3394,7 @@ mod tests {
 
         let waiting_task = spawn_notes(&finite, &sdk_relay, limits(10, 1_500), &cancel);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while budget.state.lock().unwrap().waiters.is_empty() {
+            while budget.state.lock().waiters.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
@@ -3436,10 +3420,10 @@ mod tests {
         );
         assert_eq!(waiting_reply.end, FiniteEnd::Disconnected);
         assert!(
-            finite.0.cleanup.lock().unwrap().is_empty(),
+            finite.0.cleanup.lock().is_empty(),
             "joined shutdown must drain and join all tracked cleanup tasks"
         );
-        assert_eq!(budget.state.lock().unwrap().reserved, 0);
+        assert_eq!(budget.state.lock().reserved, 0);
 
         let after_shutdown = finite
             .fetch(&sdk_relay, vec![filter], limits(10, 1_500), &cancel)
@@ -3470,12 +3454,12 @@ mod tests {
         ));
         assert!(futures::poll!(pending_fetch.as_mut()).is_pending());
         assert_eq!(
-            finite.0.cleanup.lock().unwrap().len(),
+            finite.0.cleanup.lock().len(),
             1,
             "send_msg(req) task must be tracked immediately at spawn time"
         );
         assert!(
-            !finite.0.cleanup.lock().unwrap()[0].is_finished(),
+            !finite.0.cleanup.lock()[0].is_finished(),
             "send_msg(req) has not yet executed on the single-threaded runtime"
         );
 
@@ -3483,12 +3467,12 @@ mod tests {
         // join the pending `send_msg(req)` task, and dropping `pending_fetch`
         // afterwards must not spawn any post-shutdown cleanup task.
         finite.shutdown().await;
-        assert!(finite.0.cleanup.lock().unwrap().is_empty());
+        assert!(finite.0.cleanup.lock().is_empty());
 
         let reply = pending_fetch.await;
         assert_eq!(reply.end, FiniteEnd::Disconnected);
         assert!(
-            finite.0.cleanup.lock().unwrap().is_empty(),
+            finite.0.cleanup.lock().is_empty(),
             "no cleanup task may be spawned after shutdown"
         );
         client.shutdown().await;
@@ -3624,7 +3608,7 @@ mod tests {
             .await
             .expect("stalled relay must receive REQ");
         assert_eq!(
-            budget.state.lock().unwrap().reserved,
+            budget.state.lock().reserved,
             SHARED_BUDGET + MAX_FRAME_BYTES,
             "first relay in a sharing group reserves group budget + 1 frame"
         );
@@ -3646,7 +3630,7 @@ mod tests {
         });
         let observe_peak = async {
             replies.wait().await;
-            assert_eq!(budget.state.lock().unwrap().reserved, 36 * 1024 * 1024);
+            assert_eq!(budget.state.lock().reserved, 36 * 1024 * 1024);
             replies.wait().await;
         };
         let (healthy_replies, ()) = tokio::time::timeout(
@@ -3664,7 +3648,7 @@ mod tests {
         stalled_cancel.cancel();
         let stalled_reply = stalled_task.await.unwrap();
         assert_eq!(stalled_reply.end, FiniteEnd::Cancelled);
-        assert_eq!(budget.state.lock().unwrap().reserved, 0);
+        assert_eq!(budget.state.lock().reserved, 0);
         assert_eq!(
             sharing
                 .1

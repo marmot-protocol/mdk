@@ -278,7 +278,6 @@ async fn first_window_prepares_only_selected_rows_and_never_opens_legacy_list() 
             .open
             .chat_list
             .lock()
-            .unwrap()
             .was_ever_prepared(),
         "bounded path must not warm a legacy full list"
     );
@@ -1015,7 +1014,6 @@ async fn initial_open_repairs_multiple_base_batches_without_a_worker_or_full_lis
             .open
             .chat_list
             .lock()
-            .unwrap()
             .was_ever_prepared()
     );
     f.runtime.shutdown_and_close().await.unwrap();
@@ -1108,7 +1106,6 @@ async fn group_source_changes_refresh_selected_display_without_legacy_rebuild() 
             .open
             .chat_list
             .lock()
-            .unwrap()
             .was_ever_prepared()
     );
     f.runtime.shutdown_and_close().await.unwrap();

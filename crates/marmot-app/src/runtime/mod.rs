@@ -451,16 +451,13 @@ pub(super) struct AccountTeardownGuard<'a> {
 
 pub(super) struct Nip46RemovalGuard {
     _transaction: tokio::sync::OwnedMutexGuard<()>,
-    adoptions: Arc<StdMutex<crate::Nip46Adoptions>>,
+    adoptions: Arc<crate::lock_order::OrderedMutex<crate::Nip46Adoptions>>,
     account_id: String,
 }
 
 impl Drop for Nip46RemovalGuard {
     fn drop(&mut self) {
-        let mut adoptions = self
-            .adoptions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut adoptions = self.adoptions.lock();
         if let Some(count) = adoptions.removing.get_mut(&self.account_id) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -8291,12 +8288,7 @@ impl AccountManager {
         let acquisition = gate.lock_owned();
         tokio::pin!(acquisition);
         let ready = {
-            let mut adoptions = self
-                .app
-                .inner
-                .nip46_adoptions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut adoptions = self.app.inner.nip46_adoptions.lock();
             // Queue before releasing admission: later adoptions must wait behind teardown.
             let ready = futures::FutureExt::now_or_never(acquisition.as_mut());
             for adoption in &adoptions.active {
@@ -8313,12 +8305,7 @@ impl AccountManager {
             Some(guard) => guard,
             None => {
                 let guard = acquisition.await;
-                let mut adoptions = self
-                    .app
-                    .inner
-                    .nip46_adoptions
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut adoptions = self.app.inner.nip46_adoptions.lock();
                 *adoptions.removing.entry(account_id.to_owned()).or_default() += 1;
                 guard
             }

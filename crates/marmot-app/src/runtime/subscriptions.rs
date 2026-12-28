@@ -493,8 +493,10 @@ impl TimelineWindowSource {
 
     fn lock_current(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, Option<storage_sqlite::SqliteAccountStorage>>, AppError>
-    {
+    ) -> Result<
+        crate::lock_order::OrderedMutexGuard<'_, Option<storage_sqlite::SqliteAccountStorage>>,
+        AppError,
+    > {
         self.context
             .open
             .lock_current_storage(&self.storage)

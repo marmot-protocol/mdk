@@ -373,7 +373,7 @@ mod tests {
         let app = crate::MarmotApp::with_relays(root.path(), Vec::new());
         app.set_startup_diagnostics_enabled(true);
         let context = app.account_context("synthetic-private-label");
-        let held = context.open.storage.lock().unwrap();
+        let held = context.open.storage.lock();
         let worker = {
             let app = app.clone();
             std::thread::spawn(move || app.account_storage("synthetic-private-label").is_err())
@@ -415,7 +415,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app = crate::MarmotApp::with_relays(root.path(), Vec::new());
         let context = app.account_context("synthetic-private-label");
-        *context.open.storage.lock().unwrap() =
+        *context.open.storage.lock() =
             Some(storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap());
         app.set_startup_diagnostics_enabled(true);
         let first_open = app

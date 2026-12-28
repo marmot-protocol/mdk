@@ -1,7 +1,7 @@
 ---
 title: "Local Artifact Safety"
 created: 2026-07-02
-updated: 2026-12-07
+updated: 2026-12-28
 tags: [marmot, overview, security, filesystem, permissions]
 status: overview
 ---
@@ -68,8 +68,10 @@ reads the same handle; a record it cannot tighten fails the read.
 Concurrent first opens of one database serialize salt selection, legacy rekey,
 schema migration and cache publication. Waiters recheck the cache after taking
 that database's lock; unrelated databases can still open in parallel. Production
-root leases exclude other processes. Lock order is storage lifecycle admission,
-then the per-database initialization lock, then cache publication; terminal close
+root leases exclude other processes. Lock order is account preparation, storage lifecycle admission,
+the per-database initialization locks (account storage before directory cache),
+then account contexts and cache/closer locks (runtime-enforced via
+`crates/marmot-app/src/lock_order.rs`); terminal close
 waits for admitted opens before draining caches.
 
 Salts and external-signing storage secrets are published from unique 0600 staging

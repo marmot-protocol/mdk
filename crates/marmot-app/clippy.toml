@@ -2,6 +2,13 @@
 # oversized unboxed variants inflating async frames on 2-4 MiB thread stacks.
 enum-variant-size-threshold = 128
 
+# Keep Clippy's await-holding-lock protection active for ranked lock guards.
+await-holding-invalid-types = [
+    { path = "marmot_app::lock_order::OrderedMutexGuard", reason = "holding a synchronous OrderedMutexGuard across .await can deadlock and violate thread-local lock-rank tracking" },
+    { path = "marmot_app::lock_order::OrderedRwLockReadGuard", reason = "holding a synchronous OrderedRwLockReadGuard across .await can deadlock and violate thread-local lock-rank tracking" },
+    { path = "marmot_app::lock_order::OrderedRwLockWriteGuard", reason = "holding a synchronous OrderedRwLockWriteGuard across .await can deadlock and violate thread-local lock-rank tracking" },
+]
+
 # Every relay and HTTP client must follow the process SOCKS5 policy.
 # Build them through `crate::network_proxy` instead.
 #

@@ -1,3 +1,8 @@
+# Keep Clippy's await-holding-lock protection active for ranked lock guards.
+await-holding-invalid-types = [
+    { path = "transport_nostr_adapter::lock_order::OrderedMutexGuard", reason = "holding a synchronous OrderedMutexGuard across .await can deadlock and violate thread-local lock-rank tracking", allow-invalid = true },
+]
+
 # Every relay client must follow the process SOCKS5 policy.
 # Build them through `crate::network_proxy` instead.
 disallowed-methods = [

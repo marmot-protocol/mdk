@@ -8,20 +8,26 @@
 //! connection for mdk#2323) need no shared trait or new dependency.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+
+use crate::lock_order::{OrderedMutex, OrderedMutexGuard, StorageLockRank};
 
 type Closer = Box<dyn FnOnce() + Send>;
 
-#[derive(Default)]
 pub(crate) struct CloseRegistry {
-    closers: Mutex<HashMap<String, Closer>>,
+    closers: OrderedMutex<HashMap<String, Closer>>,
+}
+
+impl Default for CloseRegistry {
+    fn default() -> Self {
+        Self {
+            closers: OrderedMutex::new(StorageLockRank::CloseRegistry, HashMap::new()),
+        }
+    }
 }
 
 impl CloseRegistry {
-    fn closers(&self) -> std::sync::MutexGuard<'_, HashMap<String, Closer>> {
-        self.closers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn closers(&self) -> OrderedMutexGuard<'_, HashMap<String, Closer>> {
+        self.closers.lock()
     }
 
     /// Registers `closer` under `key`. A handle already registered under the
