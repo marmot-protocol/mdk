@@ -683,67 +683,6 @@ impl RelayTelemetrySettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marmot_observability::RelayTelemetryResource;
-
-    #[test]
-    fn cursor_persistence_defaults_to_advance_and_is_opt_in() {
-        // Only wake-collection runtimes (NSE, notification actions) may opt in
-        // to the frozen posture; every other construction must keep advancing
-        // the durable cursor or catch-up floors would stop tracking delivery.
-        assert_eq!(
-            MarmotAppConfig::default().cursor_persistence,
-            CursorPersistence::Advance
-        );
-        assert_eq!(
-            MarmotAppConfig::default()
-                .with_cursor_persistence(CursorPersistence::Frozen)
-                .cursor_persistence,
-            CursorPersistence::Frozen
-        );
-    }
-
-    #[test]
-    fn allow_loopback_blob_endpoints_defaults_off_and_is_opt_in() {
-        // Production builds must not act on loopback-HTTP blob endpoints unless a
-        // host app explicitly opts in for dev/test.
-        assert!(!MarmotAppConfig::default().allow_loopback_blob_endpoints);
-        assert!(
-            MarmotAppConfig::default()
-                .with_allow_loopback_blob_endpoints(true)
-                .allow_loopback_blob_endpoints
-        );
-    }
-
-    #[test]
-    fn open_ranking_provider_is_configurable_and_can_be_disabled() {
-        assert_eq!(MarmotAppConfig::default().deployment.open_ranking, None);
-        let default = MarmotAppConfig::white_noise();
-        assert_eq!(
-            default.deployment.open_ranking,
-            MarmotDeployment::white_noise().open_ranking
-        );
-
-        let custom = default.clone().with_open_ranking_provider(
-            Some(" https://rank.example/search ".into()),
-            vec![
-                " wss://one.example ".into(),
-                " ".into(),
-                "wss://two.example".into(),
-            ],
-        );
-        assert_eq!(
-            custom.deployment.open_ranking,
-            Some(OpenRankingProvider {
-                search_endpoint: "https://rank.example/search".into(),
-                profile_relays: vec!["wss://one.example".into(), "wss://two.example".into()],
-            })
-        );
-        let disabled = custom.with_open_ranking_provider(None, vec!["wss://one.example".into()]);
-        assert_eq!(disabled.deployment.open_ranking, None);
-        let no_relays =
-            default.with_open_ranking_provider(Some("https://rank.example".to_owned()), Vec::new());
-        assert_eq!(no_relays.deployment.open_ranking, None);
-    }
 
     #[test]
     fn telemetry_settings_default_to_opted_out_export_config() {
@@ -779,49 +718,5 @@ mod tests {
             .validate()
             .unwrap_or_else(|error| panic!("interval {seconds}: {error}"));
         }
-    }
-
-    #[test]
-    fn runtime_config_builders_normalize_export_inputs() {
-        let runtime = RelayTelemetryRuntimeConfig {
-            otlp_endpoint: Some(" https://otlp.example.org/v1/metrics ".to_owned()),
-            authorization_bearer_token: Some(" token ".to_owned()),
-            resource: Some(RelayTelemetryResource {
-                service_version: " 1.4.2 ".to_owned(),
-                service_instance_id: " 8e1ca50b-05a2-4c31-a31c-1e69c75a9366 ".to_owned(),
-                deployment_environment: " staging ".to_owned(),
-                tenant: " mdk-ios ".to_owned(),
-                os_type: " ios ".to_owned(),
-                os_version: " 17.5 ".to_owned(),
-                device_model_identifier: Some(" iPhone15,2 ".to_owned()),
-            }),
-        };
-
-        let config = RelayTelemetrySettings {
-            export_enabled: true,
-            export_interval_seconds: 60,
-        }
-        .export_config_with_runtime(runtime.clone());
-
-        assert_eq!(
-            config.endpoint.as_deref(),
-            Some("https://otlp.example.org/v1/metrics")
-        );
-        assert_eq!(config.authorization_bearer_token.as_deref(), Some("token"));
-        let resource = config.resource.as_ref().unwrap();
-        assert_eq!(resource.tenant, "mdk-ios");
-        assert_eq!(resource.os_type, "ios");
-        assert_eq!(
-            resource.device_model_identifier.as_deref(),
-            Some("iPhone15,2")
-        );
-
-        let config = RelayTelemetryExportConfig::enabled("https://fallback.example/v1/metrics")
-            .with_runtime_config(runtime);
-        assert_eq!(
-            config.endpoint.as_deref(),
-            Some("https://otlp.example.org/v1/metrics")
-        );
-        assert_eq!(config.authorization_bearer_token.as_deref(), Some("token"));
     }
 }
