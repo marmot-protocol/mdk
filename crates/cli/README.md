@@ -157,16 +157,16 @@ wn accounts nip46 remove [npub-or-hex]
 wn reset --confirm
 ```
 
-- When a daemon is running, `create-identity` and `login --nsec-stdin` use the daemon's account-relay defaults to
-  publish the required relay lists and an initial KeyPackage. `login --nsec-stdin --relay <url>` is the command-local
-  fallback for a custom relay-list publish during import.
+- `create-identity` and `login --nsec-stdin` publish the account's relay lists and an initial KeyPackage. The lists name
+  the relay given with the command (`--relay <url>`), else the daemon's `--default-account-relays`, or without a daemon
+  `WN_RELAY`. A remote-signer login and `accounts create` choose their relays the same way.
 - **NIP-46 remote signing (`--bunker-stdin`, `--nostrconnect`, `accounts nip46`)**: log in and operate an
   `external_signing` identity without storing the user's `nsec` on the machine. Pipe `bunker://` URIs via
   `--bunker-stdin` (passing `bunker://` or `nostrconnect://` as a CLI argument is rejected so query secrets never leak
   into argv or shell history). Reviewing and approving the exact NIP-46 permissions is required — confirm interactively
   on a terminal or pass `--approve-permissions` for headless/scripted setups. `--client-name <name>` sets the client
   display name sent to the remote signer during NIP-46 pairing. NIP-46 login publishes missing relay lists
-  to `--default-relays` (or the daemon/global relay defaults). Communication keys and the external
+  to `--default-relays`, or else to the relays above. Communication keys and the external
   SQLCipher key respect `--home` and `--secret-store file|keychain`. On `wnd` startup and restart, persisted NIP-46
   sessions are automatically restored independently by `MarmotAppRuntime::start()` so an unreachable remote signer does
   not block local accounts or crash `wnd`. `accounts nip46 register` attaches a NIP-46 session to an existing
@@ -183,7 +183,8 @@ wn reset --confirm
 - `export-nsec` exists for command-shape compatibility but returns `private_key_export_disabled`; this CLI never prints
   private keys.
 - `accounts create` is kept as a compatibility/repair surface (pass `--publish-missing-relay-lists` to publish missing
-  relay-list records during account creation); new setup flows should use `create-identity` or `login`.
+  relay-list records during account creation); new setup flows should use `create-identity` or `login`. A public account
+  cannot publish a relay list, so `--default-relays` is refused for one.
 - `reset --confirm` deletes local White Noise CLI data but keeps the home directory and its runtime lock file.
   Stop the daemon and any other command using that home before resetting it.
 

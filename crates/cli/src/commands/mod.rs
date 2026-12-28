@@ -23,11 +23,13 @@ pub(crate) mod devices;
 
 use marmot_account::{AccountHome, AccountSummary};
 use marmot_app::{MarmotApp, MarmotAppRuntime};
+use tokio::sync::mpsc;
 
 use crate::{
-    AccountCommand, Command, CommandOutput, Nip46Command, WnError, ensure_signing_ready,
-    resolve_account, usage_diagnostics_command,
+    AccountCommand, Command, CommandOutput, ImportBunkerUri, ImportNsec, Nip46Command, WnError,
+    ensure_signing_ready, resolve_account, usage_diagnostics_command,
 };
+use account::SetupRelays;
 
 /// What a command that works with an app runtime has to work with.
 pub(crate) struct CommandContext<'a> {
@@ -38,6 +40,9 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) account_flag: Option<String>,
     /// `--relay`; under `wnd` always the daemon's own.
     pub(crate) relay: Option<String>,
+    /// For an account whose command names no relay lists: `--relay`, else the
+    /// relays of `wnd`, or `WN_RELAY` without it.
+    pub(crate) setup_relays: SetupRelays,
     pub(crate) host: RuntimeHost<'a>,
 }
 
@@ -46,8 +51,13 @@ pub(crate) struct CommandContext<'a> {
 pub(crate) enum RuntimeHost<'a> {
     /// `wn` without a daemon: the runtime was made for this command and ends with it.
     OneShot,
-    /// `wnd`, where commands run side by side: the locks order relay-list edits.
-    Daemon(&'a relays::RelayListEdits),
+    /// `wnd`, where commands run side by side.
+    Daemon {
+        /// The locks that order relay-list edits.
+        relay_list_edits: &'a relays::RelayListEdits,
+        /// Where the caller reads a `nostrconnect` offer, if it can.
+        pairing_offers: Option<&'a mpsc::UnboundedSender<String>>,
+    },
 }
 
 impl CommandContext<'_> {
@@ -74,11 +84,12 @@ impl CommandContext<'_> {
     }
 }
 
-/// Whether [`run_command`] answers `command`. The others need no app runtime,
-/// or bring their own because they take secrets or pair with a remote signer.
+/// Whether [`run_command`] answers `command`. The others need no app runtime.
 pub(crate) fn runs_on_runtime(command: &Command) -> bool {
     match command {
-        Command::Devices { .. }
+        Command::CreateIdentity
+        | Command::Login { .. }
+        | Command::Devices { .. }
         | Command::Logout { .. }
         | Command::Keys { .. }
         | Command::Chats { .. }
@@ -94,15 +105,14 @@ pub(crate) fn runs_on_runtime(command: &Command) -> bool {
         | Command::UsageDiagnostics { .. }
         | Command::Users { .. }
         | Command::RelayStats => true,
-        Command::Account { command } | Command::Accounts { command } => matches!(
-            command,
-            AccountCommand::Nip46 {
-                command: Nip46Command::Remove { .. }
-            }
-        ),
+        Command::Account { command } | Command::Accounts { command } => match command {
+            AccountCommand::Create { .. } => true,
+            AccountCommand::Nip46 { command } => !matches!(command, Nip46Command::Status { .. }),
+            AccountCommand::List
+            | AccountCommand::Status { .. }
+            | AccountCommand::RelayLists { .. } => false,
+        },
         Command::Debug { .. }
-        | Command::CreateIdentity
-        | Command::Login { .. }
         | Command::Whoami
         | Command::ExportNsec { .. }
         | Command::Settings { .. }
@@ -112,25 +122,37 @@ pub(crate) fn runs_on_runtime(command: &Command) -> bool {
     }
 }
 
+/// Answer `command`. The secrets are what the caller's stdin held for it.
 pub(crate) async fn run_command(
     ctx: &CommandContext<'_>,
     command: Command,
+    import_nsec: Option<ImportNsec>,
+    import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
     match command {
+        Command::CreateIdentity => account::create_identity_command(ctx).await,
+        Command::Login {
+            identity,
+            nip46,
+            default_relays,
+            bootstrap_relays,
+            ..
+        } => {
+            if nip46.bunker_stdin || nip46.nostrconnect {
+                let relays = SetupRelays {
+                    account: default_relays,
+                    discovery: bootstrap_relays,
+                };
+                nip46::nip46_login_command(ctx, "login", nip46, relays, import_bunker).await
+            } else {
+                account::login_command(ctx, identity, import_nsec).await
+            }
+        }
+        Command::Account { command } | Command::Accounts { command } => {
+            account::account_command(ctx, command, import_nsec, import_bunker).await
+        }
         Command::Devices { command } => devices::devices_command(ctx, command).await,
         Command::Logout { pubkey } => account::logout_command(ctx.runtime, pubkey).await,
-        Command::Account {
-            command:
-                AccountCommand::Nip46 {
-                    command: Nip46Command::Remove { account },
-                },
-        }
-        | Command::Accounts {
-            command:
-                AccountCommand::Nip46 {
-                    command: Nip46Command::Remove { account },
-                },
-        } => nip46::nip46_remove_command(ctx, account).await,
         Command::Keys { command } => key_package::key_package_command(ctx, command).await,
         Command::Chats { command } => chats::chats_command(ctx, command).await,
         Command::Media { command } => media::media_command(ctx, command).await,
@@ -172,11 +194,7 @@ pub(crate) async fn run_command(
         }
         Command::Users { command } => users::users_command(ctx, command).await,
         Command::RelayStats => relay_stats::relay_stats_command(ctx.runtime).await,
-        Command::Account { .. }
-        | Command::Accounts { .. }
-        | Command::Debug { .. }
-        | Command::CreateIdentity
-        | Command::Login { .. }
+        Command::Debug { .. }
         | Command::Whoami
         | Command::ExportNsec { .. }
         | Command::Settings { .. }
@@ -195,6 +213,8 @@ pub(crate) async fn run_one_shot(
     command: Command,
     account_flag: Option<String>,
     relay: Option<String>,
+    import_nsec: Option<ImportNsec>,
+    import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
     // Only create and invite launch Welcomes that go out after the answer.
     // Another command must not wait for one kept from an earlier start.
@@ -209,10 +229,11 @@ pub(crate) async fn run_one_shot(
         app,
         runtime: &runtime,
         account_flag,
+        setup_relays: SetupRelays::only(relay.clone()),
         relay,
         host: RuntimeHost::OneShot,
     };
-    let result = run_command(&ctx, command).await;
+    let result = run_command(&ctx, command, import_nsec, import_bunker).await;
     let drained = if launches_welcomes {
         runtime.drain_in_flight_work().await
     } else {

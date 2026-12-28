@@ -18,7 +18,7 @@ pub(crate) async fn sync_command(ctx: &CommandContext<'_>) -> Result<CommandOutp
     let account = ctx.signing_account().await?;
     let synced = match ctx.host {
         RuntimeHost::OneShot => ctx.app.sync_account(&account.label).await?,
-        RuntimeHost::Daemon(_) => {
+        RuntimeHost::Daemon { .. } => {
             ctx.runtime
                 .repair_full_history_reporting(&account.label)
                 .await

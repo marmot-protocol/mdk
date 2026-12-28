@@ -1,6 +1,8 @@
 //! App-runtime hosting glue: reconciliation, event bridge, and hosted command dispatch.
 
 use super::*;
+use crate::commands::account::SetupRelays;
+use crate::commands::nip46::is_nip46_nostrconnect_command;
 use crate::commands::relays::RelayListEdits;
 use crate::commands::{CommandContext, RuntimeHost, run_command, runs_on_runtime};
 use crate::{ImportBunkerUri, ImportNsec};
@@ -23,6 +25,8 @@ pub(crate) struct HostedRuntime {
     pub(crate) account_home: marmot_account::AccountHome,
     pub(crate) app: marmot_app::MarmotApp,
     pub(crate) runtime: marmot_app::MarmotAppRuntime,
+    /// Orders the relay-list edits of commands that run side by side.
+    pub(crate) relay_list_edits: Arc<RelayListEdits>,
 }
 
 #[derive(Default)]
@@ -75,7 +79,6 @@ impl AppRuntimeHost {
 #[derive(Default)]
 pub(crate) struct DaemonWorkers {
     pub(crate) runtime: AppRuntimeHost,
-    relay_list_edits: Arc<RelayListEdits>,
 }
 
 impl DaemonWorkers {
@@ -103,41 +106,6 @@ pub(crate) async fn reconcile_and_clone_runtime(
     workers: &SharedDaemonWorkers,
 ) -> Result<HostedRuntime, crate::WnError> {
     reconcile_app_runtime(defaults, state, &mut workers.lock().await.runtime).await
-}
-
-pub(crate) async fn handle_app_runtime_nip46_request(
-    cli: &Cli,
-    import_bunker: &mut Option<ImportBunkerUri>,
-    defaults: &DaemonDefaults,
-    state: Arc<Mutex<DaemonState>>,
-    workers: &SharedDaemonWorkers,
-) -> Option<CliOutput> {
-    if !crate::commands::nip46::is_nip46_pairing_command(&cli.command) {
-        return None;
-    }
-    if crate::commands::nip46::is_nip46_nostrconnect_command(&cli.command) {
-        // `--nostrconnect` must use `DaemonRequest::Nip46Pair` so the pairing offer streams
-        // to the caller instead of ever reaching daemon stderr/logs.
-        return Some(crate::command_output_result(
-            cli.json,
-            Err(crate::WnError::MissingNip46Mode { command: "nip46" }),
-        ));
-    }
-    let hosted = match reconcile_and_clone_runtime(defaults, state, workers).await {
-        Ok(hosted) => hosted,
-        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
-    };
-    let output = dispatch_hosted_nip46_pairing(
-        cli,
-        defaults,
-        &hosted,
-        import_bunker.take(),
-        Box::new(|_uri| {
-            Box::pin(async move { Err(crate::WnError::MissingNip46Mode { command: "nip46" }) })
-        }),
-    )
-    .await;
-    Some(crate::command_output_result(cli.json, output))
 }
 
 async fn write_pairing_offer(stream: &mut (impl AsyncWrite + Unpin), uri: String) -> bool {
@@ -176,24 +144,18 @@ pub(crate) async fn handle_nip46_pair_connection(
         }
     };
     let (offer_tx, mut offer_rx) = mpsc::unbounded_channel::<String>();
-    let cli_ref = cli.as_ref();
-    let pairing_fut = dispatch_hosted_nip46_pairing(
-        cli_ref,
-        defaults,
-        &hosted,
-        None,
-        Box::new(move |uri| {
-            let tx = offer_tx.clone();
-            Box::pin(async move {
-                let _ = tx.send(uri);
-                Ok(())
-            })
-        }),
-    );
+    let pairing_fut = async {
+        // A pairing request can carry any command.
+        if !is_nip46_nostrconnect_command(&cli.command) {
+            let refusal = crate::WnError::MissingNip46Mode { command: "nip46" };
+            return crate::command_output_result(cli.json, Err(refusal));
+        }
+        run_hosted_command(&cli, None, None, &hosted, defaults, Some(&offer_tx)).await
+    };
     tokio::pin!(pairing_fut);
     let (mut read_half, mut write_half) = stream.split();
     let mut eof_buf = [0_u8; 16];
-    let result = loop {
+    let cli_output = loop {
         tokio::select! {
             Some(uri) = offer_rx.recv() => {
                 if !write_pairing_offer(&mut write_half, uri).await {
@@ -215,7 +177,6 @@ pub(crate) async fn handle_nip46_pair_connection(
             return Ok(());
         }
     }
-    let cli_output = crate::command_output_result(cli.json, result);
     let _ = write_stream_response(
         stream,
         &DaemonStreamResponse::ok(serde_json::json!({
@@ -228,93 +189,6 @@ pub(crate) async fn handle_nip46_pair_connection(
     Ok(())
 }
 
-async fn dispatch_hosted_nip46_pairing<'a>(
-    cli: &Cli,
-    defaults: &DaemonDefaults,
-    hosted: &HostedRuntime,
-    import_bunker: Option<ImportBunkerUri>,
-    on_pairing_offer: crate::commands::nip46::PairingOfferCallback<'a>,
-) -> Result<crate::CommandOutput, crate::WnError> {
-    match cli.command.clone() {
-        crate::Command::Login {
-            nip46,
-            relay,
-            default_relays,
-            bootstrap_relays,
-            ..
-        } => {
-            crate::commands::nip46::nip46_login_with_runtime(
-                &hosted.account_home,
-                &hosted.app,
-                &hosted.runtime,
-                crate::commands::nip46::Nip46LoginOptions {
-                    command: "login",
-                    pair: nip46,
-                    relay: relay.or_else(|| cli.relay.clone()),
-                    default_relays,
-                    bootstrap_relays,
-                    daemon_default_account_relays: defaults.default_account_relays.clone(),
-                    daemon_discovery_relays: defaults.discovery_relays.clone(),
-                },
-                import_bunker,
-                on_pairing_offer,
-            )
-            .await
-        }
-        crate::Command::Account {
-            command: crate::AccountCommand::Nip46 { command },
-        }
-        | crate::Command::Accounts {
-            command: crate::AccountCommand::Nip46 { command },
-        } => {
-            crate::commands::nip46::nip46_command_with_runtime(
-                &hosted.account_home,
-                &hosted.app,
-                &hosted.runtime,
-                command,
-                crate::commands::account::AccountCommandContext {
-                    account_flag: cli.account.clone(),
-                    relay: cli.relay.clone(),
-                    daemon_default_account_relays: defaults.default_account_relays.clone(),
-                    daemon_discovery_relays: defaults.discovery_relays.clone(),
-                },
-                import_bunker,
-                on_pairing_offer,
-            )
-            .await
-        }
-        _ => Err(crate::WnError::MissingNip46Mode { command: "nip46" }),
-    }
-}
-
-pub(crate) async fn handle_app_runtime_account_setup_request(
-    cli: &Cli,
-    import_nsec: &mut Option<crate::ImportNsec>,
-    defaults: &DaemonDefaults,
-    state: Arc<Mutex<DaemonState>>,
-    workers: &SharedDaemonWorkers,
-) -> Option<CliOutput> {
-    let mut request = match app_runtime_account_setup_request(cli, import_nsec.as_ref()) {
-        Ok(Some(request)) => request,
-        Ok(None) => return None,
-        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
-    };
-    let hosted = match reconcile_and_clone_runtime(defaults, state, workers).await {
-        Ok(hosted) => hosted,
-        Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
-    };
-    request.import_nsec = import_nsec.take().map(ImportNsec::into_inner);
-    // create_or_import_account drives relay I/O through the cloned runtime handle (internally
-    // synchronized), so it runs off the workers lock.
-    let output = hosted
-        .runtime
-        .create_or_import_account(request)
-        .await
-        .map_err(crate::commands::account::map_account_setup_error)
-        .and_then(crate::commands::account::account_setup_command_output);
-    Some(crate::command_output_result(cli.json, output))
-}
-
 /// Execute-path entry: reconcile under the lock, then dispatch the hosted command off the lock
 /// against a cloned runtime handle (#633). This is the common `wn group|message|chats|…` path.
 ///
@@ -322,6 +196,8 @@ pub(crate) async fn handle_app_runtime_account_setup_request(
 /// reconciliation, so it never starts stopped workers or dials relays.
 pub(crate) async fn handle_app_runtime_command_request(
     cli: &Cli,
+    import_nsec: Option<ImportNsec>,
+    import_bunker: Option<ImportBunkerUri>,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
     workers: &SharedDaemonWorkers,
@@ -330,36 +206,23 @@ pub(crate) async fn handle_app_runtime_command_request(
         return None;
     }
     if is_local_only_hosted_command(cli) {
-        let (existing, relay_list_edits) = {
-            let guard = workers.lock().await;
-            (
-                guard.runtime.runtime.clone(),
-                guard.relay_list_edits.clone(),
-            )
-        };
+        let existing = workers.lock().await.runtime.runtime.clone();
         if let Some(hosted) = existing {
-            return Some(run_hosted_command(cli, &hosted, &relay_list_edits).await);
+            return Some(run_hosted_command(cli, None, None, &hosted, defaults, None).await);
         }
         let hosted = match open_app_runtime(defaults) {
             Ok(hosted) => hosted,
             Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
         };
-        let output = run_hosted_command(cli, &hosted, &relay_list_edits).await;
+        let output = run_hosted_command(cli, None, None, &hosted, defaults, None).await;
         hosted.runtime.shutdown().await;
         return Some(output);
     }
-    let (hosted, relay_list_edits) = {
-        let mut guard = workers.lock().await;
-        (
-            reconcile_app_runtime(defaults, state, &mut guard.runtime).await,
-            guard.relay_list_edits.clone(),
-        )
-    };
-    let hosted = match hosted {
+    let hosted = match reconcile_and_clone_runtime(defaults, state, workers).await {
         Ok(hosted) => hosted,
         Err(err) => return Some(crate::command_output_result(cli.json, Err(err))),
     };
-    Some(run_hosted_command(cli, &hosted, &relay_list_edits).await)
+    Some(run_hosted_command(cli, import_nsec, import_bunker, &hosted, defaults, None).await)
 }
 
 fn is_local_only_hosted_command(cli: &Cli) -> bool {
@@ -375,102 +238,43 @@ fn is_local_only_hosted_command(cli: &Cli) -> bool {
 /// so callers run it off the workers lock.
 async fn run_hosted_command(
     cli: &Cli,
+    import_nsec: Option<ImportNsec>,
+    import_bunker: Option<ImportBunkerUri>,
     hosted: &HostedRuntime,
-    relay_list_edits: &RelayListEdits,
+    defaults: &DaemonDefaults,
+    pairing_offers: Option<&mpsc::UnboundedSender<String>>,
 ) -> CliOutput {
-    let ctx = CommandContext {
+    let ctx = hosted_context(cli, hosted, defaults, pairing_offers);
+    let result = run_command(&ctx, cli.command.clone(), import_nsec, import_bunker).await;
+    crate::command_output_result(cli.json, result)
+}
+
+/// A client's `--relay` sets up an account. All other commands use the daemon's relay.
+pub(crate) fn hosted_context<'a>(
+    cli: &Cli,
+    hosted: &'a HostedRuntime,
+    defaults: &DaemonDefaults,
+    pairing_offers: Option<&'a mpsc::UnboundedSender<String>>,
+) -> CommandContext<'a> {
+    let setup_relays = if cli.relay.is_some() {
+        SetupRelays::only(cli.relay.clone())
+    } else {
+        SetupRelays {
+            account: defaults.default_account_relays.clone(),
+            discovery: defaults.discovery_relays.clone(),
+        }
+    };
+    CommandContext {
         account_home: &hosted.account_home,
         app: &hosted.app,
         runtime: &hosted.runtime,
         account_flag: cli.account.clone(),
-        relay: cli.relay.clone(),
-        host: RuntimeHost::Daemon(relay_list_edits),
-    };
-    crate::command_output_result(cli.json, run_command(&ctx, cli.command.clone()).await)
-}
-
-pub(crate) fn app_runtime_account_setup_request(
-    cli: &Cli,
-    import_nsec: Option<&crate::ImportNsec>,
-) -> Result<Option<marmot_app::AccountSetupRequest>, crate::WnError> {
-    match &cli.command {
-        crate::Command::CreateIdentity => {
-            if import_nsec.is_some() {
-                return Err(crate::WnError::InvalidPublicKey);
-            }
-            if cli.daemon_default_account_relays.is_empty() {
-                return Err(crate::WnError::MissingRelay);
-            }
-            Ok(Some(marmot_app::AccountSetupRequest {
-                identity: None,
-                import_nsec: None,
-                default_relays: crate::relay_endpoints(cli.daemon_default_account_relays.clone())?,
-                bootstrap_relays: crate::relay_endpoints(cli.daemon_discovery_relays.clone())?,
-                inbox_relays: Vec::new(),
-                discovery_relays: crate::relay_endpoints(cli.daemon_discovery_relays.clone())?,
-                publish_missing_relay_lists: false,
-                publish_initial_key_package: true,
-                selected_relays_only: false,
-            }))
-        }
-        crate::Command::Login {
-            identity,
-            nsec_stdin,
-            ..
-        } => {
-            crate::validate_materialized_secret_identity("login", identity, *nsec_stdin)?;
-            if identity.is_none() && import_nsec.is_none() {
-                return Err(crate::WnError::MissingLoginIdentity);
-            }
-            if import_nsec.is_some() && cli.daemon_default_account_relays.is_empty() {
-                return Err(crate::WnError::MissingRelay);
-            }
-            Ok(Some(marmot_app::AccountSetupRequest {
-                identity: identity.clone(),
-                import_nsec: None,
-                default_relays: crate::relay_endpoints(cli.daemon_default_account_relays.clone())?,
-                bootstrap_relays: crate::relay_endpoints(cli.daemon_discovery_relays.clone())?,
-                inbox_relays: Vec::new(),
-                discovery_relays: crate::relay_endpoints(cli.daemon_discovery_relays.clone())?,
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                selected_relays_only: false,
-            }))
-        }
-        crate::Command::Account {
-            command:
-                crate::AccountCommand::Create {
-                    identity,
-                    nsec_stdin,
-                    default_relays,
-                    bootstrap_relays,
-                    publish_missing_relay_lists,
-                },
-        }
-        | crate::Command::Accounts {
-            command:
-                crate::AccountCommand::Create {
-                    identity,
-                    nsec_stdin,
-                    default_relays,
-                    bootstrap_relays,
-                    publish_missing_relay_lists,
-                },
-        } => {
-            crate::validate_materialized_secret_identity("account create", identity, *nsec_stdin)?;
-            Ok(Some(marmot_app::AccountSetupRequest {
-                identity: identity.clone(),
-                import_nsec: None,
-                default_relays: crate::relay_endpoints(default_relays.clone())?,
-                bootstrap_relays: crate::relay_endpoints(bootstrap_relays.clone())?,
-                inbox_relays: Vec::new(),
-                discovery_relays: crate::relay_endpoints(bootstrap_relays.clone())?,
-                publish_missing_relay_lists: *publish_missing_relay_lists,
-                publish_initial_key_package: false,
-                selected_relays_only: false,
-            }))
-        }
-        _ => Ok(None),
+        relay: Some(defaults.relay.clone()),
+        setup_relays,
+        host: RuntimeHost::Daemon {
+            relay_list_edits: &hosted.relay_list_edits,
+            pairing_offers,
+        },
     }
 }
 
@@ -542,6 +346,7 @@ pub(crate) fn open_app_runtime(defaults: &DaemonDefaults) -> Result<HostedRuntim
         account_home,
         app,
         runtime,
+        relay_list_edits: Arc::default(),
     })
 }
 
@@ -717,35 +522,7 @@ pub(crate) fn record_runtime_activity_report(
 
 pub(crate) fn apply_defaults(cli: &mut Cli, defaults: &DaemonDefaults) {
     cli.home = Some(defaults.root.as_path().to_path_buf());
-    cli.relay = Some(defaults.relay.clone());
-    cli.daemon_discovery_relays = defaults.discovery_relays.clone();
-    cli.daemon_default_account_relays = defaults.default_account_relays.clone();
-    apply_default_account_relays(cli, defaults);
     cli.secret_store = defaults.secret_store;
     cli.keychain_service = defaults.keychain_service.clone();
     cli.socket = None;
-}
-
-pub(crate) fn apply_default_account_relays(cli: &mut Cli, defaults: &DaemonDefaults) {
-    let command = match &mut cli.command {
-        crate::Command::Account { command } | crate::Command::Accounts { command } => command,
-        _ => return,
-    };
-    if let crate::AccountCommand::Create {
-        default_relays,
-        bootstrap_relays,
-        ..
-    } = command
-    {
-        if default_relays.is_empty() {
-            default_relays.clone_from(&defaults.default_account_relays);
-        }
-        if bootstrap_relays.is_empty() {
-            bootstrap_relays.clone_from(if defaults.discovery_relays.is_empty() {
-                &defaults.default_account_relays
-            } else {
-                &defaults.discovery_relays
-            });
-        }
-    }
 }

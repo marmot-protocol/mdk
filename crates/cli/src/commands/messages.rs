@@ -1215,7 +1215,7 @@ mod tests {
         command: crate::Command,
     ) -> Result<CommandOutput, WnError> {
         let account = Some(account.to_owned());
-        crate::commands::run_one_shot(account_home, app, command, account, None).await
+        crate::commands::run_one_shot(account_home, app, command, account, None, None, None).await
     }
 
     fn create_group(name: &str) -> crate::Command {

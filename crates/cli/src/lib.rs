@@ -323,11 +323,6 @@ fn account_create_input(command: &Command) -> Option<(&Option<String>, bool)> {
 fn validate_secret_input_flags(cli: &Cli) -> Result<(), WnError> {
     reject_nip46_uri_arg("--account", cli.account.as_deref())?;
     reject_nip46_uri_arg("--relay", cli.relay.as_deref())?;
-    reject_nip46_uri_list("--discovery-relays", &cli.daemon_discovery_relays)?;
-    reject_nip46_uri_list(
-        "--default-account-relays",
-        &cli.daemon_default_account_relays,
-    )?;
     if let Some((identity, nsec_stdin)) = account_create_input(&cli.command) {
         reject_nip46_uri_arg("account create", identity.as_deref())?;
         return validate_materialized_secret_identity("account create", identity, nsec_stdin);
@@ -605,16 +600,18 @@ fn subscription_request(command: &Command) -> Option<fn(Box<Cli>) -> daemon::Dae
     }
 }
 
+/// Run `cli` in this process. `wnd` does so, as `host`, for the commands that
+/// need no app runtime.
 pub(crate) async fn run_cli_local(
     cli: Cli,
-    hosted_root: Option<&PreparedMarmotRoot>,
+    host: Option<&daemon::DaemonDefaults>,
     import_nsec: Option<ImportNsec>,
     import_bunker: Option<ImportBunkerUri>,
 ) -> CliOutput {
     let json_output = cli.json;
     command_output_result(
         json_output,
-        execute_inner(cli, hosted_root, import_nsec, import_bunker).await,
+        execute_inner(cli, host, import_nsec, import_bunker).await,
     )
 }
 
@@ -652,13 +649,13 @@ pub(crate) fn command_output_result(
 
 async fn execute_inner(
     cli: Cli,
-    hosted_root: Option<&PreparedMarmotRoot>,
-    mut import_nsec: Option<ImportNsec>,
-    mut import_bunker: Option<ImportBunkerUri>,
+    host: Option<&daemon::DaemonDefaults>,
+    import_nsec: Option<ImportNsec>,
+    import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
     let local_home;
-    let home = if let Some(root) = hosted_root {
-        root.as_path()
+    let home = if let Some(daemon) = host {
+        daemon.root.as_path()
     } else {
         local_home = resolve_home(cli.home.clone());
         local_home.as_path()
@@ -675,7 +672,7 @@ async fn execute_inner(
             return commands::settings::settings_command(home, SettingsCommand::Show);
         }
         Command::Settings { command } => {
-            if hosted_root.is_some() {
+            if host.is_some() {
                 return commands::settings::settings_command(home, command);
             }
             let root = PreparedMarmotRoot::prepare(home)?;
@@ -687,8 +684,8 @@ async fn execute_inner(
     }
     let local_root;
     let _local_lease;
-    let root = if let Some(root) = hosted_root {
-        root
+    let root = if let Some(daemon) = host {
+        &daemon.root
     } else {
         local_root = PreparedMarmotRoot::prepare(home)?;
         _local_lease = MarmotRootRuntimeLease::try_acquire_shared(local_root.as_path())?;
@@ -701,104 +698,44 @@ async fn execute_inner(
         keychain_service: keychain_service.clone(),
     };
     let account_home = open_account_home(root.as_path(), secret_store, &keychain_service)?;
-    let command_relay = match &command {
-        Command::Login { relay, .. } => relay.clone().or_else(|| cli.relay.clone()),
-        Command::Account {
-            command:
-                AccountCommand::Nip46 {
-                    command: Nip46Command::Login { relay, .. },
-                },
-        }
-        | Command::Accounts {
-            command:
-                AccountCommand::Nip46 {
-                    command: Nip46Command::Login { relay, .. },
-                },
-        } => relay.clone().or_else(|| cli.relay.clone()),
-        _ => cli.relay.clone(),
+    let (relay, discovery_relays) = match host {
+        Some(daemon) => (Some(daemon.relay.clone()), daemon.discovery_relays.clone()),
+        None => (resolve_relay(cli.relay)?, Vec::new()),
     };
-    let relay = resolve_relay(command_relay)?;
     let app = app_for(
         root,
-        relay
-            .clone()
-            .or_else(|| cli.daemon_discovery_relays.first().cloned())
-            .or_else(|| cli.daemon_default_account_relays.first().cloned()),
-        cli.daemon_discovery_relays.clone(),
+        relay.clone(),
+        discovery_relays,
         account_home.clone(),
         true,
     )?;
     if commands::runs_on_runtime(&command) {
-        return commands::run_one_shot(&account_home, &app, command, account_flag, relay).await;
+        return commands::run_one_shot(
+            &account_home,
+            &app,
+            command,
+            account_flag,
+            relay,
+            import_nsec,
+            import_bunker,
+        )
+        .await;
     }
     match command {
         Command::Debug { command } => {
             commands::debug::debug_command(&account_home, &app, command, account_flag)
-        }
-        Command::CreateIdentity => {
-            commands::account::identity_create_command(
-                &app,
-                relay,
-                cli.daemon_default_account_relays,
-                cli.daemon_discovery_relays,
-            )
-            .await
-        }
-        Command::Login {
-            identity,
-            nsec_stdin,
-            nip46,
-            relay: _,
-            default_relays,
-            bootstrap_relays,
-        } => {
-            if nip46.bunker_stdin || nip46.nostrconnect {
-                commands::nip46::nip46_login_one_shot(
-                    &account_home,
-                    &app,
-                    commands::nip46::Nip46LoginOptions {
-                        command: "login",
-                        pair: nip46,
-                        relay,
-                        default_relays,
-                        bootstrap_relays,
-                        daemon_default_account_relays: cli.daemon_default_account_relays,
-                        daemon_discovery_relays: cli.daemon_discovery_relays,
-                    },
-                    import_bunker.take(),
-                )
-                .await
-            } else {
-                commands::account::identity_login_command(
-                    &app,
-                    identity,
-                    import_nsec.take(),
-                    nsec_stdin,
-                    relay,
-                    cli.daemon_default_account_relays,
-                    cli.daemon_discovery_relays,
-                )
-                .await
-            }
         }
         Command::Whoami => {
             commands::account::whoami_command(&account_home, &app, runtime_info, account_flag)
         }
         Command::ExportNsec { pubkey } => commands::account::export_nsec_command(pubkey),
         Command::Account { command } | Command::Accounts { command } => {
-            commands::account::account_command(
+            commands::account::local_account_command(
                 &account_home,
                 &app,
                 command,
                 runtime_info,
-                commands::account::AccountCommandContext {
-                    account_flag,
-                    relay,
-                    daemon_default_account_relays: cli.daemon_default_account_relays,
-                    daemon_discovery_relays: cli.daemon_discovery_relays,
-                },
-                import_nsec.take(),
-                import_bunker.take(),
+                account_flag,
             )
             .await
         }
@@ -812,7 +749,9 @@ async fn execute_inner(
         Command::Settings { .. } | Command::Reset { .. } => {
             unreachable!("offline commands are dispatched before the app is built")
         }
-        Command::Devices { .. }
+        Command::CreateIdentity
+        | Command::Login { .. }
+        | Command::Devices { .. }
         | Command::Logout { .. }
         | Command::Keys { .. }
         | Command::Chats { .. }
@@ -1525,7 +1464,6 @@ mod tests {
 
     use clap::Parser;
 
-    use super::commands::account::{GlobalRelayDefaults, apply_global_relay_defaults};
     use super::commands::messages::{
         apply_message_cursors, reject_misplaced_reply_to, validate_message_list_cursors,
     };
@@ -2036,45 +1974,14 @@ mod tests {
         );
     }
 
+    /// A login's own `--relay` is there for its help text.
     #[test]
-    fn global_relay_defaults_backfill_default_and_bootstrap_independently() {
-        let mut default_relays = vec!["wss://explicit-default.example".to_owned()];
-        let mut bootstrap_relays = Vec::new();
-
-        let applied = apply_global_relay_defaults(
-            &mut default_relays,
-            &mut bootstrap_relays,
-            Some(" wss://global.example ".to_owned()),
-        );
-
-        assert_eq!(
-            applied,
-            GlobalRelayDefaults {
-                default_relays: false,
-                bootstrap_relays: true,
-            }
-        );
-        assert_eq!(default_relays, vec!["wss://explicit-default.example"]);
-        assert_eq!(bootstrap_relays, vec!["wss://global.example"]);
-
-        let mut default_relays = Vec::new();
-        let mut bootstrap_relays = vec!["wss://explicit-bootstrap.example".to_owned()];
-
-        let applied = apply_global_relay_defaults(
-            &mut default_relays,
-            &mut bootstrap_relays,
-            Some("wss://global.example".to_owned()),
-        );
-
-        assert_eq!(
-            applied,
-            GlobalRelayDefaults {
-                default_relays: true,
-                bootstrap_relays: false,
-            }
-        );
-        assert_eq!(default_relays, vec!["wss://global.example"]);
-        assert_eq!(bootstrap_relays, vec!["wss://explicit-bootstrap.example"]);
+    fn a_relay_named_after_a_login_is_the_global_one() {
+        for login in ["login", "accounts nip46 login"] {
+            let argv = format!("wn {login} --nostrconnect --relay wss://relay.example");
+            let cli = Cli::try_parse_from(argv.split(' ')).expect("argv parses");
+            assert_eq!(cli.relay.as_deref(), Some("wss://relay.example"), "{login}");
+        }
     }
 
     #[test]

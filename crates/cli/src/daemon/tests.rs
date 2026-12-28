@@ -460,27 +460,32 @@ fn test_defaults() -> DaemonDefaults {
     }
 }
 
-fn relay_defaults() -> DaemonDefaults {
-    DaemonDefaults {
+/// A client's `--relay` sets up its account, and changes no other command.
+#[tokio::test]
+async fn hosted_commands_use_the_relays_of_the_daemon() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let defaults = DaemonDefaults {
         discovery_relays: vec!["wss://discovery.example".to_owned()],
         default_account_relays: vec!["wss://account.example".to_owned()],
-        ..test_defaults()
-    }
-}
-
-#[test]
-fn apply_defaults_overwrites_forwarded_cli_relay_with_daemon_relay() {
-    let defaults = relay_defaults();
-    let mut cli = Cli {
-        socket: Some(PathBuf::from("/tmp/forwarded.sock")),
-        relay: Some("wss://client.example".to_owned()),
-        ..daemon_test_cli(crate::Command::Sync)
+        ..gated_daemon(home.path()).0
     };
+    let hosted = open_app_runtime(&defaults).expect("open the runtime");
+    let relays_for = |relay: Option<&str>| {
+        let mut cli = daemon_test_cli(crate::Command::CreateIdentity);
+        cli.relay = relay.map(str::to_owned);
+        let context = hosted_context(&cli, &hosted, &defaults, None);
+        let setup = context.setup_relays;
+        (context.relay.unwrap(), setup.account, setup.discovery)
+    };
+    let own = "wss://relay.example".to_owned();
+    let relay = |url: &str| vec![url.to_owned()];
 
-    apply_defaults(&mut cli, &defaults);
-
-    assert_eq!(cli.relay.as_deref(), Some("wss://daemon.example"));
-    assert_eq!(cli.socket, None);
+    let (account, discovery) = ("wss://account.example", "wss://discovery.example");
+    let without = (own.clone(), relay(account), relay(discovery));
+    assert_eq!(relays_for(None), without);
+    let named = "wss://client.example";
+    assert_eq!(relays_for(Some(named)), (own, relay(named), relay(named)));
+    hosted.runtime.shutdown().await;
 }
 
 #[test]
@@ -497,41 +502,9 @@ fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
     apply_defaults(&mut cli, &defaults);
 
     assert_eq!(cli.home.as_deref(), Some(defaults.root.as_path()));
+    assert_eq!(cli.socket, None);
     assert_eq!(cli.secret_store, Some(crate::SecretStoreKind::File));
     assert_eq!(cli.keychain_service.as_deref(), Some("daemon-keychain"));
-}
-
-#[test]
-fn apply_defaults_adds_daemon_account_relays_to_account_create() {
-    let defaults = relay_defaults();
-    let mut cli = Cli {
-        socket: Some(PathBuf::from("/tmp/forwarded.sock")),
-        ..daemon_test_cli(crate::Command::Account {
-            command: crate::AccountCommand::Create {
-                identity: None,
-                nsec_stdin: false,
-                default_relays: Vec::new(),
-                bootstrap_relays: Vec::new(),
-                publish_missing_relay_lists: false,
-            },
-        })
-    };
-
-    apply_defaults(&mut cli, &defaults);
-
-    let crate::Command::Account {
-        command:
-            crate::AccountCommand::Create {
-                default_relays,
-                bootstrap_relays,
-                ..
-            },
-    } = cli.command
-    else {
-        panic!("expected account create command");
-    };
-    assert_eq!(default_relays, vec!["wss://account.example"]);
-    assert_eq!(bootstrap_relays, vec!["wss://discovery.example"]);
 }
 
 #[test]
@@ -918,19 +891,6 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
     assert_eq!(recovered.as_str(), nsec);
 }
 
-#[test]
-fn hosted_create_identity_rejects_import_nsec_sidecar() {
-    let mut cli = daemon_test_cli(crate::Command::CreateIdentity);
-    cli.daemon_default_account_relays = vec!["wss://relay.example".to_owned()];
-    let import_nsec = crate::ImportNsec::new(zeroize::Zeroizing::new(
-        "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99".to_owned(),
-    ));
-
-    let err = app_runtime_account_setup_request(&cli, Some(&import_nsec))
-        .expect_err("create-identity must reject an import sidecar");
-    assert!(matches!(err, crate::WnError::InvalidPublicKey));
-}
-
 #[tokio::test]
 async fn daemon_request_reader_within_returns_request_before_timeout() {
     let (mut server, mut client) = UnixStream::pair().expect("unix stream pair");
@@ -954,10 +914,8 @@ async fn daemon_request_reader_within_returns_request_before_timeout() {
 #[test]
 fn execute_request_roundtrip_carries_import_nsec_sidecar_not_cli_identity() {
     let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
-    let mut cli = login_cli();
-    cli.daemon_default_account_relays = vec!["wss://relay.example".to_owned()];
     let request = DaemonRequest::Execute {
-        cli: Box::new(cli),
+        cli: Box::new(login_cli()),
         import_nsec: Some(crate::ImportNsec::new(zeroize::Zeroizing::new(
             nsec.to_owned(),
         ))),
@@ -1050,8 +1008,6 @@ fn daemon_test_cli(command: crate::Command) -> Cli {
         home: None,
         socket: None,
         relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
         secret_store: None,
         keychain_service: None,
         account: None,
@@ -2609,23 +2565,26 @@ fn execute_request_roundtrip_carries_import_bunker_sidecar_and_redacts_secret() 
     }
 }
 
+/// Only a pairing request has a line back for the offer, and it is for nothing else.
 #[tokio::test]
-async fn a_pairing_request_for_a_command_that_does_not_pair_is_refused() {
+async fn a_signer_is_paired_by_a_pairing_request_only() {
     let home = tempfile::tempdir().expect("tempdir");
     let (socket, server) = start_test_server(home.path()).await;
-    let status = daemon_test_cli(crate::Command::Accounts {
-        command: crate::AccountCommand::Nip46 {
-            command: crate::args::Nip46Command::Status { account: None },
-        },
-    });
+    let daemon = DaemonClient::new(&socket);
+    let command = |line: &str| Cli::parse_from(["wn", "--json"].into_iter().chain(line.split(' ')));
+    let pairing = "login --nostrconnect --approve-permissions";
 
-    let output = match send_nip46_pair(&DaemonClient::new(&socket), status).await {
-        Ok(output) => output,
-        Err(failed) => panic!("the daemon hung up: {}", failed.err),
-    };
-
-    let answer: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON answer");
-    assert_eq!(answer["error"]["code"], "missing_nip46_mode", "{answer}");
+    for sent in [
+        send_nip46_pair(&daemon, command("accounts nip46 status")).await,
+        send_execute(&daemon, command(pairing), None, None).await,
+    ] {
+        let output = match sent {
+            Ok(output) => output,
+            Err(failed) => panic!("the daemon hung up: {}", failed.err),
+        };
+        let answer: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON answer");
+        assert_eq!(answer["error"]["code"], "missing_nip46_mode", "{answer}");
+    }
     stop_test_server(&socket, server).await;
 }
 
@@ -2860,6 +2819,7 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
         account_home,
         app,
         runtime: runtime.clone(),
+        relay_list_edits: Arc::default(),
     });
     let state = Arc::new(Mutex::new(DaemonState {
         pid: std::process::id(),
@@ -2880,7 +2840,7 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
     ])
     .expect("parse relays repair preview cli");
 
-    let output = handle_app_runtime_command_request(&cli, &defaults, state, &workers)
+    let output = handle_app_runtime_command_request(&cli, None, None, &defaults, state, &workers)
         .await
         .expect("hosted daemon dispatch should handle relays repair preview");
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
@@ -3058,6 +3018,7 @@ async fn daemon_sync_tells_subscribers_what_it_finds() {
             account_home,
             app,
             runtime: runtime.clone(),
+            relay_list_edits: Arc::default(),
         }),
         started: true,
         ..Default::default()

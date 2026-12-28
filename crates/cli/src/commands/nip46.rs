@@ -1,20 +1,15 @@
 //! NIP-46 remote-signer login, pairing, re-registration, inspection, and removal handlers.
 
-use std::future::Future;
 use std::io::{BufRead, IsTerminal, Write};
-use std::pin::Pin;
 
-use cgka_traits::TransportEndpoint;
 use marmot_account::{AccountHome, AccountSummary, Nip46SessionRecord};
-use marmot_app::{AppError, MarmotApp, MarmotAppRuntime, Nip46Session, Nip46Status};
+use marmot_app::{AppError, Nip46Session, Nip46Status};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::args::{Nip46Command, Nip46PairArgs};
-use crate::commands::CommandContext;
-use crate::commands::account::{
-    AccountCommandContext, apply_global_relay_defaults, map_account_setup_error,
-};
+use crate::commands::account::{SetupRelays, map_account_setup_error};
+use crate::commands::{CommandContext, RuntimeHost};
 use crate::{
     CommandOutput, ImportBunkerUri, WnError, npub_for_account_id, relay_endpoints,
     relay_lists_json, resolve_account, terminal_safe_json_display, terminal_safe_text,
@@ -22,18 +17,8 @@ use crate::{
 
 pub(crate) const DEFAULT_NIP46_CLIENT_NAME: &str = "White Noise CLI";
 
-pub(crate) type PairingOfferCallback<'a> =
-    Box<dyn FnMut(String) -> Pin<Box<dyn Future<Output = Result<(), WnError>> + Send>> + Send + 'a>;
-
-pub(crate) struct Nip46LoginOptions {
-    pub(crate) command: &'static str,
-    pub(crate) pair: Nip46PairArgs,
-    pub(crate) relay: Option<String>,
-    pub(crate) default_relays: Vec<String>,
-    pub(crate) bootstrap_relays: Vec<String>,
-    pub(crate) daemon_default_account_relays: Vec<String>,
-    pub(crate) daemon_discovery_relays: Vec<String>,
-}
+/// [`Nip46Session`] refuses a pairing that names more.
+const MAX_SIGNER_RELAYS: usize = 16;
 
 /// Returns true when `value` carries a NIP-46 URI scheme (`bunker://` or `nostrconnect://`).
 pub(crate) fn is_nip46_uri(value: &str) -> bool {
@@ -152,139 +137,54 @@ pub(crate) fn write_pairing_offer_to_stderr(uri: &str) -> Result<(), WnError> {
     Ok(())
 }
 
-fn stderr_pairing_offer_callback() -> PairingOfferCallback<'static> {
-    Box::new(|uri| Box::pin(async move { write_pairing_offer_to_stderr(&uri) }))
-}
-
+/// The `accounts nip46` commands that run on an app runtime.
 pub(crate) async fn nip46_command(
-    account_home: &AccountHome,
-    app: &MarmotApp,
+    ctx: &CommandContext<'_>,
     command: Nip46Command,
-    context: AccountCommandContext,
     import_bunker: Option<ImportBunkerUri>,
-) -> Result<CommandOutput, WnError> {
-    if let Nip46Command::Status { account } = command {
-        return nip46_status_command(account_home, context.account_flag, account);
-    }
-    let runtime = app.runtime();
-    let result = nip46_command_with_runtime(
-        account_home,
-        app,
-        &runtime,
-        command,
-        context,
-        import_bunker,
-        stderr_pairing_offer_callback(),
-    )
-    .await;
-    runtime.shutdown().await;
-    result
-}
-
-/// The commands that pair with a signer, `login` and `register`. The others
-/// are refused: a pairing request to the daemon can carry any command.
-pub(crate) async fn nip46_command_with_runtime<'a>(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    command: Nip46Command,
-    context: AccountCommandContext,
-    import_bunker: Option<ImportBunkerUri>,
-    on_pairing_offer: PairingOfferCallback<'a>,
 ) -> Result<CommandOutput, WnError> {
     match command {
         Nip46Command::Login {
             pair,
-            relay: login_relay,
+            relay: _,
             default_relays,
             bootstrap_relays,
         } => {
-            nip46_login_with_runtime(
-                account_home,
-                app,
-                runtime,
-                Nip46LoginOptions {
-                    command: "accounts nip46 login",
-                    pair,
-                    relay: login_relay.or(context.relay),
-                    default_relays,
-                    bootstrap_relays,
-                    daemon_default_account_relays: context.daemon_default_account_relays,
-                    daemon_discovery_relays: context.daemon_discovery_relays,
-                },
-                import_bunker,
-                on_pairing_offer,
-            )
-            .await
+            let relays = SetupRelays {
+                account: default_relays,
+                discovery: bootstrap_relays,
+            };
+            nip46_login_command(ctx, "accounts nip46 login", pair, relays, import_bunker).await
         }
         Nip46Command::Register { account, pair } => {
-            let mut fallback_relays = context.daemon_default_account_relays;
-            if let Some(relay) = context.relay {
-                fallback_relays.push(relay);
-            }
-            nip46_register_with_runtime(
-                account_home,
-                runtime,
-                account.or(context.account_flag),
-                pair,
-                fallback_relays,
-                import_bunker,
-                on_pairing_offer,
-            )
-            .await
+            nip46_register_command(ctx, account, pair, import_bunker).await
         }
-        Nip46Command::Status { .. } | Nip46Command::Remove { .. } => {
-            Err(WnError::MissingNip46Mode { command: "nip46" })
+        Nip46Command::Remove { account } => nip46_remove_command(ctx, account).await,
+        Nip46Command::Status { .. } => {
+            unreachable!("`local_account_command` answers the commands that need no runtime")
         }
     }
 }
 
-pub(crate) async fn nip46_login_one_shot(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    options: Nip46LoginOptions,
+pub(crate) async fn nip46_login_command(
+    ctx: &CommandContext<'_>,
+    command: &'static str,
+    pair: Nip46PairArgs,
+    relays: SetupRelays,
     import_bunker: Option<ImportBunkerUri>,
 ) -> Result<CommandOutput, WnError> {
-    let runtime = app.runtime();
-    let result = nip46_login_with_runtime(
-        account_home,
-        app,
-        &runtime,
-        options,
-        import_bunker,
-        stderr_pairing_offer_callback(),
-    )
-    .await;
-    runtime.shutdown().await;
-    result
-}
-
-pub(crate) async fn nip46_login_with_runtime<'a>(
-    account_home: &AccountHome,
-    app: &MarmotApp,
-    runtime: &MarmotAppRuntime,
-    mut options: Nip46LoginOptions,
-    import_bunker: Option<ImportBunkerUri>,
-    on_pairing_offer: PairingOfferCallback<'a>,
-) -> Result<CommandOutput, WnError> {
-    validate_nip46_pair_flags(options.command, &options.pair)?;
-    let (default_relays, bootstrap_relays) = resolve_nip46_login_relays(&mut options)?;
+    validate_nip46_pair_flags(command, &pair)?;
+    let (default_relays, bootstrap_relays) = relays.resolve(&ctx.setup_relays)?;
     let fallback_signer_relays = default_relays
         .iter()
         .chain(bootstrap_relays.iter())
         .map(|endpoint| endpoint.0.clone())
         .collect::<Vec<_>>();
-    let session = connect_nip46_session(
-        options.command,
-        runtime,
-        &options.pair,
-        fallback_signer_relays,
-        import_bunker,
-        on_pairing_offer,
-    )
-    .await?;
+    let session =
+        connect_nip46_session(ctx, command, &pair, fallback_signer_relays, import_bunker).await?;
 
-    let account = match runtime
+    let account = match ctx
+        .runtime
         .nip46_login(
             session.clone(),
             default_relays,
@@ -301,11 +201,12 @@ pub(crate) async fn nip46_login_with_runtime<'a>(
         }
     };
 
-    let relay_lists = app
+    let relay_lists = ctx
+        .app
         .directory()
         .account_relay_list_status_for_account_id(&account.account_id_hex)?;
     let npub = npub_for_account_id(&account.account_id_hex)?;
-    let nip46 = nip46_session_summary_json(account_home, &account, Some(&session));
+    let nip46 = nip46_session_summary_json(ctx.account_home, &account, Some(&session));
     Ok(CommandOutput {
         plain: format!(
             "logged in {} local-signing={} external-signing={}",
@@ -323,32 +224,29 @@ pub(crate) async fn nip46_login_with_runtime<'a>(
     })
 }
 
-async fn nip46_register_with_runtime<'a>(
-    account_home: &AccountHome,
-    runtime: &MarmotAppRuntime,
+async fn nip46_register_command(
+    ctx: &CommandContext<'_>,
     target_account: Option<String>,
     pair: Nip46PairArgs,
-    fallback_signer_relays: Vec<String>,
     import_bunker: Option<ImportBunkerUri>,
-    on_pairing_offer: PairingOfferCallback<'a>,
 ) -> Result<CommandOutput, WnError> {
-    validate_nip46_pair_flags("accounts nip46 register", &pair)?;
-    let account = resolve_account(account_home, target_account)?;
+    let command = "accounts nip46 register";
+    validate_nip46_pair_flags(command, &pair)?;
+    let account = resolve_account(
+        ctx.account_home,
+        target_account.or_else(|| ctx.account_flag.clone()),
+    )?;
     if !account.external_signing {
         return Err(WnError::Nip46RequiresExternalAccount(
             account.account_id_hex,
         ));
     }
-    let session = connect_nip46_session(
-        "accounts nip46 register",
-        runtime,
-        &pair,
-        fallback_signer_relays,
-        import_bunker,
-        on_pairing_offer,
-    )
-    .await?;
-    if let Err(err) = runtime
+    let relays = &ctx.setup_relays;
+    let fallback_signer_relays = [relays.account.clone(), relays.discovery.clone()].concat();
+    let session =
+        connect_nip46_session(ctx, command, &pair, fallback_signer_relays, import_bunker).await?;
+    if let Err(err) = ctx
+        .runtime
         .nip46_register(&account.account_id_hex, session.clone())
         .await
     {
@@ -356,7 +254,7 @@ async fn nip46_register_with_runtime<'a>(
         return Err(err.into());
     }
     let npub = npub_for_account_id(&account.account_id_hex)?;
-    let nip46 = nip46_session_summary_json(account_home, &account, Some(&session));
+    let nip46 = nip46_session_summary_json(ctx.account_home, &account, Some(&session));
     Ok(CommandOutput {
         plain: format!("registered NIP-46 remote signer for {npub}"),
         json: json!({
@@ -397,7 +295,7 @@ pub(crate) fn nip46_status_command(
     })
 }
 
-pub(crate) async fn nip46_remove_command(
+async fn nip46_remove_command(
     ctx: &CommandContext<'_>,
     target_account: Option<String>,
 ) -> Result<CommandOutput, WnError> {
@@ -452,14 +350,22 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn connect_nip46_session<'a>(
+async fn connect_nip46_session(
+    ctx: &CommandContext<'_>,
     command: &'static str,
-    runtime: &MarmotAppRuntime,
     pair: &Nip46PairArgs,
     fallback_signer_relays: Vec<String>,
     import_bunker: Option<ImportBunkerUri>,
-    mut on_pairing_offer: PairingOfferCallback<'a>,
 ) -> Result<Nip46Session, WnError> {
+    // The caller could not be shown the offer, so do not connect for it.
+    if pair.nostrconnect
+        && let RuntimeHost::Daemon {
+            pairing_offers: None,
+            ..
+        } = ctx.host
+    {
+        return Err(WnError::MissingNip46Mode { command });
+    }
     if !pair.approve_permissions {
         let permissions = Nip46Session::permissions();
         return Err(WnError::Nip46PermissionApprovalRequired {
@@ -480,7 +386,7 @@ async fn connect_nip46_session<'a>(
         client_name,
         import_bunker,
     )?;
-    let guard = CancelOnDrop(Some(runtime.nip46_new(&config_json)?));
+    let guard = CancelOnDrop(Some(ctx.runtime.nip46_new(&config_json)?));
     let reviewed = guard.session().review_permissions();
     guard
         .session()
@@ -492,7 +398,13 @@ async fn connect_nip46_session<'a>(
             .pairing_offer()
             .await
             .map_err(AppError::from)?;
-        on_pairing_offer(offer).await?;
+        match ctx.host {
+            RuntimeHost::OneShot => write_pairing_offer_to_stderr(&offer)?,
+            // Never on the daemon's own stderr, which is its log.
+            RuntimeHost::Daemon { pairing_offers, .. } => {
+                let _ = pairing_offers.map(|offers| offers.send(offer));
+            }
+        }
     }
     guard
         .session()
@@ -520,12 +432,14 @@ fn build_nip46_config_json(
         return Ok(Zeroizing::new(config));
     }
 
-    let raw_relays = if pair.signer_relays.is_empty() {
-        fallback_signer_relays
+    let relays = if pair.signer_relays.is_empty() {
+        let mut relays = relay_endpoints(fallback_signer_relays)?;
+        relays.truncate(MAX_SIGNER_RELAYS);
+        relays
     } else {
-        pair.signer_relays.clone()
+        relay_endpoints(pair.signer_relays.clone())?
     };
-    let relays = relay_endpoints(raw_relays)?
+    let relays = relays
         .into_iter()
         .map(|endpoint| endpoint.0)
         .collect::<Vec<_>>();
@@ -537,34 +451,6 @@ fn build_nip46_config_json(
         "name": client_name,
     }))?;
     Ok(Zeroizing::new(config))
-}
-
-fn resolve_nip46_login_relays(
-    options: &mut Nip46LoginOptions,
-) -> Result<(Vec<TransportEndpoint>, Vec<TransportEndpoint>), WnError> {
-    let explicit_relays =
-        !options.default_relays.is_empty() || !options.bootstrap_relays.is_empty();
-    let _ = apply_global_relay_defaults(
-        &mut options.default_relays,
-        &mut options.bootstrap_relays,
-        options.relay.clone(),
-    );
-    if !explicit_relays && options.default_relays.is_empty() && options.bootstrap_relays.is_empty()
-    {
-        options.default_relays = options.daemon_default_account_relays.clone();
-        options.bootstrap_relays = if options.daemon_discovery_relays.is_empty() {
-            options.daemon_default_account_relays.clone()
-        } else {
-            options.daemon_discovery_relays.clone()
-        };
-    }
-    if options.default_relays.is_empty() && options.bootstrap_relays.is_empty() {
-        return Err(WnError::MissingRelay);
-    }
-    Ok((
-        relay_endpoints(options.default_relays.clone())?,
-        relay_endpoints(options.bootstrap_relays.clone())?,
-    ))
 }
 
 pub(crate) fn signing_mode_str(account: &AccountSummary) -> &'static str {
@@ -647,10 +533,6 @@ pub(crate) fn nip46_pair_command_and_args(
     }
 }
 
-pub(crate) fn nip46_pair_args(command: &crate::Command) -> Option<&Nip46PairArgs> {
-    nip46_pair_command_and_args(command).map(|(_, pair)| pair)
-}
-
 pub(crate) fn nip46_pair_args_mut(command: &mut crate::Command) -> Option<&mut Nip46PairArgs> {
     match command {
         crate::Command::Login { nip46, .. } if nip46.bunker_stdin || nip46.nostrconnect => {
@@ -675,12 +557,7 @@ pub(crate) fn nip46_pair_args_mut(command: &mut crate::Command) -> Option<&mut N
 /// Returns true when the command is a `--nostrconnect` pairing command that streams its
 /// pairing offer before awaiting remote connection.
 pub(crate) fn is_nip46_nostrconnect_command(command: &crate::Command) -> bool {
-    nip46_pair_args(command).is_some_and(|pair| pair.nostrconnect)
-}
-
-/// Returns true when the command performs a NIP-46 login or register (either mode).
-pub(crate) fn is_nip46_pairing_command(command: &crate::Command) -> bool {
-    nip46_pair_args(command).is_some()
+    nip46_pair_command_and_args(command).is_some_and(|(_, pair)| pair.nostrconnect)
 }
 
 #[cfg(test)]
@@ -710,6 +587,28 @@ mod tests {
                 WnError::Nip46PermissionApprovalRequired { .. }
             ));
         }
+    }
+
+    #[test]
+    fn many_account_relays_still_make_a_pairing_that_a_session_accepts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = marmot_app::MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let runtime = app.runtime();
+        let relays = (0..=MAX_SIGNER_RELAYS).map(|n| format!("wss://relay-{n}.example"));
+        let relays = Vec::from_iter(relays);
+        let config = |named: Vec<String>, fallback| {
+            let pair = Nip46PairArgs {
+                nostrconnect: true,
+                signer_relays: named,
+                ..Default::default()
+            };
+            build_nip46_config_json("login", &pair, fallback, "wn", None).expect("valid relays")
+        };
+
+        let by_default = config(Vec::new(), relays.clone());
+        assert!(runtime.nip46_new(&by_default).is_ok());
+        let on_request = config(relays, Vec::new());
+        assert!(runtime.nip46_new(&on_request).is_err());
     }
 
     #[tokio::test]

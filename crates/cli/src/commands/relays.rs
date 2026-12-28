@@ -50,7 +50,9 @@ async fn relay_list_edit(
     account_id: &str,
 ) -> Option<OwnedMutexGuard<()>> {
     match ctx.host {
-        RuntimeHost::Daemon(edits) => Some(edits.lock(account_id).await),
+        RuntimeHost::Daemon {
+            relay_list_edits, ..
+        } => Some(relay_list_edits.lock(account_id).await),
         RuntimeHost::OneShot => None,
     }
 }
@@ -1674,6 +1676,8 @@ mod tests {
                 command: RelaysCommand::Health { check: true },
             },
             Some(account.account_id_hex.clone()),
+            None,
+            None,
             None,
         );
         tokio::pin!(check);
