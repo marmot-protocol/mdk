@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use storage_sqlite::AppEventReplayCursor;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::event_routing::{
     chat_list_trigger_from_event, projection_update_from_event, projection_update_matches_query,
@@ -41,6 +42,7 @@ pub struct RuntimeMessagesSubscription {
     pub snapshot: Vec<AppMessageRecord>,
     pub(crate) updates: mpsc::Receiver<RuntimeMessageUpdate>,
     pub(crate) stopping: watch::Receiver<bool>,
+    pub(super) _task: Option<AbortOnDropHandle<()>>,
 }
 
 async fn recv_until_shutdown<T>(
@@ -807,6 +809,7 @@ pub struct RuntimeTimelineMessagesSubscription {
     pub(super) published_revision: crate::TimelineReadRevision,
     pub(super) deferred_signal: Option<TimelineSubscriptionSignal>,
     pub(super) closed: bool,
+    pub(super) _task: Option<AbortOnDropHandle<()>>,
 }
 
 impl RuntimeTimelineMessagesSubscription {
@@ -1380,6 +1383,7 @@ pub struct RuntimeChatsSubscription {
     pub snapshot: Vec<AppGroupRecord>,
     updates: mpsc::Receiver<AppGroupRecord>,
     stopping: watch::Receiver<bool>,
+    _task: AbortOnDropHandle<()>,
 }
 
 impl RuntimeChatsSubscription {
@@ -1392,6 +1396,7 @@ pub struct RuntimeChatListSubscription {
     pub snapshot: Vec<ChatListRow>,
     updates: mpsc::Receiver<RuntimeChatListUpdate>,
     stopping: watch::Receiver<bool>,
+    _task: Option<AbortOnDropHandle<()>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1526,6 +1531,7 @@ pub struct RuntimeGroupStateSubscription {
     pub snapshot: AppGroupRecord,
     updates: mpsc::Receiver<AppGroupRecord>,
     stopping: watch::Receiver<bool>,
+    _task: AbortOnDropHandle<()>,
 }
 
 impl RuntimeGroupStateSubscription {
@@ -1537,6 +1543,7 @@ impl RuntimeGroupStateSubscription {
 pub struct RuntimeNotificationsSubscription {
     updates: mpsc::Receiver<crate::NotificationSubscriptionEvent>,
     stopping: watch::Receiver<bool>,
+    _task: AbortOnDropHandle<()>,
 }
 
 impl RuntimeNotificationsSubscription {
@@ -1713,7 +1720,7 @@ impl MarmotAppRuntime {
                 insert_order: message.insert_order,
             });
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
-        tokio::spawn(async move {
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
                     biased;
@@ -1841,12 +1848,13 @@ impl MarmotAppRuntime {
                     return;
                 }
             }
-        });
+        }));
         Ok(RuntimeMessagesSubscription {
             policy_storage: subscription_policy_storage,
             snapshot,
             updates: updates_rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
+            _task: Some(task),
         })
     }
 
@@ -1959,7 +1967,7 @@ impl MarmotAppRuntime {
             }),
         };
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
-        tokio::spawn(async move {
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             enum TimelineWake {
                 Event(Box<Result<MarmotAppEvent, broadcast::error::RecvError>>),
                 BlockListChanged(Result<(), watch::error::RecvError>),
@@ -2089,7 +2097,7 @@ impl MarmotAppRuntime {
                     return;
                 }
             }
-        });
+        }));
         Ok(RuntimeTimelineMessagesSubscription {
             policy_window_size,
             window,
@@ -2105,6 +2113,7 @@ impl MarmotAppRuntime {
             published_revision: snapshot_revision,
             deferred_signal: None,
             closed: false,
+            _task: Some(task),
         })
     }
 
@@ -2132,7 +2141,7 @@ impl MarmotAppRuntime {
             .map(|group| (group.group_id_hex.clone(), group.clone()))
             .collect::<HashMap<_, _>>();
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
-        tokio::spawn(async move {
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
                     biased;
@@ -2295,11 +2304,12 @@ impl MarmotAppRuntime {
                     return;
                 }
             }
-        });
+        }));
         Ok(RuntimeChatsSubscription {
             snapshot,
             updates: updates_rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
+            _task: task,
         })
     }
 
@@ -2334,7 +2344,7 @@ impl MarmotAppRuntime {
             .collect::<HashMap<_, _>>();
         let mut mute_expiries = chat_list_mute_expiries(&snapshot);
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
-        tokio::spawn(async move {
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let reload = || {
                 let app_for_lookup = app.clone();
                 let account_label_for_lookup = account_label.clone();
@@ -2528,11 +2538,12 @@ impl MarmotAppRuntime {
                     return;
                 }
             }
-        });
+        }));
         Ok(RuntimeChatListSubscription {
             snapshot,
             updates: updates_rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
+            _task: Some(task),
         })
     }
 
@@ -2565,7 +2576,7 @@ impl MarmotAppRuntime {
         let mut group_id = GroupId::new(hex::decode(&group_id_hex)?);
         let mut last_group = snapshot.clone();
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
-        tokio::spawn(async move {
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
                     biased;
@@ -2650,11 +2661,12 @@ impl MarmotAppRuntime {
                     return;
                 }
             }
-        });
+        }));
         Ok(RuntimeGroupStateSubscription {
             snapshot,
             updates: updates_rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
+            _task: task,
         })
     }
 
@@ -2702,7 +2714,7 @@ impl MarmotAppRuntime {
         let mut catalog = app.inner.presentation_signals.subscribe_catalog();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
-        tokio::spawn(async move {
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut resolver = notifications::NotificationResolver::default();
             let mut seen_delivery_keys =
                 MessageSubscriptionSeenIds::with_limit(MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT);
@@ -2872,10 +2884,11 @@ impl MarmotAppRuntime {
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
-        });
+        }));
         Ok(RuntimeNotificationsSubscription {
             updates: updates_rx,
             stopping: self.shared.lifecycle().subscribe_shutdown(),
+            _task: task,
         })
     }
 }
@@ -3259,6 +3272,7 @@ mod presented_invalidation_tests {
             snapshot: vec![],
             updates: rx,
             stopping,
+            _task: None,
         };
         for id in ["01", "02", "03"] {
             tx.send(RuntimeChatListUpdate::RemoveRow {
@@ -3279,5 +3293,67 @@ mod presented_invalidation_tests {
         assert!(
             matches!(sub.recv().await, Some(RuntimeChatListUpdate::RemoveRow { group_id_hex, .. }) if group_id_hex == "04")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_subscription_or_moving_snapshot_aborts_owned_pump_task() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (_tx, rx) = mpsc::channel(1);
+        let (_stopping_tx, stopping) = watch::channel(false);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let signal = DropSignal(Some(dropped_tx));
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _signal = signal;
+            pending::<()>().await;
+        }));
+        // Partial move of `snapshot` still drops `_task` when the rest of `sub`
+        // leaves scope and aborts the pump immediately.
+        let snapshot = {
+            let sub = RuntimeChatListSubscription {
+                snapshot: vec![],
+                updates: rx,
+                stopping,
+                _task: Some(task),
+            };
+            sub.snapshot
+        };
+        assert!(snapshot.is_empty());
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .expect("owned pump task must abort promptly on subscription drop")
+            .unwrap();
+
+        // Verify a real `subscribe_chats` pump releases its runtime event
+        // receiver promptly when its subscription leaves scope (including a
+        // partial move of `snapshot`).
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relays(dir.path(), Vec::new());
+        let runtime = MarmotAppRuntime::new(app);
+        let before = runtime.events.receiver_count();
+        let chats = {
+            let sub = runtime.subscribe_chats("alice", false).await.unwrap();
+            assert_eq!(runtime.events.receiver_count(), before + 1);
+            sub.snapshot
+        };
+        assert!(chats.is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.events.receiver_count() > before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping a real subscription must release its pump task promptly");
+        runtime.shutdown_and_close().await.unwrap();
     }
 }
