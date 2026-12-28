@@ -1,7 +1,7 @@
 ---
 title: "MDK Living Product Constitution"
 created: 2026-12-20
-updated: 2026-12-25
+updated: 2026-12-28
 tags: [marmot, mdk, strategy, product, governance]
 status: living
 ---
@@ -39,28 +39,29 @@ and is refreshed weekly via a human-reviewed PR (never auto-merged) so strategy 
 
 ## 2. Priorities
 
-*Baseline (`v0.24.0` + `master` toward `v0.25.0`): multi-device account linking, post-quantum MLS (`0x0020`), automatic
+*Baseline (`v0.25.0`, `master` on `0.26.0-dev`): multi-device account linking, post-quantum MLS (`0x0020`), automatic
 `ReInit` upgrade with lineage continuity, `marmot-push-v2`, peer PQ key pinning, linked-device PQ seed sharing,
-hostile-content verdicts, off-worker local read snapshots, account-relay health diagnostics and guided repair
-(`#4637`), large-group joinability within relay event-size limits (`#2336`), and host-set Tor/SOCKS5 network policy
-(`#4972`) are shipped.*
+hostile-content verdicts, off-worker local read snapshots, non-blocking cross-group send scheduling (`#4013`),
+account-relay health diagnostics and guided repair (`#4637`), large-group joinability within relay event-size limits
+(`#2336`), and host-set Tor/SOCKS5 network policy (`#4972`) are shipped.*
 
 ### Ongoing Pillars (Continuous)
 
 - **Reliability, convergence & architectural hygiene:** Burn down flaky tests (`#3351`), harden multi-relay
   convergence, resolve audit findings and unowned state (`#4936`), and protect restart and offline recovery across
   every host.
-- **Performance & build hygiene:** Finish Phase 2 non-blocking account-worker cleanup (`#4013`), trim dependencies by
-  build target (`#4730`), and keep Rust build/test loops lean.
+- **Performance & build hygiene:** Trim dependencies by build target (`#4730`), keep send/read paths non-blocking, and
+  keep Rust build/test loops lean.
 
 ### Near-Term Strategic Bets (Ordered)
 
 1. **Group-relay health & frictionless recovery (`#4704`):** Relays vary widely in behavior, auth, and event-size
    limits. With account-relay health diagnostics and guided repair landed (`#4637`), push out to group relays with
    `group_relay_health` diagnostics, NIP-11 advisories, and admin-gated group relay repair.
-2. **Metadata & plumbing privacy hardening (`#4440`, `#4220`):** Land the near-term low- and medium-hanging metadata,
-   plumbing, and hostile-content containment improvements across MDK and hosts. *(Deeper transport-level metadata
-   protection ultimately depends on a future transport shift; do not block near-term hardening on it.)*
+2. **Metadata & plumbing privacy hardening (`#4440`, `#4220`, `#5015`):** Land the near-term low- and medium-hanging
+   metadata, plumbing, optional embedded Tor via Arti (`#5015`), and hostile-content containment improvements across
+   MDK and hosts. *(Deeper transport-level metadata protection ultimately depends on a future transport shift; do not
+   block near-term hardening on it.)*
 3. **Multi-device parity & thin-host consolidation (`#4424`):** Move remaining client-local account and
    per-chat state into MDK so iOS, Android, macOS, Linux, and `wn` operate from the same baseline and API calls.
 4. **Larger-community tooling (upcoming design; `#2336` shipped):** With large-group joinability within relay
