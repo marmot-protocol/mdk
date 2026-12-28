@@ -79,8 +79,12 @@ const ASSIGNMENTS: &[Assignment] = statuses! {
     /// The detail string carries the stable rejection kind label and the
     /// presentation text.
     MediaAttachmentRejected = 70,
-    /// The reference is valid but no locator may be fetched under the
-    /// current policy; nothing was dialed.
+    /// The reference is valid but MDK refuses to fetch it; nothing was
+    /// dialed. While the chat is a pending invitation,
+    /// `marmot_download_media` returns this for every reference; retry once
+    /// the user accepts. Otherwise no stored message carries the reference,
+    /// or it has no locator this client may fetch, and a retry fails until
+    /// that changes.
     MediaUnfetchable = 71,
     /// Fetch, integrity, or decryption failed after a locator was selected.
     MediaDownloadFailed = 72,

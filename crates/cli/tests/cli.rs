@@ -2536,6 +2536,17 @@ fn media_upload_and_download_round_trip_through_blossom() {
 
     let output_path = home.path().join("downloaded-note.txt");
     let output_path_string = output_path.to_string_lossy().to_string();
+    let refused = bob_cli.error(&[
+        "media",
+        "download",
+        group_id,
+        &file_hash,
+        "--output",
+        &output_path_string,
+    ]);
+    assert_eq!(refused["code"], "media_unfetchable");
+    assert!(!output_path.exists());
+    bob_cli.run(&["groups", "accept", group_id]);
     let download = bob_cli.run(&[
         "media",
         "download",

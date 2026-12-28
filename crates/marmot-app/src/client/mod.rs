@@ -8292,6 +8292,15 @@ impl AppClient {
     ) -> Result<EncryptedMediaDownloadHttp, AppError> {
         let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_chat_hydrated(group_id)?;
+        if self
+            .app
+            .stored_group_standing(&self.state.label, &hex::encode(group_id.as_slice()))?
+            .is_none_or(|standing| standing.pending_confirmation)
+        {
+            return Err(AppError::MediaUnfetchable(
+                "the chat's invitation has not been accepted".into(),
+            ));
+        }
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // The current group policy governs fetch endpoints, but the retained
         // attachment's own version governs KDF/AAD and which versioned cache

@@ -1790,6 +1790,11 @@ host shows as a placeholder rather than an error. A message whose tags do not ca
 `MediaUnfetchable`. A fetch already running when the block lands may finish. A message no hop of the chat stores is
 `MediaUnfetchable`.
 
+MDK checks the invitation first: while the chat is a pending invitation every reference is `MediaUnfetchable` and
+nothing is fetched, even when the account blocks the sender. Retry once the user accepts. In any other chat
+`MediaUnfetchable` means the reference has no stored carrier or no locator this client may fetch, and a retry fails
+until that changes. Read `pending_confirmation` on the group to tell these apart; do not parse the display text.
+
 ### `Marmot::list_media`
 
 **Compatibility.** Prefer attachment_history_page/version for new media-library screens.

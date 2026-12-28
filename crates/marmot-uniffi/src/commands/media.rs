@@ -236,13 +236,15 @@ impl Marmot {
     ///
     /// Failures are typed by class: `MediaAttachmentRejected` when the supplied
     /// reference is structurally invalid, `MediaUnfetchable` when it is valid
-    /// but no locator may be fetched under the group's current policy or this
-    /// client's host-safety rules (nothing was dialed), and
+    /// but refused (nothing was dialed): the chat is a pending invitation, no
+    /// stored message carries it, or no locator may be fetched under the
+    /// group's current policy or this client's host-safety rules, and
     /// `MediaDownloadFailed` for transport, timeout, integrity, and decryption
     /// failures after a locator was selected.
     ///
-    /// `message_id_hex` is the message that carries `reference`. While this
-    /// account blocks its sender MDK fetches nothing and fails with
+    /// `message_id_hex` is the message that carries `reference`. The pending
+    /// invitation is checked first, then the message's sender: while this
+    /// account blocks it MDK fetches nothing and fails with
     /// `HeldForBlockedAccount`, checking the block list right before the fetch
     /// starts (mdk#4230); a message no hop of the chat stores is
     /// `MediaUnfetchable`.

@@ -9700,6 +9700,81 @@ async fn download_media_refuses_a_blocked_senders_message() {
     assert_eq!(downloaded.plaintext, plaintext);
 }
 
+/// A pending invitation's sender chose the attachment's server, so nothing is
+/// fetched from it before the user accepts. Leaving later keeps the history's
+/// downloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_media_waits_for_invitation_acceptance() {
+    let dir = tempfile::tempdir().unwrap();
+    let blossom = mock_blossom().await;
+    let (_relay, _gate, app, url) = durable_send_relay_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let (alice, bob) = create_pair(&runtime, &url).await;
+    let (alice, bob) = (alice.account, bob.account);
+    let a = &alice.account_id_hex;
+    let b = &bob.account_id_hex;
+    let mut events = runtime.subscribe();
+    let group = create_runtime_group(&runtime, a, "invite media", std::slice::from_ref(b)).await;
+    wait_for_group_join(&mut events, b, &group).await;
+    let plaintext = b"sent before acceptance".to_vec();
+    let upload = runtime
+        .upload_media(
+            a,
+            &group,
+            MediaUploadRequest {
+                message_tags: Vec::new(),
+                attachments: vec![MediaUploadAttachmentRequest {
+                    file_name: "photo.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: plaintext.clone(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: Some(blossom.url.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    // The uploader's own reads.
+    let gets = blossom.ledger.gets.load(Ordering::SeqCst);
+    let id = upload.sent.as_ref().unwrap().message_ids[0].clone();
+    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == b && m.message.message_id_hex == id)).await;
+    let reference = upload.attachments[0].reference.clone();
+    for message in [Some(id.as_str()), None] {
+        assert!(matches!(
+            runtime
+                .download_media(b, &group, message, reference.clone())
+                .await,
+            Err(AppError::MediaUnfetchable(_))
+        ));
+    }
+    assert_eq!(blossom.ledger.gets.load(Ordering::SeqCst), gets);
+
+    accept_group_invite_retrying_busy(&runtime, b, &group)
+        .await
+        .unwrap();
+    let downloaded = runtime
+        .download_media(b, &group, Some(&id), reference.clone())
+        .await
+        .unwrap();
+    assert_eq!(downloaded.plaintext, plaintext);
+
+    runtime.leave_group(b, &group).await.unwrap();
+    let downloaded = runtime
+        .download_media(b, &group, Some(&id), reference)
+        .await
+        .unwrap();
+    assert_eq!(downloaded.plaintext, plaintext);
+}
+
 /// mdk#4230: a blocked account's kind:0 picture URL is its choice, so MDK
 /// refuses to fetch it before resolving or dialing anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10032,6 +10107,7 @@ async fn encrypted_media_upload_sends_ciphertext_and_download_decrypts_plaintext
     drop(bob);
     app.sync_account("bob").await.unwrap().unwrap();
     let mut bob = app.client("bob").await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
     let group_state = alice.group_mls_state(&group_id).unwrap();
     assert!(
         group_state
@@ -10289,6 +10365,7 @@ async fn retained_media_rehydrates_a_retired_current_epoch_before_the_group_adva
     drop(bob);
     app.sync_account("bob").await.unwrap().unwrap();
     let mut bob = app.client("bob").await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
     // Keep automatic wall-clock pruning out of this regression: relay sync
     // may take longer than a short retention window, including for the later
     // message that must remain retained across the commit.
