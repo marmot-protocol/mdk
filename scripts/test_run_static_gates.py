@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import run_static_gates
+from bisect_agent.classifier import evaluate_command_result
+from bisect_agent.models import RunVerdict
 
 
 class RunStaticGatesTests(unittest.TestCase):
@@ -67,12 +69,92 @@ class RunStaticGatesTests(unittest.TestCase):
             self.assertIn("beta-boom", text)
             self.assertIn("gamma-notice", text)
             self.assertIn("static-gates: 1/3 failed (beta)", text)
-            # Deterministic argument order regardless of completion order.
+            # Passing gates stay in argument order, and failing gates come after them so
+            # tail-bounded log consumers never lose failure diagnostics to passing output.
             pos_alpha = text.index("=== ok: just alpha")
-            pos_beta = text.index("=== FAILED: just beta (exit 3")
             pos_gamma = text.index("=== ok: just gamma")
-            self.assertLess(pos_alpha, pos_beta)
-            self.assertLess(pos_beta, pos_gamma)
+            pos_beta = text.index("=== FAILED: just beta (exit 3")
+            self.assertLess(pos_alpha, pos_gamma)
+            self.assertLess(pos_gamma, pos_beta)
+
+    def test_failed_gates_appear_after_passing_gates_in_argument_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            self._write_fake_just(bin_dir)
+
+            (root / "recipe_early_fail.sh").write_text(
+                "echo 'OSError: [Errno 28] No space left on device' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            (root / "recipe_noisy_pass.sh").write_text(
+                "for i in $(seq 1 100); do echo \"ok line $i\"; done\n",
+                encoding="utf-8",
+            )
+            (root / "recipe_late_fail.sh").write_text(
+                "echo 'late-gate assertion failed' >&2\nexit 2\n",
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+            with patch.dict(os.environ, env, clear=True), redirect_stdout(out):
+                rc = run_static_gates.main(
+                    ["--cwd", str(root), "--jobs", "3", "early_fail", "noisy_pass", "late_fail"]
+                )
+
+            text = out.getvalue()
+            self.assertEqual(rc, 1, text)
+            pos_pass = text.index("=== ok: just noisy_pass")
+            pos_early = text.index("=== FAILED: just early_fail (exit 1")
+            pos_late = text.index("=== FAILED: just late_fail (exit 2")
+            self.assertLess(pos_pass, pos_early)
+            self.assertLess(pos_early, pos_late)
+            self.assertIn("static-gates: 2/3 failed (early_fail, late_fail)", text)
+
+    def test_classifier_preserves_early_disk_full_and_keeps_assertion_failure_as_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            self._write_fake_just(bin_dir)
+
+            (root / "recipe_tracing_audit.sh").write_text(
+                "echo 'OSError: [Errno 28] No space left on device' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            (root / "recipe_noisy_pass.sh").write_text(
+                "for i in $(seq 1 100); do echo \"ok line $i\"; done\n",
+                encoding="utf-8",
+            )
+            (root / "recipe_assertion_fail.sh").write_text(
+                "echo 'tracing-audit: 1 violation in crates/marmot-app/src/lib.rs' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+            out_infra = io.StringIO()
+            with patch.dict(os.environ, env, clear=True), redirect_stdout(out_infra):
+                rc_infra = run_static_gates.main(
+                    ["--cwd", str(root), "--jobs", "2", "tracing_audit", "noisy_pass"]
+                )
+            self.assertEqual(rc_infra, 1)
+            self.assertEqual(
+                evaluate_command_result(rc_infra, out_infra.getvalue(), ("just", "fast-ci"))[0],
+                RunVerdict.INCONCLUSIVE,
+            )
+
+            out_ctrl = io.StringIO()
+            with patch.dict(os.environ, env, clear=True), redirect_stdout(out_ctrl):
+                rc_ctrl = run_static_gates.main(
+                    ["--cwd", str(root), "--jobs", "2", "assertion_fail", "noisy_pass"]
+                )
+            self.assertEqual(rc_ctrl, 1)
+            self.assertEqual(
+                evaluate_command_result(rc_ctrl, out_ctrl.getvalue(), ("just", "fast-ci"))[0],
+                RunVerdict.FAIL,
+            )
 
     def test_returns_zero_when_all_recipes_pass(self):
         with tempfile.TemporaryDirectory() as tmp:

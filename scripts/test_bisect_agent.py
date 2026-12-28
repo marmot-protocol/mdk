@@ -470,6 +470,84 @@ class ClassifierTests(unittest.TestCase):
             RunVerdict.INCONCLUSIVE,
         )
 
+    def test_static_gates_early_infra_failure_is_not_lost_behind_passing_gate_output(self):
+        # Issue #5062: an early static gate failing with disk-full must classify as
+        # infrastructure failure even when later passing gates emit >80 lines (both in the
+        # reordered runner output and when replaying older pre-fix commits during bisect).
+        passing_lines = [f"passing line {i}" for i in range(100)]
+        legacy_order_log = "\n".join(
+            [
+                "=== FAILED: just tracing-audit (exit 1, 0.2s) ===",
+                "OSError: [Errno 28] No space left on device",
+                "=== ok: just naming-gate (0.1s) ===",
+                *passing_lines,
+                "static-gates: 1/2 failed (tracing-audit)",
+            ]
+        )
+        reordered_log = "\n".join(
+            [
+                "=== ok: just naming-gate (0.1s) ===",
+                *passing_lines,
+                "=== FAILED: just tracing-audit (exit 1, 0.2s) ===",
+                "OSError: [Errno 28] No space left on device",
+                "static-gates: 1/2 failed (tracing-audit)",
+            ]
+        )
+        for label, log in (("legacy_order", legacy_order_log), ("reordered", reordered_log)):
+            with self.subTest(format=label):
+                signal = extract_bare_metal_signal(
+                    {"state": "red", "sha": "a" * 40, "canary_sha": "b" * 40, "failed_step": "fast-ci"},
+                    log,
+                )
+                self.assertTrue(signal.infra_hint)
+                self.assertTrue(is_infra_failure(signal.log_excerpt))
+                self.assertEqual(
+                    evaluate_command_result(1, log, ("just", "fast-ci"))[0],
+                    RunVerdict.INCONCLUSIVE,
+                )
+
+        # Control: a gate assertion failure stays a command failure even when a passing gate
+        # immediately before it printed simulated disk-full output.
+        assertion_failure_after_simulated_infra = "\n".join(
+            [
+                "=== ok: just ci-path-classifier-gate (0.3s) ===",
+                "CI evidence write failed: No space left on device",
+                "=== FAILED: just tracing-audit (exit 1, 0.2s) ===",
+                "tracing-audit: 1 violation in crates/marmot-app/src/lib.rs",
+                "static-gates: 1/2 failed (tracing-audit)",
+            ]
+        )
+        control_signal = extract_bare_metal_signal(
+            {"state": "red", "sha": "a" * 40, "canary_sha": "b" * 40, "failed_step": "fast-ci"},
+            assertion_failure_after_simulated_infra,
+        )
+        self.assertFalse(control_signal.infra_hint)
+        self.assertFalse(is_infra_failure(control_signal.log_excerpt))
+        self.assertEqual(
+            evaluate_command_result(1, assertion_failure_after_simulated_infra, ("just", "fast-ci"))[0],
+            RunVerdict.FAIL,
+        )
+
+        # Two failing gates: one infra failure + one unittest non-infra failure still
+        # classifies as infra because disk-full invalidates the run.
+        mixed_failed_gates = "\n".join(
+            [
+                "=== FAILED: just tracing-audit (exit 1, 0.2s) ===",
+                "OSError: [Errno 28] No space left on device",
+                "=== FAILED: just ci-path-classifier-gate (exit 1, 0.3s) ===",
+                "=" * 70,
+                "FAIL: test_policy (__main__.PolicyTests)",
+                "-" * 70,
+                "AssertionError: mismatch",
+                "FAILED (failures=1)",
+                "static-gates: 2/2 failed (tracing-audit, ci-path-classifier-gate)",
+            ]
+        )
+        self.assertEqual(
+            evaluate_command_result(1, mixed_failed_gates, ("just", "fast-ci"))[0],
+            RunVerdict.INCONCLUSIVE,
+        )
+
     def test_classification_buckets_missing_baseline_and_stress_rules(self):
         sig = FailureSignal(
             source="bare_metal_canary",
