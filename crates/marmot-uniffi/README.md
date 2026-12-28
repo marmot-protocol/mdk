@@ -2498,14 +2498,9 @@ retention, disbanding and app components) then fail with `MarmotKitError::GroupC
 a change committed from a stale epoch can split the group for everyone. Messages and
 leaving are not affected.
 
-The check is advisory, because the evidence behind it cannot be authenticated. First run a
-bounded targeted fetch with `catch_up_group(account_ref, group_id_hex, max_wait_ms)` (default
-5 s, clamped to at most 30 s): it bypasses recovery backoff and cooldowns for that group's
-routes alone, drains staged events oldest-first, and settles convergence within the budget.
-If it returns `CaughtUp` or `NotBehind`, re-invoke the original group-change method once
-without prompting the user. Only when it returns `StillBehind`, `TimedOut`, or `Cancelled`,
-ask the user, for example: "This chat may be out of date on this device. Changing the group
-now could split it for everyone. Wait for it to sync, or continue anyway?" To continue, call
+The check is advisory, because the evidence behind it cannot be authenticated. Ask the
+user, for example: "This chat may be out of date on this device. Changing the group now
+could split it for everyone. Wait for it to sync, or continue anyway?" To continue, call
 `acknowledge_group_catching_up(account_ref, group_id_hex)` and retry the change. The
 acknowledgement admits one change attempt at the device's current epoch, is consumed even
 if that attempt fails, and is not persisted. Use the

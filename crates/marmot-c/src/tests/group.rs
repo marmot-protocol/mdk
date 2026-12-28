@@ -7,12 +7,12 @@ use marmot_uniffi::conversions::{
     AppInvitePlanMemberFailureFfi, AppInvitePlanMemberFfi, AppInvitePlanMemberStatusFfi,
     AppInvitePlanSourceFfi, AppInvitePlanStatusFfi, AppInviteTreeModeFfi, AppProtocolProfileFfi,
     DisbandFailureReasonFfi, DisbandRequestFfi, ExternalTreeInviteAcceptOutcomeFfi,
-    ExternalTreeInviteHostFfi, GroupAppComponentFfi, GroupCatchUpOutcomeFfi,
-    GroupCommitDeliveryFfi, GroupCommitRefusalCauseFfi, GroupCommitRefusedRelayFfi,
-    GroupEncryptionStatusFfi, GroupInviteDeclineResultFfi, GroupLifecycleStateFfi,
-    GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, InviteMembersResultFfi,
-    InviteMembersWithPlanResultFfi, MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
-    PendingExternalTreeInviteFfi, ReInitSuccessorStatusFfi, SelfMembershipFfi,
+    ExternalTreeInviteHostFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi,
+    GroupCommitRefusalCauseFfi, GroupCommitRefusedRelayFfi, GroupEncryptionStatusFfi,
+    GroupInviteDeclineResultFfi, GroupLifecycleStateFfi, GroupRecoveryStatusFfi,
+    GroupRejoinInvitationFfi, InviteMembersResultFfi, InviteMembersWithPlanResultFfi,
+    MemberResolutionOutcomeFfi, MemberResolutionStatusFfi, PendingExternalTreeInviteFfi,
+    ReInitSuccessorStatusFfi, SelfMembershipFfi,
 };
 use marmot_uniffi::conversions::{EncryptedMediaVersionFfi, SendAcceptDispositionFfi};
 
@@ -981,56 +981,4 @@ fn pending_external_tree_invite_and_accept_outcome_roundtrip_and_free_deeply() {
 
     #[cfg(feature = "alloc-audit")]
     assert_eq!(crate::memory::audit::live_allocations(), start);
-}
-
-#[test]
-fn group_catch_up_outcome_maps_every_variant_and_preflights_null_pointers() {
-    for (ffi, expected) in [
-        (
-            GroupCatchUpOutcomeFfi::NotBehind,
-            MarmotGroupCatchUpOutcome::NotBehind,
-        ),
-        (
-            GroupCatchUpOutcomeFfi::CaughtUp,
-            MarmotGroupCatchUpOutcome::CaughtUp,
-        ),
-        (
-            GroupCatchUpOutcomeFfi::StillBehind,
-            MarmotGroupCatchUpOutcome::StillBehind,
-        ),
-        (
-            GroupCatchUpOutcomeFfi::TimedOut,
-            MarmotGroupCatchUpOutcome::TimedOut,
-        ),
-        (
-            GroupCatchUpOutcomeFfi::Cancelled,
-            MarmotGroupCatchUpOutcome::Cancelled,
-        ),
-    ] {
-        assert_eq!(MarmotGroupCatchUpOutcome::from(ffi), expected);
-    }
-
-    let mut out = MarmotGroupCatchUpOutcome::CaughtUp;
-    let status = unsafe {
-        crate::commands::marmot_catch_up_group(
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            0,
-            &mut out,
-        )
-    };
-    assert_eq!(status, crate::MarmotStatus::NullPointer);
-    let status = unsafe {
-        crate::commands::marmot_catch_up_group(
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(status, crate::MarmotStatus::NullPointer);
 }

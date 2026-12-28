@@ -33,7 +33,7 @@ use transport_nostr_adapter::{NostrRelayEvent, NostrSdkRelayClient, ReplayFenceT
 use transport_nostr_peeler::NostrTransportEvent;
 
 use super::{
-    Admission, Admitted, CatchUpEnd, DebtTurn, OpenAttempts, PassBound, PassReport, RecoveryRunner,
+    Admission, Admitted, DebtTurn, OpenAttempts, PassBound, PassReport, RecoveryRunner,
     RecoveryRunnerHandle, RecoveryRunnerPolicy, RepairEnd, RunnerHost, TARGET, WakeScope,
     WorkerTurn,
 };
@@ -313,14 +313,15 @@ impl AccountRunnerHost {
         ))
     }
 
-    /// Execute a survey/housekeeping debt turn (`Full`: account-wide
-    /// preparation mutations; `ScopedGroup(group_id)`: target-group epoch-gap
-    /// handoffs only, sparing unrelated groups' recovery obligations; `None`:
-    /// per-lane begin turn skipping housekeeping while still reading live state
-    /// and pushing updated live fences).
+    /// Execute either a full survey/housekeeping debt turn (`housekeeping = true`:
+    /// runs the 6 account-level preparation mutations before reading live state)
+    /// or a per-lane begin turn (`housekeeping = false`: skips redundant
+    /// account-level housekeeping while still reading live state and pushing
+    /// updated live fences after a successful turn so caps-change rearming and
+    /// saturation clears never leave an unfenced window).
     async fn run_debt_turn<T, F>(
         &self,
-        housekeeping: DebtHousekeeping,
+        housekeeping: bool,
         paused: Option<watch::Receiver<bool>>,
         turn: F,
     ) -> Option<StorageResult<T>>
@@ -333,11 +334,10 @@ impl AccountRunnerHost {
         self.find_relay_client().await;
         let inbox = self.inbox;
         let last_fenced = Arc::clone(&self.last_fenced);
-        let full_housekeeping = matches!(housekeeping, DebtHousekeeping::Full);
-        let kind = if matches!(housekeeping, DebtHousekeeping::None) {
-            RunnerTurnKind::Begin
-        } else {
+        let kind = if housekeeping {
             RunnerTurnKind::Debt
+        } else {
+            RunnerTurnKind::Begin
         };
         self.on_client(kind, move |client| {
             Box::pin(async move {
@@ -345,18 +345,11 @@ impl AccountRunnerHost {
                 let now = client.wall_now_seconds();
                 let block_in_place = client.runtime.block_in_place_on_multi_thread();
                 let maintenance_paused = paused.as_ref().is_some_and(|p| *p.borrow());
-                let housekeeping_res = match housekeeping {
-                    DebtHousekeeping::Full => maybe_block_in_place(block_in_place, || {
+                if housekeeping
+                    && let Err(error) = maybe_block_in_place(block_in_place, || {
                         prepare_debt_housekeeping(client, &app, now, !maintenance_paused)
-                    }),
-                    DebtHousekeeping::ScopedGroup(ref group_id) => {
-                        maybe_block_in_place(block_in_place, || {
-                            prepare_scoped_group_housekeeping(client, group_id)
-                        })
-                    }
-                    DebtHousekeeping::None => Ok(()),
-                };
-                if let Err(error) = housekeeping_res {
+                    })
+                {
                     return Some(Err(error));
                 }
                 let (tails, live) = client.recovery_runner_live_state(&app, now).await;
@@ -388,18 +381,16 @@ impl AccountRunnerHost {
                     let result = turn(&debt, &mut admission);
                     let paused_scope = admission.take_paused_refresh_scope();
                     let mut lazy_route_fingerprints = admission.take_route_fingerprints();
-                    let inputs_hash =
-                        if full_housekeeping && result.is_ok() && paused_scope.is_none() {
-                            let fps = lazy_route_fingerprints.get_or_insert_with(|| {
-                                Arc::new(route_fingerprints(&routes, &*tails))
-                            });
-                            routes_and_tails_hash_from_fingerprints(&routes, fps)
-                        } else {
-                            match lazy_route_fingerprints.as_ref() {
-                                Some(fps) => routes_and_tails_hash_from_fingerprints(&routes, fps),
-                                None => routes_and_tails_hash(&routes, &*tails),
-                            }
-                        };
+                    let inputs_hash = if housekeeping && result.is_ok() && paused_scope.is_none() {
+                        let fps = lazy_route_fingerprints
+                            .get_or_insert_with(|| Arc::new(route_fingerprints(&routes, &*tails)));
+                        routes_and_tails_hash_from_fingerprints(&routes, fps)
+                    } else {
+                        match lazy_route_fingerprints.as_ref() {
+                            Some(fps) => routes_and_tails_hash_from_fingerprints(&routes, fps),
+                            None => routes_and_tails_hash(&routes, &*tails),
+                        }
+                    };
                     let current = LastFencedState {
                         ticket: live.ticket,
                         routing_version,
@@ -511,7 +502,7 @@ impl AccountRunnerHost {
                                 Some((refreshed, prev.full_state, current, fps))
                             }
                         } else {
-                            let needs_fences = full_housekeeping
+                            let needs_fences = housekeeping
                                 || admission.fences_or_staged_invalidated()
                                 || prev_fenced.map(|prev| prev.full_state) != Some(current);
                             if needs_fences {
@@ -562,26 +553,6 @@ impl AccountRunnerHost {
 }
 
 use crate::runtime::maybe_block_in_place;
-
-enum DebtHousekeeping {
-    Full,
-    ScopedGroup(Vec<u8>),
-    None,
-}
-
-/// Target-group-only preparation for `catch_up_group` debt turns (mdk#2283):
-/// checks epoch-gap handoffs strictly for `group_id` without scanning or
-/// retiring unrelated groups' recovery rows or running account-wide pruning.
-fn prepare_scoped_group_housekeeping(client: &mut AppClient, group_id: &[u8]) -> StorageResult<()> {
-    let group_id = cgka_traits::GroupId::new(group_id.to_vec());
-    client.queue_epoch_gap_handoff_for_group(&group_id);
-    client
-        .check_direct_epoch_handoff_for_group(&group_id)
-        .map_err(|error| match error {
-            crate::AppError::Storage(error) => error,
-            error => cgka_traits::StorageError::Backend(error.privacy_safe_kind().into()),
-        })
-}
 
 /// Account-level preparation run before survey/admission/repair debt turns (not
 /// per-lane begin turns).
@@ -707,17 +678,7 @@ impl RunnerHost for AccountRunnerHost {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.run_debt_turn(DebtHousekeeping::Full, paused, turn)
-            .await
-    }
-
-    async fn scoped_debt_turn<T, F>(&self, group_id: Vec<u8>, turn: F) -> Option<StorageResult<T>>
-    where
-        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.run_debt_turn(DebtHousekeeping::ScopedGroup(group_id), None, turn)
-            .await
+        self.run_debt_turn(true, paused, turn).await
     }
 
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
@@ -725,7 +686,7 @@ impl RunnerHost for AccountRunnerHost {
         F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.run_debt_turn(DebtHousekeeping::None, None, turn).await
+        self.run_debt_turn(false, None, turn).await
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
@@ -1277,46 +1238,6 @@ impl AppClient {
         }
     }
 
-    /// Have the account's runner serve one bounded single-group catch-up under
-    /// `bound` ([`RecoveryRunner::catch_up_group`]): `spawned`, the worker's,
-    /// once its current step ends, or else this client's in-place one. Its
-    /// turns run on this client meanwhile. `Stopped` without a runner.
-    pub(crate) async fn catch_up_group_through_recovery_runner(
-        &mut self,
-        spawned: Option<&mut SpawnedRunner>,
-        request: super::CatchUpRequest,
-        bound: PassBound,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> CatchUpEnd {
-        match spawned {
-            Some(spawned) => {
-                let handle = spawned.handle.clone();
-                let pass_bound = bound.clone();
-                let catch_up = async move { handle.catch_up_group_pass(request, pass_bound).await };
-                serve_catch_up(self, catch_up, &mut spawned.turns, &bound, cancelled)
-                    .await
-                    .end
-            }
-            None => {
-                self.history_recovery.state.direct_handoffs_checked.clear();
-                let Some(mut seat) = self.take_in_place_runner().await else {
-                    return CatchUpEnd::Stopped;
-                };
-                let served = {
-                    let InPlaceRunner { runner, turns, .. } = &mut seat;
-                    let catch_up =
-                        Box::pin(async { Some(runner.catch_up_group_pass(request, &bound).await) });
-                    serve_catch_up(self, catch_up, turns, &bound, cancelled).await
-                };
-                if served.answered {
-                    self.history_recovery.state.recovery_runner =
-                        RunnerSeat::InPlace(Box::new(Some(seat)));
-                }
-                served.end
-            }
-        }
-    }
-
     /// Whether this directly owned client runs a recovery runner in place.
     pub(crate) fn has_in_place_recovery_runner(&self) -> bool {
         matches!(
@@ -1450,44 +1371,39 @@ impl Drop for SpawnedRunner {
     }
 }
 
-/// How a bounded foreground runner request ended for its caller.
-struct ServedRequest<E> {
-    end: E,
+/// How a repair ended for its caller.
+struct ServedRepair {
+    end: RepairEnd,
     /// The runner answered; one that did not is gone or overstayed.
     answered: bool,
 }
 
-/// Serve `turns` on `client` until `request` answers. Whenever `cancelled`
+/// Serve `turns` on `client` until `repair` answers. Whenever `cancelled`
 /// says so, trip `bound`'s stop; once it is tripped or the deadline passes,
 /// on which the runner ends by itself, give up after [`CANCEL_WAIT`] more.
 /// What the runner sent by then is still served, so a settle that came in
-/// time keeps its verdict and its bytes. The caller decides `cancelled_end`
-/// first (except over a storage failure), so the stop only preempts and a late
-/// trip changes no end. An answer of `None`, the runner gone, is `stopped_end`;
-/// no answer by the backstop is `deadline_end`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "client, request future, turns channel, bound, cancellation predicate, and outcome mappers stay distinct"
-)]
-async fn serve_bounded<E>(
+/// time keeps its verdict and its bytes. The caller decides `Cancelled`
+/// first, as today's path does: a repair whose caller cancelled is
+/// `Cancelled` however the runner ended, so the stop only preempts, and a
+/// late trip changes no end. A storage failure still outranks it, as today.
+/// Nothing but the caller's cancel trips the stop, so a repair the clock
+/// ended is never `Cancelled`. An answer of `None`, the runner gone, is
+/// `Stopped`; no answer by the backstop is `Deadline`.
+async fn serve_repair(
     client: &mut AppClient,
-    request: impl Future<Output = Option<E>>,
+    repair: impl Future<Output = Option<RepairEnd>>,
     turns: &mut mpsc::Receiver<RunnerTurn>,
     bound: &PassBound,
     cancelled: &(dyn Fn() -> bool + Sync),
-    stopped_end: E,
-    deadline_end: E,
-    cancelled_end: E,
-    is_failed: fn(&E) -> bool,
-) -> ServedRequest<E> {
-    tokio::pin!(request);
+) -> ServedRepair {
+    tokio::pin!(repair);
     let mut poll = tokio::time::interval(CANCEL_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stopping_by = None;
     let answer = loop {
         tokio::select! {
             biased;
-            end = &mut request => break Some(end.unwrap_or(stopped_end)),
+            end = &mut repair => break Some(end.unwrap_or(RepairEnd::Stopped)),
             Some(turn) = turns.recv() => turn.serve(client).await,
             _ = poll.tick() => {}
         }
@@ -1516,54 +1432,12 @@ async fn serve_bounded<E>(
         }
     }
     let end = match answer {
-        Some(end) if is_failed(&end) => end,
-        _ if cancelled() => cancelled_end,
+        Some(RepairEnd::Failed(error)) => RepairEnd::Failed(error),
+        _ if cancelled() => RepairEnd::Cancelled,
         Some(end) => end,
-        None => deadline_end,
+        None => RepairEnd::Deadline,
     };
-    ServedRequest { end, answered }
-}
-
-async fn serve_repair(
-    client: &mut AppClient,
-    repair: impl Future<Output = Option<RepairEnd>>,
-    turns: &mut mpsc::Receiver<RunnerTurn>,
-    bound: &PassBound,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> ServedRequest<RepairEnd> {
-    serve_bounded(
-        client,
-        repair,
-        turns,
-        bound,
-        cancelled,
-        RepairEnd::Stopped,
-        RepairEnd::Deadline,
-        RepairEnd::Cancelled,
-        |end| matches!(end, RepairEnd::Failed(_)),
-    )
-    .await
-}
-
-async fn serve_catch_up(
-    client: &mut AppClient,
-    catch_up: impl Future<Output = Option<CatchUpEnd>>,
-    turns: &mut mpsc::Receiver<RunnerTurn>,
-    bound: &PassBound,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> ServedRequest<CatchUpEnd> {
-    serve_bounded(
-        client,
-        catch_up,
-        turns,
-        bound,
-        cancelled,
-        CatchUpEnd::Stopped,
-        CatchUpEnd::TimedOut,
-        CatchUpEnd::Cancelled,
-        |end| matches!(end, CatchUpEnd::Failed(_)),
-    )
-    .await
+    ServedRepair { end, answered }
 }
 
 /// The worker's runner, if it has one: the next turn its runner sends.

@@ -575,60 +575,6 @@ impl SqliteAppStorage {
         })
     }
 
-    /// Un-cover `scopes` for a caller-triggered single-group catch-up
-    /// (mdk#2283) while the epoch-gap ticket is still active (`retired = 0`,
-    /// `exhausted = 0`, `parked_at_ms IS NULL`).
-    ///
-    /// Leaves the automatic return-visit budget and schedule (`visits`,
-    /// `in_progress`, `next_retry_at_seconds`, `visit_until_seconds`,
-    /// `exhausted`, `parked_at_ms`) completely untouched so repeated caller
-    /// catch-up calls can never exhaust the automatic visit budget, park the
-    /// gap, lift `GroupCatchingUp`, or push back the background schedule.
-    pub fn uncover_recovery_epoch_gap_for_catch_up_scoped(
-        &self,
-        ticket: RecoveryDemandTicket,
-        scopes: &[RecoveryEpochGapScope<'_>],
-    ) -> StorageResult<bool> {
-        if scopes.is_empty()
-            || scopes
-                .iter()
-                .any(|scope| matches!(scope.route, TransportReconciliationRoute::Inbox))
-        {
-            return Err(StorageError::Serialization(
-                "epoch-gap retry requires group routes".into(),
-            ));
-        }
-        let uncover_now = i64_to_u64(crate::base::codec::unix_now_seconds_i64())?;
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            let active: Option<i64> = conn
-                .query_row_cached(
-                    "SELECT 1
-                     FROM account_recovery_epoch_gaps
-                     WHERE id = ?1 AND revision = ?2 AND retired = 0
-                       AND exhausted = 0 AND parked_at_ms IS NULL",
-                    params![ticket.id.as_slice(), integer(ticket.revision)?],
-                    |row| row.get(0),
-                )
-                .optional()
-                .storage()?;
-            if active.is_none() {
-                return Ok(false);
-            }
-            for scope in scopes {
-                uncover_route_relays_tx(
-                    &conn,
-                    scope.route,
-                    scope.relays,
-                    scope.since_seconds,
-                    CopyFloorReason::Clamp,
-                    uncover_now,
-                )?;
-            }
-            Ok(true)
-        })
-    }
-
     /// A complete visit left the epoch unresolved. Persist its next due time,
     /// or park the gap visibly. A stale/duplicate settlement does nothing.
     /// This records neither history coverage nor successful epoch recovery.

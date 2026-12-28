@@ -68,7 +68,6 @@ pub(super) struct ComparePlan {
     /// A re-check: a certified window that found nothing is proved as a
     /// re-check, one that found something as a comparison.
     pub(super) recheck: bool,
-    pub(super) foreground: bool,
 }
 
 /// What a comparison quantum adds to its [`QuantumReport`].
@@ -311,11 +310,6 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
             since_seconds: window.since,
             until_seconds: window.until,
         });
-        let charged_bytes = if self.plan.foreground {
-            0
-        } else {
-            fetched_bytes
-        };
         let staged = self
             .host
             .scoped_turn(routes, move |turn| {
@@ -323,7 +317,7 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
                     turn,
                     &key,
                     &deliveries,
-                    charged_bytes,
+                    fetched_bytes,
                     covered,
                     &covered_ranges,
                     proof,

@@ -5133,31 +5133,6 @@ impl AppClient {
         on_update: Option<std::sync::Arc<dyn Fn(crate::AppProjectionUpdate) + Send + Sync>>,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<ScheduledConvergencePassOutcome, AppError> {
-        self.advance_convergence_pass_inner(group_id, on_update, yield_requested, true)
-            .await
-    }
-
-    /// Targeted convergence settlement for `catch_up_group` (mdk#2283): runs
-    /// the same local convergence advance and projection observation strictly
-    /// for `group_id` while skipping account-wide best-effort invite/rejoin
-    /// maintenance (`recover_superseded_invites_best_effort`), which stays on
-    /// the ordinary account-worker maintenance wake.
-    pub(crate) async fn advance_convergence_pass_for_catch_up(
-        &mut self,
-        group_id: &cgka_traits::GroupId,
-        yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Result<ScheduledConvergencePassOutcome, AppError> {
-        self.advance_convergence_pass_inner(group_id, None, yield_requested, false)
-            .await
-    }
-
-    async fn advance_convergence_pass_inner(
-        &mut self,
-        group_id: &cgka_traits::GroupId,
-        on_update: Option<std::sync::Arc<dyn Fn(crate::AppProjectionUpdate) + Send + Sync>>,
-        yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
-        run_account_maintenance: bool,
-    ) -> Result<ScheduledConvergencePassOutcome, AppError> {
         if self.is_group_forgotten(group_id)? {
             return Ok(ScheduledConvergencePassOutcome::default());
         }
@@ -5251,14 +5226,9 @@ impl AppClient {
         let effects = effects?;
         let had_observable_effects = effects_have_observable_work(&effects);
         let made_progress = had_observable_effects || !effects.pending_convergence.is_empty();
-        let mut summary = if run_account_maintenance {
-            self.finish_scheduled_convergence_effects(group_id, &effects)
-                .await?
-        } else {
-            self.observe_scheduled_convergence_effects(group_id, &effects)
-                .await?;
-            self.take_pending_applied_sync_summary()
-        };
+        let mut summary = self
+            .finish_scheduled_convergence_effects(group_id, &effects)
+            .await?;
         self.drain_epoch_stall_escalations(&mut summary);
         Ok(ScheduledConvergencePassOutcome {
             summary,

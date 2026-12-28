@@ -299,11 +299,6 @@ pub(crate) enum GroupCommand {
         group_id: GroupId,
         respond: oneshot::Sender<Result<bool, AppError>>,
     },
-    CatchUpGroup {
-        group_id: GroupId,
-        deadline: tokio::time::Instant,
-        respond: oneshot::Sender<Result<crate::GroupCatchUpOutcome, AppError>>,
-    },
     AcknowledgeGroupCommitUndelivered {
         group_id: GroupId,
         respond: oneshot::Sender<Result<bool, AppError>>,
@@ -1026,10 +1021,6 @@ impl GroupCommand {
             | Self::UpdateMessageRetention { .. }
             | Self::UpdateGroupAvatarUrl { .. }
             | Self::RetryGroupConvergence { .. } => GROUP_CHANGE,
-            Self::CatchUpGroup { .. } => CommandPolicy {
-                waits_for_startup_drain: true,
-                ..GROUP_CHANGE
-            },
             Self::ForgetGroupLocal { .. } => CommandPolicy {
                 may_change_push_registration_work: true,
                 ..GROUP_CHANGE

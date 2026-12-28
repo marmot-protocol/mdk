@@ -1529,7 +1529,6 @@ fn relay_cool_down_tx(
 pub(crate) fn probe_on_uncover_tx(
     conn: &Connection,
     route: Option<&TransportReconciliationRoute>,
-    relays: Option<&[String]>,
     ranges: &[(u64, Option<u64>)],
     now_seconds: u64,
 ) -> StorageResult<()> {
@@ -1559,9 +1558,6 @@ pub(crate) fn probe_on_uncover_tx(
         None => units_tx(conn, &format!("WHERE {WITH_SPANS}"), [])?,
     };
     for unit in units {
-        if relays.is_some_and(|selected| !selected.iter().any(|relay| relay == &unit.relay)) {
-            continue;
-        }
         let (kind, id) = unit.route.storage_key();
         let retired = spans_tx(conn, &unit.route, &unit.relay, RETIRED_SPAN)?;
         let mut kept = Vec::new();
@@ -2112,36 +2108,8 @@ impl SqliteAppStorage {
         planned_caps: Option<RecoveryRelayCaps>,
         now_seconds: u64,
     ) -> StorageResult<()> {
-        self.begin_recovery_unit_attempt_inner(route, relay, planned_caps, now_seconds, true)
-    }
-
-    /// Like [`Self::begin_recovery_unit_attempt`], for a foreground
-    /// single-group catch-up (mdk#2283): records `last_served_at_seconds` and
-    /// `planned_caps` for the target unit without charging the shared
-    /// `account_recovery_budget` or route hourly budget, so repeated
-    /// single-group catch-ups cannot trip the account-wide hourly breaker and
-    /// pause unrelated groups.
-    pub fn begin_recovery_unit_attempt_foreground(
-        &self,
-        route: &TransportReconciliationRoute,
-        relay: &str,
-        planned_caps: Option<RecoveryRelayCaps>,
-        now_seconds: u64,
-    ) -> StorageResult<()> {
-        self.begin_recovery_unit_attempt_inner(route, relay, planned_caps, now_seconds, false)
-    }
-
-    fn begin_recovery_unit_attempt_inner(
-        &self,
-        route: &TransportReconciliationRoute,
-        relay: &str,
-        planned_caps: Option<RecoveryRelayCaps>,
-        now_seconds: u64,
-        charge_budget: bool,
-    ) -> StorageResult<()> {
         let (known, max_limit, negentropy) = caps_columns(planned_caps);
         let minute = now_seconds / 60;
-        let attempt_minute = charge_budget.then(|| integer(minute)).transpose()?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             ensure_unit_tx(&conn, route, relay, Some(now_seconds))?;
@@ -2156,18 +2124,15 @@ impl SqliteAppStorage {
                     id,
                     relay,
                     integer(now_seconds)?,
-                    attempt_minute,
+                    integer(minute)?,
                     known,
                     max_limit,
                     negentropy
                 ],
             )
             .storage()?;
-            if charge_budget {
-                budget_add_tx(&conn, minute, 1, 0)?;
-                route_budget_add_tx(&conn, route, minute, 1, 0)?;
-            }
-            Ok(())
+            budget_add_tx(&conn, minute, 1, 0)?;
+            route_budget_add_tx(&conn, route, minute, 1, 0)
         })
     }
 
@@ -2227,86 +2192,11 @@ impl SqliteAppStorage {
         policy: &RecoveryUnitPolicy,
         now_seconds: u64,
     ) -> StorageResult<RecoveryUnit> {
-        self.settle_recovery_unit_inner(
-            route,
-            relay,
-            outcome,
-            saturated_second,
-            route_pacing,
-            policy,
-            now_seconds,
-            false,
-        )
-    }
-
-    /// Foreground single-group catch-up settlement (mdk#2283): behaves like
-    /// [`Self::settle_recovery_unit_with_pacing`], except that when `relay` is
-    /// already in an active cooldown (`cooldown_until_seconds > now_seconds`),
-    /// an `Unreachable` or `RateLimited` result preserves the existing
-    /// `cooldown_step` and `cooldown_until_seconds` so repeated foreground
-    /// catch-ups during an outage do not double shared relay cooldowns for
-    /// unrelated groups.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the unit outcome and its route pacing settle in one transaction"
-    )]
-    pub fn settle_recovery_unit_foreground(
-        &self,
-        route: &TransportReconciliationRoute,
-        relay: &str,
-        outcome: RecoveryUnitOutcome,
-        saturated_second: Option<u64>,
-        route_pacing: RecoveryRoutePacingUpdate,
-        policy: &RecoveryUnitPolicy,
-        now_seconds: u64,
-    ) -> StorageResult<RecoveryUnit> {
-        self.settle_recovery_unit_inner(
-            route,
-            relay,
-            outcome,
-            saturated_second,
-            route_pacing,
-            policy,
-            now_seconds,
-            true,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal settlement helper keeps unit, pacing, policy, and foreground mode explicit"
-    )]
-    fn settle_recovery_unit_inner(
-        &self,
-        route: &TransportReconciliationRoute,
-        relay: &str,
-        outcome: RecoveryUnitOutcome,
-        saturated_second: Option<u64>,
-        route_pacing: RecoveryRoutePacingUpdate,
-        policy: &RecoveryUnitPolicy,
-        now_seconds: u64,
-        preserve_active_cooldown: bool,
-    ) -> StorageResult<RecoveryUnit> {
         use RecoveryUnitOutcome as Outcome;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             ensure_unit_tx(&conn, route, relay, Some(now_seconds))?;
             settle_attempt_tx(&conn, route, relay, outcome)?;
-            let already_cooling = if preserve_active_cooldown
-                && matches!(outcome, Outcome::Unreachable | Outcome::RateLimited)
-            {
-                conn.query_row_cached(
-                    "SELECT COALESCE(cooldown_until_seconds, 0) > ?2
-                     FROM account_recovery_relays WHERE relay = ?1",
-                    params![relay, integer(now_seconds)?],
-                    |row| row.get::<_, bool>(0),
-                )
-                .optional()
-                .storage()?
-                .unwrap_or(false)
-            } else {
-                false
-            };
             let (kind, id) = route.storage_key();
             apply_route_pacing_tx(&conn, route, route_pacing, policy, now_seconds)?;
             let unit = unit_tx(&conn, route, relay)?.ok_or_else(invalid)?;
@@ -2390,9 +2280,7 @@ impl SqliteAppStorage {
                     }
                 }
                 Outcome::Unreachable => {
-                    if !already_cooling {
-                        relay_unreachable_tx(&conn, relay, policy, now_seconds)?;
-                    }
+                    relay_unreachable_tx(&conn, relay, policy, now_seconds)?;
                     match unit.state {
                         RecoveryUnitState::Broken(reason) if unit.probe => {
                             park_tx(&conn, &unit, reason, unit.park, Some(policy), now_seconds)?;
@@ -2409,9 +2297,7 @@ impl SqliteAppStorage {
                     }
                 }
                 Outcome::RateLimited => {
-                    if !already_cooling {
-                        relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
-                    }
+                    relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
                     if let RecoveryUnitState::Broken(reason) = unit.state
                         && unit.probe
                     {
@@ -3407,43 +3293,6 @@ impl SqliteAppStorage {
                 .storage()?;
             conn.execute_cached("DELETE FROM account_recovery_route_budget", [])
                 .storage()?;
-            Ok(())
-        })
-    }
-
-    /// Clear durable per-route slow pacing and rolling-hour route budget rows
-    /// only for `routes` (ignoring `Inbox`), leaving unrelated groups' route
-    /// pacing/budgets and the account-wide budget intact (mdk#2283).
-    pub fn clear_recovery_route_pacing_and_budget_for_routes(
-        &self,
-        routes: &[TransportReconciliationRoute],
-    ) -> StorageResult<()> {
-        if routes
-            .iter()
-            .all(|route| matches!(route, TransportReconciliationRoute::Inbox))
-        {
-            return Ok(());
-        }
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            for route in routes {
-                if matches!(route, TransportReconciliationRoute::Inbox) {
-                    continue;
-                }
-                let (kind, id) = route.storage_key();
-                conn.execute_cached(
-                    "DELETE FROM account_recovery_route_pacing
-                     WHERE route_kind = ?1 AND route_id = ?2",
-                    params![kind, id],
-                )
-                .storage()?;
-                conn.execute_cached(
-                    "DELETE FROM account_recovery_route_budget
-                     WHERE route_kind = ?1 AND route_id = ?2",
-                    params![kind, id],
-                )
-                .storage()?;
-            }
             Ok(())
         })
     }

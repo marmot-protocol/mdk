@@ -3440,32 +3440,6 @@ impl MarmotAppRuntime {
             .await
     }
 
-    /// Run one bounded, targeted single-group catch-up inside the account's
-    /// recovery runner when a group change was refused with
-    /// [`AppError::GroupCatchingUp`] (mdk#2283).
-    ///
-    /// Scoped strictly to `group_id`'s current and retained routes (never
-    /// widening or re-arming unrelated groups), bypassing epoch-gap, unit,
-    /// route, relay-cooldown, local-failure, and account-breaker backoffs for
-    /// that group alone. `budget` defaults to
-    /// [`crate::DEFAULT_GROUP_CATCH_UP_BUDGET`] (5 s) and is clamped to
-    /// `[crate::MIN_GROUP_CATCH_UP_BUDGET, crate::MAX_GROUP_CATCH_UP_BUDGET]`
-    /// (1 ms..30 s). The deadline starts at API entry (bounding worker queue
-    /// wait as well as runner execution) and returns
-    /// [`crate::GroupCatchUpOutcome::CaughtUp`] as soon as the group's epoch
-    /// advances or its epoch-gap hold clears, so the caller can re-invoke the
-    /// normal group change once without acknowledging fork risk.
-    pub async fn catch_up_group(
-        &self,
-        account_ref: &str,
-        group_id: &GroupId,
-        budget: Option<Duration>,
-    ) -> Result<crate::GroupCatchUpOutcome, AppError> {
-        self.accounts
-            .catch_up_group(account_ref, group_id, budget)
-            .await
-    }
-
     /// Record that the user accepts changing a group whose changes have not
     /// reached every group relay, after a group change failed with
     /// [`AppError::GroupCommitUndelivered`] (mdk#2255, mdk#2333). Members who

@@ -680,82 +680,11 @@ impl AppClient {
         }
     }
 
-    /// Scoped version of [`Self::queue_epoch_gap_handoffs`] for a single target
-    /// group (`catch_up_group`, mdk#2283): inspects and queues only `group_id`,
-    /// leaving unrelated groups' intents and recovery rows untouched.
-    pub(in crate::client) fn queue_epoch_gap_handoff_for_group(&mut self, group_id: &GroupId) {
-        let intent = match self
-            .app
-            .account_storage(&self.state.label)
-            .and_then(|storage| {
-                Ok(storage
-                    .app_storage()
-                    .recovery_epoch_gap(group_id.as_slice())?)
-            }) {
-            Ok(intent) => intent,
-            Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::epoch_stall",
-                    method = "queue_epoch_gap_handoff_for_group",
-                    error_kind = error.privacy_safe_kind(),
-                    "could not inspect target group recovery demand"
-                );
-                return;
-            }
-        };
-        if let Some(gap) = intent {
-            if self
-                .local_epoch_for_group(group_id)
-                .is_some_and(|epoch| epoch > gap.stalled_epoch)
-                && self
-                    .history_recovery
-                    .state
-                    .pending_epoch_handoffs
-                    .insert(group_id.clone(), gap.stalled_epoch)
-                    .is_none()
-            {
-                self.pending_convergence_groups.insert(group_id.clone());
-            }
-            if crate::client::group_is_terminal(&self.runtime, group_id) {
-                self.retire_terminal_group_recovery(group_id);
-            }
-        }
-    }
-
     pub(in crate::client) fn has_epoch_gap_handoff(&self, group: &GroupId) -> bool {
         self.history_recovery
             .state
             .pending_epoch_handoffs
             .contains_key(group)
-    }
-
-    /// Scoped version of [`Self::check_direct_epoch_handoffs`] for a single
-    /// target group (`catch_up_group`, mdk#2283).
-    pub(in crate::client) fn check_direct_epoch_handoff_for_group(
-        &mut self,
-        group_id: &GroupId,
-    ) -> Result<(), AppError> {
-        if !self.has_in_place_recovery_runner() {
-            return Ok(());
-        }
-        if self
-            .history_recovery
-            .state
-            .pending_epoch_handoffs
-            .contains_key(group_id)
-            && !self
-                .history_recovery
-                .state
-                .direct_handoffs_checked
-                .contains(group_id)
-        {
-            self.convergence_schedule_state(group_id)?;
-            self.history_recovery
-                .state
-                .direct_handoffs_checked
-                .insert(group_id.clone());
-        }
-        Ok(())
     }
 
     pub(in crate::client) fn check_direct_epoch_handoffs(&mut self) -> Result<(), AppError> {

@@ -1284,12 +1284,6 @@ Current caller permissions plus per-member action availability. Free with `marmo
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_management_state)
 
-### `marmot_catch_up_group`
-
-Run a bounded, targeted history catch-up for one group's current and retained routes (mdk#2283), bypassing per-route/relay recovery backoff and cooldowns for that group alone and settling convergence within the remaining budget. Pass `has_max_wait_ms` = 0 to use the default 5000 ms budget, or nonzero with `max_wait_ms` (clamped to `[1, 30000]` ms). Writes a `MarmotGroupCatchUpOutcome` (`MARMOT_GROUP_CATCH_UP_OUTCOME_NOT_BEHIND`, `MARMOT_GROUP_CATCH_UP_OUTCOME_CAUGHT_UP`, `MARMOT_GROUP_CATCH_UP_OUTCOME_STILL_BEHIND`, `MARMOT_GROUP_CATCH_UP_OUTCOME_TIMED_OUT`, or `MARMOT_GROUP_CATCH_UP_OUTCOME_CANCELLED`) to `out` (scalar out-parameter; no free needed). Blocking call; performs network I/O against the group's relays.
-
-[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcatch_up_group)
-
 ### `marmot_acknowledge_group_catching_up`
 
 After a group change returns `MARMOT_STATUS_GROUP_CATCHING_UP` and the user chooses to continue, record that they accept the change may split the group, then retry the change. Admits one change attempt at the device's current epoch, consumed even if it fails, and is not persisted. Writes false, recording nothing, when the group is not catching up. No network I/O.

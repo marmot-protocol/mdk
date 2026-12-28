@@ -447,7 +447,6 @@ pub(super) fn begin(
             local,
             mark,
             recheck: true,
-            foreground: false,
         },
         pass,
     }))

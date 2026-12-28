@@ -889,12 +889,8 @@ Current epoch-gap exhaustion emits `MARMOT_HISTORY_NOTICE_CAUSE_EPOCH_GAP`; a re
 `MARMOT_HISTORY_NOTICE_CAUSE_BEFORE_REJOIN` per new copy of the group. Other cause labels preserve compatibility:
 `MARMOT_HISTORY_NOTICE_CAUSE_UNPROVEN_HISTORY` is no longer emitted, so keep exhaustive switches.
 Group changes for a group whose unresolved epoch-gap recovery covers its current local epoch
-return `MARMOT_STATUS_GROUP_CATCHING_UP`. Call `marmot_catch_up_group` (with `has_max_wait_ms = 0`
-for the default 5 s budget, or a clamped custom `max_wait_ms` up to 30 s) to run one bounded
-targeted catch-up for that group's routes and retry the change once if `*out` is
-`MARMOT_GROUP_CATCH_UP_OUTCOME_CAUGHT_UP` or `MARMOT_GROUP_CATCH_UP_OUTCOME_NOT_BEHIND`.
-Otherwise wait for it to sync, or, once the user accepts that the change may split the group,
-call `marmot_acknowledge_group_catching_up` and retry. See the
+return `MARMOT_STATUS_GROUP_CATCHING_UP`. Retry after it syncs, or, once the user accepts that
+the change may split the group, call `marmot_acknowledge_group_catching_up` and retry. See the
 [shared contract](../marmot-uniffi/README.md#history-may-be-incomplete-notices).
 Group changes can return `MARMOT_STATUS_GROUP_COMMIT_UNDELIVERED` when the group's last change
 has not reached every group relay; `marmot_group_commit_delivery` reports the owed relays
