@@ -1,17 +1,8 @@
 {
   "schema_version": 1,
-  "state": "red",
-  "updated_at": "2026-12-28T17:35:08Z",
-  "reason": "2 consecutive red hosted_canary runs on non-Linux job `Full cross-platform CI (6 shards) / iOS keychain and Swift cancellation` (step `Check iOS account keychain code`)",
-  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52334545821",
-  "incidents": {
-    "hosted_canary": {
-      "source": "hosted_canary",
-      "tip_sha": "a671a7f8222282ac8de2af7bd7c5dca0e761a225",
-      "started_at": 1798479307.6123152,
-      "reason": "2 consecutive red hosted_canary runs on non-Linux job `Full cross-platform CI (6 shards) / iOS keychain and Swift cancellation` (step `Check iOS account keychain code`)",
-      "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52334545821",
-      "culprit_sha": null
-    }
-  }
+  "state": "green",
+  "updated_at": "2026-12-28T18:51:51Z",
+  "reason": "hosted_canary recovered green on 612a76064",
+  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52350782867",
+  "incidents": {}
 }
