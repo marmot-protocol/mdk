@@ -127,17 +127,39 @@ fn scheduled_workflows_collect_and_enforce_lane_observations() {
                 .iter()
                 .any(|step| step["with"]["tool"] == "cargo-nextest@0.9.132")
         );
+        let scripts: Vec<Vec<_>> = steps
+            .iter()
+            .filter_map(|step| step["run"].as_str())
+            .map(|run| {
+                run.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .collect()
+            })
+            .collect();
         assert!(
-            steps
-                .iter()
-                .filter_map(|step| step["run"].as_str())
-                .any(|run| run.lines().any(|line| line.trim() == r"observe-step \"))
+            scripts.iter().any(|commands| commands
+                .windows(2)
+                .any(|pair| pair == [OBSERVER_BUILD, OBSERVER_COPY])),
+            "{job} must copy the observer right after building it, in the same step"
         );
+        let observer: Vec<_> = scripts
+            .into_iter()
+            .flatten()
+            .filter(|line| line.contains("cgka-distributed-campaign"))
+            .collect();
+        let (setup, uses) = observer.split_at(2);
+        assert_eq!(setup, [OBSERVER_BUILD, OBSERVER_COPY], "{job}");
+        for line in uses {
+            assert_eq!(
+                *line, OBSERVER,
+                "{job} must run only the copy (issue #4403)"
+            );
+        }
         let collect = step_run(steps, &format!("Collect {label} observation"));
         assert!(
-            collect
-                .lines()
-                .any(|line| line.trim() == r"collect-observation \")
+            collect.contains(&format!("{OBSERVER}\n  collect-observation \\\n")),
+            "{job}: {lane}"
         );
         assert!(
             collect
@@ -147,10 +169,9 @@ fn scheduled_workflows_collect_and_enforce_lane_observations() {
         let budget_label = label.trim_end_matches(" lane");
         let enforce = step_run(steps, &format!("Enforce {budget_label} lane budget"));
         assert!(
-            enforce.lines().any(|line| line.trim()
-                == format!(
-                    r#"check-budget {lane} "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \"#
-                )),
+            enforce.contains(&format!(
+                "{OBSERVER}\n  check-budget {lane} \"$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json\" \\\n"
+            )),
             "{job}: {lane}"
         );
         assert!(
@@ -176,6 +197,101 @@ fn scheduled_workflows_collect_and_enforce_lane_observations() {
             );
         }
     }
+    for (workflow, job, expected) in [
+        (
+            &nightly,
+            "simulator-nightly",
+            &[
+                ("Run nightly convergence lane", "nightly-core"),
+                ("Run simulator doctests", "simulator-doctests"),
+                (
+                    "Build current distributed campaign image",
+                    "distributed-image-build",
+                ),
+                (
+                    "Run selected real-container convergence campaign",
+                    "selected-container-campaigns",
+                ),
+                (
+                    "Run encrypted file-backed vector report",
+                    "file-backed-vector-report",
+                ),
+            ][..],
+        ),
+        (
+            &nightly,
+            "rolling-upgrade-pq-containers",
+            &[
+                (
+                    "Build fast-maintenance distributed campaign image",
+                    "distributed-fast-image-build",
+                ),
+                (
+                    "Run rolling-upgrade PQ container campaign",
+                    "rolling-upgrade-pq-container-campaign",
+                ),
+            ][..],
+        ),
+        (
+            &hardening,
+            "hardening",
+            &[
+                (
+                    "Build current distributed campaign image",
+                    "distributed-image-build",
+                ),
+                (
+                    "Build baseline distributed campaign image",
+                    "baseline-image-build",
+                ),
+                ("Run weekly/manual lane", "weekly-core"),
+                (
+                    "Run weekly/manual real-container campaigns",
+                    "weekly-container-campaigns",
+                ),
+                ("Run release-hardening lane", "release-hardening-core"),
+            ][..],
+        ),
+    ] {
+        let call = format!("{OBSERVER}\n  observe-step \\\n  --name ");
+        let observed: Vec<_> = job_steps(workflow, job)
+            .iter()
+            .filter_map(|step| {
+                let (_, observation) = step["run"].as_str()?.split_once(&call)?;
+                Some((
+                    step["name"].as_str()?,
+                    observation.split_whitespace().next()?,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            observed, expected,
+            "{job} must run each observed step through the copy"
+        );
+    }
+    let nightly_steps = job_steps(&nightly, "simulator-nightly");
+    let limits = [
+        "Run nightly convergence lane",
+        "Capture failed adversarial scenarios",
+    ]
+    .map(|name| named_step(nightly_steps, name)["timeout-minutes"].as_u64());
+    assert_eq!(
+        limits,
+        [Some(120), Some(15)],
+        "a hung nightly build or capture must fail its step"
+    );
+    assert!(
+        limits.iter().flatten().sum::<u64>()
+            < nightly["jobs"]["simulator-nightly"]["timeout-minutes"]
+                .as_u64()
+                .unwrap(),
+        "the nightly job needs headroom to report a step timeout"
+    );
+    let nightly_lane = step_run(nightly_steps, "Run nightly convergence lane");
+    assert!(
+        nightly_lane.contains(&format!("{OBSERVER_BUILD}\n{OBSERVER_COPY}\n{OBSERVER}\n")),
+        "the nightly lane step timeout must cover the observer build"
+    );
     let release_collection = step_run(
         job_steps(&hardening, "hardening"),
         "Collect release-hardening lane observation",
@@ -258,7 +374,6 @@ fn release_workflow_builds_exact_ancestor_image_and_verifies_one_bundle() {
         "--name baseline-image-build",
         "docker image inspect --format '{{.Id}}' marmot-conformance:local",
         "docker image inspect --format '{{.Id}}' marmot-conformance:baseline",
-        "materialize-release-campaign",
     ] {
         assert!(
             hardening.contains(contract),
@@ -268,8 +383,13 @@ fn release_workflow_builds_exact_ancestor_image_and_verifies_one_bundle() {
     assert!(!hardening.contains("inputs.distributed_manifest"));
     assert!(hardening.contains("if [[ -f \"$DISTRIBUTED_MANIFEST\" ]]"));
     let workflow = serde_yaml_ng::from_str(hardening).unwrap();
+    let steps = job_steps(&workflow, "hardening");
+    assert!(
+        step_run(steps, "Materialize reviewed mixed-build release campaign")
+            .contains(&format!("{OBSERVER}\n  materialize-release-campaign \\\n"))
+    );
     let script = step_run(
-        job_steps(&workflow, "hardening"),
+        steps,
         "Assemble and verify release-hardening evidence bundle",
     );
     let mut lines = script
@@ -280,9 +400,7 @@ fn release_workflow_builds_exact_ancestor_image_and_verifies_one_bundle() {
         lines.next(),
         Some(r#"bundle="$CGKA_LANE_EVIDENCE_DIR/release-bundle/convergence-evidence.v1.json""#)
     );
-    let runner =
-        r"cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \";
-    assert_eq!(lines.next(), Some(runner));
+    assert_eq!(lines.next(), Some(OBSERVER));
     assert_eq!(lines.next(), Some(r"assemble-release-evidence \"));
     assert!(
         lines
@@ -294,21 +412,28 @@ fn release_workflow_builds_exact_ancestor_image_and_verifies_one_bundle() {
         lines.find(|line| !line.ends_with('\\')),
         Some(r#"--output "$bundle""#)
     );
-    assert_eq!(lines.next(), Some(runner));
+    assert_eq!(lines.next(), Some(OBSERVER));
     assert_eq!(lines.next(), Some(r#"check-evidence "$bundle""#));
 }
+
+const OBSERVER_BUILD: &str =
+    "cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked";
+const OBSERVER_COPY: &str = r#"cp target/debug/cgka-distributed-campaign "$RUNNER_TEMP/""#;
+const OBSERVER: &str = r#""$RUNNER_TEMP/cgka-distributed-campaign" \"#;
 
 fn job_steps<'a>(workflow: &'a serde_yaml_ng::Value, job: &str) -> &'a [serde_yaml_ng::Value] {
     workflow["jobs"][job]["steps"].as_sequence().unwrap()
 }
 
-fn step_run<'a>(steps: &'a [serde_yaml_ng::Value], name: &str) -> &'a str {
+fn named_step<'a>(steps: &'a [serde_yaml_ng::Value], name: &str) -> &'a serde_yaml_ng::Value {
     steps
         .iter()
         .find(|step| step["name"] == name)
-        .unwrap_or_else(|| panic!("missing step: {name}"))["run"]
-        .as_str()
-        .unwrap()
+        .unwrap_or_else(|| panic!("missing step: {name}"))
+}
+
+fn step_run<'a>(steps: &'a [serde_yaml_ng::Value], name: &str) -> &'a str {
+    named_step(steps, name)["run"].as_str().unwrap()
 }
 
 fn assert_artifact_retention(
