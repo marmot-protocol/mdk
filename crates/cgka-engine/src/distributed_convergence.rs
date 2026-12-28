@@ -809,10 +809,7 @@ impl<S: StorageProvider> Engine<S> {
         now: ConvergenceTime,
         defer_cutoff_freeze: bool,
     ) -> Result<(ConvergenceAdmissionOutcome, bool), OpenMlsProjectionError> {
-        let epoch_state = self.epoch_manager.state(group_id);
-        let admission_allowed = matches!(epoch_state, Some(EpochState::Stable { .. }))
-            || cfg!(feature = "test-policy-overrides") && epoch_state.is_none();
-        if !admission_allowed {
+        if !self.epoch_manager.is_stable(group_id) {
             // PendingPublish/Merging retain the row but do not admit it. The
             // first stable scheduler run opens a pass and seeds retained work.
             return Ok((ConvergenceAdmissionOutcome::Retained, false));
@@ -1053,10 +1050,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok((Some(pass), false));
         }
 
-        let epoch_state = self.epoch_manager.state(group_id);
-        let admission_allowed = matches!(epoch_state, Some(EpochState::Stable { .. }))
-            || cfg!(feature = "test-policy-overrides") && epoch_state.is_none();
-        if !admission_allowed {
+        if !self.epoch_manager.is_stable(group_id) {
             return Ok((None, false));
         }
         let (members, has_trigger) =
@@ -1139,10 +1133,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(FailedPassCheck::Kept);
         }
         // Reseeding opens a pass, so it waits for the epoch state that may.
-        let epoch_state = self.epoch_manager.state(&pass.group_id);
-        if !(matches!(epoch_state, Some(EpochState::Stable { .. }))
-            || cfg!(feature = "test-policy-overrides") && epoch_state.is_none())
-        {
+        if !self.epoch_manager.is_stable(&pass.group_id) {
             return Ok(FailedPassCheck::Kept);
         }
         if !self.failed_convergence_pass_new_input(pass, policy)? {
