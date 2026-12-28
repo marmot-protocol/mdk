@@ -566,14 +566,16 @@ impl<S: StorageProvider> Engine<S> {
             Some(
                 crate::ratchet_tree_custody::build_blob_and_custody_from_staged_commit(
                     &self.crypto,
-                    &group_id,
-                    pre_commit_epoch,
-                    new_epoch,
-                    Some(commit_msg.id.clone()),
                     &mls_group,
                     staged_commit,
-                    &added_leaves,
-                    self.wall_clock.now().0,
+                    crate::ratchet_tree_custody::StagedRatchetTreeCustody {
+                        group_id: &group_id,
+                        source_epoch: pre_commit_epoch,
+                        target_epoch: new_epoch,
+                        origin_commit_id: Some(commit_msg.id.clone()),
+                        added_leaves: &added_leaves,
+                        created_at: self.wall_clock.now().0,
+                    },
                 )?,
             )
         } else {

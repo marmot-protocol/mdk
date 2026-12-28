@@ -310,13 +310,13 @@ impl<S: StorageProvider> Engine<S> {
         let guard = self.arm_pending_commit_guard(group_id.clone());
         let context = crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
         let commit = self
-            .stage_commit_with_app_data_updates(
+            .stage_app_data_commit(
                 &mut mls_group,
                 &provider,
-                removals,
-                Vec::new(),
-                proposals,
-                "disband",
+                crate::update_group_data::AppDataCommit {
+                    removals,
+                    ..crate::update_group_data::AppDataCommit::new(proposals, "disband")
+                },
             )?
             .0;
         let staged = mls_group

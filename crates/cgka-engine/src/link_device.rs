@@ -114,13 +114,16 @@ impl<S: StorageProvider> Engine<S> {
         )));
         // Built from these two proposals only: nothing pending in the
         // proposal store rides along.
-        let (commit_out, welcome_out) = self.stage_exact_commit_with_app_data_updates(
+        let (commit_out, welcome_out) = self.stage_app_data_commit(
             &mut mls_group,
             &provider,
-            Vec::new(),
-            vec![parsed_kp.clone()],
-            vec![roster_proposal],
-            "link_device",
+            crate::update_group_data::AppDataCommit {
+                adds: vec![parsed_kp.clone()],
+                ..crate::update_group_data::AppDataCommit::exact(
+                    vec![roster_proposal],
+                    "link_device",
+                )
+            },
         )?;
         let welcome_out = welcome_out
             .ok_or_else(|| EngineError::Backend("link device produced no Welcome".into()))?;
@@ -231,13 +234,16 @@ impl<S: StorageProvider> Engine<S> {
             DEVICE_ROSTER_COMPONENT_ID,
             roster_update,
         )));
-        let (commit_out, welcome_out) = self.stage_exact_commit_with_app_data_updates(
+        let (commit_out, welcome_out) = self.stage_app_data_commit(
             &mut mls_group,
             &provider,
-            removed,
-            Vec::new(),
-            vec![roster_proposal],
-            "unlink_device",
+            crate::update_group_data::AppDataCommit {
+                removals: removed,
+                ..crate::update_group_data::AppDataCommit::exact(
+                    vec![roster_proposal],
+                    "unlink_device",
+                )
+            },
         )?;
         if welcome_out.is_some() {
             return Err(EngineError::Backend(

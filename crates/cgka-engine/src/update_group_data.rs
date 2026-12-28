@@ -39,6 +39,55 @@ enum AppDataCommitPurpose {
     MoveStatus(DeviceSlotId),
 }
 
+/// Whether a staged app-data Commit may consume proposals pending in the
+/// OpenMLS proposal store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppDataPendingProposals {
+    /// Pull in pending store proposals unless the Commit omits the ratchet
+    /// tree (`0xF2E1` R7) or sets this device's first own roster tag.
+    ConsumeWhenAllowed,
+    /// Carry only the proposals given on the request; leave pending proposals
+    /// in the store.
+    ExactOnly,
+}
+
+/// Options for staging an OpenMLS Commit carrying `AppDataUpdate` proposals
+/// (optionally alongside member adds or removals).
+pub(crate) struct AppDataCommit<'a> {
+    pub(crate) removals: Vec<LeafNodeIndex>,
+    pub(crate) adds: Vec<MlsKeyPackage>,
+    pub(crate) proposals: Vec<Proposal>,
+    pub(crate) pending_proposals: AppDataPendingProposals,
+    pub(crate) include_ratchet_tree: bool,
+    pub(crate) preserve_leaf: Option<openmls::prelude::LeafNodeParameters>,
+    pub(crate) context: &'a str,
+}
+
+impl<'a> AppDataCommit<'a> {
+    /// Stage with inline ratchet-tree embedding and pending-proposal
+    /// consumption enabled when allowed.
+    pub(crate) fn new(proposals: Vec<Proposal>, context: &'a str) -> Self {
+        Self {
+            removals: Vec::new(),
+            adds: Vec::new(),
+            proposals,
+            pending_proposals: AppDataPendingProposals::ConsumeWhenAllowed,
+            include_ratchet_tree: true,
+            preserve_leaf: None,
+            context,
+        }
+    }
+
+    /// Stage with inline ratchet-tree embedding and only the given proposals
+    /// (`ExactOnly`), leaving pending store proposals untouched.
+    pub(crate) fn exact(proposals: Vec<Proposal>, context: &'a str) -> Self {
+        Self {
+            pending_proposals: AppDataPendingProposals::ExactOnly,
+            ..Self::new(proposals, context)
+        }
+    }
+}
+
 impl<S: StorageProvider> Engine<S> {
     pub(crate) fn finish_component_commit(
         &mut self,
@@ -540,13 +589,15 @@ impl<S: StorageProvider> Engine<S> {
         let prepared_pending = self.prepare_membership_publish(&group_id, pre_commit_epoch)?;
         let (wrapped, content_id) = self.storage.with_transaction(|storage| {
             let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            let (consume_pending, parameters, context) = match purpose {
+            let (pending_proposals, preserve_leaf, context) = match purpose {
                 AppDataCommitPurpose::Ordinary => (
-                    self.first_own_roster_tag(&mls_group, &proposals).is_none(),
+                    AppDataPendingProposals::ConsumeWhenAllowed,
                     None,
                     "app_data_update",
                 ),
-                AppDataCommitPurpose::Isolated { context } => (false, None, context),
+                AppDataCommitPurpose::Isolated { context } => {
+                    (AppDataPendingProposals::ExactOnly, None, context)
+                }
                 AppDataCommitPurpose::MoveStatus(slot) => {
                     // Only this status operation tags from the authenticated old
                     // roster. Ordinary old queued work may have replaced its tag
@@ -587,19 +638,21 @@ impl<S: StorageProvider> Engine<S> {
                             .with_extensions(extensions)
                             .build()
                     };
-                    (false, Some(parameters), "move_status")
+                    (
+                        AppDataPendingProposals::ExactOnly,
+                        Some(parameters),
+                        "move_status",
+                    )
                 }
             };
             let (commit_out, _) = self.stage_app_data_commit(
                 &mut mls_group,
                 &tx_provider,
-                Vec::new(),
-                Vec::new(),
-                proposals,
-                consume_pending,
-                parameters,
-                context,
-                true,
+                AppDataCommit {
+                    pending_proposals,
+                    preserve_leaf,
+                    ..AppDataCommit::new(proposals, context)
+                },
             )?;
             let (wrapped, commit_bytes) = self.wrap_evolution_commit(
                 &mls_group,
@@ -644,121 +697,33 @@ impl<S: StorageProvider> Engine<S> {
     /// resulting `app_data_dictionary` via the builder's dictionary updater,
     /// matching what recipients compute in
     /// [`crate::openmls_projection::process_commit_with_app_data_updates`].
-    /// Shared by the `UpdateAppComponents` path, the coupled admin-policy
-    /// removal path in `do_send_remove_members`, and invite-with-admin Adds.
-    /// `context` prefixes error messages so failures stay attributable to the
-    /// calling intent. Returns the commit and, when Adds were staged, the
-    /// Welcome. The commit also takes every proposal pending in the store.
-    pub(crate) fn stage_commit_with_app_data_updates(
-        &self,
-        mls_group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, S>,
-        removals: Vec<LeafNodeIndex>,
-        adds: Vec<MlsKeyPackage>,
-        proposals: Vec<Proposal>,
-        context: &str,
-    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
-        self.stage_commit_with_app_data_updates_with_ratchet_tree(
-            mls_group, provider, removals, adds, proposals, context, true,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors stage_commit_with_app_data_updates plus explicit ratchet-tree embedding toggle"
-    )]
-    pub(crate) fn stage_commit_with_app_data_updates_with_ratchet_tree<
-        P: cgka_traits::StorageProvider,
-    >(
+    /// `commit.context` prefixes error messages so failures stay attributable
+    /// to the calling intent. Returns the commit and, when Adds were staged,
+    /// the Welcome.
+    pub(crate) fn stage_app_data_commit<P: cgka_traits::StorageProvider>(
         &self,
         mls_group: &mut MlsGroup,
         provider: &EngineOpenMlsProvider<'_, P>,
-        removals: Vec<LeafNodeIndex>,
-        adds: Vec<MlsKeyPackage>,
-        proposals: Vec<Proposal>,
-        context: &str,
-        include_ratchet_tree: bool,
+        commit: AppDataCommit<'_>,
     ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
+        let AppDataCommit {
+            removals,
+            adds,
+            proposals,
+            pending_proposals,
+            include_ratchet_tree,
+            preserve_leaf,
+            context,
+        } = commit;
         // A first own destination key must describe exactly its post-roster, and
         // an external-reference Commit (`!include_ratchet_tree`) must not pull in
         // stored proposals whose invitees were not checked for `0xF2E1` (`R7`).
-        let consume_pending =
-            include_ratchet_tree && self.first_own_roster_tag(mls_group, &proposals).is_none();
-        self.stage_app_data_commit(
-            mls_group,
-            provider,
-            removals,
-            adds,
-            proposals,
-            consume_pending,
-            None,
-            context,
-            include_ratchet_tree,
-        )
-    }
-
-    /// [`Self::stage_commit_with_app_data_updates`] for a commit that carries
-    /// only the given proposals, by value: proposals pending in the store
-    /// stay there. The link Commit and its undo use it, so linking or
-    /// unlinking one device never executes another member's queued Add,
-    /// Remove or roster update.
-    pub(crate) fn stage_exact_commit_with_app_data_updates(
-        &self,
-        mls_group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, S>,
-        removals: Vec<LeafNodeIndex>,
-        adds: Vec<MlsKeyPackage>,
-        proposals: Vec<Proposal>,
-        context: &str,
-    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
-        self.stage_exact_commit_with_app_data_updates_with_ratchet_tree(
-            mls_group, provider, removals, adds, proposals, context, true,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors stage_exact_commit_with_app_data_updates plus explicit ratchet-tree embedding toggle"
-    )]
-    pub(crate) fn stage_exact_commit_with_app_data_updates_with_ratchet_tree(
-        &self,
-        mls_group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, S>,
-        removals: Vec<LeafNodeIndex>,
-        adds: Vec<MlsKeyPackage>,
-        proposals: Vec<Proposal>,
-        context: &str,
-        include_ratchet_tree: bool,
-    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
-        self.stage_app_data_commit(
-            mls_group,
-            provider,
-            removals,
-            adds,
-            proposals,
-            false,
-            None,
-            context,
-            include_ratchet_tree,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each input is a distinct commit-builder option its callers vary independently"
-    )]
-    fn stage_app_data_commit<P: cgka_traits::StorageProvider>(
-        &self,
-        mls_group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, P>,
-        removals: Vec<LeafNodeIndex>,
-        adds: Vec<MlsKeyPackage>,
-        proposals: Vec<Proposal>,
-        consume_pending: bool,
-        preserve_leaf: Option<openmls::prelude::LeafNodeParameters>,
-        context: &str,
-        include_ratchet_tree: bool,
-    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
+        let consume_pending = match pending_proposals {
+            AppDataPendingProposals::ConsumeWhenAllowed => {
+                include_ratchet_tree && self.first_own_roster_tag(mls_group, &proposals).is_none()
+            }
+            AppDataPendingProposals::ExactOnly => false,
+        };
         // Validate the proposal set as one operation. In particular, removal
         // legality is based on the resulting requirement list so one Commit
         // may atomically unrequire and remove an optional component.

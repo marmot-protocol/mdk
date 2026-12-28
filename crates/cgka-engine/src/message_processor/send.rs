@@ -752,14 +752,16 @@ impl<S: StorageProvider> Engine<S> {
                 Some(
                     crate::ratchet_tree_custody::build_blob_and_custody_from_staged_commit(
                         &self.crypto,
-                        &group_id,
-                        pre_commit_epoch,
-                        new_epoch,
-                        Some(commit_msg.id.clone()),
                         &mls_group,
                         staged_commit,
-                        &added_leaves,
-                        self.wall_clock.now().0,
+                        crate::ratchet_tree_custody::StagedRatchetTreeCustody {
+                            group_id: &group_id,
+                            source_epoch: pre_commit_epoch,
+                            target_epoch: new_epoch,
+                            origin_commit_id: Some(commit_msg.id.clone()),
+                            added_leaves: &added_leaves,
+                            created_at: self.wall_clock.now().0,
+                        },
                     )?,
                 )
             } else {
@@ -974,18 +976,21 @@ impl<S: StorageProvider> Engine<S> {
         let measuring = delivery.is_none();
         let inline = delivery.is_none_or(|mode| mode == OutboundRatchetTreeMode::Inline);
         let (commit, welcome, action) = if let Some(admins) = admin_update {
-            let (commit, welcome) = self.stage_commit_with_app_data_updates_with_ratchet_tree(
+            let (commit, welcome) = self.stage_app_data_commit(
                 mls_group,
                 provider,
-                Vec::new(),
-                parsed_kps.to_vec(),
-                vec![admin_policy_update(admins)?],
-                if measuring {
-                    "measure_invite"
-                } else {
-                    "invite"
+                crate::update_group_data::AppDataCommit {
+                    adds: parsed_kps.to_vec(),
+                    include_ratchet_tree: inline,
+                    ..crate::update_group_data::AppDataCommit::new(
+                        vec![admin_policy_update(admins)?],
+                        if measuring {
+                            "measure_invite"
+                        } else {
+                            "invite"
+                        },
+                    )
                 },
-                inline,
             )?;
             let action = if measuring {
                 "measure invite-with-admin"
@@ -1269,13 +1274,16 @@ impl<S: StorageProvider> Engine<S> {
                 // Couple an admin-policy update dropping the de-leafed admin keys
                 // into the same commit. The AdminDepletion guard above ensures
                 // `resulting_admins` is non-empty here.
-                self.stage_commit_with_app_data_updates(
+                self.stage_app_data_commit(
                     &mut mls_group,
                     &tx_provider,
-                    leaf_indices,
-                    Vec::new(),
-                    vec![admin_policy_update(&resulting_admins)?],
-                    "remove_members",
+                    crate::update_group_data::AppDataCommit {
+                        removals: leaf_indices,
+                        ..crate::update_group_data::AppDataCommit::new(
+                            vec![admin_policy_update(&resulting_admins)?],
+                            "remove_members",
+                        )
+                    },
                 )?
                 .0
             };
