@@ -139,9 +139,10 @@ selection and input dispositions are published only after the complete search an
 Scratch progress is memory-only and tied to the exact inputs, group state, retained snapshots, policy, and pass
 generation. SQLCipher fingerprints live canonical/OpenMLS state and retained snapshots/checkpoints, so unrelated app
 writes through another connection do not discard progress; other tracking backends use strict MLS-write-generation
-equality, and backends without mutation tracking use the synchronous evaluator. Invalidation or restart discards
-scratch work while durable input remains available. Explicit-time convergence entry points and foreground preflight
-keep their existing semantics.
+equality, and backends without mutation tracking evaluate in one call. Invalidation or restart discards scratch work
+while durable input remains available. A proposal rejected after a commit was found to wait for it discards nothing:
+that commit stays deferred, and the next pass drops it. Explicit-time convergence entry points and foreground preflight
+have no slice limit: selection goes on with the retained progress and finishes in that call.
 
 **Own-commit recovery.** Selection and application reconstruct confirmed local commits through the same
 commit-addressed checkpoints, including local commits after remote commits. Before restoring a checkpoint, replay

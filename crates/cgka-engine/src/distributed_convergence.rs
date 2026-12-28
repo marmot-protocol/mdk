@@ -35,9 +35,8 @@ use crate::convergence_input::{
 use crate::engine::Engine;
 use crate::openmls_projection::{
     AppliedGroupChanges, OpenMlsContentKind, OpenMlsProjectionError, OpenMlsReplayObservation,
-    ReplayProfilePolicy, StoredCanonicalizationOptions,
-    apply_openmls_canonicalization_result_with_profile_policy,
-    canonicalize_stored_openmls_messages_with_profile_policy,
+    ReplayProfilePolicy, ReplaySlice, StoredCanonicalizationOptions,
+    apply_openmls_canonicalization_result_with_profile_policy, canonicalize_stored_slice,
     openmls_canonicalization_dispositions, project_mls_message,
     retain_current_group_epoch_snapshot, retire_stale_convergence_deferred_commits,
 };
@@ -669,11 +668,10 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Fail-closed hydration promotion for the public convergence-buffering
     /// entry points (mdk#1161): a failed promotion quarantines the group and
-    /// retracts its provisional epoch state, so continuing would take the
-    /// no-epoch-state admission branch and durably retain a convergence row
-    /// for a group validation just rejected. Propagate instead — the caller
-    /// observes the same missing-group view every quarantined group presents,
-    /// and no durable state is extended.
+    /// retracts its provisional epoch state, so continuing would durably
+    /// retain a convergence row for a group validation just rejected.
+    /// Propagate instead — the caller observes the same missing-group view
+    /// every quarantined group presents, and no durable state is extended.
     fn ensure_hydrated_for_convergence(
         &mut self,
         group_id: &GroupId,
@@ -2191,48 +2189,36 @@ impl<S: StorageProvider> Engine<S> {
             #[cfg(not(feature = "test-policy-overrides"))]
             replay_probe_budget_override: None,
         };
-        let mut result = if let Some(deadline) = deadline {
-            let mut continuation = self.canonical_replays.remove(group_id);
-            let result = crate::openmls_projection::canonicalize_stored_slice(
-                self.storage.as_ref(),
-                &self.rewinds,
-                group_id,
-                state,
-                vec![],
-                policy,
-                now_ms,
-                options,
-                pass.generation,
-                &mut continuation,
-                &mut crate::openmls_projection::ReplaySlice::new(
-                    self.monotonic.as_ref(),
-                    deadline,
-                    self.replay_slice_probe_limit,
-                ),
-            )
-            .map_err(ConvergencePassFailure::at(ConvergencePassStep::Select))?;
-            if let Some(continuation) = continuation {
-                self.canonical_replays
-                    .insert(group_id.clone(), continuation);
-            }
-            let Some(result) = result else {
-                self.schedule_pending_convergence_group(group_id);
-                return Ok(FrozenPassResolution::Yielded);
-            };
-            result
-        } else {
-            self.canonical_replays.remove(group_id);
-            canonicalize_stored_openmls_messages_with_profile_policy(
-                self.storage.as_ref(),
-                &self.rewinds,
-                group_id,
-                state,
-                vec![],
-                policy,
-                now_ms,
-                options,
-            )
-            .map_err(ConvergencePassFailure::at(ConvergencePassStep::Select))?
+        let mut slice = match deadline {
+            Some(deadline) => ReplaySlice::new(
+                self.monotonic.as_ref(),
+                deadline,
+                self.replay_slice_probe_limit,
+            ),
+            None => ReplaySlice::unlimited(),
+        };
+        let mut continuation = self.canonical_replays.remove(group_id);
+        let result = canonicalize_stored_slice(
+            self.storage.as_ref(),
+            &self.rewinds,
+            group_id,
+            state,
+            vec![],
+            policy,
+            now_ms,
+            options,
+            pass.generation,
+            &mut continuation,
+            &mut slice,
+        )
+        .map_err(ConvergencePassFailure::at(ConvergencePassStep::Select))?;
+        if let Some(continuation) = continuation {
+            self.canonical_replays
+                .insert(group_id.clone(), continuation);
+        }
+        let Some(mut result) = result else {
+            self.schedule_pending_convergence_group(group_id);
+            return Ok(FrozenPassResolution::Yielded);
         };
         #[cfg(feature = "test-conformance-snapshot")]
         {

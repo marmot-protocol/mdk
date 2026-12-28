@@ -986,8 +986,8 @@ fn failed_promotion_in_convergence_buffer_persists_no_row() {
 
     // The buffering entry point promotes the seeded group first; the failed
     // promotion quarantines it and MUST propagate — silently continuing
-    // would take the no-epoch-state admission branch and durably retain a
-    // convergence row for a group validation just rejected.
+    // would durably retain a convergence row for a group validation just
+    // rejected.
     let result = engine.buffer_openmls_convergence_message(
         &broken_group,
         TransportMessage {
