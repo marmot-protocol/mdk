@@ -1460,3 +1460,328 @@ async fn catch_up_group_retries_slow_cut_relay_with_remaining_budget_and_admits_
         "older unique event from slow Relay A must admit BEFORE newer commit from fast Relay B"
     );
 }
+
+/// Regression for #5128 item 1: when a slow healthy first relay is cut by the
+/// sibling-fairness sub-bound and the final untried sibling is hung and
+/// already under cooldown, the hung cooling sibling must NOT receive the
+/// entire remaining budget and starve the cut healthy relay's retry.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_retries_cut_healthy_relay_when_final_cooling_sibling_hangs() {
+    const RELAY_B: &str = "wss://b.example";
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let policy = test_policy();
+    account.goal(&route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+
+    // Put Relay B into active durable cooldown so it sorts behind healthy
+    // Relay A and is off the ordinary admission frontier while hanging on
+    // sweeps.
+    for step in 0..policy.unit.cooldown_after_unreachable {
+        let at = now - 20 + u64::from(step);
+        account
+            .app
+            .begin_recovery_unit_attempt(&route, RELAY_B, None, at)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(&route, RELAY_B, Outcome::Unreachable, &policy.unit, at)
+            .unwrap();
+    }
+
+    // Relay A (healthy, slow 2s > 1.75s initial sub-deadline on a 5s budget)
+    // holds the missing Commit; Relay B (cooling) hangs past the whole budget.
+    let missing_commit = every([1u8; 32], now - 20, now - 19, 1).pop().unwrap();
+    let commit_id = missing_commit.id.as_bytes().to_vec();
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![missing_commit])
+        .with_latency(Duration::from_secs(2))
+        .build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false))
+        .with_latency(Duration::from_secs(60))
+        .build();
+    let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+    owned.local_epoch = Some(1);
+    let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+    let admitted_order: AdmittedOrder = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(EpochAdvancingHost {
+        inner,
+        target_group: target_group.clone(),
+        trigger_event_id: commit_id.clone(),
+        new_epoch: 2,
+        admitted_order: admitted_order.clone(),
+    });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(end, CatchUpEnd::CaughtUp),
+        "cut healthy Relay A must be retried instead of letting hung cooling Relay B consume the remaining budget"
+    );
+    assert_eq!(
+        admitted_order.lock().unwrap().as_slice(),
+        &[(now - 20, commit_id)],
+        "missing commit from slow healthy Relay A must be admitted"
+    );
+}
+
+/// Regression for #5128 item 4: on a continued in-progress visit, a standing
+/// live tail predating the visit floor must not hide a relay whose durable
+/// coverage already covered `[visit_floor, visit_until]` from catch-up's
+/// repair-bounded refresh decision.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_refreshes_in_progress_visit_despite_older_standing_live_tail() {
+    let (account, clock, now, route) = epoch_group();
+    let target_group = vec![0x0au8];
+    let policy = test_policy();
+    let visit_floor = now - 300;
+    let visit_until = now - 20;
+    let commit_ts = now - 30;
+    account.goal(&route, visit_floor);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let gap = account
+        .app
+        .recovery_epoch_gap(&target_group)
+        .unwrap()
+        .unwrap();
+    const RELAY_B: &str = "wss://b.example";
+    let relays = [RELAY.to_owned(), RELAY_B.to_owned()];
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(
+                gap.ticket,
+                &[RecoveryEpochGapScope {
+                    route: &route,
+                    since_seconds: visit_floor,
+                    relays: &relays,
+                }],
+                visit_until,
+            )
+            .unwrap()
+    );
+    // Healthy RELAY already covered `[visit_floor, visit_until]`, while RELAY_B
+    // stalled into cooldown (off the admission frontier).
+    record_boundary(
+        &account.app,
+        &route,
+        RELAY,
+        visit_floor,
+        visit_until,
+        visit_until,
+    );
+    for step in 0..policy.unit.cooldown_after_unreachable {
+        let at = visit_until + u64::from(step);
+        account
+            .app
+            .begin_recovery_unit_attempt(&route, RELAY_B, None, at)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(&route, RELAY_B, Outcome::Unreachable, &policy.unit, at)
+            .unwrap();
+    }
+
+    let missing_commit = every([1u8; 32], commit_ts, commit_ts + 1, 1).pop().unwrap();
+    let trigger_id = missing_commit.id.as_bytes().to_vec();
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![missing_commit])
+        .build();
+    let relay_b = ModelRelay::new(RELAY_B, caps(500, false))
+        .unreachable()
+        .build();
+    let mut owned = epoch_route(&route, &[RELAY, RELAY_B], 0x0a);
+    owned.local_epoch = Some(1);
+    let inner = TestHost::new(&account, &clock, vec![owned], &[&relay_a, &relay_b]);
+    // Standing live tail predates `visit_floor`: live-tail ceiling is
+    // `visit_floor - 101 < visit_floor`, which produces an empty range if
+    // checked under `OwedBound::Live` instead of `OwedBound::Repair`.
+    inner.tails.stand(&route, RELAY, visit_floor - 100);
+    let admitted_order: AdmittedOrder = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(EpochAdvancingHost {
+        inner,
+        target_group: target_group.clone(),
+        trigger_event_id: trigger_id.clone(),
+        new_epoch: 2,
+        admitted_order: admitted_order.clone(),
+    });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(end, CatchUpEnd::CaughtUp),
+        "older standing live tail must not suppress continued-visit refresh under repair bound"
+    );
+    assert!(
+        admitted_order
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ts, id)| *ts == commit_ts && id == &trigger_id),
+        "late-arriving commit inside standing live tail must be fetched and admitted"
+    );
+}
+
+/// Regression for #5128 item 6: an ingest error whose event remains staged
+/// must advance the per-group failure count once (first retry delay), not
+/// twice across batch settlement and the targeted catch-up failure branch.
+#[tokio::test(start_paused = true)]
+async fn catch_up_group_retained_ingest_failure_advances_group_hold_once() {
+    struct FailingIngestHost {
+        inner: Arc<TestHost>,
+    }
+
+    #[async_trait]
+    impl RunnerHost for FailingIngestHost {
+        async fn turn<T, F>(&self, turn: F) -> Option<T>
+        where
+            F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            self.inner.turn(turn).await
+        }
+
+        async fn scoped_turn<T, F>(
+            &self,
+            routes: BTreeSet<TransportReconciliationRoute>,
+            turn: F,
+        ) -> Option<T>
+        where
+            F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            self.inner.scoped_turn(routes, turn).await
+        }
+
+        async fn debt_turn<T, F>(
+            &self,
+            paused: Option<tokio::sync::watch::Receiver<bool>>,
+            turn: F,
+        ) -> Option<StorageResult<T>>
+        where
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
+            T: Send + 'static,
+        {
+            self.inner.debt_turn(paused, turn).await
+        }
+
+        async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+        where
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
+            T: Send + 'static,
+        {
+            self.inner.begin_turn(turn).await
+        }
+
+        async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
+            self.inner.relay_caps(relay).await
+        }
+
+        fn sweep_relay(
+            &self,
+            relay: &str,
+            caps: Option<RelayCaps>,
+            request_timeout: Duration,
+        ) -> Option<Box<dyn SweepRelay>> {
+            self.inner.sweep_relay(relay, caps, request_timeout)
+        }
+
+        fn compare_relay(
+            &self,
+            relay: &str,
+            caps: RelayCaps,
+            request_timeout: Duration,
+        ) -> Option<Box<dyn CompareRelay>> {
+            self.inner.compare_relay(relay, caps, request_timeout)
+        }
+
+        async fn deliveries(&self, relay: &str, event: Event) -> Option<Vec<TransportDelivery>> {
+            self.inner.deliveries(relay, event).await
+        }
+
+        async fn admit_staged(
+            &self,
+            deliveries: Vec<TransportDelivery>,
+        ) -> Option<Vec<Result<Admitted, &'static str>>> {
+            Some(vec![Err("target_ingest_failed"); deliveries.len()])
+        }
+
+        fn now_seconds(&self) -> u64 {
+            self.inner.now_seconds()
+        }
+
+        fn surveyed(&self, catching_up: Arc<BTreeSet<TransportReconciliationRoute>>) {
+            self.inner.surveyed(catching_up);
+        }
+    }
+
+    let (account, clock, now) = timed_account();
+    let target_group = vec![0x0au8];
+    let target_route = group(0x0a);
+    let policy = test_policy();
+    account.goal(&target_route, now - 300);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(&target_group),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let event = every([0x0a; 32], now - 20, now - 19, 1).pop().unwrap();
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![event])
+        .build();
+    let mut owned_target = epoch_route(&target_route, &[RELAY], 0x0a);
+    owned_target.local_epoch = Some(1);
+    let inner = TestHost::new(&account, &clock, vec![owned_target.clone()], &[&relay]);
+    let host = Arc::new(FailingIngestHost { inner });
+    let (mut owner, _) = RecoveryRunner::new(
+        Arc::clone(&host),
+        policy,
+        crate::runtime::account_worker::recovery_credits::private_recovery_credit_pool_for_test(),
+    );
+
+    let end = owner
+        .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
+        .await;
+    assert!(matches!(end, CatchUpEnd::StillBehind));
+
+    let Ok(drained) = owner.admit(None).await else {
+        panic!("background admit must run");
+    };
+    assert!(drained.stalled.holds(&owned_target));
+    let expected_first_due = now + policy.local_failure_backoff_seconds(1);
+    assert_eq!(
+        drained.due,
+        Some(expected_first_due),
+        "single failed retained ingest must use first-failure backoff (1x), not double-counted (2x)"
+    );
+}

@@ -706,15 +706,30 @@ where
     /// Warm the event limits a size check of `recipients`' Welcomes, and of
     /// the commit to `group_id` that adds them, reads (mdk#3499). Awaited
     /// before the command, so the check inside it waits on nothing. A failed
-    /// lookup leaves its limit unknown, which admits the event.
+    /// lookup leaves its limit unknown, which admits the event. When an active
+    /// yield signal fires (caller deadline, cancellation, shutdown, or waiting
+    /// foreground work), optional warmup yields immediately rather than holding
+    /// the worker past the caller's bound (mdk#5128).
     pub(super) async fn warm_size_check_limits(
         &self,
         group_id: Option<&GroupId>,
         recipients: &[MemberId],
     ) {
         let endpoints = size_check_endpoints(&self.routing, group_id, recipients);
-        if !endpoints.is_empty() {
+        if endpoints.is_empty() {
+            return;
+        }
+        let Some(yield_signal) = self.relay_wait_yield() else {
             self.adapter.warm_event_limits(&endpoints).await;
+            return;
+        };
+        if yield_signal.clone().now_or_never().is_some() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = yield_signal => {}
+            () = self.adapter.warm_event_limits(&endpoints) => {}
         }
     }
 
@@ -1062,9 +1077,6 @@ where
         // before the targeted lookup so this same scheduled pass can resume
         // those exact frozen bytes instead of waiting for another wake.
         let _ = self.session.ensure_group_hydrated(group_id)?;
-        // A queued invite this pass drains is checked for size.
-        let invitees = self.session.queued_invitees(group_id)?;
-        self.warm_size_check_limits(Some(group_id), &invitees).await;
         // Retry the group's already-frozen transport events before producing
         // any newer convergence work. This preserves send order and ensures a
         // scheduled outbound wake actually drives the exact retained bytes.
@@ -1081,9 +1093,16 @@ where
             || self
                 .queued_ratchet_tree_upload_retry_delay_ms(group_id)?
                 .is_some();
-        // Required publication barriers must not prevent inbound convergence
-        // from settling, even while the corresponding relay is unavailable.
-        let effects = if queued_intents_blocked {
+        if !queued_intents_blocked && !self.relay_wait_yield_requested() {
+            // A queued invite this pass drains is checked for size; optional
+            // limit warmup yields if the pass's yield signal fires (mdk#5128).
+            let invitees = self.session.queued_invitees(group_id)?;
+            self.warm_size_check_limits(Some(group_id), &invitees).await;
+        }
+        // Required publication barriers — or a yield requested before draining
+        // new outbound work — must not prevent inbound convergence from
+        // settling, even while a relay or optional limit lookup is stalled.
+        let effects = if queued_intents_blocked || self.relay_wait_yield_requested() {
             self.session.advance_convergence_inputs(group_id).await?
         } else {
             self.session.advance_convergence(group_id).await?

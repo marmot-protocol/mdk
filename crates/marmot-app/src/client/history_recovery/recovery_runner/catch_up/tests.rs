@@ -839,3 +839,468 @@ async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untou
     runtime.shutdown().await;
     relay.shutdown();
 }
+
+/// Regression for #5128 item 3: targeted `catch_up_group` must leave an
+/// unrelated group's expired retained prior route untouched (neither pruned in
+/// memory nor retired on disk) so unrelated route retirement stays on the
+/// ordinary account path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
+    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let acc = crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        &relay_url,
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    )
+    .with_unvouched_relay_replies_for_test();
+
+    let mut client = app.client(&acc.label).await.unwrap();
+    client.publish_key_package().await.unwrap();
+    let target_group = client
+        .create_group("target", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("target group");
+    let unrelated_group = client
+        .create_group("unrelated", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("unrelated group");
+
+    // Advance `unrelated_group` past the prior-route retention window so a
+    // `last_epoch = 0` retained route is expired for `refresh_group_routes`.
+    let policy = marmot_session::CanonicalizationPolicy::default();
+    let retained_depth = policy
+        .convergence
+        .max_rewind_commits
+        .max(policy.app_message_past_epoch_limit);
+    for step in 0..=retained_depth {
+        client
+            .update_group_profile(&unrelated_group, Some(&format!("unrelated-{step}")), None)
+            .await
+            .unwrap();
+    }
+    // Run one sync so the in-place recovery runner is seated before we attach
+    // the expired prior route to `unrelated_group`.
+    client.sync().await.unwrap();
+
+    let expired_route = crate::AppPriorNostrRoute {
+        nostr_group_id_hex: hex::encode([0x42u8; 32]),
+        relays: vec![relay_url.clone()],
+        last_epoch: 0,
+        replaced_at: Some(unix_now_seconds().saturating_sub(60)),
+    };
+    {
+        let unrelated = client
+            .state
+            .groups
+            .get_mut(&unrelated_group)
+            .expect("unrelated group in state");
+        let epoch = client
+            .runtime
+            .group_record(&unrelated_group)
+            .unwrap()
+            .epoch
+            .0;
+        unrelated.prior_nostr_routes = vec![expired_route.clone()];
+        assert!(
+            unrelated.has_expired_prior_nostr_routes(epoch),
+            "test setup must produce an expired prior route on unrelated_group"
+        );
+    }
+    app.save_state(&client.state).unwrap();
+
+    // Arm an epoch gap in backoff on `target_group` so `catch_up_group` runs
+    // its pre-runner refresh and runner pass.
+    let now = unix_now_seconds();
+    let storage = app.account_storage(&acc.label).unwrap().app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(target_group.as_slice()),
+            stalled_epoch: 10,
+        }])
+        .unwrap();
+    let target_gap = storage
+        .recovery_epoch_gap(target_group.as_slice())
+        .unwrap()
+        .unwrap();
+    let target_route = client
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(target_group.as_slice()))
+        .expect("target route")
+        .route;
+    storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            target_gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &target_route,
+                since_seconds: now.saturating_sub(600),
+                relays: std::slice::from_ref(&relay_url),
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    storage
+        .finish_recovery_epoch_gap_retry(target_gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+
+    let outcome = client
+        .catch_up_group(&target_group, Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, GroupCatchUpOutcome::StillBehind);
+
+    assert_eq!(
+        client
+            .state
+            .groups
+            .get(&unrelated_group)
+            .expect("unrelated group in memory")
+            .prior_nostr_routes,
+        vec![expired_route.clone()],
+        "targeted catch_up_group must not prune an unrelated group's expired prior route in memory"
+    );
+    assert_eq!(
+        app.load_state(&acc.label)
+            .unwrap()
+            .groups
+            .get(&unrelated_group)
+            .expect("unrelated group on disk")
+            .prior_nostr_routes,
+        vec![expired_route],
+        "targeted catch_up_group must not retire an unrelated group's expired prior route on disk"
+    );
+
+    drop(client);
+    relay.shutdown();
+}
+
+/// Regression for #5128 item 2: a stalled optional NIP-11 relay size-limit
+/// lookup during `catch_up_group` convergence settlement must yield when the
+/// foreground call cancels (caller drop) or times out so the account worker
+/// immediately serves subsequent commands while the slow HTTP lookup is still
+/// stalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_stalled_size_limit_warmup_releases_worker_after_return() {
+    #[derive(Clone, Copy)]
+    enum StopMode {
+        CallerDrop,
+        DeadlineTimeout,
+    }
+
+    async fn run_case(mode: StopMode) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Non-root path keeps this relay's NIP-11 cache strictly in-memory so
+        // the reopened `MarmotApp` always starts with an uncached NIP-11 entry.
+        let stalled_relay = format!(
+            "ws://127.0.0.1:{}/stalled-warmup",
+            listener.local_addr().unwrap().port()
+        );
+        let hold_http = Arc::new(AtomicBool::new(false));
+        let http_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let http_reached = Arc::new(tokio::sync::Notify::new());
+        let (http_release_tx, http_release_rx) = tokio::sync::watch::channel(false);
+        let hold_http_server = Arc::clone(&hold_http);
+        let http_requests_server = Arc::clone(&http_requests);
+        let http_reached_server = Arc::clone(&http_reached);
+        tokio::spawn(async move {
+            const DOCUMENT: &str = r#"{"limitation":{"max_message_length":2097152}}"#;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hold = Arc::clone(&hold_http_server);
+                let requests = Arc::clone(&http_requests_server);
+                let reached = Arc::clone(&http_reached_server);
+                let mut released = http_release_rx.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    if !head_str.contains("application/nostr+json") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    if hold.load(Ordering::SeqCst) {
+                        reached.notify_waiters();
+                        if released.wait_for(|done| *done).await.is_err() {
+                            return;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/nostr+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{DOCUMENT}",
+                        DOCUMENT.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let relay = crate::tests::limited_relay::app_relay_builder().build();
+        relay.run().await.unwrap();
+        let relay_url = relay.url().await.to_string();
+
+        let dir = tempfile::tempdir().unwrap();
+        let carol_dir = tempfile::tempdir().unwrap();
+        let home = crate::AccountHome::open(dir.path());
+        let alice_acc = home.create_account("alice").unwrap();
+        let bob_acc = home.create_account("bob").unwrap();
+        let carol_acc = crate::AccountHome::open(carol_dir.path())
+            .create_account("carol")
+            .unwrap();
+
+        let clock = crate::test_support::ManualSessionClock::from_system_now();
+        let build_app = || {
+            let config = MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_dev_settlement_quiescence_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS);
+            MarmotApp::with_relay_and_config(dir.path(), &relay_url, config)
+                .with_unvouched_relay_replies_for_test()
+                .with_session_clock_for_test(clock.clone())
+        };
+        let setup_app = build_app();
+        let carol_app = MarmotApp::with_relay_and_config(
+            carol_dir.path(),
+            &relay_url,
+            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+
+        let mut carol_lists = nostr_directory::AccountRelayListStatus::empty();
+        carol_lists.inbox.created_at = unix_now_seconds() + 60;
+        carol_lists.inbox.relays = vec![relay_url.clone()];
+        carol_lists.refresh();
+        setup_app
+            .directory()
+            .remember_directory_relay_lists(&carol_acc.account_id_hex, &carol_lists)
+            .unwrap();
+
+        let mut alice = setup_app.client(&alice_acc.label).await.unwrap();
+        alice.publish_key_package().await.unwrap();
+        let mut bob = setup_app.client(&bob_acc.label).await.unwrap();
+        bob.publish_key_package().await.unwrap();
+        let mut carol = carol_app.client(&carol_acc.label).await.unwrap();
+        carol.publish_key_package().await.unwrap();
+        drop(carol);
+        drop(carol_app);
+
+        let group_id = alice
+            .create_group("stalled-warmup", &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("group created");
+        let joined = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let _ = bob.sync().await;
+                if bob.runtime.group_record(&group_id).is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(joined.is_ok(), "Bob joins the group");
+        bob.accept_group_invite(&group_id).unwrap();
+
+        bob.runtime
+            .send(cgka_traits::engine::SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .await
+            .unwrap();
+        let saw_commit = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let _ = alice.sync().await;
+                if alice
+                    .runtime
+                    .prepare_convergence_cutoff_delay_ms(&group_id)
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(saw_commit.is_ok(), "Alice enters collecting window");
+
+        alice
+            .invite_members(&group_id, &[carol_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("Carol invite queued during collecting window");
+        assert!(
+            alice
+                .runtime
+                .has_queued_outbound_intents(&group_id)
+                .unwrap()
+        );
+
+        let group_route = alice
+            .recovery_runner_routes()
+            .into_iter()
+            .find(|route| route.group_id.as_deref() == Some(group_id.as_slice()))
+            .expect("Alice group route")
+            .route;
+        let alice_epoch = alice.runtime.group_record(&group_id).unwrap().epoch.0;
+        drop(alice);
+        drop(bob);
+        drop(setup_app);
+
+        let app = build_app();
+        let now = unix_now_seconds();
+        let mut stalled_carol_lists = nostr_directory::AccountRelayListStatus::empty();
+        stalled_carol_lists.inbox.created_at = now + 120;
+        stalled_carol_lists.inbox.relays = vec![stalled_relay.clone()];
+        stalled_carol_lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&carol_acc.account_id_hex, &stalled_carol_lists)
+            .unwrap();
+        let storage = app.account_storage(&alice_acc.label).unwrap().app_storage();
+        storage
+            .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(group_id.as_slice()),
+                stalled_epoch: alice_epoch + 10,
+            }])
+            .unwrap();
+        let gap = storage
+            .recovery_epoch_gap(group_id.as_slice())
+            .unwrap()
+            .unwrap();
+        storage
+            .begin_recovery_epoch_gap_retry_scoped(
+                gap.ticket,
+                &[RecoveryEpochGapScope {
+                    route: &group_route,
+                    since_seconds: now.saturating_sub(600),
+                    relays: std::slice::from_ref(&relay_url),
+                }],
+                now.saturating_sub(10),
+            )
+            .unwrap();
+        storage
+            .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+            .unwrap();
+        storage
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route: &group_route,
+                    relay: &relay_url,
+                    since_seconds: now.saturating_sub(3_600),
+                    until_seconds: now + 60,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                now,
+            )
+            .unwrap();
+
+        struct HoldScheduledConvergenceGuard(String);
+        impl Drop for HoldScheduledConvergenceGuard {
+            fn drop(&mut self) {
+                crate::runtime::account_worker::HELD_SCHEDULED_CONVERGENCE_ACCOUNTS
+                    .lock()
+                    .unwrap()
+                    .remove(&self.0);
+            }
+        }
+        crate::runtime::account_worker::HELD_SCHEDULED_CONVERGENCE_ACCOUNTS
+            .lock()
+            .unwrap()
+            .insert(alice_acc.account_id_hex.clone());
+        let _hold_scheduled = HoldScheduledConvergenceGuard(alice_acc.account_id_hex.clone());
+
+        hold_http.store(true, Ordering::SeqCst);
+        let runtime = app.runtime();
+        runtime.start().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&runtime, &alice_acc.label)
+            .await
+            .unwrap();
+        runtime.pause_maintenance(&alice_acc.label).await.unwrap();
+        clock.advance_ms(65_000);
+
+        let reached = http_reached.notified();
+        tokio::pin!(reached);
+        reached.as_mut().enable();
+
+        match mode {
+            StopMode::CallerDrop => {
+                let call = runtime.catch_up_group(
+                    &alice_acc.label,
+                    &group_id,
+                    Some(Duration::from_secs(30)),
+                );
+                tokio::pin!(call);
+                tokio::select! {
+                    res = &mut call => panic!("catch_up_group unexpectedly finished before NIP-11 stalled: {res:?}"),
+                    () = reached => {}
+                }
+                // Drop `call` here to simulate caller cancellation well before its 30 s budget.
+            }
+            StopMode::DeadlineTimeout => {
+                let runtime_for_call = runtime.clone();
+                let label = alice_acc.label.clone();
+                let gid = group_id.clone();
+                let mut call = tokio::spawn(async move {
+                    runtime_for_call
+                        .catch_up_group(&label, &gid, Some(Duration::from_secs(3)))
+                        .await
+                });
+                tokio::select! {
+                    res = &mut call => panic!("timed-out catch_up_group finished before NIP-11 stalled: {res:?}"),
+                    res = tokio::time::timeout(Duration::from_secs(10), reached) => {
+                        res.expect("catch_up_group settlement reaches stalled NIP-11 warmup");
+                    }
+                }
+                let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+                    .await
+                    .expect("catch_up_group returns at its deadline")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(outcome, GroupCatchUpOutcome::TimedOut);
+            }
+        }
+
+        // While the optional NIP-11 HTTP lookup is STILL stalled (not released),
+        // the account worker must immediately serve subsequent commands.
+        let round_trip = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::worker_fences::worker_round_trip(&runtime, &alice_acc.label),
+        )
+        .await;
+        assert!(
+            round_trip.is_ok(),
+            "account worker must stay available immediately after catch_up_group returns despite stalled NIP-11 warmup (http_requests={})",
+            http_requests.load(Ordering::SeqCst),
+        );
+        round_trip.unwrap().unwrap();
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+
+        let _ = http_release_tx.send(true);
+        runtime.shutdown().await;
+        relay.shutdown();
+    }
+
+    run_case(StopMode::CallerDrop).await;
+    run_case(StopMode::DeadlineTimeout).await;
+}

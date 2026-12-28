@@ -1709,6 +1709,24 @@ impl AppClient {
         Ok(changed)
     }
 
+    /// Reconcile routes strictly for `group_id` and record a pending
+    /// subscription refresh if its installed route changed, leaving unrelated
+    /// groups' retained routes untouched for the ordinary account path
+    /// (mdk#5128).
+    pub(crate) fn refresh_sync_route_for_group_recording_pending_refresh(
+        &mut self,
+        group_id: &cgka_traits::GroupId,
+    ) -> Result<bool, AppError> {
+        let refresh = self.refresh_group_route(group_id)?;
+        if refresh.state_pruned {
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
+        if refresh.routing_changed {
+            self.pending_runtime_group_subscription_refresh = true;
+        }
+        Ok(refresh.routing_changed)
+    }
+
     /// Retry an ordinary group-subscription rebuild that was deliberately
     /// moved behind live-ingest visibility. A successful rebuild disarms the
     /// intent; an error leaves it armed so the worker's bounded backoff can
@@ -5262,7 +5280,7 @@ impl AppClient {
             self.finish_scheduled_convergence_effects(group_id, &effects)
                 .await?
         } else {
-            self.observe_scheduled_convergence_effects(group_id, &effects)
+            self.observe_scheduled_convergence_effects_inner(group_id, &effects, true)
                 .await?;
             self.take_pending_applied_sync_summary()
         };
@@ -5299,6 +5317,16 @@ impl AppClient {
         &mut self,
         group_id: &cgka_traits::GroupId,
         effects: &marmot_session::AccountDeviceEffects,
+    ) -> Result<(), AppError> {
+        self.observe_scheduled_convergence_effects_inner(group_id, effects, false)
+            .await
+    }
+
+    async fn observe_scheduled_convergence_effects_inner(
+        &mut self,
+        group_id: &cgka_traits::GroupId,
+        effects: &marmot_session::AccountDeviceEffects,
+        scoped_to_group: bool,
     ) -> Result<(), AppError> {
         for published in &effects.published_app_messages {
             self.pending_resumed_message_notifications
@@ -5350,7 +5378,12 @@ impl AppClient {
                     &mut released_deliveries,
                     &mut deferred_prunes,
                 )?;
-                let routes_changed = match this.refresh_group_routes() {
+                let route_refresh = if scoped_to_group {
+                    this.refresh_group_route(group_id)
+                } else {
+                    this.refresh_group_routes()
+                };
+                let routes_changed = match route_refresh {
                     Ok(refresh) => refresh.routing_changed,
                     Err(error) => {
                         route_refresh_failed = true;
@@ -5401,7 +5434,12 @@ impl AppClient {
             // Completed deltas stay in the client through route, notification and
             // invitation awaits; only the returning caller transfers their owner.
             let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
-            let routes_changed = match self.refresh_group_routes() {
+            let route_refresh = if scoped_to_group {
+                self.refresh_group_route(group_id)
+            } else {
+                self.refresh_group_routes()
+            };
+            let routes_changed = match route_refresh {
                 Ok(refresh) => refresh.routing_changed,
                 Err(error) => {
                     self.pending_runtime_group_subscription_refresh = true;

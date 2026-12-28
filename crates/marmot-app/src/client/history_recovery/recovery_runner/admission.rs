@@ -2381,12 +2381,17 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let stalled = settled.had_kept_back || settled.failure.is_some();
             if let Some(kind) = settled.failure {
                 // Scope the backoff hold strictly to `group_id` without
-                // tripping account-wide `self.admission.paused_until`.
-                self.admission.hold(
-                    GroupKey::Group(group_id.to_vec()),
-                    settled.now,
-                    &self.policy,
-                );
+                // tripping account-wide `self.admission.paused_until`. If
+                // `settle_admitted_batch` already held the group for a kept-back
+                // row in this batch, avoid advancing its failure count twice
+                // (mdk#5128).
+                if !settled.had_kept_back {
+                    self.admission.hold(
+                        GroupKey::Group(group_id.to_vec()),
+                        settled.now,
+                        &self.policy,
+                    );
+                }
                 tracing::warn!(
                     target: TARGET,
                     method = "catch_up_admission_ingest",

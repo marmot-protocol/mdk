@@ -700,7 +700,7 @@ where
 
     /// The signal by which the owner of the current pass asks it to yield to
     /// a waiting send, if the pass has one.
-    fn relay_wait_yield(&self) -> Option<RelayWaitYield> {
+    pub(super) fn relay_wait_yield(&self) -> Option<RelayWaitYield> {
         self.publication_progress
             .lock()
             .unwrap_or_else(|error| error.into_inner())

@@ -8659,19 +8659,23 @@ impl AppClient {
         budget: Option<Duration>,
     ) -> Result<crate::GroupCatchUpOutcome, AppError> {
         let deadline = tokio::time::Instant::now() + crate::clamp_group_catch_up_budget(budget);
-        self.catch_up_group_until_cancellable(group_id, deadline, None, &|| false, None)
-            .await
+        self.catch_up_group_until_cancellable(
+            group_id,
+            deadline,
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn catch_up_group_until_cancellable(
         &mut self,
         group_id: &GroupId,
         deadline: tokio::time::Instant,
-        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        cancel: tokio_util::sync::CancellationToken,
         spawned: Option<&mut history_recovery::recovery_runner::host::SpawnedRunner>,
     ) -> Result<crate::GroupCatchUpOutcome, AppError> {
-        self.catch_up_group_through_runner(group_id, deadline, shutdown, cancelled, spawned)
+        self.catch_up_group_through_runner(group_id, deadline, cancel, spawned)
             .await
     }
 
@@ -9562,6 +9566,75 @@ impl AppClient {
             }
         }
         Ok(())
+    }
+
+    /// Reconcile a single group's current and still-live prior transport
+    /// subscriptions without pruning or touching unrelated groups' retained
+    /// routes (mdk#5128).
+    pub(crate) fn refresh_group_route(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<GroupRouteRefresh, AppError> {
+        let mut refresh = GroupRouteRefresh::default();
+        let prune_epoch = self
+            .state
+            .groups
+            .get(group_id)
+            .filter(|group| !group.prior_nostr_routes.is_empty())
+            .and_then(|group| {
+                let facts = self.group_facts.read(&self.runtime, group_id).ok()?;
+                (!facts.ended
+                    && group.has_expired_prior_nostr_routes(facts.epoch)
+                    && !self
+                        .runtime
+                        .has_pending_convergence_inputs(group_id)
+                        .unwrap_or(true))
+                .then_some(facts.epoch)
+            });
+        if let Some(epoch) = prune_epoch
+            && let Some(group) = self.state.groups.get_mut(group_id)
+            && group.prune_prior_nostr_routes(epoch)
+        {
+            self.pending_group_projection_updates
+                .insert(group.group_id_hex.clone());
+            refresh.state_pruned = true;
+        }
+        if let Some(group) = self.state.groups.get(group_id) {
+            let terminal = match self.group_facts.read(&self.runtime, group_id) {
+                Ok(facts) => facts.ended,
+                Err(error)
+                    if matches!(
+                        error.as_engine_error(),
+                        Some(EngineError::GroupNotHydrated(_))
+                    ) =>
+                {
+                    return Ok(refresh);
+                }
+                Err(_) => false,
+            };
+            if terminal {
+                if self.routing.replace_group_routes(group_id, Vec::new()) {
+                    refresh.routing_changed = true;
+                }
+                return Ok(refresh);
+            }
+            match group.transport_subscriptions(group_id) {
+                Ok(subscriptions) => {
+                    if self.routing.replace_group_routes(group_id, subscriptions) {
+                        refresh.routing_changed = true;
+                    }
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        target: "marmot_app::client",
+                        method = "refresh_group_route",
+                        error_kind = "invalid_persisted_group_route",
+                        "skipping malformed persisted group route",
+                    );
+                }
+            }
+        }
+        Ok(refresh)
     }
 
     /// Reconcile every group's current and still-live prior transport

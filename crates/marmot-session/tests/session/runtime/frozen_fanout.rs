@@ -4266,3 +4266,170 @@ async fn maintenance_effects_preserve_outbound_fanout_outcomes() {
     assert!(maint_effects.fanout[0].mls_confirmed);
     assert_eq!(maint_effects.fanout[0].accepted_targets, 1);
 }
+
+/// Regression for #5128 item 2: optional relay size-limit warmup inside
+/// `advance_convergence_with_publication_progress_and_yield` must yield
+/// promptly when the caller's yield signal fires instead of holding the worker
+/// until the stalled lookup finishes, while still settling inbound convergence
+/// inputs locally.
+#[tokio::test]
+async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking() {
+    struct StalledWarmupAdapter {
+        inner: RecordingAdapter,
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl TransportAdapter for StalledWarmupAdapter {
+        async fn activate_account(
+            &self,
+            activation: TransportAccountActivation,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.activate_account(activation).await
+        }
+
+        async fn sync_account_groups(
+            &self,
+            sync: TransportGroupSync,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.sync_account_groups(sync).await
+        }
+
+        async fn deactivate_account(
+            &self,
+            account_id: &MemberId,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.deactivate_account(account_id).await
+        }
+
+        async fn publish(
+            &self,
+            request: TransportPublishRequest,
+        ) -> Result<TransportPublishReport, TransportAdapterError> {
+            self.inner.publish(request).await
+        }
+
+        async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError> {
+            self.inner.receive().await
+        }
+
+        async fn read_back(
+            &self,
+            account_id: &MemberId,
+            message: &TransportMessage,
+            endpoints: &[TransportEndpoint],
+        ) -> Vec<TransportReadBack> {
+            self.inner.read_back(account_id, message, endpoints).await
+        }
+
+        async fn commit_size_refusals(
+            &self,
+            message: &TransportMessage,
+            target: &TransportPublishTarget,
+        ) -> Vec<TransportEndpointFailure> {
+            self.inner.commit_size_refusals(message, target).await
+        }
+
+        fn event_len(&self, message: &TransportMessage) -> Option<usize> {
+            self.inner.event_len(message)
+        }
+
+        async fn warm_event_limits(&self, _endpoints: &[TransportEndpoint]) {
+            let released = self.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.reached.notify_waiters();
+            released.await;
+        }
+
+        fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
+            self.inner.event_size_limits()
+        }
+    }
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("stalled warmup yield key");
+    let conv_clock = manual_convergence_clock();
+    let mut alice = session_with_convergence_clock(
+        dir.path().join("alice.sqlite"),
+        &key,
+        b"warmup-alice",
+        Arc::clone(&conv_clock),
+    );
+    let mut bob = session(dir.path().join("bob.sqlite"), &key, b"warmup-bob");
+    let mut carol = session(dir.path().join("carol.sqlite"), &key, b"warmup-carol");
+
+    let group = joined_fanout_group(&mut alice, &mut bob, "stalled warmup").await;
+    let epoch_before = alice.group_record(&group).unwrap().epoch;
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+
+    // Buffer Bob's SelfUpdate so Alice opens a convergence window, then queue
+    // Carol's invite during that collecting window.
+    buffer_peer_update(&mut alice, &mut bob, &group).await;
+    let queued = alice
+        .send(SendIntent::Invite {
+            group_id: group.clone(),
+            key_packages: vec![carol_kp],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(!queued.queued.is_empty(), "Carol invite must be queued");
+    // Advance past the quiescence window so inbound convergence is ready.
+    conv_clock.advance_ms(60_000);
+
+    let relay = TransportEndpoint("wss://warmup-group.example".into());
+    let carol_inbox = TransportEndpoint("wss://warmup-carol-inbox.example".into());
+    let routing = one_ack_routing(&group, vec![relay])
+        .with_inbox_route(carol.self_id(), vec![carol_inbox]);
+
+    let recording = RecordingAdapter::default();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let adapter = StalledWarmupAdapter {
+        inner: recording,
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+    };
+    let wall = Arc::new(TestWallClock::new(300_000));
+    let mut runtime = fanout_runtime(alice, adapter, routing, wall);
+
+    let (yield_tx, yield_rx) = tokio::sync::oneshot::channel();
+    let reached_fut = reached.notified();
+    tokio::pin!(reached_fut);
+    reached_fut.as_mut().enable();
+
+    {
+        let advance = runtime.advance_convergence_with_publication_progress_and_yield(
+            &group,
+            Arc::new(|_, _| {}),
+            async move {
+                let _ = yield_rx.await;
+            },
+        );
+        tokio::pin!(advance);
+
+        tokio::select! {
+            res = &mut advance => panic!("advance_convergence unexpectedly finished before warmup stalled: {res:?}"),
+            () = reached_fut => {}
+        }
+
+        // Signal yield while `warm_event_limits` is still stalled: `advance`
+        // must yield promptly without waiting for `release`, settle Bob's
+        // inbound commit locally, and leave Carol's queued invite intact.
+        yield_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), advance)
+            .await
+            .expect("advance_convergence must yield promptly when warm_event_limits stalls")
+            .unwrap();
+    }
+    assert!(
+        runtime.has_queued_outbound_intents(&group).unwrap(),
+        "queued invite must remain queued when warmup yielded before drain"
+    );
+    assert!(
+        runtime.group_record(&group).unwrap().epoch > epoch_before,
+        "yielding optional warmup must still settle inbound convergence inputs locally"
+    );
+}

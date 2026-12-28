@@ -934,7 +934,7 @@ fn handle_group_command<'a>(
         GroupCommand::CatchUpGroup {
             group_id,
             deadline,
-            respond,
+            mut respond,
         } => crate::client::boxed(move || async move {
             if respond.is_closed() || shared.lifecycle().is_stopping() {
                 return true;
@@ -945,25 +945,42 @@ fn handle_group_command<'a>(
             }
             let _unit = unit.enter(WorkerUnit::CatchUp);
             let published = publish_before_unit(client);
-            let cancelled = || respond.is_closed() || shared.lifecycle().is_stopping();
-            let shutdown = shared.lifecycle().subscribe_shutdown();
-            let result = crate::client::boxed(|| {
-                defer_commands_until(
-                    published,
-                    client.catch_up_group_until_cancellable(
-                        &group_id,
-                        deadline,
-                        Some(shutdown),
-                        &cancelled,
-                        recovery_runner,
-                    ),
-                    commands,
-                    pending,
-                    None,
-                    sign_in_held,
-                )
-            })
-            .await;
+            let cancel_token = tokio_util::sync::CancellationToken::new();
+            let mut shutdown = shared.lifecycle().subscribe_shutdown();
+            let result = {
+                let cancel_on_stop = cancel_token.clone();
+                let work = crate::client::boxed(|| {
+                    defer_commands_until(
+                        published,
+                        client.catch_up_group_until_cancellable(
+                            &group_id,
+                            deadline,
+                            cancel_token.clone(),
+                            recovery_runner,
+                        ),
+                        commands,
+                        pending,
+                        None,
+                        sign_in_held,
+                    )
+                });
+                tokio::pin!(work);
+                let cancelled = async {
+                    tokio::select! {
+                        () = respond.closed() => {}
+                        _ = shutdown.wait_for(|stopping| *stopping) => {}
+                    }
+                };
+                tokio::pin!(cancelled);
+                tokio::select! {
+                    biased;
+                    result = &mut work => result,
+                    () = &mut cancelled => {
+                        cancel_on_stop.cancel();
+                        work.await
+                    }
+                }
+            };
             let summary = client.take_pending_applied_sync_summary();
             publish.summary_with_audit(client, &summary, shared, "catch_up_group");
             super::schedule_pending_convergence_groups(scheduled_convergence, client);
