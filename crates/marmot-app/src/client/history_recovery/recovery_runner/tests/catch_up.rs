@@ -92,6 +92,7 @@ impl RunnerHost for EpochAdvancingHost {
     async fn admit_staged(
         &self,
         deliveries: Vec<TransportDelivery>,
+        scope_group: Option<cgka_traits::GroupId>,
     ) -> Option<Vec<Result<Admitted, &'static str>>> {
         let mut saw_trigger = false;
         {
@@ -104,7 +105,7 @@ impl RunnerHost for EpochAdvancingHost {
                 }
             }
         }
-        let result = self.inner.admit_staged(deliveries).await;
+        let result = self.inner.admit_staged(deliveries, scope_group).await;
         if saw_trigger {
             let mut routes = self.inner.routes.lock().unwrap();
             for route in routes.iter_mut() {
@@ -1243,6 +1244,7 @@ async fn catch_up_group_admission_ingest_failure_holds_only_target_group_without
         async fn admit_staged(
             &self,
             deliveries: Vec<TransportDelivery>,
+            _scope_group: Option<cgka_traits::GroupId>,
         ) -> Option<Vec<Result<Admitted, &'static str>>> {
             Some(vec![Err("target_ingest_failed"); deliveries.len()])
         }
@@ -1730,6 +1732,7 @@ async fn catch_up_group_retained_ingest_failure_advances_group_hold_once() {
         async fn admit_staged(
             &self,
             deliveries: Vec<TransportDelivery>,
+            _scope_group: Option<cgka_traits::GroupId>,
         ) -> Option<Vec<Result<Admitted, &'static str>>> {
             Some(vec![Err("target_ingest_failed"); deliveries.len()])
         }

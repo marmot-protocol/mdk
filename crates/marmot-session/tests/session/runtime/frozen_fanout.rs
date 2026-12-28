@@ -4276,6 +4276,7 @@ async fn maintenance_effects_preserve_outbound_fanout_outcomes() {
 async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking() {
     struct StalledWarmupAdapter {
         inner: RecordingAdapter,
+        stalled: Arc<AtomicBool>,
         reached: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
     }
@@ -4336,11 +4337,16 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
         }
 
         async fn warm_event_limits(&self, _endpoints: &[TransportEndpoint]) {
+            if !self.stalled.load(Ordering::SeqCst) {
+                return;
+            }
             let released = self.release.notified();
             tokio::pin!(released);
             released.as_mut().enable();
             self.reached.notify_waiters();
-            released.await;
+            if self.stalled.load(Ordering::SeqCst) {
+                released.await;
+            }
         }
 
         fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
@@ -4385,10 +4391,12 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
         .with_inbox_route(carol.self_id(), vec![carol_inbox]);
 
     let recording = RecordingAdapter::default();
+    let stalled = Arc::new(AtomicBool::new(true));
     let reached = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let adapter = StalledWarmupAdapter {
         inner: recording,
+        stalled: Arc::clone(&stalled),
         reached: Arc::clone(&reached),
         release: Arc::clone(&release),
     };
@@ -4431,5 +4439,15 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
     assert!(
         runtime.group_record(&group).unwrap().epoch > epoch_before,
         "yielding optional warmup must still settle inbound convergence inputs locally"
+    );
+
+    // Once the stall clears, a subsequent quiet pass drains the deferred
+    // queued invite cleanly.
+    stalled.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    runtime.advance_convergence(&group).await.unwrap();
+    assert!(
+        !runtime.has_queued_outbound_intents(&group).unwrap(),
+        "queued invite must drain on the next quiet convergence pass"
     );
 }

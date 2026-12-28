@@ -2972,7 +2972,7 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
         "expected [plain, plain, welcome, plain] deliveries"
     );
     let before = checkpoints();
-    let admit_task = tokio::spawn(async move { host.admit_staged(mixed_deliveries).await });
+    let admit_task = tokio::spawn(async move { host.admit_staged(mixed_deliveries, None).await });
     turns.recv().await.unwrap().serve(&mut client).await;
     let outcomes = admit_task
         .await

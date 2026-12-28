@@ -840,35 +840,59 @@ async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untou
     relay.shutdown();
 }
 
-/// Regression for #5128 item 3: targeted `catch_up_group` must leave an
-/// unrelated group's expired retained prior route untouched (neither pruned in
-/// memory nor retired on disk) so unrelated route retirement stays on the
-/// ordinary account path.
+/// Regression for #5128 item 3: targeted `catch_up_group` (pre-runner refresh,
+/// staged event admission/flush, and scoped convergence effect observation on
+/// both success and publish failure) must leave an unrelated group's expired
+/// retained prior route untouched in memory and on disk so unrelated route
+/// retirement stays on the ordinary account path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
-    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    let hide_live = HideLiveGroupEvents::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hide_live.clone())
+        .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
 
-    let dir = tempfile::tempdir().unwrap();
-    let acc = crate::AccountHome::open(dir.path())
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = crate::AccountHome::open(alice_dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        &relay_url,
-        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
-    )
-    .with_unvouched_relay_replies_for_test();
+    let bob_acc = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
 
-    let mut client = app.client(&acc.label).await.unwrap();
+    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), &relay_url, config.clone())
+        .with_unvouched_relay_replies_for_test();
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_url, config)
+        .with_unvouched_relay_replies_for_test();
+
+    let mut bob = bob_app.client(&bob_acc.label).await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    let mut client = alice_app.client(&alice_acc.label).await.unwrap();
     client.publish_key_package().await.unwrap();
+
     let target_group = client
-        .create_group("target", &[])
+        .create_group_with_options(
+            "target",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![
+                    alice_acc.account_id_hex.clone(),
+                    bob_acc.account_id_hex.clone(),
+                ],
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
         .operation
         .expect("target group");
+    bob.sync().await.unwrap();
+    assert_eq!(bob.runtime.group_record(&target_group).unwrap().epoch.0, 1);
+
     let unrelated_group = client
         .create_group("unrelated", &[])
         .await
@@ -889,9 +913,26 @@ async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
             .await
             .unwrap();
     }
-    // Run one sync so the in-place recovery runner is seated before we attach
-    // the expired prior route to `unrelated_group`.
+
+    // Drop Alice's live connection and hide live group events while Bob
+    // publishes a real commit on `target_group`, so only `catch_up_group`'s
+    // historical sweep + admission fetches and applies it.
+    drop(client);
+    hide_live.hide_live.store(true, Ordering::SeqCst);
+    bob.update_group_profile(&target_group, Some("bob-commit"), None)
+        .await
+        .unwrap();
+    assert_eq!(bob.runtime.group_record(&target_group).unwrap().epoch.0, 2);
+
+    // Reopen Alice and run one sync so the in-place recovery runner is seated
+    // (still at epoch 1) before we attach the expired prior route to
+    // `unrelated_group`.
+    let mut client = alice_app.client(&alice_acc.label).await.unwrap();
     client.sync().await.unwrap();
+    assert_eq!(
+        client.runtime.group_record(&target_group).unwrap().epoch.0,
+        1
+    );
 
     let expired_route = crate::AppPriorNostrRoute {
         nostr_group_id_hex: hex::encode([0x42u8; 32]),
@@ -917,16 +958,20 @@ async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
             "test setup must produce an expired prior route on unrelated_group"
         );
     }
-    app.save_state(&client.state).unwrap();
+    alice_app.save_state(&client.state).unwrap();
 
     // Arm an epoch gap in backoff on `target_group` so `catch_up_group` runs
-    // its pre-runner refresh and runner pass.
+    // its pre-runner refresh, fetches Bob's commit, admits it through
+    // `admit_staged`, and settles convergence to `CaughtUp`.
     let now = unix_now_seconds();
-    let storage = app.account_storage(&acc.label).unwrap().app_storage();
+    let storage = alice_app
+        .account_storage(&alice_acc.label)
+        .unwrap()
+        .app_storage();
     storage
         .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
             group_id_hex: hex::encode(target_group.as_slice()),
-            stalled_epoch: 10,
+            stalled_epoch: 1,
         }])
         .unwrap();
     let target_gap = storage
@@ -954,34 +999,88 @@ async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
         .finish_recovery_epoch_gap_retry(target_gap.ticket, 1, now.saturating_sub(10), 3_600, false)
         .unwrap();
 
+    let assert_unrelated_route_preserved = |client: &crate::AppClient, stage: &str| {
+        assert_eq!(
+            client
+                .state
+                .groups
+                .get(&unrelated_group)
+                .expect("unrelated group in memory")
+                .prior_nostr_routes,
+            vec![expired_route.clone()],
+            "{stage} must not prune an unrelated group's expired prior route in memory"
+        );
+        assert_eq!(
+            alice_app
+                .load_state(&alice_acc.label)
+                .unwrap()
+                .groups
+                .get(&unrelated_group)
+                .expect("unrelated group on disk")
+                .prior_nostr_routes,
+            vec![expired_route.clone()],
+            "{stage} must not retire an unrelated group's expired prior route on disk"
+        );
+    };
+
+    // 1. Full catch-up admitting Bob's commit and reaching `CaughtUp`.
     let outcome = client
         .catch_up_group(&target_group, Some(Duration::from_secs(5)))
         .await
         .unwrap();
-    assert_eq!(outcome, GroupCatchUpOutcome::StillBehind);
-
+    assert_eq!(outcome, GroupCatchUpOutcome::CaughtUp);
     assert_eq!(
+        client.runtime.group_record(&target_group).unwrap().epoch.0,
+        2,
+        "catch_up_group must admit Bob's commit and advance target_group to epoch 2"
+    );
+    assert_unrelated_route_preserved(&client, "catch_up_group admission and settlement");
+
+    // 2. Scoped convergence observation success path.
+    let empty_effects = marmot_session::AccountDeviceEffects::default();
+    client
+        .observe_scheduled_convergence_effects_inner(&target_group, &empty_effects, true)
+        .await
+        .unwrap();
+    assert_unrelated_route_preserved(&client, "scoped convergence observation");
+
+    // 3. Scoped convergence observation publish-failure path (`flush_send_applied_effects_for_scope`).
+    let mut failed_effects = marmot_session::AccountDeviceEffects::default();
+    failed_effects
+        .failures
+        .push(marmot_session::PublishFailure {
+            message_id: cgka_traits::MessageId::new([0x77u8; 32].to_vec()),
+            reason: "terminal relay refusal".to_owned(),
+            oversized: None,
+            no_usable_relay: false,
+        });
+    let err = client
+        .observe_scheduled_convergence_effects_inner(&target_group, &failed_effects, true)
+        .await;
+    assert!(
+        err.is_err(),
+        "publish failure effects must return Err from observe_scheduled_convergence_effects_inner"
+    );
+    assert_unrelated_route_preserved(&client, "scoped convergence publish-failure flush");
+
+    // 4. Positive control: the ordinary account-wide `refresh_group_routes`
+    //    does prune the expired prior route, proving the fixture exercises
+    //    real route retirement.
+    let account_refresh = client.refresh_group_routes().unwrap();
+    assert!(account_refresh.state_pruned);
+    assert!(
         client
             .state
             .groups
             .get(&unrelated_group)
             .expect("unrelated group in memory")
-            .prior_nostr_routes,
-        vec![expired_route.clone()],
-        "targeted catch_up_group must not prune an unrelated group's expired prior route in memory"
-    );
-    assert_eq!(
-        app.load_state(&acc.label)
-            .unwrap()
-            .groups
-            .get(&unrelated_group)
-            .expect("unrelated group on disk")
-            .prior_nostr_routes,
-        vec![expired_route],
-        "targeted catch_up_group must not retire an unrelated group's expired prior route on disk"
+            .prior_nostr_routes
+            .is_empty(),
+        "ordinary account-wide refresh_group_routes should prune the expired prior route"
     );
 
     drop(client);
+    drop(bob);
     relay.shutdown();
 }
 

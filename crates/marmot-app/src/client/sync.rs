@@ -2376,10 +2376,29 @@ impl AppClient {
 
     /// Finish retained projection and routes without enqueuing the batch twice.
     async fn flush_send_applied_effects(&mut self) -> Result<(), AppError> {
+        self.flush_send_applied_effects_for_scope(None).await
+    }
+
+    async fn flush_send_applied_effects_for_scope(
+        &mut self,
+        scope_group: Option<&GroupId>,
+    ) -> Result<(), AppError> {
         let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
-        let routes_changed = self.refresh_group_routes()?.routing_changed;
+        let routes_changed = self
+            .refresh_group_routes_for_scope(scope_group)?
+            .routing_changed;
         if routes_dirty || routes_changed {
-            self.sync_runtime_groups().await?;
+            if let Some(target) = scope_group {
+                if routes_dirty {
+                    // Replaying retained projections may have touched another
+                    // group's route; keep the account-wide refresh armed while
+                    // syncing `target` now.
+                    self.pending_runtime_group_subscription_refresh = true;
+                }
+                self.sync_runtime_group_for_send(Some(target)).await?;
+            } else {
+                self.sync_runtime_groups().await?;
+            }
         }
         self.retire_completed_message_notification_ownership()
     }
@@ -3399,6 +3418,7 @@ impl AppClient {
                 true,
                 InventoryWrite::Immediate,
                 DeliveryFlush::Immediate,
+                None,
             )
             .await;
         self.settle_spilled_delivery_with(Some(&delivery));
@@ -3488,6 +3508,7 @@ impl AppClient {
                 false,
                 InventoryWrite::Immediate,
                 DeliveryFlush::Immediate,
+                None,
             )
             .await;
         self.settle_spilled_delivery_with(Some(&delivery));
@@ -3511,6 +3532,7 @@ impl AppClient {
             delivery,
             inventory_write,
             DeliveryFlush::Immediate,
+            None,
         )
         .await
         .map(|(summary, settled, record, _)| (summary, settled, record))
@@ -3521,11 +3543,15 @@ impl AppClient {
     /// (mdk#3941). Returns `(summary, settled, inventory_record, flushed)` on
     /// success, or `(error, persist_failed)` on failure where `persist_failed`
     /// indicates `save_state`/`refresh_group_routes` already ran and failed.
+    /// When `scope_group` is `Some`, route reconciliation stays scoped to that
+    /// group so targeted catch-up does not retire unrelated groups' retained
+    /// routes (mdk#5128).
     pub(crate) async fn admit_recovered_delivery_with_flush(
         &mut self,
         delivery: &cgka_traits::TransportDelivery,
         inventory_write: InventoryWrite,
         flush: DeliveryFlush,
+        scope_group: Option<&GroupId>,
     ) -> Result<
         (
             SyncSummary,
@@ -3560,13 +3586,20 @@ impl AppClient {
                 flushed,
             ));
         }
-        self.ingest_received_delivery_once(delivery, false, false, inventory_write, flush)
-            .await
-            .map_err(|(summary, _, routes_dirty, error, stage)| {
-                self.pending_applied_sync_summary.merge(*summary);
-                self.pending_runtime_group_subscription_refresh |= routes_dirty;
-                (error, matches!(stage, SyncFailureStage::StatePersist))
-            })
+        self.ingest_received_delivery_once(
+            delivery,
+            false,
+            false,
+            inventory_write,
+            flush,
+            scope_group,
+        )
+        .await
+        .map_err(|(summary, _, routes_dirty, error, stage)| {
+            self.pending_applied_sync_summary.merge(*summary);
+            self.pending_runtime_group_subscription_refresh |= routes_dirty;
+            (error, matches!(stage, SyncFailureStage::StatePersist))
+        })
     }
 
     /// Whether deferred recovered deliveries still have unsaved seen-event,
@@ -3581,12 +3614,15 @@ impl AppClient {
 
     /// Flush deferred `refresh_group_routes` and `save_state` work accumulated
     /// by [`DeliveryFlush::Deferred`] deliveries in one staged admission batch.
-    pub(crate) fn flush_recovered_delivery_batch(&mut self) -> Result<(), AppError> {
+    pub(crate) fn flush_recovered_delivery_batch(
+        &mut self,
+        scope_group: Option<&GroupId>,
+    ) -> Result<(), AppError> {
         let had_group_updates = !self.pending_group_projection_updates.is_empty();
         if had_group_updates {
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
         }
-        let refresh = self.refresh_group_routes()?;
+        let refresh = self.refresh_group_routes_for_scope(scope_group)?;
         if !had_group_updates || refresh.state_pruned {
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
         }
@@ -3616,6 +3652,7 @@ impl AppClient {
         skip_already_held: bool,
         inventory_write: InventoryWrite,
         flush: DeliveryFlush,
+        scope_group: Option<&GroupId>,
     ) -> Result<
         (
             SyncSummary,
@@ -3711,7 +3748,9 @@ impl AppClient {
                 self.save_live_projection(promote)
                     .map_err(&mut persist_failure)?;
             }
-            let refresh = self.refresh_group_routes().map_err(&mut persist_failure)?;
+            let refresh = self
+                .refresh_group_routes_for_scope(scope_group)
+                .map_err(&mut persist_failure)?;
             // The routes-dirty save above already persisted this delivery's app
             // projection; save again only when that first save did not run, or
             // when route retirement just mutated persisted group state. The
@@ -5322,7 +5361,7 @@ impl AppClient {
             .await
     }
 
-    async fn observe_scheduled_convergence_effects_inner(
+    pub(super) async fn observe_scheduled_convergence_effects_inner(
         &mut self,
         group_id: &cgka_traits::GroupId,
         effects: &marmot_session::AccountDeviceEffects,
@@ -5347,11 +5386,12 @@ impl AppClient {
         } else {
             self.retain_effect_projection(effects, "", self.wall_now_seconds(), false);
         }
+        let scoped_group = scoped_to_group.then_some(group_id);
         if let Err(error) = publish_failed {
             // The primary publish error must not skip committed route/state
             // checkpoints or consume their one-shot scheduling edge.
             if self
-                .flush_send_applied_effects()
+                .flush_send_applied_effects_for_scope(scoped_group)
                 .await
                 .and_then(|()| self.save_state_with_pending_local_group_deletion_frontier_clears())
                 .is_err()
@@ -5378,11 +5418,7 @@ impl AppClient {
                     &mut released_deliveries,
                     &mut deferred_prunes,
                 )?;
-                let route_refresh = if scoped_to_group {
-                    this.refresh_group_route(group_id)
-                } else {
-                    this.refresh_group_routes()
-                };
+                let route_refresh = this.refresh_group_routes_for_scope(scoped_group);
                 let routes_changed = match route_refresh {
                     Ok(refresh) => refresh.routing_changed,
                     Err(error) => {
@@ -5395,17 +5431,24 @@ impl AppClient {
                 if !needs_sync {
                     this.save_state_with_pending_local_group_deletion_frontier_clears()?;
                 }
-                Ok(needs_sync)
+                Ok((needs_sync, routes_dirty))
             });
             match tx_result {
-                Ok(needs_sync) => {
+                Ok((needs_sync, routes_dirty)) => {
                     for id in released_deliveries {
                         self.adapter.release_account_delivery(&id);
                     }
                     self.queue_retention_prune_groups(deferred_prunes);
                     self.drain_ready_settled_scrub_groups();
                     if needs_sync {
-                        self.sync_runtime_groups().await?;
+                        if let Some(target) = scoped_group {
+                            if routes_dirty {
+                                self.pending_runtime_group_subscription_refresh = true;
+                            }
+                            self.sync_runtime_group_for_send(Some(target)).await?;
+                        } else {
+                            self.sync_runtime_groups().await?;
+                        }
                         self.prune_plaintext_retention_for_group(group_id)?;
                         self.save_state_with_pending_local_group_deletion_frontier_clears()?;
                     } else {
@@ -5434,11 +5477,7 @@ impl AppClient {
             // Completed deltas stay in the client through route, notification and
             // invitation awaits; only the returning caller transfers their owner.
             let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
-            let route_refresh = if scoped_to_group {
-                self.refresh_group_route(group_id)
-            } else {
-                self.refresh_group_routes()
-            };
+            let route_refresh = self.refresh_group_routes_for_scope(scoped_group);
             let routes_changed = match route_refresh {
                 Ok(refresh) => refresh.routing_changed,
                 Err(error) => {
@@ -5447,7 +5486,14 @@ impl AppClient {
                 }
             };
             if routes_dirty || routes_changed {
-                self.sync_runtime_groups().await?;
+                if let Some(target) = scoped_group {
+                    if routes_dirty {
+                        self.pending_runtime_group_subscription_refresh = true;
+                    }
+                    self.sync_runtime_group_for_send(Some(target)).await?;
+                } else {
+                    self.sync_runtime_groups().await?;
+                }
             }
             self.prune_plaintext_retention_for_group(group_id)?;
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;

@@ -1025,8 +1025,12 @@ where
         .await
     }
 
-    /// As above, and yield relay waits as [`Self::yield_relay_waits_to`] does
-    /// when the owner has foreground work.
+    /// As above, and yield dispensable relay work as [`Self::yield_relay_waits_to`]
+    /// does when the owner cancels or has foreground work. Once `yield_requested`
+    /// resolves, optional secondary retries, push-token gossip waits, and relay
+    /// size-limit lookups yield, and draining new queued outbound intents defers
+    /// to a later quiet pass while inbound convergence still settles via
+    /// `advance_convergence_inputs`.
     pub async fn advance_convergence_with_publication_progress_and_yield(
         &mut self,
         group_id: &GroupId,
@@ -1037,11 +1041,15 @@ where
         self.advance_convergence(group_id).await
     }
 
-    /// Yield only dispensable relay waits, until the returned guard drops, once
-    /// `yield_requested` resolves, which it does when a send waits for this
-    /// runtime's owner. The signal is latched for this pass. Dispensable are the
-    /// waits of secondary retries, and those of a message that gives way
-    /// ([`OutboundFanout::gives_way`]), also below its quorum. Other below-quorum
+    /// Yield dispensable relay work, until the returned guard drops, once
+    /// `yield_requested` resolves (for example when a foreground send waits for
+    /// this runtime's owner, or a bounded catch-up pass cancels or times out).
+    /// The signal is latched for this pass. Dispensable are the waits of
+    /// secondary retries, those of a message that gives way
+    /// ([`OutboundFanout::gives_way`]) also below its quorum, optional relay
+    /// size-limit warmup lookups, and starting new queued outbound drains during
+    /// `advance_convergence` (inbound convergence still settles and queued
+    /// intents remain re-armed for the next quiet pass). Other below-quorum
     /// publications and pending MLS confirmation remain mandatory; cancelled
     /// attempts retain exact bytes and conservative exposure evidence through the
     /// ordinary durable retry path.
