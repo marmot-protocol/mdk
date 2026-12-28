@@ -731,7 +731,10 @@ async fn runtime_catch_up_group_two_relays_settles_healthy_commit_when_second_re
 /// pending recovery obligation untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untouched() {
-    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    let hide_live = HideLiveGroupEvents::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hide_live.clone())
+        .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
 
@@ -837,5 +840,750 @@ async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untou
     );
 
     runtime.shutdown().await;
+    relay.shutdown();
+}
+
+/// Regression for #5128 item 3: targeted `catch_up_group` (pre-runner refresh,
+/// staged event admission/flush, and scoped convergence effect observation on
+/// both success and publish failure) must leave an unrelated group's expired
+/// retained prior route untouched in memory and on disk so unrelated route
+/// retirement stays on the ordinary account path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_up_group_leaves_unrelated_group_expired_prior_route_untouched() {
+    let hide_live = HideLiveGroupEvents::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hide_live.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = crate::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+
+    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), &relay_url, config.clone())
+        .with_unvouched_relay_replies_for_test();
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_url, config)
+        .with_unvouched_relay_replies_for_test();
+
+    let mut bob = bob_app.client(&bob_acc.label).await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    let mut client = alice_app.client(&alice_acc.label).await.unwrap();
+    client.publish_key_package().await.unwrap();
+
+    let target_group = client
+        .create_group_with_options(
+            "target",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![
+                    alice_acc.account_id_hex.clone(),
+                    bob_acc.account_id_hex.clone(),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("target group");
+    bob.sync().await.unwrap();
+    assert_eq!(bob.runtime.group_record(&target_group).unwrap().epoch.0, 1);
+
+    let unrelated_group = client
+        .create_group("unrelated", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("unrelated group");
+
+    // Advance `unrelated_group` past the prior-route retention window so a
+    // `last_epoch = 0` retained route is expired for `refresh_group_routes`.
+    let policy = marmot_session::CanonicalizationPolicy::default();
+    let retained_depth = policy
+        .convergence
+        .max_rewind_commits
+        .max(policy.app_message_past_epoch_limit);
+    for step in 0..=retained_depth {
+        client
+            .update_group_profile(&unrelated_group, Some(&format!("unrelated-{step}")), None)
+            .await
+            .unwrap();
+    }
+
+    // Drop Alice's live connection and hide live group events while Bob
+    // publishes a real commit on `target_group`, so only `catch_up_group`'s
+    // historical sweep + admission fetches and applies it.
+    drop(client);
+    hide_live.hide_live.store(true, Ordering::SeqCst);
+    bob.update_group_profile(&target_group, Some("bob-commit"), None)
+        .await
+        .unwrap();
+    assert_eq!(bob.runtime.group_record(&target_group).unwrap().epoch.0, 2);
+
+    // Reopen Alice and run one sync so the in-place recovery runner is seated
+    // (still at epoch 1) before we attach the expired prior route to
+    // `unrelated_group`.
+    let mut client = alice_app.client(&alice_acc.label).await.unwrap();
+    client.sync().await.unwrap();
+    assert_eq!(
+        client.runtime.group_record(&target_group).unwrap().epoch.0,
+        1
+    );
+
+    let expired_route = crate::AppPriorNostrRoute {
+        nostr_group_id_hex: hex::encode([0x42u8; 32]),
+        relays: vec![relay_url.clone()],
+        last_epoch: 0,
+        replaced_at: Some(unix_now_seconds().saturating_sub(60)),
+    };
+    {
+        let unrelated = client
+            .state
+            .groups
+            .get_mut(&unrelated_group)
+            .expect("unrelated group in state");
+        let epoch = client
+            .runtime
+            .group_record(&unrelated_group)
+            .unwrap()
+            .epoch
+            .0;
+        unrelated.prior_nostr_routes = vec![expired_route.clone()];
+        assert!(
+            unrelated.has_expired_prior_nostr_routes(epoch),
+            "test setup must produce an expired prior route on unrelated_group"
+        );
+    }
+    alice_app.save_state(&client.state).unwrap();
+
+    // Arm an epoch gap in backoff on `target_group` so `catch_up_group` runs
+    // its pre-runner refresh, fetches Bob's commit, admits it through
+    // `admit_staged`, and settles convergence to `CaughtUp`.
+    let now = unix_now_seconds();
+    let storage = alice_app
+        .account_storage(&alice_acc.label)
+        .unwrap()
+        .app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(target_group.as_slice()),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let target_gap = storage
+        .recovery_epoch_gap(target_group.as_slice())
+        .unwrap()
+        .unwrap();
+    let target_route = client
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(target_group.as_slice()))
+        .expect("target route")
+        .route;
+    storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            target_gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &target_route,
+                since_seconds: now.saturating_sub(600),
+                relays: std::slice::from_ref(&relay_url),
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    storage
+        .finish_recovery_epoch_gap_retry(target_gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+
+    let assert_unrelated_route_preserved = |client: &crate::AppClient, stage: &str| {
+        assert_eq!(
+            client
+                .state
+                .groups
+                .get(&unrelated_group)
+                .expect("unrelated group in memory")
+                .prior_nostr_routes,
+            vec![expired_route.clone()],
+            "{stage} must not prune an unrelated group's expired prior route in memory"
+        );
+        assert_eq!(
+            alice_app
+                .load_state(&alice_acc.label)
+                .unwrap()
+                .groups
+                .get(&unrelated_group)
+                .expect("unrelated group on disk")
+                .prior_nostr_routes,
+            vec![expired_route.clone()],
+            "{stage} must not retire an unrelated group's expired prior route on disk"
+        );
+    };
+
+    // 1. Full catch-up admitting Bob's commit and reaching `CaughtUp`.
+    let outcome = client
+        .catch_up_group(&target_group, Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, GroupCatchUpOutcome::CaughtUp);
+    assert_eq!(
+        client.runtime.group_record(&target_group).unwrap().epoch.0,
+        2,
+        "catch_up_group must admit Bob's commit and advance target_group to epoch 2"
+    );
+    assert_unrelated_route_preserved(&client, "catch_up_group admission and settlement");
+
+    // 2. Scoped convergence observation success path.
+    let empty_effects = marmot_session::AccountDeviceEffects::default();
+    client
+        .observe_scheduled_convergence_effects_inner(&target_group, &empty_effects, true, None)
+        .await
+        .unwrap();
+    assert_unrelated_route_preserved(&client, "scoped convergence observation");
+
+    // 3. Scoped convergence observation publish-failure path (`flush_send_applied_effects_for_scope`).
+    let mut failed_effects = marmot_session::AccountDeviceEffects::default();
+    failed_effects
+        .failures
+        .push(marmot_session::PublishFailure {
+            message_id: cgka_traits::MessageId::new([0x77u8; 32].to_vec()),
+            reason: "terminal relay refusal".to_owned(),
+            oversized: None,
+            no_usable_relay: false,
+        });
+    let err = client
+        .observe_scheduled_convergence_effects_inner(&target_group, &failed_effects, true, None)
+        .await;
+    assert!(
+        matches!(
+            err,
+            Err(AppError::Publish(ref message)) if message.contains("terminal relay refusal")
+        ),
+        "publish failure effects must return the injected AppError::Publish, got {err:?}"
+    );
+    assert_unrelated_route_preserved(&client, "scoped convergence publish-failure flush");
+
+    // 4. Positive control: the ordinary account-wide `refresh_group_routes`
+    //    does prune the expired prior route, proving the fixture exercises
+    //    real route retirement.
+    let account_refresh = client.refresh_group_routes().unwrap();
+    assert!(account_refresh.state_pruned);
+    assert!(
+        client
+            .state
+            .groups
+            .get(&unrelated_group)
+            .expect("unrelated group in memory")
+            .prior_nostr_routes
+            .is_empty(),
+        "ordinary account-wide refresh_group_routes should prune the expired prior route"
+    );
+
+    drop(client);
+    drop(bob);
+    relay.shutdown();
+}
+
+/// Regression for #5128 item 2: a stalled optional NIP-11 relay size-limit
+/// lookup during `catch_up_group` convergence settlement must yield when the
+/// foreground call cancels (caller drop) or times out so the account worker
+/// immediately serves subsequent commands while the slow HTTP lookup is still
+/// stalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_stalled_size_limit_warmup_releases_worker_after_return() {
+    #[derive(Clone, Copy)]
+    enum StopMode {
+        CallerDrop,
+        DeadlineTimeout,
+    }
+
+    async fn run_case(mode: StopMode) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Non-root path keeps this relay's NIP-11 cache strictly in-memory so
+        // the reopened `MarmotApp` always starts with an uncached NIP-11 entry.
+        let stalled_relay = format!(
+            "ws://127.0.0.1:{}/stalled-warmup",
+            listener.local_addr().unwrap().port()
+        );
+        let hold_http = Arc::new(AtomicBool::new(false));
+        let http_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let http_reached = Arc::new(tokio::sync::Notify::new());
+        let (http_release_tx, http_release_rx) = tokio::sync::watch::channel(false);
+        let hold_http_server = Arc::clone(&hold_http);
+        let http_requests_server = Arc::clone(&http_requests);
+        let http_reached_server = Arc::clone(&http_reached);
+        tokio::spawn(async move {
+            const DOCUMENT: &str = r#"{"limitation":{"max_message_length":2097152}}"#;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hold = Arc::clone(&hold_http_server);
+                let requests = Arc::clone(&http_requests_server);
+                let reached = Arc::clone(&http_reached_server);
+                let mut released = http_release_rx.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    if !head_str.contains("application/nostr+json") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    if hold.load(Ordering::SeqCst) {
+                        reached.notify_waiters();
+                        if released.wait_for(|done| *done).await.is_err() {
+                            return;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/nostr+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{DOCUMENT}",
+                        DOCUMENT.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let relay = crate::tests::limited_relay::app_relay_builder().build();
+        relay.run().await.unwrap();
+        let relay_url = relay.url().await.to_string();
+
+        let dir = tempfile::tempdir().unwrap();
+        let carol_dir = tempfile::tempdir().unwrap();
+        let home = crate::AccountHome::open(dir.path());
+        let alice_acc = home.create_account("alice").unwrap();
+        let bob_acc = home.create_account("bob").unwrap();
+        let carol_acc = crate::AccountHome::open(carol_dir.path())
+            .create_account("carol")
+            .unwrap();
+
+        let clock = crate::test_support::ManualSessionClock::from_system_now();
+        let build_app = || {
+            let config = MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_dev_settlement_quiescence_ms(marmot_session::V1_SETTLEMENT_QUIESCENCE_MS);
+            MarmotApp::with_relay_and_config(dir.path(), &relay_url, config)
+                .with_unvouched_relay_replies_for_test()
+                .with_session_clock_for_test(clock.clone())
+        };
+        let setup_app = build_app();
+        let carol_app = MarmotApp::with_relay_and_config(
+            carol_dir.path(),
+            &relay_url,
+            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+
+        let mut carol_lists = nostr_directory::AccountRelayListStatus::empty();
+        carol_lists.inbox.created_at = unix_now_seconds() + 60;
+        carol_lists.inbox.relays = vec![relay_url.clone()];
+        carol_lists.refresh();
+        setup_app
+            .directory()
+            .remember_directory_relay_lists(&carol_acc.account_id_hex, &carol_lists)
+            .unwrap();
+
+        let mut alice = setup_app.client(&alice_acc.label).await.unwrap();
+        alice.publish_key_package().await.unwrap();
+        let mut bob = setup_app.client(&bob_acc.label).await.unwrap();
+        bob.publish_key_package().await.unwrap();
+        let mut carol = carol_app.client(&carol_acc.label).await.unwrap();
+        carol.publish_key_package().await.unwrap();
+        drop(carol);
+        drop(carol_app);
+
+        let group_id = alice
+            .create_group("stalled-warmup", &[bob_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("group created");
+        let joined = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let _ = bob.sync().await;
+                if bob.runtime.group_record(&group_id).is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(joined.is_ok(), "Bob joins the group");
+        bob.accept_group_invite(&group_id).unwrap();
+
+        bob.runtime
+            .send(cgka_traits::engine::SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .await
+            .unwrap();
+        let saw_commit = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let _ = alice.sync().await;
+                if alice
+                    .runtime
+                    .prepare_convergence_cutoff_delay_ms(&group_id)
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(saw_commit.is_ok(), "Alice enters collecting window");
+
+        alice
+            .invite_members(&group_id, &[carol_acc.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("Carol invite queued during collecting window");
+        assert!(
+            alice
+                .runtime
+                .has_queued_outbound_intents(&group_id)
+                .unwrap()
+        );
+
+        let group_route = alice
+            .recovery_runner_routes()
+            .into_iter()
+            .find(|route| route.group_id.as_deref() == Some(group_id.as_slice()))
+            .expect("Alice group route")
+            .route;
+        let alice_epoch = alice.runtime.group_record(&group_id).unwrap().epoch.0;
+        drop(alice);
+        drop(bob);
+        drop(setup_app);
+
+        let app = build_app();
+        let now = unix_now_seconds();
+        let mut stalled_carol_lists = nostr_directory::AccountRelayListStatus::empty();
+        stalled_carol_lists.inbox.created_at = now + 120;
+        stalled_carol_lists.inbox.relays = vec![stalled_relay.clone()];
+        stalled_carol_lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&carol_acc.account_id_hex, &stalled_carol_lists)
+            .unwrap();
+        let storage = app.account_storage(&alice_acc.label).unwrap().app_storage();
+        storage
+            .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(group_id.as_slice()),
+                stalled_epoch: alice_epoch + 10,
+            }])
+            .unwrap();
+        let gap = storage
+            .recovery_epoch_gap(group_id.as_slice())
+            .unwrap()
+            .unwrap();
+        storage
+            .begin_recovery_epoch_gap_retry_scoped(
+                gap.ticket,
+                &[RecoveryEpochGapScope {
+                    route: &group_route,
+                    since_seconds: now.saturating_sub(600),
+                    relays: std::slice::from_ref(&relay_url),
+                }],
+                now.saturating_sub(10),
+            )
+            .unwrap();
+        storage
+            .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+            .unwrap();
+        storage
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route: &group_route,
+                    relay: &relay_url,
+                    since_seconds: now.saturating_sub(3_600),
+                    until_seconds: now + 60,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                now,
+            )
+            .unwrap();
+
+        struct HoldScheduledConvergenceGuard(String);
+        impl Drop for HoldScheduledConvergenceGuard {
+            fn drop(&mut self) {
+                crate::runtime::account_worker::HELD_SCHEDULED_CONVERGENCE_ACCOUNTS
+                    .lock()
+                    .unwrap()
+                    .remove(&self.0);
+            }
+        }
+        crate::runtime::account_worker::HELD_SCHEDULED_CONVERGENCE_ACCOUNTS
+            .lock()
+            .unwrap()
+            .insert(alice_acc.account_id_hex.clone());
+        let _hold_scheduled = HoldScheduledConvergenceGuard(alice_acc.account_id_hex.clone());
+
+        hold_http.store(true, Ordering::SeqCst);
+        let runtime = app.runtime();
+        runtime.start().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&runtime, &alice_acc.label)
+            .await
+            .unwrap();
+        runtime.pause_maintenance(&alice_acc.label).await.unwrap();
+        clock.advance_ms(65_000);
+
+        let reached = http_reached.notified();
+        tokio::pin!(reached);
+        reached.as_mut().enable();
+
+        match mode {
+            StopMode::CallerDrop => {
+                let call = runtime.catch_up_group(
+                    &alice_acc.label,
+                    &group_id,
+                    Some(Duration::from_secs(30)),
+                );
+                tokio::pin!(call);
+                tokio::select! {
+                    res = &mut call => panic!("catch_up_group unexpectedly finished before NIP-11 stalled: {res:?}"),
+                    () = reached => {}
+                }
+                // Drop `call` here to simulate caller cancellation well before its 30 s budget.
+            }
+            StopMode::DeadlineTimeout => {
+                let runtime_for_call = runtime.clone();
+                let label = alice_acc.label.clone();
+                let gid = group_id.clone();
+                let mut call = tokio::spawn(async move {
+                    runtime_for_call
+                        .catch_up_group(&label, &gid, Some(Duration::from_secs(3)))
+                        .await
+                });
+                tokio::select! {
+                    res = &mut call => panic!("timed-out catch_up_group finished before NIP-11 stalled: {res:?}"),
+                    res = tokio::time::timeout(Duration::from_secs(10), reached) => {
+                        res.expect("catch_up_group settlement reaches stalled NIP-11 warmup");
+                    }
+                }
+                let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+                    .await
+                    .expect("catch_up_group returns at its deadline")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(outcome, GroupCatchUpOutcome::TimedOut);
+            }
+        }
+
+        // While the optional NIP-11 HTTP lookup is STILL stalled (not released),
+        // the account worker must immediately serve subsequent commands.
+        let round_trip = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::worker_fences::worker_round_trip(&runtime, &alice_acc.label),
+        )
+        .await;
+        assert!(
+            round_trip.is_ok(),
+            "account worker must stay available immediately after catch_up_group returns despite stalled NIP-11 warmup (http_requests={})",
+            http_requests.load(Ordering::SeqCst),
+        );
+        round_trip.unwrap().unwrap();
+        assert_eq!(http_requests.load(Ordering::SeqCst), 1);
+
+        let _ = http_release_tx.send(true);
+        runtime.shutdown().await;
+        // Reopen Alice's client after shutdown and verify Carol's invite stayed
+        // queued rather than draining during the cancelled/timed-out catch-up.
+        let verify_client = build_app().client(&alice_acc.label).await.unwrap();
+        assert!(
+            verify_client
+                .runtime
+                .has_queued_outbound_intents(&group_id)
+                .unwrap(),
+            "cancelled/timed-out catch_up_group must defer queued invite drain"
+        );
+        drop(verify_client);
+        relay.shutdown();
+    }
+
+    run_case(StopMode::CallerDrop).await;
+    run_case(StopMode::DeadlineTimeout).await;
+}
+
+/// Regression for PR #5153 follow-up: when `bound.stop` cancels while a `Ready`
+/// convergence pass is running and the yielded pass produces `!progressed`
+/// (e.g. a due `SelfRemove` auto-commit skipped by `advance_convergence_inputs`
+/// after cancelling while parked on the Welcome-selection fence), both
+/// `settle_group_convergence_within` and `settle_ready_group_convergence_only`
+/// must return `GroupCatchUpOutcome::Cancelled` rather than `StillBehind` or
+/// `TimedOut` so `wn-cli --accept-stale` cannot treat shutdown as stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_group_convergence_within_returns_cancelled_when_unprogressed_pass_yields_on_stop() {
+    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+
+    let clock = crate::test_support::ManualSessionClock::from_system_now();
+    let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = MarmotApp::with_relay_and_config(dir.path(), &relay_url, config)
+        .with_unvouched_relay_replies_for_test()
+        .with_session_clock_for_test(clock.clone());
+
+    let mut alice = app.client(&alice_acc.label).await.unwrap();
+    alice.publish_key_package().await.unwrap();
+    let mut bob = app.client(&bob_acc.label).await.unwrap();
+    bob.publish_key_package().await.unwrap();
+
+    let group_id = alice
+        .create_group("cancel-unprogressed", &[bob_acc.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob.sync().await;
+            if bob.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the group");
+    bob.accept_group_invite(&group_id).unwrap();
+
+    // Bob leaves the group, scheduling Alice's `SelfRemove` auto-commit.
+    bob.leave_group(&group_id).await.unwrap();
+    let saw_self_remove = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = alice.sync().await;
+            if alice
+                .runtime
+                .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        saw_self_remove.is_ok(),
+        "Alice schedules Bob's SelfRemove auto-commit"
+    );
+    let delay = alice
+        .runtime
+        .scheduled_self_remove_auto_commit_delay_ms(&group_id)
+        .unwrap()
+        .expect("SelfRemove delay");
+    clock.advance_ms(delay + 1_000);
+
+    // Arm an epoch gap ahead of Alice's epoch so `caught_up == false`.
+    let alice_epoch = alice.runtime.group_record(&group_id).unwrap().epoch.0;
+    let now = unix_now_seconds();
+    let storage = app.account_storage(&alice_acc.label).unwrap().app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: alice_epoch + 10,
+        }])
+        .unwrap();
+    assert_eq!(
+        alice.convergence_schedule_state(&group_id).unwrap(),
+        crate::client::sync::ConvergenceScheduleState::Ready,
+    );
+
+    // 1. `settle_group_convergence_within` must return `Cancelled`, not `StillBehind`.
+    {
+        let welcome_fence = alice.runtime.pause_welcome_starts_for_forget().await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let bound = super::PassBound {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            stop: stop.clone(),
+            repair_until: Some(now),
+        };
+        let settle = alice.settle_group_convergence_within(&group_id, &bound);
+        tokio::pin!(settle);
+        tokio::select! {
+            biased;
+            res = &mut settle => panic!("settle_group_convergence_within passed held Welcome fence: {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        stop.cancel();
+        drop(welcome_fence);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), settle)
+            .await
+            .expect("settle_group_convergence_within exits promptly on cancel")
+            .unwrap();
+        assert_eq!(outcome, GroupCatchUpOutcome::Cancelled);
+    }
+
+    // 2. `settle_ready_group_convergence_only` must return `Cancelled`, not `TimedOut`.
+    {
+        let welcome_fence = alice.runtime.pause_welcome_starts_for_forget().await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let bound = super::PassBound {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            stop: stop.clone(),
+            repair_until: Some(now),
+        };
+        let settle = alice.settle_ready_group_convergence_only(&group_id, &bound);
+        tokio::pin!(settle);
+        tokio::select! {
+            biased;
+            res = &mut settle => panic!("settle_ready_group_convergence_only passed held Welcome fence: {res:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        stop.cancel();
+        drop(welcome_fence);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), settle)
+            .await
+            .expect("settle_ready_group_convergence_only exits promptly on cancel")
+            .unwrap();
+        assert_eq!(outcome, GroupCatchUpOutcome::Cancelled);
+    }
+
+    // 3. `settle_ready_group_convergence_only` with an already-expired deadline
+    //    must return `TimedOut` immediately without starting a convergence pass
+    //    (even while the Welcome-selection fence is held).
+    {
+        let welcome_fence = alice.runtime.pause_welcome_starts_for_forget().await;
+        let bound = super::PassBound {
+            deadline: tokio::time::Instant::now(),
+            stop: tokio_util::sync::CancellationToken::new(),
+            repair_until: Some(now),
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            alice.settle_ready_group_convergence_only(&group_id, &bound),
+        )
+        .await
+        .expect("expired deadline must return TimedOut without entering convergence pass")
+        .unwrap();
+        assert_eq!(outcome, GroupCatchUpOutcome::TimedOut);
+        drop(welcome_fence);
+    }
+
+    drop(alice);
+    drop(bob);
     relay.shutdown();
 }

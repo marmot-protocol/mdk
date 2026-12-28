@@ -942,7 +942,7 @@ fn handle_group_command<'a>(
         GroupCommand::CatchUpGroup {
             group_id,
             deadline,
-            respond,
+            mut respond,
         } => crate::client::boxed(move || async move {
             if respond.is_closed() || shared.lifecycle().is_stopping() {
                 return true;
@@ -953,25 +953,33 @@ fn handle_group_command<'a>(
             }
             let _unit = unit.enter(WorkerUnit::CatchUp);
             let published = publish_before_unit(client);
-            let cancelled = || respond.is_closed() || shared.lifecycle().is_stopping();
-            let shutdown = shared.lifecycle().subscribe_shutdown();
-            let result = crate::client::boxed(|| {
-                defer_commands_until(
-                    published,
-                    client.catch_up_group_until_cancellable(
-                        &group_id,
-                        deadline,
-                        Some(shutdown),
-                        &cancelled,
-                        recovery_runner,
-                    ),
-                    commands,
-                    pending,
-                    None,
-                    sign_in_held,
-                )
-            })
-            .await;
+            let cancel_token = tokio_util::sync::CancellationToken::new();
+            let mut shutdown = shared.lifecycle().subscribe_shutdown();
+            let result = {
+                let cancel_on_stop = cancel_token.clone();
+                let work = crate::client::boxed(|| {
+                    defer_commands_until(
+                        published,
+                        client.catch_up_group_until_cancellable(
+                            &group_id,
+                            deadline,
+                            cancel_token.clone(),
+                            recovery_runner,
+                        ),
+                        commands,
+                        pending,
+                        None,
+                        sign_in_held,
+                    )
+                });
+                let cancelled = async {
+                    tokio::select! {
+                        () = respond.closed() => {}
+                        _ = shutdown.wait_for(|stopping| *stopping) => {}
+                    }
+                };
+                drive_catch_up_with_cancellation(work, cancelled, &cancel_on_stop).await
+            };
             let summary = client.take_pending_applied_sync_summary();
             publish.summary_with_audit(client, &summary, shared, "catch_up_group");
             super::schedule_pending_convergence_groups(scheduled_convergence, client);
@@ -2271,5 +2279,76 @@ fn handle_push_command<'a>(
                 true
             })
         }
+    }
+}
+
+/// Drive a bounded `catch_up_group` pass while polling cancellation ahead of
+/// `work` so that if caller drop/shutdown and an intermediate sub-future (such
+/// as optional size-limit warmup) become ready together, `cancel_on_stop` is
+/// set before `work` resumes into queued outbound work (mdk#5128).
+async fn drive_catch_up_with_cancellation<F, C, T>(
+    work: F,
+    cancelled: C,
+    cancel_on_stop: &tokio_util::sync::CancellationToken,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+    C: std::future::Future<Output = ()>,
+{
+    tokio::pin!(work);
+    tokio::pin!(cancelled);
+    tokio::select! {
+        biased;
+        () = &mut cancelled => {
+            cancel_on_stop.cancel();
+            work.await
+        }
+        result = &mut work => result,
+    }
+}
+
+#[cfg(test)]
+mod catch_up_cancellation_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    // Current-thread runtime keeps `driver` parked while the test sends both
+    // oneshots, guaranteeing both branches are ready on the same poll.
+    #[tokio::test]
+    async fn drive_catch_up_with_cancellation_cancels_before_polling_ready_work() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let token_for_work = token.clone();
+        let (warmup_done_tx, warmup_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_warmup = Arc::new(tokio::sync::Notify::new());
+        let entered_warmup_for_work = Arc::clone(&entered_warmup);
+
+        let work = async move {
+            entered_warmup_for_work.notify_one();
+            let _ = warmup_done_rx.await;
+            token_for_work.is_cancelled()
+        };
+        let cancelled = async move {
+            let _ = cancel_rx.await;
+        };
+
+        let driver =
+            tokio::spawn(
+                async move { drive_catch_up_with_cancellation(work, cancelled, &token).await },
+            );
+
+        // Wait until `work` is parked on the warmup future, then make BOTH
+        // warmup completion and caller cancellation ready before `driver`
+        // resumes.
+        entered_warmup.notified().await;
+        let _ = warmup_done_tx.send(());
+        let _ = cancel_tx.send(());
+
+        let saw_cancelled_on_resume = driver.await.unwrap();
+        assert!(
+            saw_cancelled_on_resume,
+            "cancellation must fire before ready work resumes into queued outbound steps"
+        );
     }
 }

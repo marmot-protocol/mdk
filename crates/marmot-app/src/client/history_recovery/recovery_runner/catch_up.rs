@@ -40,6 +40,7 @@ use storage_sqlite::{
     TRANSPORT_RECONCILIATION_RETENTION_SECS, TransportReconciliationRoute,
 };
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::admission::{Admission, AdmitGroupBatch};
 use super::host::SpawnedRunner;
@@ -52,10 +53,6 @@ use crate::client::history_recovery::recovery_coverage::epoch_gap_visit_floor;
 use crate::client::sync::ConvergenceScheduleState;
 use crate::client::{AppClient, recovery, self_update_waits_for_epoch_gap};
 use crate::{AppError, GroupCatchUpOutcome};
-
-/// How often `settle_group_convergence_within` polls caller cancellation while
-/// waiting for a collecting convergence pass to reach its quiescence cutoff.
-const CONVERGENCE_CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Settlement tail reserved for admitting and converging already-staged events
 /// when another relay is still pending in a multi-relay group (mdk#2283).
@@ -81,8 +78,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
         deadline: Instant,
-        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-        cancelled: &(dyn Fn() -> bool + Sync),
+        cancel: CancellationToken,
         mut spawned: Option<&mut SpawnedRunner>,
     ) -> Result<GroupCatchUpOutcome, AppError> {
         let group_id = self.resolve_existing_group(group_id)?;
@@ -91,7 +87,7 @@ impl AppClient {
         if !self.group_change_catching_up(&group_id, start_epoch, now_ms)? {
             return Ok(GroupCatchUpOutcome::NotBehind);
         }
-        if cancelled() {
+        if cancel.is_cancelled() {
             return Ok(GroupCatchUpOutcome::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -100,18 +96,24 @@ impl AppClient {
         if !self.repairs_through_runner(spawned.as_deref()) {
             return Ok(GroupCatchUpOutcome::StillBehind);
         }
-        let bound = PassBound::until(deadline);
+        let bound = PassBound {
+            deadline,
+            stop: cancel.child_token(),
+            repair_until: None,
+        };
         let runner_bound = PassBound {
             deadline: reserve_runner_settlement_tail(Instant::now(), deadline),
             stop: bound.stop.child_token(),
             repair_until: None,
         };
-        // Refresh route state before handing off to the runner, mirroring
-        // `repair_full_history_through_runner`.
-        self.refresh_sync_routes_recording_pending_refresh()?;
+        // Refresh route state strictly for `group_id` before handing off to
+        // the runner so targeted catch-up never retires another group's
+        // retained route.
+        self.refresh_sync_route_for_group_recording_pending_refresh(&group_id)?;
         let mut reopen_gap = true;
         let mut exhausted_units = BTreeSet::new();
         let mut cut_units = BTreeSet::new();
+        let cancelled = || bound.stop.is_cancelled();
         loop {
             match self
                 .catch_up_group_through_recovery_runner(
@@ -124,7 +126,7 @@ impl AppClient {
                         cut_units,
                     },
                     runner_bound.clone(),
-                    cancelled,
+                    &cancelled,
                 )
                 .await
             {
@@ -135,30 +137,20 @@ impl AppClient {
                     // Settle already-admitted target work before opening
                     // another potentially slow relay fetch.
                     let outcome = self
-                        .settle_group_convergence_within(
-                            &group_id,
-                            &bound,
-                            shutdown.clone(),
-                            cancelled,
-                        )
+                        .settle_group_convergence_within(&group_id, &bound)
                         .await?;
                     match outcome {
                         GroupCatchUpOutcome::StillBehind
-                            if !cancelled()
-                                && !bound.stop.is_cancelled()
+                            if !bound.stop.is_cancelled()
                                 && Instant::now() < runner_bound.deadline =>
                         {
                             reopen_gap = false;
                             exhausted_units = next_exhausted;
                             cut_units = next_cut;
                         }
-                        GroupCatchUpOutcome::StillBehind
-                            if !cancelled() && !bound.stop.is_cancelled() =>
-                        {
+                        GroupCatchUpOutcome::StillBehind if !bound.stop.is_cancelled() => {
                             return self
-                                .settle_ready_group_convergence_only(
-                                    &group_id, &bound, shutdown, cancelled,
-                                )
+                                .settle_ready_group_convergence_only(&group_id, &bound)
                                 .await;
                         }
                         other => return Ok(other),
@@ -173,7 +165,7 @@ impl AppClient {
                     // immediate retry by the caller publishes directly instead
                     // of queuing.
                     return self
-                        .settle_group_convergence_within(&group_id, &bound, shutdown, cancelled)
+                        .settle_group_convergence_within(&group_id, &bound)
                         .await;
                 }
                 CatchUpEnd::TimedOut => {
@@ -182,7 +174,7 @@ impl AppClient {
                     // waiting for any further collecting window before
                     // reporting `TimedOut`.
                     return self
-                        .settle_ready_group_convergence_only(&group_id, &bound, shutdown, cancelled)
+                        .settle_ready_group_convergence_only(&group_id, &bound)
                         .await;
                 }
                 CatchUpEnd::Cancelled | CatchUpEnd::Stopped => {
@@ -197,8 +189,6 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
         bound: &PassBound,
-        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<GroupCatchUpOutcome, AppError> {
         loop {
             self.queue_epoch_gap_handoff_for_group(group_id);
@@ -209,8 +199,11 @@ impl AppClient {
             if caught_up {
                 return Ok(GroupCatchUpOutcome::CaughtUp);
             }
-            if cancelled() || bound.stop.is_cancelled() {
+            if bound.stop.is_cancelled() {
                 return Ok(GroupCatchUpOutcome::Cancelled);
+            }
+            if Instant::now() >= bound.deadline {
+                return Ok(GroupCatchUpOutcome::TimedOut);
             }
             if !matches!(
                 self.convergence_schedule_state(group_id)?,
@@ -219,15 +212,16 @@ impl AppClient {
                 return Ok(GroupCatchUpOutcome::TimedOut);
             }
             let outcome = self
-                .advance_convergence_pass_for_catch_up(
-                    group_id,
-                    convergence_yield_signal(bound, shutdown.clone()),
-                )
+                .advance_convergence_pass_for_catch_up(group_id, convergence_yield_signal(bound))
                 .await?;
             let progressed = convergence_pass_progressed(&outcome);
             self.pending_applied_sync_summary.merge(outcome.summary);
             if !progressed {
-                return Ok(GroupCatchUpOutcome::TimedOut);
+                return Ok(if bound.stop.is_cancelled() {
+                    GroupCatchUpOutcome::Cancelled
+                } else {
+                    GroupCatchUpOutcome::TimedOut
+                });
             }
         }
     }
@@ -236,8 +230,6 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
         bound: &PassBound,
-        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<GroupCatchUpOutcome, AppError> {
         loop {
             self.queue_epoch_gap_handoff_for_group(group_id);
@@ -245,7 +237,7 @@ impl AppClient {
             let current_epoch = self.runtime.group_record(group_id)?.epoch;
             let now_ms = recovery::wall_now_ms()?;
             let caught_up = !self.group_change_catching_up(group_id, current_epoch, now_ms)?;
-            if cancelled() || bound.stop.is_cancelled() {
+            if bound.stop.is_cancelled() {
                 return Ok(if caught_up {
                     GroupCatchUpOutcome::CaughtUp
                 } else {
@@ -267,14 +259,15 @@ impl AppClient {
             let pass_delay = self.runtime.prepare_convergence_cutoff_delay_ms(group_id)?;
             match self.convergence_schedule_state(group_id)? {
                 ConvergenceScheduleState::Ready => {
-                    // Yield dispensable secondary relay retries as soon as the
-                    // catch-up deadline expires, the pass stops, or runtime
-                    // shutdown begins; skip account-wide invite/auto-recovery
-                    // maintenance so catch-up stays scoped to `group_id`.
+                    // Yield dispensable secondary relay retries and optional
+                    // size-limit warmups as soon as the catch-up deadline
+                    // expires, the caller cancels, or runtime shutdown begins;
+                    // skip account-wide invite/auto-recovery maintenance so
+                    // catch-up stays scoped to `group_id`.
                     let outcome = self
                         .advance_convergence_pass_for_catch_up(
                             group_id,
-                            convergence_yield_signal(bound, shutdown.clone()),
+                            convergence_yield_signal(bound),
                         )
                         .await?;
                     let progressed = convergence_pass_progressed(&outcome);
@@ -282,6 +275,10 @@ impl AppClient {
                     if !progressed {
                         return Ok(if caught_up {
                             GroupCatchUpOutcome::CaughtUp
+                        } else if bound.stop.is_cancelled() {
+                            GroupCatchUpOutcome::Cancelled
+                        } else if Instant::now() >= bound.deadline {
+                            GroupCatchUpOutcome::TimedOut
                         } else {
                             GroupCatchUpOutcome::StillBehind
                         });
@@ -296,12 +293,12 @@ impl AppClient {
                     };
                     let wake_at =
                         (now + Duration::from_millis(remaining_ms.max(1))).min(bound.deadline);
-                    while Instant::now() < wake_at {
-                        if cancelled() || bound.stop.is_cancelled() {
+                    tokio::select! {
+                        biased;
+                        () = bound.stop.cancelled() => {
                             return Ok(GroupCatchUpOutcome::Cancelled);
                         }
-                        let step_until = (Instant::now() + CONVERGENCE_CANCEL_POLL).min(wake_at);
-                        tokio::time::sleep_until(step_until).await;
+                        () = tokio::time::sleep_until(wake_at) => {}
                     }
                     if Instant::now() >= bound.deadline {
                         return Ok(GroupCatchUpOutcome::TimedOut);
@@ -323,23 +320,14 @@ impl AppClient {
 
 fn convergence_yield_signal(
     bound: &PassBound,
-    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let stop = bound.stop.clone();
     let deadline = bound.deadline;
     async move {
-        let shutdown_wait = async move {
-            match shutdown_rx.as_mut() {
-                Some(rx) => {
-                    let _ = rx.wait_for(|stopping| *stopping).await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
         tokio::select! {
+            biased;
             () = stop.cancelled() => {}
             () = tokio::time::sleep_until(deadline) => {}
-            () = shutdown_wait => {}
         }
     }
 }
@@ -355,25 +343,26 @@ fn convergence_pass_progressed(
         || !outcome.summary.epoch_stall_escalations.is_empty()
 }
 
-/// Cap a single untried relay fetch's sub-bound when multiple untried
-/// candidates remain, so one slow or hung relay cannot starve healthy siblings.
-/// Relays cut by this sub-bound are retried with the remaining budget once all
-/// untried siblings have answered, without ever dropping a slow or non-cooling
-/// hung relay from the ordinary admission frontier (if a non-cooling relay
-/// remains unanswered at the deadline, catch-up returns `TimedOut` with staged
-/// events preserved for background recovery).
+/// Cap a single untried relay fetch's sub-bound when multiple outstanding
+/// candidates (untried plus previously cut siblings awaiting retry) remain, so
+/// one slow or hung relay cannot starve healthy siblings. Relays cut by this
+/// sub-bound are retried with the remaining budget once all untried siblings
+/// have answered, without ever dropping a slow or non-cooling hung relay from
+/// the ordinary admission frontier (if a non-cooling relay remains unanswered at
+/// the deadline, catch-up returns `TimedOut` with staged events preserved for
+/// background recovery).
 fn fetch_sub_bound_for_sibling_fairness(
     parent: &PassBound,
-    remaining_untried: usize,
+    remaining_candidates: usize,
 ) -> Option<PassBound> {
-    if remaining_untried <= 1 {
+    if remaining_candidates <= 1 {
         return None;
     }
     let now = Instant::now();
     let remaining = parent.deadline.checked_duration_since(now)?;
     let reserve = CATCH_UP_SETTLE_RESERVE.min(remaining / 3);
     let usable = remaining.saturating_sub(reserve);
-    let divisor = u32::try_from(remaining_untried).unwrap_or(u32::MAX);
+    let divisor = u32::try_from(remaining_candidates).unwrap_or(u32::MAX);
     let fetch_budget = usable / divisor;
     if fetch_budget.is_zero() {
         return None;
@@ -399,7 +388,7 @@ enum CatchUpStep {
     Admit,
     Fetch {
         candidate: Box<Candidate>,
-        remaining_untried: usize,
+        remaining_candidates: usize,
         retry_cut: bool,
     },
     NoWork,
@@ -558,7 +547,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 },
                 CatchUpStep::Fetch {
                     candidate,
-                    remaining_untried,
+                    remaining_candidates,
                     retry_cut,
                 } => {
                     // If we already admitted staged events for `group_id` in
@@ -584,7 +573,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     } else {
                         match fetch_sub_bound_for_sibling_fairness(
                             &catch_up_bound,
-                            remaining_untried,
+                            remaining_candidates,
                         ) {
                             Some(sub) => (sub, true),
                             None => (catch_up_bound.clone(), false),
@@ -807,15 +796,27 @@ fn prepare_group_catch_up(
         // rather than `turn.now`, so elapsed time past `visit_until_seconds`
         // never prevents refreshing a relay that already finished the visit,
         // while relays with remaining cursor progress keep resuming in place.
+        // Keep the live-tail ceiling (`turn.owed_until`) when it leaves a
+        // non-empty history window (e.g. a live subscription starting inside
+        // the visit window); fall back to the route-capped repair ceiling
+        // (`turn.checked_until(route)`, respecting retained `goal_until`) only
+        // when a standing live tail predating `effective_since` collapses the
+        // live check range to empty (mdk#5128).
         let copy_floor = app.recovery_copy_floor(group_id)?.unwrap_or(0);
         let mut refresh_entries: Vec<(&TransportReconciliationRoute, u64, Vec<String>)> =
             Vec::new();
         for ((route, relays), (_, since)) in servable_relays.iter().zip(&floors) {
             let effective_since = (*since).max(copy_floor);
             let visit_until = gap.visit_until_seconds.max(effective_since);
+            let repair_ceiling = turn.checked_until(route).min(visit_until);
             let mut covered_relays = Vec::new();
             for relay in relays {
-                let ceiling = turn.owed_until(route, relay).min(visit_until);
+                let live_ceiling = turn.owed_until(route, relay).min(visit_until);
+                let ceiling = if effective_since <= live_ceiling {
+                    live_ceiling
+                } else {
+                    repair_ceiling
+                };
                 if effective_since <= ceiling
                     && app.recovery_coverage_covers(
                         &route.route,
@@ -891,6 +892,7 @@ fn survey_group_catch_up<'t>(
     let mut best_untried: Option<Candidate> = None;
     let mut remaining_untried = 0usize;
     let mut best_cut: Option<Candidate> = None;
+    let mut remaining_cut = 0usize;
 
     for route in turn
         .routes
@@ -951,6 +953,7 @@ fn survey_group_catch_up<'t>(
                 recheck: false,
             };
             if is_cut {
+                remaining_cut += 1;
                 let replace = match &best_cut {
                     None => true,
                     Some(current) => catch_up_order(&candidate) < catch_up_order(current),
@@ -974,12 +977,12 @@ fn survey_group_catch_up<'t>(
     Ok(match (best_untried, best_cut) {
         (Some(candidate), _) => CatchUpStep::Fetch {
             candidate: Box::new(candidate),
-            remaining_untried,
+            remaining_candidates: remaining_untried + remaining_cut,
             retry_cut: false,
         },
         (None, Some(candidate)) => CatchUpStep::Fetch {
             candidate: Box::new(candidate),
-            remaining_untried: 1,
+            remaining_candidates: remaining_cut,
             retry_cut: true,
         },
         (None, None) => CatchUpStep::NoWork,

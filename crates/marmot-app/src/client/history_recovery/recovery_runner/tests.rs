@@ -1867,6 +1867,7 @@ impl RunnerHost for TestHost {
     async fn admit_staged(
         &self,
         deliveries: Vec<TransportDelivery>,
+        _scope_group: Option<cgka_traits::GroupId>,
     ) -> Option<Vec<Result<Admitted, &'static str>>> {
         self.largest_admission_batch
             .fetch_max(deliveries.len(), Ordering::SeqCst);
@@ -7471,8 +7472,9 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
         async fn admit_staged(
             &self,
             deliveries: Vec<TransportDelivery>,
+            scope_group: Option<cgka_traits::GroupId>,
         ) -> Option<Vec<Result<Admitted, &'static str>>> {
-            self.inner.admit_staged(deliveries).await
+            self.inner.admit_staged(deliveries, scope_group).await
         }
 
         fn now_seconds(&self) -> u64 {
