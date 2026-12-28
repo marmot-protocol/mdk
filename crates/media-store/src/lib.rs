@@ -15,6 +15,7 @@ mod disk;
 mod error;
 pub mod format;
 mod store;
+pub mod synced;
 
 #[cfg(any(test, feature = "catalog-conformance"))]
 pub mod conformance;
@@ -31,8 +32,9 @@ pub use error::{MediaError, MediaResult};
 pub use format::FileKey;
 pub use store::{
     CHECKPOINT_APPEND_MAX, CheckpointReader, MEDIA_DIRECTORY, MediaReader, MediaStore,
-    PromoteOutcome, PublishOutcome, StageOutcome, SweepReport, sync_file,
+    PromoteOutcome, PublishOutcome, StageOutcome, SweepReport,
 };
+pub use synced::{SyncedMediaFile, SyncedWireAppend, sync_file};
 
 #[cfg(test)]
 mod format_tests;

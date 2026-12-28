@@ -24,7 +24,8 @@ The encrypted per-file media store (mdk#2314). Human overview: [`README.md`](REA
 | --- | --- |
 | `src/format.rs` | File format: header, header-salted HKDF payload key, 64 KiB OpenSSL ChaCha20-Poly1305 segments, streaming writer (poisoned after a failure), offset reader. |
 | `src/catalog.rs` | `FileId`, `Category`, `FileState`, and the traits other crates implement: `MediaCatalog` (store-wide rows), `PublishTarget` (one publication's one-transaction commits), `CheckpointTarget` (one download checkpoint's row: current, begin, record, clear), `StageTarget` (one staged body's owner: commit, release) and `PromoteTarget` (one promotion into a message's slots). `FileState::Staged` is a complete body an owner holds before any slot references it. |
-| `src/store.rs` | `MediaStore`: intent-first publish, presence-checked reuse, `attach_existing` (reuse before a download), `verify` (a full authenticated read and digest check, losing a file that fails), close-checked readers that hold their key, a small idle-limited reader cache for `read_at`, `unlink_released`, staged publication (`stage`/`promote`/`release_staged`/`open_staged_reader` over a `StageTarget` and a `PromoteTarget`), `.wire` download checkpoints (`checkpoint_append`/`restore`/`clear`/`reader` over a `CheckpointTarget`, with a per-checkpoint lock; `CheckpointReader` reads a finished checkpoint in place and `finish` unlinks it once its row is gone; the private `WireFile` handle), the bounded sweep, the close latch and in-flight set. `sync_file` (plain `fsync` on Apple). |
+| `src/store.rs` | `MediaStore`: intent-first publish, presence-checked reuse, `attach_existing` (reuse before a download), `verify` (a full authenticated read and digest check, losing a file that fails), close-checked readers that hold their key, a small idle-limited reader cache for `read_at`, `unlink_released`, staged publication (`stage`/`promote`/`release_staged`/`open_staged_reader` over a `StageTarget` and a `PromoteTarget`), `.wire` download checkpoints (`checkpoint_append`/`restore`/`clear`/`reader` over a `CheckpointTarget`, with a per-checkpoint lock; `CheckpointReader` reads a finished checkpoint in place and `finish` unlinks it once its row is gone; the private `WireFile` handle), the bounded sweep, the close latch and in-flight set. |
+| `src/synced.rs` | `sync_file` (plain `fsync` on Apple) and the move-only sync proofs `SyncedMediaFile` (minted by `finish_and_sync`, consumed by `PublishTarget::commit_ready` / `StageTarget::commit_staged`) and `SyncedWireAppend` (minted by `write_and_sync_wire`, consumed by `CheckpointTarget::record`). |
 | `src/disk.rs` | `DiskPolicy` admission (reserve plus the bytes a write needs), `DiskPolicy::download_need` (the one rule for what a download still writes; `checkpoint_needed` inverts it), `DiskPolicy::send_need` (what a send writes locally), `DiskPolicy::migration_need` (what moving a legacy database body writes), `DiskPolicy::cache_need` (what caching an avatar or group image writes) and `free_space`. The reserve comes from the caller's config; the crate never chooses one. |
 | `src/error.rs` | `MediaError`: fixed, privacy-safe messages. |
 | `src/memory.rs`, `src/conformance.rs` | `test-support` exports the in-memory catalog. `catalog-conformance` exports it and the conformance suite every catalog must pass (publish crash table, reuse of a lost twin, release, supersession and reset during a write; checkpoint append/restore/clear, replacement, attempt fencing, crash tails and missing files; staged files across restarts, a crash before the staged commit, a refused commit, an ended owner, release, and promotion with a present or missing twin). |
@@ -32,11 +33,13 @@ The encrypted per-file media store (mdk#2314). Human overview: [`README.md`](REA
 
 ## Rules
 
-- Order is the crash-safety guarantee: catalog row before file, one sync before the ready commit, abandon (row, then
-  file) on failure, delete the key before the unlink. A file whose row is `pending` is never adopted.
+- Order is the crash-safety guarantee: catalog row before file, one sync before the ready/staged commit (enforced by
+  `SyncedMediaFile`, minted only by `synced::finish_and_sync`), abandon (row, then file) on failure, delete the key
+  before the unlink. A file whose row is `pending` is never adopted.
 - The store owns the checkpoint protocol; callers never touch a wire file. A `.wire` checkpoint lives exactly as long
   as its catalog row: the row commits before the file is created and is deleted before the file is unlinked. Bytes
-  are appended and synced before the row records them; an append that fails, or whose record fails or is refused,
+  are appended and synced before the row records them (enforced by `SyncedWireAppend`, minted only by
+  `synced::write_and_sync_wire`); an append that fails, or whose record fails or is refused,
   is cut back to the recorded length before the call returns. Opening a wire file truncates it to the recorded
   length (a shorter file discards the checkpoint). Every checkpoint operation holds that checkpoint's lock (keyed by
   `CheckpointTarget::key`) from the row lookup through the file change and the record. An append is at most

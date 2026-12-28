@@ -20,6 +20,7 @@ use crate::catalog::{
 };
 use crate::format::MediaFileWriter;
 use crate::store::{InFlight, MediaStore, PromoteOutcome, PublishOutcome, StageOutcome};
+use crate::synced::SyncedMediaFile;
 
 /// One fresh catalog with a store root, as an implementation provides it.
 pub trait Harness {
@@ -110,18 +111,18 @@ fn published<H: Harness>(
 fn write_pending<'a, C: MediaCatalog>(
     store: &'a MediaStore<C>,
     content: &[u8],
-) -> (FileId, InFlight<'a>) {
+) -> (SyncedMediaFile, InFlight<'a>) {
     let digest = digest(content);
     let len = content.len() as u64;
     let (id, key, in_flight) = store
         .insert_pending(Category::Retained, len, &digest, NOW)
         .unwrap();
-    store
+    let synced = store
         .write_body(&id, &key, &mut Cursor::new(content), len, &digest, &|| {
             false
         })
         .unwrap();
-    (id, in_flight)
+    (synced, in_flight)
 }
 
 fn read_all<C: MediaCatalog>(store: &MediaStore<C>, id: &FileId) -> Option<Vec<u8>> {
@@ -272,7 +273,8 @@ pub fn crash_before_the_ready_commit_drops_the_complete_file<H: Harness>(mut har
     let content = body(70_000, 3);
     let id = {
         let store = store(&harness);
-        let (id, in_flight) = write_pending(&store, &content);
+        let (synced, in_flight) = write_pending(&store, &content);
+        let id = synced.id();
         std::mem::forget(in_flight);
         id
     };
@@ -331,17 +333,16 @@ pub fn ready_commit_keeps_its_file_when_the_twin_is_gone<H: Harness>(harness: H)
     let store = store(&harness);
     let content = body(4_000, 6);
     let (own, _in_flight) = write_pending(&store, &content);
+    let own_id = own.id();
     let twin = published(&harness, &store, 0, &content);
     std::fs::remove_file(store.path(&twin)).unwrap();
     let outcome = harness
         .target(1)
-        .commit_ready(own, Category::Retained, &digest(&content), &|id, len| {
-            store.present(id, len)
-        })
+        .commit_ready(own, Category::Retained, &|id, len| store.present(id, len))
         .unwrap();
     assert_eq!(outcome, ReadyOutcome::Ready);
     assert_eq!(store.file_state(&twin).unwrap(), Some(FileState::Lost));
-    assert_eq!(read_all(&store, &own).unwrap(), content);
+    assert_eq!(read_all(&store, &own_id).unwrap(), content);
 }
 
 /// A presence check that fails (permission, I/O) must never cost the twin its
@@ -358,14 +359,15 @@ pub fn a_failed_presence_check_leaves_the_twin_untouched<H: Harness>(harness: H)
             .is_err()
     );
     let (own, _in_flight) = write_pending(&store, &content);
+    let own_id = own.id();
     assert!(
         harness
             .target(1)
-            .commit_ready(own, Category::Retained, &digest(&content), &failing)
+            .commit_ready(own, Category::Retained, &failing)
             .is_err()
     );
     assert_eq!(store.file_state(&twin).unwrap(), Some(FileState::Ready));
-    assert_eq!(store.file_state(&own).unwrap(), Some(FileState::Pending));
+    assert_eq!(store.file_state(&own_id).unwrap(), Some(FileState::Pending));
     assert_eq!(read_all(&store, &twin).unwrap(), content);
 }
 
@@ -787,7 +789,7 @@ pub fn a_crash_before_the_staged_commit_leaves_nothing<H: Harness>(mut harness: 
         let (id, key, in_flight) = store
             .insert_pending(Category::Retained, content.len() as u64, &[0; 32], NOW)
             .unwrap();
-        store
+        let _ = store
             .write_body_hashed(
                 &id,
                 &key,

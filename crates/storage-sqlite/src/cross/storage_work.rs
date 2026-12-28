@@ -191,9 +191,9 @@ mod tests {
     use crate::{AttachmentPartialIdentity, StoredAppEvent};
     use cgka_traits::storage::StorageProvider;
     use media_store::{
-        Category, CheckpointTarget as _, FileId, FileKey, FilePresence, MediaCatalog as _, NewFile,
-        PublishTarget as _, ReadyOutcome,
+        Category, CheckpointTarget as _, FileId, FileKey, MediaCatalog as _, NewFile,
     };
+    use sha2::Digest as _;
 
     fn record_signals() -> (Arc<Mutex<Vec<StorageWorkSignal>>>, StorageWorkObserver) {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -327,7 +327,9 @@ mod tests {
         storage.set_storage_work_observer(Some(observer));
 
         // 1. Direct `media_files` delete via `abandon_pending`.
+        let media_dir = tempfile::tempdir().unwrap();
         let catalog = SqliteMediaCatalog::new(app.clone());
+        let media = media_store::MediaStore::new(media_dir.path(), catalog.clone());
         let id1 = FileId([1; 16]);
         catalog
             .insert_pending(&NewFile {
@@ -364,17 +366,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let avatar_job = app.claim_avatar_acquisition(100).unwrap().unwrap();
-        let id2 = FileId([4; 16]);
-        catalog
-            .insert_pending(&NewFile {
-                id: id2,
-                key: FileKey::from_bytes([5; 32]),
-                category: Category::Cache,
-                byte_len: 64,
-                digest: [6; 32],
-                created_at: 100,
-            })
-            .unwrap();
         let pub_target = AvatarPublication::for_acquisition(
             app.clone(),
             &avatar_job,
@@ -382,14 +373,22 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(
-            pub_target
-                .commit_ready(id2, Category::Cache, &[6; 32], &|_, _| Ok(
-                    FilePresence::Present
-                ))
+        let avatar_bytes = [0x42u8; 64];
+        let avatar_digest: [u8; 32] = sha2::Sha256::digest(avatar_bytes).into();
+        assert!(matches!(
+            media
+                .publish(
+                    &pub_target,
+                    Category::Cache,
+                    &mut std::io::Cursor::new(avatar_bytes),
+                    avatar_bytes.len() as u64,
+                    avatar_digest,
+                    100,
+                    &|| false,
+                )
                 .unwrap(),
-            ReadyOutcome::Ready
-        );
+            media_store::PublishOutcome::Published(_)
+        ));
         assert!(signals.lock().unwrap().is_empty());
 
         app.clear_avatar_cache().unwrap();
@@ -423,8 +422,8 @@ mod tests {
             total: 1024,
         };
         let target = app.attachment_checkpoint(&job, identity, || 100);
-        let wire = target.begin().unwrap().unwrap().wire;
-        assert!(target.record(wire, 128).unwrap());
+        assert!(media.checkpoint_append(&target, 0, &[0u8; 128]).unwrap());
+        let (wire, _) = target.current().unwrap().unwrap();
         assert!(signals.lock().unwrap().is_empty());
 
         assert_eq!(target.clear().unwrap(), Some(wire));
@@ -509,8 +508,10 @@ mod tests {
             total: 512,
         };
         let target = app.attachment_checkpoint(&job, identity, || 100);
-        let wire = target.begin().unwrap().unwrap().wire;
-        assert!(target.record(wire, 64).unwrap());
+        let media_dir = tempfile::tempdir().unwrap();
+        let media =
+            media_store::MediaStore::new(media_dir.path(), SqliteMediaCatalog::new(app.clone()));
+        assert!(media.checkpoint_append(&target, 0, &[0u8; 64]).unwrap());
 
         let (signals, observer) = record_signals();
         storage.set_storage_work_observer(Some(observer));

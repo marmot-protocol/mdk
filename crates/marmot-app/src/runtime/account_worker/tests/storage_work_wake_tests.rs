@@ -13,7 +13,7 @@ use crate::media::file_transfer::MediaFileTransferControl;
 use crate::runtime::draft_files::MessageDraftAttachmentFileRequest;
 use crate::tests::ScriptedPushRelayClient;
 use crate::{AppMessageProjection, MarmotAppRuntime};
-use media_store::{Category, CheckpointTarget as _, MediaCatalog as _};
+use media_store::{Category, MediaCatalog as _};
 use storage_sqlite::{
     AttachmentKeepMedia, AttachmentPartialIdentity, AvatarImage, AvatarImageFormat,
     HistoryImportProvenance, ImportedAppEvent, SqliteMediaCatalog,
@@ -514,14 +514,13 @@ async fn off_pass_media_deletions_wake_housekeeping_and_media_sweep_without_watc
         total: 1024,
     };
     let target = app_storage.attachment_checkpoint(&job, identity, crate::unix_now_seconds);
-    let wire_file_id = target
-        .begin()
-        .expect("begin attachment_partial")
-        .expect("checkpoint start")
-        .wire;
+    let media = f
+        .app
+        .account_media_store("alice", &storage)
+        .expect("media store");
     assert!(
-        target
-            .record(wire_file_id, 64)
+        media
+            .checkpoint_append(&target, 0, &[0u8; 64])
             .expect("insert attachment_partial row")
     );
 

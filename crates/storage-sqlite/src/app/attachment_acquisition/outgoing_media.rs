@@ -227,7 +227,9 @@ impl SqliteAppStorage {
 }
 
 impl StageTarget for AttachmentUploadStage {
-    fn commit_staged(&self, id: FileId, digest: &[u8; 32]) -> CatalogResult<StagedOutcome> {
+    fn commit_staged(&self, file: media_store::SyncedMediaFile) -> CatalogResult<StagedOutcome> {
+        let id = file.id();
+        let digest = file.digest();
         self.storage
             .connection
             .with_transaction(|| {

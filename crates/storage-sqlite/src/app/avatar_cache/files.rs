@@ -503,20 +503,19 @@ impl PublishTarget for AvatarPublication {
 
     fn commit_ready(
         &self,
-        id: FileId,
+        file: media_store::SyncedMediaFile,
         category: Category,
-        digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ReadyOutcome> {
         self.commit(|conn, committed| {
             commit_ready_in(
                 conn,
-                id,
+                file.id(),
                 category,
-                digest,
+                file.digest(),
                 present,
                 &|conn| self.superseded_in(conn),
-                &|conn, id| self.attach_in(conn, id, digest, committed),
+                &|conn, id| self.attach_in(conn, id, file.digest(), committed),
             )
         })
     }

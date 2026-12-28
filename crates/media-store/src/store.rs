@@ -60,6 +60,7 @@ use crate::format::{
     FILE_ID_BYTES, FILE_KEY_BYTES, FileKey, MediaFileReader, MediaFileWriter, checked_file_bytes,
     is_valid_file_len,
 };
+use crate::synced::{SyncedMediaFile, SyncedWireAppend, finish_and_sync, write_and_sync_wire};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 /// Open readers kept for sequential offset reads (`read_attachment_asset`
@@ -302,26 +303,6 @@ fn random<const N: usize>() -> MediaResult<[u8; N]> {
     Ok(bytes)
 }
 
-/// Makes a file's contents durable. Apple platforms use plain `fsync`,
-/// SQLite's own durability there; Rust's `sync_all` is `F_FULLFSYNC`, which
-/// costs about 7 ms per file on an iPhone (mdk#2314 step 0).
-pub fn sync_file(file: &File) -> io::Result<()> {
-    #[cfg(target_vendor = "apple")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `file` owns a valid open descriptor for the call.
-        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        file.sync_all()
-    }
-}
-
 fn remove_if_present(path: &Path) -> io::Result<bool> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
@@ -500,11 +481,9 @@ impl<C: MediaCatalog> MediaStore<C> {
         let (id, key, _in_flight) = self.insert_pending(category, byte_len, &digest, now)?;
         let result = self
             .write_body(&id, &key, body, byte_len, &digest, cancelled)
-            .and_then(|()| {
+            .and_then(|synced| {
                 self.inner.ensure_open()?;
-                self.with_present_check(|check| {
-                    Ok(target.commit_ready(id, category, &digest, check)?)
-                })
+                self.with_present_check(|check| Ok(target.commit_ready(synced, category, check)?))
             });
         match result {
             Ok(ReadyOutcome::Ready) => Ok(PublishOutcome::Published(id)),
@@ -570,9 +549,10 @@ impl<C: MediaCatalog> MediaStore<C> {
         let (id, key, _in_flight) = self.insert_pending(category, byte_len, &[0; 32], now)?;
         let result = self
             .write_body_hashed(&id, &key, body, byte_len, cancelled)
-            .and_then(|digest| {
+            .and_then(|synced| {
                 self.inner.ensure_open()?;
-                Ok((target.commit_staged(id, &digest)?, digest))
+                let digest = *synced.digest();
+                Ok((target.commit_staged(synced)?, digest))
             });
         match result {
             Ok((StagedOutcome::Staged, digest)) => Ok(StageOutcome::Staged { id, digest }),
@@ -672,7 +652,7 @@ impl<C: MediaCatalog> MediaStore<C> {
     }
 
     /// Step 2: create the file, stream the body through the format while
-    /// hashing it, and sync once.
+    /// hashing it, and sync once, returning a [`SyncedMediaFile`] proof.
     pub(crate) fn write_body(
         &self,
         id: &FileId,
@@ -681,16 +661,18 @@ impl<C: MediaCatalog> MediaStore<C> {
         byte_len: u64,
         digest: &[u8; 32],
         cancelled: &dyn Fn() -> bool,
-    ) -> MediaResult<()> {
-        if self.write_body_hashed(id, key, body, byte_len, cancelled)? != *digest {
+    ) -> MediaResult<SyncedMediaFile> {
+        let synced = self.write_body_hashed(id, key, body, byte_len, cancelled)?;
+        if synced.digest() != digest {
             return Err(MediaError::InvalidBody("media body digest mismatch"));
         }
-        Ok(())
+        Ok(synced)
     }
 
     /// [`Self::write_body`] without an expected digest: seals and syncs the
-    /// body and returns the SHA-256 it computed. A length mismatch is
-    /// rejected here; a digest mismatch is the caller's to judge.
+    /// body and returns a [`SyncedMediaFile`] proof carrying the SHA-256 it
+    /// computed. A length mismatch is rejected here; a digest mismatch is the
+    /// caller's to judge.
     pub(crate) fn write_body_hashed(
         &self,
         id: &FileId,
@@ -698,7 +680,7 @@ impl<C: MediaCatalog> MediaStore<C> {
         body: &mut dyn Read,
         byte_len: u64,
         cancelled: &dyn Fn() -> bool,
-    ) -> MediaResult<[u8; 32]> {
+    ) -> MediaResult<SyncedMediaFile> {
         #[cfg(any(test, feature = "test-support"))]
         if self.inner.full_disk_for_test.load(Ordering::Acquire) {
             return Err(MediaError::Capacity);
@@ -734,9 +716,7 @@ impl<C: MediaCatalog> MediaStore<C> {
         if written != byte_len {
             return Err(MediaError::InvalidBody("media body shorter than declared"));
         }
-        let file = writer.finish()?;
-        sync_file(&file).map_err(|e| io_error(&e))?;
-        Ok(hasher.finalize().into())
+        finish_and_sync(writer, *id, hasher.finalize().into())
     }
 
     /// Failed publish: drop the row (and key) first, then the file. Anything
@@ -925,23 +905,23 @@ impl<C: MediaCatalog> MediaStore<C> {
         if bytes.is_empty() {
             return Ok(false);
         }
-        let received = offset
+        offset
             .checked_add(bytes.len() as u64)
             .ok_or(MediaError::InvalidBody("wire checkpoint length overflow"))?;
         let _held = self.lock_checkpoint(target.key());
-        let (id, mut wire) = if offset == 0 {
+        let mut wire = if offset == 0 {
             let Some(start) = target.begin()? else {
                 return Ok(false);
             };
             if let Some(replaced) = start.replaced {
                 self.remove_wire(&replaced);
             }
-            (start.wire, self.create_wire(&start.wire)?)
+            self.create_wire(&start.wire)?
         } else {
             match target.current()? {
                 Some((id, current_received)) if current_received == offset => {
                     match self.open_wire(&id, offset)? {
-                        Some(wire) => (id, wire),
+                        Some(wire) => wire,
                         None => return Ok(false),
                     }
                 }
@@ -950,7 +930,7 @@ impl<C: MediaCatalog> MediaStore<C> {
         };
         let result = wire
             .append(bytes)
-            .and_then(|()| target.record(id, received).map_err(MediaError::from));
+            .and_then(|synced| target.record(synced).map_err(MediaError::from));
         if !matches!(result, Ok(true)) && wire.truncate(offset).is_err() {
             self.inner.sweep_owed.store(true, Ordering::Release);
         }
@@ -1414,9 +1394,9 @@ fn trim_wire(path: &Path, received: u64) -> io::Result<bool> {
 }
 
 impl<C: MediaCatalog> WireFile<C> {
-    /// Appends `bytes` and syncs them, so they are durable before the caller
-    /// records the new length in the checkpoint row.
-    fn append(&mut self, bytes: &[u8]) -> MediaResult<()> {
+    /// Appends `bytes` and syncs them, returning a [`SyncedWireAppend`] proof
+    /// that the bytes are durable before the caller records the new length.
+    fn append(&mut self, bytes: &[u8]) -> MediaResult<SyncedWireAppend> {
         self.inner.ensure_open()?;
         let next_len = self
             .len
@@ -1432,13 +1412,10 @@ impl<C: MediaCatalog> WireFile<C> {
                 .and_then(|_| self.file.write_all(&bytes[..bytes.len() / 2]));
             return Err(MediaError::Capacity);
         }
-        self.file
-            .seek(io::SeekFrom::Start(self.len))
-            .and_then(|_| self.file.write_all(bytes))
+        let synced = write_and_sync_wire(&mut self.file, self.id, self.len, bytes, next_len)
             .map_err(|e| io_error(&e))?;
-        sync_file(&self.file).map_err(|e| io_error(&e))?;
         self.len = next_len;
-        Ok(())
+        Ok(synced)
     }
 
     /// Drops bytes past `len` that the caller could not record, so they stop

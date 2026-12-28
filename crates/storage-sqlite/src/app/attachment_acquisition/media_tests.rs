@@ -361,7 +361,7 @@ fn checkpoint_target_keeps_exact_identity_and_refreshes_progress_expiry() {
     let matching = app.attachment_checkpoint_matching(&job, Some(([1; 32], [2; 32])), || NOW);
     assert_eq!(matching.current().unwrap(), Some((wire, 3)));
     assert!(matching.begin().unwrap().is_none());
-    assert!(!matching.record(wire, 4).unwrap());
+    assert!(!fixture.media.checkpoint_append(&matching, 3, b"d").unwrap());
     assert_eq!(target.current().unwrap(), Some((wire, 3)));
     let progress = app.attachment_checkpoint(&job, identity.clone(), || NOW + 12 * 60 * 60);
     assert!(
