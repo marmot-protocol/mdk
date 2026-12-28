@@ -353,29 +353,46 @@ impl SqliteAppStorage {
         )
     }
 
+    /// Record an attempt at a share. Returns whether it is the first since the
+    /// share was last queued.
     pub fn mark_push_registration_share_attempted(
         &self,
         group_id_hex: &str,
         token_fingerprint: &str,
         registration_updated_at_ms: i64,
         attempted_at_ms: i64,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "UPDATE pending_push_registration_shares
-                 SET last_attempted_at_ms = ?4
+        let conn = self.lock()?;
+        let first = conn
+            .query_row_cached(
+                "SELECT last_attempted_at_ms IS NULL
+                 FROM pending_push_registration_shares
                  WHERE group_id_hex = ?1 AND token_fingerprint = ?2
                    AND registration_updated_at_ms = ?3",
                 params![
                     group_id_hex.as_ref(),
                     token_fingerprint,
-                    registration_updated_at_ms,
-                    attempted_at_ms
+                    registration_updated_at_ms
                 ],
+                |row| row.get(0),
             )
+            .optional()
             .storage()?;
-        Ok(())
+        conn.execute_cached(
+            "UPDATE pending_push_registration_shares
+             SET last_attempted_at_ms = ?4
+             WHERE group_id_hex = ?1 AND token_fingerprint = ?2
+               AND registration_updated_at_ms = ?3",
+            params![
+                group_id_hex.as_ref(),
+                token_fingerprint,
+                registration_updated_at_ms,
+                attempted_at_ms
+            ],
+        )
+        .storage()?;
+        Ok(first.unwrap_or(true))
     }
 
     pub fn complete_push_registration_share(
@@ -635,16 +652,19 @@ impl SqliteAppStorage {
         )
     }
 
+    /// Record an attempt at a removal. Returns whether it is the first since
+    /// the removal was last queued.
     pub fn mark_push_registration_removal_attempted(
         &self,
         removal: &AccountPendingPushRegistrationRemoval,
         attempted_at_ms: i64,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(&removal.group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "UPDATE pending_push_registration_removals
-                 SET last_attempted_at_ms = ?6
+        let conn = self.lock()?;
+        let first = conn
+            .query_row_cached(
+                "SELECT last_attempted_at_ms IS NULL
+                 FROM pending_push_registration_removals
                  WHERE group_id_hex = ?1 AND platform = ?2
                    AND server_pubkey_hex = ?3 AND token_fingerprint = ?4
                    AND registration_updated_at_ms = ?5",
@@ -654,11 +674,28 @@ impl SqliteAppStorage {
                     &removal.registration.server_pubkey_hex,
                     &removal.registration.token_fingerprint,
                     removal.registration.updated_at_ms,
-                    attempted_at_ms,
                 ],
+                |row| row.get(0),
             )
+            .optional()
             .storage()?;
-        Ok(())
+        conn.execute_cached(
+            "UPDATE pending_push_registration_removals
+             SET last_attempted_at_ms = ?6
+             WHERE group_id_hex = ?1 AND platform = ?2
+               AND server_pubkey_hex = ?3 AND token_fingerprint = ?4
+               AND registration_updated_at_ms = ?5",
+            params![
+                group_id_hex.as_ref(),
+                i64::from(removal.registration.platform),
+                &removal.registration.server_pubkey_hex,
+                &removal.registration.token_fingerprint,
+                removal.registration.updated_at_ms,
+                attempted_at_ms,
+            ],
+        )
+        .storage()?;
+        Ok(first.unwrap_or(true))
     }
 
     pub fn complete_push_registration_removal(

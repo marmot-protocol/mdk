@@ -466,6 +466,49 @@ where
             }))
     }
 
+    /// Whether push gossip to the group goes out by itself as soon as a relay
+    /// the group uses answers, so that nobody needs to send it again (mdk#5101).
+    ///
+    /// The outbox sends in order, each message only to the relays it was frozen
+    /// with. So everything below quorum, up to and including the gossip, has to
+    /// wait for every relay the group uses now: one that refused a message for
+    /// good may still take a new send. A send that is still queued counts
+    /// whatever it is, because a new one would join it.
+    pub fn outbox_will_send_push_gossip(&self, group_id: &GroupId) -> AccountResult<bool> {
+        if self
+            .session
+            .has_queued_intent_awaiting_preparation(group_id)?
+        {
+            return Ok(true);
+        }
+        let mut unsent = self.outbound_fanouts_in_send_order(Some(group_id))?;
+        unsent.retain(|fanout| {
+            let outcome = fanout.outcome();
+            outcome.outstanding_targets > 0 && !fanout_met_quorum(fanout, &outcome)
+        });
+        let Some(gossip) = unsent.iter().position(OutboundFanout::gives_way) else {
+            return Ok(false);
+        };
+        let mut routes = self.routing.group_subscriptions().into_iter();
+        let Some(current) =
+            routes.find(|route| route.group_id == *group_id && route.retained_since.is_none())
+        else {
+            return Ok(false);
+        };
+        let status = |fanout: &OutboundFanout, relay: &TransportEndpoint| {
+            let relays = fanout.request().target.endpoints();
+            fanout.target_status(relays.iter().position(|target| target == relay)?)
+        };
+        let waiting = cgka_traits::FanoutTargetStatus::is_outstanding;
+        let relays = &current.endpoints;
+        Ok(!relays.is_empty()
+            && relays.iter().all(|relay| {
+                unsent[..=gossip]
+                    .iter()
+                    .all(|fanout| status(fanout, relay).is_some_and(waiting))
+            }))
+    }
+
     /// Retained fanouts, one group's or all, in the order a pass sends them:
     /// as staged, but messages that give way after everything else, so that
     /// one of them below quorum holds back only others of its kind.

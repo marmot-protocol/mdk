@@ -2743,9 +2743,9 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
     let reopened_bob_app = app_at_with_config(&dir, relay.clone(), cfg.clone());
     let mut bob_client = reopened_bob_app.client("bob").await.unwrap();
 
-    // 2. Push back on for the same platform and server: removal fails again,
-    //    v2 share succeeds.
-    relay.script([false, true]);
+    // 2. Push back on for the same platform and server: the failed removal is
+    //    left to the outbox, v2 share succeeds.
+    relay.script([true]);
     let reenabled = bob_client
         .upsert_and_share_push_registration_v2(
             PushPlatform::Fcm,
@@ -2789,6 +2789,12 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
     assert_eq!(retry.pending_groups, 0);
     assert_eq!(relay.attempted_event_ids().len(), published_before_retry);
 
+    // The old removal reaches Alice only now, and she keeps the newer token.
+    send_retained(&mut bob_client, &group).await;
+    assert_eq!(
+        relay.attempted_event_ids().len(),
+        published_before_retry + 1
+    );
     alice.deliver(&relay).await;
     assert_eq!(
         reopened_bob_app
@@ -2818,7 +2824,7 @@ async fn delayed_push_v2_removal_does_not_retire_re_shared_token_across_restart(
             .len(),
         1
     );
-    relay.script([true]);
+    send_retained(&mut bob_client, &group).await;
     let drained = bob_client.share_push_registration().await.unwrap();
     assert_eq!(drained.status, PushRegistrationShareStatus::Complete);
     assert!(
@@ -3258,6 +3264,7 @@ async fn failed_leave_with_native_push_off_arms_removal_retry_without_queueing_s
     );
 
     // Once publishing works again, the pending removal drains cleanly.
+    send_retained(&mut bob.client, &group).await;
     assert!(
         !bob.client
             .retry_pending_push_registration_shares_best_effort()
@@ -3342,6 +3349,7 @@ async fn explicit_remove_push_registration_after_failed_leave_clears_compensatio
         "explicit remove_push_registration must cancel the compensating share"
     );
 
+    send_retained(&mut bob.client, &group).await;
     assert!(
         !bob.client
             .retry_pending_push_registration_shares_best_effort()

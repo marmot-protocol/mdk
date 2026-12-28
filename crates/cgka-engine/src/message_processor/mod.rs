@@ -2117,7 +2117,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Whether an intent queued for `group_id` still waits for the drain to
     /// prepare it. One the drain prepared and the host has not yet confirmed
     /// or retried is in flight, not waiting: its generation is already taken.
-    fn has_queued_intent_awaiting_preparation(
+    pub fn has_queued_intent_awaiting_preparation(
         &self,
         group_id: &GroupId,
     ) -> Result<bool, EngineError> {

@@ -3217,6 +3217,38 @@ fn owed_push_gossip_lists_the_least_recently_attempted_group_first() {
     );
 }
 
+/// A push pass tells what was queued since from what it tries again (mdk#5101).
+#[test]
+fn queueing_push_gossip_again_makes_its_next_attempt_the_first() {
+    let (store, registration) = initial_push_registration(vec![group("aa", "alpha")], "first");
+    let share = |at| {
+        store
+            .mark_push_registration_share_attempted("aa", "first", 10, at)
+            .unwrap()
+    };
+    assert_eq!([share(20), share(21)], [true, false]);
+    store
+        .queue_push_registration_shares("first", 10, 22)
+        .unwrap();
+    assert_eq!([share(23), share(24)], [true, false]);
+
+    store.clear_push_registration("alice").unwrap();
+    let removal = store
+        .pending_push_registration_removals()
+        .unwrap()
+        .remove(0);
+    let remove = |at| {
+        store
+            .mark_push_registration_removal_attempted(&removal, at)
+            .unwrap()
+    };
+    assert_eq!([remove(25), remove(26)], [true, false]);
+    store
+        .queue_push_registration_removals(&registration, 27)
+        .unwrap();
+    assert_eq!([remove(28), remove(29)], [true, false]);
+}
+
 #[test]
 fn local_group_delete_preserves_exact_prior_nostr_routes_across_reopen() {
     let dir = tempfile::tempdir().unwrap();

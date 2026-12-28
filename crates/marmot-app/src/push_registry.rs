@@ -228,15 +228,15 @@ impl MarmotApp {
         token_fingerprint: &str,
         registration_updated_at_ms: i64,
         attempted_at_ms: i64,
-    ) -> Result<(), AppError> {
-        self.app_storage_for(account_ref)?
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .app_storage_for(account_ref)?
             .mark_push_registration_share_attempted(
                 group_id_hex,
                 token_fingerprint,
                 registration_updated_at_ms,
                 attempted_at_ms,
-            )?;
-        Ok(())
+            )?)
     }
 
     pub(crate) fn complete_push_registration_share(
@@ -342,17 +342,17 @@ impl MarmotApp {
         group_id_hex: &str,
         registration: &PushRegistration,
         attempted_at_ms: i64,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let account = self.ready_account(account_ref)?;
         let pending = storage_sqlite::AccountPendingPushRegistrationRemoval {
             group_id_hex: group_id_hex.to_owned(),
             registration: account_push_registration_from_app(registration.clone()),
             last_attempted_at_ms: None,
         };
-        self.account_storage(&account.label)?
+        Ok(self
+            .account_storage(&account.label)?
             .app_storage()
-            .mark_push_registration_removal_attempted(&pending, attempted_at_ms)?;
-        Ok(())
+            .mark_push_registration_removal_attempted(&pending, attempted_at_ms)?)
     }
 
     pub(crate) fn complete_push_registration_removal(

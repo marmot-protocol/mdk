@@ -2902,6 +2902,17 @@ impl AccountDeviceSession {
         Ok(self.engine.has_queued_outbound_intents(group_id)?)
     }
 
+    /// Whether a new send to the group would join the queue behind another one;
+    /// see [`cgka_engine::Engine::has_queued_intent_awaiting_preparation`].
+    pub fn has_queued_intent_awaiting_preparation(
+        &self,
+        group_id: &GroupId,
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .has_queued_intent_awaiting_preparation(group_id)?)
+    }
+
     pub fn prepare_convergence_cutoff_delay_ms(
         &mut self,
         group_id: &GroupId,

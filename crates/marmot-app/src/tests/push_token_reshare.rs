@@ -137,6 +137,25 @@ impl Device {
         self.client.share_push_registration().await.unwrap()
     }
 
+    /// The account worker's retry of whatever push gossip this device owes;
+    /// true while some of it remains owed.
+    async fn retry(&mut self) -> bool {
+        self.client
+            .retry_pending_push_registration_shares_best_effort()
+            .await
+    }
+
+    /// How many messages for `group` no relay has taken yet.
+    fn waiting_messages(&self, group: &GroupId) -> usize {
+        self.client
+            .runtime
+            .outbound_fanouts_for_group(group)
+            .unwrap()
+            .iter()
+            .filter(|fanout| fanout.outcome().accepted_targets == 0)
+            .count()
+    }
+
     /// A push pass while a durable send waits for the worker.
     pub(super) async fn push_pass_beside_a_waiting_send(&mut self) {
         self.client.waiting_send = Some(Arc::new(|| Box::pin(std::future::ready(()))));
@@ -447,6 +466,52 @@ async fn offline_member_shares_once_after_catching_up_past_every_add() {
         let leaves = device.token_leaves(&group);
         assert!(leaves.contains(&fx.alice.leaf(&group)));
         assert!(leaves.contains(&fx.bob.leaf(&group)));
+    }
+}
+
+/// While a share or removal waits in the group's outbox, a retry adds no copy
+/// of it (mdk#5101). One queued since goes out at once, as for a changed token,
+/// and what the outbox sent late is shared once more, then settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_adds_no_copy_beside_a_waiting_share_or_removal() {
+    for unanswered in [false, true] {
+        let (mut fx, clock) = Fixture::with_settlement_quiescence_ms(0).await;
+        let relay = fx.relay.clone();
+        let group = fx.group.clone();
+        if unanswered {
+            relay.fail_publishes_as_possibly_exposed();
+        } else {
+            relay.fail_publishes_as_unavailable();
+        }
+        let mut copies = Vec::new();
+        for change in 0..3 {
+            if change < 2 {
+                fx.alice.register(&format!("changed-{change}"), &fx.server);
+            } else {
+                fx.alice
+                    .client
+                    .app
+                    .set_native_push_enabled(&fx.alice.label, false)
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                clock.advance_secs(1);
+                assert!(fx.alice.retry().await, "still owed");
+                copies.push(fx.alice.waiting_messages(&group));
+            }
+        }
+        // The first share brings the two parts of the announce it owes.
+        assert_eq!(copies, [3, 3, 3, 4, 4, 4, 5, 5, 5], "{unanswered}");
+
+        relay.allow_publishes();
+        send_retained(&mut fx.alice.client, &group).await;
+        assert_eq!(fx.alice.waiting_messages(&group), 0);
+        assert!(!fx.alice.retry().await, "settled");
+        fx.bob.receive(&relay).await;
+        assert_eq!(
+            fx.bob.token_leaves(&group),
+            BTreeSet::from([fx.bob.leaf(&group)])
+        );
     }
 }
 

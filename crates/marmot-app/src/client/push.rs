@@ -801,15 +801,41 @@ impl AppClient {
         &mut self,
     ) -> Result<notifications::PushRegistrationShareOutcome, AppError> {
         let _pass = self.give_way_to_durable_sends();
-        self.share_push_registration_inner(None)
+        self.share_push_registration_inner(None, false)
             .await
             .map(|(outcome, _)| outcome)
     }
 
+    /// Whether this pass leaves a share or removal owed to `group_id_hex` to
+    /// the group's outbox, which gets an earlier attempt out by itself: another
+    /// copy would only pile up beside it (mdk#5101). Once the outbox is through,
+    /// a later pass sends it afresh, for the epoch the group is in by then, and
+    /// settles it. When the outbox cannot be read, it waits for that pass too.
+    fn left_to_outbox(&self, group_id_hex: &str) -> bool {
+        let Ok(group_id) = hex::decode(group_id_hex).map(GroupId::new) else {
+            return false;
+        };
+        self.runtime
+            .outbox_will_send_push_gossip(&group_id)
+            .unwrap_or_else(|error| {
+                push_warning(
+                    "left_to_outbox",
+                    &AppError::from(error),
+                    "unsent push gossip read failed",
+                );
+                true
+            })
+    }
+
+    /// Send the shares and removals owed. A command about to leave or delete
+    /// `departing_group` waits for what that group is owed, so it goes out even
+    /// beside a copy in the group's outbox; a leave skips its share.
     async fn share_push_registration_inner(
         &mut self,
-        skip_share_group: Option<&str>,
+        departing_group: Option<&str>,
+        skip_its_share: bool,
     ) -> Result<(notifications::PushRegistrationShareOutcome, bool), AppError> {
+        let skip_share_group = departing_group.filter(|_| skip_its_share);
         let account = self.app.account_home().account(&self.state.label)?;
         let settings = self.app.notification_settings(&account.label)?;
         let registration = self.app.stored_push_registration(&account.label)?;
@@ -848,13 +874,19 @@ impl AppClient {
             if self.runtime.relay_wait_yield_requested() {
                 break;
             }
-            attempted_groups.insert(group_id_hex.clone());
-            self.app.mark_push_registration_removal_attempted(
+            let first_attempt = self.app.mark_push_registration_removal_attempted(
                 &account.label,
                 group_id_hex,
                 retired_registration,
                 self.wall_now_ms(),
             )?;
+            if !first_attempt
+                && departing_group != Some(group_id_hex.as_str())
+                && self.left_to_outbox(group_id_hex)
+            {
+                continue;
+            }
+            attempted_groups.insert(group_id_hex.clone());
             // An older removal for the same platform and server whose newer
             // replacement share already completed is superseded; publishing it
             // would look up and retire the active token instead (mdk#4985).
@@ -1177,14 +1209,20 @@ impl AppClient {
                 if self.runtime.relay_wait_yield_requested() {
                     break;
                 }
-                attempted_groups.insert(group_id_hex.clone());
-                self.app.mark_push_registration_share_attempted(
+                let first_attempt = self.app.mark_push_registration_share_attempted(
                     &account.label,
                     group_id_hex,
                     &registration.registration.token_fingerprint,
                     registration.registration.updated_at_ms,
                     self.wall_now_ms(),
                 )?;
+                if !first_attempt
+                    && departing_group != Some(group_id_hex.as_str())
+                    && self.left_to_outbox(group_id_hex)
+                {
+                    continue;
+                }
+                attempted_groups.insert(group_id_hex.clone());
                 let Ok(group_id_bytes) = hex::decode(group_id_hex) else {
                     tracing::warn!(
                         target: "marmot_app::notifications",
@@ -2352,10 +2390,7 @@ impl AppClient {
         // during the leave attempt. If the drain fails or the process crashes,
         // the compensating share is already durably committed in SQLite.
         let drained_other_share = self
-            .drain_existing_push_registration_removals_for_group_inner(
-                group_id,
-                Some(group_id_hex.as_str()),
-            )
+            .drain_existing_push_registration_removals_for_group_inner(group_id, true)
             .await?;
         if let Some(comp) = compensation.as_mut() {
             comp.drained_other_share = drained_other_share;
@@ -2368,7 +2403,7 @@ impl AppClient {
         group_id: &GroupId,
     ) -> Result<(), AppError> {
         let _ = self
-            .drain_existing_push_registration_removals_for_group_inner(group_id, None)
+            .drain_existing_push_registration_removals_for_group_inner(group_id, false)
             .await?;
         Ok(())
     }
@@ -2499,7 +2534,7 @@ impl AppClient {
     async fn drain_existing_push_registration_removals_for_group_inner(
         &mut self,
         group_id: &GroupId,
-        skip_share_group: Option<&str>,
+        skip_its_share: bool,
     ) -> Result<bool, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
         let had_pending_removal = self
@@ -2507,20 +2542,22 @@ impl AppClient {
             .pending_push_registration_removals(&self.state.label)?
             .iter()
             .any(|(pending_group_id, _)| pending_group_id == &group_id_hex);
-        let check_share = skip_share_group.is_none();
+        let check_share = !skip_its_share;
         let had_restoring_share = check_share
             && self.has_pending_push_share_restoring_own_removal(group_id, &group_id_hex)?;
         if !had_pending_removal && !had_restoring_share {
             return Ok(false);
         }
-        let (_, completed_published_share) =
-            match self.share_push_registration_inner(skip_share_group).await {
-                Ok(result) => result,
-                Err(err) => {
-                    self.push_registration_share_queued = true;
-                    return Err(err);
-                }
-            };
+        let (_, completed_published_share) = match self
+            .share_push_registration_inner(Some(&group_id_hex), skip_its_share)
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                self.push_registration_share_queued = true;
+                return Err(err);
+            }
+        };
         let remains_pending = self
             .app
             .pending_push_registration_removals(&self.state.label)?

@@ -2367,6 +2367,153 @@ async fn unsent_push_gossip_holds_back_no_other_send() {
     }
 }
 
+type SharedRoutingRuntime =
+    AccountDeviceRuntime<RecordingAdapter, SharedRouting, RecordingKeyPackages>;
+
+/// The outbox gets push gossip out until enough relays take it, unless it lacks
+/// a relay the group uses now. A queued send may be push gossip too (mdk#5101).
+#[tokio::test]
+async fn the_outbox_sends_push_gossip_until_the_groups_relays_take_it() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("unsent push key");
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"unsent-push-alice");
+    let group = confirmed_fanout_group(&mut alice, "unsent push", vec![]).await;
+    let [first, second, third] = ["first", "second", "third"]
+        .map(|name| TransportEndpoint(format!("wss://unsent-push-{name}.example")));
+    let both = vec![first.clone(), second.clone()];
+    let adapter = RecordingAdapter::default();
+    adapter.possibly_exposed(both.clone());
+    let routing = SharedRouting(Arc::new(Mutex::new(one_ack_routing(&group, both.clone()))));
+    let wall = Arc::new(TestWallClock::new(100));
+    let mut runtime = fanout_runtime(alice, adapter.clone(), routing.clone(), wall.clone());
+    let will_send =
+        |runtime: &SharedRoutingRuntime| runtime.outbox_will_send_push_gossip(&group).unwrap();
+    let message = |kind| app_message_of_kind(runtime.self_id(), &group, kind);
+    let (gossip, chat) = (message(PUSH), message(MARMOT_APP_EVENT_KIND_CHAT));
+
+    assert!(!will_send(&runtime));
+    runtime.send(gossip).await.unwrap();
+    assert!(will_send(&runtime));
+    for (relays, still_reaches_all) in [
+        (vec![first.clone()], true),
+        (vec![first.clone(), third.clone()], false),
+        (both.clone(), true),
+    ] {
+        routing.update(|_| one_ack_routing(&group, relays));
+        assert_eq!(will_send(&runtime), still_reaches_all);
+    }
+    // A group that changes its route id keeps the former route, behind the
+    // current one, to receive on.
+    let former_id = group.as_slice().to_vec();
+    routing.update(|_| {
+        StaticTransportRouting::new(vec![])
+            .with_group_route(group.clone(), vec![7; 32], vec![third])
+            .with_group_route(group.clone(), former_id, both.clone())
+    });
+    assert!(!will_send(&runtime));
+    routing.update(|_| one_ack_routing(&group, both.clone()));
+
+    adapter.possibly_exposed(vec![second]);
+    wall.set(130);
+    runtime.advance_convergence(&group).await.unwrap();
+    assert!(!will_send(&runtime), "one relay is enough here");
+
+    adapter.possibly_exposed(both);
+    runtime.send(chat.clone()).await.unwrap();
+    assert!(
+        !will_send(&runtime),
+        "an unsent chat message is something else"
+    );
+    let SendIntent::AppMessage { payload, .. } = chat else {
+        unreachable!("an app message");
+    };
+    runtime
+        .queue_app_message_with_audit_context(group.clone(), payload, None, Default::default())
+        .await
+        .unwrap();
+    assert!(will_send(&runtime));
+}
+
+/// The outbox stays at a message ahead of push gossip that does not wait for a
+/// relay the group uses now, also when that relay answers. A new send reaches
+/// the relay, so the gossip needs one. The message ahead can be push gossip
+/// that this relay refused for good, such as a list it finds too large
+/// (mdk#5101).
+#[tokio::test]
+async fn push_gossip_behind_a_message_that_passes_a_relay_by_needs_a_new_send() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ahead {
+        PushGossip,
+        ChatMessage,
+        QueuedChatMessage,
+        RefusedChatMessage,
+        RefusedPushGossip,
+    }
+    for case in [
+        Ahead::PushGossip,
+        Ahead::ChatMessage,
+        Ahead::QueuedChatMessage,
+        Ahead::RefusedChatMessage,
+        Ahead::RefusedPushGossip,
+    ] {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = raw_test_key("push behind key");
+        let mut alice = session(dir.path().join("alice.sqlite"), &key, b"push-behind-alice");
+        let group = confirmed_fanout_group(&mut alice, "push behind", vec![]).await;
+        let [away, answering] = ["away", "answering"]
+            .map(|name| TransportEndpoint(format!("wss://push-behind-{name}.example")));
+        let both = vec![away.clone(), answering.clone()];
+        let adapter = RecordingAdapter::default();
+        adapter.possibly_exposed(both.clone());
+        let routing = one_ack_routing(&group, vec![away.clone()]);
+        let routing = SharedRouting(Arc::new(Mutex::new(routing)));
+        let wall = Arc::new(TestWallClock::new(100));
+        let mut runtime = fanout_runtime(alice, adapter.clone(), routing.clone(), wall.clone());
+        let message = |kind| app_message_of_kind(runtime.self_id(), &group, kind);
+        let (gossip, chat) = (message(PUSH), message(MARMOT_APP_EVENT_KIND_CHAT));
+        let accepted = |runtime: &SharedRoutingRuntime| {
+            let fanouts = runtime.outbound_fanouts_for_group(&group).unwrap();
+            let relays = fanouts.iter().map(|sent| sent.outcome().accepted_targets);
+            relays.collect::<Vec<_>>()
+        };
+
+        if matches!(case, Ahead::RefusedChatMessage | Ahead::RefusedPushGossip) {
+            routing.update(|_| one_ack_routing(&group, both.clone()));
+            adapter.script_failures(answering.clone(), vec![blocked(&answering)]);
+        }
+        match (case, chat) {
+            (Ahead::PushGossip | Ahead::RefusedPushGossip, _) => {
+                drop(runtime.send(gossip.clone()).await.unwrap());
+            }
+            (Ahead::QueuedChatMessage, SendIntent::AppMessage { payload, .. }) => {
+                runtime
+                    .queue_app_message_with_audit_context(
+                        group.clone(),
+                        payload,
+                        None,
+                        Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                runtime.advance_convergence(&group).await.unwrap();
+            }
+            (_, chat) => drop(runtime.send(chat).await.unwrap()),
+        }
+        routing.update(|_| one_ack_routing(&group, both));
+        runtime.send(gossip.clone()).await.unwrap();
+
+        adapter.possibly_exposed(vec![away]);
+        wall.set(130);
+        runtime.advance_convergence(&group).await.unwrap();
+        assert_eq!(accepted(&runtime), [0, 0], "{case:?}");
+        let will_send = runtime.outbox_will_send_push_gossip(&group).unwrap();
+        assert!(!will_send, "{case:?}");
+
+        runtime.send(gossip).await.unwrap();
+        assert_eq!(accepted(&runtime), [0, 0, 1], "{case:?}");
+    }
+}
+
 fn recovery_inbox_delivery(account_id: MemberId, message: TransportMessage) -> TransportDelivery {
     TransportDelivery {
         account_id,

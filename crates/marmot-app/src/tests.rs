@@ -5332,6 +5332,12 @@ fn scripted_push_v1_app(root: &std::path::Path) -> (MarmotApp, Arc<ScriptedPushR
     (app, relay)
 }
 
+/// Connectivity is back, so the outbox sends what it still holds for `group`.
+async fn send_retained(client: &mut AppClient, group: &GroupId) {
+    assert!(client.note_connectivity_restored().unwrap() > 0);
+    client.retry_group_convergence(group).await.unwrap();
+}
+
 fn two_group_push_client(app: &MarmotApp) -> impl Future<Output = AppClient> {
     crate::client::boxed(|| async move {
         let mut client = app.client("alice").await.unwrap();
@@ -5463,12 +5469,22 @@ async fn push_registration_update_retry_survives_failure_partial_success_and_res
     assert_eq!(all_failed.failed_groups, 2);
     assert_eq!(all_failed.pending_groups, 2);
 
-    relay.script([true, false]);
+    // The outbox gets one group's share through, and the other's stays in it.
+    let registration = app.push_registration("alice").unwrap().unwrap();
+    let owed = app
+        .pending_push_registration_shares(
+            "alice",
+            &registration.token_fingerprint,
+            registration.updated_at_ms,
+        )
+        .unwrap();
+    let group = GroupId::new(hex::decode(&owed[0]).unwrap());
+    send_retained(&mut client, &group).await;
     let partial = client.share_push_registration().await.unwrap();
     assert_eq!(partial.status, PushRegistrationShareStatus::Pending);
-    assert_eq!(partial.attempted_groups, 2);
+    assert_eq!(partial.attempted_groups, 1);
     assert_eq!(partial.succeeded_groups, 1);
-    assert_eq!(partial.failed_groups, 1);
+    assert_eq!(partial.failed_groups, 0);
     assert_eq!(partial.pending_groups, 1);
 
     drop(client);
@@ -6320,9 +6336,10 @@ async fn delayed_push_removal_does_not_retire_re_shared_v1_token_across_restart(
     let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let mut client = app.client("alice").await.unwrap();
 
-    // 2. Push back on for the same platform and server: removal fails again,
-    //    share succeeds. The completed share supersedes the stale removal.
-    relay.script([false, true]);
+    // 2. Push back on for the same platform and server: the failed removal is
+    //    left to the outbox, share succeeds. The completed share supersedes the
+    //    stale removal.
+    relay.script([true]);
     let reenabled = client
         .upsert_and_share_push_registration(PushPlatform::Fcm, "token-1", &server_a, None)
         .await
@@ -6388,7 +6405,7 @@ async fn delayed_push_removal_does_not_retire_re_shared_v1_token_across_restart(
     assert_eq!(pending_old_server.len(), 1);
     assert_eq!(pending_old_server[0].1.server_pubkey_hex, server_a);
 
-    relay.script([true]);
+    send_retained(&mut client, &group_id).await;
     let drained_old_server = client.share_push_registration().await.unwrap();
     assert_eq!(
         drained_old_server.status,
@@ -6458,7 +6475,7 @@ async fn delayed_push_removal_does_not_retire_re_shared_v1_token_across_restart(
             .len(),
         1
     );
-    relay.script([true]);
+    send_retained(&mut client, &group_id).await;
     let departing_done = client.share_push_registration().await.unwrap();
     assert_eq!(departing_done.status, PushRegistrationShareStatus::Complete);
     assert!(
@@ -6496,7 +6513,7 @@ async fn delayed_push_removal_does_not_retire_re_shared_v1_token_across_restart(
         .unwrap(),
         vec![group_id_hex.clone()]
     );
-    relay.script([false, true]);
+    relay.script([false]);
     let succeeded_on_failed_remove = client
         .remove_push_registration(active_reg.clone())
         .await
@@ -6519,6 +6536,7 @@ async fn delayed_push_removal_does_not_retire_re_shared_v1_token_across_restart(
         1,
         "failed explicit removal must remain queued for retry"
     );
+    send_retained(&mut client, &group_id).await;
     let retried_remove = client.share_push_registration().await.unwrap();
     assert_eq!(retried_remove.status, PushRegistrationShareStatus::Complete);
     assert!(
