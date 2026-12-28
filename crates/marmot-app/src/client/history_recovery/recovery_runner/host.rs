@@ -801,7 +801,6 @@ impl RunnerHost for AccountRunnerHost {
     async fn admit_staged(
         &self,
         deliveries: Vec<TransportDelivery>,
-        scope_group: Option<cgka_traits::GroupId>,
     ) -> Option<Vec<Result<Admitted, &'static str>>> {
         self.on_client(RunnerTurnKind::Admit, move |client| {
             Box::pin(async move {
@@ -818,7 +817,6 @@ impl RunnerHost for AccountRunnerHost {
                         &delivery,
                         &mut inventory,
                         DeliveryFlush::Deferred,
-                        scope_group.as_ref(),
                     )
                     .await
                     {
@@ -886,7 +884,7 @@ impl RunnerHost for AccountRunnerHost {
                 } else if (needs_flush || client.has_pending_recovered_batch_save())
                     && let Err(error) = maybe_block_in_place(
                         client.runtime.block_in_place_on_multi_thread(),
-                        || client.flush_recovered_delivery_batch(scope_group.as_ref()),
+                        || client.flush_recovered_delivery_batch(),
                     )
                 {
                     saw_error = true;
@@ -984,7 +982,7 @@ async fn admit(
     delivery: &TransportDelivery,
     inventory: &mut Vec<InventoryRecord>,
 ) -> Result<Admitted, &'static str> {
-    admit_with_flush(client, delivery, inventory, DeliveryFlush::Immediate, None)
+    admit_with_flush(client, delivery, inventory, DeliveryFlush::Immediate)
         .await
         .map(|(admitted, _)| admitted)
         .map_err(|(kind, _)| kind)
@@ -995,15 +993,9 @@ async fn admit_with_flush(
     delivery: &TransportDelivery,
     inventory: &mut Vec<InventoryRecord>,
     flush: DeliveryFlush,
-    scope_group: Option<&cgka_traits::GroupId>,
 ) -> Result<(Admitted, bool), (&'static str, bool)> {
     let (summary, settled, record, flushed) = client
-        .admit_recovered_delivery_with_flush(
-            delivery,
-            InventoryWrite::NativeTurn,
-            flush,
-            scope_group,
-        )
+        .admit_recovered_delivery_with_flush(delivery, InventoryWrite::NativeTurn, flush)
         .await
         .map_err(|(error, persist_failed)| (error.privacy_safe_kind(), persist_failed))?;
     inventory.extend(record);

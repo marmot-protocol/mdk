@@ -2175,7 +2175,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             // In order; an event the engine kept no trace of, or a failure,
             // ends the turn, so nothing newer of its group goes ahead of it.
             // One it refused for resources does not: it is let go of.
-            let settled = match self.settle_admitted_batch(batch, "admit", None).await? {
+            let settled = match self.settle_admitted_batch(batch, "admit").await? {
                 Ok(settled) => settled,
                 Err(error) => {
                     let kind = AppError::from(error).privacy_safe_kind();
@@ -2201,7 +2201,6 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &mut self,
         batch: Batch,
         method: &'static str,
-        scope_group: Option<cgka_traits::GroupId>,
     ) -> Result<Result<SettledBatch, cgka_traits::storage::StorageError>, PrepareExit> {
         let settled_routes: BTreeSet<TransportReconciliationRoute> = batch
             .events
@@ -2218,7 +2217,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 )
             })
             .unzip();
-        let Some(outcomes) = self.host.admit_staged(deliveries, scope_group).await else {
+        let Some(outcomes) = self.host.admit_staged(deliveries).await else {
             return Err(PrepareExit::Stopped);
         };
         let mut groups = Vec::with_capacity(outcomes.len());
@@ -2365,11 +2364,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 return Ok(AdmitGroupBatch::Empty);
             }
             let settled = match self
-                .settle_admitted_batch(
-                    batch,
-                    "admit_group_batch",
-                    Some(cgka_traits::GroupId::new(group_id.to_vec())),
-                )
+                .settle_admitted_batch(batch, "admit_group_batch")
                 .await?
             {
                 Ok(settled) => settled,
@@ -2386,17 +2381,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let stalled = settled.had_kept_back || settled.failure.is_some();
             if let Some(kind) = settled.failure {
                 // Scope the backoff hold strictly to `group_id` without
-                // tripping account-wide `self.admission.paused_until`. If
-                // `settle_admitted_batch` already held the group for a kept-back
-                // row in this batch, avoid advancing its failure count twice
-                // (mdk#5128).
-                if !settled.had_kept_back {
-                    self.admission.hold(
-                        GroupKey::Group(group_id.to_vec()),
-                        settled.now,
-                        &self.policy,
-                    );
-                }
+                // tripping account-wide `self.admission.paused_until`.
+                self.admission.hold(
+                    GroupKey::Group(group_id.to_vec()),
+                    settled.now,
+                    &self.policy,
+                );
                 tracing::warn!(
                     target: TARGET,
                     method = "catch_up_admission_ingest",

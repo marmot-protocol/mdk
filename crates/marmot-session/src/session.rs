@@ -2820,19 +2820,6 @@ impl AccountDeviceSession {
         &mut self,
         group_id: &GroupId,
     ) -> SessionResult<SessionEffects> {
-        self.advance_convergence_with_outbound_gate(group_id, || true)
-            .await
-    }
-
-    /// Advance convergence while rechecking `allow_outbound` after acquiring
-    /// the Welcome-selection fence so a yield/cancellation arriving while
-    /// waiting on the fence settles inbound inputs without starting a new
-    /// queued outbound drain (mdk#5128).
-    pub(crate) async fn advance_convergence_with_outbound_gate(
-        &mut self,
-        group_id: &GroupId,
-        allow_outbound: impl FnOnce() -> bool,
-    ) -> SessionResult<SessionEffects> {
         tracing::debug!(
             target: TRACE_TARGET,
             method = "advance_convergence",
@@ -2841,14 +2828,7 @@ impl AccountDeviceSession {
         let block_in_place = self.block_in_place_on_multi_thread;
         let results = self
             .run_engine_paused(|engine| {
-                if allow_outbound() {
-                    run_blocking_in_place(block_in_place, || engine.advance_convergence(group_id))
-                } else {
-                    run_blocking_in_place(block_in_place, || {
-                        engine.advance_convergence_inputs(group_id)
-                    })
-                    .map(|_| Vec::new())
-                }
+                run_blocking_in_place(block_in_place, || engine.advance_convergence(group_id))
             })
             .await?;
         tracing::debug!(

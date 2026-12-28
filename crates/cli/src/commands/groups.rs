@@ -164,10 +164,11 @@ where
                             result = run().await;
                             continue;
                         }
-                        Ok(GroupCatchUpOutcome::StillBehind | GroupCatchUpOutcome::TimedOut) => {}
-                        Ok(GroupCatchUpOutcome::Cancelled) => {
-                            return Err(WnError::App(AppError::RuntimeStopping));
-                        }
+                        Ok(
+                            GroupCatchUpOutcome::StillBehind
+                            | GroupCatchUpOutcome::TimedOut
+                            | GroupCatchUpOutcome::Cancelled,
+                        ) => {}
                         Err(WnError::App(
                             err @ (AppError::RuntimeStopping
                             | AppError::TransportClosed
@@ -2272,66 +2273,6 @@ mod tests {
         .await
         .expect_err("fatal RuntimeStopping must propagate");
         assert!(matches!(fatal, WnError::App(AppError::RuntimeStopping)));
-    }
-
-    #[tokio::test]
-    async fn retry_accepting_risks_propagates_cancelled_without_acknowledgement_or_retry() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let group_hex = "0102030405060708090a0b0c0d0e0f10".to_owned();
-
-        for accepted in [
-            AcceptedGroupChangeRisks {
-                stale: true,
-                undelivered: false,
-            },
-            AcceptedGroupChangeRisks::default(),
-        ] {
-            let runs = Arc::new(AtomicUsize::new(0));
-            let acks = Arc::new(AtomicUsize::new(0));
-            let runs_ref = Arc::clone(&runs);
-            let acks_ref = Arc::clone(&acks);
-            let group_for_run = group_hex.clone();
-
-            let err = retry_accepting_risks_with(
-                accepted,
-                move || {
-                    let runs = Arc::clone(&runs_ref);
-                    let g = group_for_run.clone();
-                    async move {
-                        runs.fetch_add(1, Ordering::SeqCst);
-                        Err(WnError::App(AppError::GroupCatchingUp(g)))
-                    }
-                },
-                |_g| async { Ok(GroupCatchUpOutcome::Cancelled) },
-                move |_g| {
-                    let acks = Arc::clone(&acks_ref);
-                    async move {
-                        acks.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    }
-                },
-                |_g| async { Ok(()) },
-            )
-            .await
-            .expect_err("Ok(Cancelled) during shutdown must propagate as an error");
-
-            assert!(
-                matches!(err, WnError::App(AppError::RuntimeStopping)),
-                "expected RuntimeStopping for Ok(Cancelled) with accepted={accepted:?}, got {err:?}"
-            );
-            assert_eq!(
-                acks.load(Ordering::SeqCst),
-                0,
-                "must not acknowledge stale state when catch_up returns Ok(Cancelled)"
-            );
-            assert_eq!(
-                runs.load(Ordering::SeqCst),
-                1,
-                "must not retry the command when catch_up returns Ok(Cancelled)"
-            );
-        }
     }
 
     #[test]

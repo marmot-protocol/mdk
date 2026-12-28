@@ -8659,23 +8659,19 @@ impl AppClient {
         budget: Option<Duration>,
     ) -> Result<crate::GroupCatchUpOutcome, AppError> {
         let deadline = tokio::time::Instant::now() + crate::clamp_group_catch_up_budget(budget);
-        self.catch_up_group_until_cancellable(
-            group_id,
-            deadline,
-            tokio_util::sync::CancellationToken::new(),
-            None,
-        )
-        .await
+        self.catch_up_group_until_cancellable(group_id, deadline, None, &|| false, None)
+            .await
     }
 
     pub(crate) async fn catch_up_group_until_cancellable(
         &mut self,
         group_id: &GroupId,
         deadline: tokio::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        cancelled: &(dyn Fn() -> bool + Sync),
         spawned: Option<&mut history_recovery::recovery_runner::host::SpawnedRunner>,
     ) -> Result<crate::GroupCatchUpOutcome, AppError> {
-        self.catch_up_group_through_runner(group_id, deadline, cancel, spawned)
+        self.catch_up_group_through_runner(group_id, deadline, shutdown, cancelled, spawned)
             .await
     }
 
@@ -9568,111 +9564,6 @@ impl AppClient {
         Ok(())
     }
 
-    fn expired_prior_route_prune_epoch(
-        group_facts: &mut group_facts::GroupFactsCache,
-        runtime: &AppRuntime,
-        group_id: &GroupId,
-        group: &AppGroupRecord,
-    ) -> Option<u64> {
-        if group.prior_nostr_routes.is_empty() {
-            return None;
-        }
-        let facts = group_facts.read(runtime, group_id).ok()?;
-        (!facts.ended
-            && group.has_expired_prior_nostr_routes(facts.epoch)
-            && !runtime
-                .has_pending_convergence_inputs(group_id)
-                .unwrap_or(true))
-        .then_some(facts.epoch)
-    }
-
-    fn sync_group_routing_entry(
-        group_facts: &mut group_facts::GroupFactsCache,
-        runtime: &AppRuntime,
-        routing: &AppTransportRouting,
-        group_id: &GroupId,
-        group: &AppGroupRecord,
-        method: &'static str,
-    ) -> bool {
-        let terminal = match group_facts.read(runtime, group_id) {
-            Ok(facts) => facts.ended,
-            Err(error)
-                if matches!(
-                    error.as_engine_error(),
-                    Some(EngineError::GroupNotHydrated(_))
-                ) =>
-            {
-                return false;
-            }
-            Err(_) => false,
-        };
-        if terminal {
-            return routing.replace_group_routes(group_id, Vec::new());
-        }
-        match group.transport_subscriptions(group_id) {
-            Ok(subscriptions) => routing.replace_group_routes(group_id, subscriptions),
-            Err(_) => {
-                tracing::warn!(
-                    target: "marmot_app::client",
-                    method = method,
-                    error_kind = "invalid_persisted_group_route",
-                    "skipping malformed persisted group route",
-                );
-                false
-            }
-        }
-    }
-
-    /// Reconcile either one target group's routes or every group's routes.
-    pub(crate) fn refresh_group_routes_for_scope(
-        &mut self,
-        scope_group: Option<&GroupId>,
-    ) -> Result<GroupRouteRefresh, AppError> {
-        match scope_group {
-            Some(group_id) => self.refresh_group_route(group_id),
-            None => self.refresh_group_routes(),
-        }
-    }
-
-    /// Reconcile a single group's current and still-live prior transport
-    /// subscriptions without pruning or touching unrelated groups' retained
-    /// routes (mdk#5128).
-    pub(crate) fn refresh_group_route(
-        &mut self,
-        group_id: &GroupId,
-    ) -> Result<GroupRouteRefresh, AppError> {
-        let mut refresh = GroupRouteRefresh::default();
-        let prune_epoch = self.state.groups.get(group_id).and_then(|group| {
-            Self::expired_prior_route_prune_epoch(
-                &mut self.group_facts,
-                &self.runtime,
-                group_id,
-                group,
-            )
-        });
-        if let Some(epoch) = prune_epoch
-            && let Some(group) = self.state.groups.get_mut(group_id)
-            && group.prune_prior_nostr_routes(epoch)
-        {
-            self.pending_group_projection_updates
-                .insert(group.group_id_hex.clone());
-            refresh.state_pruned = true;
-        }
-        if let Some(group) = self.state.groups.get(group_id)
-            && Self::sync_group_routing_entry(
-                &mut self.group_facts,
-                &self.runtime,
-                &self.routing,
-                group_id,
-                group,
-                "refresh_group_route",
-            )
-        {
-            refresh.routing_changed = true;
-        }
-        Ok(refresh)
-    }
-
     /// Reconcile every group's current and still-live prior transport
     /// subscriptions, returning whether any installed route changed.
     pub(crate) fn refresh_group_routes(&mut self) -> Result<GroupRouteRefresh, AppError> {
@@ -9686,17 +9577,25 @@ impl AppClient {
         // reconciliation.
         let mut to_prune = Vec::new();
         for group in &self.state.groups {
+            if group.prior_nostr_routes.is_empty() {
+                continue;
+            }
             let Ok(group_id_bytes) = hex::decode(&group.group_id_hex) else {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            if let Some(epoch) = Self::expired_prior_route_prune_epoch(
-                &mut self.group_facts,
-                &self.runtime,
-                &group_id,
-                group,
-            ) {
-                to_prune.push((group_id, epoch));
+            let Ok(facts) = self.group_facts.read(&self.runtime, &group_id) else {
+                continue;
+            };
+            if facts.ended || !group.has_expired_prior_nostr_routes(facts.epoch) {
+                continue;
+            }
+            if !self
+                .runtime
+                .has_pending_convergence_inputs(&group_id)
+                .unwrap_or(true)
+            {
+                to_prune.push((group_id, facts.epoch));
             }
         }
         for (group_id, epoch) in to_prune {
@@ -9719,14 +9618,34 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            if Self::sync_group_routing_entry(
-                &mut self.group_facts,
-                &self.runtime,
-                &self.routing,
-                &group_id,
-                group,
-                "refresh_group_routes",
-            ) {
+            let terminal = match self.group_facts.read(&self.runtime, &group_id) {
+                Ok(facts) => facts.ended,
+                Err(error)
+                    if matches!(
+                        error.as_engine_error(),
+                        Some(EngineError::GroupNotHydrated(_))
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => false,
+            };
+            if terminal {
+                if self.routing.replace_group_routes(&group_id, Vec::new()) {
+                    refresh.routing_changed = true;
+                }
+                continue;
+            }
+            let Ok(subscriptions) = group.transport_subscriptions(&group_id) else {
+                tracing::warn!(
+                    target: "marmot_app::client",
+                    method = "refresh_group_routes",
+                    error_kind = "invalid_persisted_group_route",
+                    "skipping malformed persisted group route",
+                );
+                continue;
+            };
+            if self.routing.replace_group_routes(&group_id, subscriptions) {
                 refresh.routing_changed = true;
             }
         }

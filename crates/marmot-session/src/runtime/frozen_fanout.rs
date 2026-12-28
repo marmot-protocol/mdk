@@ -700,7 +700,7 @@ where
 
     /// The signal by which the owner of the current pass asks it to yield to
     /// a waiting send, if the pass has one.
-    pub(super) fn relay_wait_yield(&self) -> Option<RelayWaitYield> {
+    fn relay_wait_yield(&self) -> Option<RelayWaitYield> {
         self.publication_progress
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -713,24 +713,6 @@ where
     /// send.
     pub fn relay_wait_yield_requested(&self) -> bool {
         self.relay_wait_yield()
-            .is_some_and(|signal| signal.now_or_never().is_some())
-    }
-
-    /// The yield signal when the current pass is also permitted to defer new
-    /// queued outbound drains (used by bounded single-group catch-up so caller
-    /// cancellation or deadline expiration does not start new outbound work,
-    /// without altering ordinary scheduled convergence passes; mdk#5128).
-    pub(super) fn outbound_drain_yield(&self) -> Option<RelayWaitYield> {
-        self.publication_progress
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .filter(|progress| progress.defer_outbound_on_yield)
-            .map(|progress| progress.relay_wait_yield.clone())
-    }
-
-    pub(super) fn outbound_drain_yield_requested(&self) -> bool {
-        self.outbound_drain_yield()
             .is_some_and(|signal| signal.now_or_never().is_some())
     }
 

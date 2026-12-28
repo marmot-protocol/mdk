@@ -706,32 +706,15 @@ where
     /// Warm the event limits a size check of `recipients`' Welcomes, and of
     /// the commit to `group_id` that adds them, reads (mdk#3499). Awaited
     /// before the command, so the check inside it waits on nothing. A failed
-    /// lookup leaves its limit unknown, which admits the event. When a bounded
-    /// catch-up pass's yield signal fires (caller deadline, cancellation, or
-    /// shutdown — where new queued outbound drains are also deferred), warmup
-    /// yields immediately rather than holding the worker past the caller's
-    /// bound; ordinary scheduled passes keep awaiting the lookup so queued
-    /// invites are never drained without their size check (mdk#5128).
+    /// lookup leaves its limit unknown, which admits the event.
     pub(super) async fn warm_size_check_limits(
         &self,
         group_id: Option<&GroupId>,
         recipients: &[MemberId],
     ) {
         let endpoints = size_check_endpoints(&self.routing, group_id, recipients);
-        if endpoints.is_empty() {
-            return;
-        }
-        let Some(yield_signal) = self.outbound_drain_yield() else {
+        if !endpoints.is_empty() {
             self.adapter.warm_event_limits(&endpoints).await;
-            return;
-        };
-        if yield_signal.clone().now_or_never().is_some() {
-            return;
-        }
-        tokio::select! {
-            biased;
-            () = yield_signal => {}
-            () = self.adapter.warm_event_limits(&endpoints) => {}
         }
     }
 
@@ -1027,35 +1010,15 @@ where
         .await
     }
 
-    /// As above, and yield dispensable relay waits as [`Self::yield_relay_waits_to`]
-    /// does when the owner has foreground work.
+    /// As above, and yield relay waits as [`Self::yield_relay_waits_to`] does
+    /// when the owner has foreground work.
     pub async fn advance_convergence_with_publication_progress_and_yield(
         &mut self,
         group_id: &GroupId,
         observe: PublicationProgressObserver,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> AccountResult<AccountDeviceEffects> {
-        let _pass = self.begin_publication_pass(observe, yield_requested, false);
-        self.advance_convergence(group_id).await
-    }
-
-    /// Bounded single-group catch-up variant of
-    /// [`Self::advance_convergence_with_publication_progress_and_yield`]: once
-    /// `yield_requested` resolves (caller drop, shutdown, or catch-up deadline),
-    /// optional relay waits and size-limit lookups yield AND starting new queued
-    /// outbound drains defers to a later quiet pass while inbound convergence
-    /// still settles via `advance_convergence_inputs` (mdk#5128). Ordinary
-    /// scheduled passes keep using
-    /// [`Self::advance_convergence_with_publication_progress_and_yield`] so
-    /// foreground sends in other chats never defer queued outbound work.
-    #[doc(hidden)]
-    pub async fn advance_convergence_for_catch_up(
-        &mut self,
-        group_id: &GroupId,
-        observe: PublicationProgressObserver,
-        yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> AccountResult<AccountDeviceEffects> {
-        let _pass = self.begin_publication_pass(observe, yield_requested, true);
+        let _pass = self.begin_publication_pass(observe, yield_requested);
         self.advance_convergence(group_id).await
     }
 
@@ -1071,14 +1034,13 @@ where
         &self,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> PublicationProgressGuard {
-        self.begin_publication_pass(Arc::new(|_, _| {}), yield_requested, false)
+        self.begin_publication_pass(Arc::new(|_, _| {}), yield_requested)
     }
 
     fn begin_publication_pass(
         &self,
         observe: PublicationProgressObserver,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
-        defer_outbound_on_yield: bool,
     ) -> PublicationProgressGuard {
         let slot = self.publication_progress.clone();
         let previous = slot
@@ -1087,7 +1049,6 @@ where
             .replace(PublicationProgress {
                 observe,
                 relay_wait_yield: yield_requested.boxed().shared(),
-                defer_outbound_on_yield,
             });
         PublicationProgressGuard { slot, previous }
     }
@@ -1101,6 +1062,9 @@ where
         // before the targeted lookup so this same scheduled pass can resume
         // those exact frozen bytes instead of waiting for another wake.
         let _ = self.session.ensure_group_hydrated(group_id)?;
+        // A queued invite this pass drains is checked for size.
+        let invitees = self.session.queued_invitees(group_id)?;
+        self.warm_size_check_limits(Some(group_id), &invitees).await;
         // Retry the group's already-frozen transport events before producing
         // any newer convergence work. This preserves send order and ensures a
         // scheduled outbound wake actually drives the exact retained bytes.
@@ -1117,27 +1081,12 @@ where
             || self
                 .queued_ratchet_tree_upload_retry_delay_ms(group_id)?
                 .is_some();
-        if !queued_intents_blocked && !self.outbound_drain_yield_requested() {
-            // A queued invite this pass drains is checked for size; bounded
-            // catch-up passes yield warmup and defer the drain together when
-            // their yield signal fires, while ordinary passes always warm
-            // limits before draining (mdk#5128).
-            let invitees = self.session.queued_invitees(group_id)?;
-            self.warm_size_check_limits(Some(group_id), &invitees).await;
-        }
-        // Required publication barriers — or a catch-up yield requested before
-        // draining new outbound work (including while waiting on the
-        // Welcome-selection fence) — must not prevent inbound convergence from
-        // settling, even while a relay or optional limit lookup is stalled.
-        let effects = if queued_intents_blocked || self.outbound_drain_yield_requested() {
+        // Required publication barriers must not prevent inbound convergence
+        // from settling, even while the corresponding relay is unavailable.
+        let effects = if queued_intents_blocked {
             self.session.advance_convergence_inputs(group_id).await?
         } else {
-            let yield_requested = self.outbound_drain_yield();
-            self.session
-                .advance_convergence_with_outbound_gate(group_id, move || {
-                    !yield_requested.is_some_and(|signal| signal.now_or_never().is_some())
-                })
-                .await?
+            self.session.advance_convergence(group_id).await?
         };
         output.extend(self.publish_session_effects(effects).await?);
         Ok(output)

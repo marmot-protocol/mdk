@@ -248,7 +248,6 @@ type RelayWaitYield = futures::future::Shared<futures::future::BoxFuture<'static
 struct PublicationProgress {
     observe: PublicationProgressObserver,
     relay_wait_yield: RelayWaitYield,
-    defer_outbound_on_yield: bool,
 }
 type PublicationProgressSlot = Arc<std::sync::Mutex<Option<PublicationProgress>>>;
 

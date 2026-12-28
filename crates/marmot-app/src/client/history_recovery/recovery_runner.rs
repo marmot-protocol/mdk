@@ -373,12 +373,10 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     /// Hand one bounded batch to the account's recovered-ingest path in one
     /// worker command. Return only the attempted prefix, stopping on a hold,
     /// failure, self-removal or effects needing publication. `None` once the
-    /// worker is gone; an error is its privacy-safe kind. When `scope_group` is
-    /// `Some`, route reconciliation stays scoped to that group (mdk#5128).
+    /// worker is gone; an error is its privacy-safe kind.
     async fn admit_staged(
         &self,
         deliveries: Vec<TransportDelivery>,
-        scope_group: Option<cgka_traits::GroupId>,
     ) -> Option<Vec<Result<Admitted, &'static str>>>;
 
     /// Unix seconds.
