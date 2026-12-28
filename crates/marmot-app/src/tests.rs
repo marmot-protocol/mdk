@@ -193,14 +193,49 @@ fn scripted_client(
         AppClient,
     ),
 > {
+    scripted_client_with_optional_clock(dir, label, relays, None)
+}
+
+fn scripted_client_with_clock(
+    dir: &tempfile::TempDir,
+    label: &str,
+    relays: &[&str],
+    clock: ManualSessionClock,
+) -> impl std::future::Future<
+    Output = (
+        AccountSummary,
+        Arc<ScriptedPushRelayClient>,
+        MarmotApp,
+        AppClient,
+    ),
+> {
+    scripted_client_with_optional_clock(dir, label, relays, Some(clock))
+}
+
+fn scripted_client_with_optional_clock(
+    dir: &tempfile::TempDir,
+    label: &str,
+    relays: &[&str],
+    clock: Option<ManualSessionClock>,
+) -> impl std::future::Future<
+    Output = (
+        AccountSummary,
+        Arc<ScriptedPushRelayClient>,
+        MarmotApp,
+        AppClient,
+    ),
+> {
     crate::client::boxed(move || async move {
         let account = AccountHome::open(dir.path()).create_account(label).unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relays(
+        let mut app = MarmotApp::with_relays(
             dir.path(),
             relays.iter().map(|url| (*url).to_owned()).collect(),
         )
         .with_test_relay_client(relay.clone());
+        if let Some(clock) = clock {
+            app = app.with_session_clock_for_test(clock);
+        }
         let client = app.client(label).await.unwrap();
         (account, relay, app, client)
     })
@@ -5444,7 +5479,7 @@ async fn disable_native_push_removal_body() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn push_registration_update_retry_survives_failure_partial_success_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (app, relay) = scripted_push_v1_app(dir.path());
@@ -6953,7 +6988,7 @@ async fn replacing_loopback_outbox_copies_new_public_relay_lists_to_indexer() {
     .expect("replacement public lists must reach the indexer on the first edit");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn confirmed_bootstrap_retry_republishes_public_indexer_copies() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -7314,7 +7349,7 @@ async fn stalled_indexer_does_not_delay_profile_publish_return() {
     relay.indexer_publish_release.notify_waiters();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn generated_account_setup_records_distinct_network_ready_phases() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -7455,7 +7490,7 @@ async fn relay_list_zero_ack_does_not_advance_the_local_projection() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn partial_generated_bootstrap_keeps_the_journaled_identity_for_retry() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -7549,7 +7584,7 @@ fn profile_content(profile: &Option<UserProfileMetadata>) -> Option<UserProfileM
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn generated_identity_publishes_supplied_initial_profile_as_first_kind0() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -7625,7 +7660,7 @@ async fn generated_identity_publishes_supplied_initial_profile_as_first_kind0() 
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn initial_profile_retry_returns_the_profile_a_running_bootstrap_publishes() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -7717,7 +7752,7 @@ async fn initial_profile_retry_returns_the_profile_a_running_bootstrap_publishes
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn generated_identity_returns_before_bootstrap_publication_unblocks() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -7968,7 +8003,7 @@ async fn generated_setup_resume_context_failures_do_not_block_runtime_start() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn generated_identity_restart_resumes_every_durable_setup_phase() {
     for phase in [
         marmot_account::AccountSetupPhase::LocalStateCreated,
@@ -8128,7 +8163,7 @@ async fn concurrent_generated_identity_calls_converge_on_one_local_attempt() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn confirmed_generated_bootstrap_republishes_when_projection_is_missing() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -8205,7 +8240,7 @@ async fn confirmed_generated_bootstrap_republishes_when_projection_is_missing() 
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn generated_setup_publishes_only_the_requested_relay_lists() {
     // mdk#2359: the worker's setup KeyPackage lane published the app's relays
     // as the account's lists alongside the setup bootstrap's chosen lists.
@@ -8272,7 +8307,7 @@ async fn generated_setup_publishes_only_the_requested_relay_lists() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn generated_setup_key_packages_stay_on_the_requested_relays() {
     // mdk#2359: until the bootstrap projects its NIP-65 list, KeyPackage
     // routing fell back to the app's relays.
@@ -24080,11 +24115,17 @@ async fn a_send_that_reaches_the_transport_reports_published() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn unavailable_send_retries_the_exact_event_after_transport_recovers() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, relay, app, mut setup_client) =
-        scripted_client(&dir, "sender", &["wss://send-recovery.example"]).await;
+    let clock = ManualSessionClock::from_system_now();
+    let (_, relay, app, mut setup_client) = scripted_client_with_clock(
+        &dir,
+        "sender",
+        &["wss://send-recovery.example"],
+        clock.clone(),
+    )
+    .await;
     let group_id = create_test_group(&mut setup_client, "send recovery", &[]).await;
     drop(setup_client);
 
@@ -24144,6 +24185,7 @@ async fn unavailable_send_retries_the_exact_event_after_transport_recovers() {
             if timeline.messages[0].source_message_id_hex.is_some() {
                 break;
             }
+            clock.advance_ms(20);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
@@ -24182,7 +24224,7 @@ async fn unavailable_send_retries_the_exact_event_after_transport_recovers() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn connectivity_restored_wakes_a_retained_send_before_the_retry_timer() {
     let dir = tempfile::tempdir().unwrap();
     let (_, relay, app, mut setup_client) =
@@ -24253,20 +24295,26 @@ async fn connectivity_restored_wakes_a_retained_send_before_the_retry_timer() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn connectivity_restored_during_reconnect_wakes_the_retained_send() {
     retained_send_recovers_after_reconnect(true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn consumer_exit_automatically_reactivates_and_retries_the_retained_send() {
     retained_send_recovers_after_reconnect(false).await;
 }
 
 async fn retained_send_recovers_after_reconnect(host_wake: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let (_, relay, app, mut setup_client) =
-        scripted_client(&dir, "sender", &["wss://reconnect-send-recovery.example"]).await;
+    let clock = ManualSessionClock::from_system_now();
+    let (_, relay, app, mut setup_client) = scripted_client_with_clock(
+        &dir,
+        "sender",
+        &["wss://reconnect-send-recovery.example"],
+        clock.clone(),
+    )
+    .await;
     let group_id = create_test_group(&mut setup_client, "reconnect send recovery", &[]).await;
     drop(setup_client);
 
@@ -24351,7 +24399,8 @@ async fn retained_send_recovers_after_reconnect(host_wake: bool) {
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            clock.advance_ms(20);
+            tokio::time::advance(Duration::from_millis(20)).await;
         }
     })
     .await
@@ -24452,11 +24501,17 @@ async fn eventless_drain_projects_every_retained_send_it_publishes() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn two_unavailable_sends_retry_once_in_order_after_transport_recovers() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, relay, app, mut setup_client) =
-        scripted_client(&dir, "sender", &["wss://ordered-recovery.example"]).await;
+    let clock = ManualSessionClock::from_system_now();
+    let (_, relay, app, mut setup_client) = scripted_client_with_clock(
+        &dir,
+        "sender",
+        &["wss://ordered-recovery.example"],
+        clock.clone(),
+    )
+    .await;
     let group_id = create_test_group(&mut setup_client, "ordered recovery", &[]).await;
     drop(setup_client);
 
@@ -24499,6 +24554,7 @@ async fn two_unavailable_sends_retry_once_in_order_after_transport_recovers() {
             {
                 break;
             }
+            clock.advance_ms(20);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
@@ -24518,7 +24574,7 @@ async fn two_unavailable_sends_retry_once_in_order_after_transport_recovers() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn unavailable_group_invite_retries_the_exact_commit_after_transport_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
