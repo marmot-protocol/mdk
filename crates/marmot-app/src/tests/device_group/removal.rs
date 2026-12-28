@@ -979,7 +979,7 @@ fn assert_deactivated(runtime: &MarmotAppRuntime) -> impl std::future::Future<Ou
         let managed = || runtime.accounts().managed_accounts().unwrap().remove(0);
         tokio::time::timeout(Duration::from_secs(10), async {
             while managed().running {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await

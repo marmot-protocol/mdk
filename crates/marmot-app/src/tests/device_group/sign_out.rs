@@ -541,7 +541,7 @@ async fn sign_out_and_wipe_leaves_every_chat_when_siblings_are_not_reached() {
 /// laptop's entry already reads `leaving`, so the wipe's first step would
 /// confirm it, but that step waits behind a message held at its relay until
 /// the deadline has passed: the laptop tries to leave every chat itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_confirmation_after_the_deadline_counts_as_not_reached() {
     let (mut devices, group) = tagging_devices().await;
     let chat = chat_with_both(&mut devices).await;
@@ -699,7 +699,7 @@ async fn shutting_down_ends_a_wipes_worker_retry_without_waiting_for_its_deadlin
 /// only its SelfRemove from a chat bob administers and its slot's
 /// deletion. It takes no step-down in a chat its account and bob both
 /// administer, so it keeps its leaf there and reports why (mdk#2818).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
     let (mut devices, group) = linked_devices().await;
     // Keep this chat older than private stock: founding Adds include siblings
@@ -873,7 +873,7 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
 /// before its `leaving` commit could go out, leaves the account not signing
 /// out, so its maintenance and removal note run again. MarmotKit's export
 /// keeps the wipe running instead.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_cancelled_sign_out_leaves_the_account_not_signing_out() {
     let (mut devices, _group) = tagging_devices().await;
     chat_with_both(&mut devices).await;
