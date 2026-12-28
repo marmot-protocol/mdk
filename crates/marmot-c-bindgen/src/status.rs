@@ -161,8 +161,8 @@ const ASSIGNMENTS: &[Assignment] = statuses! {
     /// Signal sticker import was refused or failed. Import is refused before
     /// any network call while its fetch cannot be pinned.
     StickerImport = 114,
-    /// Signal sticker import is currently unavailable. Reserved while import
-    /// is disabled; kept so hosts' exhaustive status handling stays stable.
+    /// Reserved: no call returns this while Signal sticker import is disabled.
+    /// A refused import returns `MARMOT_STATUS_STICKER_IMPORT` (114).
     StickerImportUnsupported = 115,
     /// This device was unlinked from the account by its other devices. The
     /// account stays signed out here: wipe it, then link the device again.
