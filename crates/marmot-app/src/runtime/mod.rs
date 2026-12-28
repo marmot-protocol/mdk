@@ -6849,6 +6849,22 @@ impl MarmotAppRuntime {
             .poll_votes(&account.label, group_id_hex, poll_event_id, after, limit)
     }
 
+    /// Resolve thread placement from local storage without sending or uploading.
+    /// An unavailable parent or root returns None; a storage error propagates.
+    pub fn thread_reply_context(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        parent_message_id: &str,
+    ) -> Result<Option<crate::ThreadReplyContext>, AppError> {
+        let account = self.accounts.resolve(account_ref)?;
+        self.accounts.app.thread_reply_context(
+            &account.label,
+            &hex::encode(group_id.as_slice()),
+            parent_message_id,
+        )
+    }
+
     pub fn timeline_message(
         &self,
         account_ref: &str,

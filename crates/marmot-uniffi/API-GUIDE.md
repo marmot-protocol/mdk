@@ -1861,6 +1861,20 @@ finish after cancellation, so refresh before retrying.
 
 Send `text` as a reply that quotes `target_message_id`.
 
+### `Marmot::thread_reply_context`
+
+**Current.**
+
+Check whether this device can place a new thread reply to `parent_message_id`, for example before uploading its
+attachments. The result holds the root's id and the kinds and authors of the root and parent, for the thread tags of
+`create_tagged_poll` or `send_tagged_sticker`. It reads local storage only: nothing is uploaded or published. `None`
+means the parent is not stored here, is deleted or has no known sender, or that this device knows neither the thread's
+root nor its kind and author. Any other problem, such as an unknown account or a storage failure, is an error.
+
+The answer can change before you send. `send_thread_message` and `submit_thread_message` check the parent again and
+build their own thread tags, so do not pass them these values. Polls and stickers send the tags you give them without
+that check, so ask right before you send one. The call blocks on storage; keep it off the UI thread.
+
 ### `Marmot::send_thread_message`
 
 **Current.**

@@ -3148,6 +3148,16 @@ Stable anonymous install id for telemetry. Free with `marmot_string_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmottelemetry_install_id)
 
+### `marmot_thread_reply_context`
+
+Check from local storage whether a thread reply to `parent_message_id` can be placed, writing its root and parent to `out`. `MARMOT_STATUS_OK` with NULL in `out` means that the parent or the thread's root is unavailable; other statuses are failures. Free a non-NULL result with `marmot_thread_reply_context_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotthread_reply_context)
+
+### `marmot_thread_reply_context_free`
+
+Free a context returned by `marmot_thread_reply_context`. NULL is a no-op.
+
 ### `marmot_timeline_messages`
 
 Materialized timeline read. Free the page with `marmot_timeline_page_free`.

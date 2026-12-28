@@ -385,6 +385,92 @@ impl EventKey {
             && self.archive == Some(archived)
     }
 }
+/// A NULL context with `Ok` means "cannot be placed"; a failure is a status.
+#[test]
+fn thread_reply_context_separates_unavailable_from_failed() {
+    let mut fixture = ClientFixture::new();
+    fixture.populate();
+    let sent_id = |sent: *mut marmot_c::types::account::MarmotSendSummary| {
+        let summary = unsafe { sent.as_ref() }.expect("a send returns a summary");
+        assert_eq!(summary.message_ids_len, 1);
+        let id = unsafe { std::ffi::CStr::from_ptr(*summary.message_ids) }.to_owned();
+        unsafe { marmot_c::types::account::marmot_send_summary_free(sent) };
+        id
+    };
+    let mut sent = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            marmot_c::commands::marmot_send_text(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                c"root".as_ptr(),
+                &mut sent,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    let root = sent_id(sent);
+    // A reply is another kind than its root, so swapped fields would show.
+    assert_eq!(
+        unsafe {
+            marmot_c::commands::marmot_send_thread_message(
+                fixture.client,
+                fixture.account.as_ptr(),
+                fixture.a.as_ptr(),
+                root.as_ptr(),
+                c"reply".as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut sent,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    let reply = sent_id(sent);
+
+    let context = |group: &std::ffi::CStr, parent: &std::ffi::CStr| {
+        let mut out = std::ptr::dangling_mut();
+        let status = unsafe {
+            marmot_c::commands::marmot_thread_reply_context(
+                fixture.client,
+                fixture.account.as_ptr(),
+                group.as_ptr(),
+                parent.as_ptr(),
+                &mut out,
+            )
+        };
+        (status, out)
+    };
+    let (status, found) = context(&fixture.a, &reply);
+    assert_eq!(status, MarmotStatus::Ok);
+    let record = unsafe { found.as_ref() }.expect("a stored parent has a context");
+    for (field, expected) in [
+        (record.root_message_id_hex, &root),
+        (record.root_author, &fixture.account),
+        (record.parent_author, &fixture.account),
+    ] {
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(field) },
+            expected.as_c_str()
+        );
+    }
+    assert_eq!((record.root_kind, record.parent_kind), (9, 1111));
+    unsafe { marmot_c::types::timeline::marmot_thread_reply_context_free(found) };
+
+    // The message is in group A, so group B cannot place a reply to it.
+    let (status, unavailable) = context(&fixture.b, &root);
+    assert_eq!(status, MarmotStatus::Ok);
+    assert!(unavailable.is_null());
+    unsafe { marmot_c::types::timeline::marmot_thread_reply_context_free(unavailable) };
+
+    let (status, failed) = context(c"not-hex", &root);
+    assert_eq!(status, MarmotStatus::InvalidHex);
+    assert!(failed.is_null());
+}
+
 struct Events(*mut MarmotEventsSubscription);
 impl Events {
     fn new(client: *mut MarmotClient) -> Self {
