@@ -611,7 +611,7 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         ),
         "{replay:?}"
     );
-    assert_read_only("contained replay probe");
+    assert_read_only("replay probe");
 
     let policy = CanonicalizationPolicy::default();
     let canon_result = canonicalize_stored_openmls_messages(

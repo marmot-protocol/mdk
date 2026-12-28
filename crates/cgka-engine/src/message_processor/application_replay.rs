@@ -247,9 +247,8 @@ impl<S: StorageProvider> Engine<S> {
             // whose authenticated observation still lacks source-epoch metadata
             // read the retained anchor: unauthentic rows become
             // `EpochInvalidated` without blocking later rows, while real
-            // storage or restore errors on authentic late rows roll back
-            // ratchet consumption cleanly.
-            let mut attempted_rewind = false;
+            // storage errors on authentic late rows roll back ratchet
+            // consumption cleanly.
             let tx_result = self.storage.with_transaction(|storage| {
                 let mut observations = if horizon_reason.is_none() {
                     process_current_openmls_application(storage, group_id, &message, profile)?
@@ -278,10 +277,8 @@ impl<S: StorageProvider> Engine<S> {
                             )?;
                         }
                     } else {
-                        attempted_rewind = true;
                         let source = retained_anchor_application_source(
                             storage,
-                            &self.rewinds,
                             &self.crypto,
                             group_id,
                             EpochId(source_epoch),
@@ -320,9 +317,6 @@ impl<S: StorageProvider> Engine<S> {
                 crate::test_crash_hooks::pause_if_requested("canonical-application-before-commit");
                 Ok::<_, OpenMlsProjectionError>((events, invalidated, fetched_source))
             });
-            if attempted_rewind {
-                self.quarantine_failed_rewinds();
-            }
             let (events, invalidated, fetched_source) = tx_result.map_err(replay_error)?;
             if let Some(source) = fetched_source {
                 late_sources.insert(source_epoch, source);

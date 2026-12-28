@@ -7,6 +7,7 @@ use super::route_wrapped_group_message;
 use super::{AdminLeaveEntry, LeaveRedrive, LeaveStep, PendingProposals};
 use crate::engine::Engine;
 use crate::group_lifecycle::{self};
+use crate::overlay_storage::OverlayStorage;
 use crate::provider::EngineOpenMlsProvider;
 use cgka_traits::app_components::GROUP_ADMIN_POLICY_COMPONENT_ID;
 use cgka_traits::engine::{EpochPin, OutboundWelcome, SendIntent, SendResult};
@@ -1036,10 +1037,9 @@ impl<S: StorageProvider> Engine<S> {
         Ok((commit, welcome))
     }
 
-    /// Measure an inline invite's `OutboundWelcome`s inside a read-only
-    /// copy-on-write overlay (or rolled-back transaction on backends without
-    /// read-only overlays), with zero durable SQLite, OpenMLS, cache, or
-    /// `epoch_manager` mutations, returning `(welcomes, all_invitees_support_0xf2e1)`.
+    /// Measure an inline invite's `OutboundWelcome`s on an in-memory copy of
+    /// the stored state, changing neither the engine's caches nor its
+    /// `epoch_manager`, and return `(welcomes, all_invitees_support_0xf2e1)`.
     pub fn measure_inline_invite_welcomes(
         &self,
         group_id: &GroupId,
@@ -1047,63 +1047,29 @@ impl<S: StorageProvider> Engine<S> {
         initial_admins: Vec<MemberId>,
     ) -> Result<(Vec<OutboundWelcome>, bool), EngineError> {
         let existing = self.live_group_record(group_id)?;
-        if self.storage.supports_readonly_overlay() {
-            return crate::overlay_storage::OverlayStorage::run_read_only(
-                self.storage.as_ref(),
-                |overlay| {
-                    self.measure_inline_invite_welcomes_on(
-                        overlay,
-                        &existing,
-                        group_id,
-                        key_packages,
-                        initial_admins,
-                    )
-                },
-            );
-        }
-        enum DryExit {
-            Measured(Vec<OutboundWelcome>, bool),
-            Storage(StorageError),
-            Engine(EngineError),
-        }
-        impl From<StorageError> for DryExit {
-            fn from(error: StorageError) -> Self {
-                Self::Storage(error)
-            }
-        }
-        let res = self
-            .storage
-            .with_transaction(|storage| -> Result<(), DryExit> {
-                match self.measure_inline_invite_welcomes_on(
-                    storage,
-                    &existing,
-                    group_id,
-                    key_packages,
-                    initial_admins,
-                ) {
-                    Ok((welcomes, all_support)) => Err(DryExit::Measured(welcomes, all_support)),
-                    Err(err) => Err(DryExit::Engine(err)),
-                }
-            });
-        match res {
-            Err(DryExit::Measured(welcomes, all_support)) => Ok((welcomes, all_support)),
-            Err(DryExit::Storage(err)) => Err(err.into()),
-            Err(DryExit::Engine(err)) => Err(err),
-            Ok(()) => Err(EngineError::Backend(
-                "dry invite measurement exited without result".into(),
-            )),
-        }
+        OverlayStorage::run_read_only(self.storage.as_ref(), |storage| {
+            self.measure_inline_invite_welcomes_on(
+                storage,
+                &existing,
+                group_id,
+                key_packages,
+                initial_admins,
+            )
+        })
     }
 
-    fn measure_inline_invite_welcomes_on<P: StorageProvider>(
+    fn measure_inline_invite_welcomes_on(
         &self,
-        storage: &P,
+        storage: &OverlayStorage<'_, S>,
         existing: &cgka_traits::group::Group,
         group_id: &GroupId,
         key_packages: Vec<cgka_traits::engine::KeyPackage>,
         initial_admins: Vec<MemberId>,
     ) -> Result<(Vec<OutboundWelcome>, bool), EngineError> {
-        let provider = EngineOpenMlsProvider::<P>::new(&self.crypto, storage.mls_storage());
+        let provider = EngineOpenMlsProvider::<OverlayStorage<'_, S>>::new(
+            &self.crypto,
+            storage.mls_storage(),
+        );
         let mut mls_group = self
             .load_mls_group_in(storage.mls_storage(), group_id)?
             .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
@@ -1145,7 +1111,6 @@ impl<S: StorageProvider> Engine<S> {
             &[],
             &parsed_kps,
         )?;
-        let _ = mls_group.clear_pending_commit(provider.storage());
         let welcomes = wrapped.into_iter().map(|w| w.welcome).collect();
         Ok((welcomes, all_support))
     }

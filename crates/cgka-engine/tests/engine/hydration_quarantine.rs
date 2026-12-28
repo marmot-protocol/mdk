@@ -587,8 +587,7 @@ struct SnapshotRefusal {
 /// succeeds the group is fully recoverable — exactly the partial-restore case
 /// the retry path targets.
 ///
-/// Everything else behaves as SQLite does, unless
-/// [`Self::without_savepoints`] takes that away.
+/// Everything else behaves as SQLite does.
 #[derive(Clone)]
 struct FlakyGroupRecordStorage {
     inner: SqliteAccountStorage,
@@ -600,9 +599,7 @@ struct FlakyGroupRecordStorage {
     fail_disband_request: Arc<AtomicBool>,
     fail_private_key_package_list: Arc<AtomicBool>,
     before_key_package_scan: Arc<Mutex<Option<ForeignWrite>>>,
-    without_savepoints: bool,
     snapshot_refusal: Arc<Mutex<Option<SnapshotRefusal>>>,
-    crash_at_restore: Arc<Mutex<Option<&'static str>>>,
     list_messages_calls: Arc<AtomicUsize>,
 }
 
@@ -625,39 +622,14 @@ impl FlakyGroupRecordStorage {
             fail_disband_request: Arc::new(AtomicBool::new(false)),
             fail_private_key_package_list: Arc::new(AtomicBool::new(false)),
             before_key_package_scan: Arc::new(Mutex::new(None)),
-            without_savepoints: false,
             snapshot_refusal: Arc::new(Mutex::new(None)),
-            crash_at_restore: Arc::new(Mutex::new(None)),
             list_messages_calls: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    /// Behave as a backend with neither transactions, atomic group savepoints
-    /// nor read-only overlays: every write commits when it is made, and a
-    /// group savepoint is the snapshot fallback.
-    fn without_savepoints(self) -> Self {
-        Self {
-            without_savepoints: true,
-            ..self
         }
     }
 
     /// Run `write` once, just before the next KeyPackage scan reads its rows.
     fn before_next_key_package_scan(&self, write: impl FnOnce() + Send + 'static) {
         *self.before_key_package_scan.lock().unwrap() = Some(Box::new(write));
-    }
-
-    /// The process dies when it starts restoring a snapshot whose name starts
-    /// with `prefix`: the database closes there, so nothing written after it
-    /// reaches disk. Every earlier write has already committed, so the file is
-    /// what a kill at that point leaves.
-    fn crash_at_restore_of(&self, prefix: &'static str) {
-        *self.crash_at_restore.lock().unwrap() = Some(prefix);
-    }
-
-    /// Whether the selected crash point was reached.
-    fn crashed(&self) -> bool {
-        self.inner.is_closed()
     }
 
     /// Fail every listing of the private KeyPackage records.
@@ -712,19 +684,6 @@ impl FlakyGroupRecordStorage {
             .unwrap()
             .as_ref()
             .is_some_and(|refusal| refusal.observed)
-    }
-
-    fn check_restore(&self, name: &str) -> StorageResult<()> {
-        let crash = self
-            .crash_at_restore
-            .lock()
-            .unwrap()
-            .take_if(|prefix| name.starts_with(*prefix));
-        if crash.is_some() {
-            self.inner.close()?;
-            return Err(StorageError::Backend("the test process died here".into()));
-        }
-        self.check_snapshot_operation(SnapshotOperation::Restore, name)
     }
 
     fn check_snapshot_operation(
@@ -864,7 +823,7 @@ impl MessageStorage for FlakyGroupRecordStorage {
     }
 
     fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        self.check_restore(name)?;
+        self.check_snapshot_operation(SnapshotOperation::Restore, name)?;
         self.inner.rollback_group_to_snapshot(group_id, name)
     }
 
@@ -873,7 +832,7 @@ impl MessageStorage for FlakyGroupRecordStorage {
         group_id: &GroupId,
         name: &str,
     ) -> StorageResult<()> {
-        self.check_restore(name)?;
+        self.check_snapshot_operation(SnapshotOperation::Restore, name)?;
         self.inner.rollback_group_state_to_snapshot(group_id, name)
     }
 
@@ -986,93 +945,12 @@ impl StorageProvider for FlakyGroupRecordStorage {
 
     forward_provider!();
     forward_provider!(snapshot_loader);
-
-    fn past_peel_context_generation(&self) -> Option<u64> {
-        if self.without_savepoints {
-            None
-        } else {
-            self.inner.past_peel_context_generation()
-        }
-    }
-
-    fn after_commit(&self, callback: Box<dyn FnOnce() + Send + 'static>) {
-        if !self.without_savepoints {
-            self.inner.after_commit(callback);
-        }
-    }
-
-    fn rollback_group_state_keeping_live_records(
-        &self,
-        group_id: &GroupId,
-        name: &str,
-    ) -> StorageResult<()> {
-        if self.without_savepoints {
-            return cgka_traits::storage::rollback_group_state_and_put_back_live_records(
-                self, group_id, name,
-            );
-        }
-        self.check_restore(name)?;
-        self.inner
-            .rollback_group_state_keeping_live_records(group_id, name)
-    }
+    forward_provider!(transactions);
 
     // Forwarded so hydration's durable group-evolution restore runs under this
     // fault harness; without it that path short-circuits on missing storage.
     fn maintenance_storage(&self) -> Option<&dyn MaintenanceStorage> {
         self.inner.maintenance_storage()
-    }
-
-    fn with_read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
-    where
-        Self: Sized,
-        E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        if self.without_savepoints {
-            f(self)
-        } else {
-            self.inner.with_read_snapshot(|_| f(self))
-        }
-    }
-
-    fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
-    where
-        Self: Sized,
-        E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        if self.without_savepoints {
-            f(self)
-        } else {
-            self.inner.with_transaction(|_| f(self))
-        }
-    }
-
-    fn with_group_savepoint<T, E, F>(
-        &self,
-        group_id: &GroupId,
-        fallback_snapshot: &str,
-        f: F,
-    ) -> Result<T, E>
-    where
-        Self: Sized,
-        E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        if self.without_savepoints {
-            cgka_traits::storage::with_group_snapshot_rollback(self, group_id, fallback_snapshot, f)
-        } else {
-            self.inner
-                .with_group_savepoint(group_id, fallback_snapshot, |_| f(self))
-        }
-    }
-
-    fn has_atomic_group_savepoints(&self) -> bool {
-        !self.without_savepoints
-    }
-
-    fn supports_readonly_overlay(&self) -> bool {
-        !self.without_savepoints
     }
 
     fn private_key_package_storage(&self) -> Option<&dyn PrivateKeyPackageStorage> {
@@ -2236,15 +2114,14 @@ fn quarantined_group_accessors_all_report_unknown_group() {
     let state_before = storage
         .inner
         .group_replay_state_fingerprint(&group_id)
-        .expect("state before admission query")
-        .expect("SQLite tracks group state");
+        .expect("state before admission query");
     let requirements = alice.invite_key_package_requirements(&group_id);
     assert!(
         storage
             .inner
             .group_replay_state_fingerprint(&group_id)
             .expect("state after admission query")
-            == Some(state_before),
+            == state_before,
         "admission query must not change durable group state"
     );
 
@@ -2540,9 +2417,10 @@ fn hydration_persists_validation_marker_and_unchanged_group_reopens() {
     );
 }
 
-// mdk#969: a crash after the retained-anchor probe durably rewinds the live
-// group leaves its pre-probe snapshot behind. Hydration must restore that
-// snapshot before it reads either the Marmot record or the OpenMLS group.
+// mdk#969: the retained-anchor probe of an older version rewound the stored
+// group, so a crash in it left the pre-probe snapshot behind. The next open must
+// restore that snapshot before it reads either the Marmot record or the OpenMLS
+// group.
 #[test]
 fn hydration_recovers_interrupted_retained_anchor_probe() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
@@ -2601,9 +2479,8 @@ fn hydration_recovers_interrupted_retained_anchor_probe() {
     );
 }
 
-// The deferred-peel sweep rewinds the live group exactly as the pass does, to
-// enumerate the candidate branches whose state reads a rival branch's traffic.
-// A crash mid-rewind must be recovered on the same rail.
+// So did the deferred-peel sweep, to enumerate the candidate branches whose
+// state reads a rival branch's traffic.
 #[test]
 fn hydration_recovers_interrupted_candidate_branch_probe() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
@@ -2668,11 +2545,11 @@ fn hydration_recovers_interrupted_candidate_branch_probe() {
     assert_reader_recovers_after_refusal(SnapshotOperation::Restore);
 }
 
-// The past-peel rewind is the third shape: the deferred-peel sweep rewinds the
-// live group onto a retained anchor to derive the exporter context that reads a
-// late message. A crash inside that window strands the anchor image as live
-// state, so hydration must restore the pre-rewind tip instead of adopting the
-// rewound epoch as this device's own.
+// The past-peel rewind was the third shape: the sweep put the stored group onto
+// a retained anchor to derive the exporter context that reads a late message. A
+// crash in between left the anchor image as live state, so the next open must
+// restore the pre-rewind tip instead of adopting the rewound epoch as this
+// device's own.
 #[test]
 fn hydration_recovers_interrupted_past_peel_rewind() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
@@ -2734,9 +2611,6 @@ fn hydration_recovers_interrupted_past_peel_rewind() {
 
 // Two interrupted rewind probes mean two candidate live states and no way to
 // tell which is newer, so the open must refuse the group rather than guess.
-// The two rewinds must therefore be distinguishable on disk: were they to share
-// a snapshot name, `create_group_snapshot`'s INSERT OR REPLACE would collapse
-// them into one row and silently disarm this check.
 #[test]
 fn hydration_fails_closed_on_two_interrupted_rewind_probes_of_different_kinds() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");

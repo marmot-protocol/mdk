@@ -446,8 +446,8 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
     let commit_60 = set_retention(&mut alice, &group_id, 60);
 
     // Deliberately pass commit BEFORE app in the slice (`[commit_60, app_e_zero]`).
-    // `replay_openmls_messages` restores live state via its contained guard,
-    // so Carol remains at `e_zero` afterwards.
+    // `replay_openmls_messages` works on an in-memory copy, so Carol remains at
+    // `e_zero` afterwards.
     let obs_0_to_60 = replay_openmls_messages(
         &carol_storage,
         &group_id,
@@ -467,7 +467,7 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
 
     // Case B (anchor present): `replay_openmls_messages` starting past `e_zero`
     // resolves `app_e_zero` from retained anchor `e_zero` (`0s`), not tip (`60s`),
-    // inside the same exclusive transaction window as replay authentication.
+    // inside the same transaction as replay authentication.
     let (obs_late_with_anchor, replay_restores) = observe_snapshot_restores(&carol_storage, || {
         replay_openmls_messages(&carol_storage, &group_id, std::slice::from_ref(&app_e_zero))
             .unwrap()
@@ -482,14 +482,7 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
         replay_restores
             .iter()
             .any(|(name, in_tx)| name == &expected_anchor && *in_tx),
-        "retained anchor restored inside exclusive replay transaction: {replay_restores:?}"
-    );
-    assert!(
-        replay_restores
-            .iter()
-            .all(|(name, _)| !name.starts_with("openmls-probe-")
-                && !name.starts_with("encrypted-media-source-restore-")),
-        "SQLite savepoint replay must not restore disk-backed guard snapshots: {replay_restores:?}"
+        "retained anchor read inside the replay's transaction: {replay_restores:?}"
     );
 
     // Case A: shortening (`60 -> 15`), extending (`15 -> 300`), disabling (`300 -> 0`).

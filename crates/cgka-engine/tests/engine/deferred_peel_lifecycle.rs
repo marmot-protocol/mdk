@@ -770,7 +770,6 @@ fn sliced_candidate_peeling_retains_engine_progress_until_delivery() {
             .is_some_and(|pass| pass.phase == cgka_traits::ConvergencePassPhase::Completed);
         let before_group = storage.get_group(&group_id).unwrap();
         let before_mls = storage.group_replay_state_fingerprint(&group_id).unwrap();
-        assert!(before_mls.is_some());
         let before_rows = deferred_rows(&storage, &group_id);
         let settled = incumbent.advance_convergence_inputs(&group_id).unwrap();
         let after_metrics = incumbent.engine_metrics();
@@ -2229,7 +2228,6 @@ fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry() {
     );
     let before_group = storage.get_group(&group_id).unwrap();
     let before_mls = storage.group_replay_state_fingerprint(&group_id).unwrap();
-    assert!(before_mls.is_some(), "observe actual SQLite replay state");
 
     peeler.unavailable.store(true, Ordering::SeqCst);
     let failed = carol.retry_deferred_peels(&group_id);
@@ -2574,8 +2572,7 @@ fn replay_context_derivations(backlog: usize) -> (u64, u64) {
     )
 }
 
-/// Deriving a retained anchor's peel context rewinds live group state. The
-/// replay's own rewinds leave the anchors' bytes unchanged, so it reuses the
+/// A replay leaves the retained anchors' bytes unchanged, so it reuses the
 /// contexts the earlier sweep derived for every row it retries, however long
 /// the backlog.
 #[test]
@@ -2593,7 +2590,7 @@ fn publish_cycle_replay_reuses_unchanged_anchor_contexts() {
     }
 }
 
-/// Fresh unreadable live input pays one rewind per retained anchor, not per
+/// Fresh unreadable live input pays one derivation per retained anchor, not per
 /// input or unchanged sweep. Replacing an anchor invalidates its secrets even
 /// when the live epoch and the anchor's name remain unchanged, and only its
 /// own: the other anchors' bytes, and so their contexts, still hold.

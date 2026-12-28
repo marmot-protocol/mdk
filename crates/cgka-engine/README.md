@@ -101,11 +101,10 @@ tracked state remains unchanged; every candidate still requires its own outer AE
 and other storage writes only demote cached contexts: one is reused once its anchor's stored bytes still match
 the snapshot fingerprint it was derived from, so a new epoch derives only its new anchor. Snapshot replacement
 changes that fingerprint, pruning drops the entry, and restart drops the memory-only cache. Cache size is bounded
-by retained anchors, and backends without `past_peel_context_generation` tracking do not reuse contexts across
-inputs.
-Tracking backends derive each missing context in a short exclusive transaction, restore live state, and publish
-the cache entry before another writer can change its source. A failed restore rolls that operation back without
-quarantining the group. Nontracking backends retain the uncached committing recovery path.
+by retained anchors.
+Each missing context is read from its anchor on an in-memory copy within a short exclusive transaction, and the
+cache entry is published before another writer can change its source. A read that fails changes nothing and leaves
+the group live.
 An unchanged sweep or a changed candidate graph alone does not discard historical contexts. A decryption miss
 still permits future-epoch recovery; it does not establish a terminal verdict or bypass deferred-capacity limits.
 
@@ -134,15 +133,14 @@ source proof journal, historical source-recovery pass or local observation clock
 
 **Resumable candidate reconstruction.** Live convergence and background deferred peeling retain candidate-search
 progress between calls. Each evaluator slice admits at most 32 probes and observes the caller's cooperative time
-budget; a started probe always finishes. Live state is restored before the evaluator returns pending work, and
-selection and input dispositions are published only after the complete search and application-witness replay finish.
+budget; a started probe always finishes. Replay runs on an in-memory copy and leaves stored state alone. Selection and
+input dispositions are published only after the complete search and application-witness replay finish.
 Scratch progress is memory-only and tied to the exact inputs, group state, retained snapshots, policy, and pass
-generation. SQLCipher fingerprints live canonical/OpenMLS state and retained snapshots/checkpoints, so unrelated app
-writes through another connection do not discard progress; other tracking backends use strict MLS-write-generation
-equality, and backends without mutation tracking evaluate in one call. Invalidation or restart discards scratch work
-while durable input remains available. A proposal rejected after a commit was found to wait for it discards nothing:
-that commit stays deferred, and the next pass drops it. Explicit-time convergence entry points and foreground preflight
-have no slice limit: selection and deferred peeling go on with the retained progress and finish in that call.
+generation. A fingerprint of live canonical/OpenMLS state and retained snapshots/checkpoints decides whether it still
+holds, so unrelated app writes through another connection do not discard progress. Invalidation or restart discards
+scratch work while durable input remains available. A proposal rejected after a commit was found to wait for it discards
+nothing: that commit stays deferred, and the next pass drops it. Explicit-time convergence entry points and foreground
+preflight have no slice limit: selection and deferred peeling go on with the retained progress and finish in that call.
 
 **Own-commit recovery.** Selection and application reconstruct confirmed local commits through the same
 commit-addressed checkpoints, including local commits after remote commits. Before restoring a checkpoint, replay
@@ -204,23 +202,19 @@ real engines through an in-memory transport bus with the Nostr peeler and checks
 faults. Use this crate's tests to prove an engine method does the right thing; use the simulator to prove many engines still
 agree after the world gets messy.
 
-**Speculative replay transactions and resumable reconstruction.** Regression, crash, and paired measurement runs:
+**Replay and resumable reconstruction.** Regression, crash, and measurement runs:
 
 ```sh
-cargo test --locked -p cgka-engine --lib replay_transaction_preserves
+cargo test --locked -p cgka-engine --lib a_replay_leaves_stored_state_alone
 cargo test --locked -p cgka-engine --features test-policy-overrides,test-conformance-snapshot --lib resumable_
 cargo test --locked -p cgka-engine --features test-crash-hooks,test-policy-overrides --test crash_recovery_sqlite
-cargo test --locked -p cgka-engine --lib replay_transaction_measurement -- --ignored --nocapture
-cargo test --locked --release -p cgka-engine --config 'profile.release.package.cgka-engine.debug-assertions=true' --lib replay_transaction_measurement -- --ignored --nocapture
 cargo test --locked --release -p cgka-engine --config 'profile.release.package.cgka-engine.debug-assertions=true' --lib candidate_reconstruction_measurement -- --ignored --nocapture
 ```
 
-The replay-transaction measurement alternates the previous unbatched probe body and transactional replay on identical
-20-member inputs over encrypted file storage with production WAL/FULL defaults, three candidate probes per sample, and
-checks restoration. The reconstruction measurement varies group size, fork width, and history depth, comparing sliced
-and uninterrupted search. Neither has a timing threshold; they are microbenchmarks (the simulator's 50-member public
-app canary measures runtime contention). The optimized commands keep engine debug assertions because legacy-profile
-test helpers require them; production app measurements should use a normal release build.
+The reconstruction measurement varies group size, fork width, and history depth, comparing sliced and uninterrupted
+search. It has no timing threshold; it is a microbenchmark (the simulator's 50-member public app canary measures
+runtime contention). The optimized command keeps engine debug assertions because legacy-profile test helpers require
+them; production app measurements should use a normal release build.
 
 **Negative application-discovery scan.** The drain's stopping visitor bounds returned candidates, but a negative query
 still reads and decodes every retained pending non-application record:

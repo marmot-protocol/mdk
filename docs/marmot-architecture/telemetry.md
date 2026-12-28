@@ -772,7 +772,7 @@ Notable tracing targets currently present:
 | `marmot_session::session` | Session lifecycle method markers such as open, send, ingest, publish confirmation, and catch-up. |
 | `marmot_session::runtime` | Account-device runtime markers and warnings: transport activation, publish-confirmation retries, KeyPackage publication and republication, and due maintenance; fields are counts, attempts, and safe error categories. |
 | `cgka_engine::engine_metrics` | Snapshotting engine metrics. |
-| `cgka_engine::snapshot_guard` | Snapshot retention/cleanup warnings with safe counts/status only. |
+| `cgka_engine::interrupted_rewinds` | Whether an open could restore the groups that a crash of an older version left on another state; fields are counts only. |
 | `marmot_account::*` and `marmot_app::*` | Account/app lifecycle warnings and projection/cache method markers. |
 
 Direct CLI output:

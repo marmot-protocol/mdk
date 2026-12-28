@@ -1986,11 +1986,6 @@ impl StorageProvider for FaultStorage {
         fn private_key_package_storage(
             &self,
         ) -> Option<&dyn cgka_traits::storage::PrivateKeyPackageStorage>;
-        fn rollback_group_state_keeping_live_records(
-            &self,
-            group_id: &GroupId,
-            name: &str,
-        ) -> StorageResult<()>;
     }
 
     fn maintenance_storage(&self) -> Option<&dyn MaintenanceStorage> {

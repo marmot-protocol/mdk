@@ -287,20 +287,18 @@ the `mls_write_generation` contract for cached `MlsGroup` objects is unchanged.
 protocol-write epoch from `cgka_openmls_write_epoch` (cached by `PRAGMA data_version`, so sibling app-table writes do
 not invalidate cached MLS groups or peel contexts). MLS, snapshot, checkpoint and rollback mutations advance the counter under the
 acquired connection/transaction boundary, before changing rows. A blocked writer cannot preannounce a generation
-that another operation might mistake for completed work. The engine captures a missing historical context in one
-short exclusive transaction and restores live state before releasing it or awaiting transport decryption.
+that another operation might mistake for completed work. The engine reads a missing historical context on an
+in-memory copy within one short exclusive transaction, and stamps its cache before that transaction ends.
 
-**Group savepoints.** Nested `with_transaction` calls join the outermost transaction and roll back only there.
-`StorageProvider::with_group_savepoint` is the nested unit that rolls back on its own: on `Err` or panic a SQLite
+**Savepoints.** Nested `with_transaction` calls join the outermost transaction and roll back only there.
+`StorageProvider::with_savepoint` is the nested unit that rolls back on its own: on `Err` or panic a SQLite
 `SAVEPOINT` undoes every write the unit made, drops the after-commit wakeups it registered and moves
 `mls_write_generation`, and the caller's transaction stays open. The exception is a transaction SQLite rolls back by
 itself (a full disk, an I/O error or out of memory mid-statement, a trigger's `RAISE(ROLLBACK)`): the unit's error comes
 back, the rest of the caller's transaction fails instead of committing write by write, and the connection stays usable
-for the next one. It reports `has_atomic_group_savepoints`, which the engine's contained rewind windows require before
-they run inside it (mdk#3278). Canonical convergence apply uses it in place of a full
-group snapshot, so its rollback cost no longer grows with stored history (mdk#2326).
-`StorageProvider::rollback_group_state_keeping_live_records`, the rewind onto a retained anchor that a reorg's apply and
-the convergence probes use, restores canonical state only, even from a legacy full anchor, and leaves message,
+for the next one. Canonical convergence apply uses it in place of a full group snapshot, so its rollback cost no
+longer grows with stored history (mdk#2326). `MessageStorage::rollback_group_state_to_snapshot`, with which a reorg's
+apply goes back to a retained anchor, restores canonical state only, even from a legacy full anchor, and leaves message,
 pending-event and queue rows untouched, so it does not grow with stored history either (mdk#2330).
 
 **Deferred recovery preparation.** `MessageStorage::list_deferred_message_metadata` preserves insertion order and exact

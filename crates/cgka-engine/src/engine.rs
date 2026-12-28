@@ -17,6 +17,7 @@ pub use crate::outbound_welcomes::{
     UnrecordedWelcomeExpiries, UnsealedOwedWelcome, WelcomeDeliveryIndex, WelcomeSettlement,
     WelcomeWithdrawal,
 };
+use crate::overlay_storage::OverlayStorage;
 pub use crate::own_account_devices::{OwedSiblingWelcome, SiblingWelcomeResendOutcome};
 use crate::provider::{EngineCrypto, new_crypto};
 use crate::queued_intent_refusal::QueuedIntentRetirement;
@@ -386,13 +387,6 @@ pub struct Engine<S: StorageProvider> {
     /// successful [`Self::retry_hydrate_quarantined_group`].
     pub(crate) quarantined_groups: HashMap<GroupId, GroupHydrationQuarantineReason>,
 
-    /// Groups whose committing rewind window failed to restore live state
-    /// this session and that [`Self::quarantine_failed_rewinds`] has not yet
-    /// quarantined (mdk#3272). A guard cannot reach the engine, so it records
-    /// the failure here; [`Self::quarantined_reason`] reads it as a
-    /// `RewindRestoreFailed` quarantine until the move.
-    pub(crate) rewinds: crate::snapshot_guard::Rewinds,
-
     /// Groups whose [`crate::pending_commit_guard::PendingCommitCleanupGuard`]
     /// could not finish its atomic OpenMLS cleanup transaction on `Drop`
     /// (mdk#3794). Normal engine retry, send, and convergence entry points
@@ -445,7 +439,7 @@ pub struct Engine<S: StorageProvider> {
     /// cached row-count/cap bookkeeping. Correctness-critical completion and
     /// residence bookkeeping lives durably on each MessageRecord.
     pub(crate) deferred_peel: HashMap<GroupId, crate::message_processor::DeferredPeelGroupState>,
-    /// Memory-only progress. No snapshot guard or transaction survives a slice.
+    /// Memory-only progress. No transaction survives a slice.
     pub(crate) canonical_replays: HashMap<GroupId, crate::openmls_projection::CanonicalReplay>,
     pub(crate) peel_replays: HashMap<GroupId, crate::openmls_projection::PeelReplay>,
     pub(crate) replay_slice_probe_limit: usize,
@@ -840,14 +834,11 @@ impl<S: StorageProvider> EngineBuilder<S> {
         };
         let v3_signer = self.account_identity_proof_v3_signer;
         // Before anything reads a group's stored state: a group whose rewind
-        // was interrupted holds a retained anchor's state until its guard
-        // snapshot is restored (mdk#3272). Restoring here, where every engine
-        // is made, means no entry point and no open order can read the
-        // anchor. A group whose restore fails is refused from the start, as
-        // when a restore fails in session.
-        let rewinds = crate::snapshot_guard::Rewinds::failed_at_open(
-            crate::openmls_projection::recover_interrupted_rewind_guards_at_open(&self.storage)?,
-        );
+        // was interrupted holds a retained anchor's state until the snapshot
+        // of its live state is restored (mdk#3272). Restoring here, where every
+        // engine is made, means no entry point and no open order can read the
+        // anchor. A group whose restore fails is quarantined below.
+        let unrestored = crate::interrupted_rewinds::recover_rewinds_at_open(&self.storage)?;
 
         let extra_ciphersuites: Vec<Ciphersuite> = supported_ciphersuites
             .iter()
@@ -919,7 +910,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
         let deferred_reinit_welcome_ids = HashSet::new();
 
         let convergence_clock_instance_id = self.entropy.next_u64();
-        Ok(Engine {
+        let mut engine = Engine {
             storage: Arc::new(self.storage),
             crypto,
             identity,
@@ -974,7 +965,6 @@ impl<S: StorageProvider> EngineBuilder<S> {
             audit_operation_counter: 0,
             current_audit_context: None,
             quarantined_groups: HashMap::new(),
-            rewinds,
             unfinished_staging_cleanups:
                 crate::pending_commit_guard::UnfinishedStagingCleanups::default(),
             unhydrated_groups: HashSet::new(),
@@ -999,7 +989,14 @@ impl<S: StorageProvider> EngineBuilder<S> {
             reinitialized_group_ids: None,
             ratchet_tree_custody_policy: RatchetTreeCustodyPolicy::default(),
             reinit_phase2_in_flight: HashMap::new(),
-        })
+        };
+        for group_id in &unrestored {
+            engine.quarantine_stored_group_on_hydrate(
+                group_id,
+                GroupHydrationQuarantineReason::RewindRestoreFailed,
+            );
+        }
+        Ok(engine)
     }
 }
 
@@ -2910,11 +2907,10 @@ impl<S: StorageProvider> Engine<S> {
     /// already hold an epoch entry or a quarantine entry are left untouched,
     /// so a second call never demotes a live group.
     ///
-    /// Every record this reads is live state: engine construction already
-    /// restored each interrupted rewind, and a group it could not restore is
-    /// quarantined here before the records are read (mdk#3272).
+    /// Every record this uses is live state: engine construction already
+    /// restored each interrupted rewind, and quarantined each group it could
+    /// not restore (mdk#3272).
     pub fn hydrate_stable_groups_from_storage(&mut self) -> Result<(), EngineError> {
-        self.quarantine_failed_rewinds();
         // One unreadable record must quarantine that one group, never abort
         // the whole account open (mdk#151 / #417). The bulk read is the fast
         // path; if it fails, re-read per group and carry each failure as the
@@ -3452,24 +3448,8 @@ impl<S: StorageProvider> Engine<S> {
         // exporter-bearing candidate contexts from the prior projection are
         // stale even when the durable fingerprint later compares equal.
         self.invalidate_deferred_peel_candidate_cache(group_id);
-        // Every site that reads historical state — the convergence pass, the
-        // deferred-peel sweep, past-epoch peel and retention lookups, the
-        // hydrate self-remove probe, candidate replay — durably mutates the
-        // live group behind a rollback guard. Process termination cannot run
-        // that guard. Engine construction restored every such window before
-        // any read (mdk#3272), so this finds none in a group the open
-        // seeded; it stays as the check full hydration has always made
-        // before loading any MLS or Marmot state.
-        crate::openmls_projection::recover_interrupted_rewind_guard(
-            self.storage.as_ref(),
-            group_id,
-        )
-        .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
-        crate::openmls_projection::recover_interrupted_apply_snapshot(
-            self.storage.as_ref(),
-            group_id,
-        )
-        .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+        crate::interrupted_rewinds::recover_apply(self.storage.as_ref(), group_id)
+            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
 
         // The one group-record read for this hydration (mdk#1161): every later
         // consumer (tombstone check, profile mirror check, pending-commit
@@ -3941,16 +3921,11 @@ impl<S: StorageProvider> Engine<S> {
             }
         };
 
-        let provider = crate::provider::EngineOpenMlsProvider::<S>::new(
-            &self.crypto,
-            self.storage.mls_storage(),
-        );
         let leave_request = self
             .leave_request_to_restore_on_hydrate(
                 group_id,
                 &mut mls_group,
                 &group,
-                &provider,
                 &stored_message_records,
             )
             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
@@ -4351,7 +4326,6 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         mls_group: &mut openmls::group::MlsGroup,
         group: &Group,
-        provider: &crate::provider::EngineOpenMlsProvider<'_, S>,
         stored_message_records: &[cgka_traits::message::MessageRecord],
     ) -> Result<Option<LeaveRequest>, StorageError> {
         if !crate::identity::local_copy_is_member(group, self.identity.self_id()) {
@@ -4362,10 +4336,8 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(mut request) = self.storage.leave_request(group_id)? {
             if request.last_proposed_epoch.is_none()
                 && self.sent_self_remove_leaving_gate_should_restore(
-                    group_id,
                     mls_group,
                     group,
-                    provider,
                     stored_message_records,
                 )?
             {
@@ -4376,10 +4348,8 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         if self.sent_self_remove_leaving_gate_should_restore(
-            group_id,
             mls_group,
             group,
-            provider,
             stored_message_records,
         )? {
             let request = LeaveRequest {
@@ -4509,12 +4479,10 @@ impl<S: StorageProvider> Engine<S> {
 
     fn sent_self_remove_leaving_gate_should_restore(
         &self,
-        group_id: &GroupId,
         mls_group: &mut openmls::group::MlsGroup,
         group: &Group,
-        provider: &crate::provider::EngineOpenMlsProvider<'_, S>,
         stored_message_records: &[cgka_traits::message::MessageRecord],
-    ) -> Result<bool, cgka_traits::storage::StorageError> {
+    ) -> Result<bool, StorageError> {
         if !crate::identity::local_copy_is_member(group, self.identity.self_id()) {
             return Ok(false);
         }
@@ -4537,38 +4505,13 @@ impl<S: StorageProvider> Engine<S> {
             if projection.kind != crate::openmls_projection::OpenMlsContentKind::Proposal {
                 continue;
             }
-            let mut hasher = Sha256::new();
-            hasher.update(b"cgka-engine-hydrate-selfremove-probe/v1");
-            hasher.update(group_id.as_slice());
-            hasher.update(record.id.as_slice());
-            let digest = hasher.finalize();
-            let processed = if self.storage.supports_readonly_overlay() {
-                crate::overlay_storage::OverlayStorage::run_read_only(
-                    self.storage.as_ref(),
-                    |overlay| {
-                        let overlay_provider =
-                            crate::provider::EngineOpenMlsProvider::<
-                                crate::overlay_storage::OverlayStorage<'_, S>,
-                            >::new(&self.crypto, overlay.mls_storage());
-                        Ok::<_, cgka_traits::storage::StorageError>(
-                            mls_group.process_message(&overlay_provider, protocol).ok(),
-                        )
-                    },
-                )?
-            } else {
-                crate::snapshot_guard::SnapshotRollbackGuard::contained(
-                    self.storage.as_ref(),
-                    &self.rewinds,
-                    group_id,
-                    crate::snapshot_guard::RewindSite::HydrateSelfRemove,
-                    &hex::encode(&digest[..8]),
-                    |_| {
-                        Ok::<_, cgka_traits::storage::StorageError>(
-                            mls_group.process_message(provider, protocol).ok(),
-                        )
-                    },
-                )?
-            };
+            let processed = OverlayStorage::run_read_only(self.storage.as_ref(), |storage| {
+                let provider = crate::provider::EngineOpenMlsProvider::<OverlayStorage<'_, S>>::new(
+                    &self.crypto,
+                    storage.mls_storage(),
+                );
+                Ok::<_, StorageError>(mls_group.process_message(&provider, protocol).ok())
+            })?;
             let Some(processed) = processed else {
                 continue;
             };
@@ -4744,83 +4687,39 @@ impl<S: StorageProvider> Engine<S> {
     /// Order is unspecified. The returned reason is a copy; the engine retains
     /// its own entry until a retry succeeds.
     ///
-    /// `RewindRestoreFailed` is the exception (mdk#3272): neither a retry nor
-    /// a re-join clears it, and the next open restores the group's live state.
-    /// It lists its group from the moment the guard records the failure, as
-    /// the gates refuse it (see [`Self::quarantined_reason`]).
+    /// `RewindRestoreFailed` is the exception (mdk#3272): engine construction
+    /// could not restore the group's live state, so what is stored is a retained
+    /// anchor's. Neither a retry nor a re-join clears it, since both would build
+    /// on that state; the next open tries the restore again.
     pub fn quarantined_groups(&self) -> Vec<(GroupId, GroupHydrationQuarantineReason)> {
         self.quarantined_groups
             .iter()
             .map(|(group_id, reason)| (group_id.clone(), *reason))
-            .chain(self.pending_failed_rewinds().map(|group_id| {
-                (
-                    group_id,
-                    GroupHydrationQuarantineReason::RewindRestoreFailed,
-                )
-            }))
             .collect()
     }
 
     /// Number of currently quarantined groups without cloning their identities.
     pub fn quarantined_group_count(&self) -> usize {
-        self.quarantined_groups.len() + self.pending_failed_rewinds().count()
-    }
-
-    /// Failed rewind restores not yet moved into [`Self::quarantined_groups`].
-    fn pending_failed_rewinds(&self) -> impl Iterator<Item = GroupId> + '_ {
-        self.rewinds
-            .pending()
-            .into_iter()
-            .filter(|group_id| !self.quarantined_groups.contains_key(group_id))
+        self.quarantined_groups.len()
     }
 
     /// Quarantine lookup for the live data-path gates.
-    ///
-    /// A group whose committing rewind window failed to restore its live state
-    /// reads as quarantined for `RewindRestoreFailed` from the moment the guard
-    /// records the failure, before [`Self::quarantine_failed_rewinds`] moves it
-    /// into [`Self::quarantined_groups`] (mdk#3272). A panic can unwind past
-    /// the call that would move it, and every gate must refuse it all the same.
     pub(crate) fn quarantined_reason(
         &self,
         group_id: &GroupId,
     ) -> Option<GroupHydrationQuarantineReason> {
-        self.quarantined_groups.get(group_id).copied().or_else(|| {
-            self.rewinds
-                .failed(group_id)
-                .then_some(GroupHydrationQuarantineReason::RewindRestoreFailed)
-        })
-    }
-
-    /// Quarantine every group whose committing rewind window failed to restore
-    /// its live state since the last call (mdk#3272).
-    ///
-    /// Such a group's stored state is a retained anchor's, and the guard kept
-    /// the snapshot that holds its live state. The quarantine is the hydration
-    /// one, with the side effects that brings: no epoch entry, no pending
-    /// publish lifecycle, deferred-peel bytes out of the account total, and a
-    /// `GroupHydrationQuarantined` event. `RewindRestoreFailed` is sticky:
-    /// neither a hydration retry nor a re-join clears it, since both would
-    /// build on anchor state that the next open replaces with the kept
-    /// snapshot. Called right after every committing window and at the entry
-    /// of each path that can run one.
-    pub(crate) fn quarantine_failed_rewinds(&mut self) {
-        for group_id in self.rewinds.take_failed() {
-            self.quarantine_stored_group_on_hydrate(
-                &group_id,
-                GroupHydrationQuarantineReason::RewindRestoreFailed,
-            );
-        }
+        self.quarantined_groups.get(group_id).copied()
     }
 
     /// The stored record of `group_id` for an engine path that acts on it.
     ///
     /// Refused with `UnknownGroup` for a quarantined group, whose stored
-    /// record is not live state: after a failed rewind restore it is a
-    /// retained anchor's (mdk#3272). Engine paths read group records only
-    /// through this and [`Self::stored_group_record`]; `clippy.toml` bans
-    /// `GroupStorage::get_group` in this crate, and each remaining raw read
-    /// allows it with the reason it needs a quarantined group's record.
+    /// record need not be live state: after an interrupted rewind that could
+    /// not be restored it is a retained anchor's (mdk#3272). Engine paths read
+    /// group records only through this and [`Self::stored_group_record`];
+    /// `clippy.toml` bans `GroupStorage::get_group` in this crate, and each
+    /// remaining raw read allows it with the reason it needs a quarantined
+    /// group's record.
     pub(crate) fn live_group_record(&self, group_id: &GroupId) -> Result<Group, EngineError> {
         self.live_group_record_in(&self.storage, group_id)
     }
@@ -4881,10 +4780,6 @@ impl<S: StorageProvider> Engine<S> {
     /// caller observes `UnknownGroup` — the same view a quarantined group
     /// has always presented.
     pub fn ensure_hydrated(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
-        // Settle any failed rewind restore first, so a path that starts here
-        // sees the group quarantined with the side effects that brings, even
-        // after a panic unwound past the call that would have (mdk#3272).
-        self.quarantine_failed_rewinds();
         if !self.unhydrated_groups.contains(group_id) {
             if !self.deferred_reinit_welcome_ids.is_empty()
                 && self.has_reinit_tombstone(group_id).unwrap_or(false)
@@ -4972,12 +4867,11 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         group_id: &GroupId,
     ) -> Result<bool, EngineError> {
-        self.quarantine_failed_rewinds();
         match self.quarantined_groups.get(group_id) {
             None => return Err(EngineError::UnknownGroup(group_id.clone())),
-            // Hydration would read the anchor state the failed restore left
-            // behind and could pass; only the next open, which restores the
-            // kept snapshot first, clears this reason (mdk#3272).
+            // Hydration would read the anchor state that the failed restore
+            // left in place and could pass; only the next open, which tries the
+            // restore again first, clears this reason (mdk#3272).
             Some(GroupHydrationQuarantineReason::RewindRestoreFailed) => {
                 tracing::warn!(
                     target: "cgka_engine::hydrate",
@@ -5342,7 +5236,6 @@ impl<S: StorageProvider> Engine<S> {
             if let Some(reinitialized) = self.reinitialized_group_ids.as_mut() {
                 reinitialized.remove(hop);
             }
-            self.rewinds.forget(hop);
         }
         // Recompute the account byte budget lazily from the remaining durable rows.
         self.deferred_peel_account.reset_for_recount();
@@ -5561,7 +5454,7 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Resolve the signature scheme of the named trusted device group outside any
-    /// `with_live_mls_group` / `with_retained_anchor_group` borrow or savepoint.
+    /// `with_live_mls_group` / `with_retained_anchor_group` borrow.
     ///
     /// Returns `None` when `self.device_tag_group` equals `inspected_group_id`
     /// (the caller's `tag_signature_scheme_for_group` reads `mls_group.ciphersuite()`
@@ -5625,9 +5518,8 @@ impl<S: StorageProvider> Engine<S> {
     /// [`Self::member_device_tag_claim`] reads it, but a past epoch is read
     /// from its own retained anchor, never from another epoch's tree, so a
     /// message read after later commits still names the leaf that sent it, as
-    /// that leaf was then (mdk#2628 3.5). That read writes nothing: it
-    /// rewinds inside a savepoint it always rolls back. `None` when `epoch` is
-    /// neither current nor retained, or no leaf sat at that index.
+    /// that leaf was then (mdk#2628 3.5). `None` when `epoch` is neither
+    /// current nor retained, or no leaf sat at that index.
     pub fn member_device_tag_claim_at(
         &self,
         group_id: &GroupId,
@@ -5644,21 +5536,11 @@ impl<S: StorageProvider> Engine<S> {
         })? {
             return Ok(current);
         }
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-device-tag-restore/v1");
-        hasher.update(group_id.as_slice());
-        hasher.update(epoch.0.to_be_bytes());
-        let suffix = hex::encode(&hasher.finalize()[..8]);
-        // A contained window: its own savepoint undoes the rewind, the guard
-        // included, if the restore fails.
         crate::openmls_projection::with_retained_anchor_group(
             self.storage.as_ref(),
-            &self.rewinds,
             &self.crypto,
             group_id,
             epoch,
-            crate::snapshot_guard::RewindSite::DeviceTagSource,
-            &suffix,
             |historical_group, _| Ok(claim(historical_group)),
         )
     }
@@ -6017,10 +5899,6 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
     }
 
     fn drain_events(&mut self) -> Vec<GroupEvent> {
-        // A failed rewind restore that no later step has quarantined yet (a
-        // past-epoch peel window fails its ingest call) does so here, so the
-        // host reads its event with the operation that caused it (mdk#3272).
-        self.quarantine_failed_rewinds();
         if self.events_buf.capacity() > RETAINED_EVENT_CAPACITY {
             // Hand the oversized allocation to the caller, which frees it
             // with the events, and keep a bounded buffer for the next routine
@@ -6035,10 +5913,6 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
     }
 
     fn drain_auto_publish(&mut self) -> Vec<AutoPublish> {
-        // Quarantining a group whose rewind restore failed drops its staged
-        // publish work, which the next open restores from durable state
-        // (mdk#3272).
-        self.quarantine_failed_rewinds();
         self.auto_publish_buf.drain(..).collect()
     }
 

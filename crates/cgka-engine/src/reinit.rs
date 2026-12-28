@@ -79,6 +79,7 @@ use crate::disband::former_members_of;
 use crate::engine::{DEFAULT_CIPHERSUITE, Engine};
 use crate::epoch_manager::PendingKind;
 use crate::key_package::key_package_ref;
+use crate::overlay_storage::OverlayStorage;
 use crate::provider::EngineOpenMlsProvider;
 use crate::welcome_split::SplitWelcome;
 use crate::wire_format::{PURE_PLAINTEXT_WIRE_FORMAT_POLICY, default_sender_ratchet_configuration};
@@ -456,50 +457,6 @@ fn reinit_phase2_welcomes(
         });
     }
     Ok(welcomes)
-}
-
-/// Run `measure` in a storage savepoint that always rolls back, returning
-/// what it measured. A savepoint undoes `measure`'s writes even inside a
-/// caller's transaction, where a nested transaction would only join it, so
-/// a backend without atomic savepoints is refused before anything is written.
-fn measure_rolled_back<S: StorageProvider, T>(
-    storage: &S,
-    group_id: &GroupId,
-    measure: impl FnOnce(&S) -> Result<T, EngineError>,
-) -> Result<T, EngineError> {
-    if !storage.has_atomic_group_savepoints() {
-        return Err(EngineError::Backend(
-            "a ReInit measurement needs storage savepoints to roll back".into(),
-        ));
-    }
-    enum Exit<T> {
-        Measured(T),
-        Engine(EngineError),
-        Storage(cgka_traits::storage::StorageError),
-    }
-    impl<T> From<cgka_traits::storage::StorageError> for Exit<T> {
-        fn from(error: cgka_traits::storage::StorageError) -> Self {
-            Self::Storage(error)
-        }
-    }
-    let result = storage.with_group_savepoint(
-        group_id,
-        "reinit_measurement",
-        |storage| -> Result<(), Exit<T>> {
-            Err(match measure(storage) {
-                Ok(measured) => Exit::Measured(measured),
-                Err(error) => Exit::Engine(error),
-            })
-        },
-    );
-    match result {
-        Err(Exit::Measured(measured)) => Ok(measured),
-        Err(Exit::Engine(error)) => Err(error),
-        Err(Exit::Storage(error)) => Err(error.into()),
-        Ok(()) => Err(EngineError::Backend(
-            "rolled-back measurement exited without a result".into(),
-        )),
-    }
 }
 
 /// Snapshot of non-blank leaf signature keys keyed by MLS leaf index prior to a Commit merge.
@@ -3048,9 +3005,9 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// The Welcomes [`Self::complete_reinit_phase2`] would send with the
-    /// ratchet tree inline, built inside a rolled-back transaction (no durable
-    /// SQLite or OpenMLS write), so the caller can choose inline or external
-    /// delivery by their size. `None` when `G_new` already exists.
+    /// ratchet tree inline, built on an in-memory copy of the stored state, so
+    /// the caller can choose inline or external delivery by their size. `None`
+    /// when `G_new` already exists.
     pub fn measure_reinit_phase2_inline_welcomes(
         &mut self,
         old_group_id: &GroupId,
@@ -3059,20 +3016,11 @@ impl<S: StorageProvider> Engine<S> {
             ReInitPhase2Start::Created(_) => return Ok(None),
             ReInitPhase2Start::Plan(plan) => plan,
         };
-        if self.storage.supports_readonly_overlay() {
-            return crate::overlay_storage::OverlayStorage::run_read_only(
-                self.storage.as_ref(),
-                |overlay| {
-                    let provider = EngineOpenMlsProvider::<
-                        crate::overlay_storage::OverlayStorage<'_, S>,
-                    >::new(&self.crypto, overlay.mls_storage());
-                    self.measure_reinit_phase2_group(&provider, &plan)
-                },
-            )
-            .map(Some);
-        }
-        measure_rolled_back(self.storage.as_ref(), &plan.new_group_id, |storage| {
-            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+        OverlayStorage::run_read_only(self.storage.as_ref(), |storage| {
+            let provider = EngineOpenMlsProvider::<OverlayStorage<'_, S>>::new(
+                &self.crypto,
+                storage.mls_storage(),
+            );
             self.measure_reinit_phase2_group(&provider, &plan)
         })
         .map(Some)
@@ -3081,10 +3029,8 @@ impl<S: StorageProvider> Engine<S> {
     /// Phase 2's Welcomes for a `ReInit` of `group_id` to
     /// `target_ciphersuite` that is not committed yet (mdk#4199), so an
     /// automatic upgrade commits Phase 1 only when Phase 2 can reach every
-    /// member. Inside a read-only copy-on-write overlay (or rolled-back
-    /// savepoint on backends without read-only overlays, with no durable SQLite
-    /// or OpenMLS write, even within a caller's transaction) it stages and
-    /// merges the Phase 1 Commit
+    /// member. On an in-memory copy of the stored state it stages and merges
+    /// the Phase 1 Commit
     /// [`Self::prepare_reinit_commit_with_account_proof_transition`] would
     /// stage with `account_proof_transition`, then
     /// builds `G_new` from every other leaf's selected offer as Phase 2
@@ -3101,22 +3047,7 @@ impl<S: StorageProvider> Engine<S> {
         by_reference: bool,
     ) -> Result<ReInitPhase2DeliveryMeasurement, EngineError> {
         let group = self.ensure_reinit_stageable(group_id)?;
-        if self.storage.supports_readonly_overlay() {
-            return crate::overlay_storage::OverlayStorage::run_read_only(
-                self.storage.as_ref(),
-                |overlay| {
-                    self.measure_reinit_phase2_before_commit_on(
-                        overlay,
-                        group_id,
-                        &group,
-                        target_ciphersuite,
-                        account_proof_transition,
-                        by_reference,
-                    )
-                },
-            );
-        }
-        measure_rolled_back(self.storage.as_ref(), group_id, |storage| {
+        OverlayStorage::run_read_only(self.storage.as_ref(), |storage| {
             self.measure_reinit_phase2_before_commit_on(
                 storage,
                 group_id,
@@ -3128,9 +3059,9 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    fn measure_reinit_phase2_before_commit_on<P: StorageProvider>(
+    fn measure_reinit_phase2_before_commit_on(
         &self,
-        storage: &P,
+        storage: &OverlayStorage<'_, S>,
         group_id: &GroupId,
         group: &Group,
         target_ciphersuite: Ciphersuite,
@@ -3151,7 +3082,10 @@ impl<S: StorageProvider> Engine<S> {
             account_proof_transition,
             &|bytes| bytes.fill(0),
         )?;
-        let provider = EngineOpenMlsProvider::<P>::new(&self.crypto, storage.mls_storage());
+        let provider = EngineOpenMlsProvider::<OverlayStorage<'_, S>>::new(
+            &self.crypto,
+            storage.mls_storage(),
+        );
         let old_group_epoch = EpochId(mls_group.epoch().as_u64().saturating_add(1));
         self.stage_reinit_commit(&provider, &mut mls_group, &reinit_proposal)?;
         mls_group
@@ -3180,16 +3114,10 @@ impl<S: StorageProvider> Engine<S> {
             .parsed_kps
             .iter()
             .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
-        // Under the same placeholder id as the inline `G_new` below, so
-        // in a nested savepoint that undoes it before that one is built.
+        // Under the same placeholder id as the inline `G_new` below, so this
+        // one is taken back before that one is built.
         let by_reference = (all_support && by_reference)
-            .then(|| {
-                measure_rolled_back(storage, &plan.new_group_id, |storage| {
-                    let provider =
-                        EngineOpenMlsProvider::<P>::new(&self.crypto, storage.mls_storage());
-                    self.reinit_phase2_referenced_welcomes(&provider, &plan)
-                })
-            })
+            .then(|| storage.probe(|_| self.reinit_phase2_referenced_welcomes(&provider, &plan)))
             .transpose()?;
         let inline = self.measure_reinit_phase2_group(&provider, &plan)?;
         Ok(ReInitPhase2DeliveryMeasurement {

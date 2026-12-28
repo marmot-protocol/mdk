@@ -156,23 +156,22 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 1);
         store.put_group(&group).unwrap();
-        let before_capture = store.past_peel_context_generation();
+        let before_capture = store.past_peel_context_generation().unwrap();
         store
             .create_group_state_snapshot(&group.id, "anchor")
             .unwrap();
-        let captured = store.past_peel_context_generation();
-        assert!(captured.is_some());
+        let captured = store.past_peel_context_generation().unwrap();
         assert_ne!(before_capture, captured);
         store
             .create_group_state_snapshot(&group.id, "anchor")
             .unwrap();
-        let replaced = store.past_peel_context_generation();
+        let replaced = store.past_peel_context_generation().unwrap();
         assert_ne!(
             captured, replaced,
             "same-name replacement invalidates peel contexts"
         );
         store.release_group_snapshot(&group.id, "anchor").unwrap();
-        assert_ne!(replaced, store.past_peel_context_generation());
+        assert_ne!(replaced, store.past_peel_context_generation().unwrap());
         store
             .create_group_state_snapshot(&group.id, "anchor")
             .unwrap();
@@ -521,12 +520,12 @@ mod tests {
         );
     }
 
-    /// mdk#2330: a historical apply rewinds to its retained anchor with
-    /// `rollback_group_state_keeping_live_records`. SQLite restores canonical
-    /// state only, from a state-scoped or a legacy full anchor, so the rewind's
-    /// work does not grow with the live ledger, pending outputs or queue.
+    /// mdk#2330: a historical apply rewinds to its retained anchor, which
+    /// restores canonical state only, from a state-scoped or a legacy full
+    /// anchor. The work does not grow with the live ledger, pending outputs or
+    /// queue.
     #[test]
-    fn rewind_keeping_live_records_does_not_grow_with_history() {
+    fn group_state_rollback_does_not_grow_with_history() {
         use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measure};
         use cgka_traits::types::MessageId;
 
@@ -569,7 +568,7 @@ mod tests {
                 write_state(&store, &mls_group_id, b"epoch-1");
                 let ((), steps) = measure(&store, || {
                     store
-                        .rollback_group_state_keeping_live_records(&g0.id, anchor)
+                        .rollback_group_state_to_snapshot(&g0.id, anchor)
                         .unwrap()
                 });
                 assert_eq!(store.get_group(&g0.id).unwrap(), g0, "{anchor}");

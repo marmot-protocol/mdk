@@ -773,10 +773,10 @@ pub enum AppGroupHydrationQuarantineReason {
     GroupRecordLoadFailed,
     /// Hydrate found a stranded pending commit, but recovery itself failed.
     PendingCommitRecoveryFailed,
-    /// A read of past group state could not restore the live group, which
-    /// sits on that past state, in session or at account open. A retry or
-    /// re-join cannot clear it, and the next account open restores the live
-    /// state.
+    /// An older version was interrupted while it read past group state, the
+    /// stored group may sit on that state, and opening the account could not
+    /// restore it. A retry or re-join cannot clear it; the next account open
+    /// tries again.
     RewindRestoreFailed,
     /// Stored group uses an MLS ciphersuite not enabled in this runtime's
     /// supported ciphersuites; reopening with that suite configured and

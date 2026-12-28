@@ -691,9 +691,8 @@ pub trait MessageStorage {
     /// bytes).
     ///
     /// Callers must not depend on the narrower scope for correctness: the
-    /// default implementation captures a full snapshot, whose rollback also
-    /// restores messages and queued outbound work (a superset image is always
-    /// an acceptable substitute).
+    /// default implementation captures a full snapshot, a superset image that
+    /// [`Self::rollback_group_state_to_snapshot`] restores just as well.
     fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.create_group_snapshot(group_id, name)
     }
@@ -714,24 +713,15 @@ pub trait MessageStorage {
 
     fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
 
-    /// Restore only canonical group state from a named snapshot, ignoring any
-    /// message-ledger or outbound-queue image the snapshot may contain. This is
-    /// the restore counterpart to [`Self::create_group_state_snapshot`]: a
-    /// rewind must not rewrite live input/work rows merely because the
-    /// persisted anchor predates state-scoped capture.
-    ///
-    /// Backends that cannot distinguish snapshot fields may restore the full
-    /// image. Rewinds onto a retained anchor therefore go through
-    /// [`StorageProvider::rollback_group_state_keeping_live_records`], whose
-    /// default builds on this method and puts the live rows back; a guard
-    /// restoring its own capture of live state may call this directly.
-    fn rollback_group_state_to_snapshot(
-        &self,
-        group_id: &GroupId,
-        name: &str,
-    ) -> StorageResult<()> {
-        self.rollback_group_to_snapshot(group_id, name)
-    }
+    /// Restore only canonical group state from a named snapshot, the counterpart
+    /// to [`Self::create_group_state_snapshot`]. The group's message ledger,
+    /// outbound queue and pending app-visible outputs stay as they are, even
+    /// when `name` is a full snapshot whose image of those rows is older (a
+    /// retained anchor captured before state-scoped capture). Every return to a
+    /// retained anchor goes this way: probes read the anchor's state, and a
+    /// historical apply replays the selected branch over the live rows.
+    fn rollback_group_state_to_snapshot(&self, group_id: &GroupId, name: &str)
+    -> StorageResult<()>;
 
     fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
 
@@ -2165,63 +2155,47 @@ pub trait StorageProvider:
         None
     }
 
-    /// Optional write generation for reusing retained-anchor peel contexts.
-    /// A tracking backend must change this value on every OpenMLS state write,
-    /// rollback or restore, and every snapshot creation, replacement (including
-    /// under an unchanged name), or release. Writes through other connections
-    /// or processes must also invalidate it. Conservative extra bumps are safe.
+    /// Write generation for work kept across calls: retained-anchor peel
+    /// contexts and half-finished branch replays. It must change on every
+    /// OpenMLS state write, rollback or restore, and on every snapshot creation,
+    /// replacement (including under an unchanged name), or release. Writes
+    /// through other connections or processes must also change it. Conservative
+    /// extra bumps are safe.
     ///
-    /// Opting in also requires an exclusive writer boundary for
-    /// `with_transaction` and atomic rollback through `with_group_savepoint`.
-    /// From the transaction callback's first generation read through its
-    /// completion, other writers must not change live state or snapshots.
-    /// The engine captures a historical context, restores live state, and
-    /// stamps its cache before releasing that boundary. Failed units, including
-    /// commit failures and panic cleanup, must invalidate their generations.
-    /// A snapshot-backed, committing fallback alone cannot meet this contract.
+    /// It relies on [`Self::with_transaction`] being an exclusive writer
+    /// boundary: from the callback's first generation read through its
+    /// completion, other writers must not change live state or snapshots. The
+    /// engine reads a historical context and stamps its cache before releasing
+    /// that boundary. Failed units, including commit failures and panic cleanup,
+    /// must invalidate their generations.
     ///
-    /// `None` disables historical context caching. Implementing
-    /// `mls_write_generation` alone does not opt a backend into this stronger
-    /// snapshot-lifetime contract. Keep this value in memory; never persist or
-    /// log it as part of a peel-context identity.
-    fn past_peel_context_generation(&self) -> Option<u64> {
-        None
-    }
+    /// Keep this value in memory; never persist or log it as part of a
+    /// peel-context identity.
+    fn past_peel_context_generation(&self) -> StorageResult<u64>;
 
-    /// Optional cryptographic content fingerprint for resumable group replay.
+    /// Cryptographic content fingerprint for resumable group replay.
     /// Covers live canonical/OpenMLS state (including secret ratchets), member
     /// validation/capabilities/policy, and every retained snapshot/checkpoint
     /// that replay can restore. Capture must be a consistent read. Mutable
     /// message/outbound/app-projection rows are excluded: callers separately
     /// validate their exact frozen inputs and pass identity.
     ///
-    /// Unlike `mls_write_generation`, unchanged content may retain this value
-    /// across no-op restores or unrelated writes through another connection.
-    /// `None` leaves callers using strict generation invalidation. This is
-    /// memory-only, secret-derived validation material: never log or persist it.
-    fn group_replay_state_fingerprint(
-        &self,
-        _group_id: &GroupId,
-    ) -> StorageResult<Option<[u8; 32]>> {
-        Ok(None)
-    }
+    /// Unlike [`Self::past_peel_context_generation`], unchanged content may
+    /// retain this value across no-op restores or unrelated writes through
+    /// another connection. This is memory-only, secret-derived validation
+    /// material: never log or persist it.
+    fn group_replay_state_fingerprint(&self, group_id: &GroupId) -> StorageResult<[u8; 32]>;
 
-    /// Compose read-only provider calls within the backend's transaction
-    /// boundary. Transactional backends should use a deferred read transaction;
-    /// an enclosing transaction remains caller-owned. The default only inherits
-    /// `with_transaction`'s boundary and does not reject callback writes. A
-    /// backend must override this method to enforce read-only access (SQLite
-    /// does so with query-only mode). Callers must not await or mutate through
-    /// the callback regardless of backend enforcement. Engine callers also
-    /// hold the live engine borrow.
+    /// Compose read-only provider calls within one read transaction, so they
+    /// all see the same state. An enclosing transaction remains caller-owned.
+    /// Callers must not await or mutate through the callback; SQLite rejects
+    /// such writes with its query-only mode. Engine callers also hold the live
+    /// engine borrow.
     fn with_read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
     where
         Self: Sized,
         E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        self.with_transaction(f)
-    }
+        F: FnOnce(&Self) -> Result<T, E>;
 
     /// Optional account-device maintenance store.
     ///
@@ -2251,10 +2225,8 @@ pub trait StorageProvider:
         None
     }
 
-    /// Run a storage operation inside one backend transaction when the backend
-    /// supports it. Backends without transactional support use the closure
-    /// directly; SQLite overrides this so multi-write OpenMLS transitions are
-    /// committed or rolled back as one unit.
+    /// Run a storage operation inside one backend transaction: its writes
+    /// commit or roll back as one unit.
     ///
     /// The closure receives this same provider, and every write issued on it
     /// for the closure's duration joins the one unit — whether through the
@@ -2267,10 +2239,7 @@ pub trait StorageProvider:
     where
         Self: Sized,
         E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        f(self)
-    }
+        F: FnOnce(&Self) -> Result<T, E>;
 
     /// Observe a successful write only after its owning storage unit commits.
     ///
@@ -2278,296 +2247,55 @@ pub trait StorageProvider:
     /// and any rollbackable savepoint, discarding it on rollback, failed commit,
     /// or panic. Outside such a unit, it may run immediately after the caller's
     /// successful write. Callbacks must not panic and are best-effort observers,
-    /// never part of the write's success or a completeness guarantee.
-    ///
-    /// The default drops the callback. A backend opts in only when it can uphold
-    /// this ordering, including its snapshot-backed savepoint fallback; running
-    /// immediately merely because an inner transaction returned would announce
-    /// work an enclosing unit can still undo. Unsupported backends therefore
-    /// omit positive stored-state audit evidence rather than record tentative
-    /// writes as committed. Wrappers may forward only when their complete
-    /// transaction and savepoint semantics share that boundary.
-    fn after_commit(&self, _callback: Box<dyn FnOnce() + Send + 'static>) {}
+    /// never part of the write's success or a completeness guarantee. Wrappers
+    /// may forward only when their complete transaction and savepoint semantics
+    /// share that boundary.
+    fn after_commit(&self, callback: Box<dyn FnOnce() + Send + 'static>);
 
     /// Run `f` as one unit that a failure undoes without ending the caller's
-    /// transaction. When `f` returns `Err`, `group_id`'s state as
-    /// [`MessageStorage::create_group_snapshot`] captures it (group record,
-    /// OpenMLS state, message ledger and outbound queue) is back to what it was
-    /// before `f` ran, and an enclosing [`Self::with_transaction`] can still
-    /// commit its other work. On success `f`'s writes join the enclosing
-    /// transaction, or commit as one unit when there is none. A backend may
-    /// undo more on failure, up to every write `f` made, so callers must not
-    /// depend on any write of a failed `f` surviving. A backend whose database
-    /// aborts the whole transaction by itself (SQLite does after a full disk,
-    /// an I/O error or out of memory mid-statement) returns `f`'s error, and
-    /// the rest of the enclosing transaction then fails rather than commits.
-    ///
-    /// The default is [`with_group_snapshot_rollback`]: a full group snapshot
-    /// named `fallback_snapshot`, which costs time and space in proportion to
-    /// the group's stored history. On a backend without transactions that
-    /// snapshot survives a crash inside `f`, so callers choose a name their
-    /// recovery can find and restore. SQLite overrides this with a `SAVEPOINT`,
-    /// whose cost does not grow with history and which writes no snapshot
-    /// (see [`Self::has_atomic_group_savepoints`]).
-    fn with_group_savepoint<T, E, F>(
-        &self,
-        group_id: &GroupId,
-        fallback_snapshot: &str,
-        f: F,
-    ) -> Result<T, E>
+    /// transaction. When `f` returns `Err` or panics, every write it made is
+    /// undone, and an enclosing [`Self::with_transaction`] can still commit its
+    /// other work. On success `f`'s writes join the enclosing transaction, or
+    /// commit as one unit when there is none. A crash inside `f` leaves none of
+    /// them. A backend whose database aborts the whole transaction by itself
+    /// (SQLite does after a full disk, an I/O error or out of memory
+    /// mid-statement) returns `f`'s error, and the rest of the enclosing
+    /// transaction then fails rather than commits.
+    fn with_savepoint<T, E, F>(&self, f: F) -> Result<T, E>
     where
         Self: Sized,
         E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        with_group_snapshot_rollback(self, group_id, fallback_snapshot, f)
-    }
-
-    /// Whether [`Self::with_group_savepoint`] is a real savepoint: it writes
-    /// no snapshot, and a crash inside `f` leaves none of `f`'s writes. The
-    /// default snapshot fallback is neither, so this is `false` unless a
-    /// backend overrides `with_group_savepoint` with a savepoint, as SQLite
-    /// does, and overrides this with it.
-    ///
-    /// A caller that keeps its own snapshot for crash recovery reads this.
-    /// Without atomic savepoints, wrapping its work in `with_group_savepoint`
-    /// would leave the fallback's snapshot beside its own after a crash, so it
-    /// runs the work outside one, on its own snapshot alone.
-    fn has_atomic_group_savepoints(&self) -> bool {
-        false
-    }
-
-    /// Whether speculative read-only probes may run over an in-memory
-    /// copy-on-write overlay instead of mutating this store inside a
-    /// rolled-back savepoint or guard snapshot.
-    ///
-    /// A backend that returns `true` MUST also implement
-    /// [`Self::load_group_state_snapshot_readonly`] and
-    /// [`Self::load_group_state_checkpoint_readonly`] returning `Ok(Some(_))`
-    /// for existing snapshots and checkpoints without mutating `self`.
-    fn supports_readonly_overlay(&self) -> bool {
-        false
-    }
-
-    /// Whether `self` is already an in-memory copy-on-write overlay, so nested
-    /// speculative probes use `self`'s in-memory savepoints instead of wrapping
-    /// another overlay type recursively.
-    fn is_memory_overlay(&self) -> bool {
-        false
-    }
+        F: FnOnce(&Self) -> Result<T, E>;
 
     /// Read canonical group state from the named snapshot `name` into an
-    /// isolated in-memory [`Self::Mls`] store without mutating `self`.
-    ///
-    /// Returns `Ok(None)` when the backend does not support read-only snapshot
-    /// loading, or `Err(StorageError::SnapshotMissing(_))` when `name` does not
-    /// exist.
+    /// isolated in-memory [`Self::Mls`] store without mutating `self`. Returns
+    /// [`StorageError::SnapshotMissing`] when `name` does not exist.
     fn load_group_state_snapshot_readonly(
-        &self,
-        _group_id: &GroupId,
-        _name: &str,
-    ) -> StorageResult<Option<GroupStateImage<Self::Mls>>> {
-        Ok(None)
-    }
-
-    /// Read a branch-addressed group-state checkpoint into an isolated
-    /// in-memory [`Self::Mls`] store without mutating `self`.
-    ///
-    /// Returns `Ok(None)` when the backend does not support read-only
-    /// checkpoint loading, or `Err(StorageError::SnapshotMissing(_))` when
-    /// `checkpoint_id` does not exist.
-    fn load_group_state_checkpoint_readonly(
-        &self,
-        _group_id: &GroupId,
-        _checkpoint_id: &str,
-    ) -> StorageResult<Option<GroupCheckpointImage<Self::Mls>>> {
-        Ok(None)
-    }
-
-    /// Roll `group_id`'s canonical state back to the snapshot `name` and leave
-    /// its message ledger, outbound queue and pending app-visible outputs as
-    /// they are, even when `name` is a full snapshot whose image of those rows
-    /// is older (a retained anchor captured before state-scoped capture).
-    /// Every rewind onto a retained anchor goes this way: probes read the
-    /// anchor's state, and a historical apply replays the selected branch
-    /// over the live rows.
-    ///
-    /// The default is [`rollback_group_state_and_put_back_live_records`]: it
-    /// reads those rows, calls
-    /// [`MessageStorage::rollback_group_state_to_snapshot`] (which may restore
-    /// the full image), and writes the live rows back, so its cost grows with
-    /// the group's stored history. SQLite overrides this with its
-    /// canonical-state-only restore, which touches none of those rows.
-    fn rollback_group_state_keeping_live_records(
         &self,
         group_id: &GroupId,
         name: &str,
-    ) -> StorageResult<()>
-    where
-        Self: Sized,
-    {
-        rollback_group_state_and_put_back_live_records(self, group_id, name)
-    }
+    ) -> StorageResult<GroupStateImage<Self::Mls>>;
+
+    /// Read a branch-addressed group-state checkpoint into an isolated
+    /// in-memory [`Self::Mls`] store without mutating `self`. Returns
+    /// [`StorageError::SnapshotMissing`] when `checkpoint_id` does not exist.
+    fn load_group_state_checkpoint_readonly(
+        &self,
+        group_id: &GroupId,
+        checkpoint_id: &str,
+    ) -> StorageResult<GroupCheckpointImage<Self::Mls>>;
 
     /// Every snapshot, in any group, whose name starts with one of `prefixes`,
     /// as `(group, name)` pairs in no particular order. Engine construction
     /// uses this to find interrupted rewinds in every group before it reads
     /// any group's state, so it should cost one read rather than one per
-    /// group.
-    ///
-    /// The default lists each stored group's snapshots. SQLite overrides it
-    /// with one scan of the snapshot keys that reads no snapshot body.
+    /// group, and read no snapshot body.
     fn list_snapshots_with_prefixes(
         &self,
         prefixes: &[&str],
-    ) -> StorageResult<Vec<(GroupId, String)>> {
-        let mut found = Vec::new();
-        for group_id in self.list_groups()? {
-            for name in self.list_group_snapshots(&group_id)? {
-                if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
-                    found.push((group_id.clone(), name));
-                }
-            }
-        }
-        Ok(found)
-    }
+    ) -> StorageResult<Vec<(GroupId, String)>>;
 
     fn backend(&self) -> Backend;
-}
-
-/// [`StorageProvider::rollback_group_state_keeping_live_records`] for backends
-/// whose [`MessageStorage::rollback_group_state_to_snapshot`] may restore a
-/// full image.
-///
-/// Reads `group_id`'s message rows, queued outbound intents and pending
-/// app-visible outputs, then, as one [`StorageProvider::with_group_savepoint`]
-/// unit, rolls back, removes the rows and intents the image brought back, and
-/// puts the read ones back. A full image deletes the pending outputs of
-/// messages it lacks, so those are put back after their rows. The unit matters
-/// to probes, whose snapshot guard restores rows but not pending outputs.
-/// Snapshots hold no pending outputs either, so when the unit fails on a
-/// backend that undoes it from a snapshot, the missing outputs are put back
-/// once more before the error returns; a crash inside the unit on such a
-/// backend still loses them.
-pub fn rollback_group_state_and_put_back_live_records<S: StorageProvider>(
-    storage: &S,
-    group_id: &GroupId,
-    name: &str,
-) -> StorageResult<()> {
-    let messages = storage.list_messages(group_id, EpochId(0))?;
-    let queued = storage.list_queued_outbound_intents(group_id)?;
-    let pending = pending_application_events_of(storage, group_id)?;
-    let unit = format!("keep-live-records-{name}");
-    let result = storage.with_group_savepoint(group_id, &unit, |storage| {
-        storage.rollback_group_state_to_snapshot(group_id, name)?;
-        let live = messages
-            .iter()
-            .map(|message| &message.id)
-            .collect::<std::collections::HashSet<_>>();
-        for restored in storage.list_messages(group_id, EpochId(0))? {
-            if !live.contains(&restored.id) {
-                storage.delete_message(&restored.id)?;
-            }
-        }
-        for message in &messages {
-            storage.put_message(message)?;
-        }
-        let live = queued
-            .iter()
-            .map(|intent| &intent.id)
-            .collect::<std::collections::HashSet<_>>();
-        for restored in storage.list_queued_outbound_intents(group_id)? {
-            if !live.contains(&restored.id) {
-                storage.delete_queued_outbound_intent(&restored.id)?;
-            }
-        }
-        for intent in &queued {
-            storage.put_queued_outbound_intent(intent)?;
-        }
-        put_back_pending_application_events(storage, group_id, &pending)
-    });
-    if result.is_err() {
-        // Best effort on the way out: the unit's own error is the one to
-        // report, and a savepoint backend has nothing left to put back.
-        let _ = put_back_pending_application_events(storage, group_id, &pending);
-    }
-    result
-}
-
-/// Put back the outputs of `pending` that `group_id` no longer holds.
-fn put_back_pending_application_events<S: MessageStorage>(
-    storage: &S,
-    group_id: &GroupId,
-    pending: &[(MessageId, GroupEvent)],
-) -> StorageResult<()> {
-    let kept = pending_application_events_of(storage, group_id)?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect::<std::collections::HashSet<_>>();
-    for (id, event) in pending {
-        if !kept.contains(id) {
-            storage.put_pending_application_event(event)?;
-        }
-    }
-    Ok(())
-}
-
-/// `group_id`'s pending app-visible outputs, keyed as
-/// [`MessageStorage::put_pending_application_event`] keys them.
-fn pending_application_events_of<S: MessageStorage>(
-    storage: &S,
-    group_id: &GroupId,
-) -> StorageResult<Vec<(MessageId, GroupEvent)>> {
-    Ok(storage
-        .list_pending_application_events()?
-        .into_iter()
-        .filter_map(|event| {
-            let (group, id) = match &event {
-                GroupEvent::MessageReceived {
-                    group_id: group,
-                    message_id: id,
-                    ..
-                }
-                | GroupEvent::GroupJoined {
-                    group_id: group,
-                    via_welcome: id,
-                    ..
-                } => (group, id),
-                _ => return None,
-            };
-            (group == group_id).then(|| (id.clone(), event.clone()))
-        })
-        .collect())
-}
-
-/// [`StorageProvider::with_group_savepoint`] for backends without savepoints.
-///
-/// Captures a full snapshot of `group_id` named `snapshot`, runs `f`, and
-/// releases the snapshot in the same transaction as `f`'s writes. If `f` or
-/// that transaction fails, the group is rolled back to the snapshot and the
-/// snapshot released before the error is returned.
-pub fn with_group_snapshot_rollback<S, T, E, F>(
-    storage: &S,
-    group_id: &GroupId,
-    snapshot: &str,
-    f: F,
-) -> Result<T, E>
-where
-    S: StorageProvider,
-    E: From<StorageError>,
-    F: FnOnce(&S) -> Result<T, E>,
-{
-    storage.create_group_snapshot(group_id, snapshot)?;
-    let result = storage.with_transaction(|storage| {
-        let value = f(storage)?;
-        storage.release_group_snapshot(group_id, snapshot)?;
-        Ok(value)
-    });
-    if result.is_err() {
-        storage.rollback_group_to_snapshot(group_id, snapshot)?;
-        storage.release_group_snapshot(group_id, snapshot)?;
-    }
-    result
 }
 
 #[cfg(test)]

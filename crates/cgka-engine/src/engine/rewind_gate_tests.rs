@@ -1,10 +1,8 @@
-//! The gates that refuse a group whose rewind restore failed (mdk#3272).
+//! The gates that refuse a group whose interrupted rewind could not be
+//! restored at open (mdk#3272).
 //!
-//! `tests/hydration_quarantine/rewind_restore_fault.rs` drives the real fault
-//! through every committing window. This test records the failure directly
-//! and checks the handoff around it: every gate refuses the group before the
-//! engine moves it into quarantine, the move announces it once and drops its
-//! pending publication, and nothing this session clears it or commits on it.
+//! `tests/engine/hydration_quarantine/rewind_restore_fault.rs` covers the ones
+//! an app reaches, and the open that restores the group after all.
 
 use super::test_support::{
     PassthroughPeeler, SeedProofSigner, carried as shared_carried, signing_key,
@@ -13,12 +11,13 @@ use crate::canonicalization::CanonicalizationPolicy;
 use crate::openmls_projection::OpenMlsProjectionError;
 use crate::{Engine, EngineBuilder};
 use cgka_traits::engine::{
-    AutoPublish, CgkaEngine, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason,
-    SendIntent, SendResult,
+    CgkaEngine, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, SendIntent,
+    SendResult,
 };
 use cgka_traits::error::EngineError;
-use cgka_traits::storage::{OutboundIntentStorage, StorageProvider};
+use cgka_traits::storage::{MessageStorage, OutboundIntentStorage, StorageProvider};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
+use cgka_traits::types::GroupId;
 use std::sync::Arc;
 use storage_sqlite::SqliteAccountStorage;
 
@@ -28,22 +27,33 @@ fn carried(payload: &[u8], envelope: TransportEnvelope) -> TransportMessage {
 
 pub(super) fn client(seed: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    (open(seed, &storage), storage)
+}
+
+fn open(seed: &[u8], storage: &SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
     let key = signing_key(seed);
-    let engine = EngineBuilder::new(storage.clone())
+    EngineBuilder::new(storage.clone())
         .legacy_compatibility_profile()
         .identity(key.verifying_key().to_bytes().to_vec())
         .account_identity_proof_signer(Arc::new(SeedProofSigner(key)))
         .peeler(Box::new(PassthroughPeeler))
         .build()
-        .unwrap();
-    (engine, storage)
+        .unwrap()
+}
+
+/// Two crashes of an older version. Nothing tells which snapshot holds the
+/// newer live state, so no open can restore the group.
+fn leave_two_interrupted_rewinds(storage: &SqliteAccountStorage, group: &GroupId) {
+    for name in ["openmls-retained-probe-left", "openmls-branch-probe-left"] {
+        storage.create_group_state_snapshot(group, name).unwrap();
+    }
 }
 
 fn create_group(
     alice: &mut Engine<SqliteAccountStorage>,
     name: &str,
     members: Vec<cgka_traits::engine::KeyPackage>,
-) -> cgka_traits::GroupId {
+) -> GroupId {
     let (group, created) = alice
         .create_group(CreateGroupRequest {
             name: name.into(),
@@ -85,59 +95,36 @@ fn unknown_routes_do_not_cache() {
 }
 
 #[test]
-fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
-    let (mut alice, storage) = client(b"alice-rewind-gate");
+fn a_group_that_no_open_could_restore_is_refused_for_the_session() {
+    const ALICE: &[u8] = b"alice-rewind-gate";
+    let (mut alice, storage) = client(ALICE);
     let (mut bob, _) = client(b"bob-rewind-gate");
-    let (mut carol, _) = client(b"carol-rewind-gate");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let group = create_group(&mut alice, "rewind gates", vec![bob_kp]);
+    let group = create_group(&mut alice, "rewind gates", vec![]);
     // A staged invite: its commit is pending and its intent is recorded.
-    let carol_kp = carol.fresh_key_package().unwrap();
     let staged = alice
         .send(SendIntent::Invite {
             group_id: group.clone(),
-            key_packages: vec![carol_kp],
+            key_packages: vec![bob_kp],
             initial_admins: vec![],
         })
         .unwrap();
-    let SendResult::GroupEvolution { pending, msg, .. } = staged else {
+    let SendResult::GroupEvolution { msg, .. } = staged else {
         panic!("expected a staged evolution, got {staged:?}");
     };
-    alice.auto_publish_buf.push_back(AutoPublish {
-        msg: msg.clone(),
-        pending,
-        welcomes: vec![],
-    });
-    let image = storage.group_replay_state_fingerprint(&group).unwrap();
     let intents = storage.list_own_commit_intents(Some(&group)).unwrap();
     assert!(!intents.is_empty(), "the staged invite records its intent");
-    let _ = alice.drain_events();
+    drop(alice);
+    leave_two_interrupted_rewinds(&storage, &group);
+    let image = storage.group_replay_state_fingerprint(&group).unwrap();
 
-    // A guard records the failure; every gate reads it before the engine
-    // moves the group into quarantine.
-    alice.rewinds.fail_for_test(&group);
-    let unknown = |result: Result<(), EngineError>, gate: &str| {
-        assert!(
-            matches!(&result, Err(EngineError::UnknownGroup(id)) if *id == group),
-            "{gate} must refuse the group, got {result:?}"
-        );
-    };
-    let missing = |result: Result<(), OpenMlsProjectionError>, gate: &str| {
-        assert!(
-            matches!(result, Err(OpenMlsProjectionError::MissingGroup)),
-            "{gate} must refuse the group, got {result:?}"
-        );
-    };
+    let mut alice = open(ALICE, &storage);
+    alice.hydrate_all_stored_groups().unwrap();
     let quarantined = vec![(
         group.clone(),
         GroupHydrationQuarantineReason::RewindRestoreFailed,
     )];
-    unknown(alice.epoch(&group).map(drop), "epoch");
-    assert!(!alice.live_group_ids().unwrap().contains(&group));
     assert_eq!(alice.quarantined_groups(), quarantined);
-
-    // The host's next drain quarantines it, once, discarding its pending
-    // publication and staged publish work.
     let events = alice.drain_events();
     assert_eq!(
         events
@@ -152,26 +139,13 @@ fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
         1,
         "{events:?}"
     );
-    assert!(alice.drain_events().is_empty());
-    assert_eq!(alice.quarantined_groups(), quarantined);
-    assert!(alice.drain_auto_publish().is_empty());
-    assert!(alice.auto_publish_buf.is_empty());
-    assert!(matches!(
-        alice.confirm_published(pending),
-        Err(EngineError::UnknownPending)
-    ));
-    assert!(matches!(
-        alice.publish_failed(pending),
-        Err(EngineError::UnknownPending)
-    ));
 
     // The side gates refuse it, and nothing clears it this session.
     for intent in &intents {
-        unknown(
-            alice
-                .reissue_superseded_own_commit(&intent.commit_id)
-                .map(drop),
-            "reissue_superseded_own_commit",
+        let reissued = alice.reissue_superseded_own_commit(&intent.commit_id);
+        assert!(
+            matches!(&reissued, Err(EngineError::UnknownGroup(id)) if *id == group),
+            "reissue_superseded_own_commit must refuse the group, got {reissued:?}"
         );
     }
     assert!(
@@ -180,6 +154,12 @@ fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
             .unwrap()
             .is_empty()
     );
+    let missing = |result: Result<(), OpenMlsProjectionError>, gate: &str| {
+        assert!(
+            matches!(result, Err(OpenMlsProjectionError::MissingGroup)),
+            "{gate} must refuse the group, got {result:?}"
+        );
+    };
     missing(
         alice.set_group_convergence_policy(&group, CanonicalizationPolicy::default()),
         "set_group_convergence_policy",
@@ -209,46 +189,30 @@ fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
 // quarantine keeps genuine local state, which its repair reads.
 #[test]
 fn openmls_loads_refuse_only_a_failed_rewind_restore() {
-    let (mut alice, _) = client(b"alice-mls-load-gate");
+    const ALICE: &[u8] = b"alice-mls-load-gate";
+    let (mut alice, storage) = client(ALICE);
     let group = create_group(&mut alice, "mls load gate", vec![]);
-    // A read through the cache leaves the object cached; a fresh load skips it.
     let loads = |alice: &Engine<SqliteAccountStorage>| {
-        (
+        [
             alice.with_mls_group(&group, |mls_group| Ok(mls_group.epoch().as_u64())),
             alice
                 .load_mls_group(&group)
                 .map(|mls_group| mls_group.epoch().as_u64()),
-        )
+        ]
     };
-    let refused = |alice: &Engine<SqliteAccountStorage>, when: &str| {
-        let (cached, fresh) = loads(alice);
-        assert!(
-            matches!(&cached, Err(EngineError::UnknownGroup(id)) if *id == group),
-            "the cached read must refuse the group {when}, got {cached:?}"
-        );
-        assert!(
-            matches!(&fresh, Err(EngineError::UnknownGroup(id)) if *id == group),
-            "a fresh load must refuse the group {when}, got {fresh:?}"
-        );
-    };
-    assert!(matches!(loads(&alice), (Ok(_), Ok(_))));
-
     // Another reason keeps loading: a hydration retry or a re-join reads it.
     alice.enter_hydration_quarantine(
         &group,
         GroupHydrationQuarantineReason::MemberValidationFailed,
     );
-    assert!(matches!(loads(&alice), (Ok(_), Ok(_))));
-    let cached_at = alice.storage.mls_write_generation();
-    assert!(alice.leave_hydration_quarantine(&group));
+    assert!(matches!(loads(&alice), [Ok(_), Ok(_)]));
 
-    // A failed restore is refused from the moment the guard records it, and
-    // after the engine moves it into quarantine. The object the last read
-    // cached is still current here, so the cached read must refuse before
-    // its lookup.
-    alice.rewinds.fail_for_test(&group);
-    assert_eq!(alice.storage.mls_write_generation(), cached_at);
-    refused(&alice, "before the move");
-    alice.quarantine_failed_rewinds();
-    refused(&alice, "after the move");
+    drop(alice);
+    leave_two_interrupted_rewinds(&storage, &group);
+    for load in loads(&open(ALICE, &storage)) {
+        assert!(
+            matches!(&load, Err(EngineError::UnknownGroup(id)) if *id == group),
+            "every load must refuse the group, got {load:?}"
+        );
+    }
 }

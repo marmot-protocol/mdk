@@ -1,7 +1,8 @@
-//! Cooperative candidate reconstruction. Scratch progress is memory-only;
-//! every return to a caller occurs after restoring the live database state.
+//! Cooperative candidate reconstruction. Replays run on an in-memory copy and
+//! scratch progress is memory-only, so stored state is the live state throughout.
 use super::*;
 use cgka_traits::maintenance::MonotonicClock;
+use cgka_traits::storage::MessageStorage as _;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -327,16 +328,15 @@ impl CandidateSearch {
 }
 
 /// Exact inputs plus proof that the state replay reads still holds: an unchanged
-/// generation, or else equal content when the backend can fingerprint it. The
-/// generation is one counter; the fingerprint reads the live group and every
-/// retained snapshot. New arrivals outside a frozen selection batch do not alter
-/// that batch.
+/// generation, or else equal content. The generation is one counter; the
+/// fingerprint reads the live group and every retained snapshot. New arrivals
+/// outside a frozen selection batch do not alter that batch.
 #[derive(Eq)]
 struct ReplaySource {
     graph: StoredOpenMlsGraphInputs,
     group: cgka_traits::group::Group,
     snapshots: Vec<String>,
-    generation: Option<u64>,
+    generation: u64,
     replay_fingerprint: Option<[u8; 32]>,
 }
 
@@ -345,7 +345,7 @@ impl PartialEq for ReplaySource {
         self.graph == other.graph
             && self.group == other.group
             && self.snapshots == other.snapshots
-            && ((self.generation.is_some() && self.generation == other.generation)
+            && (self.generation == other.generation
                 || (self.replay_fingerprint.is_some()
                     && self.replay_fingerprint == other.replay_fingerprint))
     }
@@ -358,100 +358,57 @@ impl ReplaySource {
     )]
     fn load<S: StorageProvider>(
         storage: &S,
-        rewinds: &Rewinds,
         group: &GroupId,
         anchor: u64,
         admitted: Option<&[MessageId]>,
     ) -> Result<Self, OpenMlsProjectionError> {
         Ok(Self {
-            graph: seed_stored_openmls_graph_inputs(storage, rewinds, group, anchor, admitted)?,
+            graph: seed_stored_openmls_graph_inputs(storage, group, anchor, admitted)?,
             group: storage.get_group(group)?,
             snapshots: storage.list_group_snapshots(group)?,
-            generation: storage.past_peel_context_generation(),
+            generation: storage.past_peel_context_generation()?,
             replay_fingerprint: None,
         })
     }
 
+    /// Read the content identity once. Only work that is kept for another slice
+    /// needs it, and only when the generation has moved since.
     fn capture_fingerprint<S: StorageProvider>(
         &mut self,
         storage: &S,
         group: &GroupId,
     ) -> Result<(), OpenMlsProjectionError> {
-        #[cfg(test)]
-        REPLAY_FINGERPRINT_READS.with(|reads| reads.set(reads.get() + 1));
-        self.replay_fingerprint = storage.group_replay_state_fingerprint(group)?;
-        Ok(())
-    }
-
-    /// Prepare to compare against the next slice's source. Only a retained
-    /// continuation needs the content identity, so it is read here once. Without
-    /// one the generation decides alone, and the slice's own rewinds may have
-    /// moved it.
-    fn retain<S: StorageProvider>(
-        &mut self,
-        storage: &S,
-        group: &GroupId,
-    ) -> Result<(), OpenMlsProjectionError> {
         if self.replay_fingerprint.is_none() {
-            self.capture_fingerprint(storage, group)?;
-        }
-        if self.replay_fingerprint.is_none() {
-            self.generation = storage.past_peel_context_generation();
+            #[cfg(test)]
+            REPLAY_FINGERPRINT_READS.with(|reads| reads.set(reads.get() + 1));
+            self.replay_fingerprint = Some(storage.group_replay_state_fingerprint(group)?);
         }
         Ok(())
     }
 }
 
-/// Run `f` against `source`'s replay start state (rewound to its retained anchor
-/// inside an in-memory COW overlay when supported, or directly on live state
-/// when `replay_start_epoch >= current_epoch`). Returns `Ok(None)` when the
-/// retained anchor is unavailable; live state is never mutated and no pending
-/// result escapes with an open rewind.
-macro_rules! with_anchor_speculative {
-    ($storage:expr, $rewinds:expr, $group:expr, $source:expr, $peel:expr, |$s:ident| $body:expr) => {{
-        let __storage = $storage;
-        let __rewinds = $rewinds;
-        let __group = $group;
-        let __epoch = $source.graph.replay_start_epoch;
-        let __current_epoch = $source.graph.current_epoch;
-        let __peel = $peel;
-        if __epoch >= __current_epoch {
-            let $s = __storage;
-            let __res: Result<_, OpenMlsProjectionError> = (|| $body)();
-            __res.map(Some)
-        } else {
-            let __site = if __peel {
-                RewindSite::CandidateBranchSweep
-            } else {
-                RewindSite::RetainedAnchorPass
-            };
-            let __suffix = rewind_probe_snapshot_suffix(__group, __epoch);
-            let __anchor = retained_anchor_snapshot_name(__epoch);
-            let __rewound: Result<Result<_, StorageError>, OpenMlsProjectionError> =
-                crate::snapshot_guard::with_rewound_anchor_speculative!(
-                    __storage,
-                    __rewinds,
-                    __group,
-                    __site,
-                    &__suffix,
-                    &__anchor,
-                    |$s| {
-                        crate::test_crash_hooks::pause_if_requested(if __peel {
-                            "candidate-peel-slice-rewound"
-                        } else {
-                            "canonical-replay-slice-rewound"
-                        });
-                        $body
-                    }
-                );
-            match __rewound {
-                Ok(Ok(value)) => Ok(Some(value)),
-                Ok(Err(StorageError::SnapshotMissing(_))) => Ok(None),
-                Ok(Err(error)) => Err(error.into()),
-                Err(error) => Err(error),
+/// Run `f` on an in-memory copy of the state that `source`'s replay starts
+/// from: the live state, or the retained anchor of an earlier epoch. `Ok(None)`
+/// when that anchor is gone.
+fn with_replay_start<S: StorageProvider, T>(
+    storage: &S,
+    group: &GroupId,
+    source: &ReplaySource,
+    crash_point: &'static str,
+    f: impl FnOnce(&OverlayStorage<'_, S>) -> Result<T, OpenMlsProjectionError>,
+) -> Result<Option<T>, OpenMlsProjectionError> {
+    OverlayStorage::run_read_only(storage, |storage| {
+        let start = source.graph.replay_start_epoch;
+        if start < source.graph.current_epoch {
+            let anchor = retained_anchor_snapshot_name(start);
+            match storage.rollback_group_state_to_snapshot(group, &anchor) {
+                Ok(()) => crate::test_crash_hooks::pause_if_requested(crash_point),
+                Err(StorageError::SnapshotMissing(_)) => return Ok(None),
+                Err(error) => return Err(error.into()),
             }
         }
-    }};
+        f(storage).map(Some)
+    })
 }
 
 pub(crate) struct CanonicalReplay {
@@ -476,7 +433,7 @@ impl CanonicalReplay {
     }
 
     pub(crate) fn test_placeholder<S: StorageProvider>(storage: &S, group: &GroupId) -> Self {
-        let source = ReplaySource::load(storage, &Rewinds::default(), group, 0, None)
+        let source = ReplaySource::load(storage, group, 0, None)
             .expect("load replay source for test placeholder");
         Self {
             source,
@@ -498,7 +455,7 @@ impl CanonicalReplay {
 #[cfg(test)]
 impl PeelReplay {
     pub(crate) fn test_placeholder<S: StorageProvider>(storage: &S, group: &GroupId) -> Self {
-        let source = ReplaySource::load(storage, &Rewinds::default(), group, 0, None)
+        let source = ReplaySource::load(storage, group, 0, None)
             .expect("load peel replay source for test placeholder");
         Self {
             source,
@@ -524,7 +481,6 @@ impl PeelReplay {
 )]
 pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     storage: &S,
-    rewinds: &Rewinds,
     group: &GroupId,
     state: CanonicalizationState,
     outbound_intents: Vec<OutboundIntent>,
@@ -537,18 +493,10 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
 ) -> Result<Option<CanonicalizationResult>, OpenMlsProjectionError> {
     let mut source = ReplaySource::load(
         storage,
-        rewinds,
         group,
         state.retained_anchor_epoch,
         options.admitted_message_ids,
     )?;
-    // Without a generation no kept work is ever valid again, so finish it now.
-    let mut unlimited = ReplaySlice::unlimited();
-    let slice = if source.generation.is_some() {
-        slice
-    } else {
-        &mut unlimited
-    };
     if let Some(previous) = slot.as_ref() {
         if previous.source.generation != source.generation {
             source.capture_fingerprint(storage, group)?;
@@ -610,11 +558,14 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     };
     let mut state = state;
     state.retained_anchor_epoch = work.source.graph.effective_floor;
-    let result =
-        with_anchor_speculative!(storage, rewinds, group, &work.source, false, |storage| {
+    let result = with_replay_start(
+        storage,
+        group,
+        &work.source,
+        "canonical-replay-slice-rewound",
+        |storage| {
             let ctx = ReplayContext {
                 storage,
-                rewinds,
                 group_id: group,
                 own_commits: &work.source.graph.own_commits,
                 profile_policy: work.profile_policy,
@@ -658,7 +609,8 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
                 work.next_path += 1;
             }
             Ok(true)
-        });
+        },
+    );
     tracing::debug!(
         target: "cgka_engine::replay_slice",
         method = "canonicalize_stored_slice",
@@ -670,8 +622,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     );
     match result {
         Ok(Some(false)) => {
-            // with_anchor has restored live state.
-            work.source.retain(storage, group)?;
+            work.source.capture_fingerprint(storage, group)?;
             *slot = Some(work);
             crate::test_crash_hooks::pause_if_requested("canonical-replay-slice-restored");
             Ok(None)
@@ -759,7 +710,6 @@ pub(crate) struct PeelReplay {
 )]
 pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     storage: &S,
-    rewinds: &Rewinds,
     group: &GroupId,
     anchor: u64,
     max_rewind: u64,
@@ -769,14 +719,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     slice: &mut ReplaySlice<'_>,
 ) -> Result<Option<CandidateBranchPeel>, CandidateBranchPeelFailure> {
     let fail = |error| CandidateBranchPeelFailure::new(error, 0);
-    let mut source = ReplaySource::load(storage, rewinds, group, anchor, None).map_err(fail)?;
-    // Without a generation no kept work is ever valid again, so finish it now.
-    let mut unlimited = ReplaySlice::unlimited();
-    let slice = if source.generation.is_some() {
-        slice
-    } else {
-        &mut unlimited
-    };
+    let mut source = ReplaySource::load(storage, group, anchor, None).map_err(fail)?;
     // Cheap contested-graph gate ahead of any replay: competing branches exist
     // only where two commits share a source epoch. An uncontested graph pays
     // the seeding scan and nothing more. This is also the ONLY answer to
@@ -834,61 +777,68 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
             next_path: 0,
         },
     };
-    let result = with_anchor_speculative!(storage, rewinds, group, &work.source, true, |storage| {
-        let ctx = ReplayContext {
-            storage,
-            rewinds,
-            group_id: group,
-            own_commits: &work.source.graph.own_commits,
-            profile_policy: work.profile_policy,
-        };
-        if let Some(search) = &mut work.search {
-            if !search.advance(ctx, &mut work.budget, slice)? {
-                return Ok(false);
-            }
-            let paths = work.search.take().expect("completed search").finish();
-            if paths.candidate_paths.len() >= 2 {
-                work.ranked =
-                    candidate_paths_ranked_for_peel(&paths.candidate_paths, &paths.materialized)
-                        .into_iter()
-                        .take(work.max_contexts)
-                        .cloned()
-                        .collect();
-            }
-        }
-        // Each tip context costs one replay of its path. The search already
-        // replayed every node to enumerate the paths; capturing the contexts
-        // inside that walk would have to carry exporter material through
-        // `OpenMlsMaterializedCandidate` and into every canonicalization result,
-        // so this pays a bounded second replay to keep secrets out of those types.
-        while work.next_path < work.ranked.len() {
-            if !slice.start_probe() {
-                return Ok(false);
-            }
-            match candidate_path_peel_context(
-                ctx,
-                &work.ranked[work.next_path],
-                &work.pending_proposals,
-                &mut work.budget,
-            ) {
-                Ok(Some(context)) => work.contexts.push(context),
-                Ok(None) => {}
-                Err(halt @ OpenMlsProjectionError::ReplayBudgetExceeded) => {
-                    tracing::debug!(
-                        target: "cgka_engine::replay_slice",
-                        method = "candidate_peel_slice",
-                        reason = candidate_branch_enumeration_halt_reason(&halt),
-                        captured = work.contexts.len() as u64,
-                        "candidate branch peel contexts truncated"
-                    );
-                    break;
+    let result = with_replay_start(
+        storage,
+        group,
+        &work.source,
+        "candidate-peel-slice-rewound",
+        |storage| {
+            let ctx = ReplayContext {
+                storage,
+                group_id: group,
+                own_commits: &work.source.graph.own_commits,
+                profile_policy: work.profile_policy,
+            };
+            if let Some(search) = &mut work.search {
+                if !search.advance(ctx, &mut work.budget, slice)? {
+                    return Ok(false);
                 }
-                Err(error) => return Err(error),
+                let paths = work.search.take().expect("completed search").finish();
+                if paths.candidate_paths.len() >= 2 {
+                    work.ranked = candidate_paths_ranked_for_peel(
+                        &paths.candidate_paths,
+                        &paths.materialized,
+                    )
+                    .into_iter()
+                    .take(work.max_contexts)
+                    .cloned()
+                    .collect();
+                }
             }
-            work.next_path += 1;
-        }
-        Ok(true)
-    });
+            // Each tip context costs one replay of its path. The search already
+            // replayed every node to enumerate the paths; capturing the contexts
+            // inside that walk would have to carry exporter material through
+            // `OpenMlsMaterializedCandidate` and into every canonicalization result,
+            // so this pays a bounded second replay to keep secrets out of those types.
+            while work.next_path < work.ranked.len() {
+                if !slice.start_probe() {
+                    return Ok(false);
+                }
+                match candidate_path_peel_context(
+                    ctx,
+                    &work.ranked[work.next_path],
+                    &work.pending_proposals,
+                    &mut work.budget,
+                ) {
+                    Ok(Some(context)) => work.contexts.push(context),
+                    Ok(None) => {}
+                    Err(halt @ OpenMlsProjectionError::ReplayBudgetExceeded) => {
+                        tracing::debug!(
+                            target: "cgka_engine::replay_slice",
+                            method = "candidate_peel_slice",
+                            reason = candidate_branch_enumeration_halt_reason(&halt),
+                            captured = work.contexts.len() as u64,
+                            "candidate branch peel contexts truncated"
+                        );
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+                work.next_path += 1;
+            }
+            Ok(true)
+        },
+    );
     tracing::debug!(
         target: "cgka_engine::replay_slice",
         method = "candidate_peel_slice",
@@ -900,7 +850,9 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     );
     let contexts = match result {
         Ok(Some(false)) => {
-            work.source.retain(storage, group).map_err(fail)?;
+            work.source
+                .capture_fingerprint(storage, group)
+                .map_err(fail)?;
             *slot = Some(work);
             crate::test_crash_hooks::pause_if_requested("candidate-peel-slice-restored");
             return Ok(None);

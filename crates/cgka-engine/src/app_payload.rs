@@ -1,4 +1,5 @@
-use cgka_traits::{EngineError, EntropySource, MarmotAppEvent, MemberId};
+use crate::overlay_storage::OverlayStorage;
+use cgka_traits::{EngineError, MarmotAppEvent, MemberId};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn source_authority(
@@ -147,45 +148,39 @@ pub(crate) fn retained_source_snapshot<S: cgka_traits::StorageProvider>(
 
 /// Authentication failure against a retained branch is unresolved, not a
 /// rejection: another branch at the same epoch may supply the missing proof.
-/// The guard restores live state and ratchets on every return path.
+/// Processing the message moves the ratchets of an in-memory copy only.
 pub(crate) fn historical_source<S: cgka_traits::StorageProvider>(
     storage: &S,
-    rewinds: &crate::snapshot_guard::Rewinds,
     crypto: &crate::provider::EngineCrypto,
-    entropy: &dyn EntropySource,
     request: &cgka_traits::app_event::PendingAppMessageAuthority,
     snapshot: &str,
     wire: &[u8],
 ) -> Result<Option<HistoricalSource>, EngineError> {
-    let mut suffix = [0_u8; 16];
-    entropy.fill_bytes(&mut suffix);
-    crate::snapshot_guard::contained_speculative!(
-        storage,
-        rewinds,
-        &request.group_id,
-        crate::snapshot_guard::RewindSite::ModerationSource,
-        &hex::encode(suffix),
-        |storage| historical_source_on(storage, crypto, request, snapshot, wire)
-    )
+    OverlayStorage::run_read_only(storage, |storage| {
+        historical_source_on(storage, crypto, request, snapshot, wire)
+    })
 }
 
-fn historical_source_on<P: cgka_traits::StorageProvider>(
-    storage: &P,
+fn historical_source_on<S: cgka_traits::StorageProvider>(
+    storage: &OverlayStorage<'_, S>,
     crypto: &crate::provider::EngineCrypto,
     request: &cgka_traits::app_event::PendingAppMessageAuthority,
     snapshot: &str,
     wire: &[u8],
 ) -> Result<Option<HistoricalSource>, EngineError> {
-    use cgka_traits::storage::StorageError;
+    use cgka_traits::storage::{MessageStorage as _, StorageError, StorageProvider as _};
     use openmls::prelude::ProcessedMessageContent;
     use openmls_traits::OpenMlsProvider as _;
 
-    match storage.rollback_group_state_keeping_live_records(&request.group_id, snapshot) {
+    match storage.rollback_group_state_to_snapshot(&request.group_id, snapshot) {
         Ok(()) => {}
         Err(StorageError::SnapshotMissing(_)) => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    let provider = crate::provider::EngineOpenMlsProvider::<P>::new(crypto, storage.mls_storage());
+    let provider = crate::provider::EngineOpenMlsProvider::<OverlayStorage<'_, S>>::new(
+        crypto,
+        storage.mls_storage(),
+    );
     let group = crate::openmls_projection::load_retained_snapshot_mls_group(
         provider.storage(),
         &request.group_id,
@@ -283,9 +278,7 @@ impl<S: cgka_traits::StorageProvider> crate::engine::Engine<S> {
             };
             if let Some(source) = historical_source(
                 self.storage.as_ref(),
-                &self.rewinds,
                 &self.crypto,
-                self.entropy.as_ref(),
                 &request,
                 &snapshot,
                 &wire.payload,
@@ -378,9 +371,7 @@ mod tests {
         assert!(
             super::historical_source(
                 &storage,
-                &crate::snapshot_guard::Rewinds::default(),
                 &crate::provider::new_crypto(),
-                &cgka_traits::OsEntropy,
                 &request,
                 "pruned-after-listing",
                 &[]

@@ -25,11 +25,6 @@ Consolidated into 3 integration harnesses: `engine/main.rs` (25 modules sharing 
 `MockPeeler`. Most files use in-memory `Engine<SqliteAccountStorage>` opened with `in_memory_for_test()`, which skips
 SQLCipher's per-allocation memory locking; `engine/sqlite_storage.rs` keeps the encrypted file-backed backend on the same rail.
 
-Snapshot-guard source policy is defined in [`../src/snapshot_guard.rs`](../src/snapshot_guard.rs): `Drop` releases
-after a failed restore unless a committing window had rewound, which keeps the snapshot for the next open (mdk#3272), or
-unless a contained window ran without atomic group savepoints and no enclosing window's snapshot holds the live state,
-which keeps it the same way (mdk#3278).
-
 **Transport visibility.** The pass-through `MockPeeler` gives every test client perfect cross-branch visibility, which
 production does not have: a real transport seals a group message under the sender's current-epoch exporter secret and
 carries no epoch hint, so a device that never entered that epoch state reads opaque bytes. Tests whose subject is
@@ -105,7 +100,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     re-derives only retained anchors whose bytes changed, never once per row. A retry that re-defers a row at a new epoch records no
     `peel_deferred -> peel_deferred` audit row. Returned peeler infrastructure faults preserve raw bytes, return
     deferred capacity and retry through confirmation replay. One-probe public advances must retain the engine's peel
-    continuation, restore live state between slices and eventually deliver the real rival application exactly once.
+    continuation, leave live state alone between slices and eventually deliver the real rival application exactly once.
     Readiness leaves complete retained rows untouched and reports no cutoff while their real group is seeded
     but unhydrated or already quarantined; ordinary hydration preserves the original residence deadline.
 
@@ -210,8 +205,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     encrypted close/reopen and the following sender generation. A historical peel context is derived once per candidate
     generation rather than once per bounded slice. A failed canonical apply rolls back inside a caller
     transaction that still commits, without a full pre-apply snapshot (mdk#2326). A reorg onto a legacy full anchor
-    keeps live rows, queued intents and pending app output on SQLite and on the generic rewind, and a generic rewind
-    that fails part way leaves rows and output as they were (mdk#2330). A queued intent held by a storage failure
+    keeps live rows, queued intents and pending app output (mdk#2330). A queued intent held by a storage failure
     stays queued (mdk#2694), and a queued `NoChange` whose retirement fails waits for the next drain while the pass
     keeps what it prepared (mdk#2842). A blocked leave's failed marker write stays owed and a Cancel whose read fails
     keeps the request for a retry (mdk#3014). An admin's queued `StepDownAndLeave` becomes its leave request and leaves
@@ -256,21 +250,16 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     refused; `hydration_recovers_the_outermost_of_two_nested_interrupted_guards` refuses outer restoration when nested
     cleanup fails, retaining both images and live work. Both fixtures check the `RewindRestoreFailed` quarantine, a
     refused public retry after the private refusal is disarmed, and recovery at a same-storage rebuild.
-    `hydration_quarantine/rewind_restore_fault.rs` owns mdk#3272: a committing window (pass, pass slice, sweep)
-    whose restore fails on `commit` or on `Drop` after an unwind quarantines the group for the session
-    as `RewindRestoreFailed`, announced once (reads, sends, the settle API, the pass and the sweep refused, retry and a
-    re-join refused, a stored rejoin offer hidden and its confirm refused, ingest retained whatever the anchor record reads, nothing committed), and the next open restores
-    the live image and replays the input; a failed rewind and a failed contained restore leave the group live. After a
-    failed restore or a crash inside a committing window, an engine reopened without hydration ingests and answers a
-    Welcome on live state, not on an anchor record that reads removed. It also owns mdk#3278 on
-    `FlakyGroupRecordStorage::without_savepoints`, which has the trait's default transaction and group savepoint: a
-    process killed inside a contained replay leaves one guard snapshot that the next open restores; a failed contained
-    restore or release keeps that copy and refuses the group for the session; nested in a pass, the pass answers for the
-    group and keeps its own snapshot when the replay's cannot be released.
-
-  Historical context capture on SQLite is contained: a restore failure rolls back exact native/group state and
-  leaves the group live. The same owner coordinates a foreign writer through SQLite's busy handler, then checks
-  that replacing an anchor invalidates the warmed context. Nontracking backends keep committing peels.
+    `hydration_quarantine/rewind_restore_fault.rs` owns a group that a crash of an older version left on an anchor
+    (mdk#3272). While its live state cannot be restored it is quarantined as `RewindRestoreFailed`, announced once: reads,
+    sends, the settle API, the pass and the sweep are refused, so are a retry and a re-join, a stored rejoin offer is
+    hidden and its confirm refused, and ingest is retained whatever the anchor record reads. The next open restores the
+    live image and replays the input. An engine reopened without hydration ingests and answers a Welcome on live state,
+    not on an anchor record that reads removed.
+    The same file owns that reading a past state changes nothing: a peel context or a pass whose anchor cannot be read
+    leaves the exact native/group state and the group live, and a sweep over rival branches writes no snapshot. It also
+    coordinates a foreign writer through SQLite's busy handler, then checks that replacing an anchor invalidates the
+    warmed context.
 
 - **File:** `engine/two_phase_hydration.rs`
   - **Owns:** mdk#1161 two-phase hydration — cheap-pass seeding vs `GroupNotHydrated` gating, `ensure_hydrated`
@@ -320,10 +309,10 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 
 - **File:** `crash_recovery_sqlite.rs`
   - **Owns:** Debug-feature-gated subprocess-kill coverage at retained-anchor rewind and historical-apply transaction
-    boundaries. Reopens encrypted SQLite, observes the stranded pre-hydration state, then verifies hydration restores
-    live state and releases convergence snapshots. Historical apply and historical peel-context capture are
-    contained, so their kills strand no snapshot. A separate legacy peel-guard fixture preserves recovery of an
-    interrupted older committing capture. Candidate replay kills after temporary processing and restoration
+    boundaries. Reopens encrypted SQLite, observes the pre-hydration state, then verifies that live state is there and no
+    convergence snapshot is left. The historical apply is one storage unit and peel contexts are read in memory, so their
+    kills strand no snapshot. The `legacy_*` cases leave what an older version did when it died on an anchor, and the
+    next open restores it. Candidate replay kills after temporary processing and restoration
     also verify exact pre-probe group state, epoch authenticator, snapshots, input ledger and queued work before
     hydration, both standalone and inside an outer transaction.
     Resumable selection and peeling also kill after historical rewind and after a restored slice; reopening must

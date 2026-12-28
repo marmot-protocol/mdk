@@ -27,9 +27,8 @@ impl StorageProvider for SqliteAccountStorage {
     }
 
     fn mls_write_generation(&self) -> Option<u64> {
-        let data_version = self.openmls_data_version()?;
-        let own = self.connection.openmls_write_generation() & 0xffff_ffff;
-        Some((data_version << 32) | own)
+        // The same counter. While it cannot be read, no loaded group is reused.
+        self.past_peel_context_generation().ok()
     }
 
     fn mls_group_write_generation(&self, group_id: &cgka_traits::types::GroupId) -> Option<u64> {
@@ -37,7 +36,7 @@ impl StorageProvider for SqliteAccountStorage {
         // counting only the group's own OpenMLS writes and the writes that
         // move every group (rollbacks, restores, wipes).
         let group_key = crate::protocol::openmls_storage::mls_group_key(group_id).ok()?;
-        let data_version = self.openmls_data_version()?;
+        let data_version = self.openmls_data_version().ok()?;
         let own = self.connection.openmls_group_write_generation(&group_key) & 0xffff_ffff;
         Some((data_version << 32) | own)
     }
@@ -50,11 +49,13 @@ impl StorageProvider for SqliteAccountStorage {
         (!self.connection.is_closed()).then(|| self.group_writes.generation(group_id))
     }
 
-    fn past_peel_context_generation(&self) -> Option<u64> {
+    fn past_peel_context_generation(&self) -> StorageResult<u64> {
         // Snapshot capture/replacement/release also bump this counter; foreign
         // protocol commits are covered by the packed `cgka_openmls_write_epoch`
         // foreign half.
-        self.mls_write_generation()
+        let data_version = self.openmls_data_version()?;
+        let own = self.connection.openmls_write_generation() & 0xffff_ffff;
+        Ok((data_version << 32) | own)
     }
 
     fn with_read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
@@ -87,8 +88,8 @@ impl StorageProvider for SqliteAccountStorage {
     fn group_replay_state_fingerprint(
         &self,
         group_id: &cgka_traits::types::GroupId,
-    ) -> StorageResult<Option<[u8; 32]>> {
-        crate::protocol::storage::snapshots::replay_fingerprint(self, group_id).map(Some)
+    ) -> StorageResult<[u8; 32]> {
+        crate::protocol::storage::snapshots::replay_fingerprint(self, group_id)
     }
 
     fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
@@ -103,12 +104,7 @@ impl StorageProvider for SqliteAccountStorage {
         self.connection.after_commit(callback);
     }
 
-    fn with_group_savepoint<T, E, F>(
-        &self,
-        _group_id: &cgka_traits::types::GroupId,
-        _fallback_snapshot: &str,
-        f: F,
-    ) -> Result<T, E>
+    fn with_savepoint<T, E, F>(&self, f: F) -> Result<T, E>
     where
         E: From<StorageError>,
         F: FnOnce(&Self) -> Result<T, E>,
@@ -116,43 +112,24 @@ impl StorageProvider for SqliteAccountStorage {
         self.connection.with_savepoint(|| f(self))
     }
 
-    fn has_atomic_group_savepoints(&self) -> bool {
-        true
-    }
-
-    fn supports_readonly_overlay(&self) -> bool {
-        true
-    }
-
     fn load_group_state_snapshot_readonly(
         &self,
         group_id: &cgka_traits::types::GroupId,
         name: &str,
-    ) -> StorageResult<Option<cgka_traits::storage::GroupStateImage<Self::Mls>>> {
+    ) -> StorageResult<cgka_traits::storage::GroupStateImage<Self::Mls>> {
         crate::protocol::storage::snapshots::load_group_state_readonly(self, group_id, name)
-            .map(Some)
     }
 
     fn load_group_state_checkpoint_readonly(
         &self,
         group_id: &cgka_traits::types::GroupId,
         checkpoint_id: &str,
-    ) -> StorageResult<Option<cgka_traits::storage::GroupCheckpointImage<Self::Mls>>> {
+    ) -> StorageResult<cgka_traits::storage::GroupCheckpointImage<Self::Mls>> {
         crate::protocol::storage::snapshots::load_group_state_checkpoint_readonly(
             self,
             group_id,
             checkpoint_id,
         )
-        .map(Some)
-    }
-
-    fn rollback_group_state_keeping_live_records(
-        &self,
-        group_id: &cgka_traits::types::GroupId,
-        name: &str,
-    ) -> StorageResult<()> {
-        // Restores canonical state only, even from a full snapshot.
-        cgka_traits::storage::MessageStorage::rollback_group_state_to_snapshot(self, group_id, name)
     }
 
     fn list_snapshots_with_prefixes(
@@ -282,7 +259,7 @@ pub(crate) fn install_openmls_write_epoch_tracker(
 }
 
 impl SqliteAccountStorage {
-    /// The upper half of the OpenMLS write generations; `None` once closed.
+    /// The upper half of the OpenMLS write generations.
     /// Tracks committed writes by other connections or processes to the
     /// protocol tables backing cached MLS groups, past peel contexts, and
     /// replay snapshots (`openmls_values`, `cgka_groups`,
@@ -292,16 +269,13 @@ impl SqliteAccountStorage {
     /// moving this epoch, avoiding cross-connection cache wipes. Each half
     /// wraps at 2^32; a wrap between two reads of the same cache entry is not
     /// a realistic event.
-    fn openmls_data_version(&self) -> Option<u64> {
-        if self.connection.is_closed() {
-            return None;
-        }
-        let conn = self.connection.lock().ok()?;
+    fn openmls_data_version(&self) -> StorageResult<u64> {
+        let conn = self.lock()?;
         let data_version: i64 = conn
             .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
-            .ok()?;
+            .storage()?;
         if let Some(cached) = self.connection.cached_openmls_foreign_epoch(data_version) {
-            return Some(cached);
+            return Ok(cached);
         }
         let foreign_epoch = conn
             .query_row_cached(
@@ -311,9 +285,9 @@ impl SqliteAccountStorage {
                 [],
                 |row| row.get::<_, i64>(0),
             )
-            .ok()? as u64;
+            .storage()? as u64;
         self.connection
             .cache_openmls_foreign_epoch(data_version, foreign_epoch);
-        Some(foreign_epoch)
+        Ok(foreign_epoch)
     }
 }

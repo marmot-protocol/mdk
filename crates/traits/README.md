@@ -58,19 +58,19 @@ context-independent validation and decoding into preparation; peeling performs o
 Raw transports can use the default preparation, which borrows the original payload. Wrappers must
 delegate preparation to the same inner peeler that decrypts the prepared content.
 
-**Historical-context caching.** `StorageProvider::past_peel_context_generation` optionally enables
-cross-input reuse of retained exporter contexts. Its generation must track live MLS writes, rollbacks,
-snapshot replacement and pruning, including external writers. The default `None` disables reuse;
-backends that track only live MLS writes must leave this hook disabled. Opting in also requires exclusive
-writer transactions and atomic group savepoints, so a context's source cannot change during capture.
-Mutation generations must advance under the acquired writer boundary, never before a writer blocks on it.
-No cache is persisted.
+**Storage units.** `StorageProvider::with_transaction`, `with_savepoint`, `with_read_snapshot` and the two loads of a
+stored state into memory have no default. The engine relies on a failed unit leaving nothing behind and on a read of
+past state writing nothing, which a backend can only promise for itself.
 
-**Committed-state observations.** `StorageProvider::after_commit` lets a backend release best-effort observers only
-after the owning outer transaction commits, discarding them when a transaction or savepoint rolls back. SQLite
-supports it. The default drops observations, so an alternate backend or wrapper that has not implemented the complete
-boundary omits positive stored-message audit rows; other forensic observations remain available. Missing audit rows
-never prove that a mutation did not happen.
+**Historical-context caching.** The engine reuses retained exporter contexts and half-finished branch replays across
+calls while `StorageProvider::past_peel_context_generation` is unchanged. It must change on live MLS writes, rollbacks,
+snapshot replacement and pruning, those of external writers included, and advance under the acquired writer boundary,
+never before a writer blocks on it. Transactions must exclude other writers, so a context's source cannot change while
+it is read. No cache is persisted.
+
+**Committed-state observations.** `StorageProvider::after_commit` releases best-effort observers only after the owning
+outer transaction commits, and discards them when a transaction or savepoint rolls back. Missing audit rows never prove
+that a mutation did not happen.
 
 **Current-membership sibling departures.** `Group.self_removed_sibling_slots` records authenticated sibling
 SelfRemoves applied by this local copy. Storage and snapshots preserve it; an empty set is omitted from JSON, and

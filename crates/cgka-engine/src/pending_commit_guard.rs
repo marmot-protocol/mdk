@@ -20,10 +20,10 @@ const TRACE_TARGET: &str = "cgka_engine::pending_commit_guard";
 /// In-session ownership of staging cleanups that [`PendingCommitCleanupGuard::drop`]
 /// could not complete because the cleanup transaction failed.
 ///
-/// Mirrors [`crate::snapshot_guard::Rewinds`]: `Drop` cannot call `&mut Engine`,
-/// so a failed cleanup records its group and exact stored `ProposalRef`s here
-/// instead of silently dropping them. Normal engine retry and send paths resume
-/// the atomic cleanup transaction before reading or mutating the group.
+/// `Drop` cannot call `&mut Engine`, so a failed cleanup records its group and
+/// exact stored `ProposalRef`s here instead of silently dropping them. Normal
+/// engine retry and send paths resume the atomic cleanup transaction before
+/// reading or mutating the group.
 #[derive(Clone, Default)]
 pub(crate) struct UnfinishedStagingCleanups {
     pending: Arc<Mutex<HashMap<GroupId, Vec<ProposalRef>>>>,

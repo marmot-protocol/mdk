@@ -263,10 +263,7 @@ fn authenticated_own_checkpoint_reload_failure_is_infrastructure() {
     let sql = observer(&path, &key);
     let (_, target_context) = native_context(&sql, &group);
     storage
-        .rollback_group_state_keeping_live_records(
-            &group,
-            &retained_anchor_snapshot_name(source_epoch),
-        )
+        .rollback_group_state_to_snapshot(&group, &retained_anchor_snapshot_name(source_epoch))
         .unwrap();
     let (_, source_context) = native_context(&sql, &group);
     assert!(
@@ -284,7 +281,7 @@ fn authenticated_own_checkpoint_reload_failure_is_infrastructure() {
     ))
     .unwrap();
     let process = || {
-        storage.with_group_savepoint(&group, "read-fault-owner", |storage| {
+        storage.with_savepoint(|storage| {
             process_openmls_messages_inner(
                 storage,
                 &group,

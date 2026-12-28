@@ -156,9 +156,7 @@ mod tests {
     use super::*;
     use crate::SqliteAccountStorage;
     use crate::base::test_support::{gid, sample_group};
-    use cgka_traits::storage::{
-        GroupStorage as _, MessageStorage as _, ROSTER_TAG_KEYS_PER_SLOT, StorageProvider as _,
-    };
+    use cgka_traits::storage::{GroupStorage as _, MessageStorage as _, ROSTER_TAG_KEYS_PER_SLOT};
 
     fn key(slot: u8, key: u8) -> RosterTagKey {
         RosterTagKey {
@@ -367,7 +365,7 @@ mod tests {
         store.put_group(&sample_group(gid(1), 1, 2)).unwrap();
         record(&store, 1, &[key(1, 1)], 100);
         store
-            .rollback_group_state_keeping_live_records(&gid(1), "anchor")
+            .rollback_group_state_to_snapshot(&gid(1), "anchor")
             .unwrap();
         assert_eq!(store.get_group(&gid(1)).unwrap().epoch.0, 0);
         assert_eq!(store.roster_tag_keys(&gid(1), 0).unwrap(), vec![key(1, 1)]);

@@ -132,8 +132,8 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     advertises the target, commit a new delay after every other leaf holds an offer, and restart or cancel when
     either changes. Each send reads readiness again. A Commit its publish rolls back leaves no staged request, so the
     send reads the group again and it keeps a countdown; a group held for an epoch gap is due when its hold ends.
-    A due Commit first measures its Phase 2 (`measure_reinit_phase2_before_commit`, a dry run in a savepoint it rolls
-    back) and holds, recording `ReInitAutoUpgrade::undeliverable` and retrying a new delay later, unless the Welcome
+    A due Commit first measures its Phase 2 (`measure_reinit_phase2_before_commit`, a dry run on an in-memory
+    copy) and holds, recording `ReInitAutoUpgrade::undeliverable` and retrying a new delay later, unless the Welcome
     Phase 2 would send fits every member's relays' known limits. It chooses as the unified Policy A coordinator
     (`runtime/ratchet_tree_delivery.rs`) does: by reference when every offer takes `0xF2E1`, the injected
     `RatchetTreeBlobUploader` has a deployment endpoint (`has_deployment_ratchet_tree_upload_endpoints`), and the

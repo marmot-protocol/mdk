@@ -2963,7 +2963,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_group_savepoint_undoes_only_its_own_work_inside_a_committing_transaction() {
+    fn failed_savepoint_undoes_only_its_own_work_inside_a_committing_transaction() {
         use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
@@ -2976,7 +2976,7 @@ mod tests {
             .with_transaction(|outer| -> StorageResult<()> {
                 outer.put_group(&sample_group(gid(1), 1, 1))?;
                 let failed: StorageResult<()> =
-                    outer.with_group_savepoint(&gid(1), "unused-fallback", |inner| {
+                    outer.with_savepoint(|inner| {
                         inner.put_group(&sample_group(gid(1), 2, 2))?;
                         inner.put_message(&sample_message(mid(1), gid(1), 2))?;
                         inner
@@ -3020,18 +3020,18 @@ mod tests {
     }
 
     #[test]
-    fn group_savepoint_commits_alone_and_nests() {
+    fn savepoint_commits_alone_and_nests() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store
-            .with_group_savepoint(&gid(1), "unused-fallback", |outer| -> StorageResult<()> {
+            .with_savepoint(|outer| -> StorageResult<()> {
                 outer.put_group(&sample_group(gid(1), 1, 1))?;
                 let inner: StorageResult<()> =
-                    outer.with_group_savepoint(&gid(2), "unused-fallback", |inner| {
+                    outer.with_savepoint(|inner| {
                         inner.put_group(&sample_group(gid(2), 1, 1))?;
                         Err(StorageError::Backend("abandon the inner unit".into()))
                     });
                 assert!(matches!(&inner, Err(StorageError::Backend(detail)) if detail == "abandon the inner unit"), "{inner:?}");
-                outer.with_group_savepoint(&gid(3), "unused-fallback", |inner| {
+                outer.with_savepoint(|inner| {
                     inner.put_group(&sample_group(gid(3), 1, 1))
                 })
             })
@@ -3044,11 +3044,10 @@ mod tests {
         ));
         assert!(store.get_group(&gid(3)).is_ok());
 
-        let failed: StorageResult<()> =
-            store.with_group_savepoint(&gid(4), "unused-fallback", |storage| {
-                storage.put_group(&sample_group(gid(4), 1, 1))?;
-                Err(StorageError::Backend("abandon the unit".into()))
-            });
+        let failed: StorageResult<()> = store.with_savepoint(|storage| {
+            storage.put_group(&sample_group(gid(4), 1, 1))?;
+            Err(StorageError::Backend("abandon the unit".into()))
+        });
         assert!(
             matches!(&failed, Err(StorageError::Backend(detail)) if detail == "abandon the unit"),
             "{failed:?}"
@@ -3061,18 +3060,17 @@ mod tests {
     }
 
     #[test]
-    fn group_savepoint_undoes_a_panic_the_caller_catches_before_committing() {
+    fn savepoint_undoes_a_panic_the_caller_catches_before_committing() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let observed = Arc::new(AtomicU32::new(0));
         store
             .with_transaction(|outer| -> StorageResult<()> {
                 let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _: StorageResult<()> =
-                        outer.with_group_savepoint(&gid(1), "unused-fallback", |inner| {
-                            inner.put_group(&sample_group(gid(1), 1, 1))?;
-                            count_commits(inner, &observed);
-                            panic!("abandon the unit by panicking");
-                        });
+                    let _: StorageResult<()> = outer.with_savepoint(|inner| {
+                        inner.put_group(&sample_group(gid(1), 1, 1))?;
+                        count_commits(inner, &observed);
+                        panic!("abandon the unit by panicking");
+                    });
                 }));
                 assert!(panic.is_err());
                 outer.put_group(&sample_group(gid(2), 1, 1))
@@ -3095,17 +3093,16 @@ mod tests {
         };
 
         let committed = store.with_transaction(|outer| -> StorageResult<()> {
-            let failed: StorageResult<()> =
-                outer.with_group_savepoint(&gid(1), "unused-fallback", |inner| {
-                    inner.put_group(&sample_group(gid(1), 1, 1))?;
-                    // Releasing early makes `ROLLBACK TO` fail while the
-                    // transaction, and the write above, stay open.
-                    inner
-                        .lock()?
-                        .execute_batch("RELEASE mdk_savepoint")
-                        .storage()?;
-                    Err(StorageError::Backend("abandon the unit".into()))
-                });
+            let failed: StorageResult<()> = outer.with_savepoint(|inner| {
+                inner.put_group(&sample_group(gid(1), 1, 1))?;
+                // Releasing early makes `ROLLBACK TO` fail while the
+                // transaction, and the write above, stay open.
+                inner
+                    .lock()?
+                    .execute_batch("RELEASE mdk_savepoint")
+                    .storage()?;
+                Err(StorageError::Backend("abandon the unit".into()))
+            });
             assert!(latched(&failed), "{failed:?}");
             Ok(())
         });
@@ -3120,42 +3117,6 @@ mod tests {
             matches!(reopened.get_group(&gid(1)), Err(StorageError::NotFound)),
             "the abandoned unit's write must not persist"
         );
-    }
-
-    /// The trait default for backends without savepoints: the same contract
-    /// through a full group snapshot, released on both exits.
-    #[test]
-    fn group_snapshot_fallback_restores_the_group_inside_a_committing_transaction() {
-        use cgka_traits::storage::with_group_snapshot_rollback;
-
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store.put_group(&sample_group(gid(1), 1, 1)).unwrap();
-        store
-            .with_transaction(|outer| -> StorageResult<()> {
-                let failed: StorageResult<()> =
-                    with_group_snapshot_rollback(outer, &gid(1), "fallback", |inner| {
-                        inner.put_group(&sample_group(gid(1), 2, 2))?;
-                        inner.put_message(&sample_message(mid(1), gid(1), 2))?;
-                        Err(StorageError::Backend("abandon the unit".into()))
-                    });
-                assert!(matches!(&failed, Err(StorageError::Backend(detail)) if detail == "abandon the unit"), "{failed:?}");
-                outer.put_group(&sample_group(gid(2), 1, 1))
-            })
-            .unwrap();
-        assert_eq!(store.get_group(&gid(1)).unwrap().epoch, EpochId(1));
-        assert!(matches!(
-            store.get_message(&mid(1)),
-            Err(StorageError::NotFound)
-        ));
-        assert!(store.get_group(&gid(2)).is_ok());
-        assert!(store.list_group_snapshots(&gid(1)).unwrap().is_empty());
-
-        with_group_snapshot_rollback(&store, &gid(1), "fallback", |storage| {
-            storage.put_group(&sample_group(gid(1), 3, 1))
-        })
-        .unwrap();
-        assert_eq!(store.get_group(&gid(1)).unwrap().epoch, EpochId(3));
-        assert!(store.list_group_snapshots(&gid(1)).unwrap().is_empty());
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
