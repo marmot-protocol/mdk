@@ -1959,39 +1959,7 @@ impl EventSizeClass {
         targets: &[TransportEndpoint],
         failures: &[TransportEndpointFailure],
     ) -> Option<Self> {
-        if targets.is_empty() || failures.len() != targets.len() {
-            return None;
-        }
-        let mut class = None;
-        for (index, target) in targets.iter().enumerate() {
-            if targets[..index].contains(target) {
-                return None;
-            }
-            let mut matching = failures
-                .iter()
-                .filter(|failure| &failure.endpoint == target);
-            let failure = matching.next()?;
-            if matching.next().is_some() {
-                return None;
-            }
-            if failure.is_endpoint_prohibited() {
-                continue;
-            }
-            if !matches!(
-                failure.kind,
-                TransportEndpointFailureKind::TerminalRejected
-                    | TransportEndpointFailureKind::NotExposed
-            ) || failure.rejection_category != Some(TransportEndpointRejectionCategory::TooLarge)
-            {
-                return None;
-            }
-            let next = failure.size_class?;
-            if class.is_some_and(|previous| previous != next) {
-                return None;
-            }
-            class = Some(next);
-        }
-        class
+        Self::from_rejected_targets_with(targets, failures, None)
     }
 
     /// Like [`Self::from_rejected_targets`], for an unauthenticated Welcome:
@@ -2009,14 +1977,23 @@ impl EventSizeClass {
         if targets.is_empty() || failures.len() != targets.len() {
             return None;
         }
-        let all_ineligible = targets
+        let has_ineligible = targets
             .iter()
-            .all(|endpoint| limits.welcome_ineligible(endpoint));
-        let none_ineligible = targets
+            .any(|endpoint| limits.welcome_ineligible(endpoint));
+        let has_eligible = targets
             .iter()
-            .all(|endpoint| !limits.welcome_ineligible(endpoint));
-        if all_ineligible || none_ineligible {
-            return Self::from_rejected_targets(targets, failures);
+            .any(|endpoint| !limits.welcome_ineligible(endpoint));
+        let skip_welcome_ineligible = (has_ineligible && has_eligible).then_some(limits);
+        Self::from_rejected_targets_with(targets, failures, skip_welcome_ineligible)
+    }
+
+    fn from_rejected_targets_with(
+        targets: &[TransportEndpoint],
+        failures: &[TransportEndpointFailure],
+        skip_welcome_ineligible: Option<&dyn EventSizeLimits>,
+    ) -> Option<Self> {
+        if targets.is_empty() || failures.len() != targets.len() {
+            return None;
         }
         let mut class = None;
         for (index, target) in targets.iter().enumerate() {
@@ -2030,7 +2007,7 @@ impl EventSizeClass {
             if matching.next().is_some() {
                 return None;
             }
-            if limits.welcome_ineligible(target) {
+            if skip_welcome_ineligible.is_some_and(|limits| limits.welcome_ineligible(target)) {
                 if failure.kind == TransportEndpointFailureKind::PossiblyExposed {
                     return None;
                 }
