@@ -60,7 +60,6 @@ pub(super) enum GroupMessageIngestOutcome {
 /// Candidate contexts independently control which applications become branch
 /// evidence; an enumeration halt must not change the batch drain policy.
 ///
-/// [`candidate_branch_peel`]: crate::openmls_projection::candidate_branch_peel
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredPeelSweep<'a> {
     drain: ConvergenceDrain,

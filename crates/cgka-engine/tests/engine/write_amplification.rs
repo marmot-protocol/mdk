@@ -1,7 +1,7 @@
 //! Phase 1 regression tests for SQLite write amplification (#4414).
 //!
 //! Pins the three zero-migration behavioral guarantees on `SqliteAccountStorage`:
-//! 1. Read-only/speculative probes (`candidate_branch_peel`,
+//! 1. Read-only/speculative probes (`candidate_peel_slice`,
 //!    `replay_openmls_messages`, `past_peel_context`, retained-anchor passes)
 //!    write zero rows to `cgka_group_snapshots` and perform zero commits.
 //! 2. Clean received commits do not rewrite an already-persisted byte-identical
@@ -484,7 +484,7 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         .unwrap();
 
     // Add an unreadable deferred row so `retry_deferred_peels` exercises both
-    // `candidate_branch_peel` and `past_peel_context`.
+    // `candidate_peel_slice` and `past_peel_context`.
     let deferred = TransportMessage {
         id: MessageId::new(b"phase1-probe-deferred".to_vec()),
         payload: b"opaque historical payload".to_vec(),

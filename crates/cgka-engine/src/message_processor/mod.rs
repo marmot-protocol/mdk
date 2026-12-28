@@ -350,7 +350,7 @@ pub const FOREGROUND_DEFERRED_PEEL_BUDGET_MS: u64 = 250;
 pub const MAX_FOREGROUND_DEFERRED_ROWS: usize = 4;
 
 /// Upper bound on candidate branch states materialized as peel contexts in one
-/// deferred-peel sweep (`Engine::candidate_branch_peel`).
+/// deferred-peel sweep (`Engine::candidate_branch_peel_with_deadline`).
 ///
 /// A bound is required because nothing else caps the branch COUNT: one extra
 /// message posts one extra branch, `max_rewind_commits` bounds a path's LENGTH,
@@ -3732,7 +3732,8 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Classify this group's convergence graph as contested or not, and
-    /// materialize the candidate branches it offers.
+    /// materialize the candidate branches it offers. `None` means that
+    /// `deadline` came first; without one the survey always finishes.
     fn candidate_branch_peel_with_deadline(
         &mut self,
         group_id: &GroupId,
@@ -3741,9 +3742,6 @@ impl<S: StorageProvider> Engine<S> {
         Option<crate::openmls_projection::CandidateBranchPeel>,
         DeferredPeelCandidateEnumerationFailure,
     > {
-        if deadline.is_none() {
-            self.peel_replays.remove(group_id);
-        }
         let group = self.live_group_record(group_id).map_err(|error| {
             DeferredPeelCandidateEnumerationFailure {
                 error,
@@ -3762,45 +3760,34 @@ impl<S: StorageProvider> Engine<S> {
             reject_legacy_group_additions: self.new_protocol_profile
                 == cgka_traits::group::ProtocolProfile::Current,
         };
-        let result = if let Some(deadline) = deadline {
-            let mut continuation = self.peel_replays.remove(group_id);
-            let result = crate::openmls_projection::candidate_peel_slice(
-                self.storage.as_ref(),
-                &self.rewinds,
-                group_id,
-                anchor,
-                max_rewind,
-                profile,
-                MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
-                &mut continuation,
-                &mut crate::openmls_projection::ReplaySlice::new(
-                    self.monotonic.as_ref(),
-                    deadline,
-                    self.replay_slice_probe_limit,
-                ),
-            );
-            if result.is_ok()
-                && let Some(continuation) = continuation
-            {
-                self.peel_replays.insert(group_id.clone(), continuation);
-            }
-            result
-        } else {
-            crate::openmls_projection::candidate_branch_peel(
-                self.storage.as_ref(),
-                &self.rewinds,
-                group_id,
-                anchor,
-                max_rewind,
-                profile,
-                MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
-            )
-            .map(Some)
+        let mut slice = match deadline {
+            Some(deadline) => crate::openmls_projection::ReplaySlice::new(
+                self.monotonic.as_ref(),
+                deadline,
+                self.replay_slice_probe_limit,
+            ),
+            None => crate::openmls_projection::ReplaySlice::unlimited(),
         };
-        result.map_err(|failure| DeferredPeelCandidateEnumerationFailure {
+        let mut continuation = self.peel_replays.remove(group_id);
+        let survey = crate::openmls_projection::candidate_peel_slice(
+            self.storage.as_ref(),
+            &self.rewinds,
+            group_id,
+            anchor,
+            max_rewind,
+            profile,
+            MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
+            &mut continuation,
+            &mut slice,
+        )
+        .map_err(|failure| DeferredPeelCandidateEnumerationFailure {
             error: EngineError::Backend(format!("candidate branch peel: {}", failure.error)),
             replay_probe_count: failure.replay_probe_count,
-        })
+        })?;
+        if let Some(continuation) = continuation {
+            self.peel_replays.insert(group_id.clone(), continuation);
+        }
+        Ok(survey)
     }
 
     /// Re-ingest one retained raw-transport row and settle its retry lifecycle
