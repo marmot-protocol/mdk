@@ -146,9 +146,6 @@ impl MarmotApp {
                     group_id_hex,
                     skew_now_seconds,
                 )?;
-                // GroupId is only a validity check here because the storage prune
-                // API is keyed by the group hex already returned by storage.
-                let _ = GroupId::new(group_id_bytes);
                 Ok(pruned_group_outcome(group_id_hex, pruned))
             }
         }

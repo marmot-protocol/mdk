@@ -3173,26 +3173,28 @@ impl AccountManager {
         now_ms: u64,
     ) -> Result<RetentionSweepReport, AppError> {
         self.shared.lifecycle().ensure_running()?;
-        // Removing an account holds this transaction from evicting its
-        // cached storage until its directory is renamed, so resolve and run
-        // the signed-out storage path under the same lock: reopening the
-        // database inside that window would cache the deleted handle again
-        // (mdk#4070).
-        let _worker_transaction = self.lock_worker_transaction_measured().await;
-        self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
         if account.signed_out && account.can_sign() {
+            self.setup_records()
+                .require_onboarding_complete_for(&account)?;
             // Retention is local storage work: a signed-out account that
             // keeps history needs its expired rows pruned without starting a
-            // signing worker or opening a relay-backed session. The storage
-            // path needs no signer, and runs off the caller's task.
+            // signing worker or opening a relay-backed session, and the
+            // storage path needs no signer. `write_without_worker` takes the
+            // worker transaction, re-resolves, and reaps any lingering or
+            // retiring worker first, so a sign-in that wins the race falls
+            // through to the worker path below. Signed-in accounts never
+            // take the transaction here (mdk#1876).
             let app = self.app.clone();
-            let label = account.label.clone();
-            return super::run_blocking_in_place(|| {
-                app.sweep_expired_retention_for_label(&label, now_ms)
-            });
+            if let Some((_, report)) = self
+                .write_without_worker(account_ref, move |account| {
+                    app.sweep_expired_retention_for_label(&account.label, now_ms)
+                })
+                .await?
+            {
+                return Ok(report);
+            }
         }
-        drop(_worker_transaction);
         self.send_command(account_ref, |respond| {
             MessagingCommand::SweepExpiredRetention { now_ms, respond }.into()
         })
@@ -3205,23 +3207,23 @@ impl AccountManager {
         now_ms: u64,
     ) -> Result<Option<u64>, AppError> {
         self.shared.lifecycle().ensure_running()?;
-        // Same lock discipline as the sweep (mdk#4070): resolve and read
-        // local storage under the worker transaction so a concurrent removal
-        // cannot have this database cached again during teardown.
-        let _worker_transaction = self.lock_worker_transaction_measured().await;
-        self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
         if account.signed_out && account.can_sign() {
-            // Same local-only path as the sweep itself, so a host with only
-            // signed-out accounts still gets a deadline to schedule. The
-            // storage read runs off the caller's task.
+            self.setup_records()
+                .require_onboarding_complete_for(&account)?;
+            // Same local-only path as the sweep itself (see
+            // `sweep_expired_retention`), so a host with only signed-out
+            // accounts still gets a deadline to schedule.
             let app = self.app.clone();
-            let label = account.label.clone();
-            return super::run_blocking_in_place(|| {
-                app.next_retention_sweep_due_for_label(&label, now_ms)
-            });
+            if let Some((_, due)) = self
+                .write_without_worker(account_ref, move |account| {
+                    app.next_retention_sweep_due_for_label(&account.label, now_ms)
+                })
+                .await?
+            {
+                return Ok(due);
+            }
         }
-        drop(_worker_transaction);
         self.read_command(
             account_ref,
             ReadClass::R3,

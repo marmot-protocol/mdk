@@ -9292,6 +9292,7 @@ async fn app_runtime_retention_sweep_runs_for_signed_out_account() {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
+    home.create_account("wiped").unwrap();
 
     let (_relay, app, _url) = mock_app(&dir).await;
     let mut alice = app.client("alice").await.unwrap();
@@ -9401,6 +9402,44 @@ async fn app_runtime_retention_sweep_runs_for_signed_out_account() {
     assert!(
         runtime
             .next_retention_sweep_due("missing", supplied_now_ms)
+            .await
+            .is_err()
+    );
+
+    // A signed-out external-signer account with no signer registered sweeps
+    // the same local-only path: neither call needs a signer or a worker.
+    let external_keys = Keys::generate();
+    let external = home
+        .add_external_signer_account(&external_keys.public_key().to_hex())
+        .unwrap();
+    home.set_account_signed_out(&external.label, true).unwrap();
+    assert_eq!(
+        runtime
+            .next_retention_sweep_due(&external.label, supplied_now_ms)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        runtime
+            .sweep_expired_retention(&external.label, supplied_now_ms)
+            .await
+            .unwrap()
+            .groups
+            .is_empty()
+    );
+
+    // An account removed via `sign_out_and_wipe` still errors.
+    runtime.sign_out_and_wipe("wiped").await.unwrap();
+    assert!(
+        runtime
+            .sweep_expired_retention("wiped", supplied_now_ms)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .next_retention_sweep_due("wiped", supplied_now_ms)
             .await
             .is_err()
     );

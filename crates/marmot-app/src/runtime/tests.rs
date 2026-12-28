@@ -1680,6 +1680,76 @@ async fn worker_lookup_skips_reconcile() {
     runtime.shutdown().await;
 }
 
+/// mdk#4070: retention calls for a signed-in account with a ready worker
+/// must not wait on the runtime-wide worker transaction (mdk#1876) — only
+/// the signed-out storage path takes it, through `write_without_worker`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_calls_skip_worker_transaction_for_signed_in_account() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, account) = relayless_alice(root.path());
+    let runtime = app.runtime();
+    let manager = runtime.accounts();
+    let (commands, mut received) = crate::runtime::test_worker_channel(4);
+    let (shutdown, stopped) = oneshot::channel();
+    manager.workers.lock().await.insert(
+        account.account_id_hex.clone(),
+        ManagedAccountWorker {
+            ready: true,
+            handle: tokio::spawn(async move {
+                let _ = stopped.await;
+            }),
+            commands: commands.clone(),
+            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
+            shutdown,
+            unit: Default::default(),
+            read_state: Default::default(),
+            relay_checks: tokio::sync::watch::channel(Default::default()).1,
+            tasks: Default::default(),
+        },
+    );
+    // Answer the two retention commands from the fake worker so the calls
+    // complete through the worker lane, as they do for a real worker.
+    let responder = tokio::spawn(async move {
+        while let Some(command) = received.recv().await {
+            if let AccountWorkerCommand::Messaging(message) = command {
+                match *message {
+                    crate::runtime::MessagingCommand::SweepExpiredRetention { respond, .. } => {
+                        let _ = respond.send(Ok(crate::RetentionSweepReport::default()));
+                    }
+                    crate::runtime::MessagingCommand::NextRetentionSweepDue { respond, .. } => {
+                        let _ = respond.send(Ok(Some(123)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    // A lifecycle transaction for another account must not hold up this
+    // signed-in account's retention calls.
+    let transaction = manager.worker_transactions.lock().await;
+    let (report, _due) = timeout(Duration::from_secs(5), async {
+        let report = runtime.sweep_expired_retention("alice", 1_000).await?;
+        let due = runtime.next_retention_sweep_due("alice", 1_000).await?;
+        Ok::<_, AppError>((report, due))
+    })
+    .await
+    .expect("retention calls must answer while the worker transaction is held")
+    .unwrap();
+    assert_eq!(report, crate::RetentionSweepReport::default());
+
+    drop(transaction);
+    responder.abort();
+    let worker = manager
+        .workers
+        .lock()
+        .await
+        .remove(&account.account_id_hex)
+        .unwrap();
+    worker.shutdown().await;
+    runtime.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn message_journey_early_errors() {
     let root = tempfile::tempdir().unwrap();
