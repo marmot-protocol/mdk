@@ -1403,6 +1403,17 @@ async fn runtime_catch_up_group_stalled_size_limit_warmup_releases_worker_after_
 
         let _ = http_release_tx.send(true);
         runtime.shutdown().await;
+        // Reopen Alice's client after shutdown and verify Carol's invite stayed
+        // queued rather than draining during the cancelled/timed-out catch-up.
+        let verify_client = build_app().client(&alice_acc.label).await.unwrap();
+        assert!(
+            verify_client
+                .runtime
+                .has_queued_outbound_intents(&group_id)
+                .unwrap(),
+            "cancelled/timed-out catch_up_group must defer queued invite drain"
+        );
+        drop(verify_client);
         relay.shutdown();
     }
 

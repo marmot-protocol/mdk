@@ -706,10 +706,12 @@ where
     /// Warm the event limits a size check of `recipients`' Welcomes, and of
     /// the commit to `group_id` that adds them, reads (mdk#3499). Awaited
     /// before the command, so the check inside it waits on nothing. A failed
-    /// lookup leaves its limit unknown, which admits the event. When an active
-    /// yield signal fires (caller deadline, cancellation, shutdown, or waiting
-    /// foreground work), optional warmup yields immediately rather than holding
-    /// the worker past the caller's bound (mdk#5128).
+    /// lookup leaves its limit unknown, which admits the event. When a bounded
+    /// catch-up pass's yield signal fires (caller deadline, cancellation, or
+    /// shutdown — where new queued outbound drains are also deferred), warmup
+    /// yields immediately rather than holding the worker past the caller's
+    /// bound; ordinary scheduled passes keep awaiting the lookup so queued
+    /// invites are never drained without their size check (mdk#5128).
     pub(super) async fn warm_size_check_limits(
         &self,
         group_id: Option<&GroupId>,
@@ -719,7 +721,7 @@ where
         if endpoints.is_empty() {
             return;
         }
-        let Some(yield_signal) = self.relay_wait_yield() else {
+        let Some(yield_signal) = self.outbound_drain_yield() else {
             self.adapter.warm_event_limits(&endpoints).await;
             return;
         };
@@ -1060,12 +1062,11 @@ where
     /// Yield only dispensable relay waits, until the returned guard drops, once
     /// `yield_requested` resolves, which it does when a send waits for this
     /// runtime's owner. The signal is latched for this pass. Dispensable are the
-    /// waits of secondary retries, those of a message that gives way
-    /// ([`OutboundFanout::gives_way`]) also below its quorum, and optional relay
-    /// size-limit warmup lookups. Other below-quorum publications and pending
-    /// MLS confirmation remain mandatory; cancelled attempts retain exact bytes
-    /// and conservative exposure evidence through the ordinary durable retry
-    /// path.
+    /// waits of secondary retries, and those of a message that gives way
+    /// ([`OutboundFanout::gives_way`]), also below its quorum. Other below-quorum
+    /// publications and pending MLS confirmation remain mandatory; cancelled
+    /// attempts retain exact bytes and conservative exposure evidence through the
+    /// ordinary durable retry path.
     pub fn yield_relay_waits_to(
         &self,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1116,9 +1117,11 @@ where
             || self
                 .queued_ratchet_tree_upload_retry_delay_ms(group_id)?
                 .is_some();
-        if !queued_intents_blocked && !self.relay_wait_yield_requested() {
-            // A queued invite this pass drains is checked for size; optional
-            // limit warmup yields if the pass's yield signal fires (mdk#5128).
+        if !queued_intents_blocked && !self.outbound_drain_yield_requested() {
+            // A queued invite this pass drains is checked for size; bounded
+            // catch-up passes yield warmup and defer the drain together when
+            // their yield signal fires, while ordinary passes always warm
+            // limits before draining (mdk#5128).
             let invitees = self.session.queued_invitees(group_id)?;
             self.warm_size_check_limits(Some(group_id), &invitees).await;
         }

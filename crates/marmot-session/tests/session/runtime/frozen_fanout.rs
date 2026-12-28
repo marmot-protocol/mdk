@@ -4268,10 +4268,13 @@ async fn maintenance_effects_preserve_outbound_fanout_outcomes() {
 }
 
 /// Regression for #5128 item 2: optional relay size-limit warmup inside
-/// `advance_convergence_with_publication_progress_and_yield` must yield
-/// promptly when the caller's yield signal fires instead of holding the worker
-/// until the stalled lookup finishes, while still settling inbound convergence
-/// inputs locally.
+/// `advance_convergence_for_catch_up` must yield promptly when the catch-up
+/// yield signal fires while settling inbound convergence inputs locally and
+/// leaving queued invites pending, whereas an ordinary
+/// `advance_convergence_with_publication_progress_and_yield` pass (even with an
+/// already-ready foreground-send yield signal) must still complete size-limit
+/// warmup before draining so an oversized Welcome is refused instead of
+/// published unchecked.
 #[tokio::test]
 async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking() {
     struct StalledWarmupAdapter {
@@ -4336,8 +4339,9 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
             self.inner.event_len(message)
         }
 
-        async fn warm_event_limits(&self, _endpoints: &[TransportEndpoint]) {
+        async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
             if !self.stalled.load(Ordering::SeqCst) {
+                self.inner.warm_event_limits(endpoints).await;
                 return;
             }
             let released = self.release.notified();
@@ -4347,6 +4351,7 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
             if self.stalled.load(Ordering::SeqCst) {
                 released.await;
             }
+            self.inner.warm_event_limits(endpoints).await;
         }
 
         fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
@@ -4388,14 +4393,15 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
     let relay = TransportEndpoint("wss://warmup-group.example".into());
     let carol_inbox = TransportEndpoint("wss://warmup-carol-inbox.example".into());
     let routing = one_ack_routing(&group, vec![relay])
-        .with_inbox_route(carol.self_id(), vec![carol_inbox]);
+        .with_inbox_route(carol.self_id(), vec![carol_inbox.clone()]);
 
     let recording = RecordingAdapter::default();
+    recording.refuse_welcomes_as_too_large(vec![carol_inbox]);
     let stalled = Arc::new(AtomicBool::new(true));
     let reached = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let adapter = StalledWarmupAdapter {
-        inner: recording,
+        inner: recording.clone(),
         stalled: Arc::clone(&stalled),
         reached: Arc::clone(&reached),
         release: Arc::clone(&release),
@@ -4441,9 +4447,13 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
         "yielding optional warmup must still settle inbound convergence inputs locally"
     );
 
-    // An ordinary scheduled pass with a foreground-send yield signal still
-    // yields optional warmup without deferring the queued invite drain.
-    runtime
+    // Once unstalled, an ordinary scheduled pass with an already-ready
+    // foreground-send yield signal MUST still complete `warm_event_limits`
+    // before draining, loading the inbox size limit and refusing the oversized
+    // invite unsent (`QueuedIntentRefused`) with zero commits published.
+    stalled.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    let drained = runtime
         .advance_convergence_with_publication_progress_and_yield(
             &group,
             Arc::new(|_, _| {}),
@@ -4452,17 +4462,27 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
         .await
         .unwrap();
     assert!(
-        !runtime.has_queued_outbound_intents(&group).unwrap(),
-        "ordinary scheduled pass must still drain queued outbound intents even when foreground-send yield is set"
+        drained
+            .events
+            .iter()
+            .any(|event| matches!(event, GroupEvent::QueuedIntentRefused { .. })),
+        "ordinary scheduled pass must still warm size limits and refuse an oversized queued invite even with foreground-send yield set: {:?}",
+        drained.events
     );
-    stalled.store(false, Ordering::SeqCst);
-    release.notify_waiters();
+    assert!(
+        recording.publishes().is_empty(),
+        "oversized invite must be refused before publishing any commit"
+    );
+    assert!(
+        !runtime.has_queued_outbound_intents(&group).unwrap(),
+        "refused oversized invite must leave the outbound queue"
+    );
 }
 
 /// Regression for #5128 follow-up: if the convergence yield signal fires while
-/// `advance_convergence_with_publication_progress_and_yield` is parked waiting
-/// on the Welcome-selection fence (`pause_welcome_publishes`), it must recheck
-/// the yield signal after acquiring the fence and settle inbound inputs without
+/// `advance_convergence_for_catch_up` is parked waiting on the
+/// Welcome-selection fence (`pause_welcome_publishes`), it must recheck the
+/// yield signal after acquiring the fence and settle inbound inputs without
 /// draining new queued outbound intents.
 #[tokio::test]
 async fn advance_convergence_skips_queued_outbound_drain_when_yield_fires_at_welcome_fence() {
