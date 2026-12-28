@@ -9614,7 +9614,7 @@ impl AppClient {
             Err(_) => {
                 tracing::warn!(
                     target: "marmot_app::client",
-                    method,
+                    method = method,
                     error_kind = "invalid_persisted_group_route",
                     "skipping malformed persisted group route",
                 );
