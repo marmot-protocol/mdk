@@ -2625,6 +2625,9 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
             "crates/marmot-app/src/client/history_recovery/recovery_coverage.rs",
             "crates/marmot-app/src/client/account_pq_seed.rs",
             "crates/marmot-app/src/client/push_v2_readiness.rs",
+            "crates/fs-private/src/replace.rs",
+            "crates/media-store/src/synced.rs",
+            "crates/media-store/src/disk.rs",
         }
         seen_labels: set[str] = set()
         by_file: dict[str, list[dict[str, object]]] = {}

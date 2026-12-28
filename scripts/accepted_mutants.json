@@ -290,5 +290,21 @@
         "replace > with >= in AccountDeviceRuntime<A, R, K>::reinit_phase2_undeliverable: .is_some_and(|len| len «>» self.ratchet_tree_inline_threshold_bytes());"
       ]
     }
+  ],
+  "crates/fs-private/src/replace.rs": [
+    {
+      "reason": "std::fs::File::flush is a no-op that always returns Ok(()).",
+      "mutants": [
+        "replace <impl Write for StagedFile>::flush -> io::Result<()> with Ok(()): «self.file.flush()»"
+      ]
+    }
+  ],
+  "crates/media-store/src/synced.rs": [
+    {
+      "reason": "Runs only under cfg(target_vendor = \"apple\"), which is compiled out on the Linux nightly runner.",
+      "mutants": [
+        "replace == with != in sync_file: if unsafe { libc::fsync(file.as_raw_fd()) } «==» 0 {"
+      ]
+    }
   ]
 }
