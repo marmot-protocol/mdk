@@ -7,13 +7,15 @@
 //! far-future clock. These tests model the production ingest + scheduled
 //! convergence path using the real Nostr peeler.
 
-use super::self_remove_clients;
+use super::{self_remove_client, self_remove_clients};
 use cgka_conformance_simulator::{HarnessClient, TransportBus};
+use cgka_engine::ManualConvergenceClock;
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_traits::types::MemberId;
-use std::time::Duration;
+use std::sync::Arc;
 
 const PRODUCTION_QUIESCENCE_MS: u64 = 1_000;
+const POST_QUIESCENCE_ADVANCE_MS: u64 = PRODUCTION_QUIESCENCE_MS + 100;
 
 fn production_convergence_policy() -> CanonicalizationPolicy {
     CanonicalizationPolicy {
@@ -22,11 +24,11 @@ fn production_convergence_policy() -> CanonicalizationPolicy {
     }
 }
 
-async fn two_member_group(
+async fn finish_two_member_group(
     bus: &TransportBus,
+    mut alice: HarnessClient,
+    mut bob: HarnessClient,
 ) -> (HarnessClient, HarnessClient, MemberId, MemberId) {
-    let [mut alice, mut bob] = self_remove_clients(bus, ["alice", "bob"]);
-
     let bob_kp = bob.fresh_key_package().await;
     let (_gid, pending) = alice
         .create_group_with_admins("494-repro", vec![bob_kp], vec![], vec![alice.member_id()])
@@ -39,6 +41,31 @@ async fn two_member_group(
     let alice_id = alice.member_id();
     let bob_id = bob.member_id();
     (alice, bob, alice_id, bob_id)
+}
+
+async fn two_member_group(
+    bus: &TransportBus,
+) -> (HarnessClient, HarnessClient, MemberId, MemberId) {
+    let [alice, bob] = self_remove_clients(bus, ["alice", "bob"]);
+    finish_two_member_group(bus, alice, bob).await
+}
+
+async fn two_member_group_with_bob_clock(
+    bus: &TransportBus,
+) -> (
+    HarnessClient,
+    HarnessClient,
+    MemberId,
+    MemberId,
+    ManualConvergenceClock,
+) {
+    let clock = ManualConvergenceClock::new(0, 0);
+    let alice = self_remove_client("alice").attach(bus);
+    let bob = self_remove_client("bob")
+        .convergence_clock(Arc::new(clock.clone()))
+        .attach(bus);
+    let (alice, bob, alice_id, bob_id) = finish_two_member_group(bus, alice, bob).await;
+    (alice, bob, alice_id, bob_id, clock)
 }
 
 async fn alice_promotes_bob_and_sends_three_messages(
@@ -95,7 +122,7 @@ async fn fixed_app_worker_retry_delivers_post_promote_messages() {
 #[tokio::test]
 async fn premature_scheduled_convergence_without_retry_leaves_peer_stuck() {
     let bus = TransportBus::ordered();
-    let (mut alice, mut bob, alice_id, bob_id) = two_member_group(&bus).await;
+    let (mut alice, mut bob, alice_id, bob_id, clock) = two_member_group_with_bob_clock(&bus).await;
 
     bob.set_convergence_policy(production_convergence_policy());
 
@@ -105,7 +132,7 @@ async fn premature_scheduled_convergence_without_retry_leaves_peer_stuck() {
         .await
         .expect("premature scheduled convergence returns Ok even when not settled");
 
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    clock.advance_ms(POST_QUIESCENCE_ADVANCE_MS);
 
     assert_eq!(bob.epoch().0, 1);
     assert!(bob.has_pending_convergence_inputs());
@@ -117,14 +144,14 @@ async fn premature_scheduled_convergence_without_retry_leaves_peer_stuck() {
 #[tokio::test]
 async fn scheduled_convergence_after_quiescence_delivers_post_promote_messages() {
     let bus = TransportBus::ordered();
-    let (mut alice, mut bob, alice_id, bob_id) = two_member_group(&bus).await;
+    let (mut alice, mut bob, alice_id, bob_id, clock) = two_member_group_with_bob_clock(&bus).await;
 
     bob.set_convergence_policy(production_convergence_policy());
     bob.drain_events();
 
     alice_promotes_bob_and_sends_three_messages(&mut alice, &mut bob, &bus, alice_id, bob_id).await;
 
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    clock.advance_ms(POST_QUIESCENCE_ADVANCE_MS);
     bob.advance_convergence()
         .await
         .expect("scheduled convergence after quiescence");
@@ -138,7 +165,7 @@ async fn scheduled_convergence_after_quiescence_delivers_post_promote_messages()
 #[tokio::test]
 async fn bob_send_after_quiescence_replays_deferred_post_promote_messages() {
     let bus = TransportBus::ordered();
-    let (mut alice, mut bob, alice_id, bob_id) = two_member_group(&bus).await;
+    let (mut alice, mut bob, alice_id, bob_id, clock) = two_member_group_with_bob_clock(&bus).await;
 
     bob.set_convergence_policy(production_convergence_policy());
 
@@ -158,7 +185,7 @@ async fn bob_send_after_quiescence_replays_deferred_post_promote_messages() {
         .await
         .expect("premature scheduled convergence");
 
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    clock.advance_ms(POST_QUIESCENCE_ADVANCE_MS);
     bob.send_app("after-unstick").await;
 
     assert_eq!(bob.epoch().0, 2);
