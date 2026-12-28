@@ -279,8 +279,9 @@ unproven, as under a document that omits NIP-77 (mdk#3264): a relay with no docu
 messages can never prove it, so holding newer live messages behind it buys nothing. An `auth-required:` or `error:`
 refusal, silence, a connection that ends before the relay answers the comparison, or a failure other than a lost
 connection after the relay began reconciling leaves the second inconclusive. A connection lost after the relay
-answered, or to this client's own shutdown, reads as an unreachable relay. All of that is about the comparison. The
-fetch of the listed ids that follows is an ordinary REQ: silence or a lost connection there always reads as
+answered, or to this client's own shutdown, reads as an unreachable relay. So does one that was gone before the
+comparison began, as after the wait for a rate limit: that relay refused nothing. All of that is about the comparison.
+The fetch of the listed ids that follows is an ordinary REQ: silence or a lost connection there always reads as
 unreachable. That count is proof only for kinds everyone may read, as kind 445 is: strfry spends its cap on events
 it withholds. `rate-limited:` refusals are waited out; unreachable relays and refusals are reported apart from
 "answered, nothing new". Each call reports its covered slices (with their proof)

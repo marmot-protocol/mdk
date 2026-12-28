@@ -1,7 +1,7 @@
 ---
 title: "Telemetry, Logging, and Tracing Inventory"
 created: 2026-06-10
-updated: 2026-12-26
+updated: 2026-12-28
 tags: [marmot, architecture, telemetry, logging, tracing, privacy]
 status: current
 ---
@@ -139,6 +139,9 @@ Its snapshot is `RelayTelemetrySnapshot.recovery: Vec<RelayRecoveryStats>`.
 | `recovery[].unit_breaks` | Transitions where a `(route, relay)` recovery unit broke (`NoProgress` or `Refused`). | Count by opaque index. |
 
 Best-effort relays, healthy advances, and normal completed NIP-77 re-check passes do not increment these counters.
+Short connection drops do: a comparison due while its relay is disconnected fails at once. Under the default policy three
+unreachable results in a row from a required relay start a cooldown and raise `cooldown_escalations`, which one drop can
+bring about with three due. Progress in between, such as after a reconnect, starts the count again.
 Separately from group stall notices, `marmot_app::recovery_runner` also emits transition-only, privacy-safe
 `tracing::warn!` events when a relay enters or steps up cooldown, when a unit transitions into `Broken`, or when a
 broken unit exhausts timed probes.

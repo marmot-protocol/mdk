@@ -4747,6 +4747,7 @@ pub(crate) struct NegBounds {
 /// session went with it. What the relay said first still names the failure
 /// ([`NegWatch::hung_up`]). A relay that is not connected is not asked at all,
 /// since the SDK would hold the NEG-OPEN for its next connection (mdk#4966).
+/// Not having been asked, it refused nothing.
 async fn sync_watching_neg_cap(
     relay: &Relay,
     filter: Filter,
@@ -4756,14 +4757,21 @@ async fn sync_watching_neg_cap(
     bounds: NegBounds,
 ) -> Result<nostr_sdk::relay::SyncSummary, NegFailure> {
     if current_connection(relay).is_none() {
-        return Err(NegFailure::HungUp);
+        return Err(NegFailure::Unreachable(UnreachableKind::Disconnected));
     }
+    // The relay may have left during the wait.
+    let waited_too_long = || {
+        NegFailure::Unreachable(match current_connection(relay) {
+            Some(_) => UnreachableKind::TimedOut,
+            None => UnreachableKind::Disconnected,
+        })
+    };
     let _permit = timeout_at(bounds.credit, credits.acquire_owned())
         .await
-        .map_err(|_| NegFailure::Unreachable(UnreachableKind::TimedOut))?
+        .map_err(|_| waited_too_long())?
         .map_err(|_| NegFailure::Local)?;
     if tokio::time::Instant::now() >= bounds.credit {
-        return Err(NegFailure::Unreachable(UnreachableKind::TimedOut));
+        return Err(waited_too_long());
     }
     // Declare the SDK future after the permit: on cancellation it drops first,
     // spawning SyncCleanup's async close task before releasing the credit.
@@ -4773,7 +4781,7 @@ async fn sync_watching_neg_cap(
     // and before reading the connection, so its end cannot be either.
     let mut notifications = crate::with_gaps(relay.notifications());
     let Some(connection) = current_connection(relay) else {
-        return Err(NegFailure::HungUp);
+        return Err(NegFailure::Unreachable(UnreachableKind::Disconnected));
     };
     let sync = relay.sync(filter).items(items).opts(options).into_future();
     tokio::pin!(sync);

@@ -542,9 +542,9 @@ pub(crate) enum NegFailure {
     /// never began reconciling.
     Declined(ClosedReason),
     Unreachable(UnreachableKind),
-    /// The relay was not connected, or its connection ended before it answered
-    /// the NEG-OPEN: perhaps how it refuses one. A connection lost after an
-    /// answer is [`Self::Unreachable`].
+    /// The connection ended after the comparison began and before the relay
+    /// answered: perhaps how it refuses a NEG-OPEN. One lost after an answer, or
+    /// gone before the comparison could begin, is [`Self::Unreachable`].
     HungUp,
     /// The relay said it lacks NIP-77: the second stays unproven.
     Unproven,
@@ -558,6 +558,7 @@ pub(crate) enum NegFailure {
 #[cfg(test)]
 mod tests {
     use cgka_traits::TransportEndpointRejectionCategory as Category;
+    use futures::FutureExt;
     use nostr_sdk::local_relay::LocalRelay;
 
     use super::*;
@@ -735,5 +736,60 @@ mod tests {
         relay.neg_credit.close();
         assert_disconnected(&relay).await;
         sdk.shutdown().await;
+    }
+
+    /// A second whose turn never came in time was not asked, so a relay that
+    /// left meanwhile is gone, and gave no answer to hold against it. One
+    /// that is still there reads as it does for any other wait it runs out.
+    #[tokio::test]
+    async fn a_second_that_waited_too_long_for_its_turn_reads_a_relay_that_left_as_gone() {
+        let route = SweepRoute::Group {
+            nostr_group_id: [7; 32],
+        };
+        for (leaves, turn_comes_late) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let served = LocalRelay::builder().build();
+            served.run().await.unwrap();
+            let endpoint = served.url().await;
+            let sdk =
+                NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
+            sdk.client().add_relay(endpoint.clone()).await.unwrap();
+            sdk.client()
+                .connect()
+                .and_wait(Duration::from_secs(20))
+                .await;
+            let sdk_relay = sdk.client().relay(&endpoint).await.unwrap().unwrap();
+            assert_eq!(sdk_relay.status(), RelayStatus::Connected);
+            let wait = Duration::from_secs(5);
+            let relay = SdkSweepRelay::from_optional_caps(&sdk, endpoint, None, wait);
+            let every_turn = u32::try_from(relay.neg_credit.available_permits()).unwrap();
+            let turns = relay.neg_credit.clone();
+            let taken = turns.acquire_many_owned(every_turn).await.unwrap();
+
+            let mut second = relay.fetch_second(route, 1, None);
+            assert!(second.as_mut().now_or_never().is_none());
+            if leaves {
+                sdk_relay.disconnect();
+                assert_ne!(sdk_relay.status(), RelayStatus::Connected);
+            }
+            tokio::time::pause();
+            tokio::time::advance(wait).await;
+            tokio::time::resume();
+            // Freed only now, a turn is granted and is too late.
+            let _taken = (!turn_comes_late).then_some(taken);
+
+            let reply = second.await;
+            let expected = if leaves {
+                matches!(
+                    reply,
+                    SecondReply::Unreachable(UnreachableKind::Disconnected)
+                )
+            } else {
+                matches!(reply, SecondReply::Inconclusive)
+            };
+            assert!(expected, "{leaves} {turn_comes_late}: {reply:?}");
+            sdk.shutdown().await;
+        }
     }
 }
