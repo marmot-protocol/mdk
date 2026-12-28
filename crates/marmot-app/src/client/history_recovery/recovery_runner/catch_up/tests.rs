@@ -765,6 +765,11 @@ async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untou
         .operation
         .expect("unrelated group");
 
+    // Pause background maintenance before anything is armed, so that only
+    // `catch_up_group`'s own debt turns execute on `AccountRunnerHost`: a
+    // background turn would retire the terminal group's row first.
+    runtime.pause_maintenance(&acc.label).await.unwrap();
+
     // Make `unrelated_group` terminal (disbanded) and arm an epoch-gap intent
     // on it: global `prepare_debt_housekeeping` (`queue_epoch_gap_handoffs`)
     // would retire `unrelated_group`'s recovery row if `catch_up_group` ran
@@ -816,10 +821,6 @@ async fn runtime_catch_up_group_leaves_unrelated_group_recovery_obligation_untou
     storage
         .finish_recovery_epoch_gap_retry(target_gap.ticket, 1, now.saturating_sub(10), 3_600, false)
         .unwrap();
-
-    // Pause background maintenance so only `catch_up_group`'s own debt turns
-    // execute on `AccountRunnerHost`.
-    runtime.pause_maintenance(&acc.label).await.unwrap();
 
     let outcome = runtime
         .catch_up_group(&acc.label, &target_group, Some(Duration::from_secs(5)))
