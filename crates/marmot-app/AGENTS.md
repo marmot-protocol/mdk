@@ -973,7 +973,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `media_attachment_outcomes_from_tags` / `media_attachment_outcomes_from_media_json` yield ordered per-attachment
   outcomes indexed by position among the message's `imeta` tags. Bindings surface `Rejected` entries in place; tracing
   logs only aggregate counts and kinds. Keep the three download error classes distinct: `MediaAttachmentRejected`
-  (structural), `MediaUnfetchable` (valid reference, no locator fetchable under group/client policy, nothing dialed),
+  (structural), `MediaUnfetchable` (valid reference refused, nothing dialed: a pending invitation,
+  no stored carrier, or no locator fetchable under group/client policy),
   and `MediaDownloadFailed` (transport, integrity, or decryption after a locator was selected).
 - Keep the mechanical `storage_sqlite` `Stored*` <-> app-DTO mapper free functions (account state, groups, components,
   messages, app events, push registrations, telemetry/audit settings) in `src/conversions.rs`. They hold no `MarmotApp`

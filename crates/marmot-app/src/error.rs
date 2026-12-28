@@ -371,8 +371,10 @@ pub enum AppError {
     /// carrying message and its valid sibling attachments are unaffected.
     #[error("invalid encrypted media reference: {0}")]
     MediaAttachmentRejected(crate::MediaAttachmentRejection),
-    /// A structurally valid reference has no locator this client may fetch
-    /// under the group's `allowed_locator_kinds` or its own host-safety policy.
+    /// MDK refuses to fetch a structurally valid reference: its chat is a
+    /// pending invitation, no stored message carries it, or it has no locator
+    /// this client may fetch under the group's `allowed_locator_kinds` or its
+    /// own host-safety policy.
     /// Distinct from [`AppError::MediaAttachmentRejected`] (the reference is
     /// fine) and from [`AppError::MediaDownloadFailed`] (nothing was dialed).
     #[error("encrypted media is unfetchable: {0}")]

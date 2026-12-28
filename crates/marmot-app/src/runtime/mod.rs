@@ -5088,7 +5088,8 @@ impl MarmotAppRuntime {
     /// block lands may finish. `message_id_hex` names that message; `None`
     /// (an agent's request) finds it by the reference's ciphertext in the
     /// chat's attachment history. A reference no stored message carries fails
-    /// with [`AppError::MediaUnfetchable`].
+    /// with [`AppError::MediaUnfetchable`], as does any reference while the
+    /// chat is a pending invitation.
     pub async fn download_media(
         &self,
         account_ref: &str,

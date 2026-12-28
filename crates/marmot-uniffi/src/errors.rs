@@ -223,13 +223,16 @@ pub enum MarmotKitError {
         kind: crate::conversions::MediaAttachmentRejectionKindFfi,
         details: String,
     },
-    /// The reference is valid but has no locator this client may fetch under
-    /// the group's current `allowed_locator_kinds` or its own host-safety
-    /// policy; nothing was dialed. Not retryable until the policy, the client,
-    /// or the sender's locators change. Distinct from
+    /// The reference is valid but MDK refuses to fetch it; nothing was dialed.
+    /// While the chat is a pending invitation `download_media` refuses every
+    /// reference, and accepting the invitation makes a retry appropriate (group
+    /// images and the download queue are separate). Otherwise no stored
+    /// message carries the reference, or it has no locator this client may
+    /// fetch under the group's current `allowed_locator_kinds` or its own
+    /// host-safety policy, and a retry fails until that changes. Distinct from
     /// [`MarmotKitError::MediaAttachmentRejected`] (the reference is fine) and
     /// [`MarmotKitError::MediaDownloadFailed`] (a fetch was attempted).
-    #[error("media is unfetchable under the current locator policy: {details}")]
+    #[error("media cannot be fetched: {details}")]
     MediaUnfetchable { details: String },
     /// Fetching, verifying, or decrypting the blob failed after a fetchable
     /// locator was selected: transport errors and timeouts (retryable),

@@ -328,8 +328,10 @@ matching implementations. The device baseline below uses released bindings, sepa
   single-download protocol rule: current MDK caches versioned media epoch secrets while retained references require them.
 - Storage pressure pauses acquisition with a clear recoverable storage-blocked state. Do not silently evict retained
   attachments; resume acquisition when space becomes available.
-- Pending invitations do not automatically acquire attachments until acceptance. Their metadata remains visible; an
-  explicit user request can acquire an attachment before acceptance.
+- Goal, not fully implemented: pending invitations do not acquire message attachments until acceptance, automatically
+  or on request. Their metadata remains visible. Direct downloads (`download_media`) follow this. The download queue
+  still has two gaps: after a `ReInit` it checks the group a message was sent in, not the newest group's invitation, and
+  declining an invitation queues its attachments as accepting does.
 - Remember explicit local removal so reopening, syncing or background repair does not automatically reacquire those
   bytes. Keep metadata and require an explicit download-again action. Erasure, shared-blob references, partial-file
   cleanup, account scope, quotas and the exact local-handle API require concrete implementation contracts.

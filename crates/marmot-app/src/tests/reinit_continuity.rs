@@ -2370,6 +2370,30 @@ async fn reinit_media_download_named_by_head_opens_with_the_hop_that_sent_the_fi
                 .is_ok(),
             "a file G1 sent opens with G1's secret, whichever hop names the chat"
         );
+        // The head's invitation holds back every hop's files until accepted.
+        client
+            .state
+            .groups
+            .get_hex_mut(&hex_of(&g2))
+            .unwrap()
+            .pending_confirmation = true;
+        client.mark_group_projection_dirty(&g2);
+        client
+            .save_state_with_pending_local_group_deletion_frontier_clears()
+            .unwrap();
+        assert!(matches!(
+            client
+                .prepare_encrypted_media_download(chat, reference("AB".repeat(32)))
+                .await,
+            Err(AppError::MediaUnfetchable(_))
+        ));
+        client.accept_group_invite(chat).unwrap();
+        assert!(
+            client
+                .prepare_encrypted_media_download(chat, reference("AB".repeat(32)))
+                .await
+                .is_ok()
+        );
         // No hop's history names this file, so only the head is asked.
         assert!(
             client
