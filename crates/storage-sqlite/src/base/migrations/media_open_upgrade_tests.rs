@@ -68,6 +68,12 @@ fn retained_mutations_do_not_materialize_old_payloads() {
         );
         return;
     }
+    // This workspace builds SQLite with its memory statistics off.
+    // SAFETY: SQLite takes one `int` for this option. This child process runs
+    // one test and has not used SQLite yet, so nothing else is using it.
+    let configured =
+        unsafe { rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 1) };
+    assert_eq!(configured, rusqlite::ffi::SQLITE_OK);
     let mib: i64 = std::env::var("MDK_RETAINED_MUTATION_MEMORY_MIB")
         .unwrap_or_else(|_| "16".to_owned())
         .parse()

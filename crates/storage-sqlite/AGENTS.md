@@ -139,7 +139,7 @@ rows says in the same file when a delete or a forget removes them, and `src/cros
   tests) and the ignored benchmarks of file-backed storage call `use_production_storage_for_test_process()` before
   opening anything; a new one must too.
 - Keep invalidated message records. Applications decide whether to show them.
-- Prepare every database file with `fs_private::ensure_private_db_files` before `Connection::open`, and never open,
+- Prepare every database file with `fs_private::ensure_private_db_files` before `open_sqlite`, and never open,
   read or copy a database or `-wal`/`-shm`/`-journal` sidecar through `std::fs` while this process may hold a
   connection to it: closing that descriptor drops the connection's POSIX locks and lets another process take the
   database under it. `connection::tests::reopening_a_live_database_keeps_its_posix_locks` guards this. See

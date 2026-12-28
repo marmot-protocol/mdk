@@ -367,16 +367,25 @@ mod build_bundled {
         }
         println!("cargo:rerun-if-env-changed=SQLITE_MAX_COLUMN");
 
+        let mut memstatus_is_explicit = false;
         if let Ok(extras) = env::var("LIBSQLITE3_FLAGS") {
             for extra in extras.split_whitespace() {
-                if extra.starts_with("-D") || extra.starts_with("-U") {
+                let name = extra
+                    .strip_prefix("-D")
+                    .or_else(|| extra.strip_prefix("-U"));
+                if name.is_some() {
                     cfg.flag(extra);
                 } else if extra.starts_with("SQLITE_") {
                     cfg.flag(format!("-D{extra}"));
                 } else {
                     panic!("Don't understand {extra} in LIBSQLITE3_FLAGS");
                 }
+                memstatus_is_explicit |= name.unwrap_or(extra).split('=').next()
+                    == Some("SQLITE_DEFAULT_MEMSTATUS");
             }
+        }
+        if cfg!(feature = "bundled-sqlcipher") && !memstatus_is_explicit {
+            cfg.flag("-DSQLITE_DEFAULT_MEMSTATUS=0");
         }
         println!("cargo:rerun-if-env-changed=LIBSQLITE3_FLAGS");
 

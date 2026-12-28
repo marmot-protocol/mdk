@@ -1,4 +1,7 @@
-use crate::{SqliteResultExt, base::migrations};
+use crate::{
+    SqliteResultExt,
+    base::{migrations, process_setup},
+};
 use cgka_traits::storage::{StorageError, StorageResult};
 use std::collections::HashMap;
 use std::fmt;
@@ -893,7 +896,7 @@ impl SharedConnection {
     /// snapshot materialization inside speculative probes. Never touches disk
     /// or process-global SQLCipher settings.
     pub(crate) fn open_ephemeral_in_memory() -> StorageResult<Self> {
-        let connection = rusqlite::Connection::open_in_memory().storage()?;
+        let connection = process_setup::open_sqlite_in_memory().storage()?;
         connection
             .execute_batch(
                 "PRAGMA journal_mode = MEMORY;
@@ -2222,7 +2225,7 @@ pub(crate) struct OpenedAccount {
 pub(crate) fn open_account_in_memory(
     options: SqliteStorageOptions,
 ) -> StorageResult<OpenedAccount> {
-    let connection = rusqlite::Connection::open_in_memory().storage()?;
+    let connection = process_setup::open_sqlite_in_memory().storage()?;
     apply_pre_key_pragmas(&connection, &options)?;
     finish_account_open(connection, options, None)
 }
@@ -2284,7 +2287,7 @@ pub(crate) fn open_account_encrypted(
 ) -> StorageResult<OpenedAccount> {
     validate_cipher_compatibility(options.cipher_compatibility)?;
     ensure_private_db_files(path)?;
-    let connection = rusqlite::Connection::open(path).storage()?;
+    let connection = process_setup::open_sqlite(path).storage()?;
     configure_and_key_sqlcipher(&connection, key, &options, observer)?;
     let (connection, is_wal, migrations_applied, migration_duration) =
         finish_account_open_parts(connection, options.clone(), observer)?;
@@ -2312,7 +2315,7 @@ fn open_read_only_companion(
 ) -> StorageResult<rusqlite::Connection> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let ro = rusqlite::Connection::open_with_flags(path, flags).storage()?;
+    let ro = process_setup::open_sqlite_with_flags(path, flags).storage()?;
     configure_and_key_sqlcipher(&ro, key, options, None)?;
     ro.pragma_update(None, "trusted_schema", options.trusted_schema)
         .storage()?;

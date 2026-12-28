@@ -53,14 +53,15 @@ impl MarmotApp {
                 Err(marmot_account::AccountHomeError::UnknownAccount(_)) => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
-            Ok(current.account_id_hex == expected_account_id
+            Ok(current.label == label
+                && current.account_id_hex == expected_account_id
                 && app.account_accepts_background_block_list_sync(&current))
         })
         .await
     }
 
     /// Re-verify background block-list eligibility and open account storage
-    /// atomically under `account_preparation` so sign-out cache eviction and
+    /// atomically under the account's `preparation` so sign-out cache eviction and
     /// account removal cannot interleave between the readiness check and the
     /// storage open. Callers retain the returned handle through adoption and
     /// pending reconciliation instead of reopening storage later.
@@ -73,13 +74,15 @@ impl MarmotApp {
         let label = label.to_owned();
         let expected_account_id = expected_account_id.to_owned();
         crate::blocking_app_task(move || {
-            let _preparation = app.inner.account_preparation.lock();
+            let preparation = app.account_context(&label).preparation.clone();
+            let _preparation = preparation.lock();
             let current = match app.inner.account_home.account(&label) {
                 Ok(current) => current,
                 Err(marmot_account::AccountHomeError::UnknownAccount(_)) => return Ok(None),
                 Err(error) => return Err(error.into()),
             };
-            if current.account_id_hex != expected_account_id
+            if current.label != label
+                || current.account_id_hex != expected_account_id
                 || !app.account_accepts_background_block_list_sync(&current)
             {
                 return Ok(None);
@@ -214,12 +217,13 @@ impl MarmotApp {
 
     async fn adopt_block_event(
         &self,
-        label: &str,
+        account: &AccountSummary,
         event: &NostrTransportEvent,
     ) -> Result<(), AppError> {
-        let account = self.inner.account_home.account(label)?;
-        let storage = self.account_storage(label)?.app_storage();
-        self.adopt_block_event_in_storage(&account, storage, event)
+        let (current, storage) = self
+            .validated_block_list_storage(&account.label, &account.account_id_hex)
+            .await?;
+        self.adopt_block_event_in_storage(&current, storage, event)
             .await
     }
 
@@ -381,7 +385,7 @@ impl MarmotApp {
         Self::reconcile_block_pending_in_storage(&storage)
     }
 
-    /// Open `label`'s storage while verifying under `account_preparation` that
+    /// Open `label`'s storage while verifying under its `preparation` that
     /// `label` still names `expected_account_id`, so a removal and label reuse
     /// during a foreground relay fetch cannot apply the previous identity's
     /// mute list to the replacement account.
@@ -394,9 +398,10 @@ impl MarmotApp {
         let label = label.to_owned();
         let expected_account_id = expected_account_id.to_owned();
         crate::blocking_app_task(move || {
-            let _preparation = app.inner.account_preparation.lock();
+            let preparation = app.account_context(&label).preparation.clone();
+            let _preparation = preparation.lock();
             let current = app.inner.account_home.account(&label)?;
-            if current.account_id_hex != expected_account_id {
+            if current.label != label || current.account_id_hex != expected_account_id {
                 return Err(AppError::BlockListUnavailable);
             }
             let storage = app.account_storage(&current.label)?.app_storage();
@@ -405,13 +410,12 @@ impl MarmotApp {
         .await
     }
 
-    pub(crate) async fn fetch_block_list(&self, label: &str) -> Result<(), AppError> {
-        let account = self.inner.account_home.account(label)?;
+    pub(crate) async fn fetch_block_list(&self, account: &AccountSummary) -> Result<(), AppError> {
         let newest = self
             .fetch_remote_block_list_event(&account.account_id_hex)
             .await?;
         let (current, storage) = self
-            .validated_block_list_storage(label, &account.account_id_hex)
+            .validated_block_list_storage(&account.label, &account.account_id_hex)
             .await?;
         self.apply_fetched_block_list_in_storage(&current, storage, newest)
             .await
@@ -428,15 +432,17 @@ impl MarmotApp {
         if target == account.account_id_hex {
             return Ok(());
         }
-        let lock = self.block_update_lock(label).await;
+        let lock = self.block_update_lock(&account.label).await;
         let _guard = lock.lock().await;
-        let storage = self.account_storage(label)?.app_storage();
+        let (_, storage) = self
+            .validated_block_list_storage(&account.label, &account.account_id_hex)
+            .await?;
         if storage.pending_block_publication()?.is_none()
             && storage.is_user_blocked(&target)? == blocked
         {
             return Ok(());
         }
-        self.fetch_block_list(label).await?;
+        self.fetch_block_list(&account).await?;
         let list = storage.stored_block_list()?;
         let pending = storage.pending_block_publication()?;
         let retrying_uncertain = pending.is_some();
@@ -510,7 +516,7 @@ impl MarmotApp {
             .await;
         match result {
             Ok(outcome) if !outcome.accepted.is_empty() => {
-                self.adopt_block_event(label, &event)
+                self.adopt_block_event(&account, &event)
                     .await
                     .map_err(|_| AppError::BlockPublicationUncertain)?;
                 storage
@@ -607,7 +613,9 @@ mod tests {
             .clone()
             .lock_owned()
             .await;
-        let mut adopt = std::pin::pin!(app.adopt_block_event("alice", &event));
+        let account = app.account_home().account("alice").unwrap();
+        let storage = app.account_storage("alice").unwrap().app_storage();
+        let mut adopt = std::pin::pin!(app.adopt_block_event_in_storage(&account, storage, &event));
         assert!(futures::poll!(&mut adopt).is_pending());
         app.drop_account_caches("alice");
 
@@ -789,6 +797,45 @@ mod tests {
             .await
             .unwrap();
         assert!(!app.account_storage_path(&replacement.label).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removed_block_list_label_cannot_fall_back_to_another_record_of_the_same_key() {
+        use nostr::nips::nip19::ToBech32;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relays(dir.path(), vec![]);
+        let home = app.account_home();
+        let keys = nostr::prelude::Keys::generate();
+        let secret = keys.secret_key().to_secret_hex();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let hex = keys.public_key().to_hex();
+        let original = home.import_account(&npub, &secret).unwrap();
+        let kept = home.import_account(&hex, &secret).unwrap();
+
+        app.evict_and_remove_account(&original.label, |home| home.remove_account(&original.label))
+            .unwrap();
+        assert_eq!(home.account(&original.label).unwrap().label, kept.label);
+        assert!(app.account_accepts_background_block_list_sync(&kept));
+
+        let eligible = app
+            .account_still_accepts_background_block_list_sync(&original.label, &hex)
+            .await
+            .unwrap();
+        let background = app
+            .background_block_list_storage(&original.label, &hex)
+            .await
+            .unwrap();
+        let foreground = app
+            .validated_block_list_storage(&original.label, &hex)
+            .await;
+        assert!(
+            !eligible
+                && background.is_none()
+                && matches!(foreground, Err(AppError::BlockListUnavailable))
+                && !app.account_storage_path(&kept.label).exists(),
+            "a stale block-list operation followed the removed label to the remaining account"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

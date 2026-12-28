@@ -20,6 +20,9 @@
 - g4-db-open-site: storage-sqlite production code prepares every database
   file with `ensure_private_db_files` (owner-only files, no descriptor on a
   live database) right before a read-write SQLite open.
+- g4-sqlite-process-setup: production code opens SQLite only through
+  `storage_sqlite::open_sqlite*`, which set SQLite up once for the process
+  before its first connection (mdk#3633).
 - g4-octal-mode-parser: `fs_private::parse_octal_mode` is the workspace's
   only octal permission-mode parser.
 - g4-openmls-labels: OpenMLS storage labels live in `labels.rs`; the
@@ -279,16 +282,18 @@ def check_migration_registry(root: Path) -> list[str]:
 # --- g4-db-open-site --------------------------------------------------------
 
 STORAGE = "crates/storage-sqlite"
-FILE_OPEN = re.compile(r"Connection::open(?:_with_flags)?\s*\(")
+PROCESS_SETUP = f"{STORAGE}/src/base/process_setup.rs"
+FILE_OPEN = re.compile(r"\bopen_sqlite(?:_with_flags)?\s*\(")
+RAW_OPEN = re.compile(r"\bConnection::open\w*")
 
 
 def check_db_open_site(root: Path) -> list[str]:
     violations = []
     for rel in _rust_sources(root, STORAGE):
-        if _is_test_file(rel):
+        if _is_test_file(rel) or rel.as_posix() == PROCESS_SETUP:
             continue
         raw = (root / rel).read_text(encoding="utf-8", errors="replace")
-        if "Connection::open" not in raw:
+        if "open_sqlite" not in raw:
             continue
         lines = production_lines(root / rel)
         for index, (number, line) in enumerate(lines):
@@ -302,6 +307,26 @@ def check_db_open_site(root: Path) -> list[str]:
                 violations.append(
                     f"{rel.as_posix()}:{number}: call ensure_private_db_files(path) right before opening a "
                     "file-backed SQLite connection [g4-db-open-site]"
+                )
+    return violations
+
+
+# --- g4-sqlite-process-setup ------------------------------------------------
+
+
+def check_sqlite_process_setup(root: Path) -> list[str]:
+    violations = []
+    for rel in repo_files(root, "crates/*/src/*.rs", "crates/*/src/**/*.rs"):
+        test_dir = any(part.endswith("_tests") for part in rel.parts)
+        if test_dir or _is_test_file(rel) or rel.as_posix() == PROCESS_SETUP:
+            continue
+        if "Connection::open" not in (root / rel).read_text(encoding="utf-8", errors="replace"):
+            continue
+        for number, line in production_lines(root / rel):
+            if RAW_OPEN.search(_code(line)):
+                violations.append(
+                    f"{rel.as_posix()}:{number}: open SQLite through `storage_sqlite::open_sqlite*`, which runs "
+                    "the process-wide setup first [g4-sqlite-process-setup]"
                 )
     return violations
 
@@ -595,6 +620,7 @@ def check(root: Path) -> list[str]:
         *check_session_hosts_no_engine(root),
         *check_migration_registry(root),
         *check_db_open_site(root),
+        *check_sqlite_process_setup(root),
         *check_octal_mode_parser(root),
         *check_openmls_labels(root),
         *check_message_derived_columns(root),

@@ -22,7 +22,7 @@ use std::sync::{PoisonError, TryLockError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub(crate) enum StorageLockRank {
-    /// `MarmotAppInner::account_preparation` — serializes per-account setup
+    /// `AccountContext::preparation` — one per account; serializes its setup
     /// preparation and eviction/deletion ahead of storage admission and opens.
     AccountPreparation = 0,
     /// `MarmotAppInner::storage_lifecycle` — read-locked by database/media/root
@@ -43,7 +43,7 @@ pub(crate) enum StorageLockRank {
     /// held across `OpenAccount::chat_list` in `prepare_chat_list_projection`).
     AccountStorageCache = 6,
     /// Leaf storage/cache/closer locks that never nest with each other:
-    /// `OpenAccount::{directory, legacy_media_migration, chat_list}`,
+    /// `OpenAccount::{directory, legacy_media_migration, prepared_for, chat_list}`,
     /// `MarmotAppInner::{shared_storage, root_runtime_lease, nip46_adoptions}`,
     /// and `RootClosers::closers`.
     StorageCacheLeaf = 7,

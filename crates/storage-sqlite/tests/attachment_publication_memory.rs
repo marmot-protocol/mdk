@@ -153,6 +153,12 @@ fn end_window((sqlite_before, rust_before): (u64, usize)) -> (u64, usize) {
 /// Both publication paths stay within a fixed budget for a 48 MiB body.
 #[test]
 fn publishing_a_large_body_adds_a_bounded_amount_of_memory() {
+    // This workspace builds SQLite with its memory statistics off.
+    // SAFETY: SQLite takes one `int` for this option. This file's only test has
+    // not used SQLite yet, so nothing else is using it.
+    let configured =
+        unsafe { rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 1) };
+    assert_eq!(configured, rusqlite::ffi::SQLITE_OK);
     let dir = tempfile::tempdir().unwrap();
     let key = SqlCipherKey::raw([7; 32]);
     let store =

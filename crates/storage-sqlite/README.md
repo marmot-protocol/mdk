@@ -65,6 +65,12 @@ Default connection settings are privacy/durability oriented:
 - `trusted_schema=OFF`
 - `cipher_memory_security=ON` process-wide; Android reports a once-per-process `platform_limited` diagnostic because
   its finite `mlock` budget makes memory residency best effort, while SQLCipher still sanitizes allocations on free
+- SQLite memory statistics off for bundled SQLCipher. The vendored `libsqlite3-sys` build script sets
+  `SQLITE_DEFAULT_MEMSTATUS=0` so parallel account opens avoid the process-wide allocation mutex.
+  An unpatched bundled build may leave memory accounting on, and MDK logs an info-level diagnostic when the
+  compile-time default is missing.
+
+`open_sqlite` and its siblings complete SQLite's initialization once, before the first connection.
 
 Override with `open_encrypted_with_options` or `in_memory_with_options`. There is no first-class key rotation: create a
 new encrypted database, migrate data, and replace the old file.

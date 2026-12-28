@@ -1,7 +1,6 @@
 //! One owner for each account's in-memory state (mdk#4936).
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use nostr_directory::DirectoryCache;
 use storage_sqlite::{SqliteAccountStorage, StorageWorkObserver};
@@ -32,8 +31,10 @@ pub(crate) struct StorageWorkCounters {
 ///
 /// Created on first use. Removing the account drops it, so that the next account
 /// under the label starts with a fresh one.
-#[derive(Default)]
 pub(crate) struct AccountContext {
+    /// Held while the account's state is prepared for use, and while what is open for
+    /// it is dropped or the account is deleted.
+    pub(crate) preparation: Arc<OrderedMutex<()>>,
     /// Held for one change of the block list, and for one join, which decides by
     /// that list.
     pub(crate) block_list_edit: Arc<tokio::sync::Mutex<()>>,
@@ -52,6 +53,23 @@ pub(crate) struct AccountContext {
     pub(crate) open: OpenAccount,
 }
 
+impl Default for AccountContext {
+    fn default() -> Self {
+        let preparation = OrderedMutex::new(StorageLockRank::AccountPreparation, ());
+        Self {
+            preparation: Arc::new(preparation),
+            block_list_edit: Arc::default(),
+            sticker_edit: Arc::default(),
+            emoji_set_edit: Arc::default(),
+            timeline_read_policy: Arc::default(),
+            open_progress: Arc::default(),
+            moderation_reports: Arc::default(),
+            storage_work: watch::Sender::default(),
+            open: OpenAccount::default(),
+        }
+    }
+}
+
 /// What this process has open for one account, and what it has prepared there.
 /// `MarmotApp::drop_account_caches` lets go of all of it when the account signs out
 /// or is removed.
@@ -67,9 +85,9 @@ pub(crate) struct OpenAccount {
     /// What this process's legacy attachment migration batches saw (mdk#2314 step 6).
     pub(crate) legacy_media_migration: OrderedMutex<SharedLegacyMigration>,
     pub(crate) directory: OrderedMutex<Option<DirectoryCache>>,
-    /// Whether the account's state was prepared for use. Read and written only under
-    /// `MarmotAppInner::account_preparation`.
-    pub(crate) ready: AtomicBool,
+    /// The id of the account whose state was prepared for use here. Read and written
+    /// only under [`AccountContext::preparation`].
+    pub(crate) prepared_for: OrderedMutex<Option<String>>,
     pub(crate) chat_list: OrderedMutex<ChatListPreparation>,
 }
 
@@ -83,7 +101,7 @@ impl Default for OpenAccount {
                 SharedLegacyMigration::default(),
             ),
             directory: OrderedMutex::new(StorageLockRank::StorageCacheLeaf, None),
-            ready: AtomicBool::new(false),
+            prepared_for: OrderedMutex::new(StorageLockRank::StorageCacheLeaf, None),
             chat_list: OrderedMutex::new(
                 StorageLockRank::StorageCacheLeaf,
                 ChatListPreparation::default(),
@@ -173,14 +191,15 @@ impl MarmotApp {
     /// account all the same, so then its folder decides. The folder is not asked first: a
     /// login can already have put the account back.
     ///
-    /// Only the edit locks stay: an edit that is still running keeps the next account's
-    /// edits waiting.
+    /// Only the preparation and edit locks stay: the deletion still holds the first, and
+    /// an edit that is still running keeps the next account's edits waiting.
     pub(crate) fn drop_deleted_account_context(&self, label: &str, deleted: bool) {
         if !deleted && !matches!(self.account_dir(label).try_exists(), Ok(false)) {
             return;
         }
         if let Some(context) = self.inner.account_contexts.lock().get_mut(label) {
             *context = Arc::new(AccountContext {
+                preparation: context.preparation.clone(),
                 block_list_edit: context.block_list_edit.clone(),
                 sticker_edit: context.sticker_edit.clone(),
                 emoji_set_edit: context.emoji_set_edit.clone(),
@@ -226,9 +245,17 @@ impl MarmotApp {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::ScopedJoinHandle;
+    use std::time::{Duration, Instant};
+
     use marmot_account::{AccountHome, AccountHomeError, AccountSetupKind, AccountSetupPhase};
+    use nostr::nips::nip19::ToBech32;
 
     use super::*;
+    use crate::AppError;
+
+    const DEADLINE: Duration = Duration::from_secs(10);
 
     fn app_with_alice(dir: &tempfile::TempDir) -> (MarmotApp, AccountHome) {
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
@@ -389,5 +416,209 @@ mod tests {
             });
             assert!(cached(&app), "{database}");
         }
+    }
+
+    /// Hold the first preparation of `label`'s state inside [`MarmotApp::ready_account`].
+    /// Returns once it is held, with the sender that releases it.
+    fn hold_preparation<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        app: &'scope MarmotApp,
+        label: &'static str,
+    ) -> (ScopedJoinHandle<'scope, Result<(), AppError>>, Sender<()>) {
+        let (reached, wait_reached) = channel();
+        let (proceed, wait_proceed) = channel();
+        let stage = crate::AccountStartupStage::AccountState;
+        app.install_local_open_gate(label, stage, reached, wait_proceed)
+            .unwrap();
+        let held = scope.spawn(move || app.ensure_account_state(label));
+        wait_reached.recv_timeout(DEADLINE).unwrap();
+        (held, proceed)
+    }
+
+    /// Wait until `count` clones of the lock exist: every caller holds one while it
+    /// waits for the lock.
+    fn wait_for_holders(preparation: &Arc<OrderedMutex<()>>, count: usize) {
+        let started = Instant::now();
+        while Arc::strong_count(preparation) < count {
+            assert!(started.elapsed() < DEADLINE, "a caller never waited");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn preparing_one_account_does_not_hold_up_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, home) = app_with_alice(&dir);
+        home.create_account("bob").unwrap();
+        std::thread::scope(|scope| {
+            let (alice, release_alice) = hold_preparation(scope, &app, "alice");
+            // Fails at the deadline if bob waits for alice's preparation.
+            let (bob, release_bob) = hold_preparation(scope, &app, "bob");
+            release_alice.send(()).unwrap();
+            release_bob.send(()).unwrap();
+            alice.join().unwrap().unwrap();
+            bob.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn concurrent_callers_wait_for_one_preparation() {
+        const CALLERS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _home) = app_with_alice(&dir);
+        let context = app.account_context("alice");
+        std::thread::scope(|scope| {
+            let (first, proceed) = hold_preparation(scope, &app, "alice");
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| scope.spawn(|| app.ensure_account_state("alice")))
+                .collect();
+            // The context, the first caller and the others.
+            wait_for_holders(&context.preparation, 2 + CALLERS);
+            assert!(!callers.iter().any(ScopedJoinHandle::is_finished));
+            assert!(context.open.prepared_for.lock().is_none());
+            proceed.send(()).unwrap();
+            for caller in callers.into_iter().chain([first]) {
+                caller.join().unwrap().unwrap();
+            }
+        });
+        assert!(context.open.prepared_for.lock().is_some());
+    }
+
+    #[test]
+    fn account_removal_waits_for_preparation_before_evicting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, home) = app_with_alice(&dir);
+        let context = app.account_context("alice");
+        std::thread::scope(|scope| {
+            let (prepare, proceed) = hold_preparation(scope, &app, "alice");
+            let remove = scope.spawn(|| {
+                app.evict_and_remove_account("alice", |home| home.remove_account("alice"))
+            });
+            // The context, the preparing caller and the removing caller.
+            wait_for_holders(&context.preparation, 3);
+            assert!(!remove.is_finished());
+            assert!(home.account("alice").is_ok());
+            proceed.send(()).unwrap();
+            prepare.join().unwrap().unwrap();
+            remove.join().unwrap().unwrap();
+        });
+        assert!(context.open.prepared_for.lock().is_none());
+        assert!(!home.account_dir("alice").exists());
+    }
+
+    #[test]
+    fn a_preparation_waiting_for_removal_prepares_the_next_account_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let home = app.account_home();
+        let public_key = nostr::prelude::Keys::generate().public_key().to_hex();
+        let label = home.add_external_signer_account(&public_key).unwrap().label;
+        app.ensure_account_state(&label).unwrap();
+        let removed = app.account_context(&label);
+        let preparation = removed.preparation.clone();
+        std::thread::scope(|scope| {
+            app.evict_and_remove_account(&label, |home| {
+                assert!(removed.open.prepared_for.lock().is_none());
+                let caller = scope.spawn(|| app.ensure_account_state(&label));
+                // The context, this test, the removal and the caller.
+                wait_for_holders(&preparation, 4);
+                assert!(!caller.is_finished());
+                home.remove_account(&label)?;
+                home.add_external_signer_account(&public_key).map(drop)
+            })
+            .unwrap();
+        });
+        let next = app.account_context(&label);
+        assert!(!Arc::ptr_eq(&next, &removed));
+        assert!(Arc::ptr_eq(&next.preparation, &preparation));
+        assert!(next.open.prepared_for.lock().is_some());
+        assert!(removed.open.prepared_for.lock().is_none());
+    }
+
+    #[test]
+    fn a_record_read_before_a_removal_does_not_stand_in_for_the_next_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, home) = app_with_alice(&dir);
+        let removed = home.account("alice").unwrap();
+        app.ensure_account_state("alice").unwrap();
+        app.evict_and_remove_account("alice", |home| {
+            home.remove_account("alice")?;
+            home.create_account("alice")
+        })
+        .unwrap();
+        let unknown = |result| {
+            matches!(
+                result,
+                Err(AppError::AccountHome(AccountHomeError::UnknownAccount(_)))
+            )
+        };
+        assert!(unknown(app.prepare_account(removed.clone())));
+        app.ensure_account_state("alice").unwrap();
+        assert!(unknown(app.prepare_account(removed)));
+    }
+
+    #[test]
+    fn a_removed_label_is_not_prepared_for_another_record_of_the_same_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let home = app.account_home();
+        let keys = nostr::prelude::Keys::generate();
+        let secret = keys.secret_key().to_secret_hex();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let removed = home.import_account(&npub, &secret).unwrap();
+        let hex = keys.public_key().to_hex();
+        let kept = home.import_account(&hex, &secret).unwrap();
+        app.evict_and_remove_account(&npub, |home| home.remove_account(&npub))
+            .unwrap();
+        // The key still finds the record that was kept.
+        assert_eq!(home.account(&npub).unwrap().label, kept.label);
+        assert!(matches!(
+            app.prepare_account(removed),
+            Err(AppError::AccountHome(AccountHomeError::UnknownAccount(_)))
+        ));
+        assert!(!home.account_dir(&npub).exists());
+        assert_eq!(app.ready_account(&npub).unwrap().label, kept.label);
+        assert!(!home.account_dir(&npub).exists());
+    }
+
+    #[test]
+    fn a_caller_that_waited_for_a_removal_does_not_create_the_account_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let home = app.account_home();
+        let public_key = nostr::prelude::Keys::generate().public_key().to_hex();
+        let label = home.add_external_signer_account(&public_key).unwrap().label;
+        let preparation = app.account_context(&label).preparation.clone();
+        std::thread::scope(|scope| {
+            let caller = app
+                .evict_and_remove_account(&label, |home| {
+                    let caller = scope.spawn(|| app.ensure_account_state(&label));
+                    // The context, this test, the removal and the caller.
+                    wait_for_holders(&preparation, 4);
+                    home.remove_account(&label)?;
+                    Ok(caller)
+                })
+                .unwrap();
+            caller.join().unwrap().unwrap_err();
+        });
+        assert!(!home.account_dir(&label).exists());
+    }
+
+    #[test]
+    fn a_failed_preparation_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, home) = app_with_alice(&dir);
+        let database = home.account_dir("alice").join(crate::SESSION_DB_FILE);
+        fs_private::create_dir_all_private(&database).unwrap();
+        app.ensure_account_state("alice").unwrap_err();
+        assert!(
+            app.account_context("alice")
+                .open
+                .prepared_for
+                .lock()
+                .is_none()
+        );
+        std::fs::remove_dir(&database).unwrap();
+        app.ensure_account_state("alice").unwrap();
     }
 }

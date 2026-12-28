@@ -9,6 +9,7 @@ pub(crate) mod event_version;
 pub(crate) mod migrations;
 pub(crate) mod open_progress;
 pub(crate) mod polls;
+pub(crate) mod process_setup;
 #[cfg(test)]
 pub(crate) mod query_work_test_support;
 #[cfg(test)]
