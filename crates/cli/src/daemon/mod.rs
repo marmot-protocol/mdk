@@ -519,8 +519,8 @@ async fn daemon_status_output(
 
 async fn handle_execute_connection(
     mut cli: Box<Cli>,
-    mut import_nsec: Option<crate::ImportNsec>,
-    mut import_bunker: Option<crate::ImportBunkerUri>,
+    import_nsec: Option<crate::ImportNsec>,
+    import_bunker: Option<crate::ImportBunkerUri>,
     stream: &mut UnixStream,
     defaults: &DaemonDefaults,
     state: Arc<Mutex<DaemonState>>,
@@ -531,18 +531,12 @@ async fn handle_execute_connection(
         write_daemon_output(stream, &output).await;
         return Ok(());
     }
-    if let Some(output) =
-        handle_app_runtime_nip46_request(&cli, &mut import_bunker, defaults, state.clone(), workers)
-            .await
-    {
-        write_daemon_output(stream, &output).await;
-        return Ok(());
-    }
-    if let Some(output) = handle_app_runtime_account_setup_request(
+    if let Some(output) = handle_app_runtime_command_request(
         &cli,
-        &mut import_nsec,
+        import_nsec,
+        import_bunker,
         defaults,
-        state.clone(),
+        state,
         workers,
     )
     .await
@@ -550,15 +544,9 @@ async fn handle_execute_connection(
         write_daemon_output(stream, &output).await;
         return Ok(());
     }
-    if let Some(output) =
-        handle_app_runtime_command_request(&cli, defaults, state.clone(), workers).await
-    {
-        write_daemon_output(stream, &output).await;
-        return Ok(());
-    }
     // run_cli_local opens its own account/session and touches no shared daemon state, so it runs
     // entirely off the workers lock — the core head-of-line fix (#633).
-    let output = crate::run_cli_local(*cli, Some(&defaults.root), import_nsec, import_bunker).await;
+    let output = crate::run_cli_local(*cli, Some(defaults), None, None).await;
     write_daemon_output(stream, &output).await;
     Ok(())
 }

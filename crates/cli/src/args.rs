@@ -36,14 +36,10 @@ pub(crate) struct Cli {
         help = "Connect to this wnd daemon socket"
     )]
     pub(crate) socket: Option<PathBuf>,
+    // Also holds the `--relay` that a login declares for its help: clap copies
+    // the value up.
     #[arg(long, global = true, value_name = "URL", hide = true)]
     pub(crate) relay: Option<String>,
-    #[arg(skip)]
-    #[serde(default)]
-    pub(crate) daemon_discovery_relays: Vec<String>,
-    #[arg(skip)]
-    #[serde(default)]
-    pub(crate) daemon_default_account_relays: Vec<String>,
     #[arg(
         long,
         global = true,

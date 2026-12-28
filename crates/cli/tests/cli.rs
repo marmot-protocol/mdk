@@ -6375,6 +6375,53 @@ fn log_in_again_after_logout(with_daemon: bool) {
     assert_eq!(chats["chats"][0]["group_id"], group["group_id"], "{chats}");
 }
 
+#[test]
+fn an_account_gets_the_relay_named_with_its_command() {
+    set_up_accounts_on_a_named_relay(false);
+}
+
+#[test]
+fn an_account_gets_the_relay_named_with_its_command_while_the_daemon_runs() {
+    set_up_accounts_on_a_named_relay(true);
+}
+
+/// `wnd` used to set the account up with its own relays and say nothing.
+fn set_up_accounts_on_a_named_relay(with_daemon: bool) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket = home.path().join("dev").join("wnd.sock");
+    let daemon =
+        with_daemon.then(|| DaemonGuard::start_instant(home.path(), &socket, test_relay_url()));
+    let relay = TestRelay::new();
+    let named = relay.url();
+
+    let created = cli(home.path()).relay(named).run(&["create-identity"]);
+    assert_account_relays(&created, named);
+
+    let login = ["login", "--nsec-stdin", "--relay", named];
+    let imported = run_json_with_stdin_command(wn(home.path()), &login, &generated_nsec());
+    assert_account_relays(&imported, named);
+    let account = imported["account_id"].as_str().expect("account");
+    let fetched = cli(home.path()).run(&["keys", "fetch", account, "--bootstrap-relays", named]);
+    assert_eq!(fetched["account_id"], account);
+
+    // Nobody can publish a relay list for a public account.
+    let public = nostr::prelude::Keys::generate().public_key().to_hex();
+    let create = ["accounts", "create", &public, "--default-relays", named];
+    let refused = cli(home.path()).error(&create);
+    assert_eq!(refused["code"], "public_account_cannot_sign", "{refused}");
+    if let Some(daemon) = daemon {
+        stop_owned_test_daemon(daemon);
+    }
+}
+
+#[track_caller]
+fn assert_account_relays(account: &Value, relay: &str) {
+    for list in ["nip65", "inbox"] {
+        let relays = &account["relay_lists"][list]["relays"];
+        assert_eq!(relays, &serde_json::json!([relay]), "{list}: {account}");
+    }
+}
+
 /// A daemon that cannot open one account still serves the others, tells the
 /// damaged account's own error, and can log it out to recover.
 #[test]
@@ -9937,6 +9984,34 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     assert_eq!(sent_after_rebind["published"], 1);
 
     stop_daemon_cleanly(&socket);
+}
+
+/// The published lists used to name the daemon's first discovery relay instead.
+#[test]
+fn a_remote_signer_login_gets_the_account_relays_of_the_daemon() {
+    let discovery = TestRelay::new();
+    let account_relay = TestRelay::new();
+    let signer = MockNip46Signer::start(discovery.url());
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket = home.path().join("dev").join("wnd.sock");
+    let daemon = DaemonGuard::start(&socket, |wnd| {
+        wnd.arg("--home")
+            .arg(home.path())
+            .args(["--discovery-relays", discovery.url()])
+            .args(["--default-account-relays", account_relay.url()])
+            .args(["--secret-store", "file"])
+            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+            .env("WN_DEV_DISCOVERY_INDEXERS", discovery.url())
+    });
+
+    let socket = socket.to_str().expect("socket utf8");
+    let login = spawn_bunker_login(home.path(), socket, &signer.bunker_uri("token"));
+
+    let login = login.wait_with_output().expect("login finishes");
+    let account = checked_json(login, &["login", "--bunker-stdin"], true);
+    assert_eq!(account["signing_mode"], "external");
+    assert_account_relays(&account, account_relay.url());
+    stop_owned_test_daemon(daemon);
 }
 
 /// Client-initiated `nostrconnect://` pairing streams the offer URI immediately to stderr while

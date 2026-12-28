@@ -93,7 +93,7 @@ async fn radius_one_seeds(
     account: &AccountSummary,
     radius_end: u8,
 ) -> Result<Vec<String>, WnError> {
-    let hosted = matches!(ctx.host, RuntimeHost::Daemon(_));
+    let hosted = matches!(ctx.host, RuntimeHost::Daemon { .. });
     if !hosted || radius_end == 0 || !account.is_active_signing() {
         return Ok(Vec::new());
     }
@@ -246,7 +246,10 @@ mod tests {
             .unwrap();
         assert_eq!(profile.about.as_deref(), Some("co-member-needle"));
         let relay_list_edits = RelayListEdits::default();
-        let hosted = RuntimeHost::Daemon(&relay_list_edits);
+        let hosted = RuntimeHost::Daemon {
+            relay_list_edits: &relay_list_edits,
+            pairing_offers: None,
+        };
         let search = async |host, account_id: &str, radius| {
             let ctx = CommandContext {
                 account_home: &alice_home,
@@ -254,6 +257,7 @@ mod tests {
                 runtime: &runtime,
                 account_flag: Some(account_id.to_owned()),
                 relay: None,
+                setup_relays: Default::default(),
                 host,
             };
             let query = "co-member-needle".into();

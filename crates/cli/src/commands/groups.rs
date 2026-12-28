@@ -2121,6 +2121,7 @@ mod tests {
             runtime: &alice,
             account_flag: Some(alice_id.clone()),
             relay: None,
+            setup_relays: Default::default(),
             host: RuntimeHost::OneShot,
         };
         let still_behind = groups_command(

@@ -46,10 +46,10 @@ behavior and JSON fields are documented in the README; the rules below are the o
   `commands::run_command`. `wnd` calls that table with the runtime it hosts and the app behind it, and `wn` without a
   daemon with a pair of its own. A handler looks at `ctx.host` only where the two have to differ. Both programs ask
   `runs_on_runtime` which commands the table answers; every new command goes there on one side or the other.
-- Whoever opens an app runtime calls `runtime.shutdown()` before `wn` exits, whatever the command's result. For the
-  table `run_one_shot` does it; account setup and remote-signer login open their own. The runtime hosts every
-  local account's worker. Exiting without shutdown cuts a recovery request in flight, and that cut persists as the
-  relay's unreachable verdict, holding the account's live group input for the retry delay in its next process.
+- `run_one_shot` opens the app runtime of a `wn` without a daemon and calls `runtime.shutdown()` before `wn` exits,
+  whatever the command's result. The runtime hosts every local account's worker. Exiting without shutdown cuts a
+  recovery request in flight, and that cut persists as the relay's unreachable verdict, holding the account's live
+  group input for the retry delay in its next process.
   `a_one_shot_send_leaves_no_worker_connected_after_it_returns` owns this.
 
 - Accounts (`create-identity`, `login`, `logout`, `whoami`, `accounts`, hidden `account`, `reset`): `export-nsec` exists
@@ -132,7 +132,7 @@ behavior and JSON fields are documented in the README; the rules below are the o
 - `src/args.rs`: clap argument/command enums (`Cli`, `Command`, and the per-namespace `*Command` types).
 - `src/error.rs`: `WnError` and the `--json` error rendering.
 - `src/daemon/`: `wnd` runtime, socket-backed execution, subscription workers; answers commands through
-  `commands::run_command` and shared `commands::account` helpers.
+  `commands::run_command`.
   `mod.rs` keeps the accept loop / request dispatch (`run_server`, `handle_connection`) and re-exports the
   submodules: `protocol` (request/response wire types, framing, `DaemonClient`), `responses` (stream-response
   construction), `subscriptions` (the streaming `handle_*_subscription` handlers), `runtime_host` (app-runtime
