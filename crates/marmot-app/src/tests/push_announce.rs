@@ -434,6 +434,7 @@ async fn changed_record_left_in_the_outbox_is_reshared_and_announced_again() {
     // The announce carried the record Bob already had projected; the retried
     // share is the change's first published record, so it owes another.
     fx.bob.client.test_push_now_ms = Some(changed_at + 10);
+    send_retained(&mut fx.bob.client, &group).await;
     assert_eq!(fx.bob.share().await.succeeded_groups, 1);
     let shared = sent_updates(&fx.bob, from);
     assert_eq!(shared.len(), 4);

@@ -548,9 +548,11 @@ impl ChatBesidePushGroup {
         self.relay.indexer_publish_release.notify_waiters();
     }
 
-    /// Answer the push publishes, and wait until the share is complete.
-    async fn complete_push_share(&self) {
+    /// Answer the push publishes, and wait until the share is complete. The
+    /// outbox first sends the copy it kept, once connectivity is back.
+    async fn complete_push_share(&self, runtime: &crate::MarmotAppRuntime) {
         self.answer_push_publishes();
+        runtime.notify_connectivity_restored().await.unwrap();
         timeout(Duration::from_secs(10), async {
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             while self
@@ -684,7 +686,7 @@ async fn startup_durable_send_does_not_wait_for_pending_push_registration_gossip
     // began before would have held the answer back: it hangs, and no other
     // send comes in that it could give way to.
     let settled_first = network_settled.try_recv().is_ok();
-    fixture.complete_push_share().await;
+    fixture.complete_push_share(&runtime).await;
     fixture.assert_completed(&runtime, token, accepted);
     runtime.shutdown_and_close().await.unwrap();
     assert!(
@@ -706,7 +708,7 @@ async fn durable_send_does_not_wait_for_an_unanswered_push_publish() {
     fixture
         .send_past_unanswered_push_publish(&runtime, &mut updates)
         .await;
-    fixture.complete_push_share().await;
+    fixture.complete_push_share(&runtime).await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -791,7 +793,7 @@ async fn assert_reconnect_durable_send_does_not_wait_for_push_gossip(
     fixture
         .send_past_unanswered_push_publish(&runtime, &mut updates)
         .await;
-    fixture.complete_push_share().await;
+    fixture.complete_push_share(&runtime).await;
 
     crate::worker_fences::worker_round_trip(&runtime, &alice.label)
         .await
