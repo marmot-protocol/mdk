@@ -307,25 +307,6 @@ impl Default for StoredCanonicalizationOptions<'_> {
     }
 }
 
-#[derive(Clone, Debug)]
-struct StoredOpenMlsCanonicalizationWork {
-    state: CanonicalizationState,
-    shared_seen_message_ids: Option<std::sync::Arc<BTreeSet<String>>>,
-    commit_messages: Vec<StoredCommitMessage>,
-    pending_messages: Vec<TransportMessage>,
-    /// App ids in `pending_messages` re-admitted for witness scoring only (stored
-    /// `Processed`). See [`OpenMlsCanonicalizationBatch::already_delivered_app_ids`].
-    already_delivered_app_ids: BTreeSet<String>,
-    outbound_intents: Vec<OutboundIntent>,
-    policy: CanonicalizationPolicy,
-    now_ms: u64,
-    replay_start_epoch: u64,
-    own_commits: PrevalidatedOwnCommits,
-    profile_policy: ReplayProfilePolicy,
-    admit_app_witnesses: bool,
-    replay_probe_budget_override: Option<u64>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenMlsReplayObservation {
     ProposalStored {
@@ -1329,7 +1310,6 @@ pub fn canonicalize_openmls_batch<S: StorageProvider>(
     group_id: &GroupId,
     batch: OpenMlsCanonicalizationBatch,
 ) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
-    let mut replay_budget = ReplayBudget::unlimited();
     let rewinds = Rewinds::default();
     let own_commits = PrevalidatedOwnCommits::default();
     let ctx = ReplayContext {
@@ -1339,15 +1319,26 @@ pub fn canonicalize_openmls_batch<S: StorageProvider>(
         own_commits: &own_commits,
         profile_policy: ReplayProfilePolicy::default(),
     };
-    canonicalize_openmls_batch_prevalidated(
+    let candidate_paths = candidate_paths_with_pending_replay_messages(
+        &batch.candidate_paths,
+        &batch.pending_messages,
+    )?;
+    let mut rejected_proposals = Vec::new();
+    let materialized = materialize_openmls_candidate_paths_budgeted(
         ctx,
-        SharedSeenBatch {
-            batch,
-            shared_seen_message_ids: None,
-        },
-        true,
-        &mut replay_budget,
-    )
+        &candidate_paths,
+        &mut ReplayBudget::unlimited(),
+        Some(&mut ReplayFeedback::new(&mut rejected_proposals)),
+        LateApplicationEnrichment::Skip,
+    )?;
+    let batch = SharedSeenBatch {
+        batch,
+        shared_seen_message_ids: None,
+    };
+    let mut result =
+        canonicalize_openmls_batch_with_materialized(group_id, batch, materialized, true)?;
+    append_dropped_messages(&mut result, rejected_proposals);
+    Ok(result)
 }
 
 /// [`OpenMlsCanonicalizationBatch`] plus the engine-path shared seen-id
@@ -1356,34 +1347,6 @@ pub fn canonicalize_openmls_batch<S: StorageProvider>(
 struct SharedSeenBatch {
     batch: OpenMlsCanonicalizationBatch,
     shared_seen_message_ids: Option<std::sync::Arc<BTreeSet<String>>>,
-}
-
-fn canonicalize_openmls_batch_prevalidated<S: StorageProvider>(
-    ctx: ReplayContext<'_, S>,
-    batch: SharedSeenBatch,
-    admit_app_witnesses: bool,
-    replay_budget: &mut ReplayBudget,
-) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
-    let candidate_paths = candidate_paths_with_pending_replay_messages(
-        &batch.batch.candidate_paths,
-        &batch.batch.pending_messages,
-    )?;
-    let mut rejected_proposals = Vec::new();
-    let materialized = materialize_openmls_candidate_paths_budgeted(
-        ctx,
-        &candidate_paths,
-        replay_budget,
-        Some(&mut ReplayFeedback::new(&mut rejected_proposals)),
-        LateApplicationEnrichment::Skip,
-    )?;
-    let mut result = canonicalize_openmls_batch_with_materialized(
-        ctx.group_id,
-        batch,
-        materialized,
-        admit_app_witnesses,
-    )?;
-    append_dropped_messages(&mut result, rejected_proposals);
-    Ok(result)
 }
 
 /// Canonicalization core over already-materialized candidates. Split out of
@@ -1450,7 +1413,7 @@ pub fn canonicalize_stored_openmls_messages<S: StorageProvider>(
     policy: CanonicalizationPolicy,
     now_ms: u64,
 ) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
-    canonicalize_stored_openmls_messages_with_profile_policy(
+    let result = canonicalize_stored_slice(
         storage,
         &Rewinds::default(),
         group_id,
@@ -1459,65 +1422,11 @@ pub fn canonicalize_stored_openmls_messages<S: StorageProvider>(
         policy,
         now_ms,
         StoredCanonicalizationOptions::default(),
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each input is a distinct piece of canonicalization context from the pass that calls it"
-)]
-pub(crate) fn canonicalize_stored_openmls_messages_with_profile_policy<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
-    state: CanonicalizationState,
-    outbound_intents: Vec<OutboundIntent>,
-    policy: CanonicalizationPolicy,
-    now_ms: u64,
-    options: StoredCanonicalizationOptions<'_>,
-) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
-    let profile_policy = options.replay_profile;
-    let StoredOpenMlsGraphInputs {
-        commit_messages,
-        pending_messages,
-        already_delivered_app_ids,
-        own_commits,
-        stale_commit_drops,
-        current_epoch,
-        effective_floor,
-        replay_start_epoch,
-    } = seed_stored_openmls_graph_inputs(
-        storage,
-        rewinds,
-        group_id,
-        state.retained_anchor_epoch,
-        options.admitted_message_ids,
+        0,
+        &mut None,
+        &mut ReplaySlice::unlimited(),
     )?;
-    let mut state = state;
-    state.retained_anchor_epoch = effective_floor;
-
-    let work = StoredOpenMlsCanonicalizationWork {
-        state,
-        commit_messages,
-        pending_messages,
-        already_delivered_app_ids,
-        outbound_intents,
-        policy,
-        now_ms,
-        replay_start_epoch,
-        own_commits,
-        profile_policy,
-        admit_app_witnesses: options.admit_app_witnesses,
-        replay_probe_budget_override: options.replay_probe_budget_override,
-        shared_seen_message_ids: options.shared_seen_message_ids,
-    };
-    let mut result = if replay_start_epoch < current_epoch {
-        canonicalize_stored_openmls_messages_from_retained_anchor(storage, rewinds, group_id, work)
-    } else {
-        canonicalize_stored_openmls_messages_from_current(storage, rewinds, group_id, work)
-    }?;
-    append_dropped_messages(&mut result, stale_commit_drops);
-    Ok(result)
+    Ok(result.expect("an unlimited slice finishes"))
 }
 
 /// Apply one retained application against the already selected live state.
@@ -2255,49 +2164,6 @@ fn append_missing_parent_deferred_commits(
     result.deferred_messages.sort();
 }
 
-fn canonicalize_stored_openmls_messages_from_retained_anchor<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
-    work: StoredOpenMlsCanonicalizationWork,
-) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
-    let anchor_snapshot = retained_anchor_snapshot_name(work.replay_start_epoch);
-    let suffix = rewind_probe_snapshot_suffix(group_id, work.replay_start_epoch);
-    let mut work = Some(work);
-    let rewound = crate::snapshot_guard::with_rewound_anchor_speculative!(
-        storage,
-        rewinds,
-        group_id,
-        RewindSite::RetainedAnchorPass,
-        &suffix,
-        &anchor_snapshot,
-        |storage| {
-            crate::test_crash_hooks::pause_if_requested("retained-anchor-after-rewind");
-            canonicalize_stored_openmls_messages_from_current(
-                storage,
-                rewinds,
-                group_id,
-                work.take().expect("window runs once"),
-            )
-            .map_err(ReplayWindowError)
-        }
-    )
-    .map_err(|ReplayWindowError(error)| error)?;
-    match rewound {
-        Ok(result) => Ok(result),
-        Err(StorageError::SnapshotMissing(_)) => {
-            let work = work.expect("work unconsumed on missing anchor");
-            Ok(missing_retained_anchor_result(
-                work.state,
-                work.outbound_intents,
-                work.policy,
-                work.now_ms,
-            ))
-        }
-        Err(e) => Err(OpenMlsProjectionError::Snapshot(format!("{e:?}"))),
-    }
-}
-
 /// Recover the live state captured before a [`SnapshotRollbackGuard`] window
 /// that process termination cut short.
 ///
@@ -2452,96 +2318,6 @@ fn can_reuse_bfs_materialization(
     candidate_paths_len: usize,
 ) -> bool {
     !has_pending_apps && materialized_len == candidate_paths_len
-}
-
-fn canonicalize_stored_openmls_messages_from_current<S: StorageProvider>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group_id: &GroupId,
-    work: StoredOpenMlsCanonicalizationWork,
-) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
-    let mut replay_budget = work.replay_probe_budget_override.map_or_else(
-        || {
-            ReplayBudget::for_pass(
-                work.commit_messages.len(),
-                work.policy.convergence.max_rewind_commits,
-            )
-        },
-        ReplayBudget::new,
-    );
-    let ctx = ReplayContext {
-        storage,
-        rewinds,
-        group_id,
-        own_commits: &work.own_commits,
-        profile_policy: work.profile_policy,
-    };
-    let path_result = match build_stored_openmls_candidate_paths(
-        ctx,
-        work.commit_messages,
-        &work.pending_messages,
-        work.replay_start_epoch,
-        &mut replay_budget,
-    ) {
-        Ok(result) => result,
-        Err(OpenMlsProjectionError::MissingOwnCommitCheckpoint) => {
-            // Older stamps have no exact post-merge checkpoint. Treat that as
-            // missing required retained state so the convergence coordinator
-            // durably halts the group instead of repeatedly selecting a branch
-            // this device can never materialize.
-            return Ok(missing_required_state_result(
-                work.state,
-                work.outbound_intents,
-                work.policy,
-                work.now_ms,
-                CanonicalizationError::MissingOwnCommitCheckpoint,
-            ));
-        }
-        Err(error) => return Err(error),
-    };
-
-    let has_pending_apps = pending_messages_contain_application(&work.pending_messages)?;
-    let can_reuse_materialized = can_reuse_bfs_materialization(
-        has_pending_apps,
-        path_result.materialized.len(),
-        path_result.candidate_paths.len(),
-    );
-    let batch = SharedSeenBatch {
-        batch: OpenMlsCanonicalizationBatch {
-            state: work.state,
-            candidate_paths: path_result.candidate_paths,
-            pending_messages: work.pending_messages,
-            already_delivered_app_ids: work.already_delivered_app_ids,
-            outbound_intents: work.outbound_intents,
-            policy: work.policy,
-            now_ms: work.now_ms,
-        },
-        shared_seen_message_ids: work.shared_seen_message_ids,
-    };
-    let mut result = if can_reuse_materialized {
-        let mut materialized = path_result.materialized;
-        materialized.sort_by(|a, b| a.branch_id.cmp(&b.branch_id));
-        canonicalize_openmls_batch_with_materialized(
-            group_id,
-            batch,
-            materialized,
-            work.admit_app_witnesses,
-        )?
-    } else {
-        canonicalize_openmls_batch_prevalidated(
-            ctx,
-            batch,
-            work.admit_app_witnesses,
-            &mut replay_budget,
-        )?
-    };
-    #[cfg(feature = "test-conformance-snapshot")]
-    {
-        result.replay_probe_count = replay_budget.consumed;
-    }
-    append_dropped_messages(&mut result, path_result.invalid_commit_drops);
-    append_missing_parent_deferred_commits(&mut result, path_result.unmaterialized_commit_ids);
-    Ok(result)
 }
 
 fn historical_replay_start_epoch(

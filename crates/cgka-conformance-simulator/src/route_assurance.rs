@@ -190,8 +190,8 @@ const STORED_CONVERGENCE_SITES: &[ProductionDecisionSiteV1] = &[ProductionDecisi
     marker: "fn converge_stored_openmls_messages_with_time(",
 }];
 const CANDIDATE_MATERIALIZATION_SITES: &[ProductionDecisionSiteV1] = &[ProductionDecisionSiteV1 {
-    path: "crates/cgka-engine/src/openmls_projection.rs",
-    marker: "fn canonicalize_stored_openmls_messages_with_profile_policy<",
+    path: "crates/cgka-engine/src/openmls_projection/resumable.rs",
+    marker: "fn canonicalize_stored_slice<",
 }];
 const RETAINED_HISTORY_REPLAY_SITES: &[ProductionDecisionSiteV1] = &[
     ProductionDecisionSiteV1 {

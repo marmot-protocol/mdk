@@ -74,7 +74,6 @@ const CRASH_OCCURRENCE_ENV: &str = "MDK_CGKA_TEST_CRASH_OCCURRENCE";
 const DATABASE_KEY: [u8; 32] = [0x31; 32];
 const READY_PREFIX: &str = "MDK_CGKA_TEST_CRASH_READY:";
 const H5_POINT: &str = "historical-apply-before-commit";
-const H6_POINT: &str = "retained-anchor-after-rewind";
 const LEGACY_H6_POINT: &str = "legacy-retained-anchor-after-rewind";
 const CANDIDATE_BRANCH_POINT: &str = "candidate-branch-after-rewind";
 const LEGACY_CANDIDATE_BRANCH_POINT: &str = "legacy-candidate-branch-after-rewind";
@@ -157,19 +156,14 @@ fn h5_kill_before_historical_apply_commit_preserves_live_inputs() {
     run_parent_case(H5_POINT, EpochId(2), None);
 }
 
-// Retained-anchor canonicalization and candidate-branch sweeps run inside
-// rolled-back SQLite savepoints, so a kill mid-rewind strands no guard
-// snapshot and leaves the committed live state intact.
-#[test]
-fn h6_kill_after_retained_anchor_rewind_recovers_live_snapshot() {
-    run_parent_case(H6_POINT, EpochId(2), None);
-}
-
 #[test]
 fn legacy_retained_anchor_guard_recovers() {
     run_parent_case(LEGACY_H6_POINT, EpochId(1), Some("openmls-retained-probe-"));
 }
 
+// Candidate-branch sweeps run inside rolled-back SQLite savepoints, so a kill
+// mid-rewind strands no guard snapshot and leaves the committed live state
+// intact.
 #[test]
 fn candidate_branch_kill_after_rewind_recovers_live_state_and_work_rows() {
     run_parent_case(CANDIDATE_BRANCH_POINT, EpochId(2), None);
@@ -443,7 +437,6 @@ fn run_parent_case(point: &str, stranded_epoch: EpochId, stranded_snapshot: Opti
     }
     let snapshot_prefix = stranded_snapshot.unwrap_or(match point {
         PAST_PEEL_POINT => "peel-restore-",
-        H6_POINT => "openmls-retained-probe-",
         CANDIDATE_BRANCH_POINT => "openmls-branch-probe-",
         _ => "openmls-apply-",
     });

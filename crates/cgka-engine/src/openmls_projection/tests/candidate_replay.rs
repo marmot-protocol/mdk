@@ -520,6 +520,35 @@ fn rival_commit_inner(
     group_message(group_id, &bytes)
 }
 
+/// [`rival_commit`], with `proposal` in the commit by reference.
+fn rival_commit_referencing(
+    storage: &SqliteAccountStorage,
+    sender: &MemberId,
+    group_id: &GroupId,
+    proposal: &TransportMessage,
+) -> TransportMessage {
+    let crypto = new_crypto();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+    let mut mls_group = load_group(storage, group_id);
+    let message = MlsMessageIn::tls_deserialize_exact(proposal.payload.as_slice())
+        .unwrap()
+        .try_into_protocol_message()
+        .unwrap();
+    let processed = mls_group.process_message(&provider, message).unwrap();
+    let ProcessedMessageContent::ProposalMessage(queued) = processed.into_content() else {
+        panic!("expected a proposal");
+    };
+    mls_group
+        .store_pending_proposal(provider.storage(), *queued)
+        .unwrap();
+    let commit = rival_commit(storage, sender, group_id);
+    mls_group
+        .clear_pending_proposals(provider.storage())
+        .unwrap();
+    commit
+}
+
 /// Apply a commit to a device's stored state, putting it on that branch.
 /// Grinding successors out of a device ([`rival_commit`]) needs it standing
 /// where those successors fork from.
@@ -921,17 +950,7 @@ fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_r
     let queued = storage.list_queued_outbound_intents(&group_id).unwrap();
     let before = replay_state(&storage, &group_id);
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
-    let expected = super::canonicalize_stored_openmls_messages_with_profile_policy(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        reconstruction_state(2),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-        Default::default(),
-    )
-    .unwrap();
+    let expected = select_at(&storage, &group_id, 2);
     assert!(
         !expected.accepted_app_messages.is_empty(),
         "exercise application materialization and scoring"
@@ -1015,48 +1034,92 @@ fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_r
     }
 }
 
+/// An observer with a forked graph to select from, whose background turns probe
+/// one branch each.
+#[cfg(feature = "test-policy-overrides")]
+struct OneProbeTurns {
+    engine: Engine<SqliteAccountStorage>,
+    storage: SqliteAccountStorage,
+    group_id: GroupId,
+    /// A second connection to the observer's database.
+    writer: SqliteAccountStorage,
+    _root: tempfile::TempDir,
+}
+
+#[cfg(feature = "test-policy-overrides")]
+impl OneProbeTurns {
+    fn new() -> Self {
+        let (root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 4, 3);
+        let writer = SqliteAccountStorage::open_encrypted(
+            root.path().join("observer.sqlite3"),
+            &storage_sqlite::SqlCipherKey::raw([0x73; 32]),
+        )
+        .unwrap();
+        let clock = crate::ManualConvergenceClock::new(1_000_000, 1_800_000_000_000);
+        let mut engine = client_builder(b"transaction-observer", storage.clone())
+            .convergence_clock(Arc::new(clock.clone()))
+            .build()
+            .unwrap();
+        engine.hydrate_all_stored_groups().unwrap();
+        engine.set_replay_slice_probe_limit_for_tests(1);
+        for message in &messages {
+            admit_messages(&storage, &group_id, std::slice::from_ref(message));
+            let mut row = storage.get_message(&message.id).unwrap();
+            row.state = MessageState::Created;
+            storage.put_message(&row).unwrap();
+        }
+        engine.advance_convergence_inputs(&group_id).unwrap();
+        clock.advance_ms(100_000);
+        Self {
+            engine,
+            storage,
+            group_id,
+            writer,
+            _root: root,
+        }
+    }
+
+    /// Commit a write to an unrelated group over the second connection. The
+    /// database-wide `mls_write_generation` moves; this group's replay state
+    /// fingerprint does not.
+    fn write_to_another_group(&self) {
+        let generation = self.storage.mls_write_generation();
+        let mut unrelated_group = self.storage.get_group(&self.group_id).unwrap();
+        unrelated_group.id = GroupId::new(vec![0xee; 16]);
+        unrelated_group.name = format!("foreign-group-work-{generation:?}");
+        self.writer.put_group(&unrelated_group).unwrap();
+        assert_ne!(generation, self.storage.mls_write_generation());
+    }
+
+    /// One background turn; true once nothing is left to do.
+    fn turn(&mut self) -> bool {
+        self.engine
+            .advance_convergence_inputs(&self.group_id)
+            .unwrap()
+    }
+
+    fn completed_probes(&self) -> Option<u64> {
+        let work = self.engine.canonical_replays.get(&self.group_id)?;
+        Some(work.completed_probes())
+    }
+
+    fn stored_epoch(&self) -> EpochId {
+        self.storage.get_group(&self.group_id).unwrap().epoch
+    }
+}
+
 #[cfg(feature = "test-policy-overrides")]
 #[test]
 fn resumable_public_background_advance_retains_progress_until_complete() {
-    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 4, 3);
-    let writer = SqliteAccountStorage::open_encrypted(
-        _root.path().join("observer.sqlite3"),
-        &storage_sqlite::SqlCipherKey::raw([0x73; 32]),
-    )
-    .unwrap();
-    let clock = crate::ManualConvergenceClock::new(1_000_000, 1_800_000_000_000);
-    let mut engine = client_builder(b"transaction-observer", storage.clone())
-        .convergence_clock(Arc::new(clock.clone()))
-        .build()
-        .unwrap();
-    engine.hydrate_all_stored_groups().unwrap();
-    engine.set_replay_slice_probe_limit_for_tests(1);
-    for message in &messages {
-        admit_messages(&storage, &group_id, std::slice::from_ref(message));
-        let mut row = storage.get_message(&message.id).unwrap();
-        row.state = MessageState::Created;
-        storage.put_message(&row).unwrap();
-    }
-    engine.advance_convergence_inputs(&group_id).unwrap();
-    clock.advance_ms(100_000);
+    let mut observer = OneProbeTurns::new();
     let mut progress = Vec::new();
-    let mut unrelated_group = storage.get_group(&group_id).unwrap();
-    unrelated_group.id = GroupId::new(vec![0xee; 16]);
-    for iteration in 0..128 {
-        // A second connection commits protocol writes to an unrelated group
-        // between every quantum. The database-wide `mls_write_generation`
-        // moves; this group's replay state fingerprint does not.
-        let generation = storage.mls_write_generation();
-        unrelated_group.name = format!("foreign-group-work-{iteration}");
-        writer.put_group(&unrelated_group).unwrap();
-        assert_ne!(generation, storage.mls_write_generation());
-        let settled = engine.advance_convergence_inputs(&group_id).unwrap();
-        if let Some(work) = engine.canonical_replays.get(&group_id) {
-            progress.push(work.completed_probes());
-        }
+    for _ in 0..128 {
+        observer.write_to_another_group();
+        let settled = observer.turn();
+        progress.extend(observer.completed_probes());
         if settled {
             assert_eq!(
-                storage.get_group(&group_id).unwrap().epoch,
+                observer.stored_epoch(),
                 EpochId(4),
                 "settled without applying graph; progress={progress:?}"
             );
@@ -1065,11 +1128,113 @@ fn resumable_public_background_advance_retains_progress_until_complete() {
                 progress.windows(2).all(|w| w[1] > w[0]),
                 "background advance restarted probes: {progress:?}"
             );
-            assert_eq!(storage.get_group(&group_id).unwrap().epoch, EpochId(4));
             return;
         }
     }
     panic!("background advance never completed: {progress:?}");
+}
+
+/// How many probes `run` starts.
+#[cfg(feature = "test-policy-overrides")]
+fn probes_in(run: impl FnOnce()) -> u64 {
+    super::resumable::REPLAY_PROBES.set(0);
+    run();
+    super::resumable::REPLAY_PROBES.get()
+}
+
+/// Sending waits for an open decision and goes on with the background's work.
+#[cfg(feature = "test-policy-overrides")]
+#[test]
+fn sending_finishes_the_selection_that_the_background_began() {
+    let mut observer = OneProbeTurns::new();
+    let from_nothing = probes_in(|| {
+        select_at(&observer.storage, &observer.group_id, 1);
+    });
+    let begun = probes_in(|| {
+        for _ in 0..4 {
+            assert!(!observer.turn(), "the background finished by itself");
+        }
+    });
+    assert!(begun > 0, "the background began nothing");
+    let author = hex::encode(observer.engine.self_id().as_slice());
+    let payload = chat_payload(author, "after the decision");
+    let sending = probes_in(|| {
+        send_application(&mut observer.engine, &observer.group_id, payload);
+    });
+    assert_eq!(observer.stored_epoch(), EpochId(4));
+    assert!(observer.engine.canonical_replays.is_empty());
+    assert_eq!(
+        begun + sending,
+        from_nothing,
+        "sending repeated probes of the background"
+    );
+}
+
+/// A rejection that arrives while a selection is open does not undo the probe
+/// that found the commit waiting for that proposal. The commit stays deferred,
+/// the next pass drops it, and the winner is the same.
+#[test]
+fn a_proposal_rejected_during_a_selection_leaves_its_commit_to_the_next_pass() {
+    let (mut alice, alice_storage) = build_client(b"late-rejection-alice");
+    let (mut bob, bob_storage) = build_client(b"late-rejection-bob");
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
+    let proposal = observer_self_update_proposal(&bob_storage, &group_id);
+    let waiting = rival_commit_referencing(&alice_storage, &alice.self_id(), &group_id, &proposal);
+    let winner = rival_commit_inner(&alice_storage, &alice.self_id(), &group_id, true);
+    let child = rival_commit(&alice_storage, &alice.self_id(), &group_id);
+    admit_messages(&bob_storage, &group_id, &[waiting.clone(), winner, child]);
+    let run = |slot: &mut Option<super::CanonicalReplay>, generation, mut slice| {
+        super::canonicalize_stored_slice(
+            &bob_storage,
+            &crate::snapshot_guard::Rewinds::default(),
+            &group_id,
+            reconstruction_state(1),
+            vec![],
+            super::CanonicalizationPolicy::default(),
+            100_000,
+            Default::default(),
+            generation,
+            slot,
+            &mut slice,
+        )
+        .unwrap()
+    };
+    let one_probe = || super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1);
+    // Both commits at the fork are probed before the child's turn comes.
+    let mut slot = None;
+    assert!(run(&mut slot, 1, one_probe()).is_none());
+    assert!(run(&mut slot, 1, one_probe()).is_none());
+    bob_storage
+        .put_message(&MessageRecord {
+            id: proposal.id.clone(),
+            group_id: group_id.clone(),
+            epoch: EpochId(1),
+            state: MessageState::Failed,
+            payload: StoredMessagePayload::openmls_wire(proposal)
+                .encode()
+                .unwrap(),
+            deferred_peel: None,
+        })
+        .unwrap();
+    let finished = run(&mut slot, 1, one_probe()).expect("one probe was left");
+    let next_pass = run(&mut None, 2, super::ReplaySlice::unlimited()).unwrap();
+
+    let waiting = hex::encode(waiting.id.as_slice());
+    assert!(
+        finished
+            .deferred_messages
+            .iter()
+            .any(|m| m.message_id == waiting)
+    );
+    assert!(
+        next_pass
+            .dropped_messages
+            .iter()
+            .any(|m| m.message_id == waiting)
+    );
+    assert_eq!(finished.accepted_commits.len(), 2);
+    assert_eq!(finished.accepted_commits, next_pass.accepted_commits);
+    assert_eq!(finished.selected_branch_id, next_pass.selected_branch_id);
 }
 
 #[test]
@@ -1084,18 +1249,7 @@ fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_prog
         admitted_message_ids: Some(&admitted),
         ..Default::default()
     };
-    let expected = super::canonicalize_stored_openmls_messages_with_profile_policy(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        reconstruction_state(1),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-        options.clone(),
-    )
-    .unwrap();
-    let advance = |slot: &mut Option<super::CanonicalReplay>, generation| {
+    let run = |slot: &mut Option<super::CanonicalReplay>, generation, mut slice| {
         super::canonicalize_stored_slice(
             &storage,
             &crate::snapshot_guard::Rewinds::default(),
@@ -1107,29 +1261,34 @@ fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_prog
             options.clone(),
             generation,
             slot,
-            &mut super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1),
+            &mut slice,
         )
+        .unwrap()
+    };
+    let expected = run(&mut None, 1, super::ReplaySlice::unlimited());
+    let advance = |slot: &mut _, generation| {
+        let one_probe = super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1);
+        run(slot, generation, one_probe)
     };
     let mut slot = None;
-    assert!(advance(&mut slot, 1).unwrap().is_none());
+    assert!(advance(&mut slot, 1).is_none());
     assert_eq!(slot.as_ref().unwrap().completed_probes(), 1);
     admit_messages(&storage, &group_id, &messages[4..]);
     let ledger_before = storage.list_messages(&group_id, EpochId(0)).unwrap();
-    assert!(advance(&mut slot, 1).unwrap().is_none());
+    assert!(advance(&mut slot, 1).is_none());
     assert_eq!(
         slot.as_ref().unwrap().completed_probes(),
         2,
         "later arrivals must not restart the frozen search"
     );
-    assert!(advance(&mut slot, 2).unwrap().is_none());
+    assert!(advance(&mut slot, 2).is_none());
     assert_eq!(
         slot.as_ref().unwrap().completed_probes(),
         1,
         "new pass must not inherit the old pass's progress"
     );
-    let actual = (0..32)
-        .find_map(|_| advance(&mut slot, 2).unwrap())
-        .expect("frozen search completes");
+    let actual = (0..32).find_map(|_| advance(&mut slot, 2));
+    assert!(actual.is_some(), "frozen search completes");
     assert!(
         actual == expected,
         "later arrivals altered frozen branch selection"
@@ -1200,18 +1359,7 @@ fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
             result
         })
         .expect("eventually completes after restart");
-    let expected = super::canonicalize_stored_openmls_messages_with_profile_policy(
-        &storage,
-        &crate::snapshot_guard::Rewinds::default(),
-        &group_id,
-        state.clone(),
-        vec![],
-        super::CanonicalizationPolicy::default(),
-        100_000,
-        Default::default(),
-    )
-    .unwrap();
-    assert!(actual == expected);
+    assert!(actual == select_at(&storage, &group_id, 2));
     let options = super::StoredCanonicalizationOptions {
         replay_probe_budget_override: Some(2),
         ..Default::default()

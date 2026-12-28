@@ -8,6 +8,7 @@ use std::time::Duration;
 #[cfg(test)]
 thread_local! {
     pub(super) static REPLAY_FINGERPRINT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static REPLAY_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Stands still at zero. An unlimited slice runs on it, having no deadline
@@ -41,7 +42,7 @@ impl<'a> ReplaySlice<'a> {
             started_at: clock.elapsed(),
         }
     }
-    pub(super) fn unlimited() -> Self {
+    pub(crate) fn unlimited() -> Self {
         Self {
             clock: &StoppedClock,
             deadline: None,
@@ -58,6 +59,8 @@ impl<'a> ReplaySlice<'a> {
             return false;
         }
         self.started += 1;
+        #[cfg(test)]
+        REPLAY_PROBES.set(REPLAY_PROBES.get() + 1);
         true
     }
     fn elapsed_ms(&self) -> u64 {
@@ -327,8 +330,7 @@ impl CandidateSearch {
 /// generation, or else equal content when the backend can fingerprint it. The
 /// generation is one counter; the fingerprint reads the live group and every
 /// retained snapshot. New arrivals outside a frozen selection batch do not alter
-/// that batch. Backends without a generation that covers snapshots use the
-/// synchronous evaluator.
+/// that batch.
 #[derive(Eq)]
 struct ReplaySource {
     graph: StoredOpenMlsGraphInputs,
@@ -513,6 +515,9 @@ impl PeelReplay {
     }
 }
 
+/// Select among the branches that a group's stored messages form. `None` means
+/// that `slice` ended first: `slot` then holds the work so far, and the next
+/// call goes on with it unless something it depends on has changed.
 #[expect(
     clippy::too_many_arguments,
     reason = "each input is a distinct piece of canonicalization context plus the resumable slice state"
@@ -530,20 +535,6 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     slot: &mut Option<CanonicalReplay>,
     slice: &mut ReplaySlice<'_>,
 ) -> Result<Option<CanonicalizationResult>, OpenMlsProjectionError> {
-    if storage.past_peel_context_generation().is_none() {
-        *slot = None;
-        return canonicalize_stored_openmls_messages_with_profile_policy(
-            storage,
-            rewinds,
-            group,
-            state,
-            outbound_intents,
-            policy,
-            now_ms,
-            options,
-        )
-        .map(Some);
-    }
     let mut source = ReplaySource::load(
         storage,
         rewinds,
@@ -551,6 +542,13 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
         state.retained_anchor_epoch,
         options.admitted_message_ids,
     )?;
+    // Without a generation no kept work is ever valid again, so finish it now.
+    let mut unlimited = ReplaySlice::unlimited();
+    let slice = if source.generation.is_some() {
+        slice
+    } else {
+        &mut unlimited
+    };
     if let Some(previous) = slot.as_ref() {
         if previous.source.generation != source.generation {
             source.capture_fingerprint(storage, group)?;
