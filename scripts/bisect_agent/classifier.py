@@ -64,6 +64,19 @@ NEXTEST_PASS_RE = re.compile(
 UNITTEST_FAILURE_BLOCK_RE = re.compile(r"^={70}\n(?:ERROR|FAIL): ", re.MULTILINE)
 UNITTEST_FAILED_SUMMARY_RE = re.compile(r"^FAILED \(", re.MULTILINE)
 
+# `scripts/run_static_gates.py` section headers and terminal failure summary.
+# Used to keep failed-gate diagnostics available (even on pre-fix logs where passing
+# gates followed a failed gate) and prevent simulated infra text in passing gates
+# from masking real gate assertion failures.
+STATIC_GATE_HEADER_RE = re.compile(
+    r"^=== (ok|FAILED): just (\S+) \([^)\n]+\) ===\s*$",
+    re.MULTILINE,
+)
+STATIC_GATES_SUMMARY_RE = re.compile(
+    r"^static-gates: \d+/\d+ failed \(([^)\n]+)\)\s*$",
+    re.MULTILINE,
+)
+
 # Hosted job names that require macOS or Windows and cannot be reproduced on Linux mdk-ci-1.
 NON_LINUX_JOB_MARKERS: tuple[str, ...] = (
     "iOS keychain",
@@ -275,12 +288,69 @@ def normalize_log_text(log_text: str) -> str:
     return "\n".join(lines)
 
 
+def _tail_static_gate_block(block: str) -> str:
+    """Keep a failed static-gate block within 80 lines while preserving its header."""
+    lines = block.splitlines()
+    if len(lines) <= 80:
+        return block
+    return "\n".join([lines[0], *lines[-79:]])
+
+
+def _extract_static_gates_failed_blocks(cleaned: str) -> tuple[list[str], str | None]:
+    """Return `(failed_blocks, summary_line)` when `cleaned` ends with a static-gates failure."""
+    raw_tail = "\n".join(cleaned.splitlines()[-80:])
+    if not STATIC_GATES_SUMMARY_RE.search(raw_tail):
+        return [], None
+    summary_matches = list(STATIC_GATES_SUMMARY_RE.finditer(cleaned))
+    if not summary_matches:
+        return [], None
+    summary_match = summary_matches[-1]
+    failed_names = {name.strip() for name in summary_match.group(1).split(",") if name.strip()}
+    headers = list(STATIC_GATE_HEADER_RE.finditer(cleaned, 0, summary_match.start()))
+    if not headers:
+        return [], None
+
+    blocks: list[str] = []
+    for idx, header in enumerate(headers):
+        if header.group(1) != "FAILED" or header.group(2) not in failed_names:
+            continue
+        block_end = headers[idx + 1].start() if idx + 1 < len(headers) else summary_match.start()
+        blocks.append(cleaned[header.start():block_end].rstrip("\n"))
+
+    # If an upstream log truncation cut off the header of an earlier failed gate,
+    # include the leading text before the first `FAILED` header as a failed block.
+    if len(blocks) < len(failed_names) and headers[0].group(1) == "FAILED":
+        leading = cleaned[:headers[0].start()].rstrip("\n")
+        if leading:
+            blocks.insert(0, leading)
+
+    if not blocks:
+        return [], None
+    return blocks, summary_match.group(0).strip()
+
+
+def _block_matches_infra(cleaned: str) -> bool:
+    scan_text = cleaned
+    unittest_failure = UNITTEST_FAILURE_BLOCK_RE.search(cleaned)
+    if unittest_failure and UNITTEST_FAILED_SUMMARY_RE.search(cleaned, unittest_failure.end()):
+        scan_text = cleaned[unittest_failure.start():]
+    return any(pattern.search(scan_text) for pattern in INFRA_PATTERNS)
+
+
 def log_tail(cleaned: str) -> str:
     """Return the last lines of a normalized log, where a job's terminal failure is printed.
 
     Infra patterns are matched only here: earlier output includes passing tests that print
-    infra-like text on purpose (fast-ci's CI-runner tests simulate a full disk).
+    infra-like text on purpose (fast-ci's CI-runner tests simulate a full disk). When
+    `scripts/run_static_gates.py` reports failed gates, extract only those failed gate
+    blocks so passing gate output neither buries failed diagnostics nor leaks simulated
+    infra text into the tail.
     """
+    failed_blocks, summary_line = _extract_static_gates_failed_blocks(cleaned)
+    if failed_blocks and summary_line is not None:
+        parts = [_tail_static_gate_block(block) for block in failed_blocks]
+        parts.append(summary_line)
+        return "\n".join(parts)
     return "\n".join(cleaned.splitlines()[-80:])
 
 
@@ -298,11 +368,10 @@ def is_infra_failure(log_excerpt: str, conclusion: str = "failure") -> bool:
         return False
     if conclusion in {"timed_out", "cancelled", "startup_failure"}:
         return True
-    scan_text = cleaned
-    unittest_failure = UNITTEST_FAILURE_BLOCK_RE.search(cleaned)
-    if unittest_failure and UNITTEST_FAILED_SUMMARY_RE.search(cleaned, unittest_failure.end()):
-        scan_text = cleaned[unittest_failure.start():]
-    return any(pattern.search(scan_text) for pattern in INFRA_PATTERNS)
+    failed_blocks, _ = _extract_static_gates_failed_blocks(cleaned)
+    if failed_blocks:
+        return any(_block_matches_infra(block) for block in failed_blocks)
+    return _block_matches_infra(cleaned)
 
 
 def is_non_linux_job(job_name: str) -> bool:

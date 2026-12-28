@@ -4,8 +4,9 @@
 `just fast-ci` and `just ci` used to invoke ~25 static/contract gates serially,
 even though `.github/workflows/ci.yml` already runs the same checks
 concurrently. Running them across a bounded worker pool preserves deterministic
-argument-order output (including notices from passing gates) and reports every
-failing gate instead of stopping on the first one.
+argument-order output (including notices from passing gates) and emits every
+failing gate after passing gates in argument order so failed-gate diagnostics
+stay at the tail of the log.
 """
 
 from __future__ import annotations
@@ -34,6 +35,18 @@ def _run_recipe(recipe: str, cwd: Path) -> tuple[str, int, float, str]:
     return recipe, proc.returncode, time.monotonic() - t0, proc.stdout
 
 
+def _print_result(recipe: str, rc: int, elapsed: float, output: str) -> None:
+    if rc != 0:
+        print(f"=== FAILED: just {recipe} (exit {rc}, {elapsed:.1f}s) ===", flush=True)
+    else:
+        print(f"=== ok: just {recipe} ({elapsed:.1f}s) ===", flush=True)
+    if output:
+        sys.stdout.write(output)
+        if not output.endswith("\n"):
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run independent just static gates in parallel.")
     parser.add_argument(
@@ -47,22 +60,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     workers = max(1, min(args.jobs, len(args.recipes)))
-    failed: list[tuple[str, int, float]] = []
+    failed: list[tuple[str, int, float, str]] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for recipe, rc, elapsed, output in pool.map(lambda r: _run_recipe(r, args.cwd), args.recipes):
             if rc != 0:
-                failed.append((recipe, rc, elapsed))
-                print(f"=== FAILED: just {recipe} (exit {rc}, {elapsed:.1f}s) ===", flush=True)
-            else:
-                print(f"=== ok: just {recipe} ({elapsed:.1f}s) ===", flush=True)
-            if output:
-                sys.stdout.write(output)
-                if not output.endswith("\n"):
-                    sys.stdout.write("\n")
-                sys.stdout.flush()
+                failed.append((recipe, rc, elapsed, output))
+                continue
+            _print_result(recipe, rc, elapsed, output)
+
+    for recipe, rc, elapsed, output in failed:
+        _print_result(recipe, rc, elapsed, output)
 
     if failed:
-        names = ", ".join(r for r, _, _ in failed)
+        names = ", ".join(r for r, _, _, _ in failed)
         print(f"static-gates: {len(failed)}/{len(args.recipes)} failed ({names})", flush=True)
         return 1
     return 0
