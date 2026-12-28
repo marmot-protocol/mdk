@@ -1831,6 +1831,7 @@ fn group_members_json(members: Vec<AppGroupMemberRecord>) -> Result<Vec<Value>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::RuntimeHost;
 
     #[tokio::test(flavor = "current_thread")]
     async fn invite_acceptance_waits_for_the_invite_on_the_same_runtime() {
@@ -2115,15 +2116,20 @@ mod tests {
         // bounded catch-up, gets StillBehind (without waiting out the full
         // 5-second budget on deferred-peel residence TTLs), and returns
         // GroupCatchingUp.
-        let still_behind = groups_command_with_runtime(
-            &alice_home,
-            &alice_app,
-            &alice,
+        let ctx = CommandContext {
+            account_home: &alice_home,
+            app: &alice_app,
+            runtime: &alice,
+            account_flag: Some(alice_id.clone()),
+            relay: None,
+            host: RuntimeHost::OneShot,
+        };
+        let still_behind = groups_command(
+            &ctx,
             GroupsCommand::Rename {
                 group_id: group_hex.clone(),
                 name: "too-early".to_owned(),
             },
-            Some(alice_id.clone()),
             AcceptedGroupChangeRisks::default(),
         )
         .await;
@@ -2140,15 +2146,12 @@ mod tests {
         // rename` catches up via `catch_up_group` and succeeds on retry without
         // `--accept-stale`.
         gate.hide_sweeps.store(false, Ordering::SeqCst);
-        let renamed = groups_command_with_runtime(
-            &alice_home,
-            &alice_app,
-            &alice,
+        let renamed = groups_command(
+            &ctx,
             GroupsCommand::Rename {
                 group_id: group_hex.clone(),
                 name: "alice-after-catch-up".to_owned(),
             },
-            Some(alice_id.clone()),
             AcceptedGroupChangeRisks::default(),
         )
         .await
