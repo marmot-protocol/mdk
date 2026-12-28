@@ -4573,12 +4573,65 @@ pub(crate) fn chat_list_row_tx(
     Ok(row)
 }
 
+pub(super) const STITCHED_SUCCESSOR_HEADS_BATCH_SQL: &str = "SELECT successor_group_id_hex
+     FROM app_group_reinit_continuity
+     WHERE successor_group_id_hex IN (SELECT value FROM json_each(?1))";
+
 pub(super) fn hydrate_lineage_preview_metadata_tx(
     tx: &Connection,
     rows: &mut [ChatListRow],
 ) -> StorageResult<()> {
-    let _ = hydrate_lineage_row_overlays_tx(tx, rows)?;
-    Ok(())
+    let preview_group_ids: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.last_message.is_some())
+        .map(|row| row.group_id_hex.as_str())
+        .collect();
+    if preview_group_ids.is_empty() {
+        return Ok(());
+    }
+    let stitched_heads = stitched_successor_heads_for_groups_tx(tx, &preview_group_ids)?;
+    if stitched_heads.is_empty() {
+        return Ok(());
+    }
+    hydrate_stitched_preview_metadata_for_rows_tx(tx, rows, &stitched_heads)
+}
+
+fn stitched_successor_heads_for_groups_tx(
+    tx: &Connection,
+    group_ids: &[&str],
+) -> StorageResult<HashSet<String>> {
+    match group_ids {
+        [] => Ok(HashSet::new()),
+        [single] => {
+            let is_stitched: bool = tx
+                .query_row_cached(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM app_group_reinit_continuity
+                         WHERE successor_group_id_hex = ?1
+                     )",
+                    params![single],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            let mut heads = HashSet::with_capacity(usize::from(is_stitched));
+            if is_stitched {
+                heads.insert((*single).to_owned());
+            }
+            Ok(heads)
+        }
+        many => {
+            let ids_json = serde_json::to_string(many).map_err(|_| {
+                StorageError::Serialization("continuity group key encoding failed".into())
+            })?;
+            let mut stmt = tx
+                .prepare_cached(STITCHED_SUCCESSOR_HEADS_BATCH_SQL)
+                .storage()?;
+            stmt.query_map([&ids_json], |row| row.get::<_, String>(0))
+                .storage()?
+                .collect::<Result<HashSet<_>, _>>()
+                .storage()
+        }
+    }
 }
 
 fn hydrate_lineage_row_overlays_tx(
@@ -4587,25 +4640,6 @@ fn hydrate_lineage_row_overlays_tx(
 ) -> StorageResult<HashSet<String>> {
     if rows.is_empty() {
         return Ok(HashSet::new());
-    }
-    let mut reinit_stmt = tx
-        .prepare_cached("SELECT group_id_hex FROM account_groups WHERE reinitialized != 0")
-        .storage()?;
-    let reinitialized_ids: HashSet<String> = reinit_stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .storage()?
-        .collect::<Result<HashSet<_>, _>>()
-        .storage()?;
-    if !reinitialized_ids.is_empty() {
-        for row in rows.iter_mut() {
-            if matches!(
-                row.lifecycle_state,
-                cgka_traits::GroupLifecycleState::Stable
-            ) && reinitialized_ids.contains(&row.group_id_hex)
-            {
-                row.lifecycle_state = cgka_traits::GroupLifecycleState::Reinitialized;
-            }
-        }
     }
     let edges = crate::app::reinit_lineage::all_reinit_continuity_edges_tx(tx)?;
     if edges.is_empty() {
@@ -4617,9 +4651,17 @@ fn hydrate_lineage_row_overlays_tx(
         superseded_predecessors.insert(edge.predecessor_group_id_hex);
         stitched_heads.insert(edge.successor_group_id_hex);
     }
-    if rows.iter().all(|row| row.last_message.is_none()) {
-        return Ok(superseded_predecessors);
+    if rows.iter().any(|row| row.last_message.is_some()) {
+        hydrate_stitched_preview_metadata_for_rows_tx(tx, rows, &stitched_heads)?;
     }
+    Ok(superseded_predecessors)
+}
+
+fn hydrate_stitched_preview_metadata_for_rows_tx(
+    tx: &Connection,
+    rows: &mut [ChatListRow],
+    stitched_heads: &HashSet<String>,
+) -> StorageResult<()> {
     for row in rows {
         if !stitched_heads.contains(&row.group_id_hex) {
             continue;
@@ -4674,7 +4716,7 @@ fn hydrate_lineage_row_overlays_tx(
             }
         }
     }
-    Ok(superseded_predecessors)
+    Ok(())
 }
 
 // Keep positional decoding shared, with explicit source-field selection for bounded pages.
@@ -4713,7 +4755,8 @@ macro_rules! chat_list_columns {
                 AND system_source.recorded_at = row.last_message_timeline_at
             ) ELSE 0 END AS authenticated_group_system,
             row.last_message_deletion_source AS deletion_source,
-            preview_source.retention_seconds, preview_source.retention_expires_at,"
+            preview_source.retention_seconds, preview_source.retention_expires_at,
+            COALESCE(ag.reinitialized, 0) AS group_reinitialized,"
         )
     };
 }
@@ -4833,6 +4876,8 @@ fn chat_list_row_from_row(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Res
     let stored_muted_until_ms = row.get::<_, Option<i64>>(32)?;
     let lifecycle_state = if row.get::<_, i64>(33)? != 0 {
         cgka_traits::GroupLifecycleState::Disbanded
+    } else if row.get::<_, i64>("group_reinitialized")? != 0 {
+        cgka_traits::GroupLifecycleState::Reinitialized
     } else {
         cgka_traits::GroupLifecycleState::Stable
     };

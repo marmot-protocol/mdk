@@ -1377,3 +1377,281 @@ fn window_read_batches_row_metadata_and_matches_per_row_presentations() {
         assert_eq!(presented.avatar_asset, single, "avatar mismatch for {id}");
     }
 }
+
+#[test]
+fn page_query_work_stays_bounded_with_unrelated_reinitialized_groups_and_continuity_edges() {
+    use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measure};
+    let _serial = QUERY_MEASUREMENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut page_steps = Vec::new();
+    let mut single_row_steps = Vec::new();
+    for count in [20usize, 2000] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TEMP TABLE numbers(x INTEGER PRIMARY KEY);
+                 WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < {count})
+                 INSERT INTO numbers SELECT x FROM n;
+                 INSERT INTO account_groups(group_id_hex, endpoint, updated_at, reinitialized)
+                     SELECT printf('aa%030x', x), '', 0, 1 FROM numbers;
+                 INSERT INTO account_groups(group_id_hex, endpoint, updated_at, reinitialized)
+                     SELECT printf('bb%030x', x), '', 0, 0 FROM numbers;
+                 INSERT INTO app_group_reinit_continuity(
+                     predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at
+                 )
+                     SELECT printf('aa%030x', x), printf('bb%030x', x), 5, 32, x FROM numbers;
+                 INSERT INTO chat_list_rows(
+                     group_id_hex, updated_at, activity_sort_at,
+                     last_message_id_hex, last_message_sender, last_message_preview,
+                     last_message_kind, last_message_tags_json, last_message_timeline_at
+                 )
+                     SELECT printf('bb%030x', x), 0, x,
+                            printf('m%031x', x), 'sender', 'hi', 9, '[]', x FROM numbers;
+                 DROP TABLE numbers;"
+            ))
+            .unwrap();
+
+            // 10 hot active chats at the top of the window (highest activity_sort_at),
+            // including one stitched successor whose last_message lives on its predecessor hop.
+            let top_base = 1_000_000_i64;
+            for idx in 1..=9_i64 {
+                let id = format!("cc{idx:030x}");
+                let mid = format!("msg{idx:029x}");
+                conn.execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES (?1, '', 0)",
+                    [&id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO chat_list_rows(
+                         group_id_hex, updated_at, activity_sort_at,
+                         last_message_id_hex, last_message_sender, last_message_preview,
+                         last_message_kind, last_message_tags_json, last_message_timeline_at
+                     ) VALUES (?1, 0, ?2, ?3, 'sender', 'hello', 9, '[]', ?2)",
+                    params![&id, top_base + idx, &mid],
+                )
+                .unwrap();
+            }
+
+            let pred = format!("dd{:030x}", 1);
+            let succ = format!("ee{:030x}", 1);
+            let stitched_mid = format!("stitched{:024x}", 1);
+            let sys_plaintext =
+                serde_json::to_string(&cgka_traits::app_event::GroupSystemEvent::new(
+                    cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_ADDED,
+                    "a added b",
+                    None,
+                ))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at, reinitialized)
+                 VALUES (?1, '', 0, 1)",
+                [&pred],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at, reinitialized)
+                 VALUES (?1, '', 0, 0)",
+                [&succ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_group_reinit_continuity(
+                     predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at
+                 ) VALUES (?1, ?2, 3, 32, 99)",
+                params![&pred, &succ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_events(
+                     group_id_hex, message_id_hex, source_message_id_hex, direction, sender,
+                     plaintext, kind, tags_json, recorded_at, received_at,
+                     retention_seconds, retention_expires_at, origin_commit_id
+                 ) VALUES (?1, ?2, NULL, 'system', 'system', ?3, 1210, '[]', ?4, ?4, 3600, ?5, 'commit1')",
+                params![&pred, &stitched_mid, sys_plaintext, top_base + 20, top_base + 3620],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_list_rows(
+                     group_id_hex, updated_at, activity_sort_at,
+                     last_message_id_hex, last_message_sender, last_message_preview,
+                     last_message_kind, last_message_tags_json, last_message_timeline_at
+                 ) VALUES (?1, 0, ?2, ?3, 'system', ?4, 1210, '[]', ?2)",
+                params![&succ, top_base + 20, &stitched_mid, sys_plaintext],
+            )
+            .unwrap();
+
+            // Un-stitched dismissed reinitialized group in Left (must decode as Reinitialized),
+            // and a disbanded+reinitialized group in Left (Disbanded takes precedence).
+            let lonely_reinit = format!("ff{:030x}", 1);
+            let disbanded_reinit = format!("ff{:030x}", 2);
+            for (id, act) in [
+                (&lonely_reinit, top_base + 30),
+                (&disbanded_reinit, top_base + 29),
+            ] {
+                conn.execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, updated_at, reinitialized, reinit_dismissed)
+                     VALUES (?1, '', 0, 1, 1)",
+                    [id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO chat_list_rows(group_id_hex, updated_at, activity_sort_at)
+                     VALUES (?1, 0, ?2)",
+                    params![id, act],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO cgka_disband_tombstones(group_id, record) VALUES (?1, x'00')",
+                [hex::decode(&disbanded_reinit).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let (chats_page, steps) = measure(&store, || {
+            read(
+                &app,
+                query(
+                    ChatListView::Chats,
+                    10,
+                    ChatListPageDirection::Forward,
+                    None,
+                ),
+            )
+            .unwrap()
+        });
+        assert_eq!(chats_page.rows.len(), 10);
+        let stitched_row = &chats_page.rows[0];
+        assert_eq!(stitched_row.group_id_hex, format!("ee{:030x}", 1));
+        assert_eq!(
+            stitched_row.lifecycle_state,
+            cgka_traits::GroupLifecycleState::Stable
+        );
+        let preview = stitched_row.last_message.as_ref().expect("preview");
+        assert_eq!(preview.retention_seconds, Some(3600));
+        assert_eq!(preview.retention_expires_at, Some(1_003_620));
+        assert_eq!(
+            preview
+                .group_system
+                .as_ref()
+                .map(|system| system.provenance),
+            Some(crate::GroupSystemEventProvenance::AuthenticatedGroupState),
+            "stitched predecessor authenticated group_system must hydrate"
+        );
+        page_steps.push(steps);
+
+        // Verify the bounded continuity lookup uses the unique successor index, never a table scan.
+        let plan = query_plan(
+            &store.lock().unwrap(),
+            &format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::app::chat_list::STITCHED_SUCCESSOR_HEADS_BATCH_SQL
+            ),
+            [r#"["01"]"#],
+        );
+        assert!(
+            plan.contains("USING COVERING INDEX")
+                && !plan.contains("SCAN app_group_reinit_continuity"),
+            "expected covering index seek on app_group_reinit_continuity(successor_group_id_hex), got: {plan}"
+        );
+
+        let left_page = read(
+            &app,
+            query(ChatListView::Left, 2, ChatListPageDirection::Forward, None),
+        )
+        .unwrap();
+        assert_eq!(left_page.rows[0].group_id_hex, format!("ff{:030x}", 1));
+        assert_eq!(
+            left_page.rows[0].lifecycle_state,
+            cgka_traits::GroupLifecycleState::Reinitialized
+        );
+        assert_eq!(left_page.rows[1].group_id_hex, format!("ff{:030x}", 2));
+        assert_eq!(
+            left_page.rows[1].lifecycle_state,
+            cgka_traits::GroupLifecycleState::Disbanded
+        );
+
+        let succ = format!("ee{:030x}", 1);
+        let (single_row, single_steps) = measure(&store, || {
+            let conn = store.lock().unwrap();
+            crate::app::chat_list::chat_list_row_tx(&conn, &succ)
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(
+            single_row.last_message.as_ref().unwrap().retention_seconds,
+            Some(3600)
+        );
+        assert!(
+            single_row
+                .last_message
+                .as_ref()
+                .unwrap()
+                .group_system
+                .is_some()
+        );
+        single_row_steps.push(single_steps);
+
+        if count == 20 {
+            let conn = store.lock().unwrap();
+            let all_rows = crate::app::chat_list::chat_list_rows_tx(
+                &conn,
+                crate::ChatListQuery {
+                    include_archived: true,
+                },
+            )
+            .unwrap();
+            let pred = format!("dd{:030x}", 1);
+            assert!(
+                all_rows.iter().all(|row| row.group_id_hex != pred),
+                "full chat list must still omit superseded predecessors"
+            );
+            let full_reinit = all_rows
+                .iter()
+                .find(|row| row.group_id_hex == format!("ff{:030x}", 1))
+                .expect("unstitched reinitialized row");
+            assert_eq!(
+                full_reinit.lifecycle_state,
+                cgka_traits::GroupLifecycleState::Reinitialized
+            );
+            let full_disbanded = all_rows
+                .iter()
+                .find(|row| row.group_id_hex == format!("ff{:030x}", 2))
+                .expect("disbanded reinitialized row");
+            assert_eq!(
+                full_disbanded.lifecycle_state,
+                cgka_traits::GroupLifecycleState::Disbanded
+            );
+            let full_stitched = all_rows
+                .iter()
+                .find(|row| row.group_id_hex == succ)
+                .expect("stitched successor row");
+            assert_eq!(
+                full_stitched
+                    .last_message
+                    .as_ref()
+                    .unwrap()
+                    .retention_seconds,
+                Some(3600)
+            );
+        }
+    }
+
+    assert!(
+        page_steps[1].abs_diff(page_steps[0]) < 400,
+        "10-row page work must not scale with unrelated reinitialized groups/continuity edges: 20 -> {}, 2000 -> {}",
+        page_steps[0],
+        page_steps[1]
+    );
+    assert!(
+        single_row_steps[1].abs_diff(single_row_steps[0]) < 200,
+        "single-row lookup work must not scale with unrelated reinitialized groups/continuity edges: 20 -> {}, 2000 -> {}",
+        single_row_steps[0],
+        single_row_steps[1]
+    );
+}
