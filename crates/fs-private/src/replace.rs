@@ -300,9 +300,22 @@ mod tests {
         let target = dir.path().join("record.json");
         crate::write_private(&target, b"old").unwrap();
 
+        let expected_prefix = unique_staging_prefix(OsStr::new("record.json"), std::process::id());
+        assert_eq!(
+            expected_prefix,
+            OsString::from(format!(".record.json.tmp.{}.", std::process::id()))
+        );
+
         let mut staged = StagedFile::create_unique(&target).unwrap();
         let temp_path = staged.path().to_path_buf();
         assert!(temp_path.exists());
+        assert!(
+            temp_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&expected_prefix.to_string_lossy().into_owned())
+        );
         staged.write_all(b"new-bytes").unwrap();
         staged
             .sync()
@@ -320,6 +333,75 @@ mod tests {
             let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, crate::PRIVATE_FILE_MODE);
         }
+    }
+
+    #[test]
+    fn staged_create_unique_retries_already_exists_and_propagates_other_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("record.json");
+        let prefix = unique_staging_prefix(OsStr::new("record.json"), std::process::id());
+        let start = UNIQUE_STAGING_COUNTER.load(Ordering::Relaxed);
+        // Occupy a small window ahead of the process-global counter so
+        // create_unique hits AlreadyExists even if another test runs in parallel.
+        let mut occupied = Vec::new();
+        for offset in 0..4 {
+            let mut name = prefix.clone();
+            name.push((start + offset).to_string());
+            let path = dir.path().join(name);
+            crate::write_private(&path, b"occupied").unwrap();
+            occupied.push(path);
+        }
+
+        let staged = StagedFile::create_unique(&target).unwrap();
+        assert!(!occupied.iter().any(|path| path == staged.path()));
+        for path in &occupied {
+            assert_eq!(fs::read(path).unwrap(), b"occupied");
+        }
+
+        let missing_parent = dir.path().join("missing-dir").join("record.json");
+        let err = StagedFile::create_unique(&missing_parent).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_mode_tightens_widened_staging_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("wide.tmp");
+        let staged = StagedFile::create_new(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&tmp).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        staged.ensure_private_mode().unwrap();
+        assert_eq!(
+            fs::metadata(&tmp).unwrap().permissions().mode() & 0o777,
+            crate::PRIVATE_FILE_MODE
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_dir_and_renamed_sync_dir_propagate_missing_directory_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone").join("state.json");
+        let err = sync_parent_dir(&missing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let sub = dir.path().join("sub");
+        crate::create_dir_all_private(&sub).unwrap();
+        let src = sub.join("a");
+        let dst = sub.join("b");
+        crate::write_private(&src, b"payload").unwrap();
+        let renamed = rename_existing(&src, &dst).unwrap();
+        fs::remove_file(&dst).unwrap();
+        fs::remove_dir(&sub).unwrap();
+        let err = renamed.sync_dir().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

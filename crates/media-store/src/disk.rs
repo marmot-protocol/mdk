@@ -136,4 +136,25 @@ mod tests {
         assert_eq!(DiskPolicy::download_need(50, 50), 50);
         assert_eq!(DiskPolicy::download_need(50, 1 << 40), 50);
     }
+
+    #[test]
+    fn send_handoff_and_cache_needs_match_their_contracts() {
+        for body in [0, 1, 42, 3 * 65_536 + 1] {
+            assert_eq!(DiskPolicy::send_need(body), body);
+            assert_eq!(DiskPolicy::handoff_need(body), body);
+            assert_eq!(
+                DiskPolicy::cache_need(body),
+                crate::format::file_bytes(body)
+            );
+        }
+    }
+
+    #[test]
+    fn free_space_queries_the_underlying_volume_and_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let available = free_space(dir.path()).unwrap();
+        assert!(available > 1);
+        let err = free_space(&dir.path().join("does-not-exist")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 }

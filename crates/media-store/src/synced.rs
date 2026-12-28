@@ -227,4 +227,14 @@ mod tests {
         assert!(rendered.contains("received: 5"));
         assert!(!rendered.contains("efef"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_file_propagates_fsync_errors() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let file = File::from(OwnedFd::from(socket));
+        assert!(sync_file(&file).is_err());
+    }
 }
