@@ -192,7 +192,7 @@ impl AccountReplayCoverage {
             .checked_add(1)
             .expect("fence ticket exhausted");
         self.fence_ticket = ticket;
-        self.changes.tx.send_replace(self.wire_generation);
+        self.changes.send(self.wire_generation);
         ReplayFenceTicket(ticket)
     }
 
@@ -1019,6 +1019,71 @@ mod tests {
         coverage.admit_fence_armings(&[(id.clone(), RelayIndex(1), serial, count)]);
         assert_ne!(coverage.fence_ticket, before);
         assert!(changes.has_changed().unwrap(), "the owner is told");
+    }
+
+    const OWNER: (bool, bool) = (true, false);
+    const BOTH: (bool, bool) = (true, true);
+
+    /// Reads whether the owner and a drain were told of a change since the
+    /// last read.
+    fn told(coverage: &AccountReplayCoverage) -> impl FnMut() -> (bool, bool) + use<> {
+        let mut owner = coverage.changes.tx.subscribe();
+        let mut drain = coverage.changes.input.subscribe();
+        move || {
+            let told = (owner.has_changed().unwrap(), drain.has_changed().unwrap());
+            owner.mark_unchanged();
+            drain.mark_unchanged();
+            told
+        }
+    }
+
+    /// A live message that waits for a relay still replaying is told to the
+    /// owner and not to a drain, with no fence involved (mdk#4967).
+    #[tokio::test]
+    async fn a_drain_does_not_hear_of_a_message_waiting_for_a_relay() {
+        let (mut coverage, id, _) = fenced_coverage(false);
+        let (tx, _rx) = mpsc::channel(8);
+        let mut told = told(&coverage);
+
+        coverage.record_eose(&id, RelayIndex(1));
+        assert_eq!(told(), BOTH, "the end of a reply");
+        stage_live(&mut coverage, delivery(0, 500, 9, &id, 1), &tx);
+        assert_eq!(told(), OWNER, "relay 2 is still replaying");
+        coverage.record_eose(&id, RelayIndex(2));
+        assert_eq!(told(), BOTH, "the last reply ended");
+        assert_eq!(released(&mut coverage), vec![(0, 500)]);
+        told();
+        stage_live(&mut coverage, delivery(0, 501, 10, &id, 1), &tx);
+        assert_eq!(told(), BOTH, "nothing holds it");
+    }
+
+    /// A live message a fence holds is told to the owner and not to a drain.
+    /// So is a live copy of held history. What frees them, new history and a
+    /// message nothing holds are told to both (mdk#4967).
+    #[tokio::test]
+    async fn a_drain_hears_only_of_input_it_can_act_on() {
+        let (mut coverage, id, _) = fenced_coverage(true);
+        let (tx, _rx) = mpsc::channel(8);
+        let mut told = told(&coverage);
+
+        coverage.stage_history(RelayIndex(1), delivery(0, 150, 1, &id, 1), &tx);
+        assert_eq!(told(), BOTH, "new history");
+        coverage.record_eose(&id, RelayIndex(1));
+        assert_eq!(told(), BOTH, "the end of a reply");
+        stage_live(&mut coverage, delivery(0, 500, 9, &id, 1), &tx);
+        assert_eq!(told(), OWNER, "relay 1's fence holds it");
+        coverage.record_eose(&id, RelayIndex(2));
+        assert_eq!(told(), BOTH, "the last reply ended");
+        stage_live(&mut coverage, delivery(0, 150, 1, &id, 1), &tx);
+        assert_eq!(told(), OWNER, "a live copy of held history");
+        stage_live(&mut coverage, delivery(0, 501, 10, &id, 1), &tx);
+        assert_eq!(told(), OWNER, "a fence holds it");
+        coverage.apply_fence_plan(&plan(&coverage, &[]));
+        assert_eq!(told(), BOTH, "the owner let them go");
+        assert_eq!(released(&mut coverage), vec![(0, 150), (0, 500), (0, 501)]);
+        told();
+        stage_live(&mut coverage, delivery(0, 502, 11, &id, 1), &tx);
+        assert_eq!(told(), BOTH, "nothing holds it");
     }
 
     /// A counted reply leaves `[since, oldest seen]` unproven, so it holds

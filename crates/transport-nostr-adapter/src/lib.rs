@@ -657,6 +657,8 @@ pub struct AccountSubscriptionInput {
     /// Every issued endpoint's current reply ended and passed native placement.
     pub complete: bool,
     /// Every endpoint answered or was refused; waiting brings no more input.
+    /// For a whole account, a reply that lost part of its history counts too:
+    /// the recovery runner owes that window. For one group it does not.
     pub settled: bool,
     /// At least one current reply ended and passed native placement.
     pub any: bool,
@@ -1762,6 +1764,22 @@ impl NostrTransportAdapter {
             .account_replay_coverage
             .get(account_id)
             .map(|coverage| coverage.changes.tx.subscribe())
+    }
+
+    /// [`Self::replay_changes`] without the live messages that only wait, for
+    /// a fence or for a relay still replaying: a drain can admit none of them,
+    /// and whatever lets one go is a change of its own (mdk#4967).
+    #[doc(hidden)]
+    pub async fn replay_input_changes(
+        &self,
+        account_id: &MemberId,
+    ) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.state
+            .read()
+            .await
+            .account_replay_coverage
+            .get(account_id)
+            .map(|coverage| coverage.changes.input.subscribe())
     }
 
     /// Release the adapter's admission pin only after the delivery router has
@@ -3501,7 +3519,10 @@ impl Drop for AccountReplayCoverage {
 }
 
 struct ReplayChanges {
+    /// Every change, for the account's owner.
     tx: tokio::sync::watch::Sender<u64>,
+    /// Every change but a live message that only waits, for its drains.
+    input: tokio::sync::watch::Sender<u64>,
     clock: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -3509,8 +3530,16 @@ impl Default for ReplayChanges {
     fn default() -> Self {
         Self {
             tx: tokio::sync::watch::channel(0).0,
+            input: tokio::sync::watch::channel(0).0,
             clock: Arc::default(),
         }
+    }
+}
+
+impl ReplayChanges {
+    fn send(&self, generation: u64) {
+        self.input.send_replace(generation);
+        self.tx.send_replace(generation);
     }
 }
 
@@ -4018,8 +4047,19 @@ impl AccountReplayCoverage {
     }
 
     fn wake_replay(&self) {
-        self.changes.tx.send_replace(self.wire_generation);
+        self.changes.send(self.wire_generation);
         self.wake.notify_waiters();
+    }
+
+    /// Tell the owner of staged input. A drain hears of it too, unless it only
+    /// `waits` in its group.
+    fn wake_staged(&self, waits: bool) {
+        if waits {
+            self.changes.tx.send_replace(self.wire_generation);
+            self.wake.notify_waiters();
+        } else {
+            self.wake_replay();
+        }
     }
 
     fn refresh_boundaries(&mut self) {
@@ -4490,6 +4530,7 @@ impl AccountReplayCoverage {
             .expect("validated group route");
         let owner = self.delivery_owner(group, Some(request), Some(relay), route);
         let historical = self.copy_is_historical(request, relay);
+        let waits = !historical && (group.holds_id(&id) || !self.group_ready(group));
         if historical {
             let Some(owner) = owner.as_ref() else { return };
             let stream = &group.streams[owner];
@@ -4525,7 +4566,7 @@ impl AccountReplayCoverage {
         if claimed && !native {
             group.events.get_mut(&id).expect("buffered body").owners += 1;
         }
-        self.wake_replay();
+        self.wake_staged(waits);
     }
 
     fn stage_delivery(
@@ -4593,6 +4634,8 @@ impl AccountReplayCoverage {
             _ => return Ok(()),
         };
         let historical = input == ReplayInput::History;
+        // What frees a live message from either wait sends a wake of its own.
+        let waits = !historical && (fenced || !self.group_ready(group));
         let owner = self.delivery_owner(
             group,
             delivery.source.subscription_id.as_deref(),
@@ -4676,7 +4719,7 @@ impl AccountReplayCoverage {
                 self.fence_held_generation = self.fence_held_generation.wrapping_add(1);
             }
         }
-        self.wake_replay();
+        self.wake_staged(waits);
         Ok(())
     }
 
@@ -5029,9 +5072,26 @@ impl AccountReplayCoverage {
 
     fn input_snapshot(&self) -> AccountSubscriptionInput {
         let progress = self.snapshot_with(RelayReplay::input_ended);
+        // An incomplete reply stays so until its relay reconnects, and only the
+        // recovery runner fetches its window again: a drain that waited for it
+        // would wait in full every time (mdk#4967).
+        let incomplete = if self.outbox.is_empty() && self.inbox_placements == 0 {
+            self.subscriptions
+                .values()
+                .flat_map(HashMap::values)
+                .filter(|replay| **replay == RelayReplay::Incomplete)
+                .count()
+        } else {
+            0
+        };
         AccountSubscriptionInput {
             complete: progress.complete(),
-            settled: progress.settled(),
+            settled: AccountSubscriptionEose {
+                relay_subscription_attempts_refused: progress.relay_subscription_attempts_refused
+                    + incomplete,
+                ..progress
+            }
+            .settled(),
             any: progress.any(),
         }
     }
@@ -8888,6 +8948,72 @@ mod batch_tests {
                 assert_eq!(coverage.subscriptions[id][&relay], expected, "{reason}");
             }
         }
+    }
+
+    /// Losing input leaves a reply incomplete for the rest of its connection.
+    /// It proves no history, but a drain has nothing to wait for: the recovery
+    /// runner owes the window (mdk#4967).
+    #[tokio::test]
+    async fn an_incomplete_reply_settles_input_without_completing_it() {
+        for eose_before_loss in [false, true] {
+            let reader = Reader::new(0xA5, 0x14, 0x36);
+            reader.activate(100).await;
+            assert!(reader.boundary([1, 1], 100).await);
+            let ids = reader.ids().await;
+            if eose_before_loss {
+                reader.eose(&ids).await;
+            }
+            let input = async || {
+                reader
+                    .adapter
+                    .account_subscription_input(&reader.account)
+                    .await
+            };
+            assert_eq!(input().await.settled, eose_before_loss);
+            assert!(
+                reader
+                    .adapter
+                    .observe_replay_boundary(
+                        Some(&reader.account),
+                        &reader.relay,
+                        [1, 2],
+                        ReplayRestart::ReceiverLoss,
+                        Some(100),
+                    )
+                    .await
+            );
+            reader
+                .assert_replay(&ids, RelayReplay::Incomplete, "the reader lost input")
+                .await;
+            let lost = input().await;
+            assert!(lost.settled && !lost.complete && !lost.any);
+            assert!(!reader.progress().await.settled(), "no answer is claimed");
+
+            assert!(reader.boundary([1, 3], 101).await);
+            assert!(!input().await.settled, "a new connection answers again");
+            reader.eose(&ids).await;
+            assert!(input().await.complete);
+        }
+    }
+
+    /// A relay whose EOSE comes after its waiting limit had its history
+    /// dropped: that reply too ends the wait and stays incomplete (mdk#4967).
+    #[tokio::test(start_paused = true)]
+    async fn an_eose_past_the_waiting_limit_settles_input() {
+        let (mut coverage, id, _) = replay_coverage(1);
+        coverage.record_eose(&id, RelayIndex(1));
+        coverage.record_stored_event(&id, RelayIndex(2), 150);
+        tokio::time::advance(REPLAY_WAIT_LIMIT).await;
+        coverage.expire_replay(tokio::time::Instant::now());
+        assert!(!coverage.input_snapshot().settled, "the reply still runs");
+        coverage.record_eose(&id, RelayIndex(2));
+        assert_eq!(
+            coverage.subscriptions[&id][&RelayIndex(2)],
+            RelayReplay::Incomplete
+        );
+        let input = coverage.input_snapshot();
+        assert!(input.settled && !input.complete);
+        assert!(!coverage.snapshot().complete());
     }
 
     /// Re-activating an account after `deactivate_account` creates a fresh

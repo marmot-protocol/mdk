@@ -891,7 +891,7 @@ impl AccountReplayCoverage {
 
     pub(super) fn publish_native_progress(&self) {
         if self.ingress.changed.swap(false, Ordering::AcqRel) {
-            self.changes.tx.send_replace(self.wire_generation);
+            self.changes.send(self.wire_generation);
         }
     }
 }

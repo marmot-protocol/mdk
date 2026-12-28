@@ -173,7 +173,9 @@ Transport receivers use each relay's ordered SDK notifications, including connec
 boundaries. Every queued payload carries reader/connection epochs. A warm reconnect resets admission before
 the SDK restores the same REQ IDs; old queued EOSE cannot satisfy the new generation. Authentication alone
 does not change the connection epoch. Receiver loss abandons the source's open streams without adapter IO: they
-stay incomplete, and the recovery runner owes the window. Only transport-owned REQ payloads enter
+stay incomplete, and the recovery runner owes the window. An incomplete reply counts as settled in
+the account's `AccountSubscriptionInput`, so a drain stops waiting for it, but never as complete. A single group's
+input does not count it. Only transport-owned REQ payloads enter
 this frontier; finite-request replies stay with their request-local collectors. Direct SDK subscribers and the
 directory client keep their independent Client streams.
 

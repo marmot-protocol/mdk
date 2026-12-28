@@ -5408,7 +5408,9 @@ async fn run_account_worker_catch_up_slice(
             if slice.completion == DrainCompletion::Yielded {
                 context.publish.account_changes(client);
                 active.activated = true;
-                active.first_wait = active.first_wait && !slice.had_activity;
+                // The slice took a delivery or spent its budget, so the next one
+                // waits only for the relay to go quiet (mdk#4967).
+                active.first_wait = false;
                 pending.append(&mut deferred);
                 return CatchUpSliceOutcome {
                     active: Some(active),

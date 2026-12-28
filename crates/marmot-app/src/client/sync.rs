@@ -101,7 +101,8 @@ pub(super) const TRANSPORT_RECONCILIATION_QUANTUM: Duration = Duration::from_sec
 const DRAIN_READ_STATE_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Maximum elapsed duration of one bounded ordinary sync-drain slice once work
-/// has begun (mdk#2356). Matches the account worker's `BACKGROUND_UNIT_BUDGET`
+/// has begun (mdk#2356), or while replay keeps waking it with nothing to admit
+/// (mdk#4967). Matches the account worker's `BACKGROUND_UNIT_BUDGET`
 /// so continuous deliveries cannot monopolize the serialized worker.
 pub(crate) const ORDINARY_DRAIN_MAX_ELAPSED: Duration = Duration::from_millis(500);
 
@@ -150,7 +151,6 @@ pub(crate) enum DrainCompletion {
 pub(crate) struct DrainSliceOutput {
     pub(crate) summary: SyncSummary,
     pub(crate) completion: DrainCompletion,
-    pub(crate) had_activity: bool,
 }
 
 /// Cooperative early-yield signal for a bounded ordinary sync-drain slice.
@@ -3797,6 +3797,8 @@ impl AppClient {
         let slice_started = tokio::time::Instant::now();
         let slice_deadline = quantum.map(|q| slice_started + q.max_elapsed);
         let mut slice_items: u64 = 0;
+        // Replay moved while this slice waited.
+        let mut replay_woke = false;
         let checkpointed_before_secs = self.checkpointed_transport_timestamp;
         let mut routes_dirty = false;
         let should_yield = |slice_items| {
@@ -3809,7 +3811,7 @@ impl AppClient {
             if should_yield(slice_items) {
                 break Ok(DrainCompletion::Yielded);
             }
-            let mut native_changes = self.adapter.replay_changes().await;
+            let mut native_changes = self.adapter.replay_input_changes().await;
             let remaining_items = quantum
                 .map(|q| {
                     usize::try_from(q.max_items.saturating_sub(slice_items)).unwrap_or(usize::MAX)
@@ -3907,13 +3909,16 @@ impl AppClient {
             }
             let waited = tokio::select! {
                 biased;
+                // A slice that did work ends at its budget, and so does one
+                // that replay keeps waking with nothing to admit. That ends
+                // the slice, not the drain (mdk#4967).
                 () = async {
                     if let Some(deadline) = slice_deadline {
                         tokio::time::sleep_until(deadline).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                }, if slice_deadline.is_some() && slice_items > 0 => {
+                }, if slice_deadline.is_some() && (slice_items > 0 || replay_woke) => {
                     WaitOutcome::Yielded
                 }
                 () = async {
@@ -3957,8 +3962,11 @@ impl AppClient {
                     }
                     break Ok(DrainCompletion::Overflow);
                 }
+                WaitOutcome::NativeWake => {
+                    replay_woke = true;
+                    continue;
+                }
                 // A quiet relay is a finished drain.
-                WaitOutcome::NativeWake => continue,
                 WaitOutcome::Yielded => break Ok(DrainCompletion::Yielded),
                 WaitOutcome::Received(Ok(None)) | WaitOutcome::Quiet => {
                     break Ok(DrainCompletion::Quiet);
@@ -4137,7 +4145,6 @@ impl AppClient {
         Ok(DrainSliceOutput {
             summary: self.take_native_sync_prefix(summary),
             completion,
-            had_activity: slice_items > 0,
         })
     }
 
@@ -9690,6 +9697,263 @@ mod tests {
         client.sync_sdk_relay(None).await.unwrap();
         assert!(started.elapsed() >= super::EOSE_QUIET_WAIT);
         assert!(started.elapsed() <= super::EOSE_QUIET_WAIT + Duration::from_millis(1));
+    }
+
+    /// Run `drain` while `input` keeps arriving, and return its slice and how
+    /// long it took. Each `input` is 40 ms after the last, well inside every
+    /// quiet wait, for three seconds of paused time.
+    async fn drain_amid<F: Future<Output = ()>>(
+        drain: impl Future<Output = super::DrainSliceOutput>,
+        mut input: impl FnMut() -> F,
+    ) -> (super::DrainSliceOutput, Duration) {
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let arrivals = async {
+            for _ in 0..75 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                input().await;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            drained = drain => (drained, started.elapsed()),
+            () = arrivals => unreachable!("arrivals never end"),
+        }
+    }
+
+    const ANSWERING: &str = "wss://relay.example";
+    const SILENT: &str = "wss://silent.example";
+
+    /// An account connected to a relay that answers and one that leaves every
+    /// REQ unanswered.
+    async fn client_with_a_silent_relay() -> (
+        tempfile::TempDir,
+        MarmotApp,
+        Arc<ScriptedPushRelayClient>,
+        crate::AppClient,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        relay.hold_replies(Some(|_, endpoint| endpoint.as_str() == SILENT));
+        let app =
+            MarmotApp::with_relay(dir.path(), ANSWERING).with_test_relay_client(relay.clone());
+        relay.connect_relays(&[ANSWERING, SILENT]).await;
+        let client = client_on_app_relay_plane(&app, "alice").await;
+        (dir, app, relay, client)
+    }
+
+    /// The route of the newest group REQ on the answering relay, and a sender
+    /// of live messages on it, each handled before it resolves.
+    fn live_group_messages(
+        relay: &Arc<ScriptedPushRelayClient>,
+    ) -> (
+        [u8; 32],
+        impl FnMut() -> futures::future::BoxFuture<'static, ()> + use<>,
+    ) {
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+
+        let (request, route) = relay
+            .accepted_subscriptions()
+            .iter()
+            .rev()
+            .find_map(|subscription| match subscription {
+                transport_nostr_adapter::NostrSubscription::GroupBatch { routes, .. }
+                    if subscription
+                        .endpoints()
+                        .iter()
+                        .any(|endpoint| endpoint.as_str() == ANSWERING) =>
+                {
+                    Some((
+                        subscription.subscription_id(),
+                        routes[0].transport_group_id.clone(),
+                    ))
+                }
+                _ => None,
+            })
+            .expect("the group is subscribed");
+        let route = <[u8; 32]>::try_from(route.as_slice()).unwrap();
+        let relay = relay.clone();
+        let keys = Keys::generate();
+        let mut sent = 0;
+        let live = move || {
+            sent += 1;
+            let event = transport_nostr_peeler::NostrTransportEvent::from_nostr_event(
+                &EventBuilder::new(Kind::Custom(445), format!("{sent:064}"))
+                    .tag(Tag::parse(["h", &hex::encode(route)]).unwrap())
+                    .finalize(&keys)
+                    .unwrap(),
+            )
+            .unwrap();
+            let relay = relay.clone();
+            let request = request.clone();
+            Box::pin(async move {
+                relay.deliver_relay_event(
+                    &cgka_traits::TransportEndpoint(ANSWERING.to_owned()),
+                    &request,
+                    &event,
+                );
+                relay.replies_handled().await;
+            }) as futures::future::BoxFuture<'static, ()>
+        };
+        (route, live)
+    }
+
+    /// Hold every live message of `route`, as the recovery runner does while
+    /// it owes the group older history.
+    async fn fence_live_messages(client: &crate::AppClient, route: [u8; 32]) {
+        let ticket = client.adapter.replay_admission().await.fence_ticket();
+        client
+            .adapter
+            .fence_replay(&transport_nostr_adapter::ReplayFencePlan {
+                ticket,
+                fences: vec![transport_nostr_adapter::ReplayFence {
+                    route,
+                    release_before: 0,
+                }],
+            })
+            .await;
+    }
+
+    /// Live messages a fence holds cannot be admitted until the recovery
+    /// runner answers it, so they do not keep a drain open (mdk#4967).
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn live_messages_held_by_a_fence_do_not_extend_a_drain() {
+        let (_dir, _app, relay, mut client) = client_with_a_silent_relay().await;
+        client.create_group("fenced", &[]).await.unwrap();
+        client.sync().await.unwrap();
+        relay.replies_handled().await;
+        let (route, mut live) = live_group_messages(&relay);
+        fence_live_messages(&client, route).await;
+        live().await;
+        let observed = client.adapter.replay_admission().await;
+        assert_eq!(observed.held_frame_routes().next(), Some(&route));
+        assert!(!observed.pending, "nothing but the fence holds it");
+        drop(observed);
+        assert!(client.adapter.account_subscription_input().await.settled);
+
+        let (drained, took) = drain_amid(
+            async {
+                client
+                    .sync_sdk_relay_bounded(None, super::OrdinaryDrainQuantum::default(), None)
+                    .await
+                    .unwrap()
+            },
+            &mut live,
+        )
+        .await;
+        assert_eq!(drained.completion, super::DrainCompletion::Quiet);
+        assert!(
+            took <= super::EOSE_QUIET_WAIT + Duration::from_millis(1),
+            "held messages kept the drain open for {took:?}"
+        );
+    }
+
+    /// Live messages of one group keep arriving while a relay has not answered
+    /// at all, and a drain that no slice bounds still ends after its first
+    /// quiet wait. A fence holds the messages, or, when not `fenced`, their
+    /// own group waits for the silent relay. The recovery owner hears of each.
+    async fn drain_while_a_relay_is_silent(fenced: bool) {
+        let (_dir, _app, relay, mut client) = client_with_a_silent_relay().await;
+        let mut relays = vec![SILENT.to_owned()];
+        if fenced {
+            client.create_group("fenced", &[]).await.unwrap();
+        } else {
+            relays.push(ANSWERING.to_owned());
+        }
+        client
+            .create_group_with_options(
+                "silent",
+                &[],
+                crate::AppCreateGroupOptions {
+                    relays: Some(relays),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        client.sync_runtime_groups().await.unwrap();
+        relay.replies_handled().await;
+        let (route, mut live) = live_group_messages(&relay);
+        if fenced {
+            fence_live_messages(&client, route).await;
+        }
+        live().await;
+        let observed = client.adapter.replay_admission().await;
+        assert_eq!(observed.held_frame_routes().next().is_some(), fenced);
+        assert!(observed.pending, "the silent relay still owes its history");
+        let held = observed.fence_held_generation();
+        drop(observed);
+        assert!(!client.adapter.account_subscription_input().await.settled);
+        let mut owner = client.adapter.replay_changes().await.unwrap();
+        owner.mark_unchanged();
+
+        let (drained, took) = drain_amid(
+            async { client.sync_sdk_relay_inner(None, None, None).await.unwrap() },
+            &mut live,
+        )
+        .await;
+        assert_eq!(drained.completion, super::DrainCompletion::Quiet);
+        assert!(
+            took <= crate::SDK_FIRST_SYNC_WAIT + Duration::from_millis(1),
+            "waiting messages kept the drain open for {took:?}"
+        );
+        assert!(owner.has_changed().unwrap(), "the recovery owner is told");
+        let observed = client.adapter.replay_admission().await;
+        assert_eq!(observed.fence_held_generation() != held, fenced);
+    }
+
+    /// A silent relay in one group does not let the messages a fence holds in
+    /// another keep a drain open (mdk#4967).
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_messages_do_not_extend_a_drain_while_another_group_waits() {
+        drain_while_a_relay_is_silent(true).await;
+    }
+
+    /// Nor do a group's own live messages, which wait there for its silent
+    /// relay (mdk#4967).
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn messages_waiting_for_a_silent_relay_do_not_extend_a_drain() {
+        drain_while_a_relay_is_silent(false).await;
+    }
+
+    /// Replay that keeps moving with nothing to admit, as history does before
+    /// its relay ends the reply, ends the slice at its budget, not the drain:
+    /// the worker gets its turn and comes back (mdk#4967).
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_with_nothing_to_admit_yields_the_slice() {
+        let (_dir, _app, _relay, mut client) = held_subscriptions().await;
+        let adapter = client.adapter.clone();
+        let (drained, took) = drain_amid(
+            async {
+                client
+                    .sync_sdk_relay_bounded(None, super::OrdinaryDrainQuantum::default(), None)
+                    .await
+                    .unwrap()
+            },
+            || adapter.change_replay_sources_for_test(),
+        )
+        .await;
+        assert_eq!(drained.completion, super::DrainCompletion::Yielded);
+        assert!(took >= super::ORDINARY_DRAIN_MAX_ELAPSED);
+        assert!(
+            took <= super::ORDINARY_DRAIN_MAX_ELAPSED + Duration::from_millis(1),
+            "a slice with no work held the worker for {took:?}"
+        );
+
+        let resumed = tokio::time::Instant::now();
+        let drained = client
+            .sync_sdk_relay_bounded(None, super::OrdinaryDrainQuantum::for_slice(false), None)
+            .await
+            .unwrap();
+        assert_eq!(drained.completion, super::DrainCompletion::Quiet);
+        assert!(resumed.elapsed() <= crate::SDK_DRAIN_WAIT + Duration::from_millis(1));
     }
 
     type DrainFixture = (
