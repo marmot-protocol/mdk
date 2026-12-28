@@ -4985,8 +4985,21 @@ impl AppClient {
             if write_inventory_now && let Some((route, item)) = &reconciliation_record {
                 client.record_reconciliation_items(std::iter::once((route, item)));
             }
+            // Staged catch-up admission (`scope_group.is_some()`) never awaits
+            // relay subscribes directly; defer any retained-drain subscription
+            // rebuild to `pending_runtime_group_subscription_refresh` so a
+            // blocked relay cannot outlast the catch-up deadline or cancel
+            // (mdk#5128).
+            let defer_scoped_sync = scope_group.is_some().then(|| {
+                use futures::FutureExt as _;
+                std::future::ready(()).boxed().shared()
+            });
             match client
-                .retry_applied_effect_projections_for_scope(summary, scope_group, None)
+                .retry_applied_effect_projections_for_scope(
+                    summary,
+                    scope_group,
+                    defer_scoped_sync.as_ref(),
+                )
                 .await
             {
                 Ok(routes_dirty) => routes_dirty,
@@ -5442,14 +5455,19 @@ impl AppClient {
         // unchanged group set requires no account-wide refresh per group.
         use futures::FutureExt as _;
         let yield_signal: ScopedSyncYield = yield_requested.boxed().shared();
-        let effects = self
-            .runtime
-            .advance_convergence_with_publication_progress_and_yield(
-                group_id,
-                observe,
-                yield_signal.clone(),
-            )
-            .await;
+        let effects = if run_account_maintenance {
+            self.runtime
+                .advance_convergence_with_publication_progress_and_yield(
+                    group_id,
+                    observe,
+                    yield_signal.clone(),
+                )
+                .await
+        } else {
+            self.runtime
+                .advance_convergence_for_catch_up(group_id, observe, yield_signal.clone())
+                .await
+        };
         drop(retain_progress);
         let effects = effects?;
         let had_observable_effects = effects_have_observable_work(&effects);
@@ -8165,6 +8183,100 @@ mod runtime_group_subscription_refresh_tests {
                 .unwrap();
             assert!(!client.has_pending_runtime_group_subscription_refresh());
             assert!(relay.subscription_count() > subscriptions_before);
+        }
+
+        // Case 6: staged catch-up admission (`admit_recovered_delivery_with_flush`
+        // with `scope_group = Some(&target_group)`) replaying a retained ordinary
+        // drain must defer subscription rebuilds instead of blocking on a
+        // stalled relay subscribe, while leaving the retry flag armed.
+        {
+            let (_dir, _, relay, app) = scripted_account("wss://old.example");
+            let mut client = app.client("alice").await.unwrap();
+            let target_group = solo_group(&mut client, "admit target").await;
+            let next_route =
+                NostrRoutingV1::new([0x88; 32], vec!["wss://admit-drained.example".into()])
+                    .unwrap();
+            let drained_effects = client
+                .runtime
+                .send(SendIntent::UpdateAppComponents {
+                    group_id: target_group.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&next_route).unwrap(),
+                    }],
+                })
+                .await
+                .unwrap();
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            client.retain_effect_projection(&drained_effects, "", crate::unix_now_seconds(), true);
+            assert!(client.has_pending_effect_projections());
+
+            // An unknown-route delivery reaches `IngestOutcome::Ignored` and
+            // drives `retry_applied_effect_projections_for_scope` inside
+            // `ingest_delivery_for_scope`.
+            let delivery = cgka_traits::TransportDelivery {
+                account_id: client.runtime.self_id(),
+                group_id_hint: Some(target_group.clone()),
+                message: cgka_traits::transport::TransportMessage {
+                    id: cgka_traits::MessageId::new([0x99u8; 32].to_vec()),
+                    payload: vec![0u8; 4],
+                    timestamp: cgka_traits::transport::Timestamp(crate::unix_now_seconds()),
+                    causal_deps: Vec::new(),
+                    source: cgka_traits::transport::TransportSource("nostr".to_owned()),
+                    envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
+                        transport_group_id: vec![0x11u8; 32],
+                    },
+                },
+                received_at: cgka_traits::transport::Timestamp(crate::unix_now_seconds()),
+                source: cgka_traits::TransportDeliverySource {
+                    transport: cgka_traits::transport::TransportSource("nostr".to_owned()),
+                    plane: cgka_traits::TransportDeliveryPlane::Group,
+                    endpoint: None,
+                    subscription_id: None,
+                    wire: None,
+                },
+            };
+
+            relay.block_next_subscribe();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.admit_recovered_delivery_with_flush(
+                    &delivery,
+                    super::InventoryWrite::Immediate,
+                    super::DeliveryFlush::Deferred,
+                    Some(&target_group),
+                ),
+            )
+            .await
+            .expect("scoped staged admission must not block on a stalled retained-drain subscribe")
+            .unwrap();
+            assert!(
+                !client.has_pending_effect_projections(),
+                "staged admission must replay and checkpoint the retained drained batch"
+            );
+            assert!(
+                client.has_pending_runtime_group_subscription_refresh(),
+                "deferred retained-drain subscribe during staged admission must leave retry armed"
+            );
+
+            let subs_before = relay.subscription_count();
+            {
+                let retry = client.retry_pending_runtime_group_subscription_refresh();
+                tokio::pin!(retry);
+                tokio::select! {
+                    res = &mut retry => panic!(
+                        "ordinary retry should hit the still-armed blocked subscribe, proving staged admission never awaited subscribe: {res:?}"
+                    ),
+                    () = relay.wait_for_blocked_subscribe() => {}
+                }
+                relay.release_subscribe();
+                tokio::time::timeout(std::time::Duration::from_secs(2), retry)
+                    .await
+                    .expect("ordinary retry completes once subscribe unblocks")
+                    .unwrap();
+            }
+            assert!(!client.has_pending_runtime_group_subscription_refresh());
+            assert!(relay.subscription_count() > subs_before);
         }
     }
 

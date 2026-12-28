@@ -217,12 +217,11 @@ group still owes, and holds back neither those nor queued sends.
 Ordinary lower-level convergence calls still await due relay attempts. Owners using
 `advance_convergence_with_publication_progress_and_yield` can supply a signal that ends optional secondary waits
 after required acknowledgements and MLS confirmation, the waits of push-token gossip at any time, and optional relay
-size-limit lookups, and defers starting new queued outbound drains to a later quiet pass while still settling inbound
-convergence. `yield_relay_waits_to` applies such a signal to any other work, until the guard it returns drops. The
-signal remains latched for that pass; a later quiet pass can resume replication and queued outbound work. A cancelled
-attempt keeps its exact bytes and targets, conservative exposure state, and ordinary retry backoff. An attempt skipped
-before starting keeps its existing deadline. This does not cancel already-started engine steps, bypass required
-publication barriers, or guarantee zero network delay or universal per-relay FIFO delivery.
+size-limit warmup lookups. `yield_relay_waits_to` applies such a signal to any other work, until the guard it returns
+drops. The signal remains latched for that pass; a later quiet pass can resume replication. A cancelled attempt keeps
+its exact bytes and targets, conservative exposure state, and ordinary retry backoff. An attempt skipped before
+starting keeps its existing deadline. This does not cancel engine steps, bypass required publication barriers, or
+guarantee zero network delay or universal per-relay FIFO delivery.
 
 ## What it does not do
 

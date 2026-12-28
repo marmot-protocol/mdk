@@ -1025,45 +1025,59 @@ where
         .await
     }
 
-    /// As above, and yield dispensable relay work as [`Self::yield_relay_waits_to`]
-    /// does when the owner cancels or has foreground work. Once `yield_requested`
-    /// resolves, optional secondary retries, push-token gossip waits, and relay
-    /// size-limit lookups yield, and draining new queued outbound intents defers
-    /// to a later quiet pass while inbound convergence still settles via
-    /// `advance_convergence_inputs`.
+    /// As above, and yield dispensable relay waits as [`Self::yield_relay_waits_to`]
+    /// does when the owner has foreground work.
     pub async fn advance_convergence_with_publication_progress_and_yield(
         &mut self,
         group_id: &GroupId,
         observe: PublicationProgressObserver,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> AccountResult<AccountDeviceEffects> {
-        let _pass = self.begin_publication_pass(observe, yield_requested);
+        let _pass = self.begin_publication_pass(observe, yield_requested, false);
         self.advance_convergence(group_id).await
     }
 
-    /// Yield dispensable relay work, until the returned guard drops, once
-    /// `yield_requested` resolves (for example when a foreground send waits for
-    /// this runtime's owner, or a bounded catch-up pass cancels or times out).
-    /// The signal is latched for this pass. Dispensable are the waits of
-    /// secondary retries, those of a message that gives way
-    /// ([`OutboundFanout::gives_way`]) also below its quorum, optional relay
-    /// size-limit warmup lookups, and starting new queued outbound drains during
-    /// `advance_convergence` (inbound convergence still settles and queued
-    /// intents remain re-armed for the next quiet pass). Other below-quorum
-    /// publications and pending MLS confirmation remain mandatory; cancelled
-    /// attempts retain exact bytes and conservative exposure evidence through the
-    /// ordinary durable retry path.
+    /// Bounded single-group catch-up variant of
+    /// [`Self::advance_convergence_with_publication_progress_and_yield`]: once
+    /// `yield_requested` resolves (caller drop, shutdown, or catch-up deadline),
+    /// optional relay waits and size-limit lookups yield AND starting new queued
+    /// outbound drains defers to a later quiet pass while inbound convergence
+    /// still settles via `advance_convergence_inputs` (mdk#5128). Ordinary
+    /// scheduled passes keep using
+    /// [`Self::advance_convergence_with_publication_progress_and_yield`] so
+    /// foreground sends in other chats never defer queued outbound work.
+    #[doc(hidden)]
+    pub async fn advance_convergence_for_catch_up(
+        &mut self,
+        group_id: &GroupId,
+        observe: PublicationProgressObserver,
+        yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> AccountResult<AccountDeviceEffects> {
+        let _pass = self.begin_publication_pass(observe, yield_requested, true);
+        self.advance_convergence(group_id).await
+    }
+
+    /// Yield only dispensable relay waits, until the returned guard drops, once
+    /// `yield_requested` resolves, which it does when a send waits for this
+    /// runtime's owner. The signal is latched for this pass. Dispensable are the
+    /// waits of secondary retries, those of a message that gives way
+    /// ([`OutboundFanout::gives_way`]) also below its quorum, and optional relay
+    /// size-limit warmup lookups. Other below-quorum publications and pending
+    /// MLS confirmation remain mandatory; cancelled attempts retain exact bytes
+    /// and conservative exposure evidence through the ordinary durable retry
+    /// path.
     pub fn yield_relay_waits_to(
         &self,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> PublicationProgressGuard {
-        self.begin_publication_pass(Arc::new(|_, _| {}), yield_requested)
+        self.begin_publication_pass(Arc::new(|_, _| {}), yield_requested, false)
     }
 
     fn begin_publication_pass(
         &self,
         observe: PublicationProgressObserver,
         yield_requested: impl std::future::Future<Output = ()> + Send + 'static,
+        defer_outbound_on_yield: bool,
     ) -> PublicationProgressGuard {
         let slot = self.publication_progress.clone();
         let previous = slot
@@ -1072,6 +1086,7 @@ where
             .replace(PublicationProgress {
                 observe,
                 relay_wait_yield: yield_requested.boxed().shared(),
+                defer_outbound_on_yield,
             });
         PublicationProgressGuard { slot, previous }
     }
@@ -1107,14 +1122,14 @@ where
             let invitees = self.session.queued_invitees(group_id)?;
             self.warm_size_check_limits(Some(group_id), &invitees).await;
         }
-        // Required publication barriers — or a yield requested before draining
-        // new outbound work (including while waiting on the Welcome-selection
-        // fence) — must not prevent inbound convergence from settling, even
-        // while a relay or optional limit lookup is stalled.
-        let effects = if queued_intents_blocked || self.relay_wait_yield_requested() {
+        // Required publication barriers — or a catch-up yield requested before
+        // draining new outbound work (including while waiting on the
+        // Welcome-selection fence) — must not prevent inbound convergence from
+        // settling, even while a relay or optional limit lookup is stalled.
+        let effects = if queued_intents_blocked || self.outbound_drain_yield_requested() {
             self.session.advance_convergence_inputs(group_id).await?
         } else {
-            let yield_requested = self.relay_wait_yield();
+            let yield_requested = self.outbound_drain_yield();
             self.session
                 .advance_convergence_with_outbound_gate(group_id, move || {
                     !yield_requested.is_some_and(|signal| signal.now_or_never().is_some())

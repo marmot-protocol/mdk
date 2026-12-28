@@ -1551,6 +1551,27 @@ async fn settle_group_convergence_within_returns_cancelled_when_unprogressed_pas
         assert_eq!(outcome, GroupCatchUpOutcome::Cancelled);
     }
 
+    // 3. `settle_ready_group_convergence_only` with an already-expired deadline
+    //    must return `TimedOut` immediately without starting a convergence pass
+    //    (even while the Welcome-selection fence is held).
+    {
+        let welcome_fence = alice.runtime.pause_welcome_starts_for_forget().await;
+        let bound = super::PassBound {
+            deadline: tokio::time::Instant::now(),
+            stop: tokio_util::sync::CancellationToken::new(),
+            repair_until: Some(now),
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            alice.settle_ready_group_convergence_only(&group_id, &bound),
+        )
+        .await
+        .expect("expired deadline must return TimedOut without entering convergence pass")
+        .unwrap();
+        assert_eq!(outcome, GroupCatchUpOutcome::TimedOut);
+        drop(welcome_fence);
+    }
+
     drop(alice);
     drop(bob);
     relay.shutdown();

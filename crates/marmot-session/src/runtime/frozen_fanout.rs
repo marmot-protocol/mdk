@@ -716,6 +716,24 @@ where
             .is_some_and(|signal| signal.now_or_never().is_some())
     }
 
+    /// The yield signal when the current pass is also permitted to defer new
+    /// queued outbound drains (used by bounded single-group catch-up so caller
+    /// cancellation or deadline expiration does not start new outbound work,
+    /// without altering ordinary scheduled convergence passes; mdk#5128).
+    pub(super) fn outbound_drain_yield(&self) -> Option<RelayWaitYield> {
+        self.publication_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|progress| progress.defer_outbound_on_yield)
+            .map(|progress| progress.relay_wait_yield.clone())
+    }
+
+    pub(super) fn outbound_drain_yield_requested(&self) -> bool {
+        self.outbound_drain_yield()
+            .is_some_and(|signal| signal.now_or_never().is_some())
+    }
+
     /// Whether `delivery` is a group relay's copy of this account's own commit
     /// that is still pending, from one of the commit's relays not yet recorded
     /// as holding it: the copy whose ingest acknowledges that relay and

@@ -4409,7 +4409,7 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
     reached_fut.as_mut().enable();
 
     {
-        let advance = runtime.advance_convergence_with_publication_progress_and_yield(
+        let advance = runtime.advance_convergence_for_catch_up(
             &group,
             Arc::new(|_, _| {}),
             async move {
@@ -4434,22 +4434,29 @@ async fn advance_convergence_yields_stalled_warm_event_limits_without_blocking()
     }
     assert!(
         runtime.has_queued_outbound_intents(&group).unwrap(),
-        "queued invite must remain queued when warmup yielded before drain"
+        "queued invite must remain queued when catch-up warmup yielded before drain"
     );
     assert!(
         runtime.group_record(&group).unwrap().epoch > epoch_before,
         "yielding optional warmup must still settle inbound convergence inputs locally"
     );
 
-    // Once the stall clears, a subsequent quiet pass drains the deferred
-    // queued invite cleanly.
-    stalled.store(false, Ordering::SeqCst);
-    release.notify_waiters();
-    runtime.advance_convergence(&group).await.unwrap();
+    // An ordinary scheduled pass with a foreground-send yield signal still
+    // yields optional warmup without deferring the queued invite drain.
+    runtime
+        .advance_convergence_with_publication_progress_and_yield(
+            &group,
+            Arc::new(|_, _| {}),
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
     assert!(
         !runtime.has_queued_outbound_intents(&group).unwrap(),
-        "queued invite must drain on the next quiet convergence pass"
+        "ordinary scheduled pass must still drain queued outbound intents even when foreground-send yield is set"
     );
+    stalled.store(false, Ordering::SeqCst);
+    release.notify_waiters();
 }
 
 /// Regression for #5128 follow-up: if the convergence yield signal fires while
@@ -4501,7 +4508,7 @@ async fn advance_convergence_skips_queued_outbound_drain_when_yield_fires_at_wel
     let welcome_fence = runtime.pause_welcome_starts_for_forget().await;
     let (yield_tx, yield_rx) = tokio::sync::oneshot::channel();
     {
-        let advance = runtime.advance_convergence_with_publication_progress_and_yield(
+        let advance = runtime.advance_convergence_for_catch_up(
             &group,
             Arc::new(|_, _| {}),
             async move {
