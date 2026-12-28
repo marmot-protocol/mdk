@@ -2245,6 +2245,7 @@ impl AccountDeviceSession {
     /// Create a group as `options` say; see
     /// [`cgka_engine::Engine::create_group_with_options`]. Its Welcomes are
     /// neither checked for size nor given proof of work.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn create_group_with_options(
         &mut self,
         req: CreateGroupRequest,

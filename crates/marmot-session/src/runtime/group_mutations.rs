@@ -134,41 +134,31 @@ where
     /// reach refuses the create before anything is written, with
     /// `EngineError::EventTooLarge` (mdk#2334). Those relays' limits are
     /// warmed first, so the check inside the create waits on nothing
-    /// (mdk#3499). The Welcome of a device link's group is the exception: it
-    /// is neither checked nor given proof of work before its publish.
+    /// (mdk#3499).
     pub async fn prepare_create_group(
         &mut self,
         request: CreateGroupRequest,
         options: CreateGroupOptions,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
-        let links_a_device = options
-            .chosen
-            .as_ref()
-            .is_some_and(|chosen| chosen.link.is_some());
-        let created = if links_a_device {
-            self.session
-                .create_group_with_options(request, options, context)
-                .await?
-        } else {
-            let mut recipients = key_package_recipients(&request.members);
-            if !options.siblings.is_empty() {
-                recipients.push(self.session.self_id());
-            }
-            let welcome_check = self.prepare_welcome_size_check(&recipients).await;
-            let welcome_sizes = welcome_check.sizes(&self.routing);
-            self.session
-                .create_group_with_welcome_options(
-                    request,
-                    options,
-                    crate::session::FoundingWelcomeOptions {
-                        size_check: Some(&welcome_sizes),
-                        pow_targets: &welcome_check.pow_targets,
-                    },
-                    context,
-                )
-                .await?
-        };
+        let mut recipients = key_package_recipients(&request.members);
+        if !options.siblings.is_empty() {
+            recipients.push(self.session.self_id());
+        }
+        let welcome_check = self.prepare_welcome_size_check(&recipients).await;
+        let welcome_sizes = welcome_check.sizes(&self.routing);
+        let created = self
+            .session
+            .create_group_with_welcome_options(
+                request,
+                options,
+                crate::session::FoundingWelcomeOptions {
+                    size_check: Some(&welcome_sizes),
+                    pow_targets: &welcome_check.pow_targets,
+                },
+                context,
+            )
+            .await?;
         self.note_founding_welcomes(&created.effects);
         Ok(created)
     }
