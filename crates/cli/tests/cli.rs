@@ -776,8 +776,8 @@ fn run_json_in_dir(home: &Path, dir: &Path, args: &[&str]) -> Value {
 /// The daemon's surface for `marmot_app::worker_fences::worker_startup_finished`
 /// and the same call: a hosted read every startup phase defers until startup
 /// ends, today the pending Welcome deliveries. A read answered from the
-/// published read state answers at once and fences nothing (mdk#3273), and
-/// `wn sync` restarts the worker. Change this with that helper.
+/// published read state answers at once and fences nothing (mdk#3273).
+/// Change this with that helper.
 fn wait_for_daemon_worker_startup(home: &Path, socket: &str, account: &str) {
     let pending = cli(home)
         .socket(socket)

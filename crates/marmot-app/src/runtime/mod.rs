@@ -50,9 +50,9 @@ use crate::{
     PushPlatform, PushRegistration, PushRegistrationShareOutcome, PushRegistrationSyncResult,
     PushServerKemConfig, ReceivedMessage, RecoveryWords, RelayTelemetryExportConfig,
     RelayTelemetryRuntimeConfig, RelayTelemetrySettings, RetentionSweepReport,
-    SecureDeleteExpiredResult, SendSummary, TimelineMessageQuery, TimelineMessageRecord,
-    TimelinePage, UserDirectoryRefresh, UserProfileMetadata, WELCOME_WAVE_SHUTDOWN_WAIT,
-    default_profile_pseudonym, unix_now_seconds,
+    SecureDeleteExpiredResult, SendSummary, SyncFailure, SyncSummary, TimelineMessageQuery,
+    TimelineMessageRecord, TimelinePage, UserDirectoryRefresh, UserProfileMetadata,
+    WELCOME_WAVE_SHUTDOWN_WAIT, default_profile_pseudonym, unix_now_seconds,
 };
 use marmot_observability::{
     AppPerformanceOperation, AppPerformanceTelemetry, SyncErrorClass, SyncFailureClassification,
@@ -2498,19 +2498,47 @@ impl MarmotAppRuntime {
 
     /// Explicitly repair a potentially incomplete incremental history.
     ///
-    /// This public application operation performs one account-wide
-    /// full-history relay query and uses the same ingest, convergence, and
-    /// projection path as ordinary catch-up. It is intended for user- or
-    /// diagnostics-directed repair; normal startup remains cursor-based.
+    /// The account's recovery runner compares the last 30 days with the
+    /// account's relays, for up to a minute. What was missing takes the same
+    /// ingest, convergence, and projection path as ordinary catch-up. It is
+    /// intended for user- or diagnostics-directed repair; normal startup
+    /// remains cursor-based. It never returns `Ok`: see "Explicit full-history
+    /// repair" in the README.
     pub async fn repair_full_history(&self, account_ref: &str) -> Result<(), AppError> {
+        self.repair_full_history_reporting(account_ref)
+            .await
+            .map(drop)
+            .map_err(|failure| failure.source)
+    }
+
+    /// [`Self::repair_full_history`], also saying what the repair applied. A
+    /// failure says it too: a repair that ends incomplete keeps what it found.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the public API returns SyncFailure with its partial summary by value"
+    )]
+    pub async fn repair_full_history_reporting(
+        &self,
+        account_ref: &str,
+    ) -> Result<SyncSummary, SyncFailure> {
         let observed = self.shared.observer.product().observed(
             crate::ProductFamily::Sync,
             "full_history",
             crate::ProductUnit::Action,
         );
-        let work = async move { self.accounts.repair_full_history(account_ref).await };
+        let work = async move {
+            let commands = self.accounts.worker_commands(account_ref).await?;
+            commands
+                .request(APP_RUNTIME_LONG_WORKER_RESPONSE_WAIT, |respond| {
+                    LifecycleCommand::RepairFullHistory { respond }.into()
+                })
+                .await
+        };
         observed
-            .run_async(work, marmot_observability::success_or_failure)
+            .run_async(work, |repaired: &Result<_, SyncFailure>| match repaired {
+                Err(failure) if !failure.source.repair_covered_its_window() => "failure",
+                _ => "success",
+            })
             .await
     }
 
@@ -11126,16 +11154,6 @@ pub(crate) async fn long_account_worker_response<T>(
     account_worker_response_with_wait(response, APP_RUNTIME_LONG_WORKER_RESPONSE_WAIT).await
 }
 
-pub(crate) async fn long_account_worker_catch_up_response(
-    response: oneshot::Receiver<Result<(), AccountCatchUpFailure>>,
-) -> Result<(), AppError> {
-    match timeout(APP_RUNTIME_LONG_WORKER_RESPONSE_WAIT, response).await {
-        Ok(Ok(result)) => result.map_err(AppError::AccountCatchUp),
-        Ok(Err(_)) => Err(AppError::TransportClosed),
-        Err(_) => Err(AppError::AccountWorkerResponseTimedOut),
-    }
-}
-
 fn account_catch_up_metric_classification(error: &AppError) -> SyncFailureClassification {
     match error {
         AppError::AccountCatchUp(failure) => failure.classification(),
@@ -11146,14 +11164,14 @@ fn account_catch_up_metric_classification(error: &AppError) -> SyncFailureClassi
     }
 }
 
-pub(super) async fn account_worker_response_with_wait<T>(
-    response: oneshot::Receiver<Result<T, AppError>>,
+pub(super) async fn account_worker_response_with_wait<T, E: From<AppError>>(
+    response: oneshot::Receiver<Result<T, E>>,
     wait: Duration,
-) -> Result<T, AppError> {
+) -> Result<T, E> {
     match timeout(wait, response).await {
         Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err(AppError::TransportClosed),
-        Err(_) => Err(AppError::AccountWorkerResponseTimedOut),
+        Ok(Err(_)) => Err(AppError::TransportClosed.into()),
+        Err(_) => Err(AppError::AccountWorkerResponseTimedOut.into()),
     }
 }
 

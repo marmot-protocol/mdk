@@ -737,6 +737,12 @@ wn --account <npub-or-hex> sync
 `sync` is a diagnostic and repair command. Normal daemon-backed chat, group, and message flows use runtime subscriptions
 and should not need it.
 
+While `wnd` runs, the daemon does the work, and its subscribers hear of what it finds. It compares the last 30 days with
+the account's relays, for up to a minute. If that is not enough, `sync` fails with the code
+`full_history_repair_deadline` and what it found so far: run it again. Only relays that support NIP-77 can compare. From
+the others it reads what the daemon has not read yet of the account's groups, but no invitation that it missed. To read
+everything again, stop the daemon first.
+
 ## Device linking
 
 Device groups are on by default in every `wn`/`wnd` build, with production settlement/retry timing. Export

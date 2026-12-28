@@ -1734,10 +1734,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   reach the same items through `cfg(any(test, feature = "test-support"))` (and `any(test, feature =
   "app-performance-telemetry")`). Integration tests gate on the linked library's features with
   `cfg(marmot_app_feature = "...")`, never on `cfg(feature = ...)`. Hosts reach accounts through
-  `MarmotAppRuntime`; `wn sync` runs its one pass through `MarmotApp::sync_account`, whose outer error is the open and
-  whose inner `SyncFailure` is the pass. Gate `AppClient` methods only tests call (and any helper or import only they
-  use) with `#[cfg(any(test, feature = "test-support"))]` (or `#[cfg(test)]` for unit-test-only crate-internal
-  helpers); delete a method no build calls.
+  `MarmotAppRuntime`; `wn sync` without a daemon runs its one pass through `MarmotApp::sync_account`, whose outer error
+  is the open and whose inner `SyncFailure` is the pass. Gate `AppClient` methods only tests call (and any helper or
+  import only they use) with `#[cfg(any(test, feature = "test-support"))]` (or `#[cfg(test)]` for unit-test-only
+  crate-internal helpers); delete a method no build calls.
 
 Background condition ownership extends `the_runtime_writes_a_due_backup`: durable pre-prepare ledger state proves
 closed/default admission, held real PUT proves current-pass settlement after false, and same-runtime worker replacement retains

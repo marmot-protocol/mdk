@@ -26,7 +26,7 @@ use crate::{
     MediaAttachmentReference, MediaDownloadResult, MediaUploadResult, NotificationSettings,
     PendingWelcomeDelivery, PushPlatform, PushRegistration, PushRegistrationShareOutcome,
     PushRegistrationSyncResult, PushServerKemConfig, RetentionSweepReport,
-    SecureDeleteExpiredResult, SendSummary,
+    SecureDeleteExpiredResult, SendSummary, SyncFailure, SyncSummary,
 };
 
 pub(crate) enum GroupCreationRequest {
@@ -77,8 +77,9 @@ pub(crate) enum LifecycleCommand {
         outcome: AccountCatchUpOutcome,
         respond: oneshot::Sender<AccountCatchUpOutcome>,
     },
+    /// Answers with what the repair applied; a failure carries it too.
     RepairFullHistory {
-        respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
+        respond: oneshot::Sender<Result<SyncSummary, SyncFailure>>,
     },
     NetworkStartupSettled {
         respond: oneshot::Sender<()>,

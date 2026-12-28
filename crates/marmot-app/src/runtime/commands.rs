@@ -16,8 +16,8 @@ use super::{
     AccountManager, AccountSummary, AccountWorkerCommand, BackupCommand, DeviceSyncCommand, Emit,
     GroupCommand, LifecycleCommand, MaintenanceCommand, MediaCommand, MessagingCommand,
     PushCommand, ReadClass, ReadReply, Unpublished, WorkerCommands, WorkerLane,
-    account_worker_response, local_account_worker_response, long_account_worker_catch_up_response,
-    long_account_worker_response, publish_app_runtime_group_state_updated,
+    account_worker_response, local_account_worker_response, long_account_worker_response,
+    publish_app_runtime_group_state_updated,
 };
 use crate::client::read_state::{ReadAnswer, ReadState, reissue};
 use crate::messages::AppMessageIntent;
@@ -107,11 +107,11 @@ fn group_options(
 }
 
 impl WorkerCommands {
-    async fn request<T>(
+    pub(super) async fn request<T, E: From<AppError>>(
         &self,
         wait: Duration,
-        command: impl FnOnce(oneshot::Sender<Result<T, AppError>>) -> AccountWorkerCommand,
-    ) -> Result<T, AppError> {
+        command: impl FnOnce(oneshot::Sender<Result<T, E>>) -> AccountWorkerCommand,
+    ) -> Result<T, E> {
         let (respond, response) = oneshot::channel();
         self.send(command(respond))
             .await
@@ -579,18 +579,6 @@ impl AccountManager {
             }
         });
         tasks.handles.push(handle);
-    }
-
-    /// Force one complete relay-history query for a local account and project
-    /// every returned event through the ordinary runtime path.
-    pub async fn repair_full_history(&self, account_ref: &str) -> Result<(), AppError> {
-        let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(LifecycleCommand::RepairFullHistory { respond }.into())
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        long_account_worker_catch_up_response(response).await
     }
 
     /// Create the group and return its canonical id. Invitation delivery is

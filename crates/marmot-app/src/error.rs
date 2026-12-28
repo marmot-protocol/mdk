@@ -723,6 +723,17 @@ impl AppError {
         }
     }
 
+    /// The best end an explicit repair has: it covered its whole window. That
+    /// is an error only because older history stays unsearched, so nobody
+    /// hears of a failure.
+    pub(crate) fn repair_covered_its_window(&self) -> bool {
+        self.full_history_repair_incomplete()
+            == Some((
+                FullHistoryRepairIncompleteReason::BelowRetentionWindow,
+                false,
+            ))
+    }
+
     pub(crate) fn is_account_not_active(&self) -> bool {
         matches!(
             self,
@@ -1265,6 +1276,10 @@ mod tests {
                 assert_eq!(
                     wrapped.full_history_repair_incomplete(),
                     Some((reason, loss))
+                );
+                assert_eq!(
+                    wrapped.repair_covered_its_window(),
+                    reason == Reason::BelowRetentionWindow && !loss
                 );
                 assert_eq!(wrapped.privacy_safe_kind(), "account_catch_up");
             }

@@ -47,7 +47,7 @@ behavior and JSON fields are documented in the README; the rules below are the o
   daemon with a pair of its own. A handler looks at `ctx.host` only where the two have to differ. Both programs ask
   `runs_on_runtime` which commands the table answers; every new command goes there on one side or the other.
 - Whoever opens an app runtime calls `runtime.shutdown()` before `wn` exits, whatever the command's result. For the
-  table `run_one_shot` does it; account setup, remote-signer login and `sync` open their own. The runtime hosts every
+  table `run_one_shot` does it; account setup and remote-signer login open their own. The runtime hosts every
   local account's worker. Exiting without shutdown cuts a recovery request in flight, and that cut persists as the
   relay's unreachable verdict, holding the account's live group input for the retry delay in its next process.
   `a_one_shot_send_leaves_no_worker_connected_after_it_returns` owns this.
@@ -64,7 +64,8 @@ behavior and JSON fields are documented in the README; the rules below are the o
 - `media`: resolve caller-relative file paths before daemon forwarding (see Daemon Guidance).
 - `relay-stats` and `daemon status`: aggregate-only; per-relay rows use opaque device-local indices, never relay URLs,
   account ids, group ids, subscription ids, or message ids.
-- `sync` is a diagnostic/repair path, not part of normal flows.
+- `sync` is a diagnostic/repair path, not part of normal flows. Under `wnd` it is the running worker's full-history
+  repair: a session opened beside the worker would leave the daemon's subscribers without what it finds.
 - Reaction, delete, retry, encrypted media, and admin/member management JSON shapes: keep them aligned with the
   unreleased changelog fragments when changing them.
 - Other namespaces: `chats`, `follows`, `profile`, `relays`, `settings`, `users`, `notifications`, `debug`,
@@ -167,7 +168,6 @@ dependents' tests.
   `wait_for_daemon_worker_startup` over the daemon socket in `tests/cli.rs`, or
   `marmot_app::worker_fences` in-process. Never fence on a read of your own choosing: a read answered from the
   published read state (mdk#3273) answers at once and fences nothing, and the helpers are where a moved read is
-  replaced. Cold startup may correctly return `AccountWorkerBusy`; daemon `sync` restarts the selected worker and is
-  not a readiness fence.
+  replaced. Cold startup may correctly return `AccountWorkerBusy`.
 - New daemon fixture phases must wait for and reap both the owned daemon and its stop client within the existing
   shutdown grace before guard fallback. Preserve subsequent fresh-process reads and existing failure cleanup.

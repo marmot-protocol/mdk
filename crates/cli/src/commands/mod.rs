@@ -75,8 +75,7 @@ impl CommandContext<'_> {
 }
 
 /// Whether [`run_command`] answers `command`. The others need no app runtime,
-/// or bring their own because they take secrets, pair with a remote signer or
-/// sync in a session of their own.
+/// or bring their own because they take secrets or pair with a remote signer.
 pub(crate) fn runs_on_runtime(command: &Command) -> bool {
     match command {
         Command::Devices { .. }
@@ -91,6 +90,7 @@ pub(crate) fn runs_on_runtime(command: &Command) -> bool {
         | Command::Follows { .. }
         | Command::Profile { .. }
         | Command::Relays { .. }
+        | Command::Sync
         | Command::UsageDiagnostics { .. }
         | Command::Users { .. }
         | Command::RelayStats => true,
@@ -108,7 +108,6 @@ pub(crate) fn runs_on_runtime(command: &Command) -> bool {
         | Command::Settings { .. }
         | Command::Notifications { .. }
         | Command::Daemon { .. }
-        | Command::Sync
         | Command::Reset { .. } => false,
     }
 }
@@ -163,6 +162,7 @@ pub(crate) async fn run_command(
         Command::Follows { command } => follows::follows_command(ctx, command).await,
         Command::Profile { command } => profile::profile_command(ctx, command).await,
         Command::Relays { command } => relays::relays_command(ctx, command).await,
+        Command::Sync => sync::sync_command(ctx).await,
         Command::UsageDiagnostics { command } => {
             // `wnd` configured its runtime when it opened it.
             if matches!(ctx.host, RuntimeHost::OneShot) {
@@ -182,7 +182,6 @@ pub(crate) async fn run_command(
         | Command::Settings { .. }
         | Command::Notifications { .. }
         | Command::Daemon { .. }
-        | Command::Sync
         | Command::Reset { .. } => {
             unreachable!("`runs_on_runtime` names the commands that this one answers")
         }
