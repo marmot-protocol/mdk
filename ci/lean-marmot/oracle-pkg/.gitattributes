@@ -1,0 +1,2 @@
+# A blank unified-diff context line consists of a single space.
+runtime.patch whitespace=-blank-at-eol

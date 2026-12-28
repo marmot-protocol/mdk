@@ -57,6 +57,11 @@ env:
   DISTRIBUTED_MANIFEST: ${{ github.workspace }}/target/cgka-hardening-lane-evidence/release-inputs/distributed-manifest.v1.json
 
 jobs:
+  oracle:
+    uses: ./.github/workflows/convergence-oracle.yml
+    with:
+      source_sha: ${{ inputs.source_sha || github.sha }}
+
   hardening:
     name: Weekly or release convergence hardening
     # Everything a weekly_manual run does here, simulator-nightly.yml also does.

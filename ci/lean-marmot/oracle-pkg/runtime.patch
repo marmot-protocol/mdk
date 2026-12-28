@@ -1,0 +1,120 @@
+--- a/lean-src/src/runtime/init_module.cpp
++++ b/lean-src/src/runtime/init_module.cpp
+@@ -9,11 +9,7 @@
+ #include "runtime/thread.h"
+ #include "runtime/object.h"
+ #include "runtime/io.h"
+-#include "runtime/stack_overflow.h"
+-#include "runtime/process.h"
+-#include "runtime/mutex.h"
+ #include "runtime/init_module.h"
+-#include "runtime/libuv.h"
+ 
+ namespace lean {
+ extern "C" LEAN_EXPORT void lean_initialize_runtime_module() {
+@@ -22,18 +18,11 @@
+     initialize_object();
+     initialize_io();
+     initialize_thread();
+-    initialize_mutex();
+-    initialize_process();
+-    initialize_stack_overflow();
+-    initialize_libuv();
+ }
+ void initialize_runtime_module() {
+     lean_initialize_runtime_module();
+ }
+ void finalize_runtime_module() {
+-    finalize_stack_overflow();
+-    finalize_process();
+-    finalize_mutex();
+     finalize_thread();
+     finalize_io();
+     finalize_object();
+--- a/lean-src/src/runtime/io.cpp
++++ b/lean-src/src/runtime/io.cpp
+@@ -41,7 +41,7 @@
+ #include <cctype>
+ #include <cmath>
+ #include <sys/stat.h>
+-#include <uv.h>
++#include <limits.h>
+ #include "util/io.h"
+ #include "runtime/alloc.h"
+ #include "runtime/io.h"
+@@ -256,6 +256,7 @@
+     }
+ }
+ 
++#if 0 // No libuv
+ extern "C" LEAN_EXPORT obj_res lean_decode_uv_error(int errnum, b_lean_obj_arg fname) {
+     object * details = mk_string(uv_strerror(errnum));
+     // Keep in sync with lean_decode_io_error above
+@@ -362,6 +363,7 @@
+         return lean_mk_io_error_other_error(errnum, details);
+     }
+ }
++#endif
+ 
+ // Used for when you try to convert a string with NUL bytes into a C string
+ obj_res mk_embedded_nul_error(b_obj_arg str) {
+@@ -1108,6 +1110,7 @@
+ 
+ constant metadata : @& FilePath → IO IO.FS.Metadata
+ */
++#if 0 // No libuv
+ static obj_res timespec_to_obj(uv_timespec_t const & ts) {
+     object * o = alloc_cnstr(0, 1, sizeof(uint32));
+     cnstr_set(o, 0, lean_int64_to_int(ts.tv_sec));
+@@ -1168,6 +1171,7 @@
+     }
+ #endif
+ }
++#endif
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_create_dir(b_obj_arg p) {
+     const char* str = string_cstr(p);
+@@ -1229,6 +1233,7 @@
+ }
+ 
+ /* hardLink (orig link : @& FilePath) : IO Unit */
++#if 0 // No libuv
+ extern "C" LEAN_EXPORT obj_res lean_io_hard_link(b_obj_arg orig, b_obj_arg link) {
+     const char* orig_str = string_cstr(orig);
+     if (strlen(orig_str) != lean_string_size(orig) - 1) {
+@@ -1353,6 +1358,7 @@
+         return io_result_mk_ok(box(0));
+     }
+ }
++#endif
+ 
+ extern "C" LEAN_EXPORT obj_res lean_io_app_path() {
+ #if defined(LEAN_WINDOWS)
+@@ -1656,7 +1662,6 @@
+     mark_persistent(g_stream_stdin);
+ #if !defined(LEAN_WINDOWS) && !defined(LEAN_EMSCRIPTEN)
+     // We want to handle SIGPIPE ourselves
+-    lean_always_assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+ #endif
+ }
+ 
+--- a/mimalloc-2.2.3/src/prim/unix/prim.c
++++ b/mimalloc-2.2.3/src/prim/unix/prim.c
+@@ -162,7 +162,7 @@
+   config->has_virtual_reserve = true; // todo: check if this true for NetBSD?  (for anonymous mmap with PROT_NONE)
+ 
+   // disable transparent huge pages for this process?
+-  #if (defined(__linux__) || defined(__ANDROID__)) && defined(PR_GET_THP_DISABLE)
++  #if 0 // library must not call prctl
+   #if defined(MI_NO_THP)
+   if (true)
+   #else
+@@ -208,7 +208,7 @@
+ 
+ static void* unix_mmap_prim(void* addr, size_t size, int protect_flags, int flags, int fd) {
+   void* p = mmap(addr, size, protect_flags, flags, fd, 0 /* offset */);
+-  #if (defined(__linux__) && defined(PR_SET_VMA))
++  #if 0 // library must not call prctl
+   if (p!=MAP_FAILED && p!=NULL) {
+     prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, p, size, "mimalloc");
+   }

@@ -292,6 +292,10 @@ conformance:
 conformance-slow:
     cargo nextest run -p cgka-conformance-simulator --features conformance-slow
 
+# Compare the live Rust selector with the pinned Lean specification.
+convergence-oracle:
+    MDK="$PWD" ci/lean-marmot/oracle-pkg/ci.sh
+
 # Fast PR feedback: ordinary simulator coverage without dedicated verification
 # binaries or the generated multi-minute reliability batches. Keep baseline
 # process canaries and both cross-route regressions in PR CI; the complete

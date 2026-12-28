@@ -9,6 +9,7 @@
 # notifications.
 
 /.github/                    @erskingardner @Datawav @dannym-arx @mubarakcoded
+/ci/lean-marmot/             @erskingardner @Datawav @dannym-arx @mubarakcoded
 /scripts/                    @erskingardner @Datawav @dannym-arx @mubarakcoded
 /Cargo.toml                  @erskingardner @Datawav @dannym-arx @mubarakcoded
 /Justfile                    @erskingardner @Datawav @dannym-arx @mubarakcoded

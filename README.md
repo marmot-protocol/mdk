@@ -124,6 +124,12 @@ still land on the same epoch and group state. The engine — not relay order or 
 | Formal proofs and how they map to Rust tests | [Convergence model](formal/tamarin/README.md), [pairing authentication](formal/pairing/README.md) |
 | What the engine owns and leaves out | [`cgka-engine`](crates/cgka-engine/README.md) |
 
+### Compare the Rust selector with Lean
+
+Run `just convergence-oracle` on Linux x86-64 to check the live Rust selector against
+the [pinned Lean specification](ci/lean-marmot/README.md). The guide covers build prerequisites,
+scope, replaying a mismatch and updating the pin.
+
 ## Crate map
 
 | Area | Crate | What it is |

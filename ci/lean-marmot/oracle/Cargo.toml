@@ -1,0 +1,13 @@
+[package]
+name = "mdk-oracle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+thiserror = "=2.0.18"
+hex = "=0.4.3"
+
+# Keep this standalone probe independent when vendored under MDK.
+[workspace]

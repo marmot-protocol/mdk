@@ -1,0 +1,55 @@
+name: Lean selector oracle
+
+on:
+  # Only the protected base supplies the workflow, build context and toolchain.
+  pull_request_target:
+    branches: [master]
+    paths:
+      - crates/cgka-engine/src/convergence.rs
+      - crates/traits/src/engine.rs
+      - formal/tamarin/policy_cases.json
+      - ci/lean-marmot/**
+      - Justfile
+      - .github/workflows/convergence-oracle.yml
+      - .github/workflows/canary.yml
+      - .github/workflows/convergence-hardening.yml
+  workflow_call:
+    inputs:
+      source_sha:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+      - name: Build trusted oracle environment
+        run: docker build --tag selector ci/lean-marmot
+      - name: Read only the three candidate blobs and run offline
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 origin "$SHA"
+          candidate=$(mktemp -d)
+          chmod 755 "$candidate"
+          for path in crates/cgka-engine/src/convergence.rs crates/traits/src/engine.rs formal/tamarin/policy_cases.json; do
+            mkdir -p "$candidate/$(dirname "$path")"
+            git cat-file blob "$SHA:$path" > "$candidate/$path"
+            test -s "$candidate/$path"
+          done
+          # Never interpret candidate output as runner commands.
+          token=$(openssl rand -hex 32)
+          echo "::stop-commands::$token"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 512 -v "$candidate:/candidate:ro" selector
+          echo "::$token::"
