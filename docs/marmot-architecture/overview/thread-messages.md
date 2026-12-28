@@ -41,6 +41,10 @@ MDK leaves out NIP-22's optional parent-author `p`. On Marmot messages a `p` tag
 @-badge and can notify in an unmuted chat set to direct mentions only. Mentions in the text get their `p` tags as on
 kind 9.
 
+`thread_reply_context` answers the same question without sending. It returns the root and parent that a reply to a given
+message would name, or nothing when the send would be refused because the parent or root is unavailable. A client with a
+thread view uses it to check a parent before uploading attachments, and to fill the tags below.
+
 A poll or sticker joins a thread with `E`/`K`/`P` message tags (`create_tagged_poll`, `send_tagged_sticker`). An `e`
 on a poll or sticker always means "inline reply to", never "in this thread".
 

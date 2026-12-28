@@ -6,7 +6,7 @@ use crate::Marmot;
 use crate::conversions::{
     AppMessageRecordFfi, DiscardFailedSendResultFfi, MediaAttachmentReferenceFfi, PollTypeFfi,
     RetentionSweepDueFfi, RetentionSweepReportFfi, SecureDeleteExpiredResultFfi, SendSummaryFfi,
-    StickerRefFfi, convert_vec, group_id_from_hex,
+    StickerRefFfi, ThreadReplyContextFfi, convert_vec, group_id_from_hex,
 };
 use crate::errors::MarmotKitError;
 use crate::optional_group_id_hex;
@@ -29,6 +29,22 @@ impl Marmot {
     // -----------------------------------------------------------------------
     // Messaging
     // -----------------------------------------------------------------------
+
+    /// Check whether the local timeline can place a new thread reply. This
+    /// reads local storage only: it does not upload or publish. Returns `None`
+    /// for a missing or deleted parent, or if root evidence is missing.
+    pub fn thread_reply_context(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        parent_message_id: String,
+    ) -> Result<Option<ThreadReplyContextFfi>, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .thread_reply_context(&account_ref, &group_id, &parent_message_id)?
+            .map(Into::into))
+    }
 
     /// Send a plain UTF-8 text message. Structured payloads (reactions,
     /// replies, deletes, media) go through dedicated methods.

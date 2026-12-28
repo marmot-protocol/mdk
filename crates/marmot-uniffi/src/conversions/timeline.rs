@@ -265,6 +265,28 @@ impl From<TimelineThreadRef> for TimelineThreadRefFfi {
     }
 }
 
+/// Local root and direct-parent evidence for the thread placement tags.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ThreadReplyContextFfi {
+    pub root_message_id_hex: String,
+    pub root_author: String,
+    pub parent_author: String,
+    pub root_kind: u64,
+    pub parent_kind: u64,
+}
+
+impl From<marmot_app::ThreadReplyContext> for ThreadReplyContextFfi {
+    fn from(value: marmot_app::ThreadReplyContext) -> Self {
+        Self {
+            root_message_id_hex: value.root_message_id,
+            root_author: value.root_author,
+            parent_author: value.parent_author,
+            root_kind: value.root_kind,
+            parent_kind: value.parent_kind,
+        }
+    }
+}
+
 impl From<TimelineReplyPreview> for TimelineReplyPreviewFfi {
     fn from(value: TimelineReplyPreview) -> Self {
         let content_tokens = markdown_content_tokens(value.kind, &value.tags, &value.plaintext);

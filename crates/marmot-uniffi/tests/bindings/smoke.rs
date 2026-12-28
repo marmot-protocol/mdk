@@ -1108,6 +1108,33 @@ async fn timeline_binding_methods_are_public_and_validate_inputs() {
         );
     }
 
+    assert_eq!(
+        kit.thread_reply_context(account.clone(), group.clone(), target.clone())
+            .unwrap(),
+        None,
+        "a parent this device does not store has no context"
+    );
+    assert!(matches!(
+        kit.thread_reply_context(account.clone(), "not-hex".into(), target.clone()),
+        Err(MarmotKitError::InvalidHex { .. })
+    ));
+    assert_eq!(
+        marmot_uniffi::conversions::ThreadReplyContextFfi::from(marmot_app::ThreadReplyContext {
+            root_message_id: "root".into(),
+            root_kind: 9,
+            root_author: "root author".into(),
+            parent_kind: 1111,
+            parent_author: "parent author".into(),
+        }),
+        marmot_uniffi::conversions::ThreadReplyContextFfi {
+            root_message_id_hex: "root".into(),
+            root_author: "root author".into(),
+            parent_author: "parent author".into(),
+            root_kind: 9,
+            parent_kind: 1111,
+        }
+    );
+
     let subscribe_error = match kit
         .subscribe_timeline_messages("missing".into(), None, Some(25))
         .await

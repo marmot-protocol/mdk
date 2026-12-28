@@ -719,6 +719,15 @@ pub(crate) struct Nip46Adoptions {
     removing: HashMap<String, usize>,
 }
 
+/// Local evidence for the root and direct-parent tags of a thread reply.
+pub struct ThreadReplyContext {
+    pub root_message_id: String,
+    pub root_kind: u64,
+    pub root_author: String,
+    pub parent_kind: u64,
+    pub parent_author: String,
+}
+
 #[derive(Clone)]
 pub struct MarmotApp {
     pub(crate) inner: Arc<MarmotAppInner>,

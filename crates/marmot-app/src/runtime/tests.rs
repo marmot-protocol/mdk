@@ -2131,6 +2131,153 @@ fn profile_relay_status(
 }
 
 #[test]
+fn thread_reply_context_names_root_and_parent_or_none() {
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_DELETE};
+    use cgka_traits::{MARMOT_APP_EVENT_KIND_POLL, NIP22_COMMENT_KIND};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _account) = relayless_alice(dir.path());
+    let group = GroupId::new(vec![0xEE; 16]);
+    let [bob, carol, dave] = ["b0", "ca", "da"].map(|byte| byte.repeat(32));
+    let [root, reply, gone, hinted, below_hint, unhinted, deleted] =
+        ["01", "02", "03", "04", "05", "06", "07"].map(|byte| byte.repeat(32));
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    let record = |id: &str, sender: &str, kind: u64, tags: &[&[&str]]| {
+        storage
+            .record_app_event(&storage_sqlite::StoredAppEvent {
+                group_id_hex: hex::encode(group.as_slice()),
+                message_id_hex: id.to_owned(),
+                source_message_id_hex: None,
+                source_epoch: None,
+                direction: "received".into(),
+                sender: sender.to_owned(),
+                plaintext: "text".into(),
+                kind,
+                tags: tags
+                    .iter()
+                    .map(|tag| tag.iter().map(|value| (*value).to_owned()).collect())
+                    .collect(),
+                recorded_at: 1,
+                received_at: 1,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+    };
+    record(&root, &bob, MARMOT_APP_EVENT_KIND_CHAT, &[]);
+    record(
+        &reply,
+        &carol,
+        NIP22_COMMENT_KIND,
+        &[
+            &["E", &root],
+            &["K", "9"],
+            &["P", &bob],
+            &["e", &root],
+            &["k", "9"],
+        ],
+    );
+    // This device never stored `gone`; `hinted` carries its kind and author.
+    record(
+        &hinted,
+        &carol,
+        NIP22_COMMENT_KIND,
+        &[
+            &["E", &gone],
+            &["K", "1068"],
+            &["P", &bob],
+            &["e", &gone],
+            &["k", "1068"],
+        ],
+    );
+    record(
+        &below_hint,
+        &dave,
+        NIP22_COMMENT_KIND,
+        &[&["e", &hinted], &["k", "1111"]],
+    );
+    record(
+        &unhinted,
+        &carol,
+        NIP22_COMMENT_KIND,
+        &[&["E", &gone], &["e", &gone], &["k", "9"]],
+    );
+    record(&deleted, &bob, MARMOT_APP_EVENT_KIND_CHAT, &[]);
+    record(
+        &"08".repeat(32),
+        &bob,
+        MARMOT_APP_EVENT_KIND_DELETE,
+        &[&["e", &deleted]],
+    );
+
+    let runtime = app.runtime();
+    let context = |parent: &str| {
+        runtime
+            .thread_reply_context("alice", &group, parent)
+            .unwrap()
+            .map(|context| {
+                (
+                    context.root_message_id,
+                    context.root_kind,
+                    context.root_author,
+                    context.parent_kind,
+                    context.parent_author,
+                )
+            })
+    };
+    assert_eq!(
+        context(&root),
+        Some((
+            root.clone(),
+            MARMOT_APP_EVENT_KIND_CHAT,
+            bob.clone(),
+            MARMOT_APP_EVENT_KIND_CHAT,
+            bob.clone(),
+        )),
+        "a parent outside any thread is the root"
+    );
+    assert_eq!(
+        context(&reply),
+        Some((
+            root.clone(),
+            MARMOT_APP_EVENT_KIND_CHAT,
+            bob.clone(),
+            NIP22_COMMENT_KIND,
+            carol.clone(),
+        )),
+        "a parent in a thread passes its root on"
+    );
+    assert_eq!(
+        context(&below_hint),
+        Some((
+            gone.clone(),
+            MARMOT_APP_EVENT_KIND_POLL,
+            bob.clone(),
+            NIP22_COMMENT_KIND,
+            dave.clone(),
+        )),
+        "an ancestor's K/P names a root this device does not store"
+    );
+    for (parent, case) in [
+        (&gone, "a missing parent"),
+        (&deleted, "a deleted parent"),
+        (&unhinted, "a root without a stored row or K/P"),
+    ] {
+        assert_eq!(context(parent), None, "{case}");
+    }
+    storage
+        .execute_batch_for_test("DROP TABLE message_timeline")
+        .unwrap();
+    assert!(
+        matches!(
+            runtime.thread_reply_context("alice", &group, &root),
+            Err(AppError::Storage(_))
+        ),
+        "a storage failure is not reported as an unavailable parent"
+    );
+}
+
+#[test]
 fn account_profile_publish_endpoint_selection_centralizes_fallback_and_safety() {
     let directory = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relay(directory.path(), "wss://configured.example");
