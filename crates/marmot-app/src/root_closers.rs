@@ -7,9 +7,10 @@
 //! reaches what it happens to store (mdk#2323). Anything that opens a
 //! lock-holding resource in the root registers it here instead.
 
-use std::sync::{Arc, Mutex, RwLockReadGuard};
+use std::sync::Arc;
 
 use crate::AppError;
+use crate::lock_order::{OrderedMutex, OrderedRwLockReadGuard, StorageLockRank};
 
 /// Closes one registered resource.
 ///
@@ -48,9 +49,20 @@ impl RootCloser for storage_sqlite::DatabaseCloser {
 }
 
 /// Shared by every clone of one [`MarmotApp`][crate::MarmotApp].
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct RootClosers {
-    closers: Arc<Mutex<Vec<Box<dyn RootCloser>>>>,
+    closers: Arc<OrderedMutex<Vec<Box<dyn RootCloser>>>>,
+}
+
+impl Default for RootClosers {
+    fn default() -> Self {
+        Self {
+            closers: Arc::new(OrderedMutex::new(
+                StorageLockRank::StorageCacheLeaf,
+                Vec::new(),
+            )),
+        }
+    }
 }
 
 impl RootClosers {
@@ -63,13 +75,10 @@ impl RootClosers {
     /// list, or it has not yet passed the closed check and will refuse.
     pub(crate) fn register(
         &self,
-        _admission: &RwLockReadGuard<'_, ()>,
+        _admission: &OrderedRwLockReadGuard<'_, ()>,
         closer: impl RootCloser + 'static,
     ) {
-        let mut closers = self
-            .closers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut closers = self.closers.lock();
         // Owners such as account workers come and go; forget their resources
         // once every handle is gone so the list stays bounded.
         closers.retain(|closer| !closer.is_released());
@@ -79,12 +88,7 @@ impl RootClosers {
     /// [`RootCloser::begin_close`] on every registered resource, without
     /// waiting on any of them.
     pub(crate) fn begin_close_all(&self) {
-        for closer in self
-            .closers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-        {
+        for closer in self.closers.lock().iter() {
             closer.begin_close();
         }
     }
@@ -93,12 +97,7 @@ impl RootClosers {
     /// list. Every resource is attempted even if an earlier one fails. Returns
     /// how many were closed and the first error.
     pub(crate) fn close_all(&self) -> (usize, Option<AppError>) {
-        let closers = std::mem::take(
-            &mut *self
-                .closers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+        let closers = std::mem::take(&mut *self.closers.lock());
         let mut closed = 0;
         let mut first_error = None;
         for closer in closers {

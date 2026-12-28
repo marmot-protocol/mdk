@@ -478,7 +478,6 @@ mod tests {
                 .open
                 .chat_list
                 .lock()
-                .unwrap()
                 .was_ever_prepared()
         );
         let mut state = app.load_state("alice").unwrap();
@@ -495,7 +494,6 @@ mod tests {
                 .open
                 .chat_list
                 .lock()
-                .unwrap()
                 .is_stale()
         );
         runtime.shutdown_and_close().await.unwrap();

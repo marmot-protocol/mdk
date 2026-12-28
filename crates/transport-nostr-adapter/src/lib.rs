@@ -98,6 +98,8 @@ macro_rules! passive_subscriptions {
 pub mod compare;
 #[cfg(feature = "sdk")]
 mod finite_req;
+#[cfg(feature = "sdk")]
+mod lock_order;
 mod notification_loss;
 /// Finite history requests whose replies never reach nostr-sdk's reader, for
 /// SDK clients the relay plane builds itself.

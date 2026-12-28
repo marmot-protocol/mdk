@@ -53,7 +53,7 @@ async fn observe_startup(
 /// Concurrent cache-lock waits consume one scope each and remain snapshot-visible without evicting history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
-    clippy::await_holding_lock,
+    clippy::await_holding_invalid_type,
     reason = "the test snapshots while an independent native cache lock is held"
 )]
 async fn blocked_attachment_policy_reads_use_one_scope_each() {
@@ -61,7 +61,7 @@ async fn blocked_attachment_policy_reads_use_one_scope_each() {
     let (_dir, runtime, account) = cached_diagnostic_runtime();
     let before = runtime.accounts.app.startup_diagnostics_snapshot();
     let context = runtime.accounts.app.account_context(&account);
-    let held = context.open.storage.lock().unwrap();
+    let held = context.open.storage.lock();
     let reads: Vec<_> = (0..READS)
         .map(|_| {
             let runtime = runtime.clone();

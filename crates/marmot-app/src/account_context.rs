@@ -1,15 +1,16 @@
 //! One owner for each account's in-memory state (mdk#4936).
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
 
 use nostr_directory::DirectoryCache;
 use storage_sqlite::{SqliteAccountStorage, StorageWorkObserver};
 use tokio::sync::watch;
 
+use crate::lock_order::{OrderedMutex, OrderedMutexGuard, StorageLockRank};
 use crate::media::legacy_migration::SharedLegacyMigration;
 use crate::moderation_reports::AccountSlot;
-use crate::{AccountMediaStore, AccountOpenProgress, MarmotApp, TimelineReadPolicy, lock};
+use crate::{AccountMediaStore, AccountOpenProgress, MarmotApp, TimelineReadPolicy};
 
 /// Monotonic per-account counters bumped strictly post-commit when SQLite
 /// triggers observe new `attachment_worker_demand` rows or `media_files` /
@@ -57,20 +58,38 @@ pub(crate) struct AccountContext {
 ///
 /// Each part has its own lock. Closing the media store waits for a running sweep, a
 /// sweep can wait for a transaction, and a transaction can ask for `storage`.
-#[derive(Default)]
 pub(crate) struct OpenAccount {
-    pub(crate) storage: Mutex<Option<SqliteAccountStorage>>,
+    pub(crate) storage: OrderedMutex<Option<SqliteAccountStorage>>,
     /// The account's encrypted media store (mdk#2314), over the handle in `storage`.
     /// Its in-flight set and sweep cursor are per instance, so every caller shares
     /// this one.
-    pub(crate) media_store: Mutex<Option<AccountMediaStore>>,
+    pub(crate) media_store: OrderedMutex<Option<AccountMediaStore>>,
     /// What this process's legacy attachment migration batches saw (mdk#2314 step 6).
-    pub(crate) legacy_media_migration: Mutex<SharedLegacyMigration>,
-    pub(crate) directory: Mutex<Option<DirectoryCache>>,
+    pub(crate) legacy_media_migration: OrderedMutex<SharedLegacyMigration>,
+    pub(crate) directory: OrderedMutex<Option<DirectoryCache>>,
     /// Whether the account's state was prepared for use. Read and written only under
     /// `MarmotAppInner::account_preparation`.
     pub(crate) ready: AtomicBool,
-    pub(crate) chat_list: Mutex<ChatListPreparation>,
+    pub(crate) chat_list: OrderedMutex<ChatListPreparation>,
+}
+
+impl Default for OpenAccount {
+    fn default() -> Self {
+        Self {
+            storage: OrderedMutex::new(StorageLockRank::AccountStorageCache, None),
+            media_store: OrderedMutex::new(StorageLockRank::MediaStoreCache, None),
+            legacy_media_migration: OrderedMutex::new(
+                StorageLockRank::StorageCacheLeaf,
+                SharedLegacyMigration::default(),
+            ),
+            directory: OrderedMutex::new(StorageLockRank::StorageCacheLeaf, None),
+            ready: AtomicBool::new(false),
+            chat_list: OrderedMutex::new(
+                StorageLockRank::StorageCacheLeaf,
+                ChatListPreparation::default(),
+            ),
+        }
+    }
 }
 
 impl OpenAccount {
@@ -79,8 +98,8 @@ impl OpenAccount {
     pub(crate) fn lock_current_storage(
         &self,
         storage: &SqliteAccountStorage,
-    ) -> Option<MutexGuard<'_, Option<SqliteAccountStorage>>> {
-        let current = lock(&self.storage);
+    ) -> Option<OrderedMutexGuard<'_, Option<SqliteAccountStorage>>> {
+        let current = self.storage.lock();
         current
             .as_ref()
             .is_some_and(|current| current.shares_connection_with(storage))
@@ -140,7 +159,7 @@ impl MarmotApp {
     /// app. It takes the account's own label: an npub or another reference to
     /// the account would get a context of its own.
     pub(crate) fn account_context(&self, label: &str) -> Arc<AccountContext> {
-        let mut contexts = lock(&self.inner.account_contexts);
+        let mut contexts = self.inner.account_contexts.lock();
         if let Some(context) = contexts.get(label) {
             return context.clone();
         }
@@ -160,7 +179,7 @@ impl MarmotApp {
         if !deleted && !matches!(self.account_dir(label).try_exists(), Ok(false)) {
             return;
         }
-        if let Some(context) = lock(&self.inner.account_contexts).get_mut(label) {
+        if let Some(context) = self.inner.account_contexts.lock().get_mut(label) {
             *context = Arc::new(AccountContext {
                 block_list_edit: context.block_list_edit.clone(),
                 sticker_edit: context.sticker_edit.clone(),

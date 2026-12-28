@@ -152,6 +152,7 @@ mod nip46;
 mod nostr_secret;
 mod nostr_verification;
 pub use nip46::{Nip46Error, Nip46Permissions, Nip46Session, Nip46State, Nip46Status};
+mod lock_order;
 mod notification_settings;
 mod notifications;
 #[cfg(test)]
@@ -830,7 +831,8 @@ struct OpenSharedStorage {
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     /// By account label; see [`MarmotApp::account_context`].
-    account_contexts: Arc<Mutex<HashMap<String, Arc<account_context::AccountContext>>>>,
+    account_contexts:
+        Arc<lock_order::OrderedMutex<HashMap<String, Arc<account_context::AccountContext>>>>,
     /// Per-account serialization lane shared by native relay-list setters,
     /// bootstrap relay-list publication, and consent-gated relay repairs from
     /// validation through relay acknowledgement and local directory cache
@@ -859,7 +861,7 @@ pub(crate) struct MarmotAppInner {
     /// lease is an advisory lock on a file *inside the Marmot root*, so on iOS
     /// it counts against the same App Group suspension rule as the databases
     /// (see [`MarmotApp::close_storage`]).
-    pub(crate) root_runtime_lease: Arc<Mutex<Option<MarmotRootRuntimeLease>>>,
+    pub(crate) root_runtime_lease: Arc<lock_order::OrderedMutex<Option<MarmotRootRuntimeLease>>>,
     /// Account setup and signer handoff share one guard across runtime handles.
     pub(crate) onboarding_transactions:
         Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
@@ -877,7 +879,7 @@ pub(crate) struct MarmotAppInner {
     /// latched: database opens hold the read side across create-and-publish,
     /// [`MarmotApp::close_storage`] holds the write side across its whole teardown.
     /// See [`MarmotApp::begin_storage_open`].
-    pub(crate) storage_lifecycle: Arc<RwLock<()>>,
+    pub(crate) storage_lifecycle: Arc<lock_order::OrderedRwLock<()>>,
     /// What [`MarmotApp::close_storage`] closes: every resource in the root that
     /// can hold a file lock, registered when it opens under
     /// `storage_lifecycle`. The handles in `account_contexts` and
@@ -948,7 +950,7 @@ pub(crate) struct MarmotAppInner {
     /// an external ratchet tree with a small group.
     #[cfg(test)]
     pub(crate) test_ratchet_tree_inline_threshold_bytes: Option<usize>,
-    shared_storage: Arc<Mutex<Option<OpenSharedStorage>>>,
+    shared_storage: Arc<lock_order::OrderedMutex<Option<OpenSharedStorage>>>,
     pub(crate) presentation_signals: Arc<chat_presentation::signals::PresentationSignals>,
     /// Live KeyPackages of this app's accounts that their clients have not
     /// checked for new sign-ins yet (mdk#2628 3.2).
@@ -972,7 +974,7 @@ pub(crate) struct MarmotAppInner {
     pub(crate) signing_out_accounts: Arc<Mutex<HashMap<String, usize>>>,
     /// Held while an account's state is prepared for use, and while what is open for
     /// an account is dropped: one at a time, whichever account it is.
-    pub(crate) account_preparation: Arc<Mutex<()>>,
+    pub(crate) account_preparation: Arc<lock_order::OrderedMutex<()>>,
     pub(crate) audit_log_source: Arc<Mutex<AuditLogSource>>,
     pub(crate) audit_recorders: Arc<Mutex<HashMap<String, audit_log::AuditRecorderSlot>>>,
     pub(crate) product_analytics: marmot_observability::ProductRecorder,
@@ -980,7 +982,7 @@ pub(crate) struct MarmotAppInner {
     pub(crate) external_signers: Arc<Mutex<HashMap<String, RegisteredExternalSigner>>>,
     pub(crate) nip46_owner: Arc<()>,
     pub(crate) nip46_sessions: Arc<Mutex<HashMap<String, Nip46Session>>>,
-    pub(crate) nip46_adoptions: Arc<Mutex<Nip46Adoptions>>,
+    pub(crate) nip46_adoptions: Arc<lock_order::OrderedMutex<Nip46Adoptions>>,
     pub(crate) public_indexer_copy_tasks: Arc<Mutex<PublicIndexerCopyTasks>>,
     /// In-memory view of the persisted per-kind authoring floors; see
     /// `sign_replaceable_identity_event`.
@@ -2497,9 +2499,15 @@ impl MarmotApp {
         );
         let root_path = root;
         let storage_closed = Arc::new(AtomicBool::new(false));
-        let storage_lifecycle = Arc::new(RwLock::new(()));
+        let storage_lifecycle = Arc::new(lock_order::OrderedRwLock::new(
+            lock_order::StorageLockRank::StorageLifecycle,
+            (),
+        ));
         let root_closers = root_closers::RootClosers::default();
-        let shared_storage = Arc::new(Mutex::new(None));
+        let shared_storage = Arc::new(lock_order::OrderedMutex::new(
+            lock_order::StorageLockRank::StorageCacheLeaf,
+            None,
+        ));
         let relay_caps = relay_caps::RelayCapsCache::with_storage_opener({
             let root_path = root_path.clone();
             let storage_closed = Arc::clone(&storage_closed);
@@ -2532,7 +2540,10 @@ impl MarmotApp {
                 #[cfg(test)]
                 recovery_runner_paused_idle: tokio::sync::watch::channel(Default::default()).0,
                 root: root_path,
-                root_runtime_lease: Arc::new(Mutex::new(None)),
+                root_runtime_lease: Arc::new(lock_order::OrderedMutex::new(
+                    lock_order::StorageLockRank::StorageCacheLeaf,
+                    None,
+                )),
                 onboarding_transactions: Arc::default(),
                 forget_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 storage_closed,
@@ -2549,7 +2560,10 @@ impl MarmotApp {
                 #[cfg(any(test, feature = "test-support"))]
                 test_session_clock: None,
                 config,
-                account_contexts: Arc::default(),
+                account_contexts: Arc::new(lock_order::OrderedMutex::new(
+                    lock_order::StorageLockRank::AccountContexts,
+                    HashMap::new(),
+                )),
                 relay_list_edit_locks: Arc::default(),
                 acknowledged_relay_list_heads: Arc::default(),
                 moderation_reports: Arc::default(),
@@ -2594,7 +2608,10 @@ impl MarmotApp {
                 device_group_wakes: Arc::new(Default::default()),
                 unlinked_publish_stops: Arc::default(),
                 signing_out_accounts: Arc::default(),
-                account_preparation: Arc::default(),
+                account_preparation: Arc::new(lock_order::OrderedMutex::new(
+                    lock_order::StorageLockRank::AccountPreparation,
+                    (),
+                )),
                 audit_log_source: Arc::default(),
                 audit_recorders: Arc::default(),
                 product_analytics,
@@ -2602,7 +2619,10 @@ impl MarmotApp {
                 external_signers: Arc::new(Mutex::new(HashMap::new())),
                 nip46_owner: Arc::new(()),
                 nip46_sessions: Arc::default(),
-                nip46_adoptions: Arc::default(),
+                nip46_adoptions: Arc::new(lock_order::OrderedMutex::new(
+                    lock_order::StorageLockRank::StorageCacheLeaf,
+                    Nip46Adoptions::default(),
+                )),
                 public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
                 replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
                 relay_list_replication: Arc::default(),
@@ -2646,10 +2666,7 @@ impl MarmotApp {
             );
         }
         let app = Self::with_resolved_root(root, relay_urls, account_home, config);
-        *app.inner
-            .root_runtime_lease
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(lease);
+        *app.inner.root_runtime_lease.lock() = Some(lease);
         audit_log::cleanup_expired_audit_logs(&app);
         Ok(app)
     }
@@ -2660,7 +2677,7 @@ impl MarmotApp {
 
     #[cfg(test)]
     fn account_storage_cached_for_test(&self, label: &str) -> bool {
-        lock(&self.account_context(label).open.storage).is_some()
+        self.account_context(label).open.storage.lock().is_some()
     }
 
     #[cfg(test)]
@@ -7218,14 +7235,22 @@ impl MarmotApp {
                 MAX_SEEN_EVENT_IDS,
                 TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
             )?;
-        lock(&self.account_context(&state.label).open.chat_list).invalidate();
+        self.account_context(&state.label)
+            .open
+            .chat_list
+            .lock()
+            .invalidate();
         Ok(())
     }
 
     /// Rebuild `label`'s chat list on its next read and wake presentation,
     /// without writing anything.
     pub(crate) fn invalidate_chat_list_projection(&self, label: &str) {
-        lock(&self.account_context(label).open.chat_list).invalidate();
+        self.account_context(label)
+            .open
+            .chat_list
+            .lock()
+            .invalidate();
         self.inner.presentation_signals.wake_account(label);
     }
 
@@ -7303,7 +7328,11 @@ impl MarmotApp {
         // another dirty group; a later full-list query performs that rebuild.
         // A single-row refresh does not prove the full projection is warmed.
         if has_other_dirty_groups {
-            lock(&self.account_context(&delta.label).open.chat_list).invalidate();
+            self.account_context(&delta.label)
+                .open
+                .chat_list
+                .lock()
+                .invalidate();
         }
         Ok(row)
     }
@@ -7339,7 +7368,11 @@ impl MarmotApp {
             Ok::<_, AppError>(result?.did_delete())
         })?;
         self.inner.presentation_signals.wake_account(label);
-        lock(&self.account_context(label).open.chat_list).invalidate();
+        self.account_context(label)
+            .open
+            .chat_list
+            .lock()
+            .invalidate();
         Ok(deleted)
     }
 
@@ -7393,7 +7426,7 @@ impl MarmotApp {
         .entered();
         let account = self.account_home().account(account_ref)?;
         let label = account.label.as_str();
-        let _preparation = lock(&self.inner.account_preparation);
+        let _preparation = self.inner.account_preparation.lock();
         let context = self.account_context(label);
         if context.open.ready.load(Ordering::Acquire) {
             return Ok(account);
@@ -7449,7 +7482,7 @@ impl MarmotApp {
         // moves the generation past it, so the list stays stale for the
         // next read instead of the rebuild clearing a mark it never saw.
         let (stale, generation) = {
-            let list = lock(&context.open.chat_list);
+            let list = context.open.chat_list.lock();
             if list.is_current() {
                 return Ok(());
             }
@@ -7477,7 +7510,7 @@ impl MarmotApp {
         if matches!(current, Some(None)) {
             return Ok(());
         }
-        lock(&context.open.chat_list).record_prepared(generation);
+        context.open.chat_list.lock().record_prepared(generation);
         Ok(())
     }
 
@@ -7696,17 +7729,9 @@ impl MarmotApp {
                 .contended_storage_closes
                 .fetch_add(1, Ordering::Release);
         }
-        let _lifecycle = self
-            .inner
-            .storage_lifecycle
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lifecycle = self.inner.storage_lifecycle.write();
         self.inner.storage_closed.store(true, Ordering::Release);
-        self.inner
-            .nip46_adoptions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .closed = true;
+        self.inner.nip46_adoptions.lock().closed = true;
         let _ = self.abort_all_public_indexer_copies();
         self.stop_emoji_set_installs();
         self.inner.presentation_signals.catalog_changed();
@@ -7714,14 +7739,17 @@ impl MarmotApp {
         // Empty the lookup caches so nothing reaches a closed handle through
         // them, but keep their handles alive until the closers below have
         // closed them explicitly rather than by a last drop.
-        let contexts = lock(&self.inner.account_contexts)
+        let contexts = self
+            .inner
+            .account_contexts
+            .lock()
             .iter()
             .map(|(label, context)| (label.clone(), context.clone()))
             .collect::<Vec<_>>();
         let account_storages = contexts
             .iter()
             .filter_map(|(label, context)| {
-                let storage = lock(&context.open.storage).take()?;
+                let storage = context.open.storage.lock().take()?;
                 let _ = self
                     .inner
                     .presentation_signals
@@ -7741,17 +7769,12 @@ impl MarmotApp {
         let directory_caches = contexts
             .iter()
             .map(|(_, context)| {
-                *lock(&context.open.media_store) = None;
-                *lock(&context.open.legacy_media_migration) = Default::default();
-                lock(&context.open.directory).take()
+                *context.open.media_store.lock() = None;
+                *context.open.legacy_media_migration.lock() = Default::default();
+                context.open.directory.lock().take()
             })
             .collect::<Vec<_>>();
-        let shared_storage = self
-            .inner
-            .shared_storage
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let shared_storage = self.inner.shared_storage.lock().take();
 
         // Every lock-holding resource in the root registered a closer when it
         // opened, including each account engine's own `session.sqlite`
@@ -7761,13 +7784,7 @@ impl MarmotApp {
         drop((account_storages, directory_caches, shared_storage));
 
         // Last: the lease guards the databases, so it outlives them.
-        drop(
-            self.inner
-                .root_runtime_lease
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take(),
-        );
+        drop(self.inner.root_runtime_lease.lock().take());
         self.inner
             .storage_close_completed
             .store(true, Ordering::Release);
@@ -7858,12 +7875,8 @@ impl MarmotApp {
     fn begin_storage_open(
         &self,
         database: &'static str,
-    ) -> Result<RwLockReadGuard<'_, ()>, AppError> {
-        let guard = self
-            .inner
-            .storage_lifecycle
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ) -> Result<lock_order::OrderedRwLockReadGuard<'_, ()>, AppError> {
+        let guard = self.inner.storage_lifecycle.read();
         self.ensure_storage_open(database)?;
         Ok(guard)
     }
@@ -7876,13 +7889,7 @@ impl MarmotApp {
         work: impl FnOnce() -> Result<T, AppError>,
     ) -> Result<Option<T>, AppError> {
         let _storage = self.begin_storage_open("audit export")?;
-        if self
-            .inner
-            .root_runtime_lease
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_none()
-        {
+        if self.inner.root_runtime_lease.lock().is_none() {
             return Err(AppError::AuditLogUpload(
                 "audit export requires exclusive root ownership".into(),
             ));
@@ -7899,7 +7906,11 @@ impl MarmotApp {
         &self,
         label: &str,
     ) -> media::legacy_migration::SharedLegacyMigration {
-        lock(&self.account_context(label).open.legacy_media_migration).clone()
+        self.account_context(label)
+            .open
+            .legacy_media_migration
+            .lock()
+            .clone()
     }
 
     /// The account's encrypted media store over `storage`, the caller's
@@ -7916,7 +7927,7 @@ impl MarmotApp {
     ) -> Result<AccountMediaStore, AppError> {
         let _lifecycle = self.begin_storage_open("media store")?;
         let context = self.account_context(label);
-        let mut current = lock(&context.open.media_store);
+        let mut current = context.open.media_store.lock();
         // Only the account's current handle may own its store. Removal drops
         // the cached handle before it evicts the store under this lock, so a
         // caller still holding an evicted handle can neither recreate a store
@@ -7952,7 +7963,7 @@ impl MarmotApp {
     /// that `shutdown_and_close` or a removal let go of.
     pub(crate) fn open_account_storage(&self, label: &str) -> Option<SqliteAccountStorage> {
         self.ensure_storage_open("account storage").ok()?;
-        lock(&self.account_context(label).open.storage).clone()
+        self.account_context(label).open.storage.lock().clone()
     }
 
     /// Observe account-open admission before analytics or cache locks; preserve the original storage result.
@@ -7999,7 +8010,7 @@ impl MarmotApp {
     ) -> Result<SqliteAccountStorage, AppError> {
         self.ensure_storage_open("account storage")?;
         // Looked up each time: a removal this open waits for gives the label a new context.
-        let cached = || lock(&self.account_context(label).open.storage).clone();
+        let cached = || self.account_context(label).open.storage.lock().clone();
         if let Some(storage) = cached() {
             return Ok(storage);
         }
@@ -8114,7 +8125,7 @@ impl MarmotApp {
             .root_closers
             .register(&lifecycle, storage.closer());
         let context = self.account_context(label);
-        Ok(lock(&context.open.storage).get_or_insert(storage).clone())
+        Ok(context.open.storage.lock().get_or_insert(storage).clone())
     }
 
     pub(crate) fn record_account_app_event(
@@ -8842,14 +8853,14 @@ impl MarmotApp {
         work()
     }
 
-    fn lock_account_preparation_for_eviction(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock_account_preparation_for_eviction(&self) -> lock_order::OrderedMutexGuard<'_, ()> {
         #[cfg(test)]
         ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.with(|signal| {
             if let Some(signal) = signal.take() {
                 let _ = signal.send(());
             }
         });
-        lock(&self.inner.account_preparation)
+        self.inner.account_preparation.lock()
     }
 
     /// Let go of what is open for `label`, for an account that stays on disk. To
@@ -8858,7 +8869,11 @@ impl MarmotApp {
         self.drop_account_caches_under(&self.lock_account_preparation_for_eviction(), label);
     }
 
-    fn drop_account_caches_under(&self, _preparation: &std::sync::MutexGuard<'_, ()>, label: &str) {
+    fn drop_account_caches_under(
+        &self,
+        _preparation: &lock_order::OrderedMutexGuard<'_, ()>,
+        label: &str,
+    ) {
         // Close live bounded windows before a label can bind to another store.
         let _ = self
             .inner
@@ -8880,18 +8895,18 @@ impl MarmotApp {
             ready,
             chat_list,
         } = &context.open;
-        *lock(storage) = None;
+        *storage.lock() = None;
         {
             // Evict and close under one lock, so no creator can observe the
             // empty entry before the latch is tripped.
-            let mut store = lock(media_store);
+            let mut store = media_store.lock();
             *store = None;
             self.inner.close_registry.close(&media_close_key(label));
         }
-        *lock(legacy_media_migration) = Default::default();
-        *lock(directory) = None;
+        *legacy_media_migration.lock() = Default::default();
+        *directory.lock() = None;
         ready.store(false, Ordering::Release);
-        lock(chat_list).invalidate();
+        chat_list.lock().invalidate();
     }
 
     fn shared_storage_path(&self) -> PathBuf {
@@ -9354,9 +9369,9 @@ pub(crate) fn external_signer_error(
 fn open_shared_storage_from_handles(
     root: &Path,
     storage_closed: &AtomicBool,
-    storage_lifecycle: &RwLock<()>,
+    storage_lifecycle: &lock_order::OrderedRwLock<()>,
     root_closers: &root_closers::RootClosers,
-    shared_storage: &Mutex<Option<OpenSharedStorage>>,
+    shared_storage: &lock_order::OrderedMutex<Option<OpenSharedStorage>>,
 ) -> Result<OpenSharedStorage, AppError> {
     let check_open = || {
         if storage_closed.load(Ordering::Acquire) {
@@ -9367,17 +9382,10 @@ fn open_shared_storage_from_handles(
         Ok(())
     };
     check_open()?;
-    if let Some(storage) = shared_storage
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .cloned()
-    {
+    if let Some(storage) = shared_storage.lock().as_ref().cloned() {
         return Ok(storage);
     }
-    let lifecycle = storage_lifecycle
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lifecycle = storage_lifecycle.read();
     check_open()?;
     let _span = tracing::debug_span!(
         target: "marmot_app::storage",
@@ -9395,9 +9403,7 @@ fn open_shared_storage_from_handles(
         Arc::from(root.canonicalize()?)
     };
     root_closers.register(&lifecycle, storage.closer());
-    let mut shared = shared_storage
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut shared = shared_storage.lock();
     Ok(shared
         .get_or_insert_with(|| OpenSharedStorage { root, storage })
         .clone())

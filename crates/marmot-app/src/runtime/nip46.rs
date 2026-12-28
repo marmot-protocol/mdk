@@ -208,13 +208,7 @@ impl MarmotAppRuntime {
         work: impl Future<Output = Result<T, AppError>> + Send + 'static,
     ) -> Result<T, AppError> {
         let task = {
-            let mut adoptions = self
-                .accounts
-                .app
-                .inner
-                .nip46_adoptions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut adoptions = self.accounts.app.inner.nip46_adoptions.lock();
             self.shared.lifecycle().ensure_running()?;
             self.accounts.app.ensure_storage_open("NIP-46 adoption")?;
             if adoptions.closed {
@@ -233,7 +227,6 @@ impl MarmotAppRuntime {
                 if let Some(registry) = registry.upgrade() {
                     registry
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .active
                         .retain(|adoption| !adoption.finished());
                 }
@@ -335,13 +328,7 @@ impl MarmotAppRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let session = sessions.get(&account.account_id_hex)?.clone();
         let blocked = {
-            let adoptions = self
-                .accounts
-                .app
-                .inner
-                .nip46_adoptions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let adoptions = self.accounts.app.inner.nip46_adoptions.lock();
             adoptions.closed
                 || adoptions.removing.contains_key(&account.account_id_hex)
                 || adoptions
@@ -465,12 +452,7 @@ impl AccountManager {
     pub(super) async fn finish_nip46_adoptions(&self, scope: Nip46AdoptionScope) {
         let owner = Arc::downgrade(&self.nip46_adoption_owner);
         let mut active = {
-            let mut adoptions = self
-                .app
-                .inner
-                .nip46_adoptions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut adoptions = self.app.inner.nip46_adoptions.lock();
             if matches!(scope, Nip46AdoptionScope::App) {
                 adoptions.closed = true;
             }
@@ -507,13 +489,7 @@ impl AccountManager {
     }
 
     fn nip46_cleanup_stopping(&self) -> bool {
-        let closing = self
-            .app
-            .inner
-            .nip46_adoptions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .closed;
+        let closing = self.app.inner.nip46_adoptions.lock().closed;
         closing || self.shared.lifecycle().is_stopping()
     }
 

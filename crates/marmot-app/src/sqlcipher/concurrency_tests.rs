@@ -275,8 +275,17 @@ fn database_lock_is_stable_across_file_creation_and_parent_aliases() {
         ));
     }
     let different = database_open_lock(&dir.path().join("other.sqlite"));
+    assert!(!Arc::ptr_eq(&before, &different));
     let _first = before.lock();
-    let _second = different.lock();
+    // Unrelated database open locks do not block each other across threads.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _second = different.lock();
+            })
+            .join()
+            .unwrap();
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

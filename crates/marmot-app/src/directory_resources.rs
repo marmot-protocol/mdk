@@ -13,7 +13,7 @@ use cgka_traits::TransportEndpoint;
 use storage_sqlite::SqliteSharedStorage;
 
 use crate::{
-    APP_CACHE_DB_FILE, AccountRelayListStatus, AppError, MarmotApp, SqlcipherDatabaseKind, lock,
+    APP_CACHE_DB_FILE, AccountRelayListStatus, AppError, MarmotApp, SqlcipherDatabaseKind,
 };
 use crate::{ProductFamily, ProductUnit};
 use marmot_observability::ProductOperation;
@@ -243,7 +243,7 @@ impl MarmotApp {
 
     #[cfg(test)]
     pub(crate) fn directory_cache_cached_for_test(&self, label: &str) -> bool {
-        lock(&self.account_context(label).open.directory).is_some()
+        self.account_context(label).open.directory.lock().is_some()
     }
 
     pub fn account_relay_list_status(
@@ -302,7 +302,7 @@ impl MarmotApp {
     ) -> Result<DirectoryCache, AppError> {
         self.ensure_storage_open("directory cache")?;
         // Looked up each time: a removal this open waits for gives the label a new context.
-        let cached = || lock(&self.account_context(label).open.directory).clone();
+        let cached = || self.account_context(label).open.directory.lock().clone();
         if let Some(cache) = cached() {
             return Ok(cache);
         }
@@ -344,7 +344,7 @@ impl MarmotApp {
         // a later `close_storage`; see `MarmotApp::begin_storage_open`.
         self.inner.root_closers.register(&lifecycle, cache.closer());
         let context = self.account_context(label);
-        Ok(lock(&context.open.directory).get_or_insert(cache).clone())
+        Ok(context.open.directory.lock().get_or_insert(cache).clone())
     }
 
     pub(crate) fn directory_caches(&self) -> Result<Vec<DirectoryCache>, AppError> {
