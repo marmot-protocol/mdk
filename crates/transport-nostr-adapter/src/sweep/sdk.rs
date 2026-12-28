@@ -32,7 +32,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::TransportEndpointRejectionCategory;
 use nostr_sdk::prelude::{
-    Client, EventId, Filter, Relay, RelayUrl, SyncDirection, SyncOptions, Timestamp,
+    Client, EventId, Filter, Relay, RelayStatus, RelayUrl, SyncDirection, SyncOptions, Timestamp,
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -44,7 +44,10 @@ use super::{
 use crate::NostrSdkRelayClient;
 use crate::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
 use crate::finite_req::{FiniteEnd, FiniteFetchOutcome, FiniteLimits, FiniteReply, FiniteRequests};
-use crate::sdk_client::{NegCompared, neg_sync_dry_run, sweep_finite_requests, sweep_neg_credit};
+use crate::sdk_client::{
+    NegBounds, NegCompared, neg_sync_dry_run, sweep_finite_requests, sweep_neg_credit,
+    while_connecting,
+};
 
 /// Default bytes one reply may carry. A full wok page is 5,000 events.
 const REPLY_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -108,21 +111,42 @@ impl SdkSweepRelay {
         self
     }
 
+    /// The most one [`CompareRelay`] comparison may take under
+    /// `request_timeout`, which bounds each wait for the relay's next reply:
+    /// half as long again, so a comparison of several rounds that keep coming
+    /// can finish (mdk#4966). A relay whose replies never converge is cut here
+    /// and read as timed out, so a caller's own deadline must be longer, or it
+    /// is never held to account. Other traffic on the connection can restart the
+    /// SDK's wait for one reply, but never move this deadline.
+    ///
+    /// A sweep's own exchange, for a saturated second, takes no more than
+    /// `request_timeout` in all: it shares its caller's deadline with the
+    /// slices before it.
+    pub fn comparison_timeout(request_timeout: Duration) -> Duration {
+        request_timeout.saturating_add(request_timeout / 2)
+    }
+
     /// A NIP-77 comparison of `filter` with `items` that downloads nothing,
-    /// under the request timeout. An interruption drops it: it carries ids,
-    /// not events, so there is nothing to meter.
+    /// under the request timeout for each reply and `total` in all. An
+    /// interruption drops it: it carries ids, not events, so there is nothing
+    /// to meter.
     async fn neg_compare(
         &self,
         relay: &Relay,
         filter: Filter,
         items: Vec<(EventId, Timestamp)>,
+        total: Duration,
     ) -> Result<NegCompared, NegFailure> {
         let options = SyncOptions::new()
             .initial_timeout(self.request_timeout)
             .idle_timeout(self.request_timeout)
             .direction(SyncDirection::Down)
             .dry_run();
-        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let started = tokio::time::Instant::now();
+        let bounds = NegBounds {
+            credit: started + self.request_timeout,
+            exchange: started + total,
+        };
         tokio::select! {
             compared = neg_sync_dry_run(
                 relay,
@@ -130,7 +154,7 @@ impl SdkSweepRelay {
                 items,
                 options,
                 self.neg_credit.clone(),
-                deadline,
+                bounds,
             ) => compared,
             () = self.interrupted.cancelled() => {
                 Err(NegFailure::Unreachable(UnreachableKind::Disconnected))
@@ -330,22 +354,28 @@ impl SweepRelay for SdkSweepRelay {
                 &relay,
                 route.second_filter(second, second).limit(SECOND_NEG_LIMIT),
                 Vec::new(),
+                self.request_timeout,
             )
             .await
         {
             Ok(compared) => compared.remote,
             Err(NegFailure::Declined(reason)) => return self.second_declined(reason),
             Err(NegFailure::Closed(reason)) => return self.second_refused(reason),
-            // A relay that ignores an unadvertised NEG-OPEN still answered its REQ.
-            Err(NegFailure::Unreachable(UnreachableKind::TimedOut)) if self.caps.is_none() => {
+            // A relay that ignores an unadvertised NEG-OPEN, or hangs up on it,
+            // still answered its REQ. Were it read as unreachable, a relay that
+            // hangs up on every NEG-OPEN would be cooled down for all its
+            // routes. One this client shut down said nothing.
+            Err(NegFailure::HungUp | NegFailure::Unreachable(UnreachableKind::TimedOut))
+                if self.caps.is_none() && relay.status() != RelayStatus::Shutdown =>
+            {
                 return SecondReply::Inconclusive;
             }
             Err(NegFailure::Unreachable(kind)) => return SecondReply::Unreachable(kind),
             Err(NegFailure::Unproven) => return SecondReply::Unproven,
             Err(NegFailure::Inconclusive) => return SecondReply::Inconclusive,
-            // Not the relay's answer: retried like a dropped connection, never
-            // a second the relay cannot prove.
-            Err(NegFailure::Local) => {
+            // A local fault is not the relay's answer: retried like a dropped
+            // connection, never a second the relay cannot prove.
+            Err(NegFailure::HungUp | NegFailure::Local) => {
                 return SecondReply::Unreachable(UnreachableKind::Disconnected);
             }
         };
@@ -418,6 +448,12 @@ impl CompareRelay for SdkSweepRelay {
         self.caps.unwrap_or_default()
     }
 
+    async fn while_connecting(&self) {
+        if let Ok(Some(relay)) = self.client.relay(&self.endpoint).await {
+            while_connecting(&relay, self.request_timeout).await;
+        }
+    }
+
     async fn compare(
         &self,
         route: SweepRoute,
@@ -437,6 +473,7 @@ impl CompareRelay for SdkSweepRelay {
                 &relay,
                 route.second_filter(window.since, window.until).limit(limit),
                 items,
+                Self::comparison_timeout(self.request_timeout),
             )
             .await
         {
@@ -450,8 +487,10 @@ impl CompareRelay for SdkSweepRelay {
             Err(NegFailure::Unreachable(kind)) => CompareReply::Unreachable(kind),
             // A comparison falls back to a sweep either way.
             Err(NegFailure::Unproven | NegFailure::Inconclusive) => CompareReply::Unsupported,
-            // Not the relay's fault: retried like a dropped connection.
-            Err(NegFailure::Local) => CompareReply::Unreachable(UnreachableKind::Disconnected),
+            // A local fault is not the relay's: retried like a dropped connection.
+            Err(NegFailure::HungUp | NegFailure::Local) => {
+                CompareReply::Unreachable(UnreachableKind::Disconnected)
+            }
         }
     }
 
@@ -503,6 +542,10 @@ pub(crate) enum NegFailure {
     /// never began reconciling.
     Declined(ClosedReason),
     Unreachable(UnreachableKind),
+    /// The relay was not connected, or its connection ended before it answered
+    /// the NEG-OPEN: perhaps how it refuses one. A connection lost after an
+    /// answer is [`Self::Unreachable`].
+    HungUp,
     /// The relay said it lacks NIP-77: the second stays unproven.
     Unproven,
     /// An exchange that proved nothing this time (a malformed message, an
@@ -515,6 +558,7 @@ pub(crate) enum NegFailure {
 #[cfg(test)]
 mod tests {
     use cgka_traits::TransportEndpointRejectionCategory as Category;
+    use nostr_sdk::local_relay::LocalRelay;
 
     use super::*;
 
@@ -616,6 +660,20 @@ mod tests {
         );
     }
 
+    /// Half as long again: more than one reply's wait, so slow rounds can
+    /// finish, and less than twice it, the shortest caller deadline in use.
+    #[test]
+    fn a_comparison_may_outlast_one_reply_by_half() {
+        assert_eq!(
+            SdkSweepRelay::comparison_timeout(Duration::from_secs(5)),
+            Duration::from_millis(7_500)
+        );
+        assert_eq!(
+            SdkSweepRelay::comparison_timeout(Duration::MAX),
+            Duration::MAX
+        );
+    }
+
     #[tokio::test]
     async fn an_endpoint_missing_from_the_pool_stays_unreachable() {
         let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
@@ -655,11 +713,24 @@ mod tests {
     /// and never reads it as a second the relay cannot prove.
     #[tokio::test]
     async fn a_local_negentropy_fault_is_retried_not_unproven() {
+        let served = LocalRelay::builder().build();
+        served.run().await.unwrap();
+        let endpoint = served.url().await;
         let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
-        let endpoint = RelayUrl::parse("wss://local-fault.invalid").unwrap();
-        // In the pool but never connected: nothing is dialed.
         sdk.client().add_relay(endpoint.clone()).await.unwrap();
+        sdk.client()
+            .connect()
+            .and_wait(Duration::from_secs(20))
+            .await;
         let relay = test_relay(&sdk, endpoint);
+        // Connected, so only the credit can fail it.
+        let route = SweepRoute::Group {
+            nostr_group_id: [7; 32],
+        };
+        assert!(matches!(
+            relay.fetch_second(route, 1, Some(500)).await,
+            SecondReply::Complete(events) if events.is_empty()
+        ));
         // A closed NEG credit fails before anything is sent.
         relay.neg_credit.close();
         assert_disconnected(&relay).await;

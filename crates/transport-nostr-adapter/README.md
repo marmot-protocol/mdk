@@ -275,9 +275,14 @@ NEG-ERR before any NIP-77 reply, a NOTICE the SDK reads as "negentropy not suppo
 `unknown cmd`, `negentropy` or `NEG-`), or more ids for the second than one exchange lists. That second is
 unproven, as under a document that omits NIP-77 (mdk#3264): a relay with no document that cannot take NIP-77
 messages can never prove it, so holding newer live messages behind it buys nothing. An `auth-required:` or `error:`
-refusal, silence, or a failure after the relay began reconciling leaves it inconclusive. That count is proof only for kinds everyone may read, as kind 445 is: strfry spends its cap on events it withholds. `rate-limited:` refusals are waited out; unreachable relays and refusals are
-reported apart from "answered, nothing new". Each call reports its covered slices (with their proof) and one
-outcome for the caller's backoff. Fullness uses the raw received count before SDK validation: a raw page of
+refusal, silence, a connection that ends before the relay answers the comparison, or a failure other than a lost
+connection after the relay began reconciling leaves the second inconclusive. A connection lost after the relay
+answered, or to this client's own shutdown, reads as an unreachable relay. All of that is about the comparison. The
+fetch of the listed ids that follows is an ordinary REQ: silence or a lost connection there always reads as
+unreachable. That count is proof only for kinds everyone may read, as kind 445 is: strfry spends its cap on events
+it withholds. `rate-limited:` refusals are waited out; unreachable relays and refusals are reported apart from
+"answered, nothing new". Each call reports its covered slices (with their proof)
+and one outcome for the caller's backoff. Fullness uses the raw received count before SDK validation: a raw page of
 500 with one invalid signature still counts as full even though only 499 events survive. The wire sweep regression
 keeps all 1,200 valid historical events exact and oldest first across that boundary. `SdkSweepRelay` (`sdk` feature) runs it over a relay already in a
 `NostrSdkRelayClient`'s pool. The sweep reads NIP-67 hints from nostr-sdk's typed EOSE, and
@@ -296,11 +301,19 @@ under the relay's cap). A window whose relay set reaches the 16,384-item limit m
 is certified once every id the relay named is fetched; a call cut by its deadline, its event or byte budget, a
 withheld id or a refusal hands over what it fetched uncertified, so its caller holds those events and the next call
 resumes without fetching them again. A cut fetch is interrupted as a sweep's request is, so what it read is reported.
-`SdkSweepRelay` implements the relay side. Wrapper clones of one SDK pool share eight NIP-77
-comparison permits per canonical relay (`SDK_NEG_CONCURRENT_SESSIONS`), and watch for strfry's
-session-less `ERROR: too many concurrent NEG requests` NOTICE so cap refusals surface as rate
-limits rather than generic timeouts. The recovery runner (#2660) uses it
-for owed ranges where the account already holds events, and for its periodic re-checks of covered history.
+`SdkSweepRelay` implements the relay side. Wrapper clones of one SDK pool share eight NIP-77 comparison permits per
+canonical relay (`SDK_NEG_CONCURRENT_SESSIONS`), and watch for strfry's session-less `ERROR: too many concurrent NEG
+requests` NOTICE so cap refusals surface as rate limits rather than generic timeouts. A relay that is not connected is
+not asked, and a connection that ends during a comparison ends it at once: both read as disconnected, never as timed
+out (mdk#4966). A caller that may start before the socket opens first awaits `CompareRelay::while_connecting`. The
+request timeout bounds the wait for each reply, and `SdkSweepRelay::comparison_timeout` (half as long again) the whole
+exchange, so a slow comparison that keeps answering can finish and one that never converges is still cut. Other traffic
+on the connection can restart the wait for one reply, but never move that whole deadline. A drop while the call waits
+for a permit is noticed when that wait ends. A cap NOTICE that came before the connection ended still reads as a rate
+limit. A sweep's comparison for a saturated second gets one request timeout in all, since it shares the sweep's
+deadline. Each request for the ids it listed then has a request timeout of its own. The recovery runner (#2660) uses
+the comparison for owed ranges where the account already holds events, and for its periodic re-checks of covered
+history.
 
 ## Run tests
 

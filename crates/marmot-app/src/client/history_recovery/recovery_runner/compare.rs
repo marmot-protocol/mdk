@@ -459,6 +459,14 @@ pub(super) async fn run<H: RunnerHost>(
         report.end = SweepEnd::Unreachable(UnreachableKind::Disconnected);
         return (report, facts);
     };
+    // A relay still opening its socket, as on a cold start, is not down: ask it
+    // once it opened. Failing its units at once would cool it down and spend a
+    // broken unit's probe on a relay about to answer (mdk#4966).
+    tokio::select! {
+        () = relay.while_connecting() => {}
+        () = cancel.cancelled() => {}
+        () = tokio::time::sleep_until(deadline) => {}
+    }
     let relay = Counted {
         relay: &*relay,
         events: AtomicU64::new(0),

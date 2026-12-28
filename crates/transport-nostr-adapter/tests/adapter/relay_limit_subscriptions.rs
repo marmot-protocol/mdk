@@ -27,8 +27,8 @@ use nostr_sdk::local_relay::{LocalRelay, RateLimit};
 use nostr_sdk::prelude::NostrDatabase;
 use nostr_sdk::prelude::{
     Client, ClientMessage, ClientNotification, ErrorKind as SdkErrorKind, Event, EventBuilder,
-    Filter, FinalizeEvent, Keys, Kind, RelayMessage, RelayOptions, RelayStatus, RelayUrl,
-    SubscriptionId, SyncOptions, Tag,
+    Filter, FinalizeEvent, Keys, Kind, RelayMessage, RelayNotification, RelayOptions, RelayStatus,
+    RelayUrl, SubscriptionId, SyncOptions, Tag,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -242,7 +242,7 @@ impl Fixture {
     }
 }
 
-fn fast_retry_options() -> RelayOptions {
+pub(super) fn fast_retry_options() -> RelayOptions {
     RelayOptions::new()
         .retry_interval(Duration::from_millis(200))
         .adjust_retry_interval(false)
@@ -532,6 +532,7 @@ async fn reconciliation_neg_open_and_id_fetches_are_production_shaped() {
     let url = fx.limit.url();
     fx.sdk.client().add_relay(url.as_str()).await.unwrap();
     fx.sdk.client().connect().await;
+    wait_connected(&fx.sdk, &url).await;
     let (end, events) = run_compare_pass(&fx, &url, SETTLE_TIMEOUT, SETTLE_TIMEOUT).await;
     let stats = fx.wait_quiet().await;
     eprintln!(
@@ -1764,7 +1765,21 @@ async fn connected_fixture(config: LimitConfig, events: usize) -> (Fixture, Stri
             .await
     );
     let url = fx.limit.url();
+    // The relay sees the socket before the SDK does.
+    wait_connected(&fx.sdk, &url).await;
     (fx, url)
+}
+
+/// Wait until the SDK reads `url` as connected: a comparison asks no other.
+pub(super) async fn wait_connected(sdk: &NostrSdkRelayClient, url: &str) {
+    let relay = sdk.client().relay(url).await.unwrap().unwrap();
+    tokio::time::timeout(SETTLE_TIMEOUT, async {
+        while relay.status() != RelayStatus::Connected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the SDK connects to the relay");
 }
 
 /// Wait until the relay has handled every frame the client queued so far. One
@@ -1881,11 +1896,7 @@ async fn neg_waits_cancel_and_isolate() {
     let healthy = LimitRelay::start(fx.upstream_url.clone(), LimitConfig::default()).await;
     fx.sdk.client().add_relay(healthy.url()).await.unwrap();
     fx.sdk.client().connect().await;
-    assert!(
-        healthy
-            .wait_for(Duration::from_secs(2), |s| s.open_connections() == 1)
-            .await
-    );
+    wait_connected(&fx.sdk, &healthy.url()).await;
     let (end, recovered) = run_compare_pass(
         &fx,
         &healthy.url(),
@@ -2170,13 +2181,57 @@ async fn neg_cap_notice_fails_after_the_first_reply_timeout() {
     fx.shutdown().await;
 }
 
+/// A relay may refuse a comparison for its session cap and then hang up. The
+/// NOTICE still says why the NEG-OPEN got no reply, so the caller waits out a
+/// rate limit instead of retrying a lost connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_neg_cap_notice_outlives_the_connection_it_came_on() {
+    let config = LimitConfig {
+        max_neg_sessions: 0,
+        ..LimitConfig::default()
+    };
+    let (fx, url) = connected_fixture(config, 10).await;
+    let sdk_relay = fx.sdk.client().relay(&url).await.unwrap().unwrap();
+    let mut seen = sdk_relay.notifications();
+    let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
+    let started = Instant::now();
+    let (reply, ()) = tokio::join!(compare_group(&relay, 0), async {
+        // The client must read the NOTICE before the connection ends.
+        tokio::time::timeout(SETTLE_TIMEOUT, async {
+            loop {
+                let update = seen.next().await.expect("the relay stays in the pool");
+                if matches!(&update, RelayNotification::Message { message }
+                    if matches!(message.as_ref(), RelayMessage::Notice(_)))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the client reads the NOTICE");
+        fx.limit.drop_all_connections();
+    });
+    assert!(
+        matches!(
+            reply,
+            CompareReply::Closed(ClosedReason(Some(
+                cgka_traits::TransportEndpointRejectionCategory::RateLimited
+            )))
+        ),
+        "{reply:?}"
+    );
+    assert!(started.elapsed() < SETTLE_TIMEOUT / 4, "waited it out");
+    fx.shutdown().await;
+}
+
 /// Failure paths with no relay round trip: an endpoint the account's SDK pool
 /// does not hold (`client.relay()` is `None`), and a disconnected relay whose
 /// connection success rate is below nostr-sdk's 90 % (`ensure_operational`).
-/// Contrast: a relay still in the pool that just dropped (good history) queues
-/// the NEG-OPEN and waits out the request timeout.
+/// So does a relay with a good history that just dropped, or one still opening
+/// its socket: the SDK would queue the NEG-OPEN for it and read the silence as
+/// a timeout (mdk#4966).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fast_and_slow_reconciliation_failure_paths() {
+async fn a_comparison_never_waits_on_a_relay_that_is_not_connected() {
     let (fx, _url) = connected_fixture(LimitConfig::default(), 10).await;
 
     // Not in the pool: never added to this SDK client.
@@ -2214,39 +2269,154 @@ async fn fast_and_slow_reconciliation_failure_paths() {
     })
     .await
     .expect("the SDK processes the actual socket disconnect");
-    let dropped_results = timed_compares(&fx, &flaky.url(), Duration::from_secs(2), 2).await;
+    let dropped_results = timed_compares(&fx, &flaky.url(), SETTLE_TIMEOUT, 2).await;
 
-    eprintln!(
-        "[g] not_in_pool={not_in_pool_results:?}\n[g] low_success_rate={refused_results:?}\n\
-         [g] dropped_good_history={dropped_results:?}"
-    );
+    // In the pool, its socket accepted but its WebSocket handshake unanswered.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let opening = format!("ws://{}", listener.local_addr().unwrap());
+    fx.sdk
+        .client()
+        .add_relay(opening.as_str())
+        .opts(RelayOptions::new().connect_timeout(SETTLE_TIMEOUT * 2))
+        .await
+        .unwrap();
+    fx.sdk.client().connect().await;
+    let (_unanswered, _) = tokio::time::timeout(SETTLE_TIMEOUT, listener.accept())
+        .await
+        .expect("the SDK dials the relay")
+        .unwrap();
+    let connecting = fx
+        .sdk
+        .client()
+        .relay(opening.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(connecting.status(), RelayStatus::Connecting);
+    let connecting_results = timed_compares(&fx, &opening, SETTLE_TIMEOUT, 2).await;
+
+    for (label, results) in [
+        ("not in the pool", not_in_pool_results),
+        ("low success rate", refused_results),
+        ("dropped, good history", dropped_results),
+        ("connecting", connecting_results),
+    ] {
+        eprintln!("[g] {label}: {results:?}");
+        assert!(
+            results.iter().all(|(elapsed, reply)| {
+                *elapsed < Duration::from_millis(100)
+                    && matches!(
+                        reply,
+                        CompareReply::Unreachable(UnreachableKind::Disconnected)
+                    )
+            }),
+            "{label}: {results:?}"
+        );
+    }
+    fx.shutdown().await;
+}
+
+/// A caller that starts before the socket opens waits out the handshake, and
+/// the comparison then runs on the open connection (mdk#4966). A relay with no
+/// handshake to wait for costs no wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_can_wait_out_an_open_handshake_before_comparing() {
+    let fx = Fixture::new(LimitConfig::default()).await;
+    store_timed_events(&fx.database, 10).await;
+    // A socket that is accepted, and answers only once released.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    fx.sdk.client().add_relay(url.as_str()).await.unwrap();
+    let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
+    // Never dialed yet: nothing is opening.
+    assert!(futures::FutureExt::now_or_never(relay.while_connecting()).is_some());
+
+    fx.sdk.client().connect().await;
+    let (mut socket, _) = tokio::time::timeout(SETTLE_TIMEOUT, listener.accept())
+        .await
+        .expect("the SDK dials the relay")
+        .unwrap();
+    let mut opening = Box::pin(relay.while_connecting());
     assert!(
-        not_in_pool_results.iter().all(|(elapsed, reply)| {
-            *elapsed < Duration::from_millis(100)
-                && matches!(
-                    reply,
-                    CompareReply::Unreachable(UnreachableKind::Disconnected)
-                )
-        }),
-        "{not_in_pool_results:?}"
+        futures::poll!(opening.as_mut()).is_pending(),
+        "the handshake is still open"
     );
+    let served = fx.limit.url();
+    let proxy = tokio::spawn(async move {
+        let mut upstream = tokio::net::TcpStream::connect(
+            served.trim_start_matches("ws://").trim_end_matches('/'),
+        )
+        .await
+        .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
+    });
+    tokio::time::timeout(SETTLE_TIMEOUT / 2, opening)
+        .await
+        .expect("the open connection ends the wait, not its own limit");
+    let reply = compare_group(&relay, 0).await;
     assert!(
-        refused_results.iter().all(|(elapsed, reply)| {
-            *elapsed < Duration::from_millis(100)
-                && matches!(
-                    reply,
-                    CompareReply::Unreachable(UnreachableKind::Disconnected)
-                )
-        }),
-        "{refused_results:?}"
+        matches!(&reply, CompareReply::Compared { missing, .. } if missing.len() == 10),
+        "{reply:?}"
     );
+    fx.shutdown().await;
+    proxy.abort();
+}
+
+/// A connection that ends during a comparison ends it at once, whether the
+/// relay had answered the NEG-OPEN or not: the SDK only watches for it after
+/// the first reply, and would wait out the request timeout (mdk#4966).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_connection_ends_a_comparison_at_once() {
+    let (fx, url) = connected_fixture(LimitConfig::default(), 10).await;
+    for fault in [NegFault::SilentOpen, NegFault::StallAfterReply] {
+        wait_connected(&fx.sdk, &url).await;
+        fx.limit.set_neg_fault(fault);
+        let before = fx.limit.stats();
+        let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
+        let mut pass = Box::pin(compare_group(&relay, 0));
+        tokio::select! {
+            reply = pass.as_mut() => panic!("{fault:?}: ended before the drop: {reply:?}"),
+            observed = fx.limit.wait_for(SETTLE_TIMEOUT, |stats| match fault {
+                NegFault::SilentOpen => stats.neg_opens > before.neg_opens,
+                _ => stats.neg_fingerprint_rounds > before.neg_fingerprint_rounds,
+            }) => assert!(observed, "{fault:?}: the relay never saw the comparison"),
+        }
+        let started = Instant::now();
+        fx.limit.drop_all_connections();
+        let reply = pass.await;
+        assert!(
+            matches!(
+                reply,
+                CompareReply::Unreachable(UnreachableKind::Disconnected)
+            ),
+            "{fault:?}: {reply:?}"
+        );
+        assert!(
+            started.elapsed() < SETTLE_TIMEOUT / 4,
+            "{fault:?}: waited {:?}",
+            started.elapsed()
+        );
+    }
+    fx.shutdown().await;
+}
+
+/// The request timeout bounds each wait for the relay's next reply, not the
+/// whole exchange: a comparison whose rounds keep coming may run past it
+/// (mdk#4966). One that never converges is still cut, by the exchange's own
+/// ceiling (`reconciliation_names_why_each_relay_failed`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_making_progress_outlives_the_request_timeout() {
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+    let (fx, url) = connected_fixture(LimitConfig::default(), 10).await;
+    // Paced at 250 ms a reply.
+    fx.limit.set_neg_fault(NegFault::FingerprintRounds(17));
+    let results = timed_compares(&fx, &url, REQUEST_TIMEOUT, 1).await;
+    let (elapsed, reply) = &results[0];
     assert!(
-        dropped_results.iter().all(|(_, reply)| matches!(
-            reply,
-            CompareReply::Unreachable(UnreachableKind::TimedOut)
-        )),
-        "{dropped_results:?}"
+        matches!(reply, CompareReply::Compared { .. }),
+        "{elapsed:?}: {reply:?}"
     );
+    assert!(*elapsed > REQUEST_TIMEOUT, "{elapsed:?}");
     fx.shutdown().await;
 }
 
@@ -2308,9 +2478,7 @@ async fn reconciliation_names_why_each_relay_failed() {
         .await
         .unwrap();
     fx.sdk.client().connect().await;
-    capped
-        .wait_for(SETTLE_TIMEOUT, |s| s.open_connections() == 1)
-        .await;
+    wait_connected(&fx.sdk, &capped.url()).await;
     let capped_reply =
         compare_group(&sweep_relay(&fx, &capped.url(), Duration::from_secs(2)), 0).await;
     assert!(
