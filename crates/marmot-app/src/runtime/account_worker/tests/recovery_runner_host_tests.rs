@@ -477,7 +477,7 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
 
 /// An explicit repair runs through the worker's runner, which the worker
 /// keeps serving meanwhile: the retained window covered, it ends below it, as
-/// today.
+/// today. That is its best end, so subscribers hear of no account error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_workers_runner_serves_an_explicit_repair() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
@@ -486,6 +486,7 @@ async fn the_workers_runner_serves_an_explicit_repair() {
     let started = crate::unix_now_seconds();
     let worker = RunnerWorker::start(&url).await;
     worker.served_after(started).await;
+    let mut events = worker.runtime.subscribe();
     let repaired = timeout(
         Duration::from_secs(90),
         worker.runtime.repair_full_history(&worker.label),
@@ -511,6 +512,15 @@ async fn the_workers_runner_serves_an_explicit_repair() {
             .is_some_and(|goal| goal <= floor + 60),
         "the repair owed the whole retained window"
     );
+    loop {
+        match events.try_recv() {
+            Ok(event) => assert!(
+                !matches!(event, MarmotAppEvent::AccountError(_)),
+                "{event:?}"
+            ),
+            Err(end) => break assert_eq!(end, broadcast::error::TryRecvError::Empty),
+        }
+    }
     worker.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -598,10 +608,12 @@ async fn a_repair_queued_during_startup_goes_through_the_runner() {
     let repaired = timeout(Duration::from_secs(90), repaired)
         .await
         .expect("the repair ends within its budget")
-        .unwrap()
-        .map_err(crate::AppError::AccountCatchUp);
+        .unwrap();
     assert_eq!(
-        repaired.unwrap_err().full_history_repair_incomplete(),
+        repaired
+            .unwrap_err()
+            .source
+            .full_history_repair_incomplete(),
         Some((
             crate::FullHistoryRepairIncompleteReason::BelowRetentionWindow,
             false

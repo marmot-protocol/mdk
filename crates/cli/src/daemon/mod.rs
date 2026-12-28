@@ -556,16 +556,9 @@ async fn handle_execute_connection(
         write_daemon_output(stream, &output).await;
         return Ok(());
     }
-    let synced = matches!(cli.command, crate::Command::Sync).then(|| cli.account.clone());
     // run_cli_local opens its own account/session and touches no shared daemon state, so it runs
     // entirely off the workers lock — the core head-of-line fix (#633).
     let output = crate::run_cli_local(*cli, Some(&defaults.root), import_nsec, import_bunker).await;
-    if output.code == 0
-        && let Some(selector) = synced
-    {
-        restart_synced_account(defaults, state, workers, selector).await;
-    }
-
     write_daemon_output(stream, &output).await;
     Ok(())
 }

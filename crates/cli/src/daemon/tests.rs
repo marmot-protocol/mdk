@@ -2928,3 +2928,170 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
     runtime.shutdown().await;
     listener_task.abort();
 }
+
+/// The URL of `relay` behind an information page that lists NIP-77, as the one
+/// of strfry does: only such a relay is asked again for what it said before.
+async fn announce_comparisons(relay: String) -> String {
+    use tokio::net::{TcpListener, TcpStream};
+
+    let relay = relay
+        .trim_start_matches("ws://")
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(client.read_u8().await?);
+                }
+                if String::from_utf8_lossy(&request).contains("application/nostr+json") {
+                    let page = r#"{"supported_nips":[77]}"#;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json";
+                    let length = page.len();
+                    let reply = format!(
+                        "{head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{page}"
+                    );
+                    client.write_all(reply.as_bytes()).await
+                } else {
+                    let mut relay = TcpStream::connect(relay).await?;
+                    relay.write_all(&request).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut relay)
+                        .await
+                        .map(drop)
+                }
+            });
+        }
+    });
+    url
+}
+
+/// Under `wnd`, `sync` is work of the worker that already runs, so what it
+/// finds reaches the daemon's subscribers. A second session for the account
+/// would keep it to itself (mdk#4936).
+#[tokio::test]
+async fn daemon_sync_tells_subscribers_what_it_finds() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use marmot_app::{MarmotApp, MarmotAppConfig, MarmotAppEvent, MarmotDeployment};
+    use nostr::prelude::{EventId, Filter, Kind};
+    use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+
+    /// Finds no stored Welcome until it is opened.
+    #[derive(Clone, Debug, Default)]
+    struct WelcomeGate(Arc<AtomicBool>);
+
+    impl QueryPolicy for WelcomeGate {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+            let asks_for_welcomes = query
+                .kinds
+                .as_ref()
+                .is_some_and(|kinds| kinds.contains(&Kind::GiftWrap));
+            if asks_for_welcomes && !self.0.load(Ordering::SeqCst) {
+                query.ids = Some([EventId::from_byte_array([0; 32])].into());
+            }
+            Box::pin(async { QueryPolicyResult::Accept })
+        }
+    }
+
+    let gate = WelcomeGate::default();
+    let relay = LocalRelay::builder()
+        .max_event_size(2 * 1024 * 1024)
+        .query_policy(gate.clone())
+        .build();
+    relay.run().await.unwrap();
+    let url = announce_comparisons(relay.url().await.to_string()).await;
+    let config = MarmotAppConfig::white_noise()
+        .with_deployment(MarmotDeployment::neutral())
+        .with_allow_loopback_relay_endpoints(true);
+
+    let home = tempfile::tempdir().unwrap();
+    let (mut defaults, _start_gate) = gated_daemon(home.path());
+    defaults.relay = url.clone();
+    let account_home = defaults.account_home().unwrap();
+    let bob = account_home.create_account("bob").unwrap().account_id_hex;
+    let app = MarmotApp::with_prepared_root(
+        &defaults.root,
+        vec![url.clone()],
+        account_home.clone(),
+        config.clone(),
+    )
+    .unwrap();
+    let mut client = app.client("bob").await.unwrap();
+    client.publish_key_package().await.unwrap();
+    drop(client);
+
+    // The Welcome is on the relay, but Bob's worker starts without finding it.
+    let alice_home = tempfile::tempdir().unwrap();
+    marmot_account::AccountHome::open(alice_home.path())
+        .create_account("alice")
+        .unwrap();
+    let alice = MarmotApp::with_relay_and_config(alice_home.path(), url, config);
+    let created = alice.client("alice").await.unwrap();
+    let group = { created }
+        .create_group("found by sync", &[&bob])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let runtime = app.runtime();
+    let mut events = runtime.subscribe();
+    runtime.start().await.unwrap();
+    marmot_app::worker_fences::worker_startup_finished(&runtime, "bob")
+        .await
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    assert!(app.group("bob", &group_hex).unwrap().is_none());
+    gate.0.store(true, Ordering::SeqCst);
+
+    let workers = SharedDaemonWorkers::default();
+    workers.lock().await.runtime = AppRuntimeHost {
+        runtime: Some(HostedRuntime {
+            account_home,
+            app,
+            runtime: runtime.clone(),
+        }),
+        started: true,
+        ..Default::default()
+    };
+    let (mut server, mut wn) = UnixStream::pair().unwrap();
+    handle_execute_connection(
+        Box::new(daemon_test_cli(crate::Command::Sync)),
+        None,
+        None,
+        &mut server,
+        &defaults,
+        test_state(1, 0, false),
+        &workers,
+    )
+    .await
+    .unwrap();
+    let mut reply = Vec::new();
+    wn.read_to_end(&mut reply).await.unwrap();
+    let reply: CliOutput = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(reply.code, 0, "{}{}", reply.stdout, reply.stderr);
+    let body: serde_json::Value = serde_json::from_str(&reply.stdout).unwrap();
+    assert_eq!(
+        body["result"]["joined_groups"],
+        serde_json::json!([group_hex])
+    );
+
+    let mut joined = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let MarmotAppEvent::GroupJoined { group_id, .. } = event {
+            joined.push(group_id);
+        }
+    }
+    assert_eq!(joined, [group]);
+
+    runtime.shutdown().await;
+    relay.shutdown();
+}

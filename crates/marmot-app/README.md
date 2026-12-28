@@ -869,28 +869,28 @@ admission of what it fetched through ordinary ingest. It installs and replays no
 complete: full history has no lower bound, and no comparison searches below the inventory floor. When every required
 relay certified its route's window and every difference was durably admitted, the repair returns `BelowRetentionWindow`,
 naming the unsearched older history, and closes its request: it leaves no explicit-history debt, raises no "history may
-be incomplete" notice and records no coverage. Otherwise it returns `CoverageUnproven` and its debt stays open for the
-owner's ordinary retries. Each pass fetches at most 16 missing events per relay, so a large gap can take further repairs
-or automatic passes. Known-event recovery can instead complete from a validated retained copy. Maintenance uses its
-separately fenced boundary.
+be incomplete" notice, publishes no `AccountError` and records no coverage. Otherwise it returns `CoverageUnproven` and
+its debt stays open for the owner's ordinary retries. A large gap can take further repairs or automatic passes, because
+a repair ends with its time budget. On a relay without NIP-77 the repair reads the ranges a group still owes, but
+nothing of the inbox, so a missed invitation stays missed there. Known-event recovery can instead complete from a
+validated retained copy. Maintenance uses its separately fenced boundary.
 
 The Rust `AppError::FullHistoryRepairIncomplete` preserves a bounded `FullHistoryRepairIncompleteReason` and an
 independent `delivery_loss_pending` flag. Worker/binding calls retain their existing error channel; their safe error
 code reports outstanding delivery loss when present, with cancellation taking precedence. No incomplete attempt is
 converted to a success. Rust callers can inspect `AppError::full_history_repair_incomplete()` for the typed reason and
-independent loss flag, including through `AccountCatchUp`. It never parses display strings. The API shape for repair
-calls is unchanged.
+independent loss flag, including through `AccountCatchUp`. It never parses display strings.
+`MarmotAppRuntime::repair_full_history_reporting` is the same repair and also returns what it applied: a `SyncSummary`,
+which the `SyncFailure` of a failed or incomplete repair carries too.
 
-The explicit attempt may wait up to 60 seconds for a process credit, then gets its own 60-second cooperative budget for
-setup, comparison and admission. The comparison gets the first 50 seconds: a route still comparing then times out, and
-the routes that finished are admitted and checkpointed in the remaining 10, stopping at a turn boundary if the whole
-budget runs out. Cancellation discards a comparison in flight and also stops admission at a turn boundary. A started
-ingest/checkpoint finishes first, so this is not a hard bound on an individual storage operation. A certified window
-still wins over the clock: the attempt reports `Cancelled` if cancelled, `Deadline` if admission ran out or the cutoff
-left the window uncertified, and otherwise `BelowRetentionWindow` or `CoverageUnproven`. Partial progress remains
-durable, outstanding loss survives reopen, and only qualified completion plus the exact live acknowledgment can reclaim
-captured loss evidence. The only other way to release its cursor fence is the user dismissing that loss's "history may
-be incomplete" notice (below), which is never coverage.
+The explicit attempt has one cooperative budget of 60 seconds for setup, comparison and admission. Waiting for a process
+credit counts against it. The end of the budget or a cancellation discards a comparison in flight and stops admission at
+a turn boundary. A started ingest/checkpoint finishes first, so this is not a hard bound on an individual storage
+operation. A certified window still wins over the clock: the attempt reports `Cancelled` if cancelled, `Deadline` if the
+budget ran out before the window was certified, and otherwise `BelowRetentionWindow` or `CoverageUnproven`. Partial
+progress remains durable, outstanding loss survives reopen, and only qualified completion plus the exact live
+acknowledgment can reclaim captured loss evidence. The only other way to release its cursor fence is the user dismissing
+that loss's "history may be incomplete" notice (below), which is never coverage.
 
 The account remains serialized during repair. The worker can serve committed member/roster snapshots while the
 comparison runs off the worker; mutations, subsequent repair requests, and reads behind queued mutations retain FIFO

@@ -40,7 +40,7 @@ onboarding through `runtime.account_setup()`. Generated setup (`create_identity`
 `AccountManager`.
 
 Each account's worker task owns that account's writer, `AppClient`. `AppClient` is crate-private; the `test-support`
-feature makes it public for tests that drive one directly, and `wn sync` runs its one pass through
+feature makes it public for tests that drive one directly, and `wn sync` without a daemon runs its one pass through
 `MarmotApp::sync_account`. It holds:
 
 - **the writer core:** the engine runtime, the account projection and its checkpoint bookkeeping, and the product

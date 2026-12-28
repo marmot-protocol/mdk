@@ -284,8 +284,8 @@ pub use cgka_traits::{
     PollProjection, PollType, PollVote, PollVotePage,
 };
 // The directly owned per-account client, for tests that drive it directly.
-// Hosts reach accounts through `MarmotAppRuntime`; `wn sync` runs its one pass
-// through `MarmotApp::sync_account`.
+// Hosts reach accounts through `MarmotAppRuntime`; `wn sync` without a daemon
+// runs its one pass through `MarmotApp::sync_account`.
 #[cfg(any(test, feature = "test-support"))]
 pub use client::AppClient;
 #[cfg(not(any(test, feature = "test-support")))]
@@ -2723,8 +2723,9 @@ impl MarmotApp {
     }
 
     /// Run one sync pass for the account on a client this call opens, owns
-    /// and drops: the one-shot catch-up `wn sync` runs. Hosts that keep
-    /// accounts running sync through [`MarmotAppRuntime`] instead.
+    /// and drops: the one-shot catch-up `wn sync` runs without a daemon.
+    /// Hosts that keep accounts running call
+    /// [`MarmotAppRuntime::repair_full_history_reporting`] instead.
     ///
     /// The two failures stay apart. The outer error is the open failing,
     /// before anything syncs: an unknown account, or

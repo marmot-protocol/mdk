@@ -809,11 +809,6 @@ async fn execute_inner(
             plain: "daemon command is handled by wn".to_owned(),
             json: json!({"handled": "client"}),
         }),
-        Command::Sync => {
-            let account = resolve_account(&account_home, account_flag)?;
-            ensure_signing_capable(&account)?;
-            commands::sync::sync_command(&app, account).await
-        }
         Command::Settings { .. } | Command::Reset { .. } => {
             unreachable!("offline commands are dispatched before the app is built")
         }
@@ -829,6 +824,7 @@ async fn execute_inner(
         | Command::Follows { .. }
         | Command::Profile { .. }
         | Command::Relays { .. }
+        | Command::Sync
         | Command::UsageDiagnostics { .. }
         | Command::Users { .. }
         | Command::RelayStats => {

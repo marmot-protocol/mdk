@@ -1,40 +1,50 @@
 //! `sync` command namespace handler and output helpers.
 
-use marmot_app::{MarmotApp, ReceivedMessage, SyncFailure, SyncSummary};
+use marmot_app::{
+    AppError, FullHistoryRepairIncompleteReason as Incomplete, MarmotApp, ReceivedMessage,
+    SyncFailure, SyncSummary,
+};
 use serde_json::{Value, json};
 
+use super::{CommandContext, RuntimeHost};
 use crate::{
-    CommandOutput, WnError, display_name_for_sender, ensure_signing_ready, error::SyncCommandError,
-    npub_for_account_id, terminal_safe_text,
+    CommandOutput, WnError, display_name_for_sender, error::SyncCommandError, npub_for_account_id,
+    terminal_safe_text,
 };
 
-pub(crate) async fn sync_command(
-    app: &MarmotApp,
-    account: marmot_account::AccountSummary,
-) -> Result<CommandOutput, WnError> {
-    app.status(&account.label)?;
-    let nip46_runtime = if account.external_signing {
-        let runtime = app.runtime();
-        if let Err(err) = ensure_signing_ready(&runtime, &account).await {
-            runtime.shutdown().await;
-            return Err(err);
+/// Under `wnd` the account's running worker does the work, so its state and
+/// its subscribers learn what it finds.
+pub(crate) async fn sync_command(ctx: &CommandContext<'_>) -> Result<CommandOutput, WnError> {
+    let account = ctx.signing_account().await?;
+    let synced = match ctx.host {
+        RuntimeHost::OneShot => ctx.app.sync_account(&account.label).await?,
+        RuntimeHost::Daemon(_) => {
+            ctx.runtime
+                .repair_full_history_reporting(&account.label)
+                .await
         }
-        Some(runtime)
-    } else {
-        None
     };
-    let sync_result = app.sync_account(&account.label).await;
-    if let Some(runtime) = nip46_runtime {
-        runtime.shutdown().await;
-    }
-    let summary = match sync_result? {
+    let summary = match synced {
         Ok(summary) => summary,
-        Err(failure) => return Err(sync_failure_error(app, account, failure)),
+        Err(failure) if only_unproven_history(&failure) => failure.partial_summary,
+        Err(failure) => return Err(sync_failure_error(ctx.app, account, failure)),
     };
     Ok(CommandOutput {
         plain: sync_plain(&summary),
-        json: sync_json(app, account, summary)?,
+        json: sync_json(ctx.app, account, summary)?,
     })
+}
+
+/// A repair cannot prove that it has everything, and names a relay it did not
+/// reach. Neither fails `sync`, as without a daemon.
+fn only_unproven_history(failure: &SyncFailure) -> bool {
+    matches!(
+        failure.source.full_history_repair_incomplete(),
+        Some((
+            Incomplete::BelowRetentionWindow | Incomplete::CoverageUnproven,
+            false
+        ))
+    )
 }
 
 fn sync_failure_error(
@@ -47,6 +57,15 @@ fn sync_failure_error(
         source,
         ..
     } = failure;
+    // The daemon's worker wraps why its repair stopped. A script gets the
+    // reason's own code, to know when to run `sync` again.
+    let source = match source.full_history_repair_incomplete() {
+        Some((reason, delivery_loss_pending)) => AppError::FullHistoryRepairIncomplete {
+            reason,
+            delivery_loss_pending,
+        },
+        None => source,
+    };
     let partial_plain = partial_sync_plain(&partial_summary);
     // Rendering the applied prefix is secondary to the sync failure. Account
     // records normally guarantee a valid npub, but preserve the source error
@@ -174,7 +193,7 @@ fn partial_sync_json_value(
 mod tests {
     use cgka_traits::GroupId;
     use marmot_account::AccountHome;
-    use marmot_app::{AppError, EpochStallEscalation, ReceivedMessage, SyncFailure};
+    use marmot_app::{EpochStallEscalation, MarmotAppConfig};
 
     use super::*;
     use crate::wn_error_json;
@@ -205,6 +224,61 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_repair_that_was_cut_off_or_lost_a_message_fails_sync() {
+        let loss = "account_delivery_queue_overflow";
+        for (reason, delivery_loss_pending, code) in [
+            (Incomplete::BelowRetentionWindow, false, None),
+            (Incomplete::CoverageUnproven, false, None),
+            (Incomplete::BelowRetentionWindow, true, Some(loss)),
+            (Incomplete::CoverageUnproven, true, Some(loss)),
+            (
+                Incomplete::Deadline,
+                false,
+                Some("full_history_repair_deadline"),
+            ),
+            (
+                Incomplete::Cancelled,
+                false,
+                Some("full_history_repair_cancelled"),
+            ),
+        ] {
+            let failure = SyncFailure::from(AppError::FullHistoryRepairIncomplete {
+                reason,
+                delivery_loss_pending,
+            });
+            let fails =
+                (!only_unproven_history(&failure)).then(|| failure.source.privacy_safe_kind());
+            assert_eq!(fails, code, "{reason}, loss: {delivery_loss_pending}");
+        }
+    }
+
+    /// What the daemon's worker answers when its account's relay is out of reach.
+    #[tokio::test]
+    async fn an_unreachable_relay_does_not_fail_a_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let app = MarmotApp::with_relay_and_config(dir.path(), "ws://127.0.0.1:1", config);
+        let runtime = app.runtime();
+        runtime.start().await.unwrap();
+        let failure = runtime
+            .repair_full_history_reporting("alice")
+            .await
+            .unwrap_err();
+        runtime.shutdown_and_close().await.unwrap();
+
+        assert!(only_unproven_history(&failure), "{failure:?}");
+        // The worker wraps the reason. Where it does fail `sync`, a script gets its own code.
+        let error = sync_failure_error(&app, account, failure);
+        assert_eq!(
+            wn_error_json(&error)["code"],
+            "full_history_coverage_unproven"
+        );
     }
 
     #[test]

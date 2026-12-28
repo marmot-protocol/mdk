@@ -38,7 +38,7 @@ use crate::client::PreparedGroupImageUploadStart;
 use crate::messages::AppMessageIntent;
 use crate::performance_timer::PerformanceTimer;
 use crate::runtime::RuntimeSharedServices;
-use crate::{AccountCatchUpFailure, AppClient, AppError};
+use crate::{AccountCatchUpFailure, AppClient, AppError, ClassifiedSyncFailure, SyncFailure};
 
 type CommandFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
@@ -298,10 +298,15 @@ fn handle_lifecycle_command<'a>(
                     )
                 })
                 .await;
+                let failed = repaired
+                    .as_ref()
+                    .err()
+                    .filter(|failure| !failure.source.repair_covered_its_window())
+                    .map(ClassifiedSyncFailure::classification);
                 let result = match repaired {
                     Ok(summary) => {
                         publish.summary_with_audit(client, &summary, shared, "repair_full_history");
-                        Ok(())
+                        Ok(summary)
                     }
                     Err(failure) => {
                         publish.summary_with_audit(
@@ -312,17 +317,20 @@ fn handle_lifecycle_command<'a>(
                         );
                         let message =
                             account_error_message("full-history repair failed", &failure.source);
-                        publish.account_error(Emit::Quiescent(client), message.clone());
-                        Err(AccountCatchUpFailure::from_sync_failure(message, &failure))
+                        if failed.is_some() {
+                            publish.account_error(Emit::Quiescent(client), message.clone());
+                        }
+                        let source = AccountCatchUpFailure::from_sync_failure(message, &failure);
+                        Err(SyncFailure::new(
+                            *failure.partial_summary,
+                            AppError::AccountCatchUp(source),
+                        ))
                     }
                 };
                 shared.observer.performance().record_classified_result(
                     AppPerformanceOperation::AccountSync,
                     sync_started_at.elapsed(),
-                    result
-                        .as_ref()
-                        .err()
-                        .map(AccountCatchUpFailure::classification),
+                    failed,
                 );
                 // Repair can rearm a group even when history remains incomplete.
                 // Publish those changes before the caller re-reads its status.

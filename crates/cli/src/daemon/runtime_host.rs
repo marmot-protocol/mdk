@@ -474,41 +474,6 @@ pub(crate) fn app_runtime_account_setup_request(
     }
 }
 
-/// Restart the worker of the account that `sync` caught up. `sync` ran in a
-/// session of its own, so the worker still holds the state from before it.
-pub(crate) async fn restart_synced_account(
-    defaults: &DaemonDefaults,
-    state: Arc<Mutex<DaemonState>>,
-    workers: &SharedDaemonWorkers,
-    selector: Option<String>,
-) {
-    // Without a runtime there is no worker to restart: bringing it up is enough. Otherwise
-    // clone the handle and restart off the lock.
-    let hosted = {
-        let mut guard = workers.lock().await;
-        if guard.runtime.runtime.is_none() {
-            let _ = reconcile_app_runtime(defaults, state.clone(), &mut guard.runtime).await;
-            None
-        } else {
-            guard.runtime.runtime.clone()
-        }
-    };
-    let Some(hosted) = hosted else {
-        return;
-    };
-    if let Ok(account) = crate::resolve_account(&hosted.account_home, selector) {
-        if let Err(err) = hosted
-            .runtime
-            .restart_account(&account.account_id_hex)
-            .await
-        {
-            record_runtime_activity_error(&state, err.to_string());
-        }
-    } else {
-        let _ = reconcile_and_clone_runtime(defaults, state, workers).await;
-    }
-}
-
 /// Bring the daemon's runtime and its accounts' workers up, and return the runtime.
 ///
 /// An account that cannot start is recorded as runtime activity and holds nobody else up: its own
