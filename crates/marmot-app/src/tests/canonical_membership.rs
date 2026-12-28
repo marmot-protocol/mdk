@@ -217,28 +217,33 @@ async fn real_departure_then_disband_projects_after_mls_deletion() {
     )));
 
     alice.disband_group(&group).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            alice.retry_group_convergence(&group).await.unwrap();
-            collect_new_deliveries(&mut carol, &relay, &mut carol_cursor, &mut batch).await;
-            collect_effects(
-                &mut batch,
-                carol.runtime.advance_convergence(&group).await.unwrap(),
-            );
-            if carol
-                .runtime
-                .group_record(&group)
-                .unwrap()
-                .disbanded
-                .is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    for _ in 0..1_000 {
+        alice.retry_group_convergence(&group).await.unwrap();
+        collect_new_deliveries(&mut carol, &relay, &mut carol_cursor, &mut batch).await;
+        collect_effects(
+            &mut batch,
+            carol.runtime.advance_convergence(&group).await.unwrap(),
+        );
+        if carol
+            .runtime
+            .group_record(&group)
+            .unwrap()
+            .disbanded
+            .is_some()
+        {
+            break;
         }
-    })
-    .await
-    .expect("real disband must settle");
+        clock.advance_ms(10);
+    }
+    assert!(
+        carol
+            .runtime
+            .group_record(&group)
+            .unwrap()
+            .disbanded
+            .is_some(),
+        "real disband must settle"
+    );
     let disband = batch
         .events
         .iter()
@@ -1723,7 +1728,21 @@ async fn assert_managed_worker_retains_activity(late_checkpoint: bool) {
     app.inner
         .relay_plane
         .route_account_delivery_for_test(later_delivery);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut retry_failures = 0usize;
+        while retry_failures < 3 {
+            if let crate::MarmotAppEvent::AccountError(error) = notifications.recv().await.unwrap()
+                && error.account_label == "alice"
+                && error
+                    .message
+                    .starts_with("runtime group subscription refresh failed")
+            {
+                retry_failures += 1;
+            }
+        }
+    })
+    .await
+    .expect("fault must stay active through several bounded projection retry turns");
     // A maintenance pass also reaches the activity, by replaying the
     // delivery; count it so a delivery that waited for one fails.
     let ticks = || maintenance_snapshot().completed;

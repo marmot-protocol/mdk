@@ -703,8 +703,10 @@ async fn second_device_joins_and_leaves_without_membership_notices() {
     let carol_id = home.create_account("carol").unwrap().account_id_hex;
     second_device(&home, "bob", &bob_second_dir);
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
-    let bob_second_app = app_at(&bob_second_dir, relay.clone());
+    let clock = ManualSessionClock::from_system_now();
+    let app = app_at(&dir, relay.clone()).with_session_clock_for_test(clock.clone());
+    let bob_second_app =
+        app_at(&bob_second_dir, relay.clone()).with_session_clock_for_test(clock.clone());
     remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
     remember_test_member_inbox(&app, &carol_id, "wss://relay.example");
     let mut bob = app.client("bob").await.unwrap();
@@ -761,10 +763,7 @@ async fn second_device_joins_and_leaves_without_membership_notices() {
         device.leave_group(&group).await.unwrap();
         deliver_new(alice, &relay, &mut alice_cursor).await;
         alice.sync().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(
-            self_remove_delay_ms(alice, &group) + 1,
-        ))
-        .await;
+        clock.advance_ms(self_remove_delay_ms(alice, &group) + 1);
         alice.retry_group_convergence(&group).await.unwrap();
     };
     leave(&mut bob_second, &mut alice).await;

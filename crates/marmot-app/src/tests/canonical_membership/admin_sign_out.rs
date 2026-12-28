@@ -253,7 +253,7 @@ async fn signing_out_reports_a_queued_member_leave_as_unfinished() {
 /// With bob online, alice's sign-out sends her step-down and then her
 /// SelfRemove, bob commits the removal, and the wipe counts the chat as left
 /// once alice sees that commit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn signing_out_steps_an_admin_down_and_leaves_once_its_removal_is_seen() {
     let mut test = AdminSignOut::new().await;
     let wipe = test.sign_out();
@@ -290,7 +290,7 @@ async fn signing_out_steps_an_admin_down_and_leaves_once_its_removal_is_seen() {
 /// With bob offline, alice's step-down merges and her SelfRemove goes out,
 /// but no one commits it: when the wait ends the chat is reported, and
 /// alice stays in it as a member.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn signing_out_reports_an_admin_chat_whose_removal_it_never_sees() {
     let test = AdminSignOut::new().await;
     test.alice_app
@@ -346,7 +346,7 @@ async fn signing_out_reports_an_admin_chat_whose_removal_it_never_sees() {
 /// that branch arrives and wins, alice is the chat's last admin, her leave is
 /// blocked, and the wipe reports the chat with that reason without waiting
 /// out its deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn signing_out_reports_an_admin_chat_a_rival_step_down_left_it_last_admin_of() {
     let mut test = AdminSignOut::new().await;
     for name in ["rival one", "rival two", "rival three"] {
@@ -405,7 +405,7 @@ async fn signing_out_reports_an_admin_chat_a_rival_step_down_left_it_last_admin_
 /// device keeps the SelfRemove owed, so the leave is not dropped before the
 /// wait: the wait reports the chat as one her account stepped down in, now
 /// a member's, whose removal it did not see.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_selfremove_publish_that_fails_after_the_step_down_is_reported_by_the_wait() {
     let test = AdminSignOut::new().await;
     test.alice_app
@@ -437,7 +437,7 @@ async fn a_selfremove_publish_that_fails_after_the_step_down_is_reported_by_the_
 /// interrupted while it waits. Her next sign-out finds that leave in
 /// progress, sends nothing new to the chat and waits for it: with bob
 /// offline, the wait reports the chat as one whose removal it did not see.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_retried_sign_out_waits_for_the_leave_an_interrupted_one_recorded() {
     let test = AdminSignOut::new().await;
     let before = test.published();
@@ -480,7 +480,7 @@ async fn a_retried_sign_out_waits_for_the_leave_an_interrupted_one_recorded() {
 /// alice's step-down publish ends possibly exposed, so it never merges on
 /// her device before the wait ends: the chat is reported as one whose
 /// step-down was not accepted in time, and her account stays an admin there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_possibly_exposed_step_down_is_reported_as_not_accepted_in_time() {
     let test = AdminSignOut::new().await;
     test.alice_app
