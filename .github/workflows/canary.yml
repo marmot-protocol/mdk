@@ -160,7 +160,7 @@ jobs:
                     | ($jobs | any(.name == "Plan Canary batch" and .conclusion == "success"))
                     and ($jobs | any(.name == "Record Canary summary" and .status == "completed" and .conclusion != "cancelled"))
                     and ($jobs | any(
-                      ((.name // "") | startswith("Full cross-platform CI (6 shards) /"))
+                      ((.name // "") | startswith("Full cross-platform CI (6 shards) /") or startswith("oracle /"))
                       and .conclusion != "success" and .conclusion != "skipped"
                     ))
                     and (
@@ -211,6 +211,13 @@ jobs:
       rust_test_shards: 6
       canary_partitions: '[1,2,3,4,5,6]'
 
+  oracle:
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true'
+    uses: ./.github/workflows/convergence-oracle.yml
+    with:
+      source_sha: ${{ needs.plan.outputs.source_sha }}
+
   # Serialization is owned by `bindings-profile.yml`'s top-level
   # `concurrency: group: macos-packaging`; do not acquire the same group here
   # or GitHub cancels the nested call as a concurrency deadlock.
@@ -227,7 +234,7 @@ jobs:
 
   summary:
     name: Record Canary summary
-    needs: [plan, verify-ci, verify-bindings-profile]
+    needs: [plan, verify-ci, verify-bindings-profile, oracle]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -240,6 +247,7 @@ jobs:
           SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
           PREVIOUS_SHA: ${{ needs.plan.outputs.previous_sha }}
           RUN_BINDINGS_PROFILE: ${{ needs.plan.outputs.run_bindings_profile }}
+          ORACLE_RESULT: ${{ needs.oracle.result }}
           CI_RESULT: ${{ needs.verify-ci.result }}
           BINDINGS_PROFILE_RESULT: ${{ needs.verify-bindings-profile.result }}
           CANDIDATE_SHA: ${{ needs.verify-bindings-profile.outputs.candidate_sha }}
@@ -265,7 +273,7 @@ jobs:
           if [[ "$PLAN_RESULT" == success ]]; then
             if [[ "$SHOULD_RUN" == false && "$RUN_BINDINGS_PROFILE" == false ]]; then
               overall=skipped
-            elif [[ "$SHOULD_RUN" == true && "$CI_RESULT" == success &&
+            elif [[ "$SHOULD_RUN" == true && "$CI_RESULT" == success && "$ORACLE_RESULT" == success &&
                     ( "$RUN_BINDINGS_PROFILE" == false ||
                       ( "$RUN_BINDINGS_PROFILE" == true && "$BINDINGS_PROFILE_RESULT" == success ) ) ]]; then
               overall=success
@@ -278,6 +286,7 @@ jobs:
             --arg previous_sha "$PREVIOUS_SHA" \
             --argjson should_run "$( [[ "$SHOULD_RUN" == "true" ]] && echo true || echo false )" \
             --argjson run_bindings_profile "$( [[ "$RUN_BINDINGS_PROFILE" == "true" ]] && echo true || echo false )" \
+            --arg oracle_result "$ORACLE_RESULT" \
             --arg ci_result "$CI_RESULT" \
             --arg bindings_profile_result "$BINDINGS_PROFILE_RESULT" \
             --arg run_id "$RUN_ID" \
@@ -291,6 +300,7 @@ jobs:
               should_run: $should_run,
               run_bindings_profile: $run_bindings_profile,
               jobs: {
+                oracle: $oracle_result,
                 verify_ci: $ci_result,
                 verify_bindings_profile: $bindings_profile_result
               },
@@ -304,6 +314,7 @@ jobs:
             echo "- **Source SHA:** \`${SOURCE_SHA:-unknown}\`"
             echo "- **Previous SHA:** \`${PREVIOUS_SHA:-none}\`"
             echo "- **CI (6 shards):** \`${CI_RESULT:-n/a}\`"
+            echo "- **Lean selector:** \`${ORACLE_RESULT:-skipped}\`"
             echo "- **MarmotKit Release Profile:** \`${BINDINGS_PROFILE_RESULT:-skipped}\` (triggered: \`${RUN_BINDINGS_PROFILE:-false}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "overall=$overall" >> "$GITHUB_OUTPUT"

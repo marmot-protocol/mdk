@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -2112,6 +2113,32 @@ sha256sum() { shasum -a 256 "$@"; }
 
 
 class CanaryWorkflowPolicyTests(unittest.TestCase):
+    def test_oracle_keeps_candidate_code_in_offline_container(self):
+        workflow = _load_workflow_yaml(".github/workflows/convergence-oracle.yml")
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        checkout, build, compare = workflow["jobs"]["compare"]["steps"]
+        self.assertEqual(checkout["with"]["ref"], "${{ github.event.pull_request.base.sha || github.sha }}")
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertIn("docker build --tag selector ci/lean-marmot", build["run"])
+        script = compare["run"]
+        self.assertIn('git cat-file blob "$SHA:$path"', script)
+        self.assertIn("crates/cgka-engine/src/convergence.rs crates/traits/src/engine.rs formal/tamarin/policy_cases.json", script)
+        for flag in ("--network none", "--cap-drop ALL", "--security-opt no-new-privileges", ":/candidate:ro"):
+            self.assertIn(flag, script)
+
+    def test_oracle_tracks_live_selector_and_policy_inputs(self):
+        workflow = _load_workflow_yaml(".github/workflows/convergence-oracle.yml")
+        triggers = workflow.get("on", workflow.get(True))
+        paths = triggers["pull_request_target"]["paths"]
+        for path in (
+            "crates/cgka-engine/src/convergence.rs", "crates/traits/src/engine.rs",
+            "formal/tamarin/policy_cases.json", "ci/lean-marmot/lean/MarmotCore/Trace.lean",
+            ".github/workflows/convergence-oracle.yml",
+        ):
+            self.assertTrue(any(fnmatch.fnmatchcase(path, glob) for glob in paths), path)
+        self.assertFalse(any(fnmatch.fnmatchcase("README.md", glob) for glob in paths))
+
+
     @staticmethod
     def _permissions_union(text: str) -> dict[str, str]:
         rank = {"none": 0, "read": 1, "write": 2}
@@ -2365,6 +2392,12 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 any("repos/marmot-protocol/mdk/actions/runs/102/attempts/2/jobs?per_page=100" in c for c in core_ci_retry["_gh_calls"]),
                 core_ci_retry["_gh_calls"],
             )
+            oracle_retry = run_plan(
+                c1, [failed(c1), green(c0, 100)],
+                jobs=[job("Plan Canary batch", "success"), job("oracle / compare", "failure"),
+                      job("Record Canary summary", "failure")],
+            )
+            self.assertEqual((oracle_retry["should_run"], oracle_retry["run_bindings_profile"]), ("true", "false"))
             # An older green run followed by a newer failed packaging run on the same SHA must NOT skip
             # and must retry packaging rather than letting the older green run bury the failure.
             failed_bp_after_green = run_plan(
@@ -2498,6 +2531,9 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
         packages = dict(IDENTITY_RESULT="success", ANDROID_RESULT="success",
                         IOS_RESULT="success", MACOS_RESULT="success", CANDIDATE_SHA="a" * 40)
         cases = [(*case, {}) for case in cases]
+        for result in ("failure", "skipped", "cancelled", ""):
+            cases.append(("success", "true", "false", "success", "skipped", "failure", False,
+                          {"ORACLE_RESULT": result}))
         for field in packages:
             for value in ("", "b" * 40) if field == "CANDIDATE_SHA" else ("", "failure", "cancelled", "skipped"):
                 cases.append(("success", "true", "true", "success", "success", "failure", False, {field: value}))
@@ -2523,6 +2559,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                         "PREVIOUS_SHA": "b" * 40,
                         "RUN_BINDINGS_PROFILE": run_bp,
                         "CI_RESULT": ci_res,
+                        "ORACLE_RESULT": "success",
                         "BINDINGS_PROFILE_RESULT": bp_res,
                         **packages,
                         **overrides,
@@ -2534,7 +2571,8 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(doc["overall"], expected_overall)
                 self.assertEqual(doc["schema_version"], 1)
                 self.assertEqual(doc["jobs"], {"verify_ci": ci_res,
-                                               "verify_bindings_profile": "failure" if overrides else bp_res})
+                                               "oracle": overrides.get("ORACLE_RESULT", "success"),
+                                               "verify_bindings_profile": "failure" if packages.keys() & overrides.keys() else bp_res})
                 gate = subprocess.run(
                     ["bash", "-c", gate_script],
                     capture_output=True,
