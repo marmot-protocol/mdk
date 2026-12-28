@@ -1265,11 +1265,24 @@ jobs:
         run: |
           features=otlp-export,product-analytics-export,app-performance-telemetry
           cargo test -p marmot-observability --features "$features" --lib --locked -- --include-ignored
-          cargo test -p marmot-app --features "$features" --lib product_analytics:: --locked
-          cargo test -p marmot-app --features "$features" --lib usage_diagnostics:: --locked
-          cargo test -p marmot-app --features "$features" --lib backend_maintenance_collects --locked
-          cargo test -p marmot-app --features "$features" --lib runtimes_from_one_app_share --locked
-          cargo test -p marmot-app --features "$features" --lib observed_operations:: --locked
+          # Every marmot-app unit test with code these features gate. Some also
+          # need test-policy-overrides.
+          cargo test -p marmot-app --features "$features,test-policy-overrides" --lib --locked -- \
+            product_analytics:: \
+            usage_diagnostics:: \
+            observed_operations:: \
+            retention::observability_tests:: \
+            directory_resources::observer_tests:: \
+            backend_maintenance_collects \
+            runtimes_from_one_app_share \
+            maintenance_counts_one_recovery_transition \
+            welcome_policy_single_unseal \
+            inbox_audit_metrics \
+            sqlcipher_recovers_legacy_db_after_interrupted_migration \
+            missing_diagnostics_executor_keeps_exporters_stopped \
+            local_ready_result_does_not_report \
+            mixed_publish_batch_finalizes_success \
+            direct_send_mixed_batch
           cargo test -p marmot-app-tests --features "$features" --test relay_telemetry_otlp --locked
           cargo test -p marmot-uniffi --features "$features" --lib --locked -- telemetry::tests \
             chat_list_row_matches_full_list_and_stays_independent_of_chat_count \

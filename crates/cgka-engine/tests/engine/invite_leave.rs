@@ -27,6 +27,7 @@ use cgka_traits::engine::{
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::{IngestOutcome, LocalIngestState, PeeledContent, PeeledMessage};
+use cgka_traits::maintenance::WallClock;
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::storage::{
     AccountDeviceSignerStorage, ConvergencePassStorage, GroupStorage, LeaveBlockReason,
@@ -668,13 +669,29 @@ fn signed_member_recovery(
     source: cgka_traits::group_recovery::GroupRecoverySource,
     key_package: KeyPackage,
 ) -> cgka_traits::group_recovery::GroupMemberRecovery {
+    let expires_at = cgka_engine::SystemWallClock.now().0 + 300;
+    signed_member_recovery_until(
+        storage,
+        group_id,
+        coordinator,
+        member,
+        source,
+        key_package,
+        expires_at,
+    )
+}
+
+fn signed_member_recovery_until(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    coordinator: &MemberId,
+    member: &MemberId,
+    source: cgka_traits::group_recovery::GroupRecoverySource,
+    key_package: KeyPackage,
+    expires_at: u64,
+) -> cgka_traits::group_recovery::GroupMemberRecovery {
     use openmls_traits::signatures::Signer as _;
     let request_id = [7; 32];
-    let expires_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 300;
     let (_, signer) = load_group_and_signer(storage, member, group_id);
     let payload = cgka_traits::group_recovery::group_recovery_grant_bytes(
         group_id,
@@ -1361,12 +1378,39 @@ fn member_recovery_needs_proof() {
         admin.validate_member_recovery(&group_id, &wrong_coordinator),
         Err(EngineError::GroupRecoverySourceMismatch { .. })
     ));
-    let mut expired = valid;
-    expired.expires_at = 1;
-    assert!(matches!(
-        admin.validate_member_recovery(&group_id, &expired),
-        Err(EngineError::GroupRecoverySourceMismatch { .. })
-    ));
+
+    // Each grant is signed over its own expiry, so only the clock refuses one.
+    let now = cgka_engine::SystemWallClock.now().0;
+    let coordinator = admin.self_id();
+    drop(admin);
+    let mut admin = selfremove_builder(b"recovery-admin", storage.clone())
+        .maintenance_sources(
+            std::sync::Arc::new(support::FixedClock::at(now)),
+            std::sync::Arc::new(cgka_engine::OsEntropy),
+        )
+        .build()
+        .unwrap();
+    admin.hydrate_all_stored_groups().unwrap();
+    for (expires_at, live) in [(now - 1, false), (now, false), (now + 1, true)] {
+        let grant = signed_member_recovery_until(
+            &claimant_storage,
+            &group_id,
+            &coordinator,
+            &claimant.self_id(),
+            valid.source.clone(),
+            valid.key_package.clone(),
+            expires_at,
+        );
+        let result = admin.validate_member_recovery(&group_id, &grant);
+        if live {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(EngineError::GroupRecoverySourceMismatch { .. })),
+                "{result:?}"
+            );
+        }
+    }
 }
 
 #[test]

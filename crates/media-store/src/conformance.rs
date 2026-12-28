@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{
-    CatalogError, Category, CheckpointTarget, ExistingOutcome, FileId, FileState, MediaCatalog,
-    PromoteTarget, PublishTarget, ReadyOutcome, StageTarget,
+    CatalogError, CatalogResult, Category, CheckpointTarget, ExistingOutcome, FileId, FileState,
+    MediaCatalog, PromoteTarget, PublishTarget, ReadyOutcome, StageTarget, StagedOutcome,
 };
 use crate::format::MediaFileWriter;
 use crate::store::{InFlight, MediaStore, PromoteOutcome, PublishOutcome, StageOutcome};
@@ -843,16 +843,42 @@ pub fn an_ended_owner_releases_its_staged_file<H: Harness>(harness: H) {
     assert_eq!(files_on_disk(&harness), 0);
 }
 
+/// A stage target that requires the file to outlive the row's deletion.
+struct FileOutlivesKey<'a, C: MediaCatalog> {
+    target: Box<dyn StageTarget + 'a>,
+    store: &'a MediaStore<C>,
+}
+
+impl<C: MediaCatalog> StageTarget for FileOutlivesKey<'_, C> {
+    fn commit_staged(&self, file: SyncedMediaFile) -> CatalogResult<StagedOutcome> {
+        self.target.commit_staged(file)
+    }
+
+    fn release_staged(&self, id: FileId) -> CatalogResult<bool> {
+        let deleted = self.target.release_staged(id)?;
+        assert_eq!(self.store.file_state(&id).unwrap(), None);
+        assert_eq!(
+            self.store.path(&id).exists(),
+            deleted,
+            "the file is unlinked only after its key is deleted"
+        );
+        Ok(deleted)
+    }
+}
+
 /// Releasing a staged file deletes its row (key), then its file; a second
 /// release finds nothing.
 pub fn releasing_a_staged_file_deletes_its_key_then_the_file<H: Harness>(harness: H) {
     let store = store(&harness);
     let id = staged(&harness, &store, 0, &body(25_000, 15));
-    let target = harness.stage_target(0);
-    assert!(store.release_staged(target.as_ref(), id).unwrap());
+    let target = FileOutlivesKey {
+        target: harness.stage_target(0),
+        store: &store,
+    };
+    assert!(store.release_staged(&target, id).unwrap());
     assert_eq!(store.file_state(&id).unwrap(), None);
     assert_eq!(files_on_disk(&harness), 0);
-    assert!(!store.release_staged(target.as_ref(), id).unwrap());
+    assert!(!store.release_staged(&target, id).unwrap());
 }
 
 /// Promotion attaches a ready file with the same content whose file is on
