@@ -474,6 +474,11 @@ async fn cold_open_storage_and_hydration_timings() {
 async fn return_to_latest_from_history_uses_send_checkpoint_before_relay_release() {
     let h = History::new(60).await;
     let runtime = MarmotAppRuntime::new(h.app.clone());
+    // Wait for startup sync to finish so initial worker units neither reply
+    // `NotReady` to the setup page nor consume `block_next_publish()`.
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
     let mut window = runtime
         .open_conversation_window(
             "alice",
@@ -493,7 +498,9 @@ async fn return_to_latest_from_history_uses_send_checkpoint_before_relay_release
     .await
     .unwrap();
     // The checkpoint must match the tail's own size, not the paged window's.
-    window.snapshot = window
+    // A concurrent background sync unit intentionally answers captures with
+    // `NotReady` while preserving the accepted viewport move for timed retry.
+    window.snapshot = match window
         .window_handle()
         .page(
             &window.snapshot.revision,
@@ -501,7 +508,23 @@ async fn return_to_latest_from_history_uses_send_checkpoint_before_relay_release
             10,
         )
         .await
-        .unwrap();
+    {
+        Ok(snapshot) => snapshot,
+        Err(crate::ConversationWindowError::NotReady) => {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let snapshot = window.recv().await.unwrap().unwrap();
+                    if snapshot.page.page().messages.len() == 20 {
+                        break snapshot;
+                    }
+                }
+            })
+            .await
+            .expect("accepted page command must settle after transient NotReady")
+        }
+        Err(error) => panic!("page failed: {error:?}"),
+    };
+    assert_eq!(window.snapshot.page.page().messages.len(), 20);
     h.relay.block_next_publish();
     let sender = runtime.clone();
     let group = h.group.clone();
