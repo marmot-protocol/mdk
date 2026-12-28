@@ -235,27 +235,28 @@ mod tests {
 
     #[test]
     fn without_a_step_verdict_the_most_common_source_issue_is_primary() {
+        use OnboardingFindingContext::{DeclaredRoute, RecordDiscovery};
         use OnboardingIssue::*;
-        let (_, pause) = onboarding_pause(&state(
+        let mut step = state(
             OnboardingStatus::RetryableFailure,
             vec![
-                at(
-                    Unreachable,
-                    "wss://a.example",
-                    OnboardingFindingContext::RecordDiscovery,
-                ),
-                at(
-                    TimedOut,
-                    "wss://b.example",
-                    OnboardingFindingContext::DeclaredRoute,
-                ),
+                at(Unreachable, "wss://a.example", RecordDiscovery),
+                at(TimedOut, "wss://b.example", DeclaredRoute),
             ],
-        ))
-        .unwrap();
+        );
+        let (_, tie) = onboarding_pause(&step).unwrap();
         assert_eq!(
-            (pause.issue, pause.source_issue, pause.context),
+            (tie.issue, tie.source_issue, tie.context),
             ("unreachable", "unreachable", "record_discovery")
         );
+        step.findings
+            .push(at(TimedOut, "wss://c.example", DeclaredRoute));
+        let (_, pause) = onboarding_pause(&step).unwrap();
+        assert_eq!(
+            (pause.issue, pause.source_issue, pause.context),
+            ("timed_out", "timed_out", "declared_route")
+        );
+        assert_eq!(pause.failing_sources, 3);
     }
 
     #[test]
