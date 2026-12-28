@@ -41,17 +41,18 @@ and is refreshed weekly via a human-reviewed PR (never auto-merged) so strategy 
 
 *Baseline (`v0.25.0`, `master` on `0.26.0-dev`): multi-device account linking, post-quantum MLS (`0x0020`), automatic
 `ReInit` upgrade with lineage continuity, `marmot-push-v2`, peer PQ key pinning, linked-device PQ seed sharing,
-hostile-content verdicts, off-worker local read snapshots, non-blocking cross-group send scheduling (`#4013`),
-account-relay health diagnostics and guided repair (`#4637`), large-group joinability within relay event-size limits
-(`#2336`), and host-set Tor/SOCKS5 network policy (`#4972`) are shipped.*
+hostile-content verdicts, off-worker local read snapshots, sends that no longer wait for unrelated chats to recover
+history or retry secondary relays (`#4013`), account-relay health diagnostics and guided repair (`#4637`), large-group
+joinability within relay event-size limits (`#2336`), and host-set Tor/SOCKS5 network policy (`#4972`) are shipped.*
 
 ### Ongoing Pillars (Continuous)
 
 - **Reliability, convergence & architectural hygiene:** Burn down flaky tests (`#3351`), harden multi-relay
   convergence, resolve audit findings and unowned state (`#4936`), and protect restart and offline recovery across
   every host.
-- **Performance & build hygiene:** Trim dependencies by build target (`#4730`), keep send/read paths non-blocking, and
-  keep Rust build/test loops lean.
+- **Performance & build hygiene:** Trim dependencies by build target (`#4730`), keep reads and sends responsive, and
+  keep Rust build/test loops lean. A send still holds the account worker while it waits for its relays. Moving that
+  wait off the worker (`#4013`, Phase 2C) is deferred unless telemetry shows new stalls.
 
 ### Near-Term Strategic Bets (Ordered)
 
