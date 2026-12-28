@@ -237,7 +237,8 @@ also records packed live group REQs through EOSE, including raw counts, so the f
     attempts, admission pacing and worker-command latency while opening. Its runner trace includes admission
     turns.
 - `public_app_runner_orders_six_thousand_backlog_messages_before_live_input` retains the captured three-sender
-  6,000-event admission-order failure. Live subscription traffic competes with older recovery. It requires every
+  6,000-event admission-order failure. Live subscription traffic competes with older recovery. The chat read that
+  first shows a live message must already hold exactly the 6,000 owed ones. It also requires every
   owed/live message exactly once, zero native paging and the exact timeline after closing/reopening Bob. The
   adapter owner test advances a controlled clock past the former 30-second deadline; this journey checks the real
   wire, MLS and SQLite assembly. Failed journeys preserve their closed account roots and relay publications.

@@ -99,57 +99,77 @@ async fn seeded_app_schedules_change_operations_and_preflight_without_private_ca
     }
 }
 
-#[test]
-fn runtime_stimuli_reject_invalid_callers_and_bounds_before_execution() {
+#[tokio::test]
+async fn runtime_stimuli_reject_invalid_callers_and_bounds_before_execution() {
     let case = generate_family_case(FAMILIES[0], 7, 0).unwrap();
     let edit = |client: &str| cgka_conformance_simulator::ScenarioProfileUpdate {
         client: client.into(),
         name: Some("profile".into()),
         description: None,
     };
-    for invalid in [
-        ScenarioStep::InterruptRelay {
-            relay: "relay:default".into(),
-            outage_ms: 0,
-        },
-        ScenarioStep::InterruptRelay {
-            relay: "relay:default".into(),
-            outage_ms: 30_001,
-        },
-        ScenarioStep::InterruptRelay {
-            relay: "unknown".into(),
-            outage_ms: 50,
-        },
-        ScenarioStep::RaceGroupProfiles {
-            updates: Vec::new(),
-        },
-        ScenarioStep::RaceGroupProfiles {
-            updates: vec![edit("alice"), edit("alice")],
-        },
-        ScenarioStep::RaceGroupProfiles {
-            updates: vec![edit("alice"), edit("unknown")],
-        },
+    use cgka_conformance_simulator::SubjectCapability;
+    let interrupt = |outage_ms| ScenarioStep::InterruptRelay {
+        relay: "relay:default".into(),
+        outage_ms,
+    };
+    let race = |updates| ScenarioStep::RaceGroupProfiles { updates };
+    let compiled = compile_scenario(&case.scenario).unwrap();
+    for (invalid, reason) in [
+        (interrupt(0), "relay outage must be 1..=30000 ms"),
+        (interrupt(30_001), "relay outage must be 1..=30000 ms"),
+        (
+            ScenarioStep::InterruptRelay {
+                relay: "unknown".into(),
+                outage_ms: 50,
+            },
+            "relay action references unknown relay unknown",
+        ),
+        (race(Vec::new()), "profile race requires 2..=8 callers"),
+        (
+            race(vec![edit("alice"), edit("alice")]),
+            "profile race requires distinct clients and nonempty edits",
+        ),
+        (
+            race(vec![edit("alice"), edit("unknown")]),
+            "profile race references unknown client unknown",
+        ),
     ] {
         let mut scenario = case.scenario.clone();
         scenario.steps.push(invalid);
-        assert!(compile_scenario(&scenario).is_err());
+        let error = compile_scenario(&scenario).unwrap_err();
+        assert_eq!(error.kind, "scenario_compile_error");
+        assert_eq!(error.step_index, Some(case.scenario.steps.len()));
+        assert_eq!(error.message, reason);
     }
-    let mut without_capabilities = cgka_conformance_simulator::SubjectDescriptor {
-        adapter: "no-runtime-faults".into(),
-        adapter_version: "1".into(),
-        storage_backend: "none".into(),
-        capabilities: BTreeSet::new(),
-    };
-    without_capabilities
-        .capabilities
-        .insert(cgka_conformance_simulator::SubjectCapability::GroupMutation);
-    assert!(
-        preflight_compiled_scenario(
-            &compile_scenario(&case.scenario).unwrap(),
-            &without_capabilities
-        )
-        .is_err()
-    );
+    let mut subject = AppRuntimeHarness::new(&[]).await.unwrap();
+    let descriptor = subject.descriptor();
+    subject.shutdown().await.unwrap();
+    preflight_compiled_scenario(&compiled, &descriptor).unwrap();
+    for (capability, kind) in [
+        (SubjectCapability::RelayInterruption, "interrupt_relay"),
+        (
+            SubjectCapability::ConcurrentGroupMutation,
+            "race_group_profiles",
+        ),
+    ] {
+        let index = case
+            .scenario
+            .steps
+            .iter()
+            .position(|step| step.kind() == kind)
+            .unwrap();
+        let mut limited = descriptor.clone();
+        assert!(limited.capabilities.remove(&capability));
+        let error = preflight_compiled_scenario(&compiled, &limited).unwrap_err();
+        assert_eq!(error.kind, "unsupported_subject_capability");
+        assert_eq!(error.step_index, Some(index));
+        assert!(
+            error
+                .message
+                .contains(&format!("capability {capability} required by {kind}")),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]

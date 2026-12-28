@@ -1603,7 +1603,7 @@ mod tests {
 
     #[test]
     fn admin_policy_expectation_compares_the_semantic_set() {
-        let failures = admin_failures(&["bob", "alice"], &["alice", "bob"]);
+        let failures = admin_failures(&["bob", "alice", "carol"], &["carol", "alice", "bob"]);
         assert!(failures.is_empty(), "unexpected failures: {failures:#?}");
     }
 
@@ -2084,12 +2084,19 @@ mod tests {
         let failures = compare_trace_expectations(
             None,
             std::slice::from_ref(&expectation),
-            &trace(vec![alice.clone(), bob, carol.clone()]),
+            &trace(vec![alice.clone(), bob.clone(), carol.clone()]),
         );
         assert_failure(&failures, "clients_unexpectedly_equivalent");
 
         alice.canonical_state = Some(exact_snapshot("alice-id", "alice-commitment"));
-        let mut bob = observation("bob", 7, 1);
+        bob.canonical_state = carol.canonical_state.clone();
+        let failures = compare_trace_expectations(
+            None,
+            std::slice::from_ref(&expectation),
+            &trace(vec![alice.clone(), bob.clone(), carol.clone()]),
+        );
+        assert_failure(&failures, "clients_unexpectedly_equivalent");
+        assert!(failures[0].message.contains("bob and carol"));
         bob.canonical_state = Some(exact_snapshot("bob-id", "bob-commitment"));
         let failures =
             compare_trace_expectations(None, &[expectation], &trace(vec![alice, bob, carol]));
@@ -2217,12 +2224,16 @@ mod tests {
         let kind = AuditEventKind::ConvergenceDecision {
             current_tip_epoch: 1,
             max_rewind_commits: 5,
-            candidates: vec![scored("winner", true, 2), scored("loser", false, 0)],
+            candidates: vec![
+                scored("loser", false, 0),
+                scored("winner", true, 2),
+                scored("other", false, 1),
+            ],
             decisive_rule: Some("witness_quorum_met".into()),
             selected_branch_id: Some("winner".into()),
             selected_fork_epoch: Some(1),
             selected_tip_epoch: Some(2),
-            losing_branch_ids: vec!["loser".into()],
+            losing_branch_ids: vec!["loser".into(), "other".into()],
             error_kinds: vec!["missing_retained_anchor".into()],
         };
 
@@ -2238,7 +2249,7 @@ mod tests {
             "winner met the app-witness quorum"
         );
         assert_eq!(projected.selected_app_witness_score, Some(2));
-        assert_eq!(projected.candidate_count, 2);
+        assert_eq!(projected.candidate_count, 3);
         assert_eq!(projected.error_kinds, vec!["missing_retained_anchor"]);
     }
 
@@ -2324,11 +2335,13 @@ mod tests {
                 },
             )
         };
-        let at_threshold = check_score(3);
-        assert!(
-            at_threshold.is_empty(),
-            "score 3 meets min 3: {at_threshold:#?}"
-        );
+        for score in [2, 3] {
+            let failures = check_score(score);
+            assert!(
+                failures.is_empty(),
+                "score 3 meets min {score}: {failures:#?}"
+            );
+        }
 
         let above_threshold = check_score(4);
         assert_eq!(above_threshold.len(), 1, "score 3 is below min 4");
