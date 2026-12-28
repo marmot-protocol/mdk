@@ -16,6 +16,7 @@ use convergence_campaign_runner::{
 };
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream, lookup_host};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 const DEFAULT_RELAY_PROXY_LISTEN: &str = "127.0.0.1:18080";
@@ -62,13 +63,14 @@ fn init_diagnostics() {
 
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let options = parse_node_options(args.into_iter())?;
+    let mut proxies = JoinSet::new();
     for (proxy, port) in [
         (options.relay_proxy, ISOLATED_RELAY_PORT),
         (options.blossom_proxy, ISOLATED_BLOSSOM_PORT),
     ] {
         if let Some(listen) = proxy {
             let listener = TcpListener::bind(listen).await?;
-            tokio::spawn(run_isolated_service_proxy(listener, port));
+            proxies.spawn(run_isolated_service_proxy(listener, port));
         }
     }
     run_node_stdio_with_config(options.node_config).await?;
@@ -182,8 +184,13 @@ fn is_private_container_ip(ip: IpAddr) -> bool {
 }
 
 async fn run_isolated_service_proxy(listener: TcpListener, upstream_port: u16) {
+    let mut connections = JoinSet::new();
     loop {
-        let (mut inbound, _) = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+        };
+        let (mut inbound, _) = match accepted {
             Ok(accepted) => accepted,
             Err(_) => {
                 tracing::warn!(
@@ -195,7 +202,7 @@ async fn run_isolated_service_proxy(listener: TcpListener, upstream_port: u16) {
                 continue;
             }
         };
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let resolved = match timeout(
                 RELAY_PROXY_CONNECT_TIMEOUT,
                 resolve_authorized_campaign_service(upstream_port),

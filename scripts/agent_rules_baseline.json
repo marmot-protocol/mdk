@@ -2,8 +2,6 @@
   "version": 1,
   "comment": "Agent-rule violations that predate the gate, as `rule path` -> count. Only decreases are expected; see scripts/check_agent_rules.py.",
   "violations": {
-    "detached-tokio-spawn crates/convergence-campaign-runner/src/bin/cgka-conformance-node.rs": 2,
-    "detached-tokio-spawn crates/convergence-campaign-runner/src/bin/cgka-conformance-relay.rs": 2,
     "detached-tokio-spawn crates/marmot-app/src/lib.rs": 1,
     "detached-tokio-spawn crates/marmot-app/src/runtime/account_worker.rs": 1,
     "detached-tokio-spawn crates/marmot-app/src/runtime/conversation_window.rs": 1,
