@@ -50,48 +50,31 @@ fn merge_locator_json(primary_json: String, secondary_json: String) -> StorageRe
 }
 
 fn map_blob_row(row: &Row<'_>) -> rusqlite::Result<StorageResult<OutboundRatchetTreeBlob>> {
-    let sha_raw: Vec<u8> = row.get(0)?;
-    let blob_size_i: i64 = row.get(1)?;
-    let group_id: Vec<u8> = row.get(2)?;
-    let source_epoch_i: i64 = row.get(3)?;
-    let target_epoch_i: i64 = row.get(4)?;
-    let origin_commit_id: Option<Vec<u8>> = row.get(5)?;
-    let ciphertext: Vec<u8> = row.get(6)?;
-    let secret_raw: Vec<u8> = row.get(7)?;
-    let locators_json: String = row.get(8)?;
-    let attempted_locators_json: String = row.get(9)?;
-    let state_raw: String = row.get(10)?;
-    let created_at_i: i64 = row.get(11)?;
-    let uploaded_at_i: Option<i64> = row.get(12)?;
-    let available_until_i: Option<i64> = row.get(13)?;
-    let last_verified_at_i: Option<i64> = row.get(14)?;
-    let repair_attempts_i: i64 = row.get(15)?;
-    let delete_attempts_i: i64 = row.get(16)?;
-    let next_retry_at_i: Option<i64> = row.get(17)?;
-    let condemn_reason: Option<String> = row.get(18)?;
-
+    let metadata = map_blob_metadata_row(row)?;
+    let ciphertext: Vec<u8> = row.get(17)?;
+    let secret_raw: Vec<u8> = row.get(18)?;
     Ok((|| {
+        let metadata = metadata?;
         Ok(OutboundRatchetTreeBlob {
-            blob_sha256: fixed_32(sha_raw, "blob_sha256")?,
-            blob_size: u32_from_i64(blob_size_i, "blob_size")?,
-            group_id: GroupId::new(group_id),
-            source_epoch: EpochId(i64_to_u64(source_epoch_i)?),
-            target_epoch: EpochId(i64_to_u64(target_epoch_i)?),
-            origin_commit_id: origin_commit_id.map(MessageId::new),
+            blob_sha256: metadata.blob_sha256,
+            blob_size: metadata.blob_size,
+            group_id: metadata.group_id,
+            source_epoch: metadata.source_epoch,
+            target_epoch: metadata.target_epoch,
+            origin_commit_id: metadata.origin_commit_id,
             ciphertext,
             upload_secret_key: fixed_32(secret_raw, "upload_secret_key")?,
-            locators: locators_from_json(locators_json)?,
-            attempted_locators: locators_from_json(attempted_locators_json)?,
-            state: OutboundRatchetTreeBlobState::parse(&state_raw)
-                .map_err(|err| StorageError::Serialization(err.to_owned()))?,
-            created_at: i64_to_u64(created_at_i)?,
-            uploaded_at: uploaded_at_i.map(i64_to_u64).transpose()?,
-            available_until: available_until_i.map(i64_to_u64).transpose()?,
-            last_verified_at: last_verified_at_i.map(i64_to_u64).transpose()?,
-            repair_attempts: u32_from_i64(repair_attempts_i, "repair_attempts")?,
-            delete_attempts: u32_from_i64(delete_attempts_i, "delete_attempts")?,
-            next_retry_at: next_retry_at_i.map(i64_to_u64).transpose()?,
-            condemn_reason,
+            locators: metadata.locators,
+            attempted_locators: metadata.attempted_locators,
+            state: metadata.state,
+            created_at: metadata.created_at,
+            uploaded_at: metadata.uploaded_at,
+            available_until: metadata.available_until,
+            last_verified_at: metadata.last_verified_at,
+            repair_attempts: metadata.repair_attempts,
+            delete_attempts: metadata.delete_attempts,
+            next_retry_at: metadata.next_retry_at,
+            condemn_reason: metadata.condemn_reason,
         })
     })())
 }
@@ -202,15 +185,18 @@ fn map_custody_row(
     })())
 }
 
-const BLOB_COLUMNS: &str = "blob_sha256, blob_size, group_id, source_epoch, target_epoch,
-    origin_commit_id, ciphertext, upload_secret_key, locators_json, attempted_locators_json, state,
-    created_at, uploaded_at, available_until, last_verified_at, repair_attempts, delete_attempts,
-    next_retry_at, condemn_reason";
-
-const BLOB_METADATA_COLUMNS: &str = "blob_sha256, blob_size, group_id, source_epoch, target_epoch,
+macro_rules! blob_metadata_columns {
+    () => {
+        "blob_sha256, blob_size, group_id, source_epoch, target_epoch,
     origin_commit_id, locators_json, attempted_locators_json, state, created_at, uploaded_at,
     available_until, last_verified_at, repair_attempts, delete_attempts, next_retry_at,
-    condemn_reason";
+    condemn_reason"
+    };
+}
+
+const BLOB_METADATA_COLUMNS: &str = blob_metadata_columns!();
+
+const BLOB_COLUMNS: &str = concat!(blob_metadata_columns!(), ", ciphertext, upload_secret_key");
 
 const CUSTODY_COLUMNS: &str = "custody_id, group_id, blob_sha256, invitee_identity,
     key_package_event_id, commit_id, target_epoch, leaf_index, leaf_signature_key,
