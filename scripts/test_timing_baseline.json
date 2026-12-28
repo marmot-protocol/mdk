@@ -188,8 +188,8 @@
       "sleep": 1
     },
     "crates/marmot-app/src/tests.rs": {
-      "sleep": 34,
-      "short_timeout": 3
+      "sleep": 16,
+      "short_timeout": 2
     },
     "crates/marmot-app/src/tests/canonical_membership.rs": {
       "sleep": 2
