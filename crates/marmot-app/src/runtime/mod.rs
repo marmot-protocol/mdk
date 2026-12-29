@@ -8355,11 +8355,18 @@ impl AccountManager {
             .collect::<Vec<_>>();
         for reaper in reapers {
             let mut handle = reaper.handle.lock().await;
-            let result = tokio::time::timeout_at(deadline, &mut *handle)
-                .await
-                .map_err(|_| {
-                    AppError::BlockingTask("account worker cleanup still in progress".into())
-                })?;
+            // A concurrent waiter may already have polled this handle to
+            // completion and removed its registry entry; polling a completed
+            // `JoinHandle` panics, so a later waiter only deregisters it.
+            let result = if handle.is_finished() {
+                Ok(Ok(()))
+            } else {
+                tokio::time::timeout_at(deadline, &mut *handle)
+                    .await
+                    .map_err(|_| {
+                        AppError::BlockingTask("account worker cleanup still in progress".into())
+                    })?
+            };
             drop(handle);
             self.worker_reapers
                 .lock()

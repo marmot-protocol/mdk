@@ -2253,6 +2253,24 @@ impl SqliteAppStorage {
         Ok(update.map(|update| (outcome, update)))
     }
 
+    /// Groups whose last retention prune committed but whose secure WAL
+    /// checkpoint is still pending (`erasure_pending`). A later secure prune
+    /// of the group retries the checkpoint even when no expired rows remain,
+    /// so retention scheduling must keep these groups due (mdk#4708).
+    pub fn groups_with_pending_retention_erasure(&self) -> StorageResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT scope FROM secure_delete_checkpoint_intents
+                 WHERE operation_kind = ?1 ORDER BY scope",
+            )
+            .storage()?;
+        stmt.query_map([SECURE_DELETE_RETENTION_OPERATION], |row| row.get(0))
+            .storage()?
+            .collect::<Result<Vec<String>, _>>()
+            .storage()
+    }
+
     fn secure_prune_app_events(
         &self,
         group_id_hex: &str,

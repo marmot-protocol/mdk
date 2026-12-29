@@ -5062,6 +5062,15 @@ impl MarmotApp {
             .groups_with_expiring_app_events(now_seconds)?)
     }
 
+    pub(crate) fn groups_with_pending_retention_erasure(
+        &self,
+        label: &str,
+    ) -> Result<Vec<String>, AppError> {
+        Ok(self
+            .app_storage_for(label)?
+            .groups_with_pending_retention_erasure()?)
+    }
+
     pub(crate) fn earliest_retention_expiry_after(
         &self,
         label: &str,

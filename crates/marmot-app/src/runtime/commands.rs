@@ -3186,9 +3186,21 @@ impl AccountManager {
             // through to the worker path below. Signed-in accounts never
             // take the transaction here (mdk#1876).
             let app = self.app.clone();
-            if let Some((_, report)) = self
+            let records = self.setup_records();
+            if let Some((_, Some(report))) = self
                 .write_without_worker(account_ref, move |account| {
+                    // Re-verify admission on the account re-resolved under
+                    // the transaction: a sign-in or onboarding that won the
+                    // race since the check above must not enter the
+                    // storage-only path. Falling through (`Ok(None)`) sends
+                    // the call to the worker, which rechecks onboarding and
+                    // signer availability itself.
+                    if !account.signed_out || !account.can_sign() {
+                        return Ok(None);
+                    }
+                    records.require_onboarding_complete_for(account)?;
                     app.sweep_expired_retention_for_label(&account.label, now_ms)
+                        .map(Some)
                 })
                 .await?
             {
@@ -3215,9 +3227,17 @@ impl AccountManager {
             // `sweep_expired_retention`), so a host with only signed-out
             // accounts still gets a deadline to schedule.
             let app = self.app.clone();
-            if let Some((_, due)) = self
+            let records = self.setup_records();
+            if let Some((_, Some(due))) = self
                 .write_without_worker(account_ref, move |account| {
+                    // Same under-lock admission recheck as the sweep (see
+                    // `sweep_expired_retention`).
+                    if !account.signed_out || !account.can_sign() {
+                        return Ok(None);
+                    }
+                    records.require_onboarding_complete_for(account)?;
                     app.next_retention_sweep_due_for_label(&account.label, now_ms)
+                        .map(Some)
                 })
                 .await?
             {

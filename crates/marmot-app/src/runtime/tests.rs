@@ -1750,6 +1750,191 @@ async fn retention_calls_skip_worker_transaction_for_signed_in_account() {
     runtime.shutdown().await;
 }
 
+/// mdk#4708: two concurrent waiters on one worker reaper must both finish
+/// without polling the completed `JoinHandle` a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_worker_reaped_allows_multiple_concurrent_waiters() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, account) = relayless_alice(root.path());
+    let runtime = app.runtime();
+    let manager = runtime.accounts();
+    let (release, released) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = released.await;
+        Ok(())
+    });
+    manager
+        .worker_reapers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(TrackedWorkerReaper {
+            account_id: account.account_id_hex.clone(),
+            handle: Arc::new(tokio::sync::Mutex::new(handle)),
+        });
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = release.send(());
+    });
+    let first_manager = manager.clone();
+    let first_id = account.account_id_hex.clone();
+    let first = tokio::spawn(async move { first_manager.ensure_worker_reaped(&first_id).await });
+    let second_manager = manager.clone();
+    let second_id = account.account_id_hex.clone();
+    let second = tokio::spawn(async move { second_manager.ensure_worker_reaped(&second_id).await });
+
+    let first_result = first.await.expect("first reaper waiter panicked");
+    let second_result = second.await.expect("second reaper waiter panicked");
+    releaser.await.unwrap();
+    assert!(matches!(first_result, Ok(())));
+    assert!(matches!(second_result, Ok(())));
+    assert!(
+        manager
+            .worker_reapers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    );
+    runtime.shutdown().await;
+}
+
+/// mdk#4708: an external account that starts signing in (signed-out flips
+/// off before any signer is registered) while a retention call waits for
+/// the worker transaction must fall through to the worker path, not enter
+/// the storage-only path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_signed_out_path_rechecks_sign_in_under_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let keys = nostr::prelude::Keys::generate();
+    let external = app
+        .account_home()
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+    let label = external.label.clone();
+    app.account_home()
+        .set_account_signed_out(&label, true)
+        .unwrap();
+    let runtime = app.runtime();
+    runtime.start().await.unwrap();
+    let manager = runtime.accounts();
+
+    for sweep in [true, false] {
+        let transaction = manager.worker_transactions.lock().await;
+        let task_manager = manager.clone();
+        let task_label = label.clone();
+        let task = tokio::spawn(async move {
+            if sweep {
+                task_manager
+                    .sweep_expired_retention(&task_label, 1_000)
+                    .await
+                    .map(|_| ())
+            } else {
+                task_manager
+                    .next_retention_sweep_due(&task_label, 1_000)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        // Let the call pass its pre-lock checks and block on the
+        // transaction, then flip signed-out off as a sign-in would.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        app.account_home()
+            .set_account_signed_out(&label, false)
+            .unwrap();
+        drop(transaction);
+        let result = task.await.expect("retention call panicked");
+        assert!(
+            result.is_err(),
+            "a sign-in that wins the lock must fall through to the worker path"
+        );
+        app.account_home()
+            .set_account_signed_out(&label, true)
+            .unwrap();
+    }
+    runtime.shutdown().await;
+}
+
+/// mdk#4708: with onboarding pending, both retention commands refuse
+/// before touching storage, preserving the expired row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_refuses_pending_onboarding_and_preserves_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let runtime = app.runtime();
+    runtime.start().await.unwrap();
+    let manager = runtime.accounts();
+    use nostr::nips::nip19::ToBech32 as _;
+    let keys = nostr::prelude::Keys::generate();
+    let account_id = keys.public_key().to_hex();
+    // Beginning onboarding persists an incomplete checkpoint; its outcome
+    // (relay-less reconcile) does not matter here.
+    let _ = manager
+        .account_setup()
+        .begin_onboarding(
+            zeroize::Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
+            crate::runtime::onboarding::OnboardingOptions::default(),
+        )
+        .await;
+    assert!(matches!(
+        manager
+            .setup_records()
+            .require_onboarding_complete(&account_id),
+        Err(AppError::OnboardingRequired)
+    ));
+    let label = app.account_home().account(&account_id).unwrap().label;
+    app.record_account_app_event_at(
+        &label,
+        &AppMessageProjection {
+            authority: None,
+            message_id_hex: "aa".repeat(32),
+            source_message_id_hex: None,
+            direction: "received".to_owned(),
+            group_id_hex: "ee".repeat(32),
+            sender: "bb".repeat(32),
+            plaintext: "expire-me".to_owned(),
+            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: vec![],
+            source_epoch: Some(1),
+            retention: Some(cgka_traits::app_event::AppMessageRetentionDecision::new(
+                100, 60,
+            )),
+            recorded_at: Some(100),
+            origin_commit_id: None,
+            moderation_grant: false,
+        },
+        100,
+    )
+    .unwrap();
+    app.account_home()
+        .set_account_signed_out(&label, true)
+        .unwrap();
+
+    assert!(matches!(
+        runtime.sweep_expired_retention(&label, 200_000).await,
+        Err(AppError::OnboardingRequired)
+    ));
+    assert!(matches!(
+        runtime.next_retention_sweep_due(&label, 200_000).await,
+        Err(AppError::OnboardingRequired)
+    ));
+    let records = app
+        .messages_with_query(
+            &label,
+            crate::AppMessageQuery {
+                group_id_hex: Some("ee".repeat(32)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.message_id_hex == "aa".repeat(32)),
+        "pending onboarding must preserve the expired row"
+    );
+    runtime.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn message_journey_early_errors() {
     let root = tempfile::tempdir().unwrap();
