@@ -1764,3 +1764,269 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
         .expect("slow relay acknowledged mined event");
     assert_eq!(slow_res["status"], "acknowledged", "{slow_res}");
 }
+
+/// mdk#5185: `DurableTransportFanout` retires `TerminalRejected` Welcome
+/// targets (`invalid:`, `blocked:`, `too-large:`) immediately after the first
+/// rejection so maintenance stops resending to them, continues retrying
+/// transient `RetryableUnavailable` targets, and emits no `PublishFailure`
+/// once `accepted_total >= required_acks`.
+#[tokio::test]
+async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publish_failure_after_quorum()
+{
+    type ScriptedOutcome = Result<
+        (),
+        (
+            TransportEndpointFailureKind,
+            Option<TransportEndpointRejectionCategory>,
+            &'static str,
+        ),
+    >;
+
+    #[derive(Clone, Default)]
+    struct ScriptedTerminalWelcomeAdapter {
+        attempts: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+        outcomes: Arc<Mutex<std::collections::HashMap<String, ScriptedOutcome>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransportAdapter for ScriptedTerminalWelcomeAdapter {
+        async fn activate_account(
+            &self,
+            _activation: TransportAccountActivation,
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn sync_account_groups(
+            &self,
+            _sync: TransportGroupSync,
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn deactivate_account(
+            &self,
+            _account_id: &MemberId,
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn publish(
+            &self,
+            request: TransportPublishRequest,
+        ) -> Result<TransportPublishReport, TransportAdapterError> {
+            let mut accepted = Vec::new();
+            let mut failed = Vec::new();
+            for endpoint in request.target.endpoints() {
+                *self
+                    .attempts
+                    .lock()
+                    .unwrap()
+                    .entry(endpoint.0.clone())
+                    .or_default() += 1;
+                match self.outcomes.lock().unwrap().get(&endpoint.0).cloned() {
+                    Some(Ok(())) => accepted.push(TransportEndpointReceipt {
+                        endpoint: endpoint.clone(),
+                        accepted_at: Some(Timestamp(300_000)),
+                        ack_kind: None,
+                    }),
+                    Some(Err((kind, rejection_category, reason))) => {
+                        failed.push(TransportEndpointFailure {
+                            pre_send: false,
+                            endpoint: endpoint.clone(),
+                            reason: reason.into(),
+                            kind,
+                            rejection_category,
+                            size_class: None,
+                            required_pow_difficulty: None,
+                        });
+                    }
+                    None => panic!("unexpected endpoint {}", endpoint.0),
+                }
+            }
+            if accepted.is_empty() && !failed.is_empty() {
+                return Err(TransportAdapterError::PublishEndpoints(
+                    cgka_traits::TransportPublishFailure {
+                        summary: "all attempted endpoints rejected or failed".into(),
+                        message_id: Some(request.message.id),
+                        endpoint_failures: failed,
+                        event_size_class: None,
+                    },
+                ));
+            }
+            Ok(TransportPublishReport {
+                message_id: request.message.id,
+                accepted,
+                failed,
+                required_acks: request.required_acks,
+            })
+        }
+
+        async fn receive(&self) -> Result<Option<cgka_traits::TransportDelivery>, TransportAdapterError> {
+            Ok(None)
+        }
+    }
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("mdk 5185 terminal rejected welcome key");
+    let wall = Arc::new(TestWallClock::new(300_000));
+    let mut bob = AccountDeviceSession::open(
+        mock_session_config(
+            dir.path().join("bob.sqlite"),
+            &key,
+            b"bob",
+            Arc::new(MockSealer),
+        )
+        .protocol_profile(ProtocolProfile::Current),
+    )
+    .unwrap();
+    let bob_id = bob.self_id();
+    let bob_kp = sourced_key_package(&mut bob, 0x51).await;
+
+    let ok_ep = TransportEndpoint("wss://ok.example/".into());
+    let invalid_ep = TransportEndpoint("wss://invalid.example/".into());
+    let blocked_ep = TransportEndpoint("wss://blocked.example/".into());
+    let ratelimited_ep = TransportEndpoint("wss://ratelimited.example/".into());
+    let down_ep = TransportEndpoint("wss://down.example/".into());
+
+    let adapter = ScriptedTerminalWelcomeAdapter::default();
+    {
+        let mut outcomes = adapter.outcomes.lock().unwrap();
+        outcomes.insert(ok_ep.0.clone(), Ok(()));
+        outcomes.insert(
+            invalid_ep.0.clone(),
+            Err((
+                TransportEndpointFailureKind::TerminalRejected,
+                Some(TransportEndpointRejectionCategory::Invalid),
+                "invalid: event rejected",
+            )),
+        );
+        outcomes.insert(
+            blocked_ep.0.clone(),
+            Err((
+                TransportEndpointFailureKind::TerminalRejected,
+                Some(TransportEndpointRejectionCategory::Blocked),
+                "blocked: policy",
+            )),
+        );
+        outcomes.insert(
+            ratelimited_ep.0.clone(),
+            Err((
+                TransportEndpointFailureKind::RetryableUnavailable,
+                Some(TransportEndpointRejectionCategory::RateLimited),
+                "rate-limited: slow down",
+            )),
+        );
+        outcomes.insert(
+            down_ep.0.clone(),
+            Err((
+                TransportEndpointFailureKind::RetryableUnavailable,
+                None,
+                "connection reset",
+            )),
+        );
+    }
+
+    let routing = pow_routing(
+        bob_id.clone(),
+        vec![
+            ok_ep.clone(),
+            invalid_ep.clone(),
+            blocked_ep.clone(),
+            ratelimited_ep.clone(),
+            down_ep.clone(),
+        ],
+    )
+    .required_acks(1);
+
+    let alice_session = AccountDeviceSession::open(
+        mock_session_config(
+            dir.path().join("alice.sqlite"),
+            &key,
+            b"alice",
+            Arc::new(MockSealer),
+        )
+        .protocol_profile(ProtocolProfile::Current),
+    )
+    .unwrap();
+    let audit_path = dir.path().join("terminal-welcome-audit.jsonl");
+    let mut runtime = fanout_runtime(alice_session, adapter.clone(), routing, wall.clone());
+    runtime
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
+    let (_group_id, effects) = runtime
+        .create_group(group_request("terminal welcome test", vec![bob_kp]))
+        .await
+        .unwrap();
+    assert!(
+        effects.failures.is_empty(),
+        "quorum-met Welcome must emit no PublishFailure on terminal secondary rejections: {:?}",
+        effects.failures
+    );
+
+    let attempts = |ep: &TransportEndpoint| {
+        adapter
+            .attempts
+            .lock()
+            .unwrap()
+            .get(&ep.0)
+            .copied()
+            .unwrap_or(0)
+    };
+    assert_eq!(attempts(&ok_ep), 1);
+    assert_eq!(attempts(&invalid_ep), 1);
+    assert_eq!(attempts(&blocked_ep), 1);
+    assert_eq!(attempts(&ratelimited_ep), 1);
+    assert_eq!(attempts(&down_ep), 1);
+
+    // Advance past exponential backoff (30s -> 60s -> 120s) within the
+    // secondary retention window and run maintenance twice:
+    // `invalid` and `blocked` must receive zero further attempts, while
+    // `ratelimited` and `down` continue retrying and no PublishFailure is emitted.
+    wall.set(wall.now().0 + 60);
+    let pass1 = runtime.run_due_maintenance().await.unwrap();
+    assert!(
+        pass1.failures.is_empty(),
+        "secondary retry after quorum must not emit PublishFailure: {:?}",
+        pass1.failures
+    );
+    wall.set(wall.now().0 + 120);
+    let pass2 = runtime.run_due_maintenance().await.unwrap();
+    assert!(
+        pass2.failures.is_empty(),
+        "second secondary retry after quorum must not emit PublishFailure: {:?}",
+        pass2.failures
+    );
+
+    assert_eq!(
+        attempts(&invalid_ep),
+        1,
+        "TerminalRejected (invalid:) target must not be retried"
+    );
+    assert_eq!(
+        attempts(&blocked_ep),
+        1,
+        "TerminalRejected (blocked:) target must not be retried"
+    );
+    assert_eq!(
+        attempts(&ratelimited_ep),
+        3,
+        "retryable RateLimited target must keep retrying on backoff"
+    );
+    assert_eq!(
+        attempts(&down_ep),
+        3,
+        "transient RetryableUnavailable target must keep retrying on backoff"
+    );
+
+    drop(runtime);
+    let audit_rows = v5_audit_rows(&audit_path);
+    let publish_failure_rows: Vec<_> = audit_rows
+        .iter()
+        .filter(|row| row["event"]["type"] == "publish_failure")
+        .collect();
+    assert!(
+        publish_failure_rows.is_empty(),
+        "quorum-met Welcome secondary retries must emit zero publish_failure audit rows, got: {publish_failure_rows:?}"
+    );
+}

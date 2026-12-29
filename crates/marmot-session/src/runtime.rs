@@ -862,11 +862,14 @@ fn new_fanout_target(endpoint: TransportEndpoint) -> TransportFanoutTarget {
     }
 }
 
+pub(super) const TERMINAL_REJECTED_FAILURE_CODE: &str = "terminal_rejected";
+
 fn fanout_target_settled(target: &TransportFanoutTarget) -> bool {
     matches!(
         target.state,
         TransportFanoutAttemptState::Accepted | TransportFanoutAttemptState::PolicyProhibited
-    )
+    ) || (target.state == TransportFanoutAttemptState::AttemptedFailed
+        && target.failure_code.as_deref() == Some(TERMINAL_REJECTED_FAILURE_CODE))
 }
 
 /// How long `message` had existed at `now`, from its outer `created_at`, for

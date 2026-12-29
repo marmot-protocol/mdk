@@ -224,7 +224,7 @@ async fn hydrated_recovery_fixture(
         // not publish later merely because it retained the exact old bytes.
         // It failed a minute ago, so its relay's backoff has passed.
         let adapter = RecordingAdapter::default();
-        adapter.accept_only_endpoints(vec![]);
+        adapter.accept_only_endpoints_retryable(vec![]);
         let mut runtime = fanout_runtime(
             current_session(&path, &key, b"hydrated-alice"),
             adapter,
