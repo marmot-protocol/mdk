@@ -299,10 +299,10 @@ The executable policy model lives in
 [`crates/cgka-engine/src/convergence.rs`](../../crates/cgka-engine/src/convergence.rs). The model tests live in
 `crates/cgka-conformance-simulator/tests/simulator/candidate_state_graph.rs`.
 The executable canonicalization contract model lives in
-[`crates/cgka-engine/src/canonicalization.rs`](../../crates/cgka-engine/src/canonicalization.rs). That model
-materializes symbolic commit edges into candidate branches before calling the branch selector. The OpenMLS projection
-layer builds production candidate paths from stored commit bytes, probes them from retained snapshots, applies the
-selected path, and persists message dispositions.
+[`crates/cgka-engine/src/canonicalization.rs`](../../crates/cgka-engine/src/canonicalization.rs). That model takes
+finished candidate branches, calls the branch selector and gives every message a disposition. The OpenMLS projection
+layer builds the candidate paths from stored commit bytes, probes them from retained snapshots, applies the selected
+path, and persists message dispositions.
 
 Those tests cover:
 

@@ -1,5 +1,5 @@
 use cgka_conformance_simulator::canonicalization::{
-    CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState,
+    CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState, MaterializedCandidate,
 };
 use cgka_conformance_simulator::convergence::BranchCandidate;
 use cgka_conformance_simulator::{PolicySweepConstantV1, sweep_canonicalization_policy};
@@ -14,16 +14,20 @@ fn fixed_input() -> CanonicalizationInput {
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),
         },
-        pending_messages: vec![],
-        candidate_branches: vec![BranchCandidate {
-            id: "depth-boundary".into(),
-            fork_epoch: 5,
-            tip_epoch: 11,
-            tip_priority: CommitOrderingPriority::Ordinary,
-            tip_committer: b"alice".to_vec(),
-            tip_digest: [7; 32],
-            app_witnesses: vec![],
+        candidates: vec![MaterializedCandidate {
+            branch: BranchCandidate {
+                id: "depth-boundary".into(),
+                fork_epoch: 5,
+                tip_epoch: 11,
+                tip_priority: CommitOrderingPriority::Ordinary,
+                tip_committer: b"alice".to_vec(),
+                tip_digest: [7; 32],
+                app_witnesses: vec![],
+            },
+            commit_message_ids: vec![],
+            consumed_proposal_ids: vec![],
         }],
+        pending_messages: vec![],
         policy: CanonicalizationPolicy::default(),
         now_ms: 10_000,
     }

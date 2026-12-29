@@ -114,6 +114,9 @@ PeeledMessage {
 }
 ```
 
+The executable contract splits them: commits arrive already replayed, as the materialized candidates described below,
+and its `pending_messages` holds the proposals and app messages.
+
 Durable storage distinguishes raw transport bytes from peeled protocol bytes. Only `OpenMlsWire` stored payloads enter
 this contract. `RawTransport` payloads remain engine-ingest inputs and are retried through the peeler when more epoch
 contexts are available.
@@ -121,20 +124,7 @@ contexts are available.
 `message_id` is a transport-independent dedupe key. It MAY be a digest of the peeled protocol bytes. It MUST NOT be a
 Nostr event id.
 
-The executable conformance model uses symbolic commit edge metadata so it can test graph construction without OpenMLS:
-
-```text
-CommitEdge {
-  branch_id,
-  parent_branch_id: Option<BranchId>,
-  fork_epoch,
-  resulting_epoch,
-  tip_digest,
-  consumed_proposal_ids,
-}
-```
-
-Production engines MUST derive the parent relation and resulting state by MLS replay. They MUST NOT trust
+Engines MUST derive a commit's parent relation and resulting state by MLS replay. They MUST NOT trust
 transport-provided parent metadata.
 
 OpenMLS integration is bytes-first. The engine MUST retain peeled MLS bytes and derived observations, not long-lived
@@ -148,7 +138,7 @@ flowchart TD
     A["Retained MLS snapshot"] --> B["Replay peeled MLS bytes"]
     B --> C["Process message with OpenMLS"]
     C --> D["Observe proposal refs / staged commit"]
-    D --> E["Record symbolic edge"]
+    D --> E["Record the commit and the proposals it consumed"]
     E --> F["Rollback probe state"]
 ```
 
@@ -164,8 +154,8 @@ OpenMLS replay observations
   -> convergence selector
 ```
 
-The executable contract exposes this as materialized candidate input to canonicalization. Candidate metadata supplies
-commit ids and consumed proposal ids, while ordinary `pending_messages` still supplies proposals and application
+The executable contract takes these materialized candidates as its input and builds no branch itself. Candidate metadata
+supplies commit ids and consumed proposal ids, while ordinary `pending_messages` supplies the proposals and application
 messages whose dispositions need to be reported.
 
 The OpenMLS replay bridge MUST translate consumed `ProposalRef` values back to the canonical proposal `message_id`
@@ -280,9 +270,8 @@ Rules:
 - A proposal older than the retained anchor MUST be dropped.
 - Duplicate proposals MUST be reported as `AlreadySeen`.
 - A proposal that is valid but not yet consumed MAY remain pending until it expires by policy.
-- In the conformance model, proposal consumption is represented by symbolic `consumed_proposal_ids` on commit edges.
-  Production engines derive the same relation from MLS replay by observing `ProposalRef`s on the staged commit before
-  OpenMLS consumes it during merge.
+- Which proposals a branch consumed comes from MLS replay: engines observe the `ProposalRef`s on the staged commit
+  before OpenMLS consumes it during merge, and hand them on as the candidate's `consumed_proposal_ids`.
 
 The engine SHOULD expose proposal disposition to callers when applications need to explain why a requested group change
 did not apply.
@@ -402,9 +391,11 @@ reorg. It MUST NOT influence convergence or branch selection.
 ```text
 AlreadySeen {
   message_id,
-  kind: Commit | Proposal | AppMessage,
+  kind: Proposal | AppMessage,
 }
 ```
+
+A second copy of a commit never gets this far: ingest answers it.
 
 Current deferred dispositions are observable:
 
@@ -526,7 +517,7 @@ The conformance suite should cover:
 - late same-epoch commit inside the retained anchor window replayed from the retained snapshot,
 - late same-epoch commit with a missing retained snapshot reported as `MissingRetainedAnchor` without mutation,
 - commit older than the retained anchor dropped as `BeyondAnchor` and persisted as invalidated,
-- duplicate commit, proposal, and app message reported as `AlreadySeen`,
+- duplicate proposal and app message reported as `AlreadySeen`, and duplicate commit answered at ingest,
 - outbound app-message intent queued during `Syncing`,
 - outbound commit intent regenerated after `Settled`,
 - `settlement_quiescence_ms` too low producing extra forks in simulation,
@@ -544,5 +535,6 @@ contract model lives in
 [`crates/cgka-engine/src/canonicalization.rs`](../../crates/cgka-engine/src/canonicalization.rs). The current Tamarin
 model lives in
 [`formal/tamarin/distributed_convergence_v0.spthy`](../../formal/tamarin/distributed_convergence_v0.spthy) and includes
-the delivery-order robustness contract for the generated `convergence-e2e-delivery/v1` variants. The contract scenario
-tests live in `crates/cgka-conformance-simulator/tests/simulator/canonicalization_contract.rs`.
+the delivery-order robustness contract for the generated `convergence-e2e-delivery/v1` variants. The scenario tests of
+the decision live in `crates/cgka-conformance-simulator/tests/simulator/canonicalization_contract.rs`, those of ingest
+and of building branches from commits in `crates/cgka-engine/tests/engine/`.
