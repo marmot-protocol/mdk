@@ -2362,6 +2362,9 @@ impl MarmotAppRuntime {
     /// hydrated and worker-routed local reads are available. Relay activation,
     /// group-subscription registration, directory synchronization, and initial
     /// catch-up continue asynchronously after this method returns.
+    ///
+    /// The error of an account that cannot start is returned after the rest
+    /// has started: the other accounts and what belongs to the whole runtime.
     pub async fn start(&self) -> Result<(), AppError> {
         self.shared.lifecycle().ensure_running()?;
         attachment_controls::default_policy(&self.accounts.app.inner.config)
@@ -2382,7 +2385,7 @@ impl MarmotAppRuntime {
             );
         }
         let started_at = Instant::now();
-        let result: Result<RelayTelemetryExportConfig, AppError> = async {
+        let result: Result<_, AppError> = async {
             self.shared.lifecycle().ensure_running()?;
             let app = self.accounts.app.clone();
             blocking_app_task(move || app.warm_directory_storage()).await?;
@@ -2408,29 +2411,36 @@ impl MarmotAppRuntime {
                     self.shared.service_endpoints(),
                 );
             self.restore_nip46_sessions().await?;
-            self.resume_generated_account_setup().await?;
-            self.reconcile_accounts().await?;
+            let resumed = self.resume_generated_account_setup().await;
+            let reconciled = self.accounts.reconcile_report().await?.into_result();
             self.shared.lifecycle().mark_running();
-            Ok(config)
+            Ok((config, resumed.and(reconciled)))
         }
         .await;
         self.shared.observer.performance().record(
             AppPerformanceOperation::AppStart,
             started_at.elapsed(),
-            result.is_ok(),
+            matches!(result, Ok((_, Ok(())))),
         );
-        let config = result?;
+        let (config, accounts) = result?;
         self.shared.configure_relay_telemetry_exporter(config);
         self.restart_product_worker();
         if let Some(retention) = &self.shared.audit_retention {
             retention.start(self.shared.lifecycle());
         }
         self.schedule_user_directory_subscription_sync().await;
-        Ok(())
+        accounts
     }
 
     async fn schedule_user_directory_subscription_sync(&self) {
         let directory_sync = self.ensure_directory_sync_worker().await;
+        if self.shared.lifecycle().is_stopping() {
+            // Shutdown takes the worker once, maybe before this one existed.
+            if let Some(worker) = self.accounts.app.directory().take_sync_worker() {
+                worker.shutdown().await;
+            }
+            return;
+        }
         let telemetry = self.shared.observer.performance().clone();
         let handle = tokio::spawn(async move {
             let started_at = PerformanceTimer::start();
@@ -8804,11 +8814,16 @@ impl AccountManager {
     }
 
     pub async fn reconcile(&self) -> Result<(), AppError> {
+        self.reconcile_report().await?.into_result()
+    }
+
+    /// Takes the worker transaction and reconciles every account.
+    async fn reconcile_report(&self) -> Result<WorkerReconcileReport, AppError> {
         #[cfg(test)]
         self.reconcile_invocations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _worker_transaction = self.lock_worker_transaction_measured().await;
-        self.reconcile_locked().await
+        self.reconcile_locked_report_for(None).await
     }
 
     /// Takes the worker transaction and reconciles one account.
@@ -8848,14 +8863,6 @@ impl AccountManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear(account_id);
-    }
-
-    async fn reconcile_locked(&self) -> Result<(), AppError> {
-        self.reconcile_locked_report().await?.into_result()
-    }
-
-    async fn reconcile_locked_report(&self) -> Result<WorkerReconcileReport, AppError> {
-        self.reconcile_locked_report_for(None).await
     }
 
     /// Share worker admission with sibling sign-out, separately from ordinary
