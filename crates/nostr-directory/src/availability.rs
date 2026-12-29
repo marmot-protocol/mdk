@@ -318,75 +318,84 @@ impl DirectoryCache {
             },
         )?;
         let mut stored = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        drop(conn);
         let has_more = stored.len() > limit;
         stored.truncate(limit);
         let next_cursor = has_more
             .then(|| stored.last().map(|(row, _)| row.account_id_hex.clone()))
             .flatten();
         if let Some(shared) = shared {
-            for (row, cached_json) in &mut stored {
-                if !matches!(row.state.as_deref(), Some("ready" | "not_found")) {
-                    continue;
-                }
-                let snapshot = shared.key_package_evidence_snapshot(&row.account_id_hex)?;
-                row.replacement_evicted_at = snapshot
-                    .barriers
-                    .iter()
-                    .map(|barrier| barrier.observed_at)
-                    .max()
-                    .or_else(|| {
-                        snapshot
-                            .watermark
-                            .as_ref()
-                            .map(|barrier| barrier.observed_at)
-                    })
-                    .or_else(|| {
-                        snapshot
-                            .global_eviction
-                            .as_ref()
-                            .map(|barrier| barrier.observed_at)
-                    });
-                row.global_eviction = snapshot.global_eviction;
-                row.shared_evidence_revision = Some(snapshot.revision);
-                row.barriers = snapshot.barriers;
-                row.eviction_watermark = snapshot.watermark;
-                row.replacements = snapshot.replacements;
-                let mut shared_pkg: Option<DirectoryKeyPackage> = None;
-                if let Some(record) = shared.public_directory_user(&row.account_id_hex)?
-                    && let Some(json) = record.key_package_json
-                {
-                    let package: DirectoryKeyPackage = serde_json::from_str(&json)?;
-                    if !package.key_package_event_id.is_empty() {
-                        row.shared = Some(Publication {
-                            event_id: Some(package.key_package_event_id.clone()),
-                            key_package_id: Some(package.key_package_id.clone()),
-                            created_at: Some(package.created_at as i64),
-                        });
+            let active_ids: Vec<&str> = stored
+                .iter()
+                .filter(|(row, _)| matches!(row.state.as_deref(), Some("ready" | "not_found")))
+                .map(|(row, _)| row.account_id_hex.as_str())
+                .collect();
+            if !active_ids.is_empty() {
+                let mut batch = shared.key_package_evidence_batch(&active_ids)?;
+                for (row, cached_json) in &mut stored {
+                    if !matches!(row.state.as_deref(), Some("ready" | "not_found")) {
+                        continue;
                     }
-                    shared_pkg = Some(package);
-                }
-                // Pre-v6 Ready rows lack `key_package_ciphersuite`: lazily recover it
-                // from cached JSON when a candidate primary-slot deletion barrier applies.
-                if row.state.as_deref() == Some("ready")
-                    && row.key_package_ciphersuite.is_none()
-                    && let (Some(slot), Some(created_at), Some(event_id)) = (
-                        row.key_package_id.as_deref(),
-                        row.key_package_created_at
-                            .and_then(|value| u64::try_from(value).ok()),
-                        row.key_package_event_id.as_deref(),
-                    )
-                    && has_candidate_primary_barrier(row.barriers.iter(), slot, created_at)
-                {
-                    let cached_pkg = cached_json
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str::<DirectoryKeyPackage>(json).ok())
-                        .filter(|pkg| pkg.key_package_event_id == event_id);
-                    let matching_shared = shared_pkg
-                        .as_ref()
-                        .filter(|pkg| pkg.key_package_event_id == event_id);
-                    row.key_package_ciphersuite = matching_shared
-                        .or(cached_pkg.as_ref())
-                        .and_then(cached_key_package_ciphersuite);
+                    let (snapshot, shared_key_package_json) =
+                        batch.take_account(&row.account_id_hex);
+                    row.replacement_evicted_at = snapshot
+                        .barriers
+                        .iter()
+                        .map(|barrier| barrier.observed_at)
+                        .max()
+                        .or_else(|| {
+                            snapshot
+                                .watermark
+                                .as_ref()
+                                .map(|barrier| barrier.observed_at)
+                        })
+                        .or_else(|| {
+                            snapshot
+                                .global_eviction
+                                .as_ref()
+                                .map(|barrier| barrier.observed_at)
+                        });
+                    row.global_eviction = snapshot.global_eviction;
+                    row.shared_evidence_revision = Some(snapshot.revision);
+                    row.barriers = snapshot.barriers;
+                    row.eviction_watermark = snapshot.watermark;
+                    row.replacements = snapshot.replacements;
+                    let mut shared_pkg: Option<DirectoryKeyPackage> = None;
+                    if let Some(json) = shared_key_package_json {
+                        let package: DirectoryKeyPackage = serde_json::from_str(&json)?;
+                        if !package.key_package_event_id.is_empty() {
+                            row.shared = Some(Publication {
+                                event_id: Some(package.key_package_event_id.clone()),
+                                key_package_id: Some(package.key_package_id.clone()),
+                                created_at: Some(package.created_at as i64),
+                            });
+                        }
+                        shared_pkg = Some(package);
+                    }
+                    // Pre-v6 Ready rows lack `key_package_ciphersuite`: lazily recover it
+                    // from cached JSON when a candidate primary-slot deletion barrier applies.
+                    if row.state.as_deref() == Some("ready")
+                        && row.key_package_ciphersuite.is_none()
+                        && let (Some(slot), Some(created_at), Some(event_id)) = (
+                            row.key_package_id.as_deref(),
+                            row.key_package_created_at
+                                .and_then(|value| u64::try_from(value).ok()),
+                            row.key_package_event_id.as_deref(),
+                        )
+                        && has_candidate_primary_barrier(row.barriers.iter(), slot, created_at)
+                    {
+                        let cached_pkg = cached_json
+                            .as_deref()
+                            .and_then(|json| serde_json::from_str::<DirectoryKeyPackage>(json).ok())
+                            .filter(|pkg| pkg.key_package_event_id == event_id);
+                        let matching_shared = shared_pkg
+                            .as_ref()
+                            .filter(|pkg| pkg.key_package_event_id == event_id);
+                        row.key_package_ciphersuite = matching_shared
+                            .or(cached_pkg.as_ref())
+                            .and_then(cached_key_package_ciphersuite);
+                    }
                 }
             }
         }
@@ -1725,6 +1734,301 @@ mod tests {
             project("dd", kp_created_at + 50, kp_created_at + 60),
             FollowAvailabilityState::Unknown,
             "upgraded Ready row must fail closed when caches hold another slot and a candidate primary barrier applies"
+        );
+    }
+
+    #[test]
+    fn follow_availability_page_with_shared_batches_reads_with_parity() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SHARED_STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        let trace_shared = |shared: &SqliteSharedStorage| {
+            SHARED_STMTS.with_borrow_mut(Vec::clear);
+            shared
+                .trace_queries_for_test(
+                    TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(|event| {
+                        if let TraceEvent::Stmt(_, sql) = event {
+                            SHARED_STMTS.with_borrow_mut(|stmts| stmts.push(sql.to_owned()));
+                        }
+                    }),
+                )
+                .unwrap();
+        };
+        let take_shared_stmts = |shared: &SqliteSharedStorage| -> Vec<String> {
+            shared
+                .trace_queries_for_test(TraceEventCodes::empty(), None)
+                .unwrap();
+            SHARED_STMTS.take()
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("directory.sqlite3");
+        let key = SqlCipherKey::raw([0x55; 32]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let kp_created_at = now - 100;
+        let owner = format!("{:064x}", 0u64);
+        let follow_id = |i: u64| format!("{i:064x}");
+
+        let cache = DirectoryCache::open(path, &key).unwrap();
+        let shared = SqliteSharedStorage::in_memory().unwrap();
+
+        // Populate 105 follows (> MAX_FOLLOW_AVAILABILITY_PAGE_SIZE = 100) with
+        // mixed ready, not_found, and unknown rows so pagination and batching
+        // are both exercised.
+        let total_follows = 105u64;
+        for i in 1..=total_follows {
+            let follow = follow_id(i);
+            insert_follow(&cache, &owner, &follow, i as usize);
+            let event_id = format!("{i:064x}");
+            match i % 3 {
+                0 => {
+                    // Ready row
+                    insert_package(&cache, &follow, &event_id, kp_created_at);
+                    let mut value = ready(now - 50, now + 1_000, event_id.clone());
+                    value.key_package_created_at = Some(kp_created_at);
+                    assert!(
+                        cache
+                            .record_follow_availability(&owner, &follow, &value)
+                            .unwrap()
+                    );
+                }
+                1 => {
+                    // NotFound row
+                    let mut value = AvailabilityWrite::not_found(now - 50, HashSet::new());
+                    value.evidence_revision = 0;
+                    assert!(
+                        cache
+                            .record_follow_availability(&owner, &follow, &value)
+                            .unwrap()
+                    );
+                }
+                _ => {
+                    // Unknown row (no follow_availability entry)
+                }
+            }
+        }
+
+        // Case A: Ready row (#3) invalidated by a newer shared replacement in same slot.
+        let id_replaced = follow_id(3);
+        shared
+            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
+                account_id_hex: id_replaced.clone(),
+                key_package_id: "slot".into(),
+                event_id_hex: "fe".repeat(32),
+                event_created_at: kp_created_at + 10,
+                observed_at: now - 10,
+            })
+            .unwrap();
+
+        // Case B: Ready row (#6) invalidated by a shared deletion barrier.
+        let id_barrier = follow_id(6);
+        shared
+            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                account_id_hex: id_barrier.clone(),
+                key_package_id: "slot".into(),
+                event_id_hex: "fd".repeat(32),
+                deleted_event_id: None,
+                event_created_at: kp_created_at + 1,
+                observed_at: now - 10,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+
+        // Case C: Ready row (#9) invalidated by a newer shared directory_users.key_package_json.
+        let id_shared_newer = follow_id(9);
+        let newer_shared_kp = serde_json::to_string(&DirectoryKeyPackage {
+            key_package_id: "slot".into(),
+            key_package_ref_hex: "ee".repeat(32),
+            key_package_event_id: "fc".repeat(32),
+            key_package_hex: "00".into(),
+            created_at: kp_created_at + 20,
+            source_relays: Vec::new(),
+        })
+        .unwrap();
+        shared
+            .put_public_directory_user(&storage_sqlite::PublicDirectoryUserRecord {
+                account_id_hex: id_shared_newer.clone(),
+                npub: "npub".into(),
+                profile_json: None,
+                relay_lists_json: "{}".into(),
+                key_package_json: Some(newer_shared_kp),
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: vec![follow_id(99)],
+                follows_created_at: 0,
+            })
+            .unwrap();
+
+        // Case D: NotFound row (#4) invalidated by a shared evidence revision bump.
+        let id_not_found_bumped = follow_id(4);
+        shared
+            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
+                account_id_hex: id_not_found_bumped.clone(),
+                key_package_id: "other-slot".into(),
+                event_id_hex: "fb".repeat(32),
+                event_created_at: kp_created_at - 200,
+                observed_at: now - 200,
+            })
+            .unwrap();
+
+        // Case E: NotFound row (#7) invalidated by a newer shared directory_users publication.
+        let id_not_found_shared_kp = follow_id(7);
+        let post_check_kp = serde_json::to_string(&DirectoryKeyPackage {
+            key_package_id: "slot".into(),
+            key_package_ref_hex: "dd".repeat(32),
+            key_package_event_id: "fa".repeat(32),
+            key_package_hex: "00".into(),
+            created_at: now - 10,
+            source_relays: Vec::new(),
+        })
+        .unwrap();
+        shared
+            .put_public_directory_user(&storage_sqlite::PublicDirectoryUserRecord {
+                account_id_hex: id_not_found_shared_kp.clone(),
+                npub: "npub".into(),
+                profile_json: None,
+                relay_lists_json: "{}".into(),
+                key_package_json: Some(post_check_kp),
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: Vec::new(),
+                follows_created_at: 0,
+            })
+            .unwrap();
+
+        // Page 1: 100 rows (66 ready/not_found + 34 unknown).
+        trace_shared(&shared);
+        let page1 = cache
+            .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
+            .unwrap();
+        let stmts_page1 = take_shared_stmts(&shared);
+
+        assert_eq!(page1.rows.len(), 100);
+        assert_eq!(page1.next_cursor, Some(follow_id(100)));
+
+        // Batched shared read must execute in a single transaction with O(1)
+        // statements (<= 6 SELECTs + BEGIN/ROLLBACK) and never touch directory_user_follows.
+        let select_stmts: Vec<&str> = stmts_page1
+            .iter()
+            .map(String::as_str)
+            .filter(|sql| sql.trim_start().starts_with("SELECT"))
+            .collect();
+        let begin_count = stmts_page1
+            .iter()
+            .filter(|sql| sql.trim_start().starts_with("BEGIN"))
+            .count();
+        assert_eq!(
+            begin_count, 1,
+            "expected one shared transaction for 100-row page, got {begin_count} ({stmts_page1:?})"
+        );
+        assert_eq!(
+            select_stmts.len(),
+            6,
+            "expected 6 batched shared SELECTs for 100-row page, got {} ({select_stmts:?})",
+            select_stmts.len()
+        );
+        assert!(
+            !select_stmts
+                .iter()
+                .any(|sql| sql.contains("directory_user_follows")),
+            "follow availability must not read directory_user_follows: {select_stmts:?}"
+        );
+
+        let states: HashMap<&str, FollowAvailabilityState> = page1
+            .rows
+            .iter()
+            .map(|row| (row.account_id_hex.as_str(), row.state))
+            .collect();
+        assert_eq!(
+            states[id_replaced.as_str()],
+            FollowAvailabilityState::Unknown
+        );
+        assert_eq!(
+            states[id_barrier.as_str()],
+            FollowAvailabilityState::Unknown
+        );
+        assert_eq!(
+            states[id_shared_newer.as_str()],
+            FollowAvailabilityState::Unknown
+        );
+        assert_eq!(
+            states[id_not_found_bumped.as_str()],
+            FollowAvailabilityState::Unknown
+        );
+        assert_eq!(
+            states[id_not_found_shared_kp.as_str()],
+            FollowAvailabilityState::Unknown
+        );
+        // Unaffected rows keep their states.
+        assert_eq!(
+            states[follow_id(12).as_str()],
+            FollowAvailabilityState::Ready
+        );
+        assert_eq!(
+            states[follow_id(10).as_str()],
+            FollowAvailabilityState::NotFound
+        );
+        assert_eq!(
+            states[follow_id(2).as_str()],
+            FollowAvailabilityState::Unknown
+        );
+
+        // Page 2: remaining 5 rows past 100.
+        trace_shared(&shared);
+        let page2 = cache
+            .follow_availability_page_with_shared(
+                &owner,
+                page1.next_cursor.as_deref(),
+                100,
+                now,
+                0,
+                Some(&shared),
+            )
+            .unwrap();
+        let stmts_page2 = take_shared_stmts(&shared);
+        assert_eq!(page2.rows.len(), 5);
+        assert_eq!(page2.next_cursor, None);
+        assert_eq!(
+            page2.rows.iter().map(|row| row.state).collect::<Vec<_>>(),
+            vec![
+                FollowAvailabilityState::Unknown,  // 101 (101 % 3 == 2)
+                FollowAvailabilityState::Ready,    // 102 (102 % 3 == 0)
+                FollowAvailabilityState::NotFound, // 103 (103 % 3 == 1)
+                FollowAvailabilityState::Unknown,  // 104 (104 % 3 == 2)
+                FollowAvailabilityState::Ready,    // 105 (105 % 3 == 0)
+            ]
+        );
+        assert_eq!(
+            stmts_page2
+                .iter()
+                .filter(|sql| sql.trim_start().starts_with("SELECT"))
+                .count(),
+            6
+        );
+
+        // All-unknown page must execute zero shared queries.
+        let owner_unknown = format!("{:064x}", 999u64);
+        insert_follow(&cache, &owner_unknown, &follow_id(2), 0);
+        trace_shared(&shared);
+        let unknown_page = cache
+            .follow_availability_page_with_shared(&owner_unknown, None, 100, now, 0, Some(&shared))
+            .unwrap();
+        let stmts_unknown = take_shared_stmts(&shared);
+        assert_eq!(unknown_page.rows.len(), 1);
+        assert_eq!(unknown_page.rows[0].state, FollowAvailabilityState::Unknown);
+        assert!(
+            stmts_unknown.is_empty(),
+            "all-unknown page must not query shared storage: {stmts_unknown:?}"
         );
     }
 }
