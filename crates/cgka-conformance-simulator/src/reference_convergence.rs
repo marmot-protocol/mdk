@@ -144,6 +144,9 @@ pub enum ReferenceDisposition {
     DroppedBeyondAnchor,
     DroppedBeyondRollbackHorizon,
     DroppedInvalidCommit,
+    /// Preserved for serde and API backwards compatibility; in-horizon
+    /// unconsumed proposals now stay `DeferredAwaitingCommit` until they age
+    /// past the retained anchor (`DroppedBeyondAnchor`).
     DroppedExpiredProposal,
     InvalidatedBeyondAppRetention,
     InvalidatedLosingBranch,
@@ -314,7 +317,6 @@ pub fn evaluate(input: &ReferenceInput) -> ReferenceResult {
                 proposal,
                 &graph,
                 selected_id.as_ref(),
-                selected_tip_epoch,
                 &selected_branch_path,
                 &selected_consumed,
                 &all_consumed,
@@ -408,16 +410,11 @@ fn attach_witnesses(input: &ReferenceInput, graph: &mut BTreeMap<String, Materia
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each input is a separate view of the selected branch graph"
-)]
 fn proposal_disposition(
     input: &ReferenceInput,
     proposal: &ReferenceProposal,
     graph: &BTreeMap<String, MaterializedBranch>,
     selected_id: Option<&String>,
-    selected_tip: Option<u64>,
     selected_path: &BTreeSet<String>,
     selected_consumed: &BTreeSet<String>,
     all_consumed: &BTreeSet<String>,
@@ -448,11 +445,7 @@ fn proposal_disposition(
         }
         return ReferenceDisposition::DeferredLosingEligibleBranch;
     }
-    if selected_tip.unwrap_or(input.current_tip_epoch) > proposal.source_epoch {
-        ReferenceDisposition::DroppedExpiredProposal
-    } else {
-        ReferenceDisposition::DeferredAwaitingCommit
-    }
+    ReferenceDisposition::DeferredAwaitingCommit
 }
 
 fn app_disposition(

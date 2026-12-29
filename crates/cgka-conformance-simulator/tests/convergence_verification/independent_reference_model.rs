@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cgka_conformance_simulator::canonicalization::{
     CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState, DeferredMessageReason,
-    DroppedMessageReason, MaterializedCandidate, PeeledMessage, PeeledMessageKind, canonicalize,
+    MaterializedCandidate, PeeledMessage, PeeledMessageKind, canonicalize,
 };
 use cgka_conformance_simulator::convergence::{
     AppWitness, BranchCandidate, ConvergencePolicy, select_canonical_branch,
@@ -217,11 +217,11 @@ fn dependency_closure_multi_proposal_and_expiry_match_production_canonicalizer()
     );
     assert_eq!(
         reference.dispositions["expired"],
-        ReferenceDisposition::DroppedExpiredProposal
+        ReferenceDisposition::DeferredAwaitingCommit
     );
-    assert!(production.dropped_messages.iter().any(|entry| {
+    assert!(production.deferred_messages.iter().any(|entry| {
         entry.message_id == "expired"
-            && entry.reason == DroppedMessageReason::InvalidAgainstCandidateState
+            && entry.reason == DeferredMessageReason::AwaitingCanonicalCommit
     }));
 }
 

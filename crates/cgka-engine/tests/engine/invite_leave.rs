@@ -8095,3 +8095,92 @@ fn an_app_message_from_below_this_copys_install_epoch_is_not_a_retention_expiry(
         "got {outcome:?}"
     );
 }
+
+/// A replacement Welcome retires unresolved proposals below the new copy's
+/// epoch (the discarded copy can never consume them) while leaving prior-
+/// interval application messages untouched.
+#[test]
+fn replacement_welcome_retires_parked_proposal_without_touching_prior_application() {
+    let mut alice = build_client(b"alice-rep-prop");
+    let (mut bob, bob_storage) = build_with_storage(b"bob-rep-prop");
+    let mut carol = build_client(b"carol-rep-prop");
+    let group_id = joined_group(
+        &mut alice,
+        "replacement-welcome-retires-proposal",
+        &mut [&mut bob, &mut carol],
+    );
+
+    // Prior-interval application message at epoch 1.
+    let prior_app = post_eviction_app_message(&mut alice, &group_id, b"before-replacement");
+
+    // Carol emits a standalone SelfRemove proposal at epoch 1; Alice advances
+    // epoch 1 -> 2 without consuming it so Bob parks it in ConvergenceDeferred.
+    let carol_leave_raw = match carol
+        .send(SendIntent::Leave {
+            group_id: group_id.clone(),
+        })
+        .unwrap()
+    {
+        SendResult::Proposal { msg } => msg,
+        other => panic!("expected SelfRemove proposal, got {other:?}"),
+    };
+    let carol_leave = route_group_message(carol_leave_raw, &group_id);
+    bob.ingest(carol_leave.clone()).unwrap();
+    let alice_advance = routed_self_update(&mut alice, &group_id);
+    bob.ingest(alice_advance).unwrap();
+    converge_buffered_commit(&mut bob, &group_id);
+    assert_eq!(bob.epoch(&group_id).unwrap(), cgka_traits::EpochId(2));
+    assert_eq!(
+        bob_storage
+            .get_message(&content_id(&carol_leave))
+            .unwrap()
+            .state,
+        MessageState::ConvergenceDeferred
+    );
+
+    // Alice removes Bob and re-adds him via a replacement Welcome at epoch 4.
+    let remove_bob = route_group_message(
+        publish_removal(&mut alice, &group_id, vec![bob.self_id()]),
+        &group_id,
+    );
+    bob.ingest(remove_bob).unwrap();
+    converge_buffered_commit(&mut bob, &group_id);
+    // Store the prior-interval application row in an unresolved
+    // (`ConvergenceDeferred`) state right before the replacement Welcome so
+    // `retire_commits_superseded_by_replacement_welcome`'s kind filter is
+    // genuinely exercised against an unresolved application row.
+    let prior_app_id = content_id(&prior_app);
+    let prior_app_wire = TransportMessage {
+        id: prior_app_id.clone(),
+        ..prior_app.clone()
+    };
+    bob_storage
+        .put_message(&MessageRecord {
+            id: prior_app_id.clone(),
+            group_id: group_id.clone(),
+            epoch: cgka_traits::EpochId(1),
+            state: MessageState::ConvergenceDeferred,
+            payload: StoredMessagePayload::openmls_wire(prior_app_wire)
+                .encode()
+                .unwrap(),
+            deferred_peel: None,
+        })
+        .unwrap();
+    let (rejoin_welcome, _) =
+        readd_bob_then_commit_ahead_of_the_welcome(&mut alice, &mut bob, &group_id);
+    join_raw(&mut bob, rejoin_welcome).unwrap();
+
+    assert_eq!(
+        bob_storage
+            .get_message(&content_id(&carol_leave))
+            .unwrap()
+            .state,
+        MessageState::EpochInvalidated,
+        "parked proposal below replacement epoch must be retired on replacement Welcome"
+    );
+    assert_eq!(
+        bob_storage.get_message(&prior_app_id).unwrap().state,
+        MessageState::ConvergenceDeferred,
+        "unresolved prior-interval application message must stay untouched across replacement Welcome"
+    );
+}

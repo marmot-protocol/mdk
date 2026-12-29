@@ -279,14 +279,7 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
         result.accepted_proposals,
         vec!["accepted-proposal-a", "accepted-proposal-b"]
     );
-    assert_eq!(
-        result.dropped_messages,
-        vec![dropped(
-            "pending-proposal",
-            MessageKind::Proposal,
-            DroppedMessageReason::InvalidAgainstCandidateState
-        )]
-    );
+    assert!(result.dropped_messages.is_empty());
     assert_eq!(
         result.deferred_messages,
         vec![
@@ -299,6 +292,11 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
                 "losing-proposal",
                 MessageKind::Proposal,
                 DeferredMessageReason::NonSelectedEligibleBranch
+            ),
+            deferred(
+                "pending-proposal",
+                MessageKind::Proposal,
+                DeferredMessageReason::AwaitingCanonicalCommit
             ),
         ]
     );

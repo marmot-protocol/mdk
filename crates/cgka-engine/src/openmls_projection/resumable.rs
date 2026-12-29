@@ -88,8 +88,9 @@ pub(super) struct CandidateSearch {
     completed: Vec<CandidatePathProbe>,
     unresolved_commit_ids: BTreeSet<String>,
     invalid_commit_drops: Vec<DroppedMessage>,
-    replay_rejected_commit_ids: BTreeSet<String>,
+    replay_rejected_commit_ids: BTreeMap<String, u64>,
     waiting_for_proposal: BTreeSet<String>,
+    min_waiting_proposal_epoch: Option<u64>,
     materialized_commit_ids: BTreeSet<String>,
     seen_paths: BTreeSet<Vec<[u8; 32]>>,
 }
@@ -127,8 +128,9 @@ impl CandidateSearch {
             completed: Vec::new(),
             unresolved_commit_ids,
             invalid_commit_drops: Vec::new(),
-            replay_rejected_commit_ids: BTreeSet::new(),
+            replay_rejected_commit_ids: BTreeMap::new(),
             waiting_for_proposal: BTreeSet::new(),
+            min_waiting_proposal_epoch: None,
             materialized_commit_ids: BTreeSet::new(),
             seen_paths: BTreeSet::from([Vec::new()]),
         })
@@ -220,29 +222,16 @@ impl CandidateSearch {
                     CandidatePathProbeResult::MissingProposal => {
                         self.waiting_for_proposal
                             .insert(commit.message.id.to_string());
+                        self.min_waiting_proposal_epoch = Some(
+                            self.min_waiting_proposal_epoch
+                                .map_or(commit.source_epoch, |min| min.min(commit.source_epoch)),
+                        );
                         continue;
                     }
                     CandidatePathProbeResult::Materialized(None) => {
                         self.replay_rejected_commit_ids
-                            .insert(commit.message.id.to_string());
-                        continue;
-                    }
-                    CandidatePathProbeResult::RejectedProposal {
-                        message_id,
-                        category,
-                    } => {
-                        self.invalid_commit_drops.push(DroppedMessage {
-                            message_id,
-                            kind: MessageKind::Proposal,
-                            reason: DroppedMessageReason::InvalidAgainstCandidateState,
-                            rejection_category: Some(category),
-                        });
-                        self.invalid_commit_drops.push(DroppedMessage {
-                            message_id: commit.message.id.to_string(),
-                            kind: MessageKind::Commit,
-                            reason: DroppedMessageReason::InvalidAgainstCandidateState,
-                            rejection_category: None,
-                        });
+                            .entry(commit.message.id.to_string())
+                            .or_insert(commit.source_epoch);
                         continue;
                     }
                     CandidatePathProbeResult::InvalidCommit {
@@ -274,13 +263,19 @@ impl CandidateSearch {
     }
 
     pub(super) fn finish(mut self) -> StoredOpenMlsCandidatePathResult {
-        for message_id in self
-            .replay_rejected_commit_ids
-            .difference(&self.materialized_commit_ids)
-        {
+        for (message_id, source_epoch) in &self.replay_rejected_commit_ids {
+            if self.materialized_commit_ids.contains(message_id) {
+                continue;
+            }
             // Another parent may have rejected the same commit. A missing
-            // dependency still leaves one path open for later validation.
-            if self.waiting_for_proposal.contains(message_id) {
+            // dependency at this epoch — or an earlier epoch whose child state
+            // could not be probed yet — still leaves a path open for later
+            // validation.
+            if self.waiting_for_proposal.contains(message_id)
+                || self
+                    .min_waiting_proposal_epoch
+                    .is_some_and(|waiting_epoch| waiting_epoch < *source_epoch)
+            {
                 continue;
             }
             self.invalid_commit_drops.push(DroppedMessage {

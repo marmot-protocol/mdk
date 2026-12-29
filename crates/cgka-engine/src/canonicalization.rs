@@ -559,15 +559,13 @@ fn handle_proposal(
                 DeferredMessageReason::NonSelectedEligibleBranch,
             ));
         }
-    } else if result.selected_tip.unwrap_or(input.state.current_tip_epoch) > message.source_epoch {
-        // An unconsumed proposal cannot cross an epoch boundary. Once the
-        // canonical tip advances past its source epoch it is terminal and must
-        // not be prepended to every later candidate replay (#963).
-        result.dropped_messages.push(dropped(
-            message,
-            DroppedMessageReason::InvalidAgainstCandidateState,
-        ));
     } else {
+        // Keep unconsumed proposals deferred while their source epoch remains
+        // inside the retained anchor window: another peer at `source_epoch` may
+        // still commit them on a deeper competing branch. Replay scopes each
+        // proposal strictly to its own `source_epoch` (#963), so retaining it
+        // does not affect later epochs, and once `source_epoch` ages below
+        // `retained_anchor_epoch` the `BeyondAnchor` arm above retires it.
         result.deferred_messages.push(deferred(
             message,
             DeferredMessageReason::AwaitingCanonicalCommit,
