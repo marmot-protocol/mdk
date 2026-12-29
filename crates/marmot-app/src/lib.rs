@@ -9132,10 +9132,11 @@ impl MarmotApp {
 
     /// Drop an account's registered external signer.
     ///
-    /// Only account *removal* may call this. The registration is what makes an
-    /// external-signer account reconcilable (see `has_external_signer`), so a
-    /// reversible sign-out has to keep it or the account could never be signed
-    /// back in without the host re-attaching its signer.
+    /// Only for an account that is gone, or for a login that is rolled back.
+    /// The registration is what makes an external-signer account reconcilable
+    /// (see `has_external_signer`), so a reversible sign-out has to keep it or
+    /// the account could never be signed back in without the host re-attaching
+    /// its signer.
     pub(crate) fn forget_external_signer(&self, account_id_hex: &str) {
         self.inner
             .external_signers

@@ -8452,6 +8452,18 @@ impl AccountManager {
         let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve_original(expected)?;
+        self.delete_account_locked(&account, |home| home.remove_account(&account.label))
+            .await
+    }
+
+    /// Delete the account's directory with `delete`, and with it all that
+    /// this runtime holds for the account. Assumes the account's lifecycle
+    /// fences and the worker transaction are held.
+    async fn delete_account_locked<T>(
+        &self,
+        account: &AccountSummary,
+        delete: impl FnOnce(&AccountHome) -> Result<T, AccountHomeError>,
+    ) -> Result<T, AppError> {
         for task in self
             .app
             .abort_public_indexer_copies_for_account(&account.account_id_hex)
@@ -8473,16 +8485,14 @@ impl AccountManager {
                 .await?;
             self.ensure_account_opens_drained(&account.account_id_hex)
                 .await?;
-            {
+            let removed = {
                 // A committed removal and observation cancellation cannot be
                 // overtaken by an already-owned local admission. No network
                 // or async cleanup runs while this account gate is held.
                 let gate = self.shared.local_submission_gate(&account.account_id_hex);
                 let _admission = gate.lock().await;
                 self.erase_nip46_session(&account.label, Nip46Removal::Recorded)?;
-                let removed = self.app.evict_and_remove_account(&account.label, |home| {
-                    home.remove_account(&account.label)
-                });
+                let removed = self.app.evict_and_remove_account(&account.label, delete);
                 if removed.is_ok()
                     || matches!(
                         self.app.account_home().account(&account.label),
@@ -8502,24 +8512,22 @@ impl AccountManager {
                     // new link under this id publishes.
                     self.app
                         .forget_unlinked_publish_stop(&account.account_id_hex);
+                    self.clear_startup_retry(&account.account_id_hex);
+                    // Nor may the host callback handle it registered outlive
+                    // it. An account that is still live needs that signer to
+                    // reconcile.
+                    self.app.forget_external_signer(&account.account_id_hex);
+                    self.setup.account_removed(&account.account_id_hex);
                 }
-                removed?;
-            }
+                removed
+            };
             for task in self
                 .app
                 .abort_public_indexer_copies_for_account(&account.account_id_hex)
             {
                 let _ = task.await;
             }
-            self.clear_startup_retry(&account.account_id_hex);
-            // The account no longer exists on this device, so the host callback
-            // handle it registered must not outlive it. This runs only after
-            // the removal commit point: a removal that failed leaves the
-            // account live, and a live external-signer account still needs its
-            // signer to reconcile.
-            self.app.forget_external_signer(&account.account_id_hex);
-            self.setup.account_removed(&account.account_id_hex);
-            Ok(())
+            removed
         }
         .await
     }
@@ -8622,39 +8630,9 @@ impl AccountManager {
         let account = self.resolve_original(&expected)?;
         self.validate_incomplete_account_setup_reset_preflight(&account_id, &account)?;
         self.validate_incomplete_account_setup_reset_storage(&account)?;
-
-        self.ensure_worker_reaped(&account.account_id_hex).await?;
-
-        let _teardown = AccountTeardownGuard::new(self, account.account_id_hex.clone());
-        async {
-            if let Some(worker) = self.workers.lock().await.remove(&account.account_id_hex) {
-                self.reap_removed_worker(&account.account_id_hex, worker)
-                    .await?;
-            }
-            self.ensure_account_opens_drained(&account.account_id_hex)
-                .await?;
-            {
-                let gate = self.shared.local_submission_gate(&account.account_id_hex);
-                let _admission = gate.lock().await;
-                let removed = self.app.evict_and_remove_account(&account.label, |home| {
-                    home.reset_incomplete_setup_preserving_credential(&account.label)
-                });
-                #[cfg(any(test, feature = "app-performance-telemetry"))]
-                if removed.is_ok()
-                    || matches!(
-                        self.app.account_home().account(&account.label),
-                        Err(AccountHomeError::UnknownAccount(_))
-                    )
-                {
-                    self.shared
-                        .local_submission_queue
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .cancel_account(&account.account_id_hex);
-                }
-                removed
-            }
-        }
+        self.delete_account_locked(&account, |home| {
+            home.reset_incomplete_setup_preserving_credential(&account.label)
+        })
         .await
     }
 
@@ -10270,11 +10248,7 @@ impl AccountManager {
                         durable_account?;
                         setup_state?;
                         if rollback_account {
-                            return self.rollback_external_signer_setup(
-                                &account.label,
-                                origin,
-                                error,
-                            );
+                            return self.rollback_external_signer_setup(&account, origin, error);
                         }
                         Err(error)
                     }
@@ -10991,33 +10965,26 @@ impl AccountManager {
     /// KeyPackage setup that should follow it did not.
     fn rollback_external_signer_setup<T>(
         &self,
-        label: &str,
+        account: &AccountSummary,
         origin: ExternalSetupOrigin,
         err: AppError,
     ) -> Result<T, AppError> {
+        if origin != ExternalSetupOrigin::Existing {
+            // This login registered the signer, so it goes also if undoing the
+            // rest fails.
+            self.app.forget_external_signer(&account.account_id_hex);
+        }
         match origin {
             ExternalSetupOrigin::Created => {
-                return self.rollback_account_after_setup_failure(label, err);
+                return self.rollback_account_after_setup_failure(&account.label, err);
             }
             ExternalSetupOrigin::Promoted => {
-                self.erase_nip46_session(label, Nip46Removal::Recorded)?;
-                let account_id_hex = self
-                    .app
-                    .account_home()
-                    .account(label)
-                    .map(|account| account.account_id_hex);
-                match account_id_hex {
-                    Ok(account_id_hex) => {
-                        self.app
-                            .complete_account_setup_and_wake(label, &account_id_hex)?;
-                    }
-                    Err(_) => {
-                        self.app.account_home().complete_account_setup(label)?;
-                    }
-                }
+                self.erase_nip46_session(&account.label, Nip46Removal::Recorded)?;
+                self.app
+                    .complete_account_setup_and_wake(&account.label, &account.account_id_hex)?;
                 self.app
                     .account_home()
-                    .revert_external_signer_upgrade(label)?;
+                    .revert_external_signer_upgrade(&account.label)?;
             }
             ExternalSetupOrigin::Existing => {}
         }

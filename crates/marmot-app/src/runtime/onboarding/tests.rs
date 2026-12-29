@@ -640,6 +640,7 @@ async fn failed_external_signer_adoption_keeps_the_owner_account() {
             Err(AppError::MissingDefaultRelays)
         ));
         assert_eq!(home.account(&id).ok(), before);
+        assert!(!manager.app.has_external_signer(&id));
 
         // A separate account-home write wins after the next login's lookup.
         let writer = home.clone();
@@ -5314,6 +5315,79 @@ async fn committed_removal_drops_the_update_channel_and_a_failed_one_keeps_it() 
     runtime.shutdown_and_close().await.unwrap();
 }
 
+/// A reset deletes the account as a removal does, so who follows the setup sees
+/// the stream end too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setup_reset_ends_the_update_stream() {
+    let (_dir, runtime, _network, keys, id) = fixture().await;
+    let manager = runtime.accounts();
+    let mut subscription = manager.account_setup().subscribe_onboarding(&id).unwrap();
+    // Only an account of an older build can be reset: no setup is recorded, and
+    // its KeyPackage is still to be replaced.
+    let app = manager.app_for_test();
+    app.account_home().complete_account_setup(&id).unwrap();
+    crate::tests::account_database_from_an_older_build(app, &id);
+    app.ensure_strict_cutover_replacement_intent_before_session_open(&id)
+        .unwrap();
+
+    runtime
+        .reset_incomplete_account_setup(&keys.secret_key().to_secret_hex(), true)
+        .await
+        .unwrap();
+
+    assert!(manager.resolve(&id).is_err());
+    assert!(
+        timeout(Duration::from_secs(5), subscription.recv())
+            .await
+            .expect("the stream ends")
+            .is_none()
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Deleting an account reports an error when a secret stays behind, but the
+/// account is gone then too, and with it all that the runtime holds for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_leaves_a_secret_behind_is_forgotten_all_the_same() {
+    let (_dir, runtime, _network, secrets) = generated_setup_fixture();
+    secrets.removal_fails.store(true, Ordering::SeqCst);
+    let manager = runtime.accounts();
+    let app = manager.app_for_test();
+    let home = app.account_home();
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+    let signer = BlockingSigner {
+        keys,
+        block: Arc::new(AtomicBool::new(false)),
+        started: Arc::new(Notify::new()),
+    };
+
+    let login = runtime
+        .login_external_signer(&id, signer.clone(), AccountSetupRequest::default())
+        .await;
+
+    assert!(matches!(login, Err(AppError::RelayDirectory(_))));
+    assert!(home.account(&id).is_err());
+    assert!(!app.has_external_signer(&id));
+
+    let account = home.add_external_signer_account(&id).unwrap();
+    app.register_external_signer(&id, signer).await.unwrap();
+    seed_worker_allowed_incomplete_onboarding(&runtime, &account);
+    let mut subscription = manager.account_setup().subscribe_onboarding(&id).unwrap();
+
+    assert!(manager.remove_account(&id).await.is_err());
+
+    assert!(home.account(&id).is_err());
+    assert!(!app.has_external_signer(&id));
+    assert!(
+        timeout(Duration::from_secs(5), subscription.recv())
+            .await
+            .expect("the stream ends")
+            .is_none()
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn successive_cancellations_replace_latest_even_if_publication_is_uncertain() {
     let (dir, runtime, network, keys, id) = fixture().await;
@@ -8268,6 +8342,7 @@ enum GeneratedSetupRemoval {
 struct RecordingSecretStore {
     inner: marmot_account::LocalFileSecretStore,
     written: FixtureMutex<Vec<String>>,
+    removal_fails: AtomicBool,
 }
 
 fn generated_setup_runtime(
@@ -8301,6 +8376,7 @@ fn generated_setup_fixture() -> (
     let secrets = Arc::new(RecordingSecretStore {
         inner: marmot_account::LocalFileSecretStore::new(dir.path()),
         written: FixtureMutex::new(Vec::new()),
+        removal_fails: AtomicBool::new(false),
     });
     let network = Arc::new(Network::default());
     let runtime = generated_setup_runtime(dir.path(), network.clone(), secrets.clone());
@@ -8336,6 +8412,9 @@ impl marmot_account::AccountSecretStore for RecordingSecretStore {
         self.inner.load_secret(account)
     }
     fn remove_secret(&self, account: &AccountSummary) -> marmot_account::AccountHomeResult<()> {
+        if self.removal_fails.load(Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+        }
         self.inner.remove_secret(account)
     }
     // The account's PQ identity seed is not an identity: record only nsecs.
