@@ -5,7 +5,7 @@ use cgka_traits::storage::{
     DisbandCandidate, DisbandCandidateStorage, DisbandRequest, DisbandRequestStatus,
     DisbandRequestStorage, DisbandTombstoneStorage, StorageResult,
 };
-use cgka_traits::types::{GroupId, MessageId};
+use cgka_traits::types::GroupId;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 
@@ -146,20 +146,6 @@ impl DisbandCandidateStorage for SqliteAccountStorage {
             )
             .storage()?;
         Ok(())
-    }
-
-    fn disband_candidate(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<DisbandCandidate>> {
-        super::read_record(
-            &*self.lock()?,
-            "SELECT record FROM cgka_disband_candidates
-                 WHERE group_id = ?1 AND commit_id = ?2",
-            params![group_id.as_slice(), commit_id.as_slice()],
-            deserialize,
-        )
     }
 
     fn list_disband_candidates(&self, group_id: &GroupId) -> StorageResult<Vec<DisbandCandidate>> {
@@ -401,12 +387,6 @@ mod tests {
             former_members: group.members.clone(),
         };
         store.put_disband_candidate(&candidate).unwrap();
-        assert_eq!(
-            store
-                .disband_candidate(&group.id, &candidate.commit_id)
-                .unwrap(),
-            Some(candidate.clone())
-        );
         assert_eq!(
             store.list_disband_candidates(&group.id).unwrap(),
             vec![candidate.clone()]

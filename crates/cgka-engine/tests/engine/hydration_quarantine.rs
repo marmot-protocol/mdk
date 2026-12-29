@@ -2945,7 +2945,6 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
     // `PeelDeferred` rows, without a `list_messages` scan.
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::message::StoredMessagePayload;
-    use cgka_traits::storage::{ConvergencePassStorage, ConvergencePolicyStorage};
 
     let storage = FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory().unwrap());
     let mut initial = build_engine(storage.clone());
@@ -3225,65 +3224,4 @@ fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() 
         "PeelDeferred below anchor must still recreate the convergence scheduling edge"
     );
     drop(reopened_peel);
-
-    // 4. Policy load failure:
-    //    (a) Without pending non-record convergence state, hydration still
-    //        quarantines with `GroupRecordLoadFailed` (matching pre-PR).
-    storage
-        .put_convergence_policy(&group, b"corrupt-policy-bytes")
-        .unwrap();
-    let mut reopened_policy_quarantined = build_sqlite_engine();
-    reopened_policy_quarantined
-        .hydrate_all_stored_groups()
-        .unwrap();
-    assert!(
-        matches!(
-            reopened_policy_quarantined.quarantined_groups().as_slice(),
-            [(gid, GroupHydrationQuarantineReason::GroupRecordLoadFailed)] if gid == &group
-        ),
-        "corrupt policy without pending non-record convergence state must quarantine with GroupRecordLoadFailed, got: {:?}",
-        reopened_policy_quarantined.quarantined_groups()
-    );
-    drop(reopened_policy_quarantined);
-
-    //    (b) With pending non-record convergence state (an active gating
-    //        convergence pass), hydration falls back to the full message scan
-    //        and short-circuits via non-record state instead of quarantining
-    //        (preserving pre-PR hydration semantics).
-    let active_pass = cgka_traits::DurableConvergencePass {
-        group_id: group.clone(),
-        generation: 1,
-        phase: cgka_traits::ConvergencePassPhase::Frozen,
-        base_epoch: EpochId(1),
-        clock_instance_id: 1,
-        opened_monotonic_ms: 10,
-        quiescence_deadline_monotonic_ms: 100,
-        absolute_deadline_monotonic_ms: 200,
-        opened_wall_ms: 10,
-        quiescence_deadline_wall_ms: 100,
-        absolute_deadline_wall_ms: 200,
-        members: vec![cgka_traits::ConvergencePassMember {
-            message_id: MessageId::new(b"gating-commit-edge".to_vec()),
-            payload_digest: [0xAB; 32],
-            role: cgka_traits::ConvergencePassMemberRole::CommitEdge,
-            source_epoch: 1,
-        }],
-        frozen_at_wall_ms: Some(100),
-        cutoff_cause: Some(cgka_traits::ConvergenceCutoffCause::Quiescence),
-        fairness_slot_available: false,
-        retry: None,
-    };
-    storage.put_convergence_pass(&active_pass).unwrap();
-    let mut reopened_policy_err = build_sqlite_engine();
-    reopened_policy_err.hydrate_all_stored_groups().unwrap();
-    assert!(
-        reopened_policy_err.quarantined_groups().is_empty(),
-        "corrupt policy with pending non-record convergence state must not quarantine on hydration"
-    );
-    assert!(
-        reopened_policy_err
-            .drain_pending_convergence_groups()
-            .contains(&group),
-        "pending non-record convergence state must schedule convergence even when policy load fails"
-    );
 }

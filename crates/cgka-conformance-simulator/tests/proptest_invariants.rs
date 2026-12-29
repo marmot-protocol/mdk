@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use cgka_conformance_simulator::canonicalization::{
     AlreadySeen, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState,
     ConvergenceStatus, DeferredMessageReason, DroppedMessageReason, InvalidatedAppMessageReason,
-    MaterializedCandidate, MessageKind, OutboundIntent, PeeledMessage, PeeledMessageKind,
+    MaterializedCandidate, MessageKind, PeeledMessage, PeeledMessageKind,
     canonicalize_with_materialized_candidates,
 };
 use cgka_conformance_simulator::convergence::{
@@ -711,7 +711,6 @@ fn canonicalize_disposition_case(
         CanonicalizationInput {
             state: canonical_state(),
             pending_messages: messages,
-            outbound_intents: vec![],
             candidate_branches: vec![],
             policy: canonical_policy(),
             now_ms: 2_000,
@@ -940,7 +939,6 @@ fn canonicalization_replay_is_already_seen(case: CanonicalDispositionCase) {
                 seen_message_ids,
             },
             pending_messages: messages.clone(),
-            outbound_intents: vec![],
             candidate_branches: vec![],
             policy: canonical_policy(),
             now_ms: 2_000,
@@ -1065,9 +1063,6 @@ fn canonicalization_quiescence_gate_holds(
             seen_message_ids: BTreeSet::new(),
         },
         pending_messages: vec![commit.clone()],
-        outbound_intents: vec![OutboundIntent::SendAppMessage {
-            payload: format!("queued-{payload_tag}"),
-        }],
         candidate_branches: vec![],
         policy: policy.clone(),
         now_ms,
@@ -1082,16 +1077,6 @@ fn canonicalization_quiescence_gate_holds(
         ConvergenceStatus::Syncing,
         "window must stay syncing before quiescence",
     );
-    prop_assert(
-        early.publishable_outbound_messages,
-        vec![],
-        "outbound work must not publish before quiescence",
-    );
-    prop_assert(
-        early.queued_outbound_intents.len(),
-        1,
-        "outbound work should remain queued before quiescence",
-    );
 
     let settled = canonicalize_with_materialized_candidates(
         input_at(last_input_ms + settlement_quiescence_ms),
@@ -1101,16 +1086,6 @@ fn canonicalization_quiescence_gate_holds(
         settled.convergence_status,
         ConvergenceStatus::Settled,
         "window should become settled once quiescence elapses",
-    );
-    prop_assert(
-        settled.queued_outbound_intents,
-        vec![],
-        "settled convergence should not keep outbound work queued",
-    );
-    prop_assert(
-        settled.publishable_outbound_messages.len(),
-        1,
-        "settled convergence should release outbound work",
     );
     prop_assert(
         settled.accepted_commits,
@@ -1123,8 +1098,8 @@ proptest! {
     #![proptest_config(property_cases(128, 1000))]
 
     /// Property (h) — convergence input is gated by the settlement window:
-    /// before the window closes, output stays queued; once it closes, the
-    /// same fixed point becomes Settled and releases outbound work.
+    /// the same fixed point is Syncing before the window closes and Settled
+    /// once it does.
     #[test]
     fn prop_quiescence_gate_controls_settlement(
         (settlement_quiescence_ms, early_elapsed_ms, tip_priority, payload_tag) in

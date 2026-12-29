@@ -623,7 +623,6 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
             last_convergence_relevant_input_ms: 3_000_000 - policy.settlement_quiescence_ms,
             seen_message_ids: BTreeSet::new(),
         },
-        vec![],
         policy,
         3_000_000,
     )

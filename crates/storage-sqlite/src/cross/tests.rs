@@ -1158,8 +1158,8 @@ fn forget_group_local_erases_all_route_recovery_state_and_exclusive_relays() {
     );
 }
 
-/// Terminal local group deletion (disbanded/left group) and single-route
-/// deletion both purge all route-keyed recovery rows and exclusive relays.
+/// Terminal local group deletion (disbanded/left group) and the retirement of
+/// an old route both purge all route-keyed recovery rows and exclusive relays.
 #[test]
 fn terminal_local_delete_and_route_deletes_purge_route_recovery_state() {
     let store = SqliteAccountStorage::in_memory().unwrap();
@@ -1214,14 +1214,16 @@ fn terminal_local_delete_and_route_deletes_purge_route_recovery_state() {
     }
     assert_eq!(recovery_relay_count(&store, relay_terminal), 0);
 
-    // 2. Deleting a rotated old route purges its recovery rows and exclusive
+    // 2. Retiring a rotated old route purges its recovery rows and exclusive
     //    relay while preserving the group's current route.
-    store.delete_transport_group_route(&route_old).unwrap();
+    store
+        .delete_transport_group_routes_below_epoch(&active_group, EpochId(2))
+        .unwrap();
     for table in ROUTE_RECOVERY_TABLES {
         assert_eq!(
             count_for_route(&store, table, &route_old),
             0,
-            "{table} still retained rows after delete_transport_group_route"
+            "{table} still retained rows after the old route was retired"
         );
         assert!(
             count_for_route(&store, table, &route_current) > 0,

@@ -649,7 +649,6 @@ fn own_disband_realized_from_its_checkpoint_writes_the_members_it_ends() {
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: std::collections::BTreeSet::new(),
         },
-        Vec::new(),
         policy.clone(),
         u64::MAX,
     )
@@ -1447,7 +1446,7 @@ fn confirmed_commits_prune_retained_anchor_snapshots_to_rewind_horizon() {
         },
         ..CanonicalizationPolicy::default()
     };
-    alice.set_group_convergence_policy(&gid, policy).unwrap();
+    alice.set_convergence_policy(policy).unwrap();
 
     for i in 0..3 {
         let update = alice

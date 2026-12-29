@@ -949,7 +949,6 @@ fn select_at(
         storage,
         group_id,
         reconstruction_state(epoch),
-        vec![],
         super::CanonicalizationPolicy::default(),
         100_000,
     )
@@ -1003,7 +1002,6 @@ fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_r
                 &storage,
                 &group_id,
                 reconstruction_state(2),
-                vec![],
                 super::CanonicalizationPolicy::default(),
                 100_000,
                 Default::default(),
@@ -1264,7 +1262,6 @@ fn a_proposal_rejected_during_a_selection_leaves_its_commit_to_the_next_pass() {
             &bob_storage,
             &group_id,
             reconstruction_state(1),
-            vec![],
             super::CanonicalizationPolicy::default(),
             100_000,
             Default::default(),
@@ -1329,7 +1326,6 @@ fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_prog
             &storage,
             &group_id,
             reconstruction_state(1),
-            vec![],
             super::CanonicalizationPolicy::default(),
             100_000,
             options.clone(),
@@ -1386,7 +1382,6 @@ fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
             &storage,
             &group_id,
             state.clone(),
-            vec![],
             super::CanonicalizationPolicy::default(),
             100_000,
             options,
@@ -1483,7 +1478,6 @@ fn resumable_progress_is_discarded_when_a_retained_snapshot_is_replaced() {
                 &storage,
                 &group_id,
                 reconstruction_state(1),
-                vec![],
                 super::CanonicalizationPolicy::default(),
                 100_000,
                 Default::default(),
@@ -2460,7 +2454,6 @@ fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
             retained_anchor_epoch: 2,
             ..reconstruction_state(tip_epoch)
         },
-        vec![],
         super::CanonicalizationPolicy::default(),
         100_000,
     )
@@ -2510,7 +2503,6 @@ fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
                         retained_anchor_epoch: 2,
                         ..reconstruction_state(tip_epoch)
                     },
-                    vec![],
                     super::CanonicalizationPolicy::default(),
                     now_ms,
                     Default::default(),

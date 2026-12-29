@@ -33,8 +33,8 @@ use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::storage::{
-    AccountDeviceSignerStorage, ConvergencePassStorage, ConvergencePolicyStorage, GroupStorage,
-    MessageStorage, OutboundIntentStorage, QueuedOutboundIntent, StorageProvider,
+    AccountDeviceSignerStorage, ConvergencePassStorage, GroupStorage, MessageStorage,
+    OutboundIntentStorage, QueuedOutboundIntent, StorageProvider,
 };
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
@@ -4304,7 +4304,6 @@ fn rebuilt_engine_does_not_reseed_commit_older_than_retained_anchor() {
     let mut david = client(b"david");
     let mut eve = client(b"eve");
     let mut frank = client(b"frank");
-    let policy = one_commit_rewind_policy();
 
     let group_id = fork_group(
         &mut alice,
@@ -4313,8 +4312,8 @@ fn rebuilt_engine_does_not_reseed_commit_older_than_retained_anchor() {
         "engine-old-commit-invalidated-restart",
     );
     carol
-        .set_group_convergence_policy(&group_id, policy.clone())
-        .expect("group convergence policy persisted");
+        .set_convergence_policy(one_commit_rewind_policy())
+        .expect("valid convergence policy");
 
     let (stale_bob_commit, _) =
         stage_invite(&mut bob, &group_id, frank.fresh_key_package().unwrap());
@@ -4331,6 +4330,9 @@ fn rebuilt_engine_does_not_reseed_commit_older_than_retained_anchor() {
     drop(carol);
 
     let mut carol = build_client_with_storage(b"carol", carol_storage.clone());
+    carol
+        .set_convergence_policy(one_commit_rewind_policy())
+        .expect("valid convergence policy");
     carol
         .buffer_openmls_convergence_message_at(&group_id, stale_bob_commit.clone(), 4_000)
         .expect("stale bob commit buffered after restart");
@@ -7278,48 +7280,27 @@ fn convergence_policy_rejects_witness_override_exceeding_rewind_horizon() {
 }
 
 #[test]
-fn set_group_convergence_policy_rejects_witness_override_exceeding_rewind() {
-    let (mut alice, storage) = client_and_storage(b"alice");
-    let group_id = solo_group(&mut alice, "policy");
-    alice
-        .set_group_convergence_policy(&group_id, CanonicalizationPolicy::default())
-        .unwrap();
-    let before = storage
-        .convergence_policy(&group_id)
-        .unwrap()
-        .expect("valid policy persists");
-    let bad_policy = CanonicalizationPolicy {
-        convergence: ConvergencePolicy {
-            max_rewind_commits: 5,
-            max_witness_override_depth: 1000,
-            ..ConvergencePolicy::default()
-        },
-        ..CanonicalizationPolicy::default()
-    };
+fn set_convergence_policy_rejects_witness_override_exceeding_rewind() {
+    let mut alice = client(b"alice");
+    let err = alice
+        .set_convergence_policy(CanonicalizationPolicy {
+            convergence: ConvergencePolicy {
+                max_rewind_commits: 5,
+                max_witness_override_depth: 1000,
+                ..ConvergencePolicy::default()
+            },
+            ..CanonicalizationPolicy::default()
+        })
+        .expect_err("the witness override must stay within the rewind horizon");
     let expected = ConvergencePolicyError::WitnessOverrideExceedsRewind {
         max_witness_override_depth: 1000,
         max_rewind_commits: 5,
     }
     .to_string();
-    let err = alice
-        .set_group_convergence_policy(&group_id, bad_policy.clone())
-        .unwrap_err();
     assert!(
         matches!(err, OpenMlsProjectionError::InvalidPolicy(ref reason) if reason == &expected),
         "{err:?}"
     );
-    assert_eq!(storage.convergence_policy(&group_id).unwrap(), Some(before));
-    // Retain the original unknown-group boundary as well as the real-group
-    // validation-before-write check above.
-    let unknown = GroupId::new(vec![0; 32]);
-    let unknown_error = alice
-        .set_group_convergence_policy(&unknown, bad_policy)
-        .unwrap_err();
-    assert!(
-        matches!(unknown_error, OpenMlsProjectionError::InvalidPolicy(ref reason) if reason == &expected),
-        "{unknown_error:?}"
-    );
-    assert!(storage.convergence_policy(&unknown).unwrap().is_none());
 }
 
 #[test]

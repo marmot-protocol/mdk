@@ -27,7 +27,7 @@ commit branch is canonical.
 The contract has one logical operation:
 
 ```text
-canonicalize(engine_state, pending_messages, outbound_intents, policy, clock)
+canonicalize(engine_state, pending_messages, policy, clock)
   -> CanonicalizationResult
 ```
 
@@ -181,16 +181,8 @@ every decrypting candidate. Witness eligibility still uses the candidate tip and
 adopted protocol. An application message that does not decrypt on a candidate branch is ignored for that branch, not
 treated as a branch materialization failure.
 
-`outbound_intents` contains local work the application wants to publish:
-
-```text
-OutboundIntent =
-  SendAppMessage(payload)
-| CreateCommit(change)
-| PublishProposal(proposal)
-```
-
-The engine MUST queue outbound intents while convergence is not `Settled`.
+Local work that waits to be published is not an input. [Outbound Intents](#outbound-intents) says when the engine may
+publish it.
 
 ## Policy
 
@@ -396,8 +388,6 @@ CanonicalizationResult {
   invalidated_app_messages,
   dropped_messages,
   already_seen,
-  queued_outbound_intents,
-  publishable_outbound_messages,
   errors,
 }
 ```
@@ -500,12 +490,9 @@ Required errors:
 
 ```text
 CanonicalizationError =
-  UnsupportedPolicy
-| MissingRetainedAnchor
+  MissingRetainedAnchor
+| MissingOwnCommitCheckpoint
 | CandidateStateUnavailable
-| MlsValidationFailed
-| OutboundIntentStale
-| StorageUnavailable
 ```
 
 The engine SHOULD continue processing independent messages when one message fails validation.

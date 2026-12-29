@@ -63,7 +63,6 @@ pub(crate) fn load_group_state_readonly(
     let openmls = build_ephemeral_openmls_storage(&snapshot.openmls_values)?;
     Ok(cgka_traits::storage::GroupStateImage {
         group: snapshot.group,
-        convergence_policy: snapshot.convergence_policy,
         validated_tree_marker: snapshot.validated_tree_marker,
         openmls,
     })
@@ -220,7 +219,6 @@ fn restore_snapshot(
             queued_outbound(conn, group_id, snapshot_queued)?;
         }
     }
-    convergence_policy(conn, group_id, snapshot.convergence_policy.as_deref())?;
     validated_tree_marker(conn, group_id, snapshot.validated_tree_marker.as_deref())?;
     openmls_values(conn, mls_group_key, &snapshot.openmls_values)
 }
@@ -307,27 +305,6 @@ fn queued_outbound(
                 created_at_to_i64(queued.record.created_at_ms)?,
                 serialize(&queued.record)?
             ],
-        )
-        .storage()?;
-    }
-    Ok(())
-}
-
-fn convergence_policy(
-    conn: &rusqlite::Connection,
-    group_id: &GroupId,
-    policy: Option<&[u8]>,
-) -> StorageResult<()> {
-    conn.execute_cached(
-        "DELETE FROM cgka_convergence_policies WHERE group_id = ?1",
-        params![group_id.as_slice()],
-    )
-    .storage()?;
-    if let Some(policy) = policy {
-        conn.execute_cached(
-            "INSERT INTO cgka_convergence_policies (group_id, policy)
-             VALUES (?1, ?2)",
-            params![group_id.as_slice(), policy],
         )
         .storage()?;
     }

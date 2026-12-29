@@ -67,9 +67,8 @@ mod tests {
     };
     use cgka_traits::engine::GroupEvent;
     use cgka_traits::storage::{
-        ConvergencePolicyStorage, GroupStateCheckpointRef, GroupStorage,
-        MemberValidationCacheStorage, MessageStorage, OutboundIntentStorage, StorageError,
-        StorageProvider,
+        GroupStateCheckpointRef, GroupStorage, MemberValidationCacheStorage, MessageStorage,
+        OutboundIntentStorage, StorageError, StorageProvider,
     };
     use cgka_traits::types::EpochId;
     use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
@@ -271,10 +270,6 @@ mod tests {
         store.put_group(&g0).unwrap();
         store.put_group(&other).unwrap();
         assert_eq!(store.validated_tree_marker(&g0.id).unwrap(), None);
-        store.put_convergence_policy(&g0.id, b"policy-v1").unwrap();
-        store
-            .put_convergence_policy(&other.id, b"other-policy")
-            .unwrap();
         store
             .put_validated_tree_marker(&g0.id, b"marker-v1")
             .unwrap();
@@ -302,7 +297,6 @@ mod tests {
         }
         store.delete_queued_outbound_intent(&mid(10)).unwrap();
         write_state(&store, &mls_group_id, b"epoch-1");
-        store.put_convergence_policy(&g0.id, b"policy-v2").unwrap();
         store
             .put_validated_tree_marker(&g0.id, b"marker-v2")
             .unwrap();
@@ -326,19 +320,11 @@ mod tests {
         assert_eq!(queued[0].id, mid(10));
         let state: Option<TestGroupState> = store.mls_storage().group_state(&mls_group_id).unwrap();
         assert_eq!(state, Some(TestGroupState(b"epoch-0".to_vec())));
-        // Convergence policy and the validated-tree marker are per group and
-        // ride in the snapshot; the other group's rows are left alone.
-        assert_eq!(
-            store.convergence_policy(&g0.id).unwrap(),
-            Some(b"policy-v1".to_vec())
-        );
+        // The validated-tree marker is per group and rides in the snapshot;
+        // the other group's row is left alone.
         assert_eq!(
             store.validated_tree_marker(&g0.id).unwrap(),
             Some(b"marker-v1".to_vec())
-        );
-        assert_eq!(
-            store.convergence_policy(&other.id).unwrap(),
-            Some(b"other-policy".to_vec())
         );
         assert_eq!(
             store.validated_tree_marker(&other.id).unwrap(),

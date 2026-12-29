@@ -8570,7 +8570,7 @@ async fn tail_less_group_does_not_repoll_rolling_windows_across_idle_timers_unre
         payload: Vec::new(),
         deferred_peel: None,
     };
-    cgka_traits::storage::MessageStorage::release_message_for_replay_without_stall_evidence(
+    cgka_traits::storage::MessageStorage::release_message_for_replay(
         &account._storage,
         &released_record,
     )
@@ -10274,7 +10274,7 @@ async fn paused_released_receipt_surfaces_chat_in_recovery_status_without_relay_
         .unwrap();
     account
         ._storage
-        .release_message_for_replay_without_stall_evidence(&cgka_traits::MessageRecord {
+        .release_message_for_replay(&cgka_traits::MessageRecord {
             id: cgka_traits::types::MessageId::new(inside_event_id.to_vec()),
             group_id: gid_inside,
             epoch: cgka_traits::EpochId(1),
@@ -10314,7 +10314,7 @@ async fn paused_released_receipt_surfaces_chat_in_recovery_status_without_relay_
         .unwrap();
     account
         ._storage
-        .release_message_for_replay_without_stall_evidence(&cgka_traits::MessageRecord {
+        .release_message_for_replay(&cgka_traits::MessageRecord {
             id: cgka_traits::types::MessageId::new(beyond_event_id.to_vec()),
             group_id: gid_beyond,
             epoch: cgka_traits::EpochId(1),

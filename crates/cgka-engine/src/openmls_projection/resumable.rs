@@ -483,7 +483,6 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     storage: &S,
     group: &GroupId,
     state: CanonicalizationState,
-    outbound_intents: Vec<OutboundIntent>,
     policy: CanonicalizationPolicy,
     now_ms: u64,
     options: StoredCanonicalizationOptions<'_>,
@@ -628,15 +627,13 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
             Ok(None)
         }
         Ok(None) => {
-            let mut result =
-                missing_retained_anchor_result(state, outbound_intents, policy, now_ms);
+            let mut result = missing_retained_anchor_result(state, policy, now_ms);
             append_dropped_messages(&mut result, work.source.graph.stale_commit_drops);
             Ok(Some(result))
         }
         Err(OpenMlsProjectionError::MissingOwnCommitCheckpoint) if work.search.is_some() => {
             let mut result = missing_required_state_result(
                 state,
-                outbound_intents,
                 policy,
                 now_ms,
                 CanonicalizationError::MissingOwnCommitCheckpoint,
@@ -653,7 +650,6 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
                     candidate_paths: paths.candidate_paths,
                     pending_messages: work.source.graph.pending_messages,
                     already_delivered_app_ids: work.source.graph.already_delivered_app_ids,
-                    outbound_intents,
                     policy,
                     now_ms,
                 },

@@ -2579,7 +2579,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             Err(e) => return Err(e),
         };
-        let (anchor, ceiling) = self.convergence_gate_horizon(group_id, &group)?;
+        let (anchor, ceiling) = self.convergence_gate_horizon(&group);
         // Indexed fast path: `any_gating_convergence_input` can only report a
         // gate when some retained row is in an outbound-gating state
         // (`ClassifiedConvergenceInput::can_gate_outbound`). This runs on
@@ -2629,26 +2629,15 @@ impl<S: StorageProvider> Engine<S> {
     /// and never given a terminal disposition, permanently gating every send
     /// for the whole group. The row is left in storage (not dropped here), so
     /// it gates again correctly once the tip advances into `[anchor, ceiling]`.
-    pub(crate) fn convergence_gate_horizon(
-        &self,
-        group_id: &GroupId,
-        group: &cgka_traits::group::Group,
-    ) -> Result<(u64, u64), EngineError> {
-        // Ungated: hydration calls this while the group is still
-        // quarantined to decide whether to schedule post-repair
-        // convergence. Live send/convergence paths already gate via
-        // `ensure_group_live` before reaching here.
-        let policy = self
-            .convergence_policy_for_group_ungated(group_id)
-            .map_err(|e| EngineError::Backend(format!("load convergence policy: {e}")))?;
-        let rewind = policy.convergence.max_rewind_commits;
-        Ok((
+    pub(crate) fn convergence_gate_horizon(&self, group: &cgka_traits::group::Group) -> (u64, u64) {
+        let rewind = self.convergence_policy.convergence.max_rewind_commits;
+        (
             crate::openmls_projection::effective_retained_anchor_epoch(
                 group,
                 group.epoch.0.saturating_sub(rewind),
             ),
             group.epoch.0.saturating_add(rewind),
-        ))
+        )
     }
 
     pub(crate) fn any_gating_convergence_input(
@@ -3595,16 +3584,7 @@ impl<S: StorageProvider> Engine<S> {
         edges: &[CommitEdge],
     ) -> Result<bool, EngineError> {
         let group = self.live_group_record(group_id)?;
-        let policy = self
-            .convergence_policy_for_group_ungated(group_id)
-            .map_err(|error| EngineError::Backend(format!("load convergence policy: {error}")))?;
-        let floor = crate::openmls_projection::effective_retained_anchor_epoch(
-            &group,
-            group
-                .epoch
-                .0
-                .saturating_sub(policy.convergence.max_rewind_commits),
-        );
+        let (floor, _) = self.convergence_gate_horizon(&group);
         Ok(crate::openmls_projection::commit_edges_are_contested(
             edges
                 .iter()
@@ -3709,13 +3689,7 @@ impl<S: StorageProvider> Engine<S> {
                 replay_probe_count: 0,
             }
         })?;
-        let policy = self
-            .convergence_policy_for_group_ungated(group_id)
-            .map_err(|error| DeferredPeelCandidateEnumerationFailure {
-                error: EngineError::Backend(format!("load convergence policy: {error}")),
-                replay_probe_count: 0,
-            })?;
-        let max_rewind = policy.convergence.max_rewind_commits;
+        let max_rewind = self.convergence_policy.convergence.max_rewind_commits;
         let anchor = group.epoch.0.saturating_sub(max_rewind);
         let profile = crate::openmls_projection::ReplayProfilePolicy {
             reject_legacy_group_additions: self.new_protocol_profile

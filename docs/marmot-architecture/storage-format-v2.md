@@ -64,18 +64,18 @@ engine effects. The empty-journal path remains a bounded existence query, withou
 rebuilding the seen ring/index or loading all backfill intents. Consumption
 again removes both durable receipts (including an intervening stale checkpoint),
 arms the existing durable group backfill intent, and acknowledges the journal
-in one transaction. Migration `0215_released_receipt_stall_evidence` added `stall_evidence` for
-`release_message_for_replay_without_stall_evidence` (historically used for
-deferred rows predating this copy's Welcome): consuming such a journal entry
-retires its receipts without arming a backfill unless no recovery inventory row
-placed it. Today, budget-expired deferred-peel evictions (retry-budget and
-residence-budget) simply delete the row from `cgka_messages` without journaling
+in one transaction. Every release arms a backfill today. Versions 0.18 and 0.19
+did not for deferred rows predating this copy's Welcome and marked them
+`stall_evidence = 0` (migration `0215_released_receipt_stall_evidence`);
+consuming such an entry still only retires its receipts. Budget-expired
+deferred-peel evictions (retry-budget and residence-budget) simply delete the row
+from `cgka_messages` without journaling
 a replay release, retiring `seen_events`, deleting reconciliation inventory, or
 uncovering coverage. Leaving coverage and inventory intact closes the immediate
 bounce-back loop, and keeping the `seen_events` entry suppresses ordinary-sweep
-re-staging while the event remains within the bounded 16,384-entry seen ring. An id released again
-before consumption counts if either release did, at that release's epoch. The caller
-then clears its in-memory seen ring/index synchronously, before any await or
+re-staging while the event remains within the bounded 16,384-entry seen ring. An
+id released again before consumption arms it at the later release's epoch. The
+caller then clears its in-memory seen ring/index synchronously, before any await or
 fallible operation. Process death before
 consumption leaves the journal; death after acknowledgment leaves clean disk
 receipts and durable backfill. Neither case relies on delivery of the engine's
@@ -304,16 +304,16 @@ network-order `uint16` version `2` (legacy read) or `3` (current writer, gated
 by migration `0264`). A full rollback snapshot then contains length-delimited
 group bytes (`serde_json` in v2; `MDKGR` v1 binary in v3), normalized message
 rows, queued outbound rows, a retired member-capability list (written empty
-since migration 0121, skipped on read), optional convergence-policy and
-validation bytes, and raw OpenMLS key/value rows. A state-scoped snapshot
-intentionally marks the message and queue fields absent, so restoring it leaves
-the live message ledger, pending application events, and outbound queue
-untouched. A branch-addressed checkpoint is also canonical-state-only and
-additionally omits convergence policy. Message ids, group ids, payloads, group
-member credentials, and OpenMLS fields remain raw bytes rather than JSON number
-arrays. The exact encoded length is computed before allocating the zeroizing
-output buffer; the encoder cannot grow it. Temporary list bodies that can
-contain secret material also use zeroizing ownership.
+since migration 0121, skipped on read), a retired optional convergence policy
+(written absent, skipped on read), optional validation bytes, and raw OpenMLS
+key/value rows. A state-scoped snapshot intentionally marks the message and
+queue fields absent, so restoring it leaves the live message ledger, pending
+application events, and outbound queue untouched. A branch-addressed checkpoint
+is also canonical-state-only. Message ids, group ids, payloads, group member
+credentials, and OpenMLS fields remain raw bytes rather than JSON number arrays.
+The exact encoded length is computed before allocating the zeroizing output
+buffer; the encoder cannot grow it. Temporary list bodies that can contain
+secret material also use zeroizing ownership.
 
 The historical apply of a reorg goes back to its retained anchor through
 `MessageStorage::rollback_group_state_to_snapshot`, which leaves the live
@@ -329,8 +329,8 @@ A blob without `MDKS` is decoded as the corresponding unversioned JSON v1
 snapshot or checkpoint. A blob with `MDKS` never falls back following a v2 or
 v3 error. Full snapshots, state-scoped snapshots, and branch-addressed
 checkpoints use the envelope. Decoders preserve the scope distinction:
-checkpoints reject rollback-only message, queue, or convergence-policy fields
-rather than silently accepting a full snapshot as canonical-state-only.
+checkpoints reject rollback-only message or queue fields rather than silently
+accepting a full snapshot as canonical-state-only.
 
 ## Binary group, transport fanout, and PQ rewrap envelopes (migration 0264)
 

@@ -39,7 +39,9 @@ use cgka_traits::maintenance::{EntropySource, MonotonicClock, WallClock};
 use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::ratchet_tree_reference::RatchetTreeCustodyPolicy;
-use cgka_traits::storage::{LeaveRequest, RosterTagKey, StorageError, StorageProvider};
+use cgka_traits::storage::{
+    HydrationMessages, LeaveRequest, RosterTagKey, StorageError, StorageProvider,
+};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::MessageId;
 use cgka_traits::types::{EpochId, GroupId, MemberId};
@@ -2819,11 +2821,9 @@ impl<S: StorageProvider> Engine<S> {
             crate::app_components::transport_group_id_of_group(mls_group).ok()?;
         let source_epoch = EpochId(mls_group.epoch().as_u64());
         let _ = storage.put_transport_group_route(&transport_group_id, group_id, source_epoch);
-        if source_epoch != EpochId(0)
-            && let Ok(policy) = self.convergence_policy_for_group_on_storage(storage, group_id)
-            && source_epoch.0 > policy.convergence.max_rewind_commits
-        {
-            let cutoff = EpochId(source_epoch.0 - policy.convergence.max_rewind_commits);
+        let max_rewind = self.convergence_policy.convergence.max_rewind_commits;
+        if source_epoch.0 > max_rewind {
+            let cutoff = EpochId(source_epoch.0 - max_rewind);
             let _ = storage.delete_transport_group_routes_below_epoch(group_id, cutoff);
         }
         Some(transport_group_id)
@@ -2853,11 +2853,9 @@ impl<S: StorageProvider> Engine<S> {
             // Durable retirement: rows last observed current before the retained
             // horizon can no longer carry acceptable traffic. (The in-memory map
             // stays session-scoped; its growth is tracked separately as #896.)
-            if source_epoch != EpochId(0)
-                && let Ok(policy) = self.convergence_policy_for_group_on_storage(storage, group_id)
-                && source_epoch.0 > policy.convergence.max_rewind_commits
-            {
-                let cutoff = EpochId(source_epoch.0 - policy.convergence.max_rewind_commits);
+            let max_rewind = self.convergence_policy.convergence.max_rewind_commits;
+            if source_epoch.0 > max_rewind {
+                let cutoff = EpochId(source_epoch.0 - max_rewind);
                 let _ = storage.delete_transport_group_routes_below_epoch(group_id, cutoff);
             }
             Ok::<(), cgka_traits::storage::StorageError>(())
@@ -2907,9 +2905,10 @@ impl<S: StorageProvider> Engine<S> {
     /// already hold an epoch entry or a quarantine entry are left untouched,
     /// so a second call never demotes a live group.
     ///
-    /// Every record this uses is live state: engine construction already
-    /// restored each interrupted rewind, and quarantined each group it could
-    /// not restore (mdk#3272).
+    /// No record this uses belongs to a rewound group: engine construction
+    /// already restored each interrupted rewind, and quarantined each group it
+    /// could not restore (mdk#3272). An interrupted convergence apply is not
+    /// undone before the group's own hydration.
     pub fn hydrate_stable_groups_from_storage(&mut self) -> Result<(), EngineError> {
         // One unreadable record must quarantine that one group, never abort
         // the whole account open (mdk#151 / #417). The bulk read is the fast
@@ -3037,7 +3036,7 @@ impl<S: StorageProvider> Engine<S> {
                 // ingest gate observes it immediately, and queue the group
                 // for full hydration like any other seeded group: an
                 // unrecoverable group still needs its per-group hydration
-                // work (route indexing, interrupted probe/apply recovery,
+                // work (route indexing, recovery of an interrupted apply,
                 // leave-request restore) — the pre-mdk#1161 open always ran
                 // it, and `hydrate_all_stored_groups` must stay
                 // behavior-preserving. `hydrate_one_stored_group` restores
@@ -3892,34 +3891,19 @@ impl<S: StorageProvider> Engine<S> {
         // plus pending `Created`/`Retryable`/`ConvergenceDeferred` OpenMLS rows
         // from `EpochId(0)` in global insertion order, together with an indexed
         // `PeelDeferred` existence probe; backends using the `MessageStorage`
-        // trait default pay a single `list_messages` scan. When policy load
-        // fails, fall back to the full `list_messages` scan so groups with
-        // pending non-record convergence state still short-circuit cleanly
-        // without quarantining (preserving pre-PR hydration semantics).
-        let convergence_horizon = self.convergence_gate_horizon(group_id, &group);
-        let (stored_message_records, has_deferred_peels) = match convergence_horizon {
-            Ok((anchor, ceiling)) => {
-                let scan_floor = anchor.min(group.epoch.0);
-                let hydration_messages = self
-                    .storage
-                    .load_group_hydration_messages(group_id, EpochId(scan_floor), EpochId(ceiling))
-                    .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
-                (
-                    hydration_messages.records,
-                    hydration_messages.has_deferred_peels,
-                )
-            }
-            Err(_) => {
-                let records = self
-                    .storage
-                    .list_messages(group_id, EpochId(0))
-                    .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
-                let has_deferred_peels = records
-                    .iter()
-                    .any(|record| record.state == MessageState::PeelDeferred);
-                (records, has_deferred_peels)
-            }
-        };
+        // trait default pay a single `list_messages` scan.
+        let (anchor, ceiling) = self.convergence_gate_horizon(&group);
+        let HydrationMessages {
+            records: stored_message_records,
+            has_deferred_peels,
+        } = self
+            .storage
+            .load_group_hydration_messages(
+                group_id,
+                EpochId(anchor.min(group.epoch.0)),
+                EpochId(ceiling),
+            )
+            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
 
         let leave_request = self
             .leave_request_to_restore_on_hydrate(
@@ -3939,17 +3923,10 @@ impl<S: StorageProvider> Engine<S> {
             .list_queued_outbound_intents(group_id)
             .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
         let has_queued_intents = !queued_intents.is_empty();
-        let has_convergence_inputs = if self
+        let has_convergence_inputs = self
             .has_unresolved_non_record_convergence_state(group_id)
-            .map_err(|_| {
-            GroupHydrationQuarantineReason::GroupRecordLoadFailed
-        })? {
-            true
-        } else {
-            let (anchor, ceiling) = convergence_horizon
-                .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
-            self.any_gating_convergence_input(anchor, ceiling, &stored_message_records)
-        };
+            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?
+            || self.any_gating_convergence_input(anchor, ceiling, &stored_message_records);
         let has_canonical_applications = !group.is_terminal()
             && !group.unrecoverable
             && stored_message_records.iter().any(|record| {

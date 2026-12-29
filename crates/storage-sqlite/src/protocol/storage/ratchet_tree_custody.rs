@@ -791,18 +791,6 @@ impl RatchetTreeCustodyStorage for SqliteAccountStorage {
             Ok(())
         })
     }
-
-    fn condemn_group_ratchet_tree_blobs(
-        &self,
-        group_id: &GroupId,
-        reason: &str,
-        now: u64,
-    ) -> StorageResult<()> {
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            condemn_group_blobs_tx(&conn, group_id.as_slice(), reason, now)
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1005,9 +993,13 @@ mod tests {
             )])
             .unwrap();
 
-        store
-            .condemn_group_ratchet_tree_blobs(&released.group_id, "group_wiped", 1_700_000_500)
-            .unwrap();
+        condemn_group_blobs_tx(
+            &store.lock().unwrap(),
+            released.group_id.as_slice(),
+            "group_wiped",
+            1_700_000_500,
+        )
+        .unwrap();
         let condemned = stored_blob(&store, 0x43);
         assert_eq!(condemned.upload_secret_key, unreleased.upload_secret_key);
         assert_eq!(condemned.state, OutboundRatchetTreeBlobState::Condemned);

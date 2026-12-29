@@ -66,22 +66,6 @@ pub(super) fn list(store: &SqliteAccountStorage) -> StorageResult<Vec<TransportG
         .collect()
 }
 
-pub(super) fn delete_route(
-    store: &SqliteAccountStorage,
-    transport_group_id: &[u8],
-) -> StorageResult<()> {
-    store.connection.with_transaction(|| {
-        let conn = store.lock()?;
-        crate::cross::routes::delete_routes_app_state(&conn, &[transport_group_id])?;
-        conn.execute_cached(
-            "DELETE FROM cgka_transport_group_routes WHERE transport_group_id = ?1",
-            params![transport_group_id],
-        )
-        .storage()?;
-        Ok(())
-    })
-}
-
 pub(super) fn delete_below_epoch(
     store: &SqliteAccountStorage,
     group_id: &GroupId,

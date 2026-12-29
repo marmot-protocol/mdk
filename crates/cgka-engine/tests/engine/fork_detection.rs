@@ -1596,7 +1596,6 @@ fn own_commit_checkpoint_survives_rival_anchor_overwrite_and_restart() {
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),
         },
-        Vec::new(),
         policy.clone(),
         u64::MAX,
     )
@@ -3617,7 +3616,6 @@ fn seed_enforces_local_copy_install_epoch_when_join_epoch_is_zero() {
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),
         },
-        vec![],
         CanonicalizationPolicy::default(),
         1_000_000,
     )

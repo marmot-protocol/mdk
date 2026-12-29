@@ -4,8 +4,8 @@ use cgka_conformance_simulator::canonicalization::{
     AlreadySeen, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState,
     ConvergenceStatus, DeferredMessage, DeferredMessageReason, DroppedMessage,
     DroppedMessageReason, InvalidatedAppMessage, InvalidatedAppMessageReason,
-    MaterializedCandidate, MessageKind, OutboundIntent, PeeledMessage, PeeledMessageKind,
-    canonicalize, canonicalize_with_materialized_candidates,
+    MaterializedCandidate, MessageKind, PeeledMessage, PeeledMessageKind, canonicalize,
+    canonicalize_with_materialized_candidates,
 };
 use cgka_conformance_simulator::convergence::{BranchCandidate, ConvergencePolicy};
 use cgka_traits::engine::CommitOrderingPriority;
@@ -56,7 +56,6 @@ fn input(
     CanonicalizationInput {
         state: state(3, 1),
         pending_messages,
-        outbound_intents: vec![],
         candidate_branches,
         policy: policy(),
         now_ms: 2_000,
@@ -732,26 +731,6 @@ fn commit_beyond_rollback_horizon_is_discarded() {
             DroppedMessageReason::BeyondRollbackHorizon
         )]
     );
-}
-
-#[test]
-fn outbound_intents_are_queued_while_syncing() {
-    let mut input = input(vec![], vec![branch("live", 1, 3, 0x00)]);
-    input.state.last_convergence_relevant_input_ms = 1_500;
-    input.outbound_intents = vec![OutboundIntent::SendAppMessage {
-        payload: "hello".into(),
-    }];
-
-    let result = canonicalize(input);
-
-    assert_eq!(result.convergence_status, ConvergenceStatus::Syncing);
-    assert_eq!(
-        result.queued_outbound_intents,
-        vec![OutboundIntent::SendAppMessage {
-            payload: "hello".into(),
-        }]
-    );
-    assert!(result.publishable_outbound_messages.is_empty());
 }
 
 #[test]

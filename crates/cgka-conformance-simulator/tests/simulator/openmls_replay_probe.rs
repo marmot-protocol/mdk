@@ -178,7 +178,6 @@ fn batch(
         candidate_paths,
         pending_messages,
         already_delivered_app_ids: BTreeSet::new(),
-        outbound_intents: vec![],
         policy: base_test_policy(),
         now_ms: 2_000,
     }
@@ -282,7 +281,6 @@ impl InviteFork {
             storage,
             &self.group_id,
             state(1, 1),
-            vec![],
             policy.clone(),
             2_000,
         )
@@ -334,7 +332,6 @@ impl WitnessedCommits {
             storage,
             &fork.group_id,
             state(1, 1),
-            vec![],
             base_test_policy(),
             2_000,
         )
@@ -549,7 +546,6 @@ async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
         CanonicalizationInput {
             state: state(1, 1),
             pending_messages: vec![],
-            outbound_intents: vec![],
             candidate_branches: vec![],
             policy: base_test_policy(),
             now_ms: 2_000,
@@ -994,7 +990,6 @@ async fn retained_anchor_late_commit_within_horizon_is_resolved() {
         carol.storage(),
         &group_id,
         state(2, 1),
-        vec![],
         policy.clone(),
         3_000,
     )
@@ -1040,7 +1035,6 @@ async fn retained_anchor_missing_anchor_reports_error_without_mutation() {
         carol.storage(),
         &group_id,
         state(2, 1),
-        vec![],
         policy,
         3_000,
     )
@@ -1095,7 +1089,6 @@ async fn retained_anchor_commit_beyond_anchor_is_invalidated() {
         carol.storage(),
         &group_id,
         state(1, 1),
-        vec![],
         policy.clone(),
         2_000,
     )
@@ -1122,7 +1115,6 @@ async fn retained_anchor_commit_beyond_anchor_is_invalidated() {
         carol.storage(),
         &group_id,
         state(2, 1),
-        vec![],
         policy.clone(),
         3_000,
     )
@@ -1142,7 +1134,6 @@ async fn retained_anchor_commit_beyond_anchor_is_invalidated() {
         carol.storage(),
         &group_id,
         state(3, 2),
-        vec![],
         policy,
         4_000,
     )
@@ -1192,8 +1183,6 @@ async fn openmls_canonicalization_apply_rolls_back_when_selected_path_fails() {
         invalidated_app_messages: vec![],
         dropped_messages: vec![],
         already_seen: vec![],
-        queued_outbound_intents: vec![],
-        publishable_outbound_messages: vec![],
         errors: vec![],
         replay_probe_count: 0,
         selection_trace: None,
@@ -1268,8 +1257,6 @@ fn openmls_disposition_persistence_maps_all_canonicalization_states() {
             rejection_category: None,
         }],
         already_seen: vec![],
-        queued_outbound_intents: vec![],
-        publishable_outbound_messages: vec![],
         errors: vec![],
         replay_probe_count: 0,
         selection_trace: None,
@@ -1517,7 +1504,6 @@ async fn native_pq_0x0020_openmls_replay_probe_materializes_witnessed_branch_and
         observer.storage(),
         &group_id,
         state(base_epoch, base_epoch),
-        vec![],
         base_test_policy(),
         2_000,
     )

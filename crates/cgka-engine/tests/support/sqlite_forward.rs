@@ -10,16 +10,15 @@ macro_rules! forward_sqlite {
 
 mod sqlite_delegates {
     use super::FaultStorage;
-    use cgka_traits::capabilities::{CapabilityRequirement, Feature};
     use cgka_traits::ratchet_tree_reference::{
         OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
         RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState, RatchetTreeLocator,
     };
     use cgka_traits::storage::{
         AccountDeviceHistoryKey, AccountDeviceHistoryKeyStorage, AccountDeviceSignerBinding,
-        AccountDeviceSignerStorage, CapabilityStorage, CommittedMembers, CommittedRoster,
+        AccountDeviceSignerStorage, CommittedMembers, CommittedRoster,
         CommittedRosterStorage, CommittedRosterWrite, ConvergencePassStorage,
-        ConvergencePolicyStorage, DeferredPeelGeneration, DeferredPeelGenerationStorage,
+        DeferredPeelGeneration, DeferredPeelGenerationStorage,
         DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage, MemberValidationCacheStorage,
         OutboundFanoutStorage, RatchetTreeCustodyStorage, RosterRevision, StorageResult,
         WelcomeStorage,
@@ -68,31 +67,6 @@ mod sqlite_delegates {
             fn put_welcome(&self, welcome: &PendingWelcome) -> StorageResult<()>;
             fn take_welcome(&self, id: &MessageId) -> StorageResult<PendingWelcome>;
             fn list_welcomes(&self) -> StorageResult<Vec<PendingWelcome>>;
-        }
-    }
-
-    impl CapabilityStorage for FaultStorage {
-        forward_sqlite! {
-            fn register_feature(
-                &self,
-                feature: Feature,
-                req: CapabilityRequirement,
-            ) -> StorageResult<()>;
-            fn feature_requirement(
-                &self,
-                feature: &Feature,
-            ) -> StorageResult<Option<CapabilityRequirement>>;
-        }
-    }
-
-    impl ConvergencePolicyStorage for FaultStorage {
-        forward_sqlite! {
-            fn put_convergence_policy(
-                &self,
-                group_id: &GroupId,
-                policy: &[u8],
-            ) -> StorageResult<()>;
-            fn convergence_policy(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>>;
         }
     }
 
@@ -166,7 +140,6 @@ mod sqlite_delegates {
                 group_id: &GroupId,
             ) -> StorageResult<Option<DurableConvergencePass>>;
             fn put_convergence_pass(&self, pass: &DurableConvergencePass) -> StorageResult<()>;
-            fn list_convergence_passes(&self) -> StorageResult<Vec<DurableConvergencePass>>;
             fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()>;
         }
     }
@@ -280,12 +253,6 @@ mod sqlite_delegates {
                 custody_id: &str,
                 observed_at: u64,
             ) -> StorageResult<()>;
-            fn condemn_group_ratchet_tree_blobs(
-                &self,
-                group_id: &GroupId,
-                reason: &str,
-                now: u64,
-            ) -> StorageResult<()>;
         }
     }
 }
@@ -321,7 +288,6 @@ macro_rules! forward_group_records {
                 group_id: &GroupId,
                 source_epoch: EpochId,
             ) -> StorageResult<()>;
-            fn delete_transport_group_route(&self, transport_group_id: &[u8]) -> StorageResult<()>;
             fn delete_transport_group_routes_below_epoch(
                 &self,
                 group_id: &GroupId,
@@ -379,10 +345,6 @@ macro_rules! forward_message_records {
                 scan_floor: EpochId,
                 ceiling: EpochId,
             ) -> StorageResult<cgka_traits::storage::HydrationMessages>;
-            fn release_message_for_replay_without_stall_evidence(
-                &self,
-                record: &MessageRecord,
-            ) -> StorageResult<()>;
             fn list_pending_application_events(
                 &self,
             ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>>;
@@ -391,7 +353,6 @@ macro_rules! forward_message_records {
                 after: Option<&MessageId>,
                 limit: usize,
             ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>>;
-            fn delete_pending_application_events(&self, ids: &[MessageId]) -> StorageResult<()>;
             fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()>;
             fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool>;
             fn put_processed_transport_id(
@@ -477,11 +438,6 @@ macro_rules! forward_disband_candidates {
     () => {
         forward_sqlite! {
             fn put_disband_candidate(&self, candidate: &DisbandCandidate) -> StorageResult<()>;
-            fn disband_candidate(
-                &self,
-                group_id: &GroupId,
-                commit_id: &MessageId,
-            ) -> StorageResult<Option<DisbandCandidate>>;
             fn clear_disband_candidates(&self, group_id: &GroupId) -> StorageResult<()>;
         }
     };

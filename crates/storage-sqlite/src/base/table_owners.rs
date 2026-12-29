@@ -56,6 +56,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("cgka_database_origin", Side::Base, TableClass::Truth),
     ("cgka_schema_migrations", Side::Base, TableClass::Truth),
     // The engine: `cgka_*`, OpenMLS values, the engine-to-app outbox and local forgets.
+    // `cgka_convergence_policies` and `cgka_features` are empty: no shipped version filled them, no code reads them.
     ("cgka_account_device_history_keys", Side::Protocol, TableClass::Truth),
     ("cgka_account_device_signers", Side::Protocol, TableClass::Truth),
     ("cgka_changes_not_delivered", Side::Protocol, TableClass::Truth),

@@ -155,7 +155,6 @@ fn canonical_input(messages: Vec<PeeledMessage>) -> CanonicalizationInput {
             seen_message_ids: BTreeSet::new(),
         },
         pending_messages: messages,
-        outbound_intents: Vec::new(),
         candidate_branches: vec![candidate("parent", 1, 3, 0)],
         policy: CanonicalizationPolicy::default(),
         now_ms: 5_000,

@@ -428,19 +428,19 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Whether a confirmed commit staged from `record.source_epoch` can no
     /// longer be rolled back by a late rival: the group has advanced more than
-    /// `max_rewind_commits` epochs past it.
+    /// `max_rewind_commits` epochs past it. An unhydrated group does not tell:
+    /// hydration may still undo an interrupted apply, which lowers its epoch.
     fn own_commit_is_beyond_rewind_horizon(
         &self,
         record: &OwnCommitIntent,
     ) -> Result<bool, EngineError> {
+        if self.unhydrated_groups.contains(&record.group_id) {
+            return Ok(false);
+        }
         let Some(group) = self.stored_group_record(&record.group_id)? else {
             return Ok(true);
         };
-        let max_rewind = self
-            .convergence_policy_for_group(&record.group_id)
-            .map_err(|error| EngineError::Backend(format!("convergence policy: {error:?}")))?
-            .convergence
-            .max_rewind_commits;
+        let max_rewind = self.convergence_policy.convergence.max_rewind_commits;
         Ok(group.epoch.0 > record.source_epoch.0.saturating_add(max_rewind))
     }
 

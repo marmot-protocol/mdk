@@ -22,7 +22,6 @@ struct SnapshotRef<'a> {
     group: &'a cgka_traits::group::Group,
     messages: Option<&'a [OrderedMessage]>,
     queued_outbound: Option<&'a [OrderedQueuedOutbound]>,
-    convergence_policy: Option<&'a [u8]>,
     validated_tree_marker: Option<&'a [u8]>,
     openmls_values: &'a [OpenMlsValueSnapshot],
 }
@@ -32,7 +31,6 @@ pub(super) fn encode(snapshot: &Snapshot) -> StorageResult<SensitiveBytes> {
         group: &snapshot.group,
         messages: snapshot.messages.as_deref(),
         queued_outbound: snapshot.queued_outbound.as_deref(),
-        convergence_policy: snapshot.convergence_policy.as_deref(),
         validated_tree_marker: snapshot.validated_tree_marker.as_deref(),
         openmls_values: &snapshot.openmls_values,
     })
@@ -65,9 +63,10 @@ fn encode_ref(snapshot: &SnapshotRef<'_>) -> StorageResult<SensitiveBytes> {
             encoder.var(prepared.queued[index].as_slice())
         },
     )?;
-    // Retired member-capability list: always an empty body.
+    // Retired member-capability list and per-group convergence policy: always
+    // empty.
     encoder.var(&[])?;
-    encoder.option_bytes(snapshot.convergence_policy)?;
+    encoder.option_bytes(None)?;
     encoder.option_bytes(snapshot.validated_tree_marker)?;
     encoder.list_with_len(
         snapshot.openmls_values,
@@ -127,7 +126,8 @@ pub(super) fn decode(bytes: &[u8]) -> StorageResult<Snapshot> {
     // Snapshots written before the member-capability cache was retired carry
     // its rows here; the engine now reads capabilities from the tree.
     decoder.var("retired member capabilities")?;
-    let convergence_policy = decoder.option_bytes("convergence policy")?;
+    // No shipped version stored a policy for a group.
+    decoder.option_bytes("retired convergence policy")?;
     let validated_tree_marker = decoder.option_bytes("validated tree marker")?;
     let openmls_values = decoder.list("OpenMLS values", |decoder| {
         Ok(OpenMlsValueSnapshot {
@@ -142,7 +142,6 @@ pub(super) fn decode(bytes: &[u8]) -> StorageResult<Snapshot> {
         group,
         messages,
         queued_outbound,
-        convergence_policy,
         validated_tree_marker,
         openmls_values,
     })
@@ -155,7 +154,6 @@ pub(super) fn encode_checkpoint(
         group: &checkpoint.group,
         messages: None,
         queued_outbound: None,
-        convergence_policy: None,
         validated_tree_marker: checkpoint.validated_tree_marker.as_deref(),
         openmls_values: &checkpoint.openmls_values,
     })
@@ -166,10 +164,7 @@ pub(super) fn decode_checkpoint(bytes: &[u8]) -> StorageResult<GroupStateCheckpo
         return deserialize(bytes);
     }
     let snapshot = decode(bytes)?;
-    if snapshot.messages.is_some()
-        || snapshot.queued_outbound.is_some()
-        || snapshot.convergence_policy.is_some()
-    {
+    if snapshot.messages.is_some() || snapshot.queued_outbound.is_some() {
         return Err(serialization(
             "group-state checkpoint contains rollback-only fields",
         ));
@@ -271,7 +266,7 @@ fn snapshot_encoded_len(
         None
     };
     len = checked_add(len, var_len(0)?)?;
-    len = checked_add(len, option_len(snapshot.convergence_policy)?)?;
+    len = checked_add(len, option_len(None)?)?;
     len = checked_add(len, option_len(snapshot.validated_tree_marker)?)?;
     let mut openmls_body = 0;
     for value in snapshot.openmls_values {
@@ -487,7 +482,6 @@ mod tests {
             group: sample_group(gid(1), 0, 0),
             messages: None,
             queued_outbound: None,
-            convergence_policy: None,
             validated_tree_marker: None,
             openmls_values: Vec::new(),
         };
@@ -515,19 +509,18 @@ mod tests {
     }
 
     #[test]
-    fn v2_snapshot_with_retired_member_capabilities_still_decodes() {
+    fn snapshots_with_filled_retired_fields_still_decode() {
         let snapshot = Snapshot {
             group: sample_group(gid(1), 0, 0),
             messages: None,
             queued_outbound: None,
-            convergence_policy: None,
             validated_tree_marker: Some(b"marker".to_vec()),
             openmls_values: Vec::new(),
         };
         let encoded = encode(&snapshot).unwrap();
         // Splice in one row of the retired member-capability list, as a
         // snapshot captured before its removal carries it: the body sits
-        // after the two empty option lists and before the convergence policy.
+        // after the two empty option lists and before the retired policy.
         let var = |bytes: &[u8], out: &mut Vec<u8>| {
             cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, out).unwrap();
             out.extend_from_slice(bytes);
@@ -547,9 +540,14 @@ mod tests {
             .as_slice()
             .strip_suffix(b"\x00\x00\x01\x06marker\x00")
             .unwrap();
-        for prefix in [v2_prefix, v3_prefix] {
+        // The retired policy field, absent and filled.
+        let policies = [b"\x00".as_slice(), b"\x01\x02{}"];
+        for (prefix, policy) in [v2_prefix, v3_prefix]
+            .into_iter()
+            .flat_map(|prefix| policies.map(|policy| (prefix, policy)))
+        {
             assert!(prefix.ends_with(&[0, 0]));
-            let legacy = [prefix, &old_field, b"\x00\x01\x06marker\x00"].concat();
+            let legacy = [prefix, &old_field, policy, b"\x01\x06marker\x00"].concat();
             let decoded = decode(&legacy).unwrap();
             assert_eq!(decoded.group, snapshot.group);
             assert_eq!(
@@ -559,7 +557,7 @@ mod tests {
             assert_eq!(
                 encode(&decoded).unwrap().as_slice(),
                 encoded.as_slice(),
-                "re-encoding drops the retired rows"
+                "re-encoding drops the retired fields"
             );
             let checkpoint = decode_checkpoint(&legacy).unwrap();
             assert_eq!(
@@ -579,12 +577,11 @@ mod tests {
             group: sample_group(gid(1), 0, 0),
             messages: None,
             queued_outbound: None,
-            convergence_policy: None,
             validated_tree_marker: None,
             openmls_values: Vec::new(),
         };
         // The group, then six one-byte fields: the message and queued option
-        // tags, the retired list, the policy and marker option tags, the
+        // tags, the retired list and policy, the marker option tag, the
         // values list. The offsets below count back from the end.
         let good = encode(&snapshot).unwrap().as_slice().to_vec();
         let mut layout = [SNAPSHOT_MAGIC.as_slice(), &SNAPSHOT_VERSION.to_be_bytes()].concat();
@@ -645,7 +642,6 @@ mod tests {
                 insert_order: 22,
                 record: sample_queued_intent(mid(7), group_id),
             }]),
-            convergence_policy: Some(b"policy".to_vec()),
             validated_tree_marker: Some(b"marker".to_vec()),
             openmls_values: vec![
                 OpenMlsValueSnapshot {
@@ -675,7 +671,6 @@ mod tests {
             decoded.queued_outbound.as_ref().map(Vec::len),
             snapshot.queued_outbound.as_ref().map(Vec::len)
         );
-        assert_eq!(decoded.convergence_policy, snapshot.convergence_policy);
         assert_eq!(
             decoded.validated_tree_marker,
             snapshot.validated_tree_marker
