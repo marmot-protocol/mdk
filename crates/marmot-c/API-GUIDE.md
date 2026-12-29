@@ -3441,7 +3441,7 @@ Deep-free the returned automatic-request record and its nested status/reference.
 
 ### `marmot_request_automatic_attachment`
 
-Blocking, idempotent automatic demand for the exact source slot. Inputs are borrowed; free the returned status/result with marmot_automatic_attachment_request_free. Repeated requests preserve suppression, acquisition history and retry budgets. See the [migration contract](../marmot-uniffi/ATTACHMENT-ACCESS.md#android-migration).
+Blocking, idempotent automatic demand for the exact source slot. Inputs are borrowed; free the returned status/result with marmot_automatic_attachment_request_free. Repeated requests preserve suppression, acquisition history and retry budgets. A chat the account declined, left or was removed from queues nothing new. See the [migration contract](../marmot-uniffi/ATTACHMENT-ACCESS.md#android-migration).
 
 ### `marmot_set_attachment_automatic_permission`
 

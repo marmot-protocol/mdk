@@ -6703,15 +6703,40 @@ impl AppClient {
         Ok(true)
     }
 
-    /// Commit an already-validated departed-to-active transition without another read.
+    /// Commit an already-validated departed-to-active transition. The chat's
+    /// attachments are announced again unless a new invitation is on its way.
     fn commit_canonical_self_membership(&mut self, group_id: &GroupId) -> Result<(), AppError> {
-        self.app.set_group_self_membership(
+        let announce = !self.has_unsaved_welcome(group_id)?;
+        self.app.restore_canonical_self_membership(
             &self.state.label,
             &hex::encode(group_id.as_slice()),
-            SelfMembership::Member,
+            announce,
         )?;
         self.finish_membership_restoration(group_id);
         Ok(())
+    }
+
+    /// Whether the group has an invitation its saved row may not show yet. The
+    /// engine keeps a join until the row is saved, so a crash in between leaves
+    /// the row with the answer to an older invitation.
+    fn has_unsaved_welcome(&self, group_id: &GroupId) -> Result<bool, AppError> {
+        use cgka_traits::storage::MessageStorage as _;
+
+        let group = self.state.groups.get(group_id);
+        if group.is_some_and(|group| group.pending_confirmation) {
+            return Ok(true);
+        }
+        let saved = group.and_then(|group| group.via_welcome_message_id_hex.as_deref());
+        Ok(self
+            .engine_storage
+            .list_pending_application_events()?
+            .iter()
+            .any(|event| {
+                matches!(event, cgka_traits::engine::GroupEvent::GroupJoined {
+                    group_id: joined, via_welcome, ..
+                } if joined == group_id
+                    && saved != Some(hex::encode(via_welcome.as_slice()).as_str()))
+            }))
     }
 
     /// An explicit create/Welcome arrival also clears the departed copy's archive flag.

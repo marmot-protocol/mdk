@@ -55,11 +55,14 @@ pub enum AttachmentTransferState {
 /// so measurement noise cannot flip a row between parked and queued each tick.
 pub const STORAGE_READMIT_MARGIN_BYTES: u64 = 4 * ATTACHMENT_CHECKPOINT_BYTES as u64;
 /// A parked row `q` readmission may requeue: parked for disk space, not
-/// cancelled, allowed by the automatic switch (`?1`), its recorded headroom
+/// cancelled, in an accepted chat, allowed by the automatic switch (`?1`), its recorded headroom
 /// within `?2`, and admitted per `?3`/`?4` (see [`ReadmitAdmission`]).
-const READMITTABLE: &str = "state=4 AND storage_blocked_headroom IS NOT NULL AND cancelled=0
+const READMITTABLE: &str = concat!(
+    "state=4 AND storage_blocked_headroom IS NOT NULL AND cancelled=0
     AND (explicit_request=1 OR ?1) AND storage_blocked_headroom<=?2
-    AND coalesce((SELECT p.received>=?4 FROM attachment_partial p WHERE p.token=q.token),?3)";
+    AND coalesce((SELECT p.received>=?4 FROM attachment_partial p WHERE p.token=q.token),?3) AND ",
+    accepted_attachment_chat!("q.group_id_hex")
+);
 
 /// Which parked jobs worker admission would let start at the current free
 /// space, as one threshold on their recorded checkpoint: worker admission
@@ -299,6 +302,7 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if !partial::valid_publication_attempt(&conn, job, now)? {
+                requeue_for_pending_head(&conn, job, 0)?;
                 return Ok(false);
             }
             Ok(conn
@@ -493,7 +497,8 @@ impl SqliteAppStorage {
                     let reprioritized = self.prioritize_queued_automatic(status.as_ref(), now)?;
                     Ok((status, true, reprioritized))
                 },
-                // Past the "Keep media" window: report the slot as cleaned.
+                // Past the "Keep media" window, which reads as cleaned, or a
+                // chat this account is no member of, which stays unrequested.
                 AttachmentDemand::Suppressed => Ok((
                     self.attachment_transfer_status(
                         group,
@@ -786,7 +791,7 @@ impl SqliteAppStorage {
         };
         let sql = format!(
             "SELECT token FROM attachment_acquisition AS q INDEXED BY {index}
-            WHERE due IS NOT NULL AND due<=?1 AND cancelled=0{explicit_filter} AND {}
+            WHERE due IS NOT NULL AND due<=?1 AND cancelled=0{explicit_filter} AND {ACCEPTED} AND {}
             ORDER BY explicit_request DESC,priority_at DESC,due,token LIMIT ?2",
             super::outgoing::STAGED_UPLOAD_MATCH
         );
@@ -1154,7 +1159,8 @@ impl SqliteAppStorage {
     /// or retrying job that readmission released (`storage_readmitted`, kept
     /// through checkpoint progress and retries until it finishes or the user
     /// retries, cancels or resets it), the queued ones only if they can run
-    /// (automatic ones while automatic acquisition is enabled). Other
+    /// (in an accepted chat, automatic ones while automatic acquisition is
+    /// enabled). Other
     /// retrying jobs reserve nothing: the worker's admission check parks one
     /// that no longer fits. A need shrinks as its checkpoint grows, so bytes
     /// already written are not counted again.
@@ -1206,12 +1212,12 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             let pending: u64 = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT (SELECT p.received FROM attachment_partial p WHERE p.token=q.token)
                     FROM attachment_acquisition q WHERE cancelled=0 AND (state=1
                         OR (state IN (0,2) AND storage_readmitted=1
-                            AND (explicit_request=1 OR ?1)))",
-                )
+                            AND (explicit_request=1 OR ?1) AND {ACCEPTED}))"
+                ))
                 .storage()?
                 .query_map([automatic], |row| row.get::<_, Option<i64>>(0))
                 .storage()?
@@ -1324,11 +1330,12 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<crate::AttachmentHistoryEntry>> {
         let conn = self.lock()?;
         let group = crate::app::reinit_lineage::message_hop_or_group_hex_tx(&conn, group, message)?;
-        conn.query_row("SELECT h.source_epoch,h.sender,h.timeline_at,h.received_at,h.slot_json FROM attachment_history h
-            JOIN app_events a USING(group_id_hex,message_id_hex) JOIN account_groups g USING(group_id_hex)
+        conn.query_row(concat!("SELECT h.source_epoch,h.sender,h.timeline_at,h.received_at,h.slot_json FROM attachment_history h
+            JOIN app_events a USING(group_id_hex,message_id_hex)
             WHERE h.group_id_hex=?1 AND h.message_id_hex=?2 AND h.source_message_id_hex=?3 AND h.attachment_index=?4
-            AND h.visible=1 AND g.pending_confirmation=0 AND length(CAST(h.slot_json AS BLOB))<=16384
-            AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?5)",params![group.as_str(),message,source,index,u64_to_i64(now)?],|r| {
+            AND h.visible=1 AND length(CAST(h.slot_json AS BLOB))<=16384
+            AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?5) AND ",
+            accepted_attachment_chat!("h.group_id_hex")),params![group.as_str(),message,source,index,u64_to_i64(now)?],|r| {
                 let slot:String=r.get(4)?;
                 Ok(crate::AttachmentHistoryEntry { reaction_artwork: false, emoji_tags: Vec::new(),message_id_hex:message.into(),source_message_id_hex:source.into(),attachment_index:index as usize,
                     source_epoch:r.get::<_,Option<i64>>(0)?.map(|v|v as u64),sender:r.get(1)?,timeline_at:nonnegative(r,2)?,received_at:nonnegative(r,3)?,

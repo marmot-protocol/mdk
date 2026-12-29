@@ -200,8 +200,81 @@ const SOURCE_MATCH: &str = "EXISTS(SELECT 1 FROM attachment_history h
  WHERE h.group_id_hex=q.group_id_hex AND h.message_id_hex=q.message_id_hex
  AND h.attachment_index=q.attachment_index AND h.source_message_id_hex=q.source_message_id_hex
  AND h.source_epoch=q.source_epoch AND h.slot_json=q.slot_json AND h.visible=1)";
-const ACCEPTED: &str = "EXISTS(SELECT 1 FROM account_groups g
- WHERE g.group_id_hex=q.group_id_hex AND g.pending_confirmation=0)";
+/// Whether the chat holding `$group` is no pending invitation. Attachment rows
+/// stay keyed by the `ReInit` hop their message was sent in, while the
+/// invitation the user answers is the chain head's, so the head decides.
+/// Membership does not: a chat the account left keeps its history's downloads.
+/// Automatic announcements also need a current membership; see the view
+/// `attachment_worker_eligible` (migration 0270).
+macro_rules! accepted_attachment_chat {
+    ($group:literal) => {
+        concat!(
+            "EXISTS(WITH RECURSIVE hops(id) AS (SELECT ",
+            $group,
+            " UNION SELECT c.successor_group_id_hex FROM hops
+                JOIN app_group_reinit_continuity c ON c.predecessor_group_id_hex=hops.id)
+              SELECT 1 FROM hops JOIN account_groups g ON g.group_id_hex=hops.id
+              WHERE g.pending_confirmation=0
+                AND NOT EXISTS(SELECT 1 FROM app_group_reinit_continuity n
+                    WHERE n.predecessor_group_id_hex=hops.id))"
+        )
+    };
+}
+pub(crate) use accepted_attachment_chat;
+const ACCEPTED: &str = accepted_attachment_chat!("q.group_id_hex");
+
+/// Announce every file of the chat up to `group` that may download
+/// automatically and has no acquisition yet.
+pub(crate) fn announce_unacquired_attachments_tx(
+    conn: &Connection,
+    group: &str,
+) -> StorageResult<()> {
+    conn.execute_cached(
+        "INSERT INTO attachment_worker_demand
+         SELECT e.*,randomblob(16) FROM attachment_worker_eligible e
+         WHERE e.group_id_hex IN (WITH RECURSIVE hops(id) AS (SELECT ?1
+                 UNION SELECT c.predecessor_group_id_hex FROM hops
+                     JOIN app_group_reinit_continuity c ON c.successor_group_id_hex=hops.id)
+               SELECT id FROM hops)
+           AND NOT EXISTS(SELECT 1 FROM attachment_acquisition q
+               WHERE q.group_id_hex=e.group_id_hex AND q.message_id_hex=e.message_id_hex
+                 AND q.attachment_index=e.attachment_index)
+         ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
+         DO UPDATE SET generation=excluded.generation",
+        [group],
+    )
+    .storage()?;
+    Ok(())
+}
+
+/// Requeue the running attempt `job` if its chat became a pending invitation.
+/// The due page skips such a chat, so the job waits there with its checkpoint
+/// and continues once the invitation is accepted. The attempt is refunded, and
+/// a body receipt it recorded is cleared: the refused publication kept no body.
+/// A job paused by permission waits for that permission too, as after a failure.
+fn requeue_for_pending_head(
+    conn: &Connection,
+    job: &AttachmentAcquisition,
+    due: i64,
+) -> StorageResult<bool> {
+    Ok(conn
+        .execute(
+            &format!(
+                "UPDATE attachment_acquisition AS q SET
+                    state=CASE WHEN permission_paused=1 THEN 5 ELSE 0 END,
+                    due=CASE WHEN permission_paused=1 THEN NULL ELSE ?3 END,
+                    retry_not_before=CASE WHEN permission_paused=1
+                        THEN max(retry_not_before,?3) ELSE retry_not_before END,
+                    attempt=NULL,
+                    attempts=max(0,attempts-1),
+                    acquisition_attempts=max(0,acquisition_attempts-automatic_history),body_completed=0
+                 WHERE token=?1 AND state=1 AND attempt=?2 AND cancelled=0 AND NOT {ACCEPTED}"
+            ),
+            params![job.reference.token, job.attempt, due],
+        )
+        .storage()?
+        == 1)
+}
 
 /// Called after whole-group rebuild (never during its DELETE/INSERT interval).
 pub(crate) fn reconcile_attachment_acquisition_tx(
@@ -373,12 +446,14 @@ impl SqliteAppStorage {
                 return Ok(AttachmentDemand::Suppressed);
             }
             let source = conn.query_row(
-                "SELECT h.source_message_id_hex,h.source_epoch,h.slot_json,a.retention_expires_at
-                 FROM attachment_history h JOIN app_events a USING(group_id_hex,message_id_hex)
-                 JOIN account_groups g USING(group_id_hex)
-                 WHERE h.group_id_hex=?1 AND h.message_id_hex=?2 AND h.attachment_index=?3
-                   AND h.visible=1 AND h.source_epoch IS NOT NULL AND g.pending_confirmation=0
-                   AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?4)",
+                concat!(
+                    "SELECT h.source_message_id_hex,h.source_epoch,h.slot_json,a.retention_expires_at
+                     FROM attachment_history h JOIN app_events a USING(group_id_hex,message_id_hex)
+                     WHERE h.group_id_hex=?1 AND h.message_id_hex=?2 AND h.attachment_index=?3
+                       AND h.visible=1 AND h.source_epoch IS NOT NULL
+                       AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?4) AND ",
+                    accepted_attachment_chat!("h.group_id_hex")
+                ),
                 params![group, message, index, now],
                 |r| Ok((
                     r.get::<_, String>(0)?,
@@ -469,7 +544,10 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         due_references(
             &conn,
-            "SELECT token FROM attachment_acquisition WHERE due<=?1 ORDER BY due,token LIMIT ?2",
+            &format!(
+                "SELECT token FROM attachment_acquisition AS q
+                 WHERE due<=?1 AND {ACCEPTED} ORDER BY due,token LIMIT ?2"
+            ),
             now,
             limit,
         )
@@ -489,6 +567,7 @@ impl SqliteAppStorage {
 
     /// Select a due source without incrementing attempts. Ineligible sources are
     /// parked just as at claim time, so stale rows cannot obstruct the due page.
+    /// One whose chat is a pending invitation stays queued: the page skips it.
     pub fn prepare_attachment_acquisition(
         &self,
         reference: &AttachmentAssetRef,
@@ -507,8 +586,8 @@ impl SqliteAppStorage {
                 AND (expires_at IS NULL OR expires_at>?2)"), params![reference.token,now], |r|
                 Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,nonnegative(r,2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional().storage()?;
             let Some((group_id_hex,message_id_hex,source_epoch,slot,sender)) = row else {
-                conn.execute("UPDATE attachment_acquisition SET state=5,due=NULL,attempt=NULL
-                    WHERE token=?1 AND due<=?2",params![reference.token,now]).storage()?;
+                conn.execute(&format!("UPDATE attachment_acquisition AS q SET state=5,due=NULL,attempt=NULL
+                    WHERE token=?1 AND due<=?2 AND {ACCEPTED}"),params![reference.token,now]).storage()?;
                 return Ok(None);
             };
             Ok(Some(AttachmentAcquisitionSource { group_id_hex,message_id_hex,sender,source_epoch,
@@ -628,10 +707,13 @@ impl SqliteAppStorage {
             if !claimable {
                 // Keep ineligible work off the due page without conflating it
                 // with terminal failure. Re-admission after policy change
-                // requeues a parked job while preserving explicit removal.
+                // requeues a parked job while preserving explicit removal. The
+                // page skips a pending invitation's jobs, so those stay queued.
                 conn.execute(
-                    "UPDATE attachment_acquisition SET state=5,due=NULL,attempt=NULL
-                     WHERE token=?1 AND due<=?2",
+                    &format!(
+                        "UPDATE attachment_acquisition AS q SET state=5,due=NULL,attempt=NULL
+                     WHERE token=?1 AND due<=?2 AND {ACCEPTED}"
+                    ),
                     params![reference.token, now],
                 )
                 .storage()?;
@@ -771,7 +853,8 @@ impl SqliteAppStorage {
         file_import::complete(self, job, reader, len, clock, byte_budget, cancelled)
     }
 
-    /// None blocks until an explicit retry; Some schedules a later attempt. Never
+    /// None blocks until an explicit retry; Some schedules a later attempt. While
+    /// the chat is a pending invitation, either waits for its acceptance. Never
     /// persist an error string, URL, secret or decrypted content as job metadata.
     pub fn fail_attachment_acquisition(
         &self,
@@ -779,9 +862,13 @@ impl SqliteAppStorage {
         retry_at: Option<u64>,
     ) -> StorageResult<bool> {
         let due = retry_at.map(u64_to_i64).transpose()?;
+        self.connection.with_transaction(|| {
         let conn = self.lock()?;
         if !matches_store(&conn, &job.reference)? {
             return Ok(false);
+        }
+        if requeue_for_pending_head(&conn, job, due.unwrap_or(0))? {
+            return Ok(true);
         }
         Ok(conn
             .execute(
@@ -796,6 +883,7 @@ impl SqliteAppStorage {
             )
             .storage()?
             == 1)
+        })
     }
     /// Explicit retry of an existing failed/parked/delayed job. Ready bytes and active
     /// attempts are not changed; this never clears explicit-removal suppression.
@@ -1081,7 +1169,8 @@ impl SqliteAppStorage {
 }
 
 /// Store, attempt, lease, source, acceptance and expiry fences shared by every
-/// publication path. `true` means this attempt no longer owns the job.
+/// publication path. `true` means this attempt no longer owns the job, which
+/// waits in the queue if a pending invitation is what refused it.
 pub(crate) fn publication_superseded(
     conn: &Connection,
     job: &AttachmentAcquisition,
@@ -1102,6 +1191,9 @@ pub(crate) fn publication_superseded(
             |r| r.get(0),
         )
         .storage()?;
+    if !valid {
+        requeue_for_pending_head(conn, job, 0)?;
+    }
     Ok(!valid)
 }
 

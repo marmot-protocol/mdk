@@ -143,17 +143,16 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT u.token,h.group_id_hex,h.message_id_hex,u.file_id
+                concat!("SELECT u.token,h.group_id_hex,h.message_id_hex,u.file_id
                  FROM outgoing_attachment_uploads u
                  JOIN attachment_history h ON h.group_id_hex=u.group_id_hex
                      AND h.source_epoch=u.source_epoch AND h.slot_json=u.slot_json
                  JOIN app_events a ON a.group_id_hex=h.group_id_hex AND a.message_id_hex=h.message_id_hex
-                 JOIN account_groups g ON g.group_id_hex=h.group_id_hex
-                 WHERE u.file_id IS NOT NULL AND h.visible=1 AND a.direction='sent'
-                 AND g.pending_confirmation=0
+                 WHERE u.file_id IS NOT NULL AND h.visible=1 AND a.direction='sent' AND ",
+                 accepted_attachment_chat!("h.group_id_hex"), "
                  AND (u.token,h.group_id_hex,h.message_id_hex)>(?1,?2,?3)
                  GROUP BY u.token,h.group_id_hex,h.message_id_hex
-                 ORDER BY u.token,h.group_id_hex,h.message_id_hex LIMIT ?4",
+                 ORDER BY u.token,h.group_id_hex,h.message_id_hex LIMIT ?4"),
             )
             .storage()?;
         let mut rows = stmt
@@ -299,21 +298,22 @@ impl AttachmentUploadPromotion {
     fn candidates(&self, now: u64) -> StorageResult<Vec<crate::AttachmentHistoryEntry>> {
         let conn = self.storage.lock()?;
         let mut stmt = conn
-            .prepare(
+            .prepare(concat!(
                 "SELECT h.message_id_hex,h.attachment_index,h.source_message_id_hex,h.source_epoch,
                     h.sender,h.timeline_at,h.received_at,h.slot_json
                 FROM attachment_history h JOIN app_events a USING(group_id_hex,message_id_hex)
-                JOIN account_groups g USING(group_id_hex)
                 JOIN outgoing_attachment_uploads u ON u.group_id_hex=h.group_id_hex
                     AND u.source_epoch=h.source_epoch AND u.slot_json=h.slot_json
                 WHERE u.token=?3 AND h.group_id_hex=?1 AND h.message_id_hex=?2 AND h.visible=1
-                AND a.direction='sent' AND g.pending_confirmation=0
+                AND a.direction='sent' AND ",
+                accepted_attachment_chat!("h.group_id_hex"),
+                "
                 AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?4)
                 AND NOT EXISTS(SELECT 1 FROM attachment_removal_suppression r
                     WHERE r.group_id_hex=h.group_id_hex AND r.message_id_hex=h.message_id_hex
                     AND r.attachment_index=h.attachment_index)
-                ORDER BY h.attachment_index",
-            )
+                ORDER BY h.attachment_index"
+            ))
             .storage()?;
         let mut rows = stmt
             .query_map(

@@ -222,15 +222,15 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn=self.lock()?;
             let now = now.saturating_add(started.elapsed().as_secs());
-            let mut stmt=conn.prepare("SELECT h.message_id_hex,h.attachment_index,h.source_message_id_hex,h.source_epoch,h.sender,h.timeline_at,h.received_at,h.slot_json,u.token,u.plaintext_digest,coalesce((SELECT uf.byte_len FROM outgoing_attachment_upload_files uf WHERE uf.token=u.token),(SELECT ub.byte_len FROM outgoing_attachment_upload_bodies ub WHERE ub.token=u.token),length(u.bytes)),u.quarantined
+            let mut stmt=conn.prepare(concat!("SELECT h.message_id_hex,h.attachment_index,h.source_message_id_hex,h.source_epoch,h.sender,h.timeline_at,h.received_at,h.slot_json,u.token,u.plaintext_digest,coalesce((SELECT uf.byte_len FROM outgoing_attachment_upload_files uf WHERE uf.token=u.token),(SELECT ub.byte_len FROM outgoing_attachment_upload_bodies ub WHERE ub.token=u.token),length(u.bytes)),u.quarantined
                 FROM attachment_history h JOIN app_events a USING(group_id_hex,message_id_hex)
-                JOIN account_groups g USING(group_id_hex)
                 JOIN outgoing_attachment_uploads u ON u.group_id_hex=h.group_id_hex AND u.source_epoch=h.source_epoch AND u.slot_json=h.slot_json
-                WHERE h.group_id_hex=?1 AND h.message_id_hex=?2 AND h.visible=1 AND a.direction='sent' AND g.pending_confirmation=0
+                WHERE h.group_id_hex=?1 AND h.message_id_hex=?2 AND h.visible=1 AND a.direction='sent' AND ",
+                accepted_attachment_chat!("h.group_id_hex"), "
                 AND u.file_id IS NULL
                 AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?3)
                 AND NOT EXISTS(SELECT 1 FROM attachment_removal_suppression r WHERE r.group_id_hex=h.group_id_hex AND r.message_id_hex=h.message_id_hex AND r.attachment_index=h.attachment_index)
-                ORDER BY h.attachment_index,u.token").storage()?;
+                ORDER BY h.attachment_index,u.token")).storage()?;
             let rows=stmt.query_map(params![group,message,u64_to_i64(now)?],|r|Ok((crate::AttachmentHistoryEntry { reaction_artwork: false, emoji_tags: Vec::new(),
                 message_id_hex:r.get(0)?,attachment_index:r.get::<_,u32>(1)? as usize,source_message_id_hex:r.get(2)?,source_epoch:Some(nonnegative(r,3)?),sender:r.get(4)?,timeline_at:nonnegative(r,5)?,received_at:nonnegative(r,6)?,slot:serde_json::from_str(&r.get::<_,String>(7)?).map_err(|_|rusqlite::Error::InvalidQuery)?,
             },r.get::<_,Vec<u8>>(8)?,r.get::<_,Vec<u8>>(9)?,nonnegative(r,10)?,r.get::<_,bool>(11)?))).storage()?.collect::<Result<Vec<_>,_>>().storage()?;

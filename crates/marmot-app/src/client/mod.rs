@@ -9170,6 +9170,17 @@ impl AppClient {
         Ok(updated)
     }
 
+    /// Whether the chat holding `group_id_hex` is a pending invitation in the
+    /// worker's own state, which can be ahead of its saved row.
+    pub(crate) fn has_unanswered_invitation(&self, group_id_hex: &str) -> Result<bool, AppError> {
+        let head = self.resolve_group_id(&GroupId::new(hex::decode(group_id_hex)?))?;
+        Ok(self
+            .state
+            .groups
+            .get(&head)
+            .is_some_and(|group| group.pending_confirmation))
+    }
+
     fn encrypted_media_policy_for_group(
         &self,
         group_id: &GroupId,

@@ -5386,6 +5386,19 @@ impl MarmotApp {
         Ok(())
     }
 
+    /// See [`storage_sqlite::SqliteAppStorage::restore_canonical_self_membership`].
+    pub(crate) fn restore_canonical_self_membership(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        announce: bool,
+    ) -> Result<(), AppError> {
+        let (account, storage) = self.account_and_storage(account_ref)?;
+        storage.restore_canonical_self_membership(group_id_hex, announce)?;
+        self.invalidate_chat_list_projection(&account.label);
+        Ok(())
+    }
+
     /// Storage-owned `account_groups.self_membership` for roster and chat-list
     /// reads. In-memory `AppClient.state.groups` may lag after a local leave or
     /// observed self-eviction because those paths write storage directly.

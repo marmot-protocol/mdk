@@ -11,7 +11,7 @@ use media_store::{
 };
 
 use super::*;
-use crate::app::media_catalog::{attach_slot, catalog_error, commit_existing_in, commit_ready_in};
+use crate::app::media_catalog::{attach_slot, commit_existing_in, commit_ready_in};
 
 /// One claimed acquisition's publication into the media store.
 pub struct AttachmentPublication<'a> {
@@ -68,8 +68,8 @@ impl AttachmentPublication<'_> {
 
 impl PublishTarget for AttachmentPublication<'_> {
     fn superseded(&self) -> CatalogResult<bool> {
-        let conn = self.storage.lock().map_err(catalog_error)?;
-        self.superseded_in(&conn).map_err(catalog_error)
+        self.storage
+            .publication_transaction(|conn| self.superseded_in(conn))
     }
 
     fn commit_existing(

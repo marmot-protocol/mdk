@@ -2646,6 +2646,16 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         "the matching projected copy enters durable Leave despite zero acknowledgements"
     );
     assert!(devices.phone.state_group_record(&chat).is_some());
+    let declined = devices
+        .phone_app
+        .group("alice", &chat_hex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (declined.self_membership, declined.pending_confirmation),
+        (SelfMembership::Left, false),
+        "a decline whose departure is not published yet is no accepted chat"
+    );
     devices.relay.allow_publishes();
 
     // Bound this additional checkpoint phase using the owner's existing

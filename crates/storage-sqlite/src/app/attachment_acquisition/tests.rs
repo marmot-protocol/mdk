@@ -454,7 +454,6 @@ fn attachment_invite_visibility_and_source_changes_gate_admission_and_completion
     assert_no_claim(&app, &r, 100, 200);
     assert!(app.due_attachment_acquisitions(101, 64).unwrap().is_empty());
     sql(&store, "UPDATE account_groups SET pending_confirmation=0");
-    assert!(app.retry_attachment_acquisition(&r, 11).unwrap());
     publish(&app, &r);
     sql(
         &store,
@@ -970,6 +969,55 @@ fn chunk_publication_failing_mid_body_commits_nothing() {
     );
 }
 
+/// An ended membership announces nothing for automatic download, but keeps the
+/// history's requested and queued downloads.
+#[test]
+fn an_ended_membership_announces_nothing_and_keeps_requests() {
+    for membership in ["left", "removed", "device_removed"] {
+        let (store, app) = memory();
+        seed(&store, "one");
+        assert_eq!(app.attachment_worker_demands(32).unwrap().len(), 1);
+        sql(
+            &store,
+            &format!("UPDATE account_groups SET self_membership='{membership}'"),
+        );
+        assert!(app.attachment_worker_demands(32).unwrap().is_empty());
+        seed(&store, "two");
+        assert!(app.attachment_worker_demands(32).unwrap().is_empty());
+        let not_queued = |message| {
+            let (status, queued) = automatic_request(&app, message, true);
+            assert!(!queued, "{membership}");
+            assert_eq!(
+                status.unwrap().state,
+                AttachmentTransferState::NotRequested,
+                "{membership}"
+            );
+        };
+        not_queued("two");
+        // The newest group's membership decides for an earlier group's files.
+        sql(
+            &store,
+            &format!(
+                "INSERT INTO account_groups(group_id_hex,endpoint,updated_at,self_membership)
+                    VALUES('ff','',0,'{membership}');
+                 UPDATE account_groups SET self_membership='member' WHERE group_id_hex<>'ff';
+                 INSERT INTO app_group_reinit_continuity
+                    SELECT group_id_hex,'ff',4,33,20 FROM account_groups WHERE group_id_hex<>'ff'"
+            ),
+        );
+        not_queued("two");
+        let reference = request(&app, "one");
+        assert_eq!(
+            app.attachment_transfer_candidates(11, 64, true).unwrap(),
+            vec![reference.clone()],
+            "{membership}"
+        );
+        publish(&app, &reference);
+        sql(&store, "UPDATE account_groups SET self_membership='member'");
+        assert!(automatic_request(&app, "two", true).1, "{membership}");
+    }
+}
+
 #[test]
 fn attachment_policy_park_resumes_on_readmission_but_terminal_failure_does_not() {
     let dir = tempfile::tempdir().unwrap();
@@ -978,7 +1026,7 @@ fn attachment_policy_park_resumes_on_readmission_but_terminal_failure_does_not()
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "one");
     let reference = request(&store.app_storage(), "one");
-    sql(&store, "UPDATE account_groups SET pending_confirmation=1");
+    sql(&store, "UPDATE attachment_history SET visible=0");
     assert_no_claim(&store.app_storage(), &reference, 11, 20);
     assert!(
         store
@@ -1001,7 +1049,7 @@ fn attachment_policy_park_resumes_on_readmission_but_terminal_failure_does_not()
     store.close().unwrap();
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
-    sql(&store, "UPDATE account_groups SET pending_confirmation=0");
+    sql(&store, "UPDATE attachment_history SET visible=1");
     assert_eq!(request(&app, "one"), reference);
     assert_eq!(
         app.due_attachment_acquisitions(11, 64).unwrap(),
@@ -3286,13 +3334,17 @@ fn a_stale_attempt_cannot_mark_the_body_completed() {
     assert_eq!(body_completed(), 1);
 }
 
-/// A due job whose source became hidden or unaccepted is parked when the
-/// worker prepares it, so it cannot hold the head of the due page.
+/// A due job whose source became hidden is parked when the worker prepares it,
+/// and one whose chat became a pending invitation stays queued for its
+/// acceptance. Neither can hold the head of the due page.
 #[test]
 fn preparation_parks_due_jobs_whose_source_became_ineligible() {
-    for mutation in [
-        "UPDATE attachment_history SET visible=0",
-        "UPDATE account_groups SET pending_confirmation=1",
+    for (mutation, expected) in [
+        ("UPDATE attachment_history SET visible=0", (5, None)),
+        (
+            "UPDATE account_groups SET pending_confirmation=1",
+            (0, Some(11)),
+        ),
     ] {
         let (store, app, asset) = requested("one");
         assert!(
@@ -3307,7 +3359,7 @@ fn preparation_parks_due_jobs_whose_source_became_ineligible() {
                 .is_none(),
             "{mutation}"
         );
-        let parked: (i64, Option<i64>) = store
+        let row: (i64, Option<i64>) = store
             .lock()
             .unwrap()
             .query_row(
@@ -3316,7 +3368,7 @@ fn preparation_parks_due_jobs_whose_source_became_ineligible() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(parked, (5, None), "{mutation}");
+        assert_eq!(row, expected, "{mutation}");
         assert!(candidates(&app, 12, true).is_empty(), "{mutation}");
     }
 }

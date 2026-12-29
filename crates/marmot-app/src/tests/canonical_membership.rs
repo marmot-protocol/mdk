@@ -931,6 +931,128 @@ async fn native_restoration_restores_projection_unread_without_invitation() {
     assert_eq!(unread(), 1);
 }
 
+/// Record a received message with one attachment.
+fn receive_attachment(app: &MarmotApp, label: &str, group_hex: &str, message_id: &str) {
+    app.record_account_app_event(
+        label,
+        &AppMessageProjection {
+            authority: None,
+            message_id_hex: message_id.into(),
+            source_message_id_hex: Some(format!("source-{message_id}")),
+            direction: "received".into(),
+            group_id_hex: group_hex.into(),
+            sender: nostr::prelude::Keys::generate().public_key().to_hex(),
+            plaintext: String::new(),
+            kind: MARMOT_APP_EVENT_KIND_CHAT,
+            tags: vec![vec!["imeta".into(), "m image/png".into()]],
+            source_epoch: Some(1),
+            retention: None,
+            recorded_at: Some(11),
+            origin_commit_id: None,
+            moderation_grant: false,
+        },
+    )
+    .unwrap();
+}
+
+/// The messages whose attachments wait for automatic download.
+fn announced_attachments(app: &MarmotApp, label: &str) -> Vec<String> {
+    let storage = app.account_storage(label).unwrap().app_storage();
+    let mut messages: Vec<_> = storage
+        .attachment_worker_demands(32)
+        .unwrap()
+        .into_iter()
+        .map(|demand| demand.entry.message_id_hex)
+        .collect();
+    messages.sort();
+    messages
+}
+
+/// A withdrawn removal offers the attachments missed meanwhile, live and when
+/// the reopen repairs it. If a crash left a new Welcome unsaved, the row still
+/// reads as accepted, and the reopen must not download for that inviter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_removal_announces_attachments_unless_a_welcome_is_unsaved() {
+    use cgka_traits::storage::MessageStorage as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = app_at(&dir, Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("restored attachments", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    receive_attachment(&app, "alice", &group_hex, "before");
+    let observe = |event| marmot_session::AccountDeviceEffects {
+        events: vec![event],
+        ..Default::default()
+    };
+    client
+        .observe_drained_session_events(&observe(GroupEvent::LocalGroupCopyTerminated {
+            group_id: group.clone(),
+            voluntary: false,
+        }))
+        .await
+        .unwrap();
+    receive_attachment(&app, "alice", &group_hex, "during");
+    assert!(announced_attachments(&app, "alice").is_empty());
+    client
+        .observe_drained_session_events(&observe(GroupEvent::LocalGroupCopyRestored {
+            group_id: group.clone(),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(announced_attachments(&app, "alice"), ["before", "during"]);
+    drop(client);
+
+    let storage = app.account_storage("alice").unwrap();
+    // A copy from before invitations were recorded behaves the same.
+    storage.put_invitation_admission(&group, None).unwrap();
+    let welcome = MessageId::new(vec![0x5b; 32]);
+    storage
+        .put_message(&cgka_traits::message::MessageRecord {
+            id: welcome.clone(),
+            group_id: group.clone(),
+            epoch: cgka_traits::EpochId(1),
+            state: cgka_traits::message::MessageState::Processed,
+            payload: Vec::new(),
+            deferred_peel: None,
+        })
+        .unwrap();
+    storage
+        .put_pending_application_event(&GroupEvent::GroupJoined {
+            group_id: group.clone(),
+            via_welcome: welcome.clone(),
+            welcomer: Some(MemberId::new(vec![0x5c; 32])),
+            explicitly_confirmed: false,
+            forwarded: Default::default(),
+        })
+        .unwrap();
+    for expected in [vec![], vec!["before", "during"]] {
+        app.set_group_self_membership("alice", &group_hex, SelfMembership::Removed)
+            .unwrap();
+        let client = app.client("alice").await.unwrap();
+        assert_eq!(
+            app.group("alice", &group_hex)
+                .unwrap()
+                .unwrap()
+                .self_membership,
+            SelfMembership::Member
+        );
+        assert_eq!(announced_attachments(&app, "alice"), expected);
+        drop(client);
+        storage
+            .delete_pending_application_events(std::slice::from_ref(&welcome))
+            .unwrap();
+    }
+}
+
 /// Explicit projection-seam regression: a termination consumed after the engine
 /// already restored its tree must still withdraw purged sends. This is not a
 /// scheduler-driven rollback test; the engine retained-history test owns that proof.

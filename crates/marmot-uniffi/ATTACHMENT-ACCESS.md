@@ -418,6 +418,7 @@ cancellation, retry deadlines, progress, budgets and their opaque reference.
 | State | Automatic request behavior |
 | --- | --- |
 | Not previously requested and allowed | Queues one job; `newly_queued=true`. |
+| Not previously requested, in a chat the account declined, left or was removed from | Queues nothing and stays `NotRequested`, or reads `PolicyBlocked` if the fetch policy refuses it too; `newly_queued=false`. An explicit request still works. |
 | PolicyBlocked / Paused | Blocked by automatic fetch policy (`policy_block_reason`: `NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, or `Disabled`). Explicit tap (`requestExplicitAttachment`) overrides automatic category, network, sender-audience, host-policy, and automatic size-cap (`SizeLimit`) blocks below the 900 MiB hard ceiling without resetting retry budgets. An automatic-history size-cap (`SizeLimit`) or untrusted-host (`UntrustedHost`) block whose acquisition (4) or network (64) attempts are exhausted projects `RetryExhausted` (not `PolicyBlocked`) and is not promoted; use explicit Retry for it. |
 | Queued / downloading / RetryScheduled | Returns existing work without restarting it. |
 | Ready | Uses retained verified local bytes. |

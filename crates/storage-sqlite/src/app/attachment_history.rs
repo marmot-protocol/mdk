@@ -1,5 +1,6 @@
 //! Derived attachment discovery. Protocol validation and acquisition policy live
 //! above storage; a slot is not a promise that an attachment can be downloaded.
+use crate::app::attachment_acquisition::accepted_attachment_chat;
 use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::{SqliteAppStorage, SqliteResultExt};
 use cgka_traits::storage::StorageError;
@@ -211,21 +212,21 @@ impl SqliteAppStorage {
         self.connection.with_deferred_read_only(|conn| {
             let group =
                 crate::app::reinit_lineage::message_hop_or_group_hex_tx(conn, group, reaction)?;
-            let mut stmt = conn.prepare_cached("SELECT 1 AS reaction_artwork,h.message_id_hex,h.attachment_index,h.source_message_id_hex,
+            let mut stmt = conn.prepare_cached(concat!("SELECT 1 AS reaction_artwork,h.message_id_hex,h.attachment_index,h.source_message_id_hex,
                 h.source_epoch,h.sender,h.timeline_at,h.received_at,h.slot_json,
                 (SELECT json_group_array(json(e.value) ORDER BY CAST(e.key AS INTEGER)) FROM json_each(a.tags_json) e
                  WHERE CASE WHEN e.type='array' THEN json_extract(e.value,'$[0]')='emoji'
                    AND ':'||json_extract(e.value,'$[1]')||':'=a.plaintext ELSE 0 END) AS emoji_tags_json
                 FROM app_events a CROSS JOIN attachment_history h
                   ON h.group_id_hex=a.group_id_hex AND h.message_id_hex=a.message_id_hex
-                JOIN account_groups g ON g.group_id_hex=a.group_id_hex
                 WHERE a.group_id_hex=?1 AND a.message_id_hex=?2 AND a.kind=7 AND a.invalidated=0
-                  AND h.visible=1 AND g.pending_confirmation=0
+                  AND h.visible=1 AND ",
+                accepted_attachment_chat!("h.group_id_hex"), "
                   AND length(CAST(a.tags_json AS BLOB))<=16384 AND json_valid(a.tags_json)
                   AND length(CAST(a.plaintext AS BLOB))<=64
                   AND h.attachment_index<100 AND length(CAST(h.slot_json AS BLOB))<=16384
                   AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?3)
-                ORDER BY h.attachment_index LIMIT 100").storage()?;
+                ORDER BY h.attachment_index LIMIT 100")).storage()?;
             stmt.query_map(rusqlite::params![group.as_str(),reaction,crate::u64_to_i64(now)?],entry_from_row)
                 .storage()?.collect::<Result<Vec<_>,_>>().storage()
         })

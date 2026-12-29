@@ -71,6 +71,25 @@ fn keep_media_in(conn: &Connection) -> StorageResult<AttachmentKeepMedia> {
     AttachmentKeepMedia::from_days(days)
 }
 
+/// Whether automatic demand may use this slot: its chat announces the file for
+/// automatic download (migration 0270), or an acquisition exists already.
+fn automatic_demand_allowed(
+    conn: &Connection,
+    group: &str,
+    message: &str,
+    index: u32,
+) -> StorageResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachment_acquisition
+                WHERE group_id_hex=?1 AND message_id_hex=?2 AND attachment_index=?3)
+             OR EXISTS(SELECT 1 FROM attachment_worker_eligible
+                WHERE group_id_hex=?1 AND message_id_hex=?2 AND attachment_index=?3)",
+        params![canonical_group_id_hex(group).as_ref(), message, index],
+        |r| r.get(0),
+    )
+    .storage()
+}
+
 /// When automatic demand meets a slot that has no acquisition yet and whose
 /// message was received before the window, records it as cleaned by the
 /// setting instead of fetching a body the next sweep would delete. True when
@@ -127,7 +146,9 @@ impl SqliteAppStorage {
     /// [`Self::request_attachment_acquisition`] for automatic demand: a slot
     /// with no acquisition yet whose message is already past the "Keep media"
     /// window is recorded as cleaned by the setting and reported as
-    /// suppressed instead. Explicit requests never go through this gate.
+    /// suppressed instead. A new slot its chat does not announce for
+    /// automatic download, as after leaving it, is reported as suppressed too,
+    /// but nothing is recorded, so a later request can queue it again. Explicit requests never go through these gates.
     pub fn request_automatic_acquisition(
         &self,
         group: &str,
@@ -138,7 +159,13 @@ impl SqliteAppStorage {
         let index = u32::try_from(selected.attachment_index)
             .map_err(|_| invalid("invalid attachment index"))?;
         self.connection.with_transaction(|| {
-            if suppress_past_window(&*self.lock()?, group, &selected.message_id_hex, index, now)? {
+            let message = &selected.message_id_hex;
+            let suppressed = {
+                let conn = self.lock()?;
+                !automatic_demand_allowed(&conn, group, message, index)?
+                    || suppress_past_window(&conn, group, message, index, now)?
+            };
+            if suppressed {
                 return Ok(AttachmentDemand::Suppressed);
             }
             self.request_attachment_acquisition(group, selected, plaintext_digest, now)

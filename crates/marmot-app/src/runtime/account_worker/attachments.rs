@@ -971,6 +971,12 @@ fn admit_demands_with_policy(
     let demands = storage.attachment_worker_demands(DEMAND_BATCH)?;
     let more = demands.len() == DEMAND_BATCH;
     for demand in demands {
+        // A new invitation to a departed chat is pending in memory before its
+        // row is, if that save fails. Accepting it announces the file again.
+        if client.has_unanswered_invitation(&demand.group_id_hex)? {
+            storage.acknowledge_attachment_worker_demand(&demand)?;
+            continue;
+        }
         if storage.attachment_source_has_upload(
             &demand.group_id_hex,
             &demand.entry.message_id_hex,
