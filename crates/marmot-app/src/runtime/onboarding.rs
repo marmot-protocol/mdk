@@ -2749,19 +2749,22 @@ impl AccountSetup<'_> {
             }
         }
         c.records[step.index()] = event.clone();
-        // Cache even imperfect signed data for settings visibility;
-        // routing still filters it through the relay safety chokepoint.
+        // The directory keeps these endpoints as bootstrap relays for later
+        // publications. Never promote implicit indexers to that role, even
+        // before the account is restricted.
         if let Some(event) = event {
+            let bootstrap = if self
+                .app()
+                .account_allows_public_indexers(&c.snapshot.account_id_hex)
+            {
+                self.app().selected_onboarding_relays(c)
+            } else {
+                self.restricted_discovery_relays(c)
+            };
             self.app()
                 .directory()
                 .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                    endpoints: c
-                        .options
-                        .discovery_relays
-                        .iter()
-                        .cloned()
-                        .map(TransportEndpoint)
-                        .collect(),
+                    endpoints: bootstrap.into_iter().map(TransportEndpoint).collect(),
                     event,
                 })?;
         }
@@ -3875,11 +3878,15 @@ impl AccountSetup<'_> {
                 self.app().discovery_indexer_relays(),
             );
         }
+        (self.restricted_discovery_relays(c), Vec::new())
+    }
+
+    fn restricted_discovery_relays(&self, c: &OnboardingCheckpoint) -> Vec<String> {
         let mut selected = self.app().selected_onboarding_relays(c);
         if selected.is_empty() {
             selected.clone_from(&c.options.default_relays);
         }
-        (selected, Vec::new())
+        selected
     }
     async fn onboarding_sources(
         &self,

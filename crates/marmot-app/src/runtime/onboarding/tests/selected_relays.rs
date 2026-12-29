@@ -175,6 +175,7 @@ async fn restricted_resume_filters_saved_indexers_from_lookups_and_repairs() {
             .discovery_relays
             .extend(public_indexers().into_iter().map(|e| e.0));
         saved.discovery_relays.last_mut().unwrap().push('/');
+        let original_discovery = saved.discovery_relays.clone();
         setup.begin_with_keys(&keys, saved).await.unwrap();
         if matches!(when, Restrict::AfterSignOut) {
             let now = unix_now_seconds();
@@ -226,6 +227,24 @@ async fn restricted_resume_filters_saved_indexers_from_lookups_and_repairs() {
         assert!(network.contacted().contains(expected));
         assert!(network.contacted().contains("wss://declared.example"));
         assert!(network.contacted_indexers().is_empty());
+        assert_eq!(
+            setup.persisted_checkpoint(&id).options.discovery_relays,
+            original_discovery
+        );
+        // Later account repairs include every cached bootstrap relay.
+        let lists = reopened
+            .accounts()
+            .app
+            .directory()
+            .account_relay_list_status_for_account_id(&id)
+            .unwrap();
+        assert!(lists.bootstrap_relays.iter().any(|relay| relay == expected));
+        assert!(public_indexers().iter().all(|indexer| {
+            lists
+                .bootstrap_relays
+                .iter()
+                .all(|r| canonical_relay(r) != indexer.0)
+        }));
         let proposal = setup
             .propose_onboarding_relays(&id, OnboardingStep::InboxRelays, None)
             .await
@@ -621,6 +640,49 @@ async fn restricting_an_account_before_the_first_send_prevents_automatic_creatio
     assert!(network.attempts.lock().is_empty());
     assert!(setup.persisted_checkpoint(&id).auto_inbox.is_none());
     runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricted_resume_retries_the_same_inbox_event_only_on_permitted_targets() {
+    let (dir, first, network, keys, id) = fresh_identity();
+    *network.events.lock() = auto_inbox_base_events(&keys, unix_now_seconds());
+    network.zero_acks.store(true, Ordering::SeqCst);
+    let mut saved = auto_inbox_options();
+    saved
+        .discovery_relays
+        .extend(public_indexers().into_iter().map(|e| e.0));
+    let setup = first.account_setup();
+    setup.begin_with_keys(&keys, saved).await.unwrap();
+    setup.run_onboarding(&id).await.unwrap();
+    assert_eq!(network.indexer_publications(), [10050]);
+    let original = network.attempts.lock()[0].clone();
+    first
+        .accounts()
+        .app
+        .set_account_selected_relays_only(&id, true)
+        .unwrap();
+    first.shutdown_and_close().await.unwrap();
+
+    let network = Arc::new(Network::default());
+    let reopened = runtime(dir.path(), network.clone());
+    let preview = reopened
+        .accounts()
+        .app
+        .account_setup_destinations(Some(&id), vec![], vec![], false)
+        .unwrap();
+    assert!(preview.iter().all(|d| !d.public_indexer));
+    reopened.account_setup().run_onboarding(&id).await.unwrap();
+    assert_eq!(network.attempts.lock().as_slice(), [original]);
+    assert!(network.contacted_indexers().is_empty());
+    let published = network.published_endpoints.lock()[0].clone();
+    for relay in [
+        "wss://index.example",
+        "wss://declared.example",
+        "wss://default.example",
+    ] {
+        assert!(published.iter().any(|target| target == relay));
+    }
+    reopened.shutdown_and_close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
