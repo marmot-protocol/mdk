@@ -12,7 +12,7 @@ use cgka_traits::app_event::{
 };
 use cgka_traits::{GroupId, storage::StorageError};
 use serde::{Deserialize, Serialize};
-use storage_sqlite::AppEventReplayCursor;
+use storage_sqlite::StoredAppMessageQuery;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::task::AbortOnDropHandle;
@@ -28,6 +28,7 @@ use super::{
     RuntimeProjectionUpdate, blocking_app_task, runtime_shutdown_requested,
     wait_for_runtime_shutdown,
 };
+use crate::conversions::app_message_record_from_stored;
 use crate::ids::normalize_group_id_hex_app;
 use crate::notifications;
 use crate::{
@@ -1654,14 +1655,6 @@ impl MarmotAppRuntime {
         let mut events = self.events.subscribe();
         let open_permit = self.subscription_open_permit(&account_id_hex, &account_label)?;
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
-        // Lag recovery must NOT inherit the caller's initial-replay `limit`.
-        // That limit caps the *initial* snapshot to the latest N rows; reusing
-        // it here would reload only the latest N stored rows on lag, so a slow
-        // subscriber with e.g. `limit: Some(1)` could still permanently lose
-        // any messages between the last delivered id and that latest row. The
-        // live path delivers every post-subscription message, so recovery must
-        // reload the full group history (keeping the group filter) and rely on
-        // `seen_message_ids` to dedupe what was already delivered. See #180.
         let mut recovery_query = messages_recovery_query(&query);
         let mut snapshot_query = query;
         // Opening the store may derive its key and migrate it: never on an
@@ -1671,7 +1664,7 @@ impl MarmotAppRuntime {
         let app_for_init = app.clone();
         let account_label_for_init = account_label.clone();
         let mut last_lineage_gen = lineage_generation(&app);
-        let (subscription_policy_storage, snapshot, resolved_group_hex) =
+        let (subscription_policy_storage, opened_at, snapshot, resolved_group_hex) =
             blocking_app_task(move || {
                 let _permit = open_permit;
                 let storage = app_for_init.account_storage(&account_label_for_init)?;
@@ -1683,9 +1676,15 @@ impl MarmotAppRuntime {
                 } else {
                     None
                 };
+                // What is stored after this position is new to the caller. `events`
+                // is attached already, so the feed announces it or, after a lag,
+                // the recovery finds it. What is stored before is history: the
+                // snapshot, read next, holds as much of it as was asked for.
+                let opened_at =
+                    app_for_init.latest_message_insert_order(&account_label_for_init, None)?;
                 let snapshot =
                     app_for_init.messages_with_query(&account_label_for_init, snapshot_query)?;
-                Ok((storage, snapshot, resolved_hex))
+                Ok((storage, opened_at, snapshot, resolved_hex))
             })
             .await?;
         recovery_query.group_id_hex = resolved_group_hex;
@@ -1695,30 +1694,6 @@ impl MarmotAppRuntime {
                 .map(|message| message.message_id_hex.clone()),
             MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT,
         );
-        // Pre-subscription watermark for lag recovery. `seen_message_ids` is a
-        // BOUNDED LRU seeded only from the (possibly `limit`-capped) snapshot,
-        // so it cannot, on its own, distinguish "older pre-subscription history
-        // the caller never asked for" from "a genuinely new post-subscription
-        // message". Without a watermark, the first broadcast lag re-reads the
-        // full group history (recovery drops `limit`, see #180) and re-emits
-        // every older row that isn't in the limited seen-set — so a mobile
-        // caller using `limit: Some(25)` to avoid full-history replay gets the
-        // entire back-history dumped as "live" updates on first lag.
-        //
-        // The store returns rows ascending by `(recorded_at, message_id_hex)`,
-        // and a limited snapshot is the latest N of that order, so the snapshot's
-        // last row is the newest message that existed at subscription time. Any
-        // recovery row at or below this key is pre-existing history and must be
-        // suppressed; only strictly-newer rows are genuinely missed live
-        // messages worth re-emitting (still deduped via `seen_message_ids`).
-        // `None` (empty snapshot) means no pre-existing history, so recovery
-        // emits everything as before.
-        let recovery_watermark: Option<AppEventReplayCursor> =
-            snapshot.last().map(|message| AppEventReplayCursor {
-                recorded_at: message.recorded_at,
-                message_id_hex: message.message_id_hex.clone(),
-                insert_order: message.insert_order,
-            });
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
@@ -1731,10 +1706,9 @@ impl MarmotAppRuntime {
                 let event = match event {
                     Ok(event) => event,
                     // On lag the receiver permanently lost any messages that
-                    // overflowed the broadcast ring buffer. Re-read the message
-                    // snapshot and re-emit anything we have not delivered yet,
-                    // matching `subscribe_timeline_messages` / `subscribe_chat_list`,
-                    // so a slow consumer cannot silently drop messages.
+                    // overflowed the broadcast ring buffer. Read what came since
+                    // the subscription opened and emit what it has not delivered
+                    // yet, so a slow consumer cannot silently drop messages.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let app_for_lookup = app.clone();
                         let account_label_for_lookup = account_label.clone();
@@ -1757,6 +1731,7 @@ impl MarmotAppRuntime {
                                 &account_id_for_lookup,
                                 &account_label_for_lookup,
                                 query_for_lookup,
+                                opened_at,
                             )?;
                             Ok((resolved, updates))
                         })
@@ -1767,24 +1742,8 @@ impl MarmotAppRuntime {
                         };
                         last_lineage_gen = current_gen;
                         recovery_query.group_id_hex = resolved_head;
-                        for (row_cursor, update) in updates {
-                            let message = update.message();
-                            // Suppress pre-existing history at or below the
-                            // subscription watermark. Recovery reloads the full
-                            // group history (no `limit`), so without this a
-                            // limited subscriber would receive every older row
-                            // as a bogus "live" update on the first lag. Only
-                            // messages strictly newer than the watermark are
-                            // genuinely-missed live messages. The watermark and
-                            // `row_cursor` are the SAME `AppEventReplayCursor` the
-                            // recovery query ordered by, so the cut is exact.
-                            if recovery_row_is_pre_subscription(
-                                recovery_watermark.as_ref(),
-                                &row_cursor,
-                            ) {
-                                continue;
-                            }
-                            let message_id = message.message_id_hex.clone();
+                        for update in updates {
+                            let message_id = update.message().message_id_hex.clone();
                             if !seen_message_ids.should_emit(message_id) {
                                 continue;
                             }
@@ -2967,12 +2926,9 @@ pub(crate) fn message_kind_filter_allows(kinds: Option<&[u64]>, kind: u64) -> bo
 }
 
 /// Build the lag-recovery query for `subscribe_messages` from the caller's
-/// initial-replay `query`. Recovery keeps the group filter but drops `limit`:
-/// the caller's `limit` is an *initial replay* cap on the latest N rows, while
-/// recovery must reload the full group history so the existing
-/// `seen_message_ids` set can re-emit every message missed during broadcast
-/// lag — not just the latest N. Reusing the limit here would reintroduce #180
-/// for any limited subscriber. See `subscribe_messages`.
+/// initial-replay `query`. Recovery keeps the filters but drops `limit`: that
+/// is an *initial replay* cap on the latest N rows, while recovery must find
+/// every message missed during broadcast lag, not just the latest N (#180).
 pub(crate) fn messages_recovery_query(query: &AppMessageQuery) -> AppMessageQuery {
     AppMessageQuery {
         group_id_hex: query.group_id_hex.clone(),
@@ -2981,45 +2937,32 @@ pub(crate) fn messages_recovery_query(query: &AppMessageQuery) -> AppMessageQuer
     }
 }
 
-/// True when a lag-recovery row is at or below the subscription's pre-existing
-/// watermark — i.e. it existed at subscription time and must NOT be re-emitted
-/// as a live update.
+/// Read the messages that came since a subscription opened at the insertion
+/// position `opened_at`, and rebuild the runtime updates that its subscriber
+/// would have received. The caller filters these through its
+/// `seen_message_ids` set so only genuinely-missed messages are re-emitted.
 ///
-/// `watermark` is the [`AppEventReplayCursor`] of the newest message that
-/// existed when the subscription was created (the last row of the ascending
-/// snapshot; `None` for an empty snapshot). Because lag recovery drops the
-/// caller's initial-replay `limit` and reloads the full group history (see
-/// #180), a limited subscriber would otherwise receive every older row as a
-/// bogus live update on the first lag. Both the watermark and the compared row
-/// are the SAME `AppEventReplayCursor` the store orders by (#630, #736 boundary
-/// contract 2), so the suppression boundary can never disagree with the recovery
-/// query order — even for an unscoped (all-groups) subscription, where the
-/// `insert_order` tiebreak distinguishes two groups' rows that share
-/// `(recorded_at, message_id_hex)`. A row at or below the watermark is
-/// pre-existing history (suppress); strictly-greater rows are genuinely-new
-/// (emit). An empty watermark means there was no pre-existing history, so
-/// nothing is suppressed.
-pub(crate) fn recovery_row_is_pre_subscription(
-    watermark: Option<&AppEventReplayCursor>,
-    row: &AppEventReplayCursor,
-) -> bool {
-    match watermark {
-        Some(watermark) => row <= watermark,
-        None => false,
-    }
-}
-
-/// Re-read the message projection on broadcast lag and rebuild the runtime
-/// message updates a subscriber would have received. The caller filters these
-/// through its `seen_message_ids` set so only genuinely-missed messages are
-/// re-emitted.
+/// The position decides what is new, not the sender's time: a message can
+/// arrive long after it was written. Imported history is stored late as well,
+/// but is not new, so it is left out.
 fn messages_recovery_updates(
     app: &MarmotApp,
     account_id_hex: &str,
     account_label: &str,
     query: AppMessageQuery,
-) -> Result<Vec<(AppEventReplayCursor, RuntimeMessageUpdate)>, AppError> {
-    let records = app.messages_with_query(account_label, query)?;
+    opened_at: i64,
+) -> Result<Vec<RuntimeMessageUpdate>, AppError> {
+    let query = StoredAppMessageQuery {
+        group_id_hex: query.group_id_hex,
+        kinds: query.kinds,
+        limit: query.limit,
+    };
+    let records = app
+        .app_storage_by_label(account_label)?
+        .live_app_messages_after_insert_order(query, opened_at)?
+        .into_iter()
+        .map(app_message_record_from_stored)
+        .collect::<Vec<_>>();
     let senders = records
         .iter()
         .map(|record| record.sender.clone())
@@ -3031,23 +2974,12 @@ fn messages_recovery_updates(
     let updates = records
         .into_iter()
         .filter_map(|record| {
-            // Capture the replay cursor (incl. the LOCAL `insert_order`) before
-            // the record is consumed into a `RuntimeMessageUpdate`, so the
-            // watermark suppression compares the exact order the recovery query
-            // produced (#630). `insert_order` is deliberately not carried on the
-            // FFI-facing `ReceivedMessage`.
-            let cursor = AppEventReplayCursor {
-                recorded_at: record.recorded_at,
-                message_id_hex: record.message_id_hex.clone(),
-                insert_order: record.insert_order,
-            };
             received_message_update_from_record(
                 account_id_hex,
                 account_label,
                 record,
                 &display_names,
             )
-            .map(|update| (cursor, update))
         })
         .collect();
     Ok(updates)
