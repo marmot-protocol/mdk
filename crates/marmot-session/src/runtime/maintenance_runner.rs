@@ -117,13 +117,34 @@ pub(super) fn obligation_open(obligation: &MaintenanceObligation) -> bool {
     )
 }
 
-pub(super) fn has_open_obligation(
-    obligations: &[MaintenanceObligation],
-    group_id: &GroupId,
-) -> bool {
-    obligations
-        .iter()
-        .any(|o| &o.group_id == group_id && obligation_open(o))
+/// Groups that currently have at least one open [`MaintenanceObligation`],
+/// indexed once per account pass so per-group checks stay `O(1)` instead of
+/// rescanning every terminal and open obligation row (mdk#5207).
+#[derive(Clone, Debug, Default)]
+pub(super) struct OpenObligationGroups {
+    groups: std::collections::HashSet<GroupId>,
+}
+
+impl OpenObligationGroups {
+    pub(super) fn from_obligations(obligations: &[MaintenanceObligation]) -> Self {
+        let mut groups = std::collections::HashSet::new();
+        for obligation in obligations {
+            if obligation_open(obligation) {
+                groups.insert(obligation.group_id.clone());
+            }
+        }
+        Self { groups }
+    }
+
+    pub(super) fn contains(&self, group_id: &GroupId) -> bool {
+        self.groups.contains(group_id)
+    }
+
+    pub(super) fn record(&mut self, obligation: &MaintenanceObligation) {
+        if obligation_open(obligation) {
+            self.groups.insert(obligation.group_id.clone());
+        }
+    }
 }
 
 fn obligation_owns_in_flight_self_update(
@@ -792,6 +813,11 @@ where
         } else {
             self.session.live_group_ids()?
         };
+        let mut open_obligations = if live_groups.is_empty() {
+            OpenObligationGroups::default()
+        } else {
+            OpenObligationGroups::from_obligations(&active_obligations)
+        };
         for group_id in &live_groups {
             if self.pending_leaf_reconciliations.contains_key(group_id) {
                 continue;
@@ -804,7 +830,7 @@ where
             if !state.periodic_enrolled {
                 continue;
             }
-            if has_open_obligation(&active_obligations, group_id) {
+            if open_obligations.contains(group_id) {
                 continue;
             }
             if state.next_periodic_rotation_at.is_none() {
@@ -820,19 +846,26 @@ where
                 hasher.update(group_id.as_slice());
                 hasher.update(deadline.0.to_be_bytes());
                 let id = cgka_traits::MessageId::new(hasher.finalize().to_vec());
-                active_obligations.push(self.persist_quiet_obligation(
+                let obligation = self.persist_quiet_obligation(
                     group_id,
                     &id,
                     MaintenanceTrigger::Periodic,
                     now,
-                )?);
+                )?;
+                open_obligations.record(&obligation);
+                active_obligations.push(obligation);
                 self.maintenance_quiet_monotonic
                     .insert(id, self.monotonic_clock.elapsed());
             }
         }
 
         if !self.maintenance_is_paused() {
-            self.schedule_leaf_refreshes(now, &live_groups, &mut active_obligations)?;
+            self.schedule_leaf_refreshes(
+                now,
+                &live_groups,
+                &mut active_obligations,
+                &mut open_obligations,
+            )?;
         }
 
         let mut obligations = active_obligations;
@@ -1201,6 +1234,7 @@ where
         now: Timestamp,
         live_groups: &[GroupId],
         active_obligations: &mut Vec<MaintenanceObligation>,
+        open_obligations: &mut OpenObligationGroups,
     ) -> AccountResult<()> {
         self.account_devices_activation.retain_groups(live_groups);
         for group_id in live_groups {
@@ -1219,7 +1253,7 @@ where
                     .insert(group_id.clone(), elapsed);
             }
             let scheduled = if recheck {
-                self.schedule_leaf_refresh(group_id, now, active_obligations)
+                self.schedule_leaf_refresh(group_id, now, active_obligations, open_obligations)
             } else {
                 Ok(())
             }
@@ -1244,6 +1278,7 @@ where
         group_id: &GroupId,
         now: Timestamp,
         active_obligations: &mut Vec<MaintenanceObligation>,
+        open_obligations: &mut OpenObligationGroups,
     ) -> AccountResult<()> {
         use sha2::{Digest, Sha256};
 
@@ -1262,9 +1297,7 @@ where
             return Ok(());
         };
         // Any self-update already in flight refreshes the leaf too.
-        if (!missing.is_empty() || ciphersuites_stale)
-            && !has_open_obligation(active_obligations, group_id)
-        {
+        if (!missing.is_empty() || ciphersuites_stale) && !open_obligations.contains(group_id) {
             let mut hasher = Sha256::new();
             hasher.update(b"marmot-leaf-refresh-self-update-v1");
             hasher.update((group_id.as_slice().len() as u64).to_be_bytes());
@@ -1272,12 +1305,14 @@ where
             hasher.update(now.0.to_be_bytes());
             let id = cgka_traits::MessageId::new(hasher.finalize().to_vec());
             if self.session.maintenance_obligation(&id)?.is_none() {
-                active_obligations.push(self.persist_quiet_obligation(
+                let obligation = self.persist_quiet_obligation(
                     group_id,
                     &id,
                     MaintenanceTrigger::Periodic,
                     now,
-                )?);
+                )?;
+                open_obligations.record(&obligation);
+                active_obligations.push(obligation);
                 self.maintenance_quiet_monotonic.insert(id, elapsed);
             }
         }
