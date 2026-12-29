@@ -569,12 +569,7 @@ impl AccountSetup<'_> {
         } else {
             accepted_endpoints
         };
-        self.app()
-            .directory()
-            .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                endpoints: urls.iter().cloned().map(TransportEndpoint).collect(),
-                event: event.clone(),
-            })?;
+        self.ingest_onboarding_directory_event(c, urls.clone(), event.clone())?;
 
         // Check whether a newer or equal-timestamp different declaration in
         // the directory superseded this accepted event (e.g. a lagging relay

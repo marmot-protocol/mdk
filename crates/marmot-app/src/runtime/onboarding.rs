@@ -1538,13 +1538,16 @@ impl MarmotApp {
 
     /// A host can include deployment indexers in the initial discovery list.
     /// Only a later explicit choice selects those relays independently.
-    fn selected_onboarding_relays(&self, c: &OnboardingCheckpoint) -> Vec<String> {
-        let mut selected = c.options.discovery_relays.clone();
+    fn without_implicit_indexers(
+        &self,
+        c: &OnboardingCheckpoint,
+        mut endpoints: Vec<String>,
+    ) -> Vec<String> {
         if !c.explicit_discovery {
             let indexers = self.discovery_indexer_keys();
-            selected.retain(|relay| !indexers.contains(&canonical_relay(relay)));
+            endpoints.retain(|relay| !indexers.contains(&canonical_relay(relay)));
         }
-        selected
+        endpoints
     }
 
     /// Relays an earlier setup call saved for this account, which a resumed
@@ -1565,9 +1568,10 @@ impl MarmotApp {
         }
         if let Some(checkpoint) = records.read_onboarding_checkpoint_for(&account)? {
             // The preview already includes the deployment's current indexers.
-            relays
-                .selected
-                .extend(self.selected_onboarding_relays(&checkpoint));
+            relays.selected.extend(self.without_implicit_indexers(
+                &checkpoint,
+                checkpoint.options.discovery_relays.clone(),
+            ));
             relays.declared.extend(checkpoint.options.default_relays);
             relays.declared.extend(checkpoint.options.inbox_relays);
             // An approved repair publishes to the relays it names.
@@ -2728,6 +2732,25 @@ impl AccountSetup<'_> {
         }
         Ok(())
     }
+    /// The directory turns source endpoints into bootstrap routes for later
+    /// publications. Keep implicit indexers out of that cache even before
+    /// restriction, without changing any saved publication receipts.
+    fn ingest_onboarding_directory_event(
+        &self,
+        c: &OnboardingCheckpoint,
+        endpoints: Vec<String>,
+        event: NostrTransportEvent,
+    ) -> Result<(), AppError> {
+        let bootstrap = self.app().without_implicit_indexers(c, endpoints);
+        self.app()
+            .directory()
+            .ingest_directory_relay_event(DirectoryRelayEventRecord {
+                endpoints: bootstrap.into_iter().map(TransportEndpoint).collect(),
+                event,
+            })?;
+        Ok(())
+    }
+
     fn apply_checked_step(
         &self,
         c: &mut OnboardingCheckpoint,
@@ -2749,24 +2772,8 @@ impl AccountSetup<'_> {
             }
         }
         c.records[step.index()] = event.clone();
-        // The directory keeps these endpoints as bootstrap relays for later
-        // publications. Never promote implicit indexers to that role, even
-        // before the account is restricted.
         if let Some(event) = event {
-            let bootstrap = if self
-                .app()
-                .account_allows_public_indexers(&c.snapshot.account_id_hex)
-            {
-                self.app().selected_onboarding_relays(c)
-            } else {
-                self.restricted_discovery_relays(c)
-            };
-            self.app()
-                .directory()
-                .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                    endpoints: bootstrap.into_iter().map(TransportEndpoint).collect(),
-                    event,
-                })?;
+            self.ingest_onboarding_directory_event(c, self.onboarding_discovery(c).0, event)?;
         }
         c.set(step, status, findings);
         Ok(())
@@ -3882,7 +3889,9 @@ impl AccountSetup<'_> {
     }
 
     fn restricted_discovery_relays(&self, c: &OnboardingCheckpoint) -> Vec<String> {
-        let mut selected = self.app().selected_onboarding_relays(c);
+        let mut selected = self
+            .app()
+            .without_implicit_indexers(c, c.options.discovery_relays.clone());
         if selected.is_empty() {
             selected.clone_from(&c.options.default_relays);
         }
@@ -5117,16 +5126,7 @@ impl AccountSetup<'_> {
         event: NostrTransportEvent,
         accepted_endpoints: Vec<String>,
     ) -> Result<bool, AppError> {
-        let endpoints = accepted_endpoints
-            .into_iter()
-            .map(TransportEndpoint)
-            .collect();
-        self.app()
-            .directory()
-            .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                endpoints,
-                event: event.clone(),
-            })?;
+        self.ingest_onboarding_directory_event(c, accepted_endpoints, event.clone())?;
         c.records[proposal.step.index()] = Some(event);
         if proposal.step == OnboardingStep::InboxRelays {
             c.seen_signed_inbox_list = true;

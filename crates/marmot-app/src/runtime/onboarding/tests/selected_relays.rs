@@ -8,6 +8,37 @@ fn public_indexers() -> Vec<TransportEndpoint> {
     crate::MarmotDeployment::white_noise().discovery_indexer_endpoints()
 }
 
+fn with_saved_indexers(mut options: OnboardingOptions) -> OnboardingOptions {
+    options
+        .discovery_relays
+        .extend(public_indexers().into_iter().map(|e| e.0));
+    options.discovery_relays.last_mut().unwrap().push('/');
+    options
+}
+
+// Later account repairs include every cached bootstrap relay.
+fn assert_bootstrap_relays(runtime: &MarmotAppRuntime, id: &str, expected: &[&str]) {
+    let lists = runtime
+        .accounts()
+        .app
+        .directory()
+        .account_relay_list_status_for_account_id(id)
+        .unwrap();
+    let bootstrap: BTreeSet<_> = lists
+        .bootstrap_relays
+        .iter()
+        .map(|r| canonical_relay(r))
+        .collect();
+    for relay in expected {
+        assert!(bootstrap.contains(*relay));
+    }
+    assert!(
+        public_indexers()
+            .iter()
+            .all(|indexer| !bootstrap.contains(&indexer.0))
+    );
+}
+
 impl Network {
     fn contacted(&self) -> BTreeSet<String> {
         let published = self.published_endpoints.lock();
@@ -171,10 +202,7 @@ async fn restricted_resume_filters_saved_indexers_from_lookups_and_repairs() {
         } else {
             "wss://index.example"
         };
-        saved
-            .discovery_relays
-            .extend(public_indexers().into_iter().map(|e| e.0));
-        saved.discovery_relays.last_mut().unwrap().push('/');
+        let saved = with_saved_indexers(saved);
         let original_discovery = saved.discovery_relays.clone();
         setup.begin_with_keys(&keys, saved).await.unwrap();
         if matches!(when, Restrict::AfterSignOut) {
@@ -231,20 +259,7 @@ async fn restricted_resume_filters_saved_indexers_from_lookups_and_repairs() {
             setup.persisted_checkpoint(&id).options.discovery_relays,
             original_discovery
         );
-        // Later account repairs include every cached bootstrap relay.
-        let lists = reopened
-            .accounts()
-            .app
-            .directory()
-            .account_relay_list_status_for_account_id(&id)
-            .unwrap();
-        assert!(lists.bootstrap_relays.iter().any(|relay| relay == expected));
-        assert!(public_indexers().iter().all(|indexer| {
-            lists
-                .bootstrap_relays
-                .iter()
-                .all(|r| canonical_relay(r) != indexer.0)
-        }));
+        assert_bootstrap_relays(&reopened, &id, &[expected]);
         let proposal = setup
             .propose_onboarding_relays(&id, OnboardingStep::InboxRelays, None)
             .await
@@ -643,14 +658,52 @@ async fn restricting_an_account_before_the_first_send_prevents_automatic_creatio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_inbox_publications_keep_implicit_indexers_out_of_bootstrap_relays() {
+    for automatic in [false, true] {
+        let (_dir, runtime, network, keys, id) = fresh_identity();
+        *network.events.lock() = auto_inbox_base_events(&keys, unix_now_seconds());
+        let setup = runtime.account_setup();
+        let mut saved = with_saved_indexers(options());
+        saved.create_missing_inbox_list = automatic;
+        setup.begin_with_keys(&keys, saved).await.unwrap();
+        setup.run_onboarding(&id).await.unwrap();
+        if !automatic {
+            let proposal = setup
+                .propose_onboarding_relays(&id, OnboardingStep::InboxRelays, None)
+                .await
+                .unwrap();
+            setup
+                .approve_onboarding_repair(&id, proposal.revision)
+                .await
+                .unwrap();
+        }
+        // All targets acknowledged the unrestricted publication, including
+        // the indexers. Only the operational relays belong in later routes.
+        assert_eq!(network.indexer_publications(), [10050]);
+        runtime
+            .accounts()
+            .app
+            .set_account_selected_relays_only(&id, true)
+            .unwrap();
+        assert_bootstrap_relays(
+            &runtime,
+            &id,
+            &[
+                "wss://index.example",
+                "wss://default.example",
+                "wss://declared.example",
+            ],
+        );
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restricted_resume_retries_the_same_inbox_event_only_on_permitted_targets() {
     let (dir, first, network, keys, id) = fresh_identity();
     *network.events.lock() = auto_inbox_base_events(&keys, unix_now_seconds());
     network.zero_acks.store(true, Ordering::SeqCst);
-    let mut saved = auto_inbox_options();
-    saved
-        .discovery_relays
-        .extend(public_indexers().into_iter().map(|e| e.0));
+    let saved = with_saved_indexers(auto_inbox_options());
     let setup = first.account_setup();
     setup.begin_with_keys(&keys, saved).await.unwrap();
     setup.run_onboarding(&id).await.unwrap();
