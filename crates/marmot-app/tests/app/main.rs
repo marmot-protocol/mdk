@@ -1,3 +1,5 @@
+#[path = "../support/benchmark.rs"]
+mod benchmark;
 #[path = "../support/limited_relay.rs"]
 mod limited_relay;
 
@@ -67,4 +69,29 @@ async fn invite_bob(alice: &mut AppClient, name: &str, bob_id: &str) -> cgka_tra
         .unwrap()
         .operation
         .expect("eligible fixture members")
+}
+
+// Composed app boots and MLS commits need larger stacks on every thread in
+// debug builds. Construct the future on the large stack too.
+fn run_app_benchmark<F: Future<Output = ()>>(
+    name: &'static str,
+    body: impl FnOnce() -> F + Send + 'static,
+) {
+    benchmark::run(|| {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(body());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
 }
