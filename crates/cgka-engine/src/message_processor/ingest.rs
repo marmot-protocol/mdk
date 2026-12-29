@@ -65,6 +65,7 @@ pub(crate) struct DeferredPeelSweep<'a> {
     branch_contexts: &'a [CandidateBranchPeelContext],
     past_contexts: Option<&'a PastPeelContextCache>,
     cache_capacity_refusals: bool,
+    retained_row: Option<&'a cgka_traits::MessageRecord>,
 }
 
 /// Secret-bearing, single-group cache held in the group's deferred-peel state
@@ -232,6 +233,7 @@ impl<'a> DeferredPeelSweep<'a> {
         branch_contexts: &[],
         past_contexts: None,
         cache_capacity_refusals: true,
+        retained_row: None,
     };
 
     /// Internal replay of already-stored raw rows (`replay_buffered_messages`):
@@ -242,6 +244,7 @@ impl<'a> DeferredPeelSweep<'a> {
         branch_contexts: &[],
         past_contexts: None,
         cache_capacity_refusals: false,
+        retained_row: None,
     };
 
     pub(crate) fn over_branches(peel: &'a CandidateBranchPeel) -> Self {
@@ -250,12 +253,34 @@ impl<'a> DeferredPeelSweep<'a> {
             branch_contexts: &peel.contexts,
             past_contexts: None,
             cache_capacity_refusals: false,
+            retained_row: None,
         }
     }
 
     pub(super) fn with_past_contexts(mut self, contexts: Option<&'a PastPeelContextCache>) -> Self {
         self.past_contexts = contexts;
         self
+    }
+
+    pub(super) fn with_retained_row(
+        mut self,
+        record: Option<&'a cgka_traits::MessageRecord>,
+    ) -> Self {
+        self.retained_row = record;
+        self
+    }
+
+    fn matching_retained_deferred_row(
+        &self,
+        msg_id: &MessageId,
+        group_id: &GroupId,
+    ) -> Option<&'a cgka_traits::MessageRecord> {
+        self.retained_row.filter(|record| {
+            record.id == *msg_id
+                && record.group_id == *group_id
+                && record.state == MessageState::PeelDeferred
+                && record.deferred_peel.is_some()
+        })
     }
 
     fn uses_capacity_refusal_cache(&self) -> bool {
@@ -801,6 +826,20 @@ impl<S: StorageProvider> Engine<S> {
         // excluded from settlement math and replay through
         // retry_deferred_peels once repair clears the quarantine.
         if self.quarantined_reason(&group_id).is_some() {
+            if let Some(retained) = sweep.matching_retained_deferred_row(&msg.id, &group_id) {
+                self.note_peel_deferred_row_persisted(&group_id, &msg.id, retained.payload.len());
+                self.audit_group(
+                    &group_id,
+                    crate::audit_helpers::message_state_changed_event(
+                        hex::encode(msg.id.as_slice()),
+                        MessageState::PeelDeferred,
+                        crate::message_disposition::MessageDisposition::Quarantined.tag(),
+                    ),
+                );
+                return reported(IngestOutcome::LocalState {
+                    state: LocalIngestState::Quarantined,
+                });
+            }
             let prepared = match self.prepare_deferred_peel_payload(msg) {
                 Ok(prepared) => prepared,
                 Err(DeferredPeelPayloadPreparationError::Storage(error)) => {
@@ -1132,6 +1171,25 @@ impl<S: StorageProvider> Engine<S> {
                         },
                     });
                 } else {
+                    if let Some(retained) = sweep.matching_retained_deferred_row(&msg.id, &group_id)
+                    {
+                        self.note_peel_deferred_row_persisted(
+                            &group_id,
+                            &msg.id,
+                            retained.payload.len(),
+                        );
+                        self.schedule_pending_convergence_group(&group_id);
+                        self.audit_group(
+                            &group_id,
+                            crate::audit_helpers::message_state_changed_event(
+                                msg_id_hex.clone(),
+                                MessageState::PeelDeferred,
+                                crate::message_disposition::MessageDisposition::RetryPending.tag(),
+                            ),
+                        );
+                        self.return_unmodified_mls_group(&group_id, mls_group);
+                        return Ok(GroupMessageIngestOutcome::Deferred(group_id));
+                    }
                     // Flood cap (mdk#339): raw transport ids are
                     // attacker-controllable, so retained rows are capped
                     // per group; at the cap, new undecryptable input is

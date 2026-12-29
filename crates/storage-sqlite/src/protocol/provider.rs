@@ -263,7 +263,7 @@ impl SqliteAccountStorage {
         // counting only the group's own OpenMLS writes and the writes that
         // move every group (rollbacks, restores, wipes).
         let group_key = crate::protocol::openmls_storage::mls_group_key(group_id).ok()?;
-        let data_version = self.openmls_data_version(conn).ok()?;
+        let data_version = self.openmls_data_version_on(conn).ok()?;
         let own = self.connection.openmls_group_write_generation(&group_key) & 0xffff_ffff;
         Some((data_version << 32) | own)
     }
@@ -278,7 +278,11 @@ impl SqliteAccountStorage {
     /// moving this epoch, avoiding cross-connection cache wipes. Each half
     /// wraps at 2^32; a wrap between two reads of the same cache entry is not
     /// a realistic event.
-    fn openmls_data_version(&self, conn: &rusqlite::Connection) -> StorageResult<u64> {
+    pub(crate) fn openmls_data_version(&self) -> StorageResult<u64> {
+        self.openmls_data_version_on(&*self.lock()?)
+    }
+
+    pub(crate) fn openmls_data_version_on(&self, conn: &rusqlite::Connection) -> StorageResult<u64> {
         let data_version: i64 = conn
             .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
             .storage()?;

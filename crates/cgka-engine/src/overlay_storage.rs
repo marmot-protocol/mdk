@@ -2584,6 +2584,63 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
             .collect())
     }
 
+    fn list_deferred_message_metadata_page(
+        &self,
+        group_id: &GroupId,
+        after_order: Option<u64>,
+        limit: usize,
+    ) -> StorageResult<Vec<(u64, DeferredMessageMetadata)>> {
+        if self.lock_marmot().messages.entries.is_empty() {
+            return self
+                .base
+                .list_deferred_message_metadata_page(group_id, after_order, limit);
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let skip_until = after_order.unwrap_or(0);
+        Ok(self
+            .list_deferred_message_metadata(group_id)?
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, record)| {
+                let order = (idx as u64).saturating_add(1);
+                (order > skip_until).then_some((order, record))
+            })
+            .take(limit)
+            .collect())
+    }
+
+    fn deferred_peel_metadata_generation(&self) -> StorageResult<Option<(u64, u64)>> {
+        if self.lock_marmot().messages.entries.is_empty() {
+            self.base.deferred_peel_metadata_generation()
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn update_deferred_peel_lifecycle(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+        lifecycle: &cgka_traits::message::DeferredPeelLifecycle,
+    ) -> StorageResult<bool> {
+        match self.get_message(id) {
+            Ok(mut record)
+                if record.group_id == *group_id
+                    && record.state == MessageState::PeelDeferred
+                    && record.deferred_peel.as_ref() == expected_previous =>
+            {
+                record.deferred_peel = Some(lifecycle.clone());
+                self.put_message(&record)?;
+                Ok(true)
+            }
+            Ok(_) | Err(StorageError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
         let key = pending_event_key(event)?;
         self.lock_marmot().pending_app_events.put(key, event);

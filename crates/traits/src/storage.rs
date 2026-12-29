@@ -644,6 +644,69 @@ pub trait MessageStorage {
             .collect())
     }
 
+    /// Bounded slice of deferred message metadata strictly after `after_order`
+    /// (or from the beginning when `None`), in the same stable order as
+    /// `list_deferred_message_metadata`, returning `(order_key, metadata)` pairs
+    /// up to `limit` rows (mdk#5205).
+    fn list_deferred_message_metadata_page(
+        &self,
+        group_id: &GroupId,
+        after_order: Option<u64>,
+        limit: usize,
+    ) -> StorageResult<Vec<(u64, DeferredMessageMetadata)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let skip_until = after_order.unwrap_or(0);
+        Ok(self
+            .list_deferred_message_metadata(group_id)?
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, record)| {
+                let order = (idx as u64).saturating_add(1);
+                (order > skip_until).then_some((order, record))
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// Generation token that changes whenever deferred message metadata could
+    /// have been overwritten in-place or modified by another connection,
+    /// without moving on append-only new arrivals or lifecycle-only updates
+    /// (mdk#5205). `None` means the backend cannot guarantee cursor stability
+    /// across slices.
+    fn deferred_peel_metadata_generation(&self) -> StorageResult<Option<(u64, u64)>> {
+        Ok(None)
+    }
+
+    /// Compare-and-swap only the `deferred_peel` lifecycle metadata for an
+    /// existing `PeelDeferred` row belonging to `group_id` when its stored
+    /// lifecycle still equals `expected_previous` (mdk#5206).
+    /// Returns `Ok(true)` when updated in place (promoting a legacy format-1
+    /// row if needed), or `Ok(false)` when the row is missing, changed
+    /// state/group, or was concurrently overwritten with a different lifecycle.
+    fn update_deferred_peel_lifecycle(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_previous: Option<&crate::message::DeferredPeelLifecycle>,
+        lifecycle: &crate::message::DeferredPeelLifecycle,
+    ) -> StorageResult<bool> {
+        match self.get_message(id) {
+            Ok(mut record)
+                if record.group_id == *group_id
+                    && record.state == MessageState::PeelDeferred
+                    && record.deferred_peel.as_ref() == expected_previous =>
+            {
+                record.deferred_peel = Some(lifecycle.clone());
+                self.put_message(&record)?;
+                Ok(true)
+            }
+            Ok(_) | Err(StorageError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Persist authenticated app-visible output until its app projection has
     /// committed. Implementations accept `MessageReceived` and `GroupJoined`,
     /// keyed by their source message or Welcome id, and reject other events.

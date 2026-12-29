@@ -5960,3 +5960,390 @@ fn capacity_refused_smaller_same_id_redelivery_is_admitted_normally() {
         MessageState::PeelDeferred
     );
 }
+
+#[test]
+fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_arrivals() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static METADATA_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static GET_MESSAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static PUT_MESSAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static LIFECYCLE_UPDATE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+    fn trace_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            if sql.contains("SELECT insert_order, id, group_id, epoch, storage_format") {
+                METADATA_PAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("FROM cgka_messages WHERE id = ?1") {
+                GET_MESSAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("INSERT INTO cgka_messages") {
+                PUT_MESSAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("UPDATE cgka_messages") && sql.contains("SET deferred_peel = ?1")
+            {
+                LIFECYCLE_UPDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    for backlog_size in [512usize, 1_024usize] {
+        let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+            carol_behind_two_epochs();
+        let template = send_app(&mut alice, &group_id, "bounded-io-opaque-row");
+        let mut ids = Vec::with_capacity(backlog_size);
+        for index in 0..backlog_size {
+            let wrapped = rewrap(
+                template.clone(),
+                format!("bounded-io-{backlog_size}-{index}"),
+            );
+            assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+            ids.push(wrapped.id);
+        }
+
+        METADATA_PAGE_QUERIES.store(0, Ordering::Relaxed);
+        GET_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
+        PUT_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
+        LIFECYCLE_UPDATE_QUERIES.store(0, Ordering::Relaxed);
+        storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_sql))
+            .unwrap();
+
+        let slices = backlog_size.div_ceil(64);
+        for slice in 0..slices {
+            assert!(
+                carol
+                    .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000 + slice as u64)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+
+        let page_queries = METADATA_PAGE_QUERIES.load(Ordering::Relaxed);
+        let get_queries = GET_MESSAGE_QUERIES.load(Ordering::Relaxed);
+        let put_queries = PUT_MESSAGE_QUERIES.load(Ordering::Relaxed);
+        let lifecycle_updates = LIFECYCLE_UPDATE_QUERIES.load(Ordering::Relaxed);
+
+        // #5205: one bounded page query per slice plus one LIMIT 1 tail check
+        // on the final slice (instead of 2 full-backlog scans per slice).
+        assert!(
+            page_queries <= slices + 2,
+            "expected <= {} bounded metadata queries for {backlog_size} rows, got {page_queries}",
+            slices + 2
+        );
+        // #5206: exactly 1 full-body read per row (down from 5) and 0 broad
+        // upserts (down from N), using guarded lifecycle-only updates instead.
+        assert_eq!(
+            get_queries, backlog_size,
+            "expected 1 full-body read per row for {backlog_size} rows, got {get_queries}"
+        );
+        assert_eq!(
+            put_queries, 0,
+            "expected 0 broad put_message upserts for lifecycle-only retries, got {put_queries}"
+        );
+        assert_eq!(
+            lifecycle_updates, backlog_size,
+            "expected 1 guarded lifecycle-only update per row, got {lifecycle_updates}"
+        );
+
+        for id in &ids {
+            let row = storage.get_message(id).unwrap();
+            assert_eq!(row.state, MessageState::PeelDeferred);
+            assert_eq!(row.deferred_peel.unwrap().distinct_context_attempts, 1);
+        }
+        assert!(
+            storage
+                .deferred_peel_generation(&group_id)
+                .unwrap()
+                .is_none(),
+            "generation barrier must clear once all {backlog_size} rows are attempted"
+        );
+    }
+
+    // Restart + new arrivals while a scheduled remainder is pending: every
+    // older row and newly arrived row is attempted once, and the generation
+    // completes cleanly.
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "restart-and-arrival");
+    let mut ids = Vec::new();
+    for index in 0..96 {
+        let wrapped = rewrap(template.clone(), format!("restart-initial-{index}"));
+        assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+        ids.push(wrapped.id);
+    }
+    // Run one 64-row slice, leaving 32 rows pending.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 2_000_000)
+        .unwrap();
+    // Arrive 16 new rows while the remainder is pending.
+    for index in 0..16 {
+        let wrapped = rewrap(template.clone(), format!("restart-arrival-{index}"));
+        assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+        ids.push(wrapped.id);
+    }
+    // Reopen a fresh engine on the same storage (simulated restart).
+    drop(carol);
+    let mut reopened = build_without_quiescence(
+        legacy_builder(b"carol", storage.clone()).peeler(Box::new(peeler)),
+    );
+    reopened.hydrate_all_stored_groups().unwrap();
+    for step in 0..4 {
+        reopened
+            .converge_and_drain_queued_outbound_intents(&group_id, 2_000_100 + step)
+            .unwrap();
+    }
+    for (idx, id) in ids.iter().enumerate() {
+        let row = storage.get_message(id).unwrap();
+        assert_eq!(row.state, MessageState::PeelDeferred);
+        assert_eq!(
+            row.deferred_peel.unwrap().distinct_context_attempts,
+            1,
+            "row {idx}/{} must be attempted once after restart",
+            ids.len()
+        );
+    }
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear once remainder and new arrivals finish"
+    );
+
+    // Mid-slice overwrite invalidation: overwriting an already-scanned row via
+    // `put_message` resets `retry_continuation` so the overwritten row is
+    // re-evaluated rather than skipped.
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "mid-slice-overwrite");
+    let mut ids = Vec::new();
+    for index in 0..96 {
+        let wrapped = rewrap(template.clone(), format!("overwrite-row-{index}"));
+        assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+        ids.push(wrapped.id);
+    }
+    // Slice 1 scans rows 0..64 and parks a continuation cursor after row 63.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 3_000_000)
+        .unwrap();
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+    // Overwrite row 0 with a reset lifecycle (0 attempts, no fingerprint) as
+    // if replaced in place while the continuation cursor is past it.
+    let mut reset_row = storage.get_message(&ids[0]).unwrap();
+    let mut reset_lc = reset_row.deferred_peel.clone().unwrap();
+    reset_lc.distinct_context_attempts = 0;
+    reset_lc.last_context_fingerprint = None;
+    reset_row.deferred_peel = Some(reset_lc);
+    storage.put_message(&reset_row).unwrap();
+    // Subsequent drains must detect the overwrite generation change, reset the
+    // cursor, and re-attempt row 0 along with rows 64..96.
+    for step in 0..3 {
+        carol
+            .converge_and_drain_queued_outbound_intents(&group_id, 3_000_010 + step)
+            .unwrap();
+    }
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .unwrap()
+            .distinct_context_attempts,
+        1,
+        "overwritten earlier row must be re-evaluated after cursor invalidation"
+    );
+
+    // Drained empty backlog: once all deferred rows are peeled, a follow-up
+    // drain issues zero deferred metadata page queries.
+    let (mut alice, mut carol, storage, _peeler, group_id, commit2, commit3) =
+        carol_behind_two_epochs();
+    let wrapped = send_app(&mut alice, &group_id, "drain-to-empty");
+    assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+    // Catch Carol up to Alice's epoch so the deferred row peels and empties the
+    // deferred backlog.
+    carol.ingest(commit2).unwrap();
+    carol.ingest(commit3).unwrap();
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 4_000_000)
+        .unwrap();
+    assert_eq!(
+        storage.get_message(&wrapped.id).unwrap().state,
+        MessageState::Processed
+    );
+    METADATA_PAGE_QUERIES.store(0, Ordering::Relaxed);
+    GET_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
+    storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_sql))
+        .unwrap();
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 4_000_001)
+        .unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(
+        METADATA_PAGE_QUERIES.load(Ordering::Relaxed) <= 1,
+        "second drain after emptying deferred backlog must do at most one empty-check probe"
+    );
+    assert_eq!(
+        GET_MESSAGE_QUERIES.load(Ordering::Relaxed),
+        0,
+        "second drain after emptying deferred backlog must read zero message bodies"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn normalization_cas_miss_preserves_concurrent_replacement_and_rescans() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use storage_sqlite::SqlCipherKey;
+
+    struct HookState {
+        fired: bool,
+        sibling: SqliteAccountStorage,
+        replacement: MessageRecord,
+    }
+
+    static HOOK: Mutex<Option<HookState>> = Mutex::new(None);
+
+    fn trace_replace_on_metadata_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Profile(stmt, _) = event
+            && stmt
+                .sql()
+                .contains("SELECT insert_order, id, group_id, epoch, storage_format")
+        {
+            let mut guard = HOOK.lock().unwrap();
+            if let Some(state) = guard.as_mut()
+                && !state.fired
+            {
+                state.fired = true;
+                state.sibling.put_message(&state.replacement).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("cas-miss-normalize.sqlite");
+    let key = SqlCipherKey::raw([0x63; 32]);
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+
+    let msg = send_app(&mut alice, &group_id, "cas-miss-expired-row");
+    let msg_id = msg.id.clone();
+    assert_deferred(carol.ingest(msg).unwrap());
+    // Sweep once so the row has `last_context_fingerprint = Some(...)`.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_100)
+        .unwrap();
+    let before_restart = storage.get_message(&msg_id).unwrap();
+    assert_eq!(
+        before_restart
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+
+    // Restart Carol (new `clock_instance_id`) well past the row's residence
+    // deadline so normalization sees it as expired.
+    drop(carol);
+    storage.close().unwrap();
+    drop(storage);
+
+    let expired_wall = 1_700_000_000_000 + 30 * 24 * 60 * 60 * 1_000;
+    let restarted_clock = ManualConvergenceClock::new(5_000_000, expired_wall);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let mut carol = build_without_quiescence(
+        legacy_builder(b"carol", storage.clone())
+            .peeler(Box::new(peeler))
+            .convergence_clock(Arc::new(restarted_clock)),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+
+    // Prepare a fresh, non-expired replacement written by the sibling right
+    // after primary reads the stale metadata page and before normalization CAS.
+    let mut replacement = before_restart;
+    replacement.deferred_peel = Some(cgka_traits::message::DeferredPeelLifecycle {
+        clock_instance_id: 999_999,
+        first_observed_wall_ms: expired_wall,
+        residence_deadline_wall_ms: expired_wall + 7 * 24 * 60 * 60 * 1_000,
+        residence_deadline_monotonic_ms: 5_000_000 + 7 * 24 * 60 * 60 * 1_000,
+        wall_high_water_ms: expired_wall,
+        distinct_context_attempts: 0,
+        live_context_attempts: 0,
+        last_context_fingerprint: None,
+        last_live_context_fingerprint: None,
+    });
+
+    *HOOK.lock().unwrap() = Some(HookState {
+        fired: false,
+        sibling,
+        replacement: replacement.clone(),
+    });
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(trace_replace_on_metadata_read),
+        )
+        .unwrap();
+
+    // `converge_and_drain_queued_outbound_intents` loops on Pending: pass 1
+    // hits the normalization CAS miss and returns Pending without releasing
+    // the replacement row; pass 2 rescans fresh metadata and attempts the
+    // replacement once.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 5_000_100)
+        .unwrap();
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = HOOK.lock().unwrap().take().unwrap().fired;
+    assert!(
+        fired,
+        "sibling overwrite hook must have fired during metadata read"
+    );
+
+    let survived = storage
+        .get_message(&msg_id)
+        .expect("replacement row must survive normalization CAS miss instead of being released");
+    assert_eq!(survived.state, MessageState::PeelDeferred);
+    assert_eq!(
+        survived
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1,
+        "rescan after normalization CAS miss must preserve and attempt the replacement row once"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+}

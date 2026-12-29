@@ -34,6 +34,11 @@ pub struct SqliteAccountStorage {
     /// A KeyPackage lifecycle read reuses the value here while its record is
     /// the same.
     pub(crate) last_key_package_lifecycles: Arc<Mutex<LastKeyPackageLifecycles>>,
+    /// Bumped when `put_message` overwrites an existing `PeelDeferred` row in
+    /// place so bounded deferred-peel cursors reset (mdk#5205).
+    pub(crate) deferred_peel_overwrite_gen: Arc<AtomicU64>,
+    /// Highest `insert_order` observed for `PeelDeferred` rows on this handle.
+    pub(crate) highest_deferred_insert_order: Arc<AtomicU64>,
 }
 
 /// Each ciphersuite's KeyPackage lifecycle record as last read, and its
@@ -76,6 +81,8 @@ impl SqliteAccountStorage {
             group_writes,
             openmls,
             last_key_package_lifecycles: Default::default(),
+            deferred_peel_overwrite_gen: Arc::new(AtomicU64::new(0)),
+            highest_deferred_insert_order: Arc::new(AtomicU64::new(0)),
             draft_commit_observer: Default::default(),
             storage_work,
             migrations_applied: opened.migrations_applied,
