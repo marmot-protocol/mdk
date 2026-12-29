@@ -8,8 +8,6 @@
     "detached-tokio-spawn crates/marmot-app/src/runtime/mod.rs": 1,
     "detached-tokio-spawn crates/marmot-app/src/runtime/moderation.rs": 1,
     "detached-tokio-spawn crates/transport-nostr-adapter/src/lib.rs": 2,
-    "detached-tokio-spawn crates/transport-nostr-adapter/src/sdk_client.rs": 2,
-    "detached-tokio-spawn crates/transport-nostr/src/directory.rs": 3,
-    "no-mem-forget-or-leak crates/storage-sqlite/src/protocol/storage/capabilities.rs": 1
+    "detached-tokio-spawn crates/transport-nostr-adapter/src/sdk_client.rs": 2
   }
 }

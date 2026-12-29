@@ -453,6 +453,7 @@ struct DirectoryRelayPlaneState {
     strict_lookups: HashMap<u64, HashMap<RelayUrl, StrictConnection>>,
     idle_plain: HashMap<RelayUrl, VecDeque<IdlePlainConnection>>,
     plain_reaper: Option<JoinHandle<()>>,
+    plain_shutdown_tasks: JoinSet<()>,
     active_subscriptions: HashMap<String, DirectorySubscriptionFilter>,
     active_endpoints: HashSet<String>,
     auth_required: HashSet<(String, String)>,
@@ -597,6 +598,32 @@ impl DirectoryRelayPlaneState {
             });
         evicted
     }
+
+    /// Track background shutdown of evicted or replaced plain-pool sockets so
+    /// [`DirectoryRelayPlane::shutdown`] drains them and `Drop` aborts them.
+    /// Disarms [`ScopedDirectoryClient`]'s detached `Drop` fallback before
+    /// spawning so aborting a tracked task (even before its first poll) never
+    /// spawns an untracked replacement task. Once shutdown has begun, returns
+    /// the connections for the caller to shut down inline outside the lock
+    /// rather than spawning an untracked task.
+    fn spawn_plain_shutdown_locked(
+        &mut self,
+        mut connections: Vec<StrictConnection>,
+    ) -> Vec<StrictConnection> {
+        while self.plain_shutdown_tasks.try_join_next().is_some() {}
+        if connections.is_empty() {
+            return Vec::new();
+        }
+        for connection in &mut connections {
+            connection.client.suppress_drop_spawn();
+        }
+        if self.shutting_down {
+            return connections;
+        }
+        self.plain_shutdown_tasks
+            .spawn(shutdown_connections(connections));
+        Vec::new()
+    }
 }
 
 impl Drop for DirectoryRelayPlaneState {
@@ -604,6 +631,7 @@ impl Drop for DirectoryRelayPlaneState {
         if let Some(reaper) = self.plain_reaper.take() {
             reaper.abort();
         }
+        // `plain_shutdown_tasks` (`JoinSet`) aborts remaining tasks on drop.
     }
 }
 
@@ -821,6 +849,7 @@ struct ScopedDirectoryClient {
     finite: FiniteRequests,
     relays: Vec<nostr_sdk::prelude::Relay>,
     shut_down: bool,
+    spawn_on_drop: bool,
 }
 
 impl ScopedDirectoryClient {
@@ -835,6 +864,7 @@ impl ScopedDirectoryClient {
             finite,
             relays: Vec::new(),
             shut_down: false,
+            spawn_on_drop: true,
         }
     }
 
@@ -845,6 +875,7 @@ impl ScopedDirectoryClient {
             finite,
             relays: Vec::new(),
             shut_down: false,
+            spawn_on_drop: true,
         }
     }
 
@@ -861,6 +892,14 @@ impl ScopedDirectoryClient {
             relay.shutdown();
         }
     }
+
+    /// Stop relays synchronously and disable `Drop`'s detached `runtime.spawn`
+    /// fallback for clients whose shutdown is owned by a tracked task or
+    /// bounded shutdown future.
+    fn suppress_drop_spawn(&mut self) {
+        self.stop_relays();
+        self.spawn_on_drop = false;
+    }
 }
 
 impl Drop for ScopedDirectoryClient {
@@ -869,6 +908,9 @@ impl Drop for ScopedDirectoryClient {
             return;
         }
         self.stop_relays();
+        if !self.spawn_on_drop {
+            return;
+        }
         let finite = self.finite.clone();
         let client = self.client.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -1115,10 +1157,20 @@ impl DirectoryRelayPlane {
     /// Cancel all in-flight coalesced directory fetches, notify waiting
     /// callers, and join their supervisor tasks within `wait`.
     pub(crate) async fn shutdown(&self, wait: Duration) {
-        let (plain_waiters, completion_waiters, cancels, handles, idle, idle_plain, reaper) = {
+        let (
+            plain_waiters,
+            completion_waiters,
+            cancels,
+            handles,
+            idle,
+            idle_plain,
+            reaper,
+            mut plain_shutdowns,
+        ) = {
             let mut state = self.lock_state();
             state.shutting_down = true;
             let reaper = state.plain_reaper.take();
+            let plain_shutdowns = std::mem::take(&mut state.plain_shutdown_tasks);
             let mut cancels = Vec::new();
             let mut plain_waiters = Vec::new();
             for (_, entry) in state.inflight.drain() {
@@ -1140,11 +1192,11 @@ impl DirectoryRelayPlane {
                 .values_mut()
                 .flat_map(HashMap::values_mut)
             {
-                connection.client.stop_relays();
+                connection.client.suppress_drop_spawn();
             }
             let idle = std::mem::take(&mut state.strict_lookups);
             for entry in state.idle_plain.values_mut().flat_map(VecDeque::iter_mut) {
-                entry.connection.client.stop_relays();
+                entry.connection.client.suppress_drop_spawn();
             }
             let idle_plain = std::mem::take(&mut state.idle_plain);
             (
@@ -1155,6 +1207,7 @@ impl DirectoryRelayPlane {
                 idle,
                 idle_plain,
                 reaper,
+                plain_shutdowns,
             )
         };
         if let Some(reaper) = reaper {
@@ -1186,7 +1239,21 @@ impl DirectoryRelayPlane {
                 )
                 .map(|connection| connection.client.shutdown()),
         );
-        let _ = tokio::join!(workers, timeout_at(deadline, idle));
+        let plain_shutdown_drain = async move {
+            if timeout_at(deadline, async {
+                while plain_shutdowns.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                plain_shutdowns.abort_all();
+                let _ = timeout(RELAY_PLANE_TASK_ABORT_WAIT, async {
+                    while plain_shutdowns.join_next().await.is_some() {}
+                })
+                .await;
+            }
+        };
+        let _ = tokio::join!(workers, timeout_at(deadline, idle), plain_shutdown_drain);
     }
 
     async fn coalesce_fetch<M, F, Fut, S>(
@@ -2496,7 +2563,7 @@ fn schedule_plain_reaper(state: &Arc<Mutex<DirectoryRelayPlaneState>>) {
             let Some(state) = weak.upgrade() else {
                 break;
             };
-            let (expired, next_wake) = {
+            let next_wake = {
                 let mut guard = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2505,14 +2572,15 @@ fn schedule_plain_reaper(state: &Arc<Mutex<DirectoryRelayPlaneState>>) {
                     break;
                 }
                 let expired = guard.prune_expired_plain_locked(Instant::now());
+                let inline = guard.spawn_plain_shutdown_locked(expired);
+                debug_assert!(inline.is_empty(), "shutting_down checked above");
                 let next_wake = guard.earliest_plain_expiry_locked();
                 if next_wake.is_none() {
                     guard.plain_reaper = None;
                 }
-                (expired, next_wake)
+                next_wake
             };
             drop(state);
-            shutdown_connections(expired).await;
             match next_wake {
                 Some(next) => wake_at = next,
                 None => break,
@@ -2625,6 +2693,7 @@ async fn fetch_plain_query_on_endpoint(
     budget: &FiniteSharedBudget,
     deadline: Instant,
     cancel: &CancellationToken,
+    pool: Option<&Arc<Mutex<DirectoryRelayPlaneState>>>,
 ) -> Option<FiniteReply> {
     let reply_generation = {
         let guard = read_slot_until(&entry.slot, deadline, cancel).await?;
@@ -2701,10 +2770,19 @@ async fn fetch_plain_query_on_endpoint(
         }
     };
     if let Some(mut stale) = stale_to_shutdown {
-        // Stop the stale socket synchronously before detaching client shutdown
-        // so this query's deadline never waits up to `RELAY_PLANE_SHUTDOWN_WAIT`.
+        // Stop the stale socket synchronously before handing off client
+        // shutdown so this query's deadline never waits up to
+        // `RELAY_PLANE_SHUTDOWN_WAIT`.
         stale.client.stop_relays();
-        tokio::spawn(stale.client.shutdown());
+        let inline_shutdown = if let Some(pool) = pool {
+            let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.spawn_plain_shutdown_locked(vec![stale])
+        } else {
+            vec![stale]
+        };
+        if !inline_shutdown.is_empty() {
+            shutdown_connections(inline_shutdown).await;
+        }
     }
     if !recovered {
         return None;
@@ -2820,12 +2898,14 @@ async fn fetch_plain_directory_events(
     let mut dial_tasks: JoinSet<()> = JoinSet::new();
     for relay_url in relay_urls {
         let cached = if let Some(pool) = pool.as_ref() {
-            let (cached, evicted) = {
+            let (cached, inline_shutdown) = {
                 let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.take_idle_plain_locked(&relay_url, Instant::now())
+                let (cached, evicted) = state.take_idle_plain_locked(&relay_url, Instant::now());
+                let inline_shutdown = state.spawn_plain_shutdown_locked(evicted);
+                (cached, inline_shutdown)
             };
-            if !evicted.is_empty() {
-                tokio::spawn(shutdown_connections(evicted));
+            if !inline_shutdown.is_empty() {
+                shutdown_connections(inline_shutdown).await;
             }
             cached
         } else {
@@ -2867,6 +2947,7 @@ async fn fetch_plain_directory_events(
     let query_result: Result<(Vec<DirectoryRelayEventRecord>, bool), String> = async {
         let handles_ref = &handles;
         let cancel_ref = &cancel;
+        let pool_ref = pool.as_ref();
         let mut queries = futures::stream::iter(prepared_queries)
             .map(|(query, filter)| async move {
                 if cancel_ref.is_cancelled() {
@@ -2893,6 +2974,7 @@ async fn fetch_plain_directory_events(
                             budget,
                             read_deadline,
                             cancel_ref,
+                            pool_ref,
                         )
                         .await
                     }
@@ -2998,7 +3080,7 @@ async fn fetch_plain_directory_events(
     let can_return = !cancel.is_cancelled();
     let mut to_shutdown = Vec::new();
     if can_return && let Some(pool) = pool.as_ref() {
-        {
+        let inline_shutdown = {
             let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let now = Instant::now();
             for entry in acquired {
@@ -3015,10 +3097,11 @@ async fn fetch_plain_directory_events(
                     to_shutdown.push(slot.connection);
                 }
             }
-        }
+            state.spawn_plain_shutdown_locked(to_shutdown)
+        };
         schedule_plain_reaper(pool);
-        if !to_shutdown.is_empty() {
-            tokio::spawn(shutdown_connections(to_shutdown));
+        if !inline_shutdown.is_empty() {
+            shutdown_connections(inline_shutdown).await;
         }
     } else {
         to_shutdown.extend(
@@ -4303,6 +4386,11 @@ mod tests {
             "idle reaper must close pooled socket after PLAIN_CONNECTION_IDLE_TTL elapses"
         );
         assert_eq!(plane.lock_state().idle_plain_count(), 0);
+        assert!(
+            !plane.lock_state().plain_shutdown_tasks.is_empty(),
+            "idle reaper must hand TTL-expired sockets to plain_shutdown_tasks"
+        );
+        plane.shutdown(Duration::from_secs(2)).await;
         relay.server.abort();
     }
 
@@ -4379,6 +4467,11 @@ mod tests {
             assert!(
                 relay.req_rx.try_recv().is_err(),
                 "mid-stream disconnect after kept bytes must not trigger a redial"
+            );
+            assert_eq!(
+                plane.lock_state().plain_shutdown_tasks.len(),
+                1,
+                "evicting an unhealthy socket at return must track its shutdown in plain_shutdown_tasks"
             );
 
             // A subsequent fetch must dial a fresh connection because connection 0 was evicted.
@@ -4600,6 +4693,220 @@ mod tests {
             .flat_map(|(_, q)| q.into_iter().map(|e| e.connection))
             .collect();
         shutdown_connections(remaining).await;
+    }
+
+    #[tokio::test]
+    async fn plain_shutdown_tasks_reap_refuse_after_shutdown_and_abort_on_drop() {
+        let mut state = DirectoryRelayPlaneState::default();
+        let make_conn = || StrictConnection {
+            client: ScopedDirectoryClient::new(),
+        };
+
+        // Background shutdown tasks are tracked in `plain_shutdown_tasks` and
+        // completed handles are reaped on the next call.
+        let inline = state.spawn_plain_shutdown_locked(vec![make_conn()]);
+        assert!(inline.is_empty());
+        assert_eq!(state.plain_shutdown_tasks.len(), 1);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        state.plain_shutdown_tasks.spawn(async move {
+            let _ = done_tx.send(());
+        });
+        done_rx.await.unwrap();
+        // Yield until the spawned shutdown task completes, then confirm reaping.
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let inline = state.spawn_plain_shutdown_locked(Vec::new());
+                assert!(inline.is_empty());
+                if state.plain_shutdown_tasks.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed plain shutdown tasks must be reaped");
+
+        // Once shutting_down is set, no new tasks are spawned; connections are
+        // returned for inline shutdown outside the lock.
+        state.shutting_down = true;
+        let inline = state.spawn_plain_shutdown_locked(vec![make_conn()]);
+        assert_eq!(inline.len(), 1);
+        assert!(state.plain_shutdown_tasks.is_empty());
+        shutdown_connections(inline).await;
+
+        // Aborting a tracked `ScopedDirectoryClient` shutdown before its first
+        // poll must not invoke `ScopedDirectoryClient::drop`'s detached
+        // `runtime.spawn` fallback.
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+        // First confirm the metric detects the detached fallback on an
+        // untracked `ScopedDirectoryClient::drop`.
+        drop(ScopedDirectoryClient::new());
+        assert_eq!(
+            metrics.num_alive_tasks(),
+            baseline_tasks + 1,
+            "untracked ScopedDirectoryClient::drop must spawn its safety-net task"
+        );
+        timeout(Duration::from_secs(2), async {
+            while metrics.num_alive_tasks() > baseline_tasks {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("untracked drop safety-net task must finish");
+
+        let mut tracked_state = DirectoryRelayPlaneState::default();
+        assert!(
+            tracked_state
+                .spawn_plain_shutdown_locked(vec![make_conn()])
+                .is_empty()
+        );
+        assert_eq!(metrics.num_alive_tasks(), baseline_tasks + 1);
+        // Drop immediately before yielding so the JoinSet task is cancelled
+        // before its first poll.
+        drop(tracked_state);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            metrics.num_alive_tasks(),
+            baseline_tasks,
+            "aborting a tracked plain shutdown task must not spawn a detached Drop fallback"
+        );
+
+        // Dropping `DirectoryRelayPlaneState` aborts any in-flight shutdown task.
+        let (aborted_tx, aborted_rx) = oneshot::channel::<()>();
+        state.plain_shutdown_tasks.spawn(async move {
+            let _guard = aborted_tx;
+            std::future::pending::<()>().await;
+        });
+        drop(state);
+        assert!(
+            timeout(Duration::from_secs(2), aborted_rx)
+                .await
+                .expect("drop must abort in-flight plain shutdown task promptly")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_plane_shutdown_drains_and_aborts_plain_shutdown_tasks() {
+        // Case 1: `shutdown` awaits in-flight plain shutdown tasks within its budget.
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_clone = Arc::clone(&completed);
+        plane.lock_state().plain_shutdown_tasks.spawn(async move {
+            let _ = release_rx.await;
+            completed_clone.store(true, Ordering::Release);
+        });
+
+        let shutdown_plane = plane.clone();
+        let mut shutdown_task = tokio::spawn(async move {
+            shutdown_plane.shutdown(Duration::from_secs(2)).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !shutdown_task.is_finished(),
+            "shutdown must wait for in-flight plain shutdown tasks"
+        );
+        let _ = release_tx.send(());
+        timeout(Duration::from_secs(2), &mut shutdown_task)
+            .await
+            .expect("shutdown must complete once plain shutdown tasks finish")
+            .unwrap();
+        assert!(completed.load(Ordering::Acquire));
+
+        // Case 2: `shutdown` aborts plain shutdown tasks that exceed its budget
+        // and waits for them to finish before returning.
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let (aborted_tx, mut aborted_rx) = oneshot::channel::<()>();
+        plane.lock_state().plain_shutdown_tasks.spawn(async move {
+            let _guard = aborted_tx;
+            std::future::pending::<()>().await;
+        });
+        plane.shutdown(Duration::from_millis(20)).await;
+        assert!(
+            matches!(
+                aborted_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "timed-out plain shutdown task must already be aborted and dropped before shutdown returns"
+        );
+
+        // Case 3: timing out a tracked `ScopedDirectoryClient` shutdown does
+        // not leave a detached `Drop` fallback task running after `shutdown`.
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+        let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
+        let inline = plane
+            .lock_state()
+            .spawn_plain_shutdown_locked(vec![StrictConnection {
+                client: ScopedDirectoryClient::new(),
+            }]);
+        assert!(inline.is_empty());
+        plane.shutdown(Duration::ZERO).await;
+        assert_eq!(
+            metrics.num_alive_tasks(),
+            baseline_tasks,
+            "timed-out plane shutdown must not leave detached ScopedDirectoryClient drop tasks"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_redial_tracks_stale_socket_shutdown_in_pool() {
+        let keys = Keys::generate();
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"redial"}"#);
+        let relay = spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |connection, _| {
+            if connection == 0 {
+                PlainPoolRelayAction::DropBeforeReply
+            } else {
+                PlainPoolRelayAction::Answer
+            }
+        })
+        .await;
+
+        let relay_url = RelayUrl::parse(&relay.endpoint.0).unwrap();
+        let cancel = CancellationToken::new();
+        let conn = StrictConnection::connect(
+            &relay_url,
+            true,
+            Instant::now() + DIRECTORY_RELAY_CONNECT_WAIT,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let entry = PlainEndpointConnection::new(relay_url, conn, true);
+        let query = DirectoryEventQuery::new(0, vec![keys.public_key().to_hex()], 4);
+        let filter = directory_query_filter(&query, false).unwrap();
+        let limits = FiniteLimits {
+            max_items: usize::MAX,
+            max_event_bytes: DIRECTORY_REPLY_MAX_BYTES,
+            timeout: DIRECTORY_RELAY_FETCH_WAIT,
+        };
+        let budget = FiniteSharedBudget::new(DIRECTORY_REPLY_MAX_BYTES);
+        let pool = Arc::new(Mutex::new(DirectoryRelayPlaneState::default()));
+
+        let reply = fetch_plain_query_on_endpoint(
+            &entry,
+            filter,
+            limits,
+            &budget,
+            Instant::now() + DIRECTORY_RELAY_FETCH_WAIT,
+            &cancel,
+            Some(&pool),
+        )
+        .await
+        .expect("redial on empty reused disconnect must succeed");
+        assert_eq!(reply.events.len(), 1);
+        assert_eq!(
+            pool.lock().unwrap().plain_shutdown_tasks.len(),
+            1,
+            "redial must track the stale socket's shutdown in the pool's plain_shutdown_tasks"
+        );
+
+        let mut drained = std::mem::take(&mut pool.lock().unwrap().plain_shutdown_tasks);
+        while drained.join_next().await.is_some() {}
+        entry.slot.into_inner().connection.client.shutdown().await;
+        relay.server.abort();
     }
 
     #[tokio::test]
@@ -4825,6 +5132,7 @@ mod tests {
                 &budget,
                 deadline,
                 &cancel,
+                None,
             ),
         );
         let reply =
@@ -4846,7 +5154,8 @@ mod tests {
         let started = Instant::now();
         let deadline = started + DIRECTORY_RELAY_FETCH_WAIT;
         let timed_out_on_lock =
-            fetch_plain_query_on_endpoint(&entry, filter, limits, &budget, deadline, &cancel).await;
+            fetch_plain_query_on_endpoint(&entry, filter, limits, &budget, deadline, &cancel, None)
+                .await;
         let elapsed = started.elapsed();
         drop(write_guard);
         assert!(timed_out_on_lock.is_none());
