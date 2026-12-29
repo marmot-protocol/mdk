@@ -1,0 +1,3 @@
+### Fixed
+
+- `cgka-engine`: Keep unconsumed standalone proposals (such as `SelfRemove`) retained in `ConvergenceDeferred` while their source epoch remains within the retained anchor window, and buffer in-horizon past-epoch proposals into convergence instead of rejecting them as `Stale` (`Failed`). Previously, advancing past a proposal's epoch on one branch retired the proposal before a competing deeper branch committing it arrived, permanently preventing convergence onto the winning branch. Also keep higher-epoch candidate commits deferred rather than dropping them as invalid while an earlier-epoch commit is still waiting on a missing proposal.

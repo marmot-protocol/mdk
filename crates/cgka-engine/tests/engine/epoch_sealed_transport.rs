@@ -1062,3 +1062,186 @@ fn candidate_branch_recovery_enforces_copy_history_floor() {
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 }
+
+/// End-to-end production-visibility reproduction of the two proposal-retirement
+/// fork bugs:
+/// - `carol_late_proposal` advances 1 -> 2 before seeing Bob's epoch-1
+///   SelfRemove proposal (peeled via retained anchor 1).
+/// - `carol_early_proposal` sees Bob's epoch-1 SelfRemove proposal before
+///   advancing 1 -> 2 on Alice's branch.
+///
+/// Dave (still at epoch 1) then commits Bob's SelfRemove (1 -> 2), commits a
+/// follow-up (2 -> 3, sealed under Dave's epoch-2 exporter secret), and sends
+/// an epoch-3 application message (sealed under Dave's epoch-3 secret). Both
+/// Carol instances must materialize Dave's epoch-1 commit, speculatively peel
+/// Dave's epoch-2 commit and epoch-3 message, and converge to epoch 3.
+#[test]
+fn epoch_sealed_fork_converges_when_winning_branch_commits_in_horizon_self_remove_proposal() {
+    let build_current =
+        |id: &[u8], clock: Arc<dyn ConvergenceClock>| -> Engine<SqliteAccountStorage> {
+            let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+            EngineBuilder::new(storage)
+                .identity(pad32(id))
+                .account_identity_proof_signer(proof_signer(id))
+                .feature_registry(support::selfremove_registry())
+                .peeler(Box::new(EpochSealedPeeler))
+                .convergence_clock(clock)
+                .build()
+                .unwrap()
+        };
+    let sys_clock: Arc<dyn ConvergenceClock> = Arc::new(SystemConvergenceClock::default());
+    let mut alice = build_current(b"alice-es-prop", sys_clock.clone());
+    let mut bob = build_current(b"bob-es-prop", sys_clock.clone());
+    let mut carol_early = build_current(b"carol-early-es-prop", sys_clock.clone());
+    let mut carol_late = build_current(b"carol-late-es-prop", sys_clock);
+    let dave_clock = Arc::new(ManualConvergenceClock::new(1_000, 10_000));
+    let mut dave = build_current(b"dave-es-prop", dave_clock.clone());
+
+    let group_id = {
+        let kp = bob.fresh_key_package().unwrap();
+        let req = cgka_traits::engine::CreateGroupRequest {
+            name: "epoch-sealed-proposal-fork".into(),
+            description: String::new(),
+            members: vec![kp],
+            initial_admins: vec![],
+            required_features: vec![],
+            app_components: vec![],
+        };
+        let (gid, res) = alice.create_group(req).unwrap();
+        let welcomes = match res {
+            SendResult::FoundingGroupCreated { welcomes } => welcomes,
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        let welcome = support::raw_inbox::seal_and_bind(&mut alice, &welcomes)
+            .into_iter()
+            .next()
+            .unwrap();
+        join_raw(&mut bob, welcome).unwrap();
+        gid
+    };
+    let (invite_carol_early, welcome_carol_early) = invite_with_welcome(
+        &mut alice,
+        &group_id,
+        carol_early.fresh_key_package().unwrap(),
+    );
+    join_raw(&mut carol_early, welcome_carol_early).unwrap();
+    bob.ingest(route_group_message(invite_carol_early, &group_id))
+        .unwrap();
+    converge_at(&mut bob, &group_id, u64::MAX);
+
+    let (invite_carol_late, welcome_carol_late) = invite_with_welcome(
+        &mut alice,
+        &group_id,
+        carol_late.fresh_key_package().unwrap(),
+    );
+    join_raw(&mut carol_late, welcome_carol_late).unwrap();
+    for peer in [&mut bob, &mut carol_early] {
+        peer.ingest(route_group_message(invite_carol_late.clone(), &group_id))
+            .unwrap();
+        converge_at(peer, &group_id, u64::MAX);
+    }
+
+    let (invite_dave, welcome_dave) =
+        invite_with_welcome(&mut alice, &group_id, dave.fresh_key_package().unwrap());
+    join_raw(&mut dave, welcome_dave).unwrap();
+    for peer in [&mut bob, &mut carol_early, &mut carol_late] {
+        peer.ingest(route_group_message(invite_dave.clone(), &group_id))
+            .unwrap();
+        converge_at(peer, &group_id, u64::MAX);
+    }
+    let fork_epoch = alice.epoch(&group_id).unwrap();
+    assert_eq!(bob.epoch(&group_id).unwrap(), fork_epoch);
+    assert_eq!(carol_early.epoch(&group_id).unwrap(), fork_epoch);
+    assert_eq!(carol_late.epoch(&group_id).unwrap(), fork_epoch);
+    assert_eq!(dave.epoch(&group_id).unwrap(), fork_epoch);
+
+    // Bob emits a SelfRemove proposal at `fork_epoch` (sealed under fork_epoch).
+    let leave_proposal = match bob
+        .send(SendIntent::Leave {
+            group_id: group_id.clone(),
+        })
+        .unwrap()
+    {
+        SendResult::Proposal { msg } => route_group_message(msg, &group_id),
+        other => panic!("expected Leave proposal, got {other:?}"),
+    };
+
+    // Alice advances fork_epoch -> fork_epoch + 1 without seeing Bob's proposal.
+    let alice_commit = route_group_message(self_update(&mut alice, &group_id), &group_id);
+
+    // carol_early sees the proposal BEFORE Alice's commit (Failure Mode B).
+    carol_early.ingest(leave_proposal.clone()).unwrap();
+    carol_early.ingest(alice_commit.clone()).unwrap();
+    converge_at(&mut carol_early, &group_id, u64::MAX);
+    assert_eq!(
+        carol_early.epoch(&group_id).unwrap(),
+        EpochId(fork_epoch.0 + 1)
+    );
+
+    // carol_late sees Alice's commit FIRST, then Bob's past-epoch proposal
+    // peeled via retained anchor `fork_epoch` (Failure Mode A).
+    carol_late.ingest(alice_commit).unwrap();
+    converge_at(&mut carol_late, &group_id, u64::MAX);
+    assert_eq!(
+        carol_late.epoch(&group_id).unwrap(),
+        EpochId(fork_epoch.0 + 1)
+    );
+    carol_late.ingest(leave_proposal.clone()).unwrap();
+
+    // Dave (still at `fork_epoch`) commits Bob's SelfRemove (fork_epoch -> +1),
+    // extends (+1 -> +2, sealed under Dave's +1 secret), and sends an app
+    // message at +2 (sealed under Dave's +2 secret).
+    dave.ingest(leave_proposal).unwrap();
+    dave_clock.advance_ms(2_000);
+    dave.advance_convergence(&group_id).unwrap();
+    let dave_auto = dave.drain_auto_publish();
+    assert_eq!(dave_auto.len(), 1);
+    let dave_commit_1 = route_group_message(dave_auto[0].msg.clone(), &group_id);
+    dave.confirm_published(dave_auto[0].pending).unwrap();
+    let dave_commit_2 = route_group_message(self_update(&mut dave, &group_id), &group_id);
+    let expected_payload = support::app_payload_for(&dave, "hello from winning branch");
+    let dave_app = match dave
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: expected_payload.clone(),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap()
+    {
+        SendResult::ApplicationMessage { msg, .. } => route_group_message(msg, &group_id),
+        other => panic!("expected ApplicationMessage, got {other:?}"),
+    };
+    let winning_epoch = EpochId(fork_epoch.0 + 2);
+    assert_eq!(dave.epoch(&group_id).unwrap(), winning_epoch);
+
+    for (label, peer) in [
+        ("carol_early", &mut carol_early),
+        ("carol_late", &mut carol_late),
+    ] {
+        peer.drain_events();
+        peer.ingest(dave_commit_1.clone()).unwrap();
+        peer.ingest(dave_commit_2.clone()).unwrap();
+        peer.ingest(dave_app.clone()).unwrap();
+        for _ in 0..4 {
+            let _ = peer
+                .converge_and_drain_queued_outbound_intents(&group_id, u64::MAX)
+                .unwrap();
+        }
+        converge_at(peer, &group_id, u64::MAX);
+        assert_eq!(
+            peer.epoch(&group_id).unwrap(),
+            winning_epoch,
+            "{label} must converge to Dave's winning branch"
+        );
+        let events = peer.drain_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                cgka_traits::engine::GroupEvent::MessageReceived { payload, .. }
+                    if payload == &expected_payload
+            )),
+            "{label} must decrypt and deliver the winning branch's app message; got {events:?}"
+        );
+    }
+}

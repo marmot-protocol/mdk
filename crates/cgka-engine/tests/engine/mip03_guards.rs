@@ -862,18 +862,17 @@ fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
     assert!(
         matches!(
             outcome,
-            IngestOutcome::Stale {
-                reason: cgka_traits::ingest::StaleReason::AlreadyAtEpoch {
-                    current: cgka_traits::types::EpochId(2),
-                    msg_epoch: cgka_traits::types::EpochId(1),
-                }
+            IngestOutcome::Buffered {
+                epoch: cgka_traits::types::EpochId(1),
+                ..
             }
         ),
-        "wrong-epoch proposal should retain the stale distinction, got {outcome:?}"
+        "in-horizon past-epoch proposal should be buffered for convergence without scheduling auto-commit, got {outcome:?}"
     );
     assert!(alice.drain_auto_publish().is_empty());
-    // OpenMLS owns WrongEpoch admission. Observe its real store and the actual
-    // SelfRemove timer, without forbidding harmless convergence wakeups.
+    // A past-epoch proposal must never enter live OpenMLS `pending_proposals`
+    // or arm the SelfRemove auto-commit timer, and without a parked commit at
+    // epoch 1 it must not open a convergence pass.
     let fresh = MlsGroup::load(
         alice_storage.mls_storage(),
         &openmls::group::GroupId::from_slice(group_id.as_slice()),
@@ -895,6 +894,61 @@ fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
             .scheduled_self_remove_auto_commit_delay_ms(&group_id)
             .unwrap(),
         None
+    );
+
+    // Once the group advances beyond the rewind horizon (default max_rewind = 5),
+    // a newly arriving proposal from epoch 3 has no retained anchor and still
+    // takes the terminal `Stale { AlreadyAtEpoch }` path.
+    let (mut carol, carol_storage) = current_with_storage(b"carol-stale-proposal");
+    let (_, carol_welcome) = {
+        let res = alice
+            .send(SendIntent::Invite {
+                group_id: group_id.clone(),
+                key_packages: vec![carol.fresh_key_package().unwrap()],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        match res {
+            SendResult::GroupEvolution {
+                msg,
+                welcomes,
+                pending,
+            } => {
+                let w = crate::support::raw_inbox::seal_and_bind(&mut alice, &welcomes)
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                alice.confirm_published(pending).unwrap();
+                (msg, w)
+            }
+            other => panic!("expected GroupEvolution, got {other:?}"),
+        }
+    };
+    crate::support::raw_inbox::join_raw(&mut carol, carol_welcome).unwrap();
+    let beyond_horizon_self_remove =
+        raw_self_remove_proposal(&carol_storage, &crypto, &carol.self_id(), &group_id);
+    for step in 0..6 {
+        publish(
+            &mut alice,
+            SendIntent::UpdateGroupData {
+                group_id: group_id.clone(),
+                name: Some(format!("advanced-{step}")),
+                description: None,
+            },
+        );
+    }
+    let beyond_outcome = alice.ingest(beyond_horizon_self_remove).unwrap();
+    assert!(
+        matches!(
+            beyond_outcome,
+            IngestOutcome::Stale {
+                reason: cgka_traits::ingest::StaleReason::AlreadyAtEpoch {
+                    current: cgka_traits::types::EpochId(9),
+                    msg_epoch: cgka_traits::types::EpochId(3),
+                }
+            }
+        ),
+        "beyond-horizon past-epoch proposal should still return AlreadyAtEpoch, got {beyond_outcome:?}"
     );
     let fresh = MlsGroup::load(
         alice_storage.mls_storage(),

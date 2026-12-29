@@ -38,8 +38,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use cgka_conformance_simulator::canonicalization::{
     AlreadySeen, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState,
-    ConvergenceStatus, DeferredMessageReason, DroppedMessageReason, InvalidatedAppMessageReason,
-    MaterializedCandidate, MessageKind, PeeledMessage, PeeledMessageKind, canonicalize,
+    ConvergenceStatus, DeferredMessageReason, InvalidatedAppMessageReason, MaterializedCandidate,
+    MessageKind, PeeledMessage, PeeledMessageKind, canonicalize,
 };
 use cgka_conformance_simulator::convergence::{
     AppWitness, BranchCandidate, ConvergencePolicy, is_branch_eligible, select_canonical_branch,
@@ -855,22 +855,22 @@ fn canonical_dispositions_are_order_invariant(case: CanonicalDispositionCase) {
         "eligible losing-branch proposals are deferred",
     );
 
-    let dropped_stale_proposals: BTreeSet<String> = observed
-        .dropped_messages
+    let deferred_pending_proposals: BTreeSet<String> = observed
+        .deferred_messages
         .iter()
         .filter(|message| {
             message.kind == MessageKind::Proposal
-                && message.reason == DroppedMessageReason::InvalidAgainstCandidateState
+                && message.reason == DeferredMessageReason::AwaitingCanonicalCommit
         })
         .map(|message| message.message_id.clone())
         .collect();
-    let expected_stale_proposals: BTreeSet<String> = (0..case.pending_proposals)
+    let expected_pending_proposals: BTreeSet<String> = (0..case.pending_proposals)
         .map(|i| format!("pending-proposal-{i}"))
         .collect();
     prop_assert(
-        dropped_stale_proposals,
-        expected_stale_proposals,
-        "unconsumed proposals behind the selected tip are dropped",
+        deferred_pending_proposals,
+        expected_pending_proposals,
+        "unconsumed in-horizon proposals remain deferred awaiting a competing commit",
     );
 
     let already_seen_ids: BTreeSet<String> = observed

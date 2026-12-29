@@ -1486,10 +1486,43 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             false
         };
+        // A past-epoch standalone proposal within the retained anchor window
+        // can still be referenced by a rival commit from a peer that has not
+        // yet advanced to `current_epoch` (for example, a SelfRemove committed
+        // on a competing branch). Buffer it into convergence rather than
+        // falling through to canonical `WrongEpoch` / terminal `Failed`, while
+        // keeping it out of live `pending_proposals` and auto-commit timers.
+        // Unlike a rival commit, an unanchored proposal never halts the group.
+        let past_epoch_proposal_should_enter_convergence = if msg_content_type
+            == ContentType::Proposal
+            && below_this_copys_history.is_none()
+            && msg_epoch < current_epoch
+            && current_epoch.0.saturating_sub(msg_epoch.0)
+                <= self.convergence_policy.convergence.max_rewind_commits
+        {
+            let anchored_epochs: std::collections::BTreeSet<u64> = self
+                .storage
+                .list_group_snapshots(&group_id)?
+                .into_iter()
+                .filter_map(|name| retained_anchor_epoch_from_snapshot_name(&name))
+                .collect();
+            anchored_epochs.contains(&msg_epoch.0)
+                || self.active_pass_has_anchored_commit_below(
+                    &group_id,
+                    msg_epoch,
+                    &anchored_epochs,
+                )?
+        } else {
+            false
+        };
         let future_application = msg_content_type == ContentType::Application
             && below_this_copys_history.is_none()
             && msg_epoch > current_epoch;
-        if non_commit_evidence || commit_should_enter_convergence || future_application {
+        if non_commit_evidence
+            || commit_should_enter_convergence
+            || past_epoch_proposal_should_enter_convergence
+            || future_application
+        {
             let wrapper_retirement_reason = if recovered_from_candidate_branch {
                 "recovered_under_candidate_branch"
             } else if evidence_for_a_contested_pass {
@@ -2862,18 +2895,22 @@ impl<S: StorageProvider> Engine<S> {
             drain,
         } = handoff;
         let now = self.convergence_now();
-        self.buffer_openmls_convergence_message_with_time(
-            &group_id,
-            openmls_msg.clone(),
-            now,
-            Some(raw_msg_id),
-        )
-        .map_err(|e| EngineError::Backend(format!("buffer convergence: {e}")))?;
+        let disposition = self
+            .buffer_openmls_convergence_message_with_time(
+                &group_id,
+                openmls_msg.clone(),
+                now,
+                Some(raw_msg_id),
+            )
+            .map_err(|e| EngineError::Backend(format!("buffer convergence: {e}")))?;
         self.retire_raw_wrapper(raw_msg_id, &msg.id, wrapper_retirement_reason)?;
-        if drain == ConvergenceDrain::DeferredToCaller {
-            // Durably buffered and awaiting the caller's single drain. There is
-            // no verdict to report yet — by design: the point of deferring is
-            // that no verdict be reached until the whole batch is in.
+        if disposition
+            == crate::distributed_convergence::BufferConvergenceDisposition::ParkedDormantProposal
+            || drain == ConvergenceDrain::DeferredToCaller
+        {
+            // Either parked dormantly in `ConvergenceDeferred` (a past-epoch
+            // proposal with no parked commit waiting for it) or durably
+            // buffered awaiting the caller's single drain.
             return Ok(IngestOutcome::Buffered {
                 group_id,
                 epoch: row_epoch,

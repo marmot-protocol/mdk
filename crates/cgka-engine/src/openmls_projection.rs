@@ -789,21 +789,23 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
         // Fail open on unreadable rows, exactly as the stale-deferred sweep
         // does: this maintenance path must not turn unrelated storage damage
         // into a failed repair.
-        let Some(source_epoch) = stored_commit_epoch(&record.payload) else {
+        let Some((kind, source_epoch)) = stored_commit_or_proposal_epoch(&record.payload) else {
             continue;
         };
         if source_epoch >= replacement_epoch {
             continue;
         }
         storage.update_message_state(&record.id, MessageState::EpochInvalidated)?;
-        crate::ratchet_tree_custody::condemn_blob_for_commit(
-            storage,
-            group_id,
-            &record.id,
-            "epoch_invalidated",
-            true,
-            now,
-        )?;
+        if kind == OpenMlsContentKind::Commit {
+            crate::ratchet_tree_custody::condemn_blob_for_commit(
+                storage,
+                group_id,
+                &record.id,
+                "epoch_invalidated",
+                true,
+                now,
+            )?;
+        }
         retired.push((record.id, EpochId(source_epoch)));
     }
     Ok(retired)
@@ -923,15 +925,16 @@ pub(crate) struct RefusedRowRepair {
     pub(crate) released: usize,
 }
 
-/// Retire deferred commits that can no longer enter the retained candidate
-/// graph.
+/// Retire deferred commits and proposals that can no longer enter the retained
+/// candidate graph.
 ///
 /// The pass seeder intentionally lists only rows at or above the retained
-/// anchor. Without this pre-seed sweep, an orphaned commit that aged below the
-/// anchor would stop being admitted before canonicalization could give it a
-/// terminal disposition, leaving it `ConvergenceDeferred` forever. Malformed,
-/// non-OpenMLS, and non-commit rows remain untouched: this maintenance path
-/// must not turn old unrelated storage damage into a convergence failure.
+/// anchor. Without this pre-seed sweep, an orphaned commit or unconsumed
+/// proposal that aged below the anchor would stop being admitted before
+/// canonicalization could give it a terminal disposition, leaving it
+/// `ConvergenceDeferred` forever. Malformed, non-OpenMLS, and other rows
+/// remain untouched: this maintenance path must not turn old unrelated storage
+/// damage into a convergence failure.
 pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -947,7 +950,8 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
         let mut retired = Vec::new();
 
         for record in records {
-            let Some(source_epoch) = stored_commit_epoch(&record.payload) else {
+            let Some((kind, source_epoch)) = stored_commit_or_proposal_epoch(&record.payload)
+            else {
                 continue;
             };
             if source_epoch >= retained_anchor_epoch {
@@ -955,17 +959,19 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
             }
 
             storage.update_message_state(&record.id, MessageState::EpochInvalidated)?;
-            crate::ratchet_tree_custody::condemn_blob_for_commit(
-                storage,
-                group_id,
-                &record.id,
-                "epoch_invalidated",
-                true,
-                now,
-            )
-            .map_err(|e| {
-                OpenMlsProjectionError::Storage(format!("condemn invalidated blob: {e:?}"))
-            })?;
+            if kind == OpenMlsContentKind::Commit {
+                crate::ratchet_tree_custody::condemn_blob_for_commit(
+                    storage,
+                    group_id,
+                    &record.id,
+                    "epoch_invalidated",
+                    true,
+                    now,
+                )
+                .map_err(|e| {
+                    OpenMlsProjectionError::Storage(format!("condemn invalidated blob: {e:?}"))
+                })?;
+            }
             retired.push((record.id, EpochId(source_epoch)));
         }
 
@@ -973,11 +979,13 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
     })
 }
 
-fn stored_commit_epoch(payload: &[u8]) -> Option<u64> {
+fn stored_commit_or_proposal_epoch(payload: &[u8]) -> Option<(OpenMlsContentKind, u64)> {
     let stored = StoredMessagePayload::decode(payload).ok()?;
     let projection = project_mls_message(&stored.as_openmls_wire()?.payload).ok()?;
     match projection.kind {
-        OpenMlsContentKind::Commit => projection.source_epoch,
+        OpenMlsContentKind::Commit | OpenMlsContentKind::Proposal => {
+            Some((projection.kind, projection.source_epoch?))
+        }
         _ => None,
     }
 }
@@ -1842,10 +1850,22 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
             // candidate graph exactly like processed commits and application
             // witnesses; canonical apply skips one already consumed by an
             // accepted prefix using its authenticated source epoch.
-            OpenMlsContentKind::Proposal
-                if source_epoch.is_some_and(|epoch| epoch >= effective_floor) =>
-            {
-                pending_messages.push(message)
+            OpenMlsContentKind::Proposal => {
+                let Some(source_epoch) = source_epoch else {
+                    continue;
+                };
+                if source_epoch < effective_floor {
+                    if unresolved_commit_state(record.state) {
+                        stale_commit_drops.push(DroppedMessage {
+                            message_id: hex::encode(message.id.as_slice()),
+                            kind: MessageKind::Proposal,
+                            reason: DroppedMessageReason::BeyondAnchor,
+                            rejection_category: None,
+                        });
+                    }
+                    continue;
+                }
+                pending_messages.push(message);
             }
             // App messages within the retained window are admitted for scoring
             // when fresh (`Created`/`Retryable`/`Sent`, to be delivered) AND when
@@ -1868,7 +1888,7 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
                 pending_messages.push(message)
             }
             OpenMlsContentKind::Welcome | OpenMlsContentKind::Other => {}
-            OpenMlsContentKind::Proposal | OpenMlsContentKind::Application => {}
+            OpenMlsContentKind::Application => {}
         }
     }
 
@@ -2424,8 +2444,9 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
     // every candidate parent state. Track those failed probes separately from
     // commits that materialize on at least one branch: only the former are
     // terminal once the BFS has exhausted every reachable parent (#962).
-    let mut replay_rejected_commit_ids = BTreeSet::new();
+    let mut replay_rejected_commit_ids = BTreeMap::new();
     let mut waiting_for_proposal = BTreeSet::new();
+    let mut min_waiting_proposal_epoch: Option<u64> = None;
     let mut materialized_commit_ids = BTreeSet::new();
     let mut seen_paths = BTreeSet::from([Vec::<[u8; 32]>::new()]);
 
@@ -2461,10 +2482,16 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
                     }
                     CandidatePathProbeResult::MissingProposal => {
                         waiting_for_proposal.insert(commit.message.id.to_string());
+                        min_waiting_proposal_epoch = Some(
+                            min_waiting_proposal_epoch
+                                .map_or(commit.source_epoch, |min| min.min(commit.source_epoch)),
+                        );
                         continue;
                     }
                     CandidatePathProbeResult::Materialized(None) => {
-                        replay_rejected_commit_ids.insert(commit.message.id.to_string());
+                        replay_rejected_commit_ids
+                            .entry(commit.message.id.to_string())
+                            .or_insert(commit.source_epoch);
                         continue;
                     }
                     CandidatePathProbeResult::RejectedProposal {
@@ -2535,8 +2562,13 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
         }
     }
 
-    for message_id in replay_rejected_commit_ids.difference(&materialized_commit_ids) {
-        if waiting_for_proposal.contains(message_id) {
+    for (message_id, source_epoch) in &replay_rejected_commit_ids {
+        if materialized_commit_ids.contains(message_id) {
+            continue;
+        }
+        if waiting_for_proposal.contains(message_id)
+            || min_waiting_proposal_epoch.is_some_and(|waiting_epoch| waiting_epoch < *source_epoch)
+        {
             continue;
         }
         invalid_commit_drops.push(DroppedMessage {
