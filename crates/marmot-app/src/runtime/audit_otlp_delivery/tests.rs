@@ -1,5 +1,8 @@
 use super::*;
 use crate::AuditLogSettings;
+use crate::runtime::account_worker::AccountCatchUpOutcome;
+use crate::runtime::{AccountWorkerCommand, GroupCommand, LifecycleCommand, ManagedAccountWorker};
+use cgka_traits::GroupId;
 use marmot_account::AccountHome;
 use marmot_forensics::{AuditEventKind, AuditRecord};
 use std::path::PathBuf;
@@ -304,6 +307,80 @@ async fn configured_activity_trigger_delivers_v5_rows() {
     })
     .await
     .unwrap();
+    f.runtime.shutdown_and_close().await.unwrap();
+}
+
+/// The audit rows of a new group picture are delivered soon after the change,
+/// like those of every other group change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_image_change_delivers_v5_rows() {
+    let f = Fixture::new();
+    let (endpoint, observed, release, server) = held_receiver(200).await;
+    f.configure_sender(endpoint, "test-token");
+    f.runtime
+        .set_audit_log_batch_window_for_test(std::time::Duration::ZERO);
+    let (commands, mut received) = crate::runtime::test_worker_channel(1);
+    let (shutdown, _stopped) = oneshot::channel();
+    let worker = tokio::spawn(async move {
+        while let Some(command) = received.recv().await {
+            match command {
+                AccountWorkerCommand::Group(command) => {
+                    let GroupCommand::UpdateGroupImage { respond, .. } = *command else {
+                        panic!("expected the image change");
+                    };
+                    let _ = respond.send(Ok(crate::SendSummary {
+                        published: 1,
+                        message_ids: Vec::new(),
+                        accept_disposition: Default::default(),
+                        maintenance_disposition: Default::default(),
+                    }));
+                }
+                AccountWorkerCommand::Lifecycle(command) => {
+                    let LifecycleCommand::CatchUp { respond } = *command else {
+                        panic!("expected the catch-up after it");
+                    };
+                    let _ = respond.send(AccountCatchUpOutcome {
+                        start_seq: 1,
+                        result: Ok(()),
+                    });
+                }
+                _ => panic!("expected only the image change and its catch-up"),
+            }
+        }
+    });
+    let account = f.app.account_home().account("alice").unwrap();
+    f.runtime.accounts().workers.lock().await.insert(
+        account.account_id_hex,
+        ManagedAccountWorker {
+            ready: true,
+            media_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+            handle: worker,
+            commands,
+            shutdown,
+            unit: Default::default(),
+            read_state: Default::default(),
+            relay_checks: tokio::sync::watch::channel(Default::default()).1,
+            tasks: Default::default(),
+        },
+    );
+
+    f.runtime
+        .update_group_image(
+            "alice",
+            &GroupId::new([1; 16]),
+            vec![0; 4],
+            "image/png".into(),
+        )
+        .await
+        .unwrap();
+
+    let wire = tokio::time::timeout(std::time::Duration::from_secs(10), observed)
+        .await
+        .expect("the change asks for an upload")
+        .unwrap();
+    assert!(!sent_bodies(&wire).is_empty());
+    release.send(()).unwrap();
+    server.await.unwrap();
     f.runtime.shutdown_and_close().await.unwrap();
 }
 

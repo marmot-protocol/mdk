@@ -983,7 +983,7 @@ Emitted around transport peeler results at the engine boundary.
 | `fallback_snapshot_name` | Snapshot name that recovered the peel, present only for successful fallback peels. |
 | `fallback_snapshot_source_epoch` | Epoch represented by the fallback snapshot. |
 | `fallback_attempt_count` | Number of historical snapshots attempted before success. |
-| `error_kind` | Stable peeler error bucket for raw peeler errors. |
+| `error_kind` | Stable peeler error bucket: a raw peeler error, or the first failure of a recovered peel. |
 | `detail` | Optional detail string. |
 
 Current `detail` behavior:
@@ -993,8 +993,8 @@ Current `detail` behavior:
 - Raw `decrypt_failed` peeler errors are not emitted as standalone `peeler_outcome` rows. They are expected for
   future-epoch messages, pre-join messages, and retained-snapshot fallback; the eventual fallback success or deferred
   message-state transition records the useful forensic breadcrumb.
-- A recovered decrypt failure records `detail = "recovered_after_decrypt_failed"` with `fallback_snapshot_used = true`.
-- A recovered stale epoch records `detail = "recovered_after_stale_epoch"` with `fallback_snapshot_used = true`.
+- A recovered peel has no detail. It has `outcome = "success"` and `fallback_snapshot_used = true`, and its `error_kind`,
+  `decrypt_failed` or `stale_epoch`, says what the first attempt failed with.
 
 Metadata notes:
 

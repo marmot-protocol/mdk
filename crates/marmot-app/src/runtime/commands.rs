@@ -151,7 +151,6 @@ impl AccountManager {
         let commands = self.worker_commands(account_ref).await?;
         let outcome = commands.request(APP_WAIT, command).await?;
         self.catch_up_committed(commands, method).await;
-        self.schedule_audit_log_tracker_update(method);
         Ok(outcome)
     }
 
@@ -504,6 +503,7 @@ impl AccountManager {
     /// changing the mutation's result. Once the command worker has confirmed
     /// a publish, a read-side catch-up fault cannot roll it back; surfacing
     /// that fault would tell the host to retry work already visible to peers.
+    /// Both leave audit rows, so an audit upload is asked for last.
     async fn catch_up_committed(&self, command: WorkerCommands, method: &'static str) {
         let observation = self
             .shared
@@ -520,6 +520,7 @@ impl AccountManager {
                 "committed mutation succeeded but post-mutation catch-up failed; state will refresh on the next cycle"
             );
         }
+        self.schedule_audit_log_tracker_update(method);
     }
 
     pub(super) fn spawn_create_catch_up(&self, command: WorkerCommands) {

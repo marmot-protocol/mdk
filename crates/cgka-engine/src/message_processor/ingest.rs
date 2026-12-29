@@ -1089,15 +1089,11 @@ impl<S: StorageProvider> Engine<S> {
                             fallback_snapshot_name: Some(recovery.source.label()),
                             fallback_snapshot_source_epoch: Some(recovery.source_epoch.0),
                             fallback_attempt_count: Some(recovery.attempt_count),
-                            error_kind: None,
-                            detail: Some(
-                                if matches!(miss, PeelerError::StaleEpoch { .. }) {
-                                    "recovered_after_stale_epoch"
-                                } else {
-                                    "recovered_after_decrypt_failed"
-                                }
-                                .to_string(),
+                            // What the first attempt failed with.
+                            error_kind: Some(
+                                crate::audit_helpers::peeler_error_kind(&miss).to_string(),
                             ),
+                            detail: None,
                         },
                     );
                     recovery.peeled

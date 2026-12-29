@@ -3522,7 +3522,7 @@ fn spawn_directory_notification_forwarder(
                     RelayMessage::Closed {
                         subscription_id,
                         message,
-                    } if message.starts_with("auth-required:")
+                    } if directory::unwrapped_reason(&message).starts_with("auth-required:")
                         && directory
                             .mark_auth_required(subscription_id.as_str(), relay_url.as_str())
                             .await =>

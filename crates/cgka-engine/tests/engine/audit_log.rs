@@ -19,7 +19,7 @@ use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, Tra
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use marmot_forensics::{
     AuditEventContext, AuditEventKind, AuditHumanActionContext, AuditRecord, AuditTransportContext,
-    AuditTransportWire, ForensicRecorder, JsonlRecorder, SharedRecorder,
+    AuditTransportWire, ForensicRecorder, JsonlRecorder, PeelerOutcomeKind, SharedRecorder,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -793,6 +793,70 @@ fn ignored_replays_record_only_their_outcome() {
         "the outcome keeps the wire evidence transport_received carried"
     );
     assert!(replay_transport["wire"]["transport_group_ref"].is_string());
+}
+
+/// A message that only an earlier epoch's state opens counts as read, and its
+/// row still says what the first attempt failed with.
+#[test]
+fn a_recovered_message_keeps_its_first_failure_in_the_audit_row() {
+    use support::epoch_sealed_peeler::EpochSealedPeeler;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let audit = jsonl_audit(&path, "recovered-message");
+    let mut alice = current_profile_engine(b"late-alice", Box::new(EpochSealedPeeler), None);
+    let mut bob = current_profile_engine(b"late-bob", Box::new(EpochSealedPeeler), Some(&audit));
+    let key_package = bob.fresh_key_package().unwrap();
+    let (group_id, SendResult::FoundingGroupCreated { welcomes }) = alice
+        .create_group(group_request(vec![key_package]))
+        .unwrap()
+    else {
+        panic!("expected a founding Welcome");
+    };
+    let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
+    join_raw(&mut bob, welcome).unwrap();
+
+    let payload = support::app_payload_for(&alice, "sent before the commit");
+    let SendResult::ApplicationMessage { msg: late, .. } = alice
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload,
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected an application message");
+    };
+    let commit = support::self_update(&mut alice, &group_id);
+    bob.ingest(support::route(commit, &group_id)).unwrap();
+    support::converge_at(&mut bob, &group_id, u64::MAX);
+    assert_eq!(
+        bob.epoch(&group_id).unwrap(),
+        alice.epoch(&group_id).unwrap()
+    );
+
+    let outcome = bob.ingest(support::route(late.clone(), &group_id)).unwrap();
+    assert!(matches!(outcome, IngestOutcome::Processed), "{outcome:?}");
+    drop(bob);
+
+    let late_ref = support::v5_msg_ref(&late.id);
+    let recovered = read_events(&path)
+        .into_iter()
+        .find_map(|event| match event.kind {
+            AuditEventKind::PeelerOutcome {
+                msg_id,
+                outcome,
+                fallback_snapshot_used: true,
+                error_kind,
+                ..
+            } if msg_id == late_ref => Some((outcome, error_kind)),
+            _ => None,
+        });
+    assert_eq!(
+        recovered,
+        Some((PeelerOutcomeKind::Success, Some("decrypt_failed".into())))
+    );
 }
 
 /// Queued logical sends retain their audit identity when a fresh engine prepares
