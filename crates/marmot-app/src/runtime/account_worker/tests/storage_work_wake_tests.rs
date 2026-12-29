@@ -35,10 +35,13 @@ fn op_count(runtime: &MarmotAppRuntime, operation: RuntimeOp) -> u64 {
     runtime_op_snapshot(runtime, operation).completed
 }
 
+const BLOCKING_WORK_WALL_DEADLINE: Duration = Duration::from_secs(30);
+
 fn any_housekeeping_in_flight(runtime: &MarmotAppRuntime) -> bool {
     [
         RuntimeOp::WorkerAttachmentPass,
         RuntimeOp::WorkerPresentationPass,
+        RuntimeOp::WorkerMaintenanceCompaction,
         RuntimeOp::WorkerMaintenanceHousekeepingBatch,
         RuntimeOp::WorkerMediaSweep,
         RuntimeOp::WorkerUploadPromotion,
@@ -110,14 +113,61 @@ impl SettledWorkerFixture {
         fixture
     }
 
+    /// Waits for any in-flight `spawn_blocking` housekeeping / media-sweep work
+    /// to finish without advancing paused Tokio virtual time.
     async fn wait_until_blocking_idle(&self) {
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + BLOCKING_WORK_WALL_DEADLINE;
+        loop {
+            tokio::task::yield_now().await;
             if !any_housekeeping_in_flight(&self.runtime) {
-                return;
+                // Give a just-woken worker turn one more poll to spawn any
+                // chained follow-up blocking work before declaring idle.
+                tokio::task::yield_now().await;
+                if !any_housekeeping_in_flight(&self.runtime) {
+                    return;
+                }
             }
-            tokio::time::advance(Duration::from_millis(5)).await;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "blocking housekeeping or media sweep did not finish within {} s",
+                BLOCKING_WORK_WALL_DEADLINE.as_secs()
+            );
+            std::thread::yield_now();
         }
-        panic!("blocking housekeeping or media sweep did not finish");
+    }
+
+    /// Waits until `ready()` holds, advancing paused virtual time in `step`
+    /// increments (at most `max_steps`) only while no blocking housekeeping or
+    /// media-sweep work is in flight.
+    async fn wait_with_paused_steps(
+        &self,
+        what: &str,
+        step: Duration,
+        max_steps: u32,
+        mut ready: impl FnMut() -> bool,
+    ) -> bool {
+        let wall_deadline = std::time::Instant::now() + BLOCKING_WORK_WALL_DEADLINE;
+        let mut virtual_steps = 0_u32;
+        loop {
+            tokio::task::yield_now().await;
+            if ready() {
+                return true;
+            }
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "{what} timed out after {} s waiting on in-flight blocking work",
+                BLOCKING_WORK_WALL_DEADLINE.as_secs()
+            );
+            if any_housekeeping_in_flight(&self.runtime) {
+                std::thread::yield_now();
+                continue;
+            }
+            if virtual_steps >= max_steps {
+                return false;
+            }
+            virtual_steps += 1;
+            tokio::time::advance(step).await;
+        }
     }
 
     /// Runs startup passes/housekeeping across paused 15 s ticks until two
@@ -132,31 +182,37 @@ impl SettledWorkerFixture {
             )
         };
         // Wait for initial startup attachment pass and housekeeping batch.
-        for _ in 0..200 {
-            if op_count(&self.runtime, RuntimeOp::WorkerAttachmentPass) > 0
-                && op_count(&self.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > 0
-                && !any_housekeeping_in_flight(&self.runtime)
-            {
-                break;
-            }
-            tokio::time::advance(Duration::from_millis(25)).await;
-        }
         assert!(
-            op_count(&self.runtime, RuntimeOp::WorkerAttachmentPass) > 0
-                && op_count(&self.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > 0,
+            self.wait_with_paused_steps(
+                "startup attachment pass and housekeeping batch",
+                Duration::from_millis(25),
+                200,
+                || {
+                    op_count(&self.runtime, RuntimeOp::WorkerAttachmentPass) > 0
+                        && op_count(&self.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch)
+                            > 0
+                        && !any_housekeeping_in_flight(&self.runtime)
+                },
+            )
+            .await,
             "startup attachment pass and housekeeping batch must complete"
         );
         let mut quiet = 0;
         for _ in 0..12 {
+            self.wait_until_blocking_idle().await;
             let before = activity();
             let ticks_before = op_count(&self.runtime, RuntimeOp::WorkerMaintenance);
             tokio::time::advance(Duration::from_secs(15)).await;
-            for _ in 0..50 {
-                if op_count(&self.runtime, RuntimeOp::WorkerMaintenance) > ticks_before {
-                    break;
-                }
-                tokio::time::advance(Duration::from_millis(10)).await;
-            }
+            assert!(
+                self.wait_with_paused_steps(
+                    "15 s maintenance watchdog tick",
+                    Duration::from_millis(10),
+                    50,
+                    || op_count(&self.runtime, RuntimeOp::WorkerMaintenance) > ticks_before,
+                )
+                .await,
+                "15 s maintenance watchdog tick must fire"
+            );
             self.wait_until_blocking_idle().await;
             quiet = if activity() == before { quiet + 1 } else { 0 };
             if quiet == 2 {
@@ -181,21 +237,21 @@ impl SettledWorkerFixture {
         );
     }
 
-    /// Advances paused time in small increments strictly under the 15 s
-    /// watchdog cadence until `ready()` holds, asserting zero watchdog ticks
-    /// fired in the meantime.
+    /// Waits until `ready()` holds without advancing paused virtual time across
+    /// in-flight blocking work, asserting zero 15 s watchdog ticks fired in the
+    /// meantime.
     async fn wait_before_watchdog(&self, what: &str, mut ready: impl FnMut() -> bool) {
         let ticks_before = op_count(&self.runtime, RuntimeOp::WorkerMaintenance);
-        for _ in 0..100 {
-            if ready() {
-                assert_eq!(
-                    op_count(&self.runtime, RuntimeOp::WorkerMaintenance),
-                    ticks_before,
-                    "{what} must wake before any 15 s watchdog tick fires"
-                );
-                return;
-            }
-            tokio::time::advance(Duration::from_millis(20)).await;
+        if self
+            .wait_with_paused_steps(what, Duration::from_millis(20), 100, &mut ready)
+            .await
+        {
+            assert_eq!(
+                op_count(&self.runtime, RuntimeOp::WorkerMaintenance),
+                ticks_before,
+                "{what} must wake before any 15 s watchdog tick fires"
+            );
+            return;
         }
         panic!(
             "{what} did not wake within 2 s (ticks before={ticks_before}, now={})",

@@ -24295,128 +24295,164 @@ async fn connectivity_restored_wakes_a_retained_send_before_the_retry_timer() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn connectivity_restored_during_reconnect_wakes_the_retained_send() {
-    retained_send_recovers_after_reconnect(true).await;
+struct ReconnectRetainedSendFixture {
+    _dir: tempfile::TempDir,
+    clock: ManualSessionClock,
+    relay: Arc<ScriptedPushRelayClient>,
+    app: MarmotApp,
+    runtime: MarmotAppRuntime,
+    group_id_hex: String,
+    failed_event_id: String,
 }
 
-#[tokio::test(start_paused = true)]
-async fn consumer_exit_automatically_reactivates_and_retries_the_retained_send() {
-    retained_send_recovers_after_reconnect(false).await;
-}
+impl ReconnectRetainedSendFixture {
+    fn enter_backoff() -> impl std::future::Future<Output = Self> {
+        crate::client::boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = ManualSessionClock::from_system_now();
+            let (_, relay, app, mut setup_client) = scripted_client_with_clock(
+                &dir,
+                "sender",
+                &["wss://reconnect-send-recovery.example"],
+                clock.clone(),
+            )
+            .await;
+            let group_id =
+                create_test_group(&mut setup_client, "reconnect send recovery", &[]).await;
+            drop(setup_client);
 
-async fn retained_send_recovers_after_reconnect(host_wake: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let clock = ManualSessionClock::from_system_now();
-    let (_, relay, app, mut setup_client) = scripted_client_with_clock(
-        &dir,
-        "sender",
-        &["wss://reconnect-send-recovery.example"],
-        clock.clone(),
-    )
-    .await;
-    let group_id = create_test_group(&mut setup_client, "reconnect send recovery", &[]).await;
-    drop(setup_client);
+            let runtime = MarmotAppRuntime::new(app.clone());
+            runtime.reconcile_accounts().await.unwrap();
+            let attempts_before = relay.attempted_event_ids().len();
+            relay.fail_publishes_as_unavailable();
+            let summary = runtime
+                .send_message("sender", &group_id, b"retained across reconnect".to_vec())
+                .await
+                .expect("a temporary transport failure must retain the send");
+            assert_eq!(
+                summary.accept_disposition,
+                cgka_traits::SendAcceptDisposition::CompletionUnknown
+            );
+            let failed_event_id = relay.attempted_event_ids()[attempts_before].clone();
 
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    let attempts_before = relay.attempted_event_ids().len();
-    relay.fail_publishes_as_unavailable();
-    let summary = runtime
-        .send_message("sender", &group_id, b"retained across reconnect".to_vec())
-        .await
-        .expect("a temporary transport failure must retain the send");
-    assert_eq!(
-        summary.accept_disposition,
-        cgka_traits::SendAcceptDisposition::CompletionUnknown
-    );
-    let failed_event_id = relay.attempted_event_ids()[attempts_before].clone();
-
-    relay.allow_publishes();
-    let mut events = runtime.subscribe();
-    runtime
-        .shared_services()
-        .relay_plane()
-        .simulate_notification_consumer_exit_for_test();
-    // Wait for the failed receive before probing: the worker takes a ready
-    // command before its receive, so probes sent back to back would keep
-    // the receive that observes the exit from running.
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            match events.recv().await {
-                Ok(MarmotAppEvent::AccountError(error))
-                    if error.message.starts_with("runtime receive failed") =>
-                {
-                    break;
+            relay.allow_publishes();
+            let mut events = runtime.subscribe();
+            runtime
+                .shared_services()
+                .relay_plane()
+                .simulate_notification_consumer_exit_for_test();
+            // Wait for the failed receive before probing: the worker takes a ready
+            // command before its receive, so probes sent back to back would keep
+            // the receive that observes the exit from running.
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Ok(MarmotAppEvent::AccountError(error))
+                            if error.message.starts_with("runtime receive failed") =>
+                        {
+                            break;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            panic!("runtime events closed before the failed receive")
+                        }
+                    }
                 }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    panic!("runtime events closed before the failed receive")
-                }
-            }
-        }
-    })
-    .await
-    .expect("the consumer exit must fail the worker's receive");
-    assert!(
-        matches!(
-            runtime.unhydrated_group_count_for_test("sender").await,
-            Err(AppError::TransportClosed)
-        ),
-        "account worker did not enter reconnect backoff"
-    );
-
-    if host_wake {
-        runtime
-            .notify_connectivity_restored()
+            })
             .await
-            .expect("the reconnecting worker must retain the connectivity wake");
+            .expect("the consumer exit must fail the worker's receive");
+            assert!(
+                matches!(
+                    runtime.unhydrated_group_count_for_test("sender").await,
+                    Err(AppError::TransportClosed)
+                ),
+                "account worker did not enter reconnect backoff"
+            );
+
+            Self {
+                _dir: dir,
+                clock,
+                relay,
+                app,
+                runtime,
+                group_id_hex: hex::encode(group_id.as_slice()),
+                failed_event_id,
+            }
+        })
     }
 
-    let group_id_hex = hex::encode(group_id.as_slice());
-    let recovery_budget = if host_wake {
-        // Strictly below both the 2-second reconnect backoff and the 5-second
-        // scheduled fanout retry backoff, while leaving headroom for
-        // post-reconnect SQLCipher/MLS projection on loaded CI runners.
-        Duration::from_millis(1500)
-    } else {
-        // Allow the production reconnect backoff and scheduled fanout retry.
-        // No host command or subscription refresh request drives this case.
-        Duration::from_secs(12)
-    };
-    tokio::time::timeout(recovery_budget, async {
-        loop {
-            let timeline = app
-                .timeline_messages_with_query(
-                    "sender",
-                    TimelineMessageQuery {
-                        group_id_hex: Some(group_id_hex.clone()),
-                        ..TimelineMessageQuery::default()
-                    },
-                )
-                .unwrap();
-            if timeline.messages.len() == 1 && timeline.messages[0].source_message_id_hex.is_some()
-            {
-                break;
-            }
-            clock.advance_ms(20);
-            tokio::time::advance(Duration::from_millis(20)).await;
+    fn retained_send_published(&self) -> bool {
+        let timeline = self
+            .app
+            .timeline_messages_with_query(
+                "sender",
+                TimelineMessageQuery {
+                    group_id_hex: Some(self.group_id_hex.clone()),
+                    ..TimelineMessageQuery::default()
+                },
+            )
+            .unwrap();
+        timeline.messages.len() == 1 && timeline.messages[0].source_message_id_hex.is_some()
+    }
+
+    async fn finish(self) {
+        assert_eq!(
+            self.relay
+                .published_event_ids()
+                .iter()
+                .filter(|event_id| *event_id == &self.failed_event_id)
+                .count(),
+            1,
+            "reconnect recovery must accept the exact retained event once"
+        );
+
+        self.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connectivity_restored_during_reconnect_wakes_the_retained_send() {
+    let fixture = ReconnectRetainedSendFixture::enter_backoff().await;
+    fixture
+        .runtime
+        .notify_connectivity_restored()
+        .await
+        .expect("the reconnecting worker must retain the connectivity wake");
+
+    // Strictly below both the 2-second reconnect backoff and the 5-second
+    // scheduled fanout retry backoff. Use paused `sleep` (not `advance`) so
+    // Tokio inhibits auto-advance while `WorkerReopen`'s `spawn_blocking`
+    // SQLCipher open runs on a real OS thread.
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        while !fixture.retained_send_published() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fixture.clock.advance_ms(20);
         }
     })
     .await
     .expect("the retained send must publish within the recovery budget");
 
-    assert_eq!(
-        relay
-            .published_event_ids()
-            .iter()
-            .filter(|event_id| *event_id == &failed_event_id)
-            .count(),
-        1,
-        "reconnect recovery must accept the exact retained event once"
-    );
+    fixture.finish().await;
+}
 
-    runtime.shutdown().await;
+#[tokio::test(start_paused = true)]
+async fn consumer_exit_automatically_reactivates_and_retries_the_retained_send() {
+    let fixture = ReconnectRetainedSendFixture::enter_backoff().await;
+
+    // Allow the production reconnect backoff and scheduled fanout retry.
+    // No host command or subscription refresh request drives this case.
+    // Use paused `sleep` (not `advance`) so Tokio inhibits auto-advance while
+    // `WorkerReopen`'s `spawn_blocking` SQLCipher open runs on a real OS thread.
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !fixture.retained_send_published() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fixture.clock.advance_ms(20);
+        }
+    })
+    .await
+    .expect("the retained send must publish within the recovery budget");
+
+    fixture.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
