@@ -602,6 +602,7 @@ struct FrontierState {
     first_receiver: Option<broadcast::Receiver<NostrSdkNotification>>,
     relays: BTreeMap<RelayUrl, RelayFrontier>,
     shutdown_monitor: Option<JoinHandle<()>>,
+    resend_tasks: JoinSet<()>,
     shutdown: bool,
 }
 
@@ -903,6 +904,7 @@ impl Drop for SdkNotificationFrontier {
         if let Some(monitor) = &state.shutdown_monitor {
             monitor.abort();
         }
+        // `state.resend_tasks` (`JoinSet`) aborts remaining tasks on drop.
     }
 }
 
@@ -933,6 +935,7 @@ impl SdkNotificationFrontier {
                 first_receiver: Some(receiver),
                 relays: BTreeMap::new(),
                 shutdown_monitor: None,
+                resend_tasks: JoinSet::new(),
                 shutdown: false,
             }),
         }
@@ -1017,6 +1020,7 @@ impl SdkNotificationFrontier {
                 for relay in state.relays.values() {
                     relay.monitor.abort();
                 }
+                state.resend_tasks.abort_all();
                 let _ = frontier.sender.send(NostrSdkNotification::Shutdown);
             }
         }));
@@ -1053,12 +1057,20 @@ impl SdkNotificationFrontier {
 
     /// Re-send the REQs `relay` owes, off the monitor's receive loop.
     fn resend_owed(&self, relay: &Relay) {
-        if !self.owed.owes(relay.url()) {
+        let mut state = self.state();
+        Self::resend_owed_locked(&mut state, &self.owed, relay);
+    }
+
+    fn resend_owed_locked(state: &mut FrontierState, owed: &Arc<OwedSubscriptions>, relay: &Relay) {
+        while state.resend_tasks.try_join_next().is_some() {}
+        if state.shutdown || !owed.owes(relay.url()) {
             return;
         }
-        let owed = self.owed.clone();
+        let owed = Arc::clone(owed);
         let relay = relay.clone();
-        tokio::spawn(async move { owed.resend(&relay).await });
+        state
+            .resend_tasks
+            .spawn(async move { owed.resend(&relay).await });
     }
 
     /// The connection `url` is on now, named by this frontier's monitor of
@@ -1209,7 +1221,11 @@ impl SdkNotificationFrontier {
                                 });
                                 // After the boundary, so the re-sent REQs'
                                 // replay belongs to this connection.
-                                frontier.resend_owed(&relay);
+                                SdkNotificationFrontier::resend_owed_locked(
+                                    &mut state,
+                                    &frontier.owed,
+                                    &relay,
+                                );
                                 continue;
                             }
                             // Leaving `Connected` stops every live REQ there.
@@ -1409,7 +1425,16 @@ struct PublishRelayState {
     subscription_owned: HashSet<RelayUrl>,
     acquisition_retained: HashSet<RelayUrl>,
     manual_owned: HashSet<RelayUrl>,
-    expiration_running: bool,
+    expiration_task: Option<JoinHandle<()>>,
+    shutdown: bool,
+}
+
+impl Drop for PublishRelayState {
+    fn drop(&mut self) {
+        if let Some(task) = self.expiration_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl PublishRelayState {
@@ -1542,18 +1567,26 @@ impl PublishRelayCache {
     }
 
     fn start_expiration(self: &Arc<Self>, state: &mut PublishRelayState) {
-        if state.expiration_running {
+        if state.shutdown
+            || state
+                .expiration_task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
             return;
         }
-        state.expiration_running = true;
         let cache = Arc::downgrade(self);
-        tokio::spawn(async move {
+        state.expiration_task = Some(tokio::spawn(async move {
             loop {
                 let next = {
                     let Some(cache) = cache.upgrade() else {
                         return;
                     };
                     let mut state = cache.lifecycle.lock().await;
+                    if state.shutdown {
+                        state.expiration_task = None;
+                        return;
+                    }
                     cache.evict_idle(&mut state).await;
                     let next = state
                         .relays
@@ -1562,7 +1595,7 @@ impl PublishRelayCache {
                         .map(|since| since + SDK_PUBLISH_RELAY_IDLE_WAIT)
                         .min();
                     let Some(next) = next else {
-                        state.expiration_running = false;
+                        state.expiration_task = None;
                         return;
                     };
                     // Recheck at most a second after interrupted final-release
@@ -1577,7 +1610,7 @@ impl PublishRelayCache {
                 };
                 tokio::time::sleep_until(next).await;
             }
-        });
+        }));
     }
 }
 
@@ -2607,7 +2640,16 @@ impl NostrSdkRelayClient {
         if let Some(finite) = &self.finite_requests {
             finite.join_shutdown().await;
         }
-        let monitors = {
+        let expiration = {
+            let mut state = self.publish_relay_cache.lifecycle.lock().await;
+            state.shutdown = true;
+            state.expiration_task.take()
+        };
+        if let Some(task) = expiration {
+            task.abort();
+            let _ = task.await;
+        }
+        let (monitors, mut resend_tasks) = {
             let mut state = self.frontier.state();
             state.shutdown = true;
             state.disconnect_all(&self.frontier.sender);
@@ -2621,11 +2663,14 @@ impl NostrSdkRelayClient {
             for monitor in &monitors {
                 monitor.abort();
             }
-            monitors
+            let mut resend_tasks = std::mem::take(&mut state.resend_tasks);
+            resend_tasks.abort_all();
+            (monitors, resend_tasks)
         };
         for monitor in monitors {
             let _ = monitor.await;
         }
+        while resend_tasks.join_next().await.is_some() {}
     }
 
     /// Lower bound on the wire `created_at` of any event whose notification
@@ -13872,5 +13917,152 @@ mod tests {
 
         server.abort();
         sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn publish_relay_cache_expiration_task_aborts_on_shutdown_and_drop() {
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let endpoint = RelayUrl::parse("wss://publish-expire.example").unwrap();
+
+        // Arm the expiration task against a retained idle relay entry and
+        // verify `shutdown()` aborts and reaps it, then refuses restarts.
+        {
+            let mut state = sdk.publish_relay_cache.lifecycle.lock().await;
+            state.manual_owned.insert(endpoint.clone());
+            state.relays.insert(
+                endpoint.clone(),
+                PublishRelayEntry {
+                    leases: 0,
+                    idle_since: Some(tokio::time::Instant::now()),
+                    discard: false,
+                },
+            );
+            sdk.publish_relay_cache.start_expiration(&mut state);
+            assert!(
+                state.expiration_task.is_some(),
+                "start_expiration must record the expiration task handle"
+            );
+        }
+
+        // Replace with an observable pending task to confirm `shutdown()`
+        // aborts and awaits cancellation before returning.
+        let (aborted_tx, mut aborted_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut state = sdk.publish_relay_cache.lifecycle.lock().await;
+            if let Some(prev) = state.expiration_task.take() {
+                prev.abort();
+                let _ = prev.await;
+            }
+            state.expiration_task = Some(tokio::spawn(async move {
+                let _guard = aborted_tx;
+                std::future::pending::<()>().await;
+            }));
+        }
+        sdk.shutdown().await;
+        assert!(
+            matches!(
+                aborted_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "shutdown must abort and join the expiration task before returning"
+        );
+        {
+            let mut state = sdk.publish_relay_cache.lifecycle.lock().await;
+            assert!(state.shutdown);
+            assert!(state.expiration_task.is_none());
+            sdk.publish_relay_cache.start_expiration(&mut state);
+            assert!(
+                state.expiration_task.is_none(),
+                "start_expiration must not spawn after shutdown"
+            );
+        }
+
+        // Dropping `PublishRelayState` aborts its owned expiration task.
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut state = PublishRelayState::default();
+        state.expiration_task = Some(tokio::spawn(async move {
+            let _guard = drop_tx;
+            std::future::pending::<()>().await;
+        }));
+        drop(state);
+        assert!(
+            timeout(Duration::from_secs(2), drop_rx)
+                .await
+                .expect("dropping PublishRelayState must abort expiration_task promptly")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn frontier_resend_owed_tasks_are_owned_and_aborted_on_shutdown_and_drop() {
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let endpoint = RelayUrl::parse("wss://owed-resend.example").unwrap();
+        sdk.client().add_relay(endpoint.clone()).await.unwrap();
+        let relay = sdk.client().relay(endpoint.clone()).await.unwrap().unwrap();
+        let sub_id = SubscriptionId::new("owed-sub-1");
+        sdk.owed
+            .record(&sub_id, &Filter::new(), [], std::slice::from_ref(&endpoint));
+
+        // Hold `owed.resend` so the real `owed.resend(&relay)` task blocks
+        // deterministically until aborted.
+        let resend_lock = sdk.owed.resend.lock().await;
+        sdk.frontier.resend_owed(&relay);
+        assert_eq!(
+            sdk.frontier.state().resend_tasks.len(),
+            1,
+            "resend_owed must track the spawned resend task in FrontierState"
+        );
+
+        // Also exercise the locked helper used by the `Connected` monitor
+        // branch while holding `frontier.state()`.
+        {
+            let mut state = sdk.frontier.state();
+            SdkNotificationFrontier::resend_owed_locked(&mut state, &sdk.owed, &relay);
+            assert_eq!(state.resend_tasks.len(), 2);
+        }
+
+        // Add a drop-probe task so we verify `shutdown()` aborts and reaps
+        // every resend task before returning (without deadlocking on `resend_lock`).
+        let (aborted_tx, mut aborted_rx) = tokio::sync::oneshot::channel::<()>();
+        sdk.frontier.state().resend_tasks.spawn(async move {
+            let _guard = aborted_tx;
+            std::future::pending::<()>().await;
+        });
+
+        timeout(Duration::from_secs(2), sdk.shutdown())
+            .await
+            .expect("shutdown must abort blocked resend tasks instead of deadlocking");
+        assert!(
+            matches!(
+                aborted_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "shutdown must abort and reap resend_tasks before returning"
+        );
+        assert!(sdk.frontier.state().resend_tasks.is_empty());
+
+        // Post-shutdown calls must not spawn new resend tasks.
+        sdk.frontier.resend_owed(&relay);
+        assert!(
+            sdk.frontier.state().resend_tasks.is_empty(),
+            "resend_owed must not spawn after frontier shutdown"
+        );
+        drop(resend_lock);
+
+        // Dropping `SdkNotificationFrontier` without calling `shutdown()`
+        // aborts remaining `resend_tasks`.
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        sdk.frontier.state().resend_tasks.spawn(async move {
+            let _guard = drop_tx;
+            std::future::pending::<()>().await;
+        });
+        drop(sdk);
+        assert!(
+            timeout(Duration::from_secs(2), drop_rx)
+                .await
+                .expect("dropping SdkNotificationFrontier must abort resend_tasks promptly")
+                .is_err()
+        );
     }
 }
