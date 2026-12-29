@@ -82,6 +82,13 @@ pub fn validate_received_private_key_package_for_ciphersuite(
     )
 }
 pub use cgka_engine::recovery_key::{RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN};
+pub use cgka_engine::sibling_recovery::{
+    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SIBLING_RECOVERY_WELCOME_SOURCE,
+    SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
+    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryProbeResponse, SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
+};
 pub use cgka_engine::{
     CanonicalPushLeafV2, GroupPushV2Context, PushRecordV2VerificationInput, RatchetTreeBlobError,
     RatchetTreeBlobKey, RatchetTreeFetchInspection, SignedPushRecordV2, VerifiedPushRecordV2,
@@ -140,6 +147,14 @@ enum FoundingSeal {
 }
 
 pub type SessionResult<T> = Result<T, SessionError>;
+
+/// Session-level outcome of staging a `kind 479` sibling recovery `Grant` commit.
+#[derive(Debug)]
+pub(crate) enum SessionSiblingRecoveryStageOutcome {
+    Staged(Box<SessionEffects>),
+    AlreadyConverged,
+    Ineligible(SiblingRecoveryIneligibleReason),
+}
 
 /// Why a Welcome is not published (see `welcome_hold`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2802,6 +2817,262 @@ impl AccountDeviceSession {
         Ok(self.engine.sibling_welcome_send_failed(id, carrier)?)
     }
 
+    pub fn evaluate_sibling_recovery_probe(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        requester_slot: DeviceSlotId,
+        probe: &SiblingRecoveryProbe,
+    ) -> SessionResult<SiblingRecoveryProbeEvaluation> {
+        Ok(self
+            .engine
+            .evaluate_sibling_recovery_probe(group_id, roster, requester_slot, probe)?)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinator grant staging mirrors Engine::stage_sibling_recovery_grant"
+    )]
+    pub(crate) async fn stage_sibling_recovery_grant(
+        &mut self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        requester_slot: DeviceSlotId,
+        probe_epoch: EpochId,
+        probe_authenticator_hash: [u8; 32],
+        grant: &SiblingRecoveryGrant,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
+    ) -> SessionResult<SessionSiblingRecoveryStageOutcome> {
+        let outcome = self
+            .run_engine_paused(|engine| {
+                engine.stage_sibling_recovery_grant(
+                    group_id,
+                    roster,
+                    requester_slot,
+                    probe_epoch,
+                    probe_authenticator_hash,
+                    grant,
+                    ratchet_tree_mode,
+                )
+            })
+            .await?;
+        Ok(match outcome {
+            SiblingRecoveryStageOutcome::Staged(send_result) => {
+                SessionSiblingRecoveryStageOutcome::Staged(Box::new(
+                    self.collect_effects(vec![*send_result]),
+                ))
+            }
+            SiblingRecoveryStageOutcome::AlreadyConverged => {
+                SessionSiblingRecoveryStageOutcome::AlreadyConverged
+            }
+            SiblingRecoveryStageOutcome::Ineligible(reason) => {
+                SessionSiblingRecoveryStageOutcome::Ineligible(reason)
+            }
+        })
+    }
+
+    /// Byte length of the staged inline `kind 479` `RecoveryWelcome` JSON row
+    /// produced by `commit_id`, for Policy A size evaluation.
+    pub(crate) fn staged_sibling_recovery_welcome_bytes(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> SessionResult<Option<usize>> {
+        let rows = self.storage.list_messages_in_states(
+            group_id,
+            &[cgka_traits::MessageState::Sent],
+            EpochId(0),
+        )?;
+        for row in rows {
+            if let Ok(cgka_traits::message::StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                recovery_welcome,
+                origin_commit_id,
+                ..
+            }) = cgka_traits::message::StoredMessagePayload::decode(&row.payload)
+                && &origin_commit_id == commit_id
+            {
+                return Ok(Some(recovery_welcome.len()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn owed_sibling_recovery_welcomes(
+        &self,
+        now: Timestamp,
+    ) -> SessionResult<Vec<OwedSiblingWelcome>> {
+        Ok(self.engine.owed_sibling_recovery_welcomes(now)?)
+    }
+
+    pub fn carried_sibling_recovery_welcomes_for_carriers(
+        &self,
+        carriers: &[&[u8]],
+    ) -> SessionResult<Vec<(MessageId, Vec<u8>)>> {
+        if carriers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut matched = Vec::new();
+        for group_id in cgka_traits::storage::GroupStorage::list_groups(&self.storage)? {
+            for record in self.storage.list_messages_in_states(
+                &group_id,
+                &[cgka_traits::MessageState::Sent],
+                EpochId(0),
+            )? {
+                if let Ok(
+                    cgka_traits::message::StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+                        carrier: Some(carrier),
+                        ..
+                    },
+                ) = cgka_traits::message::StoredMessagePayload::decode(&record.payload)
+                    && carriers.contains(&carrier.as_slice())
+                {
+                    matched.push((record.id, carrier));
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    pub fn carry_sibling_recovery_welcome(
+        &self,
+        id: &MessageId,
+        carrier: &[u8],
+    ) -> SessionResult<bool> {
+        Ok(self.engine.carry_sibling_recovery_welcome(id, carrier)?)
+    }
+
+    pub fn sibling_recovery_welcome_delivered(
+        &self,
+        id: &MessageId,
+        carrier: &[u8],
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .sibling_recovery_welcome_delivered(id, carrier)?)
+    }
+
+    pub fn sibling_recovery_welcome_send_failed(
+        &self,
+        id: &MessageId,
+        carrier: &[u8],
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .sibling_recovery_welcome_send_failed(id, carrier)?)
+    }
+
+    pub fn build_sibling_recovery_probe(
+        &self,
+        group_id: &GroupId,
+        request_id: [u8; 32],
+        expires_at: u64,
+        recent_own_message_ids: Vec<[u8; 32]>,
+        recent_own_message_ids_truncated: bool,
+    ) -> SessionResult<(SiblingRecoveryMessage, [u8; 32])> {
+        Ok(self.engine.build_sibling_recovery_probe(
+            group_id,
+            request_id,
+            expires_at,
+            recent_own_message_ids,
+            recent_own_message_ids_truncated,
+        )?)
+    }
+
+    pub fn issue_sibling_recovery_key_package(
+        &mut self,
+        group_id: &GroupId,
+        coordinator_slot: &DeviceSlotId,
+    ) -> SessionResult<(KeyPackage, Vec<u8>)> {
+        Ok(self
+            .engine
+            .issue_sibling_recovery_key_package(group_id, coordinator_slot)?)
+    }
+
+    pub fn abandon_sibling_recovery_key_package(
+        &mut self,
+        group_id: &GroupId,
+        key_package_ref: &[u8],
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .abandon_sibling_recovery_key_package(group_id, key_package_ref)?)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "grant signing mirrors Engine::sign_sibling_recovery_grant"
+    )]
+    pub fn sign_sibling_recovery_grant(
+        &self,
+        group_id: &GroupId,
+        coordinator_slot: DeviceSlotId,
+        request_id: [u8; 32],
+        expires_at: u64,
+        expected_local_state_token: &[u8; 32],
+        source: &cgka_traits::group_recovery::GroupRecoverySource,
+        key_package: &KeyPackage,
+    ) -> SessionResult<SiblingRecoveryMessage> {
+        Ok(self.engine.sign_sibling_recovery_grant(
+            group_id,
+            coordinator_slot,
+            request_id,
+            expires_at,
+            expected_local_state_token,
+            source,
+            key_package,
+        )?)
+    }
+
+    pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
+        &self,
+        message_id: &MessageId,
+        welcome_envelope: &SiblingRecoveryMessage,
+        expected_grant: &ExpectedSiblingRecoveryGrant,
+        created_at: Option<Timestamp>,
+    ) -> SessionResult<RatchetTreeFetchInspection> {
+        Ok(self
+            .engine
+            .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
+                message_id,
+                welcome_envelope,
+                expected_grant,
+                created_at,
+            )?)
+    }
+
+    pub async fn join_sibling_recovery_welcome(
+        &mut self,
+        message_id: &MessageId,
+        welcome_envelope: &SiblingRecoveryMessage,
+        expected_grant: &ExpectedSiblingRecoveryGrant,
+        ratchet_tree: Option<&[u8]>,
+        created_at: Option<Timestamp>,
+    ) -> SessionResult<SiblingRecoveryJoinOutcome> {
+        Ok(self
+            .run_engine_paused(|engine| {
+                engine.join_sibling_recovery_welcome(
+                    message_id,
+                    welcome_envelope,
+                    expected_grant,
+                    ratchet_tree,
+                    created_at,
+                )
+            })
+            .await?)
+    }
+
+    pub fn retire_expired_sibling_recovery_offers(&mut self) -> SessionResult<Vec<GroupId>> {
+        Ok(self.engine.retire_expired_sibling_recovery_offers()?)
+    }
+
+    pub fn group_requires_account_devices(&self, group_id: &GroupId) -> SessionResult<bool> {
+        let record = self.group_record(group_id)?;
+        Ok(record
+            .required_capabilities
+            .app_components
+            .contains(cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID))
+    }
+
     /// A carrier's durable retry survives hydration deferral too. Read the
     /// account-owned fanout records directly rather than the live-group view.
     pub(crate) fn sibling_welcome_carrier_in_flight(&self, carrier: &[u8]) -> SessionResult<bool> {
@@ -3012,7 +3283,12 @@ impl AccountDeviceSession {
             let mut retry = self.engine.rejoin_retry()?;
             let mut joined = false;
             while let Some(offer) = retry.next_offer()? {
-                match self.sealer.unseal(offer.welcome()).await {
+                let unsealed = match offer.peel_stored_sibling_recovery_welcome() {
+                    Ok(Some(peeled)) => Ok(peeled),
+                    Ok(None) => self.sealer.unseal(offer.welcome()).await,
+                    Err(err) => Err(PeelerError::Malformed(err.to_string())),
+                };
+                match unsealed {
                     Ok(peeled) => {
                         let inspection = match &peeled.content {
                             cgka_traits::ingest::PeeledContent::Welcome {
@@ -3056,7 +3332,11 @@ impl AccountDeviceSession {
         let mut retry = self.engine.rejoin_retry()?;
         let mut joined = false;
         while let Some(offer) = retry.next_offer()? {
-            let unsealed = self.sealer.unseal(offer.welcome()).await;
+            let unsealed = match offer.peel_stored_sibling_recovery_welcome() {
+                Ok(Some(peeled)) => Ok(peeled),
+                Ok(None) => self.sealer.unseal(offer.welcome()).await,
+                Err(err) => Err(PeelerError::Malformed(err.to_string())),
+            };
             joined |= offer.apply(unsealed)?;
         }
         Ok(joined)
@@ -3093,6 +3373,19 @@ impl AccountDeviceSession {
         Ok(result?)
     }
 
+    async fn unseal_stored_rejoin_welcome(
+        &self,
+        welcome: &TransportMessage,
+    ) -> Result<cgka_traits::ingest::PeeledMessage, EngineError> {
+        if let Some(peeled) = self.engine.peel_stored_sibling_recovery_welcome(welcome)? {
+            return Ok(peeled);
+        }
+        self.sealer
+            .unseal(welcome)
+            .await
+            .map_err(EngineError::Peeler)
+    }
+
     /// Unseal the stored rejoin offer `welcome_id` for `token` so the caller
     /// can inspect and resolve any external `RatchetTreeReference` before calling
     /// [`Self::confirm_group_rejoin_with_ratchet_tree`].
@@ -3102,11 +3395,7 @@ impl AccountDeviceSession {
         token: &[u8],
     ) -> SessionResult<(TransportMessage, cgka_traits::ingest::PeeledMessage)> {
         let welcome = self.engine.stored_welcome(welcome_id, token)?;
-        let peeled = self
-            .sealer
-            .unseal(&welcome)
-            .await
-            .map_err(EngineError::Peeler)?;
+        let peeled = self.unseal_stored_rejoin_welcome(&welcome).await?;
         Ok((welcome, peeled))
     }
 
@@ -3152,11 +3441,7 @@ impl AccountDeviceSession {
         token: &[u8],
     ) -> Result<GroupId, EngineError> {
         let welcome = self.engine.stored_welcome(welcome_id, token)?;
-        let unsealed = self
-            .sealer
-            .unseal(&welcome)
-            .await
-            .map_err(EngineError::Peeler)?;
+        let unsealed = self.unseal_stored_rejoin_welcome(&welcome).await?;
         self.engine
             .confirm_group_rejoin(welcome_id, token, unsealed)
     }

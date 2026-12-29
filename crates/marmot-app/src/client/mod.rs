@@ -74,7 +74,7 @@ mod chat_history;
 #[cfg(feature = "test-policy-overrides")]
 pub use chat_history::DevSealedHistoryBundle;
 #[cfg(all(test, feature = "test-policy-overrides"))]
-pub(crate) use chat_history::newest_bundles_start;
+pub(crate) use chat_history::{export_history, newest_bundles_start};
 pub(crate) mod backup_restore;
 pub(crate) mod backup_writer;
 pub(crate) mod backups;
@@ -124,6 +124,7 @@ pub(crate) mod recovery;
 pub(crate) mod relay_checks;
 mod retention;
 pub(crate) mod sibling_chat_gaps;
+pub(crate) mod sibling_recovery;
 pub(crate) mod sign_ins;
 pub(crate) mod sign_out;
 mod small_state;
@@ -1632,6 +1633,13 @@ pub struct AppClient {
     /// when the app last stopped, so its Welcome is owed again.
     pub(crate) sibling_welcome_carriers: HashSet<Vec<u8>>,
     pub(crate) sibling_welcome_retirement_cursor: Option<Vec<u8>>,
+    /// The `kind 479` device-group events this process sent to carry sibling
+    /// recovery Welcomes, until each settles.
+    pub(crate) sibling_recovery_welcome_carriers: HashSet<Vec<u8>>,
+    /// Queued outbound `kind 479` `ProbeResponse` messages prepared during
+    /// synchronous event observation and flushed by `drive_sibling_recovery`.
+    pub(crate) pending_sibling_recovery_probe_responses:
+        Vec<sibling_recovery::PendingSiblingRecoveryProbeResponse>,
     /// Durable failure level from the last successful maintenance summary read.
     pub(crate) maintenance_failed_backlog: u32,
     /// Superseded own commits awaiting a `GroupChangeSuperseded` runtime event
@@ -2545,6 +2553,7 @@ impl AppClient {
         };
         boxed(|| self.join_stashed_sibling_welcomes()).await;
         boxed(|| self.send_owed_sibling_welcomes(&held)).await;
+        boxed(|| self.drive_sibling_recovery(&held)).await;
         // Before chat adds, so a linked device takes the account's key ahead
         // of its first Add.
         boxed(|| self.account_pq_seed_upkeep(&held)).await;

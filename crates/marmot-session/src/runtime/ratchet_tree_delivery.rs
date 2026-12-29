@@ -658,7 +658,7 @@ where
     /// Evaluate an inline `SiblingWelcome` of `raw_inline_bytes` against
     /// Policy A (64 KiB cap) and `device_group_id`'s group relay limits.
     /// Returns `(needs_external_tree, inline_explicitly_admitted)`.
-    async fn evaluate_sibling_welcome_delivery(
+    pub(super) async fn evaluate_sibling_welcome_delivery(
         &mut self,
         device_group_id: Option<&GroupId>,
         raw_inline_bytes: usize,

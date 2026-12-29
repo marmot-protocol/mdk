@@ -682,6 +682,7 @@ impl BackupPass {
                 &chat,
                 &hex::encode(chat.as_slice()),
                 &[],
+                None,
                 HISTORY_BUNDLE_MAX_PLAINTEXT,
                 MAX_BLOSSOM_BUNDLES,
                 allow_loopback_http,
@@ -709,6 +710,7 @@ impl BackupPass {
                 &hex::encode(chat.as_slice()),
                 &[],
                 after.as_ref(),
+                None,
                 HISTORY_BUNDLE_MAX_PLAINTEXT,
                 allow_loopback_http,
             )?

@@ -394,7 +394,8 @@ pub use groups::{
     AppPriorNostrRoute, AppProtocolProfile, AppQuarantinedGroup, AppReInitSuccessorStatus,
     DirectConversationOptions, GroupRecoveryStatus, GroupRejoinInvitation,
     GroupSystemEventProvenance, MAX_GROUP_MEMBER_IDS_PAGE_SIZE, PendingGroupInvite,
-    REINIT_SUCCESSOR_NOTICE_DELAY_SECS, group_system_event_from_message,
+    REINIT_SUCCESSOR_NOTICE_DELAY_SECS, SiblingChatRecoveryState, SiblingChatRecoveryStatus,
+    SiblingChatRecoveryTrigger, group_system_event_from_message,
 };
 pub use ids::{
     account_id_hex_from_ref, nprofile_for_account_id, npub_for_account_id, validate_relay_urls,
@@ -3180,6 +3181,8 @@ impl MarmotApp {
             announced_invite_deliveries: HashMap::new(),
             sibling_welcome_carriers: HashSet::new(),
             sibling_welcome_retirement_cursor: None,
+            sibling_recovery_welcome_carriers: HashSet::new(),
+            pending_sibling_recovery_probe_responses: Vec::new(),
             pending_superseded_change_events: Vec::new(),
             maintenance_failed_backlog: 0,
             unpublished_welcome_delivery: None,

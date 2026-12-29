@@ -168,6 +168,7 @@ impl AppClient {
             }
         }
         let history_notice_ids = read.group_notice_ids(group_id, facts);
+        let sibling_recovery = self.sibling_recovery_status_for_group(group_id)?;
         let status = crate::GroupRecoveryStatus {
             pending_reinvites,
             failed_reinvites,
@@ -180,6 +181,7 @@ impl AppClient {
             rejoin_invitations,
             history_may_be_incomplete: !history_notice_ids.is_empty(),
             history_notice_ids,
+            sibling_recovery,
         };
         Ok((status, inputs))
     }
@@ -221,6 +223,7 @@ impl AppClient {
                 cgka_traits::EngineError::InvalidWelcome,
             )))?;
         self.runtime.decline_group_rejoin(welcome_id)?;
+        self.decline_sibling_recovery_episode(&candidate.group_id)?;
         self.mark_recovery_status_changed(&candidate.group_id);
         Ok(())
     }
@@ -298,6 +301,7 @@ impl AppClient {
         }
         self.sync_key_package_announcement_group()?;
         self.sync_device_tag_group()?;
+        let _ = self.sync_sibling_recovery_nip59_deferrals();
         let held = self.epoch_gap_held_groups()?;
         let peers = self.runtime.prepare_group_recovery_holding(&held);
         // Preparation can commit earlier groups before a later group fails.

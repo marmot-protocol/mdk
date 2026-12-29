@@ -22,8 +22,9 @@ pub(super) fn validate(record: &RecordFields) -> Result<(), ContractError> {
                     || !matches!(
                         e.kind,
                         crate::audit::AuditEventKind::PendingCommitChanged { .. }
+                            | crate::audit::AuditEventKind::SiblingRecoveryChanged { .. }
                     ),
-                "a pending commit row names its group",
+                "a group-scoped operational row names its group",
             )?;
         }
         Event::AppUpdateOutcome(e) => {

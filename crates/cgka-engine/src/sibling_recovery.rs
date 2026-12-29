@@ -10,9 +10,8 @@
 //! sibling Welcomes 100% D72-locked (`SiblingWelcomeHeld` on usable copies).
 
 use crate::engine::Engine;
-use crate::group_lifecycle::{
-    RatchetTreeFetchInspection, SIBLING_RECOVERY_WELCOME_SOURCE, WelcomeRoute,
-};
+pub use crate::group_lifecycle::SIBLING_RECOVERY_WELCOME_SOURCE;
+use crate::group_lifecycle::{RatchetTreeFetchInspection, WelcomeRoute};
 use crate::key_package::{key_package_device_tag_claim, key_package_ref};
 use crate::own_account_devices::OwedSiblingWelcome;
 use crate::private_key_packages::{SiblingWelcome, private_storage};
@@ -1857,6 +1856,34 @@ impl<S: StorageProvider> Engine<S> {
             },
             origin: welcome.clone(),
         }))
+    }
+
+    /// Retire every stored `kind 479` sibling recovery rejoin offer whose
+    /// grant deadline has passed or whose local branch token no longer matches
+    /// (cleaning up its reserved `SiblingRecovery` KeyPackage in the same
+    /// transaction). Returns the affected `GroupId`s.
+    pub fn retire_expired_sibling_recovery_offers(&mut self) -> Result<Vec<GroupId>, EngineError> {
+        let candidates = self.stored_rejoin_welcomes()?;
+        let mut retired_groups = Vec::new();
+        for candidate in candidates {
+            let Ok(welcome) = serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
+            else {
+                continue;
+            };
+            if welcome.source.0 != SIBLING_RECOVERY_WELCOME_SOURCE {
+                continue;
+            }
+            let group_id = candidate.group_id.clone();
+            let welcome_id = candidate.message_id.clone();
+            let checked = self.rejoin_offers(vec![candidate]);
+            if checked.every_offer_read && checked.offers.is_empty() {
+                self.retire_expired_rejoin_offer(&welcome_id)?;
+                if !retired_groups.contains(&group_id) {
+                    retired_groups.push(group_id);
+                }
+            }
+        }
+        Ok(retired_groups)
     }
 
     fn welcome_already_installed_for_group(

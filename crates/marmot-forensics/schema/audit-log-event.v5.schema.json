@@ -227,6 +227,29 @@
           "event": {
             "properties": {
               "type": {
+                "const": "sibling_recovery_changed"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "group_ref": {
+            "$ref": "#/$defs/GroupRef"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "properties": {
+              "type": {
                 "const": "welcome_withdrawn"
               }
             },
@@ -2824,6 +2847,9 @@
         },
         {
           "$ref": "#/$defs/OperationalEvent_pending_commit_changed"
+        },
+        {
+          "$ref": "#/$defs/OperationalEvent_sibling_recovery_changed"
         }
       ]
     },
@@ -3626,6 +3652,69 @@
         "read_back_confirmed",
         "echo_confirmed",
         "given_up"
+      ]
+    },
+    "Operational_siblingRecoveryRole": {
+      "enum": [
+        "requester",
+        "coordinator"
+      ]
+    },
+    "Operational_siblingRecoveryTrigger": {
+      "enum": [
+        "manual",
+        "unrecoverable_fast_path"
+      ]
+    },
+    "Operational_siblingRecoveryStage": {
+      "enum": [
+        "probe_sent",
+        "probe_received",
+        "probe_response_sent",
+        "probe_response_received",
+        "settle_closed",
+        "grant_issued",
+        "grant_received",
+        "commit_staged",
+        "commit_confirmed",
+        "welcome_sent",
+        "welcome_received",
+        "welcome_installed",
+        "awaiting_confirmation",
+        "already_converged",
+        "requires_admin_resync",
+        "no_healthy_sibling",
+        "fallback_to_nip59",
+        "delta_history_queued",
+        "expired",
+        "refused",
+        "failed"
+      ]
+    },
+    "Operational_siblingRecoveryReason": {
+      "enum": [
+        "device_group_forbidden",
+        "group_terminal",
+        "group_unrecoverable",
+        "group_unsettled",
+        "local_epoch_gap",
+        "legacy_profile",
+        "requires_admin_authority",
+        "self_removed_sibling",
+        "not_active_leaf",
+        "not_member",
+        "commit_cooldown",
+        "expired",
+        "source_mismatch",
+        "branch_moved",
+        "uncorroborated",
+        "fork_local_own_messages",
+        "history_coverage_gap",
+        "authored_group_mutation",
+        "no_eligible_responder",
+        "publish_failed",
+        "ratchet_tree_upload_failed",
+        "ratchet_tree_fetch_failed"
       ]
     },
     "Operational_recoveryRunnerBreak": {
@@ -5745,6 +5834,47 @@
         },
         "pending_secs": {
           "$ref": "#/$defs/Operational_u64"
+        },
+        "record_context": {
+          "$ref": "#/$defs/Operational_auditEventContext"
+        }
+      }
+    },
+    "OperationalEvent_sibling_recovery_changed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "role",
+        "stage"
+      ],
+      "properties": {
+        "type": {
+          "const": "sibling_recovery_changed"
+        },
+        "role": {
+          "$ref": "#/$defs/Operational_siblingRecoveryRole"
+        },
+        "stage": {
+          "$ref": "#/$defs/Operational_siblingRecoveryStage"
+        },
+        "trigger": {
+          "$ref": "#/$defs/Operational_siblingRecoveryTrigger"
+        },
+        "request_ref": {
+          "$ref": "#/$defs/OperationalDiagnosticRef"
+        },
+        "corroborated": {
+          "type": "boolean"
+        },
+        "clean_fork": {
+          "type": "boolean"
+        },
+        "missing_own_count": {
+          "$ref": "#/$defs/Operational_u64"
+        },
+        "outcome_reason": {
+          "$ref": "#/$defs/Operational_siblingRecoveryReason"
         },
         "record_context": {
           "$ref": "#/$defs/Operational_auditEventContext"

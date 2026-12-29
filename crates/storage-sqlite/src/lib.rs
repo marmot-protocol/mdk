@@ -185,6 +185,11 @@ pub use app::recovery_units::{
     RecoveryUnitFence, RecoveryUnitOutcome, RecoveryUnitPark, RecoveryUnitPolicy, RecoveryUnitSpan,
     RecoveryUnitState,
 };
+pub use app::sibling_recovery::{
+    MAX_STASHED_SIBLING_RECOVERY_WELCOMES, SiblingRecoveryCoordinatorRecord,
+    SiblingRecoveryEpisodePhase, SiblingRecoveryEpisodeRecord, SiblingRecoveryHistoryCoverage,
+    SiblingRecoveryOwnMessage, SiblingRecoveryTriggerKind, StashedSiblingRecoveryWelcome,
+};
 pub use app::sibling_welcomes::{MAX_STASHED_SIBLING_WELCOMES, StashedSiblingWelcome};
 pub use app::sign_ins::{ObservedSignIn, SignInAnswer, SignInCheck, SignInPqKey, SignInRecord};
 pub use app::stickers::{
@@ -199,12 +204,12 @@ pub use app::timeline::{
     ConversationPresentationPage, ConversationWindowQuery, DeletionSource, HistoryExportEvent,
     HistoryExportRow, HistoryImportProvenance, HistoryImportSource, ImportedAppEvent,
     ImportedFileKey, LOCAL_PUBLISH_FAILED_REASON, LatestHistoryImport, MAX_TIMELINE_LIMIT,
-    ScrubDeletedAppEventsResult, SecurePruneAppEventsResult, StoredAppEvent,
-    TimelineAttachmentType, TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion,
-    TimelineMessageChange, TimelineMessageQuery, TimelineMessageRecord, TimelineMessageTarget,
-    TimelinePage, TimelinePagination, TimelineProjectionUpdate, TimelineReactionSummary,
-    TimelineRemoveReason, TimelineReplyPreview, TimelineThreadRef, TimelineUpdateTrigger,
-    TimelineUserReaction,
+    SIBLING_RECOVERY_FORK_UNDELIVERED_REASON, ScrubDeletedAppEventsResult,
+    SecurePruneAppEventsResult, StoredAppEvent, TimelineAttachmentType, TimelineEditHistoryPage,
+    TimelineEditSummary, TimelineEditVersion, TimelineMessageChange, TimelineMessageQuery,
+    TimelineMessageRecord, TimelineMessageTarget, TimelinePage, TimelinePagination,
+    TimelineProjectionUpdate, TimelineReactionSummary, TimelineRemoveReason, TimelineReplyPreview,
+    TimelineThreadRef, TimelineUpdateTrigger, TimelineUserReaction,
 };
 pub use app::transport::prepared_group_image_upload::{
     ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS,

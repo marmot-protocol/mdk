@@ -2640,6 +2640,7 @@ impl AppClient {
     ) -> Result<(), AppError> {
         if !pending.bookkeeping_started {
             self.settle_sibling_welcome_carriers(&pending.effects)?;
+            self.settle_sibling_recovery_welcome_carriers(&pending.effects)?;
             self.transport_receipts()?;
             self.observe_recovery_health(&pending.effects)?;
             // This helper transfers unfinished source finalization back to its

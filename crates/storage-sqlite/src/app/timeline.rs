@@ -113,6 +113,13 @@ pub const MAX_TIMELINE_LIMIT: usize = 200;
 /// [`SqliteAppStorage::clear_local_publish_failure`] may clear.
 pub const LOCAL_PUBLISH_FAILED_REASON: &str = "local_publish_failed";
 
+/// The invalidation reason an own locally-sent fork message carries after
+/// sibling recovery (`kind 479`, `mdk#5252`) confirms it is absent within the
+/// canonical coordinator's history coverage. The message stays visible in the
+/// local transcript as undelivered / fork-local, is never auto-resent, and is
+/// excluded from future history exports.
+pub const SIBLING_RECOVERY_FORK_UNDELIVERED_REASON: &str = "sibling_recovery_fork_undelivered";
+
 /// The invalidation reason a kind-1210 system row carries when branch selection
 /// withdrew the commit that synthesized it. Storage owns the literal because it
 /// is the one reason [`SqliteAppStorage::clear_branch_selection_withdrawal_by_origin_commit`]

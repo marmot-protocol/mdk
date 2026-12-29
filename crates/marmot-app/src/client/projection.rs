@@ -785,6 +785,15 @@ impl AppClient {
         }
         self.reconcile_device_groups()?;
         self.sync_device_tag_group()?;
+        if let Err(error) = self.retire_expired_sibling_recovery_offers() {
+            tracing::warn!(
+                target: "marmot_app::groups",
+                method = "reconcile_hydrated_account_state",
+                error_kind = error.privacy_safe_kind(),
+                "could not retire expired sibling recovery offers during open reconciliation"
+            );
+        }
+        let _ = self.sync_sibling_recovery_nip59_deferrals();
         if self.reconcile_live_engine_groups()? {
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
         }

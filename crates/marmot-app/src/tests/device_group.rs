@@ -33,6 +33,7 @@ mod idle_maintenance;
 mod inactivity;
 pub(super) mod private_key_packages;
 mod removal;
+mod sibling_recovery;
 mod sign_out;
 
 pub(super) use removal::{

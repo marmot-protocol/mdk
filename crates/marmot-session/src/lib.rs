@@ -47,9 +47,9 @@ pub use runtime::{
     PreparedOutboundFanoutTail, PreparedSessionCommit, PreparedSessionSend,
     PreparedWelcomePublishTask, PublicationProgressGuard, PublishFailure,
     PublishedApplicationMessage, QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS, ReInitAutoUpgradeTiers,
-    UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish, UnresolvedPublishReason,
-    WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome, WelcomeRouteLookup,
-    WelcomeRouteLookupPlan, reinit_upgrade_target,
+    SiblingRecoveryPublishOutcome, UndeliveredCommit, UnresolvedApplicationMessage,
+    UnresolvedPublish, UnresolvedPublishReason, WallClockWindow, WelcomeDeliveryFailure,
+    WelcomeDeliveryOutcome, WelcomeRouteLookup, WelcomeRouteLookupPlan, reinit_upgrade_target,
 };
 pub use session::{
     CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,
@@ -86,6 +86,13 @@ pub use session::{
     VerifiedPushRecordV2, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
     decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages, encrypt_ratchet_tree_blob,
     key_package_metadata, padded_len, private_key_package_metadata,
+};
+pub use session::{
+    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SIBLING_RECOVERY_WELCOME_SOURCE,
+    SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
+    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryProbeResponse, SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
 };
 pub use session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,

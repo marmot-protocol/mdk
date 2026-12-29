@@ -39,6 +39,7 @@ mod pending_commit;
 mod recovery;
 mod refusal;
 mod shared;
+mod sibling_recovery;
 pub use pending_commit::PendingCommitChange;
 pub use recovery::{
     EoseRepairReceiver, EoseRepairTrigger, RECOVERY_AUDIT_MAX_ENDPOINTS,
@@ -54,6 +55,9 @@ pub use refusal::{
     SubscriptionRefusalOutcome, SubscriptionRefusalRoute,
 };
 pub use shared::{SharedRecorder, WeakRecorder};
+pub use sibling_recovery::{
+    SiblingRecoveryReason, SiblingRecoveryRole, SiblingRecoveryStage, SiblingRecoveryTrigger,
+};
 
 /// Size at which [`JsonlRecorder`] seals the active file into an immutable
 /// segment and continues into a fresh one (mdk#1181). The repeated source
@@ -1539,6 +1543,28 @@ pub enum AuditEventKind {
         msg_id: String,
         pending_secs: u64,
     },
+    /// Lifecycle transition for trusted device-group sibling chat healing
+    /// (`kind 479`, `marmot-protocol/mdk#5252`).
+    ///
+    /// Always group-scoped (`group_ref` required). `request_id` is exported as
+    /// a one-way `request_ref` diagnostic digest; all other fields are closed
+    /// enums, booleans, or counts. v5 only.
+    SiblingRecoveryChanged {
+        role: SiblingRecoveryRole,
+        stage: SiblingRecoveryStage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<SiblingRecoveryTrigger>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corroborated: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clean_fork: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missing_own_count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome_reason: Option<SiblingRecoveryReason>,
+    },
 }
 
 impl AuditEventKind {
@@ -1606,6 +1632,7 @@ impl AuditEventKind {
             AuditEventKind::RecoveryRunnerRaced { .. } => "recovery_runner_raced",
             AuditEventKind::RecoveryRunnerChanged { .. } => "recovery_runner_changed",
             AuditEventKind::PendingCommitChanged { .. } => "pending_commit_changed",
+            AuditEventKind::SiblingRecoveryChanged { .. } => "sibling_recovery_changed",
         }
     }
 }

@@ -42,7 +42,8 @@ use cgka_traits::engine::{GroupEvent, SendIntent};
 use cgka_traits::storage::MaintenanceStorage as _;
 use cgka_traits::{EpochId, EpochPin, GroupId, MessageId};
 use marmot_session::{
-    KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
+    KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_RECOVERY,
+    KIND_SIBLING_WELCOME,
 };
 
 use super::device_slot;
@@ -75,6 +76,7 @@ pub(crate) fn is_device_group_kind(kind: u64) -> bool {
             | KIND_PRIVATE_KEY_PACKAGE_REQUEST
             | KIND_PRIVATE_KEY_PACKAGE_HAND_OFF
             | KIND_SIBLING_WELCOME
+            | KIND_SIBLING_RECOVERY
             | KIND_HISTORY_DELIVERY
             | KIND_SMALL_STATE_UPDATE
             | KIND_SMALL_STATE_BROADCAST_REQUEST
@@ -265,6 +267,13 @@ impl AppClient {
                 SiblingWelcomeAdmission::NotAddressed => Ok(()),
                 SiblingWelcomeAdmission::Refused(refused) => Err(refused),
             },
+            KIND_SIBLING_RECOVERY => self.receive_sibling_recovery_message(
+                group_id,
+                message_id,
+                sender,
+                message.created_at,
+                &message.content,
+            ),
             KIND_HISTORY_DELIVERY => {
                 self.receive_history_delivery(group_id, &message.id, sender, &message.content)
             }

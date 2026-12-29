@@ -335,6 +335,10 @@ pub(crate) enum GroupCommand {
         welcome_id: cgka_traits::MessageId,
         respond: oneshot::Sender<Result<(), AppError>>,
     },
+    RequestSiblingChatResync {
+        group_id: GroupId,
+        respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+    },
     PendingExternalTreeInvites {
         respond: oneshot::Sender<Result<Vec<crate::PendingExternalTreeInvite>, AppError>>,
     },
@@ -1026,7 +1030,8 @@ impl GroupCommand {
             | Self::UpdateAppComponent { .. }
             | Self::UpdateMessageRetention { .. }
             | Self::UpdateGroupAvatarUrl { .. }
-            | Self::RetryGroupConvergence { .. } => GROUP_CHANGE,
+            | Self::RetryGroupConvergence { .. }
+            | Self::RequestSiblingChatResync { .. } => GROUP_CHANGE,
             Self::CatchUpGroup { .. } => CommandPolicy {
                 waits_for_startup_drain: true,
                 ..GROUP_CHANGE

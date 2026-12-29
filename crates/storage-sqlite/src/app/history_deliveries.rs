@@ -25,6 +25,12 @@ pub struct OwedHistoryDelivery {
     pub blossom_due_at: Option<u64>,
     /// How many of its Blossom uploads failed.
     pub blossom_attempts: u64,
+    /// Optional lower-bound MLS epoch for a scoped delta history delivery
+    /// (set by sibling recovery `kind 479`; `None` exports full history).
+    pub from_epoch: Option<u64>,
+    /// Optional lower-bound timestamp paired with `from_epoch` for scoped
+    /// delta history export (`None` exports full history).
+    pub from_timestamp: Option<u64>,
 }
 
 /// A delivery read before this device held its chat or fetched its bundle,
@@ -63,15 +69,33 @@ pub enum ParkedBundle {
     },
 }
 
-const OWED_COLUMNS: &str =
-    "group_id_hex, receiver_slot_hex, owed_at, revision, blossom_due_at, blossom_attempts";
+const OWED_COLUMNS: &str = "group_id_hex, receiver_slot_hex, owed_at, revision, blossom_due_at, \
+     blossom_attempts, from_epoch, from_timestamp";
 const PARKED_COLUMNS: &str = "app_event_id, group_id_hex, sender_slot_hex, sealed, bundle, \
      blossom, received_at, fetch_due_at, fetch_attempts";
 
-type OwedRow = (String, String, i64, i64, Option<i64>, i64);
+type OwedRow = (
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    i64,
+    Option<i64>,
+    Option<i64>,
+);
 
 fn owed_delivery(
-    (group_id_hex, receiver_slot_hex, owed_at, revision, blossom_due_at, blossom_attempts): OwedRow,
+    (
+        group_id_hex,
+        receiver_slot_hex,
+        owed_at,
+        revision,
+        blossom_due_at,
+        blossom_attempts,
+        from_epoch,
+        from_timestamp,
+    ): OwedRow,
 ) -> StorageResult<OwedHistoryDelivery> {
     Ok(OwedHistoryDelivery {
         group_id_hex,
@@ -80,6 +104,8 @@ fn owed_delivery(
         revision: i64_to_u64(revision)?,
         blossom_due_at: blossom_due_at.map(i64_to_u64).transpose()?,
         blossom_attempts: i64_to_u64(blossom_attempts)?,
+        from_epoch: from_epoch.map(i64_to_u64).transpose()?,
+        from_timestamp: from_timestamp.map(i64_to_u64).transpose()?,
     })
 }
 
@@ -188,15 +214,76 @@ impl SqliteAppStorage {
         self.lock()?
             .execute_cached(
                 "INSERT INTO history_deliveries_owed
-                     (group_id_hex, receiver_slot_hex, owed_at, sent_at)
-                 VALUES (?1, ?2, ?3, NULL)
+                     (group_id_hex, receiver_slot_hex, owed_at, sent_at, from_epoch, from_timestamp)
+                 VALUES (?1, ?2, ?3, NULL, NULL, NULL)
                  ON CONFLICT(group_id_hex, receiver_slot_hex) DO UPDATE SET
                      owed_at = excluded.owed_at,
                      sent_at = NULL,
                      revision = revision + 1,
                      blossom_due_at = NULL,
-                     blossom_attempts = 0",
+                     blossom_attempts = 0,
+                     from_epoch = NULL,
+                     from_timestamp = NULL",
                 params![group_id_hex.as_ref(), receiver_slot_hex, u64_to_i64(now)?],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    /// Owe the sibling at `receiver_slot_hex` a scoped delta of `group_id_hex`'s
+    /// history starting from `(from_epoch, from_timestamp)` (used after a
+    /// `kind 479` sibling recovery `RecoverMembers` commit confirms). If an
+    /// unsent full-history delivery is already owed for this `(group, receiver)`,
+    /// it stays full (`NULL`) so a sibling add's full backfill is never narrowed.
+    pub fn owe_delta_history_delivery(
+        &self,
+        group_id_hex: &str,
+        receiver_slot_hex: &str,
+        now: u64,
+        from_epoch: u64,
+        from_timestamp: u64,
+    ) -> StorageResult<()> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .execute_cached(
+                "INSERT INTO history_deliveries_owed
+                     (group_id_hex, receiver_slot_hex, owed_at, sent_at, from_epoch, from_timestamp)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5)
+                 ON CONFLICT(group_id_hex, receiver_slot_hex) DO UPDATE SET
+                     owed_at = excluded.owed_at,
+                     sent_at = NULL,
+                     revision = revision + 1,
+                     blossom_due_at = NULL,
+                     blossom_attempts = 0,
+                     from_epoch = CASE
+                         WHEN history_deliveries_owed.sent_at IS NULL
+                              AND history_deliveries_owed.from_epoch IS NULL
+                             THEN NULL
+                         WHEN history_deliveries_owed.sent_at IS NULL
+                              AND history_deliveries_owed.from_epoch < excluded.from_epoch
+                             THEN history_deliveries_owed.from_epoch
+                         ELSE excluded.from_epoch
+                     END,
+                     from_timestamp = CASE
+                         WHEN history_deliveries_owed.sent_at IS NULL
+                              AND history_deliveries_owed.from_epoch IS NULL
+                             THEN NULL
+                         WHEN history_deliveries_owed.sent_at IS NULL
+                              AND history_deliveries_owed.from_epoch < excluded.from_epoch
+                             THEN history_deliveries_owed.from_timestamp
+                         WHEN history_deliveries_owed.sent_at IS NULL
+                              AND history_deliveries_owed.from_epoch = excluded.from_epoch
+                              AND ifnull(history_deliveries_owed.from_timestamp, 0) < excluded.from_timestamp
+                             THEN history_deliveries_owed.from_timestamp
+                         ELSE excluded.from_timestamp
+                     END",
+                params![
+                    group_id_hex.as_ref(),
+                    receiver_slot_hex,
+                    u64_to_i64(now)?,
+                    u64_to_i64(from_epoch)?,
+                    u64_to_i64(from_timestamp)?,
+                ],
             )
             .storage()?;
         Ok(())

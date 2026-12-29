@@ -402,7 +402,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (add a feature's kinds there), and one sender read, `sending_device`, from the sending leaf's device tag (mdk#2628
   D33), which `ensure_sent_by` checks against a payload's named sender. A message from an earlier epoch is read from that epoch's retained anchor, so one older than the retained
   anchors has no readable sender. List every kind sent only in a device group in `is_device_group_kind` (457, 458, 459, 460,
-  461, 473, 475, 476, 477, 478), the one list: `observe_event` drops one received in any other group before the host summary and the
+  461, 473, 475, 476, 477, 478, 479), the one list: `observe_event` drops one received in any other group before the host summary and the
   stored projection, the notification preview refuses it, and the custom path rejects it as reserved. The engine
   withdraws a message by message id alone (an own send's transport id, a received message's content id), so a kind
   whose withdrawal a feature acts on is listed in `withdrawal_handled`. Kind 477 additionally records an incoming
@@ -523,6 +523,17 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   existing hourly pace, when the sibling is a ready target and its device-group leaf advertises the chat's
   requirements (engine `sibling_leaf_supports`, mdk#2883). Never ask a sibling whose leaf lacks them on that chat's
   behalf.
+- Coordinate trusted device-group sibling chat healing (`kind 479`, `mdk#5252`) in `client/sibling_recovery.rs`. Manual
+  resync (`request_sibling_chat_resync`) and the `Unrecoverable` fast-path broadcast a read-only `Probe`, settle
+  responses (4 s after the first corroborated reply, up to 20 s max, ranking `(corroborated > uncorroborated, highest
+  epoch, lowest DeviceSlotId)`), durably persist one self-signed `Grant` before sending (preventing duplicate grants on
+  restart), enforce a durable 600 s per-`(group, target)` coordinator Commit cooldown and local epoch-gap check, reuse
+  `SiblingWelcomeV4` + Policy A Blossom ratchet-tree upload/fetch, retire expired stored offers on startup and
+  maintenance, queue scoped delta `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch once
+  `RecoverMembers` confirms, mark only confirmed-missing covered fork-local own messages with
+  `SIBLING_RECOVERY_FORK_UNDELIVERED_REASON` on install (keeping unverified notices presentation-only), and fall back
+  to `#2672` NIP-59 (`kind 1159`) for `Unrecoverable` copies when no healthy sibling heals the group. Ordinary
+  `kind 461` sibling Welcomes stay 100% D72-locked.
   Share `LINK_CHAT_ADDS_PER_PASS` with the direct post-link burst. The engine rechecks sibling presence at actual
   direct/queued preparation.
   Leave a newly linked target to its approver while that approver is active (mdk#3537, `approver_hold_until`): the

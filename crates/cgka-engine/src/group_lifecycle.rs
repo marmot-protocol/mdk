@@ -170,7 +170,8 @@ pub(crate) fn welcome_key_package_of_this_device(
 /// Synthetic [`cgka_traits::transport::TransportSource`] marker stamped only
 /// by [`Engine::join_sibling_recovery_welcome`] when storing an unconfirmed
 /// `kind 479` sibling recovery Welcome as a `PendingWelcome` rejoin offer.
-pub(crate) const SIBLING_RECOVERY_WELCOME_SOURCE: &str = "sibling-recovery";
+/// Source identifier for stored `kind 479` sibling-recovery rejoin offers.
+pub const SIBLING_RECOVERY_WELCOME_SOURCE: &str = "sibling-recovery";
 
 /// The route a Welcome arrived by, which decides whether it may consume a
 /// private KeyPackage (mdk#2628 3.5).
@@ -5329,6 +5330,16 @@ impl<S: StorageProvider> PreparedRejoin<'_, S> {
 
     pub fn welcome(&self) -> &TransportMessage {
         &self.welcome
+    }
+
+    /// Peel this stored rejoin offer when it is a `kind 479` sibling recovery
+    /// offer (`SIBLING_RECOVERY_WELCOME_SOURCE`); returns `Ok(None)` for
+    /// ordinary transport-sealed offers that the session unseals via its sealer.
+    pub fn peel_stored_sibling_recovery_welcome(
+        &self,
+    ) -> Result<Option<cgka_traits::ingest::PeeledMessage>, EngineError> {
+        self.engine
+            .peel_stored_sibling_recovery_welcome(&self.welcome)
     }
 
     /// Run non-consuming pre-fetch ratchet-tree inspection for this offer's
