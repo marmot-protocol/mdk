@@ -1424,21 +1424,33 @@ async fn convergence_e2e_delivery_family_runs_generated_variants() {
         "generated cases should include reordered-delivery variants"
     );
 
+    let mut schedules = Vec::new();
     for (case_index, case) in cases.iter().enumerate() {
         assert_eq!(case.family_name, "convergence-e2e-delivery/v1");
         assert_eq!(case.generator_version, "2");
         assert_eq!(case.seed, 99);
         assert_eq!(case.case_index, case_index as u64);
 
-        let report = run_generated_case_report(case, None)
-            .await
-            .expect("generated convergence variant reports");
-        assert!(report.invariant_failures.is_empty());
-        assert!(
-            report.expectation_failures.is_empty(),
-            "case {case_index} failed generated expectations: {:?}",
-            report.expectation_failures
+        assert_eq!(
+            *case,
+            generate_convergence_e2e_delivery_case(99, case.case_index)
         );
+
+        // Compare the entire input, including selectors and expectations.
+        // Only the replay index and its two labels vary between repeats.
+        let mut schedule = case.clone();
+        schedule.case_index = 0;
+        schedule.scenario.name.clear();
+        let ScenarioStep::CreateGroup { name, .. } = &mut schedule.scenario.steps[0] else {
+            panic!("expected founding group")
+        };
+        name.clear();
+        if schedules.contains(&schedule) {
+            continue;
+        }
+        schedules.push(schedule);
+
+        let report = assert_strict_generated_case(case).await;
         assert_real_peeler_convergence_trace(
             &report.observed_trace.as_ref().expect("trace").observations,
         );
@@ -1448,6 +1460,7 @@ async fn convergence_e2e_delivery_family_runs_generated_variants() {
             report.step_log,
         );
     }
+    assert!(schedules.len() >= 6, "seed 99 lost a delivery schedule");
 }
 
 /// Runs independent generated chaos cases concurrently across the multi-thread

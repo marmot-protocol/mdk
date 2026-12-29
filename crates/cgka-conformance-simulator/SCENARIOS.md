@@ -853,6 +853,10 @@ See also the separate public companions below; they do not replace this engine o
   ticks the founders, accepts outstanding outbound work, runs an active bidirectional decryptability probe, and
   observes the founders exactly.
 - Pressure: duplicate, delay, release, and reorder before observer clients tick.
+- Replay: `convergence_e2e_delivery_family_runs_generated_variants` checks all 12 seed 99 inputs
+  against single-case regeneration. It executes each distinct schedule once, including its expectations.
+  The first representatives are 0 (release), 1 (reverse), 2 (FIFO), 4 (duplicate then reverse),
+  6 (duplicate) and 7 (deliver before release).
 - Expected: the mid-schedule observation stays branch-dependent, and so does the selected branch itself — app-witness
   scoring can hand the win to either committer depending on the delivery schedule, and the losing branch's commits
   deliberately remain reconsiderable deferred candidates on non-committing clients. The generated expectations
