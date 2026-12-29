@@ -18,6 +18,7 @@ MODELS = (
     "recovery-lane-scheduling",
     "roster-key-binding",
     "backup-condemnation",
+    "sibling-recovery",
 )
 
 
