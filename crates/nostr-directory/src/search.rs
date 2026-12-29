@@ -217,6 +217,13 @@ pub struct UserSearchUpdate {
 #[derive(Debug)]
 pub struct UserSearchSubscription {
     updates: mpsc::Receiver<UserSearchUpdate>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for UserSearchSubscription {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl UserSearchSubscription {
@@ -265,7 +272,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         };
         let (updates_tx, updates) = mpsc::channel(SEARCH_UPDATE_CHANNEL_CAPACITY);
         let directory = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             run_search(
                 directory,
                 searcher_account_id_hex,
@@ -276,7 +283,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             )
             .await;
         });
-        Ok(UserSearchSubscription { updates })
+        Ok(UserSearchSubscription { updates, task })
     }
 }
 
@@ -465,7 +472,6 @@ async fn run_search<R: DirectoryResources + DirectoryObserver, F>(
         emitter.tally.add(&discovery_emitter.tally);
     }
     let cancelled = emitter.is_cancelled();
-    emitter.emit(SearchUpdateTrigger::SearchCompleted).await;
     emitter.report_tally(&params);
     if let Some(observation) = source_observation {
         observation.directory_sample("success", "cache", emitter.tally.from_cache as u64);
@@ -489,6 +495,7 @@ async fn run_search<R: DirectoryResources + DirectoryObserver, F>(
             "success"
         });
     }
+    emitter.emit(SearchUpdateTrigger::SearchCompleted).await;
 }
 
 /// Both sources are polled independently and dropped immediately with their consumer.
@@ -1823,6 +1830,91 @@ mod tests {
         assert_eq!(tally.from_write_relays, 1);
         assert_eq!(tally.from_open_ranking, 5);
         assert_eq!(tally.unresolved, 4);
+    }
+
+    #[tokio::test]
+    async fn dropping_subscription_before_first_poll_aborts_search_task() {
+        let directory = crate::cache::fixture::in_memory();
+        let root = directory.resources.account.account_id_hex.clone();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let signal = DropSignal(Some(dropped_tx));
+        let subscription = directory
+            .search_users_with_seeds(
+                UserSearchParams {
+                    searcher_account_id_hex: root,
+                    query: String::new(),
+                    radius_start: 0,
+                    radius_end: 1,
+                    radius_one_seeds: vec![],
+                },
+                async move {
+                    let _signal = signal;
+                    Ok(Vec::new())
+                },
+            )
+            .await
+            .unwrap();
+        drop(subscription);
+        timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("aborted search task must drop its owned futures")
+            .unwrap();
+        assert!(
+            directory.resources.samples.0.lock().unwrap().is_empty(),
+            "dropping a subscription before the task runs must abort it instead of letting it run detached"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_at_search_completed_preserves_tally_samples() {
+        let directory = crate::cache::fixture::in_memory();
+        let cache = &directory.resources.cache;
+        let root = directory.resources.account.account_id_hex.clone();
+        let follow = "11".repeat(32);
+        let hit = "22".repeat(32);
+        let mut searcher = record_named(&root, "searcher");
+        searcher.follows = vec![follow.clone()];
+        searcher.follows_created_at = 100;
+        cache.put(&searcher).unwrap();
+        cache.put(&record_named(&follow, "friend")).unwrap();
+        cache.put(&record_named(&hit, "matching profile")).unwrap();
+        let mut search = directory
+            .search_users(UserSearchParams {
+                searcher_account_id_hex: root,
+                query: "matching profile".into(),
+                radius_start: 0,
+                radius_end: 1,
+                radius_one_seeds: vec![],
+            })
+            .await
+            .unwrap();
+        let mut completed = false;
+        while let Some(update) = search.next_update().await {
+            if update.trigger == SearchUpdateTrigger::SearchCompleted {
+                completed = true;
+                break;
+            }
+        }
+        drop(search);
+        assert!(completed);
+        let mut samples = directory.resources.samples.0.lock().unwrap();
+        samples.sort_unstable();
+        assert_eq!(
+            *samples,
+            [
+                ("empty".into(), "network".into(), 0),
+                ("success".into(), "cache".into(), 3),
+                ("success".into(), "network".into(), 0),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
