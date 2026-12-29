@@ -669,7 +669,7 @@ pub(crate) fn issued_record<S: StorageProvider>(
     })
 }
 
-fn private_storage<S: StorageProvider>(
+pub(crate) fn private_storage<S: StorageProvider>(
     storage: &S,
 ) -> Result<&dyn PrivateKeyPackageStorage, EngineError> {
     storage
@@ -1068,6 +1068,7 @@ impl<S: StorageProvider> Engine<S> {
                 || (matches!(
                     record.kind,
                     cgka_traits::storage::PrivateKeyPackageKind::Sibling
+                        | cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery { .. }
                 ) && recipient == Some(&record.recipient_slot))
         };
         if !private_storage(self.storage.as_ref())?

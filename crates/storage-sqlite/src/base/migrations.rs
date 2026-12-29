@@ -558,6 +558,10 @@ register_migrations! {
     mod migration_0268_chat_notification_modes;
     #[path = "migrations/0269_openmls_key_packages_v3.rs"]
     mod migration_0269_openmls_key_packages_v3;
+    #[path = "migrations/0270_group_other_account_activity.rs"]
+    mod migration_0270_group_other_account_activity;
+    #[path = "migrations/0271_group_local_mutations.rs"]
+    mod migration_0271_group_local_mutations;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

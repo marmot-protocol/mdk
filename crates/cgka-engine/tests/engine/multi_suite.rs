@@ -4083,11 +4083,14 @@ mod pq {
         let clock = FixedClock::at(now_secs);
         // Among Commits of one epoch and priority, the lower committer id wins.
         let mut admins = [
-            open_reinit_client(None, b"race-alice", &clock).0,
-            open_reinit_client(None, b"race-bob", &clock).0,
+            open_reinit_client(None, b"race-alice", &clock),
+            open_reinit_client(None, b"race-bob", &clock),
         ];
-        admins.sort_by_key(|admin| admin.self_id().as_slice().to_vec());
-        let [mut renamer, mut upgrader] = admins;
+        admins.sort_by_key(|(admin, _)| admin.self_id().as_slice().to_vec());
+        let [
+            (mut renamer, _renamer_storage),
+            (mut upgrader, upgrader_storage),
+        ] = admins;
         let gid = found_and_join(
             &mut renamer,
             CreateGroupRequest {
@@ -4139,6 +4142,12 @@ mod pq {
             assert_eq!(admin.group_record(&gid).unwrap().name, "After");
             admin.drain_events();
         }
+        assert_eq!(
+            cgka_traits::storage::GroupStorage::group_authored_mutation(&upgrader_storage, &gid)
+                .unwrap(),
+            Some(true),
+            "confirmed ReInit that lost convergence must leave authored_group_mutation set on the usable original group"
+        );
         exchange_message_and_self_update(
             &mut upgrader,
             &mut renamer,

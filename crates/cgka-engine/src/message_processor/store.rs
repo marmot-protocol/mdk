@@ -215,6 +215,87 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
             storage.put_message(&record)?;
             continue;
         }
+        if let StoredMessagePayload::StagedSiblingRecoveryWelcome {
+            recovery_welcome,
+            origin_commit_id: staged_origin_commit_id,
+            key_package_ref,
+            deliver_until,
+        } = &payload
+        {
+            record.state = if origin_commit_id
+                .is_some_and(|expected| expected != staged_origin_commit_id)
+            {
+                MessageState::Failed
+            } else if state == MessageState::Sent {
+                let blob_opt = storage
+                    .find_outbound_ratchet_tree_blob_by_commit(group_id, staged_origin_commit_id)?;
+                match blob_opt {
+                    Some(blob)
+                        if blob.locators.is_empty()
+                            || blob.state == OutboundRatchetTreeBlobState::Condemned =>
+                    {
+                        // External-reference recovery Welcome has no usable
+                        // tree locators: refuse to promote an unjoinable
+                        // tree-less Welcome.
+                        MessageState::Failed
+                    }
+                    Some(blob) => {
+                        let until = now.0.saturating_add(retention_secs);
+                        let recovery_json =
+                            std::str::from_utf8(recovery_welcome).map_err(|_| {
+                                EngineError::Serialize(
+                                    "staged sibling recovery payload was not UTF-8".into(),
+                                )
+                            })?;
+                        let mut decoded =
+                            crate::sibling_recovery::SiblingRecoveryMessage::decode(recovery_json)?;
+                        let crate::sibling_recovery::SiblingRecoveryMessage::RecoveryWelcome(
+                            ref mut rw,
+                        ) = decoded
+                        else {
+                            return Err(EngineError::Serialize(
+                                "staged sibling recovery payload was not RecoveryWelcome".into(),
+                            ));
+                        };
+                        rw.welcome.ratchet_tree = Some(
+                            blob.to_reference(until)
+                                .map_err(|error| EngineError::Backend(error.into()))?,
+                        );
+                        storage.release_ratchet_tree_blob(&blob.blob_sha256, now.0, until)?;
+                        record.payload = StoredMessagePayload::outbound_sibling_recovery_welcome(
+                            decoded.encode()?.into_bytes(),
+                            key_package_ref.clone(),
+                            *deliver_until,
+                            None,
+                            cgka_traits::message::SiblingWelcomeOrigin::ConfirmedCommit(
+                                staged_origin_commit_id.clone(),
+                            ),
+                        )
+                        .encode()
+                        .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+                        MessageState::Sent
+                    }
+                    None => {
+                        record.payload = StoredMessagePayload::outbound_sibling_recovery_welcome(
+                            recovery_welcome.clone(),
+                            key_package_ref.clone(),
+                            *deliver_until,
+                            None,
+                            cgka_traits::message::SiblingWelcomeOrigin::ConfirmedCommit(
+                                staged_origin_commit_id.clone(),
+                            ),
+                        )
+                        .encode()
+                        .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+                        MessageState::Sent
+                    }
+                }
+            } else {
+                MessageState::Failed
+            };
+            storage.put_message(&record)?;
+            continue;
+        }
         let Some((message, staged_origin_commit_id)) = payload.as_staged_invite_welcome() else {
             continue;
         };

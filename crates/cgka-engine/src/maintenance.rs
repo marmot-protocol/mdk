@@ -687,9 +687,18 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Err(mismatch());
         }
-        let parsed = self
-            .parse_group_key_package(&recovery.key_package, profile, required)
-            .map_err(|_| mismatch())?;
+        let parsed = if recovery.member == *self.identity.self_id()
+            && recovery.key_package.source.is_none()
+        {
+            self.parse_group_key_package(&recovery.key_package, profile, required)
+                .or_else(|_| {
+                    self.parse_group_sibling_key_package(&recovery.key_package, profile, required)
+                })
+                .map_err(|_| mismatch())?
+        } else {
+            self.parse_group_key_package(&recovery.key_package, profile, required)
+                .map_err(|_| mismatch())?
+        };
         if parsed.ciphersuite() != group_ciphersuite {
             return Err(mismatch());
         }

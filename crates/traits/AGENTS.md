@@ -20,6 +20,7 @@ what lives here is in [`README.md`](README.md#what-lives-in-here).
 | `src/storage.rs` | Storage traits, the `StorageProvider` aggregate (`type Mls` / `mls_storage()`, and `mls_storage_failure()`, which tells a failed OpenMLS read from a stored value that did not decode), and the snapshot/rollback contract. `CommittedRosterStorage` holds each group's committed roster; `GroupStorage`'s two record writes say whether a write moves it (mdk#3273). |
 | `src/engine_state.rs` | Epoch and welcome state machines. |
 | `src/welcome.rs` | `PendingWelcome` pending-welcome persistence record; `SiblingWelcomeJoin`, what joining from a sibling Welcome came to: settled, or held while this device still holds the chat. |
+| `src/sibling_recovery.rs` | `KIND_SIBLING_RECOVERY` (479) constants and shared cross-crate domain types (`SiblingRecoveryIneligibleReason`, `SiblingRecoveryProbeEvaluation`, `SiblingRecoveryStageOutcome`, `ExpectedSiblingRecoveryGrant`, `SiblingRecoveryJoinOutcome`) for Phase 1 sibling device-group healing (`mdk#5252`). |
 | `src/error.rs` | `EngineError` and `PeelerError` — the engine/peeler error vocabulary. |
 | `src/types.rs` | Core id newtypes (`GroupId`/`MemberId`/`MessageId`), `EpochId`, and the `Backend` enum. |
 | `src/group.rs` | `Group` and `Member` storage records. |

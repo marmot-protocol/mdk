@@ -242,6 +242,7 @@ impl<S: StorageProvider> Engine<S> {
                 initial_admins,
                 Vec::new(),
                 ratchet_tree_mode,
+                None,
             ),
             SendIntent::RecoverMembers { group_id, members } => {
                 if members.is_empty() || members.len() > MAX_RECOVERY_MEMBERS {
@@ -255,6 +256,7 @@ impl<S: StorageProvider> Engine<S> {
                     Vec::new(),
                     members,
                     OutboundRatchetTreeMode::Inline,
+                    None,
                 )
             }
             SendIntent::RemoveMembers { group_id, members } => {
@@ -524,20 +526,16 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    fn do_send_member_adds(
+    pub(crate) fn do_send_member_adds(
         &mut self,
         group_id: GroupId,
         key_packages: Vec<cgka_traits::engine::KeyPackage>,
         initial_admins: Vec<MemberId>,
         recovery_sources: Vec<cgka_traits::group_recovery::GroupMemberRecovery>,
         ratchet_tree_mode: OutboundRatchetTreeMode,
+        sibling_recovery_staging: Option<crate::sibling_recovery::SiblingRecoveryWelcomeStaging>,
     ) -> Result<SendResult, EngineError> {
         let include_ratchet_tree = ratchet_tree_mode == OutboundRatchetTreeMode::Inline;
-        if !include_ratchet_tree && !recovery_sources.is_empty() {
-            return Err(EngineError::Other(
-                "member recovery commits always use inline ratchet tree delivery".into(),
-            ));
-        }
         self.epoch_manager.ensure_pending_space()?;
         // Load group + require Stable.
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
@@ -625,11 +623,12 @@ impl<S: StorageProvider> Engine<S> {
                 // Preparing already owns this attempt. A kill inside OpenMLS
                 // staging leaves either the original state or a complete
                 // pending commit that hydration can atomically abandon.
-                let (commit, welcome) = self.stage_member_edits(
+                let (commit, welcome) = self.stage_member_edits_with_ratchet_tree(
                     &mut mls_group,
                     &tx_provider,
                     &parsed_kps,
                     &recovery_removals,
+                    include_ratchet_tree,
                 )?;
                 (
                     commit,
@@ -668,14 +667,59 @@ impl<S: StorageProvider> Engine<S> {
             let split_welcome = crate::welcome_split::SplitWelcome::from_mls_message(&welcome_out)?;
 
             let (commit_msg, commit_bytes) = self.wrap_handshake(commit_bytes, &pre_commit_ctx)?;
-            let welcomes = self.wrap_staged_welcomes(
-                &commit_msg.id,
-                &mls_group,
-                &split_welcome,
-                &key_packages,
-                &recovery_sources,
-                &parsed_kps,
-            )?;
+            let staged_sibling_recovery = if let Some(staging) = &sibling_recovery_staging {
+                if parsed_kps.len() != 1 {
+                    return Err(EngineError::Backend(
+                        "sibling recovery staging expects exactly one KeyPackage".into(),
+                    ));
+                }
+                let parsed_kp = &parsed_kps[0];
+                let kp_ref = crate::key_package::key_package_ref(parsed_kp)?;
+                let single_welcome = split_welcome.for_key_package_ref(kp_ref.as_slice())?;
+                let sibling_welcome = crate::private_key_packages::SiblingWelcome {
+                    from: staging.from,
+                    to: staging.to,
+                    invitation_generation: staging.invitation_generation,
+                    forwarded: staging.forwarded.clone(),
+                    key_package_ref: kp_ref.as_slice().to_vec(),
+                    welcome: single_welcome,
+                    relays: staging.relays.clone(),
+                    ratchet_tree: None,
+                };
+                let envelope = crate::sibling_recovery::SiblingRecoveryMessage::RecoveryWelcome(
+                    crate::sibling_recovery::SiblingRecoveryWelcome {
+                        group_id: group_id.clone(),
+                        request_id: staging.request_id,
+                        to: staging.to,
+                        welcome: sibling_welcome,
+                    },
+                );
+                let encoded = envelope.encode()?.into_bytes();
+                let row_id = crate::sibling_recovery::sibling_recovery_welcome_row_id(
+                    &commit_msg.id,
+                    kp_ref.as_slice(),
+                );
+                Some((
+                    row_id,
+                    encoded,
+                    kp_ref.as_slice().to_vec(),
+                    cgka_traits::transport::Timestamp(parsed_kp.life_time().not_after()),
+                ))
+            } else {
+                None
+            };
+            let welcomes = if staged_sibling_recovery.is_some() {
+                Vec::new()
+            } else {
+                self.wrap_staged_welcomes(
+                    &commit_msg.id,
+                    &mls_group,
+                    &split_welcome,
+                    &key_packages,
+                    &recovery_sources,
+                    &parsed_kps,
+                )?
+            };
             crate::capability_manager::check_key_packages_carry_profile(
                 existing.protocol_profile,
                 &parsed_kps,
@@ -720,7 +764,12 @@ impl<S: StorageProvider> Engine<S> {
 
             let staged_ratchet_tree_blob = if !include_ratchet_tree {
                 let mut added_leaves = Vec::with_capacity(parsed_kps.len());
-                for (source_kp, parsed_kp) in key_packages.iter().zip(&parsed_kps) {
+                for (index, parsed_kp) in parsed_kps.iter().enumerate() {
+                    let source_kp = if index < key_packages.len() {
+                        &key_packages[index]
+                    } else {
+                        &recovery_sources[index - key_packages.len()].key_package
+                    };
                     let kp_ref = crate::key_package::key_package_ref(parsed_kp)?;
                     let kp_event_id = source_kp
                         .source
@@ -737,7 +786,7 @@ impl<S: StorageProvider> Engine<S> {
                             .signature_key()
                             .as_slice()
                             .to_vec(),
-                        is_own_device: false,
+                        is_own_device: member_id == *self.identity.self_id(),
                     });
                 }
                 Some(
@@ -784,14 +833,36 @@ impl<S: StorageProvider> Engine<S> {
                 storage.put_outbound_ratchet_tree_blob(blob)?;
                 storage.put_ratchet_tree_invite_custody(custody_records)?;
             }
-            let welcomes = self.persist_staged_welcomes_with_ratchet_tree(
-                welcomes,
-                &group_id,
-                &commit_msg.id,
-                pre_commit_epoch,
-                None,
-                ratchet_tree_pending,
-            )?;
+            let welcomes =
+                if let Some((row_id, encoded, kp_ref, deliver_until)) = staged_sibling_recovery {
+                    let payload =
+                    cgka_traits::message::StoredMessagePayload::staged_sibling_recovery_welcome(
+                        encoded,
+                        commit_msg.id.clone(),
+                        kp_ref,
+                        deliver_until,
+                    )
+                    .encode()
+                    .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+                    storage.put_message(&cgka_traits::message::MessageRecord {
+                        id: row_id,
+                        group_id: group_id.clone(),
+                        epoch: pre_commit_epoch,
+                        state: cgka_traits::message::MessageState::Sent,
+                        payload,
+                        deferred_peel: None,
+                    })?;
+                    Vec::new()
+                } else {
+                    self.persist_staged_welcomes_with_ratchet_tree(
+                        welcomes,
+                        &group_id,
+                        &commit_msg.id,
+                        pre_commit_epoch,
+                        None,
+                        ratchet_tree_pending,
+                    )?
+                };
             storage.put_group_keeping_roster(&group_record)?;
             Ok::<_, EngineError>((commit_msg, welcomes, content_id))
         });

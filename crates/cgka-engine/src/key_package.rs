@@ -1360,6 +1360,26 @@ impl<S: StorageProvider> Engine<S> {
         required: &cgka_traits::capabilities::GroupCapabilities,
     ) -> Result<MlsKeyPackage, EngineError> {
         let parsed = self.parse_key_package(kp)?;
+        self.validate_parsed_group_key_package(kp, parsed, profile, required)
+    }
+
+    pub(crate) fn parse_group_sibling_key_package(
+        &self,
+        kp: &KeyPackage,
+        profile: ProtocolProfile,
+        required: &cgka_traits::capabilities::GroupCapabilities,
+    ) -> Result<MlsKeyPackage, EngineError> {
+        let parsed = self.parse_sibling_key_package(kp)?;
+        self.validate_parsed_group_key_package(kp, parsed, profile, required)
+    }
+
+    fn validate_parsed_group_key_package(
+        &self,
+        kp: &KeyPackage,
+        parsed: MlsKeyPackage,
+        profile: ProtocolProfile,
+        required: &cgka_traits::capabilities::GroupCapabilities,
+    ) -> Result<MlsKeyPackage, EngineError> {
         if kp.protocol_profile != profile {
             return Err(EngineError::InvalidAccountIdentityProof(format!(
                 "cannot invite a {:?} KeyPackage into a {:?} group",

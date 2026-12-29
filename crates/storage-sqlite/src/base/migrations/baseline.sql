@@ -1977,6 +1977,14 @@ CREATE TABLE chat_notification_modes (
              mode INTEGER NOT NULL CHECK (mode IN (0, 1)),
              FOREIGN KEY (group_id_hex) REFERENCES account_groups(group_id_hex) ON DELETE CASCADE
          );
+CREATE TABLE cgka_group_other_account_activity (
+            group_id BLOB PRIMARY KEY NOT NULL REFERENCES cgka_groups(id) ON DELETE CASCADE,
+            activity_epoch INTEGER NOT NULL CHECK(activity_epoch >= 0)
+        ) WITHOUT ROWID;
+CREATE TABLE cgka_group_local_mutations (
+            group_id BLOB PRIMARY KEY NOT NULL REFERENCES cgka_groups(id) ON DELETE CASCADE,
+            authored_group_mutation INTEGER NOT NULL CHECK(authored_group_mutation IN (0, 1))
+        ) WITHOUT ROWID;
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message

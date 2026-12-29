@@ -24,6 +24,7 @@ pub mod peeler;
 pub mod polls;
 pub mod push_notifications;
 pub mod ratchet_tree_reference;
+pub mod sibling_recovery;
 pub mod storage;
 pub mod threads;
 pub mod transport;
@@ -157,6 +158,11 @@ pub use ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_FEATURE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeBlobUploadError,
     RatchetTreeBlobUploader, RatchetTreeCustodyPolicy, RatchetTreeInviteCustodyRecord,
     RatchetTreeInviteCustodyState, RatchetTreeLocator, RatchetTreeReference,
+};
+pub use sibling_recovery::{
+    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SiblingRecoveryIneligibleReason,
+    SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation, SiblingRecoveryStageOutcome,
 };
 pub use storage::{
     CommittedMembers, CommittedRoster, CommittedRosterStorage, CommittedRosterWrite,

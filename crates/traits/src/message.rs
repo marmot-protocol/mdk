@@ -251,6 +251,28 @@ pub enum StoredMessagePayload {
         #[serde(default)]
         origin: SiblingWelcomeOrigin,
     },
+    /// A `kind 479` sibling recovery Welcome staged with its unconfirmed
+    /// `RecoverMembers` Commit (`mdk#5252`). Never a normal-transport Welcome:
+    /// promotes to `OutboundSiblingRecoveryWelcome` on Commit confirm (stamping
+    /// any released external ratchet-tree reference) and to `Failed` on rollback.
+    StagedSiblingRecoveryWelcome {
+        recovery_welcome: Vec<u8>,
+        origin_commit_id: MessageId,
+        key_package_ref: Vec<u8>,
+        deliver_until: Timestamp,
+    },
+    /// A confirmed `kind 479` sibling recovery Welcome owed for delivery over
+    /// the trusted device group until a carrier publishes it or its KeyPackage
+    /// expires (`mdk#5252`).
+    OutboundSiblingRecoveryWelcome {
+        recovery_welcome: Vec<u8>,
+        key_package_ref: Vec<u8>,
+        deliver_until: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carrier: Option<Vec<u8>>,
+        #[serde(default)]
+        origin: SiblingWelcomeOrigin,
+    },
     UnsealedWelcome {
         welcome: OutboundWelcome,
         origin: UnsealedWelcomeOrigin,
@@ -421,6 +443,36 @@ impl StoredMessagePayload {
     ) -> Self {
         Self::OutboundSiblingWelcome {
             welcome,
+            key_package_ref,
+            deliver_until,
+            carrier,
+            origin,
+        }
+    }
+
+    pub fn staged_sibling_recovery_welcome(
+        recovery_welcome: Vec<u8>,
+        origin_commit_id: MessageId,
+        key_package_ref: Vec<u8>,
+        deliver_until: Timestamp,
+    ) -> Self {
+        Self::StagedSiblingRecoveryWelcome {
+            recovery_welcome,
+            origin_commit_id,
+            key_package_ref,
+            deliver_until,
+        }
+    }
+
+    pub fn outbound_sibling_recovery_welcome(
+        recovery_welcome: Vec<u8>,
+        key_package_ref: Vec<u8>,
+        deliver_until: Timestamp,
+        carrier: Option<Vec<u8>>,
+        origin: SiblingWelcomeOrigin,
+    ) -> Self {
+        Self::OutboundSiblingRecoveryWelcome {
+            recovery_welcome,
             key_package_ref,
             deliver_until,
             carrier,
@@ -634,6 +686,8 @@ impl StoredMessagePayload {
             } => Some(openmls_message),
             Self::StagedSiblingWelcome { .. }
             | Self::OutboundSiblingWelcome { .. }
+            | Self::StagedSiblingRecoveryWelcome { .. }
+            | Self::OutboundSiblingRecoveryWelcome { .. }
             | Self::UnsealedWelcome { .. } => None,
         }
     }
@@ -845,6 +899,49 @@ fn encode_stored_message_payload_v2(
                 }
             }
         }
+        StoredMessagePayload::StagedSiblingRecoveryWelcome {
+            recovery_welcome,
+            origin_commit_id,
+            key_package_ref,
+            deliver_until,
+        } => {
+            out.push(24);
+            encode_var_bytes(recovery_welcome, &mut out, "sibling recovery Welcome")?;
+            encode_var_bytes(
+                origin_commit_id.as_slice(),
+                &mut out,
+                "staged recovery Welcome origin commit id",
+            )?;
+            encode_var_bytes(key_package_ref, &mut out, "Welcome KeyPackageRef")?;
+            out.extend_from_slice(&deliver_until.0.to_be_bytes());
+        }
+        StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+            recovery_welcome,
+            key_package_ref,
+            deliver_until,
+            carrier,
+            origin,
+        } => {
+            out.push(25);
+            encode_var_bytes(recovery_welcome, &mut out, "sibling recovery Welcome")?;
+            encode_var_bytes(key_package_ref, &mut out, "Welcome KeyPackageRef")?;
+            out.extend_from_slice(&deliver_until.0.to_be_bytes());
+            encode_option(carrier.as_ref(), &mut out, |carrier, out| {
+                encode_var_bytes(carrier, out, "sibling recovery Welcome carrier")
+            })?;
+            match origin {
+                SiblingWelcomeOrigin::LegacyUnproven => out.push(0),
+                SiblingWelcomeOrigin::CanonicalFounding => out.push(1),
+                SiblingWelcomeOrigin::ConfirmedCommit(id) => {
+                    out.push(2);
+                    encode_var_bytes(
+                        id.as_slice(),
+                        &mut out,
+                        "sibling recovery Welcome origin commit id",
+                    )?;
+                }
+            }
+        }
         StoredMessagePayload::UnsealedWelcome {
             welcome,
             origin,
@@ -966,6 +1063,33 @@ fn decode_stored_message_payload_v2(
             },
         },
         tag @ (17 | 18 | 20 | 23) => decoder.unsealed_welcome(tag)?,
+        24 => StoredMessagePayload::StagedSiblingRecoveryWelcome {
+            recovery_welcome: decoder.var_bytes("sibling recovery Welcome")?,
+            origin_commit_id: MessageId::new(
+                decoder.var_bytes("staged recovery Welcome origin commit id")?,
+            ),
+            key_package_ref: decoder.var_bytes("Welcome KeyPackageRef")?,
+            deliver_until: Timestamp(decoder.u64("Welcome delivery deadline")?),
+        },
+        25 => StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+            recovery_welcome: decoder.var_bytes("sibling recovery Welcome")?,
+            key_package_ref: decoder.var_bytes("Welcome KeyPackageRef")?,
+            deliver_until: Timestamp(decoder.u64("Welcome delivery deadline")?),
+            carrier: decoder
+                .option(|decoder| decoder.var_bytes("sibling recovery Welcome carrier"))?,
+            origin: match decoder.u8("sibling recovery Welcome origin")? {
+                0 => SiblingWelcomeOrigin::LegacyUnproven,
+                1 => SiblingWelcomeOrigin::CanonicalFounding,
+                2 => SiblingWelcomeOrigin::ConfirmedCommit(MessageId::new(
+                    decoder.var_bytes("sibling recovery Welcome origin commit id")?,
+                )),
+                value => {
+                    return Err(invalid(format!(
+                        "unknown sibling recovery Welcome origin {value}"
+                    )));
+                }
+            },
+        },
         variant => {
             return Err(invalid(format!(
                 "unknown stored-message payload variant {variant}"
@@ -2473,6 +2597,36 @@ mod stored_payload_codec_tests {
             assert_eq!(encoded[7], 23);
             let decoded = StoredMessagePayload::decode(&encoded).unwrap();
             assert_eq!(decoded, record);
+        }
+    }
+
+    #[test]
+    fn sibling_recovery_welcome_variants_round_trip_binary_and_json() {
+        let staged = StoredMessagePayload::staged_sibling_recovery_welcome(
+            br#"{"type":"recovery_welcome"}"#.to_vec(),
+            MessageId::new(vec![0xaa; 32]),
+            vec![0xbb; 32],
+            Timestamp(1_800_000_000),
+        );
+        let staged_bytes = staged.encode().unwrap();
+        assert_eq!(staged_bytes[7], 24);
+        assert_eq!(StoredMessagePayload::decode(&staged_bytes).unwrap(), staged);
+
+        for origin in [
+            SiblingWelcomeOrigin::LegacyUnproven,
+            SiblingWelcomeOrigin::CanonicalFounding,
+            SiblingWelcomeOrigin::ConfirmedCommit(MessageId::new(vec![0xcc; 32])),
+        ] {
+            let outbound = StoredMessagePayload::outbound_sibling_recovery_welcome(
+                br#"{"type":"recovery_welcome"}"#.to_vec(),
+                vec![0xbb; 32],
+                Timestamp(1_800_000_000),
+                Some(vec![0xdd; 32]),
+                origin,
+            );
+            let out_bytes = outbound.encode().unwrap();
+            assert_eq!(out_bytes[7], 25);
+            assert_eq!(StoredMessagePayload::decode(&out_bytes).unwrap(), outbound);
         }
     }
 }

@@ -846,11 +846,13 @@ impl<S: StorageProvider> Engine<S> {
         }
         false
     }
-    /// End pending new delivery of sibling Welcomes when the host cuts
-    /// device-group trust. Only Sent source records retire; delivered records
-    /// remain unchanged. Immutable bodies, carriers and admitted native fanout
-    /// remain intact for ordinary settlement. The caller composes this with
-    /// its trust/debt transaction, including old delivered-Welcome repair timing.
+    /// End pending new delivery of sibling Welcomes (`kind 461` and `kind 479`)
+    /// and discard all reserved `SiblingRecovery` private KeyPackages when the
+    /// host cuts device-group trust. Only Sent source records retire; delivered
+    /// records remain unchanged. Immutable bodies, carriers and admitted native
+    /// fanout remain intact for ordinary settlement. The caller composes this
+    /// with its trust/debt transaction, including old delivered-Welcome repair
+    /// timing.
     pub fn retire_sibling_welcome_deliveries(&self) -> Result<(), EngineError> {
         self.storage.with_transaction(|store| {
             for group in store.list_groups()? {
@@ -864,7 +866,9 @@ impl<S: StorageProvider> Engine<S> {
                     &mut |record| {
                         if matches!(
                             StoredMessagePayload::decode(&record.payload),
-                            Ok(StoredMessagePayload::OutboundSiblingWelcome { .. })
+                            Ok(StoredMessagePayload::OutboundSiblingWelcome { .. }
+                                | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
+                                | StoredMessagePayload::StagedSiblingRecoveryWelcome { .. })
                         ) {
                             pending.push(record.id);
                         }
@@ -874,6 +878,20 @@ impl<S: StorageProvider> Engine<S> {
                 // The visitor may hold the storage connection lock.
                 for id in pending {
                     self.update_stored_message_state(&id, MessageState::Failed)?;
+                }
+            }
+            // Also discard every reserved `SiblingRecovery` private KeyPackage
+            // across all slots (including recovery-only slots invisible to
+            // `issued_private_key_packages()`), so no pre-cut recovery key
+            // remains usable after a device-group trust cut.
+            if let Some(private) = store.private_key_package_storage() {
+                for record in private.list_issued_private_key_packages()? {
+                    if matches!(
+                        record.kind,
+                        cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery { .. }
+                    ) {
+                        crate::private_key_packages::delete_issued(store, &record)?;
+                    }
                 }
             }
             Ok::<_, EngineError>(())
@@ -1240,20 +1258,10 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Stage only the requested by-value Adds/Removes, leaving the proposal
-    /// store untouched. Callers authorize the complete staged Commit before
-    /// exposing it; this primitive grants no membership authority itself.
-    pub(crate) fn stage_member_edits(
-        &self,
-        group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, S>,
-        adds: &[openmls::prelude::KeyPackage],
-        removals: &[LeafNodeIndex],
-    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
-        self.stage_member_edits_with_ratchet_tree(group, provider, adds, removals, true)
-    }
-
-    /// Variant of [`Self::stage_member_edits`] controlling whether this Commit
-    /// carries the inline `ratchet_tree` extension or omits it per Commit (`R7`).
+    /// store untouched, and controlling whether this Commit carries the inline
+    /// `ratchet_tree` extension or omits it per Commit (`R7`). Callers
+    /// authorize the complete staged Commit before exposing it; this primitive
+    /// grants no membership authority itself.
     pub(crate) fn stage_member_edits_with_ratchet_tree(
         &self,
         group: &mut MlsGroup,

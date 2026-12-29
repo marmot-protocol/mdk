@@ -223,6 +223,79 @@ impl GroupStorage for SqliteAccountStorage {
     ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
         super::reinit_lineage::list(self)
     }
+
+    fn other_account_activity_epoch(&self, group_id: &GroupId) -> StorageResult<Option<EpochId>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT activity_epoch FROM cgka_group_other_account_activity WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .storage()?
+            .map(|epoch| crate::base::codec::i64_to_u64(epoch).map(EpochId))
+            .transpose()
+    }
+
+    fn put_other_account_activity_epoch(
+        &self,
+        group_id: &GroupId,
+        epoch: Option<EpochId>,
+    ) -> StorageResult<()> {
+        let conn = self.lock()?;
+        if let Some(epoch) = epoch {
+            conn.execute_cached(
+                "INSERT INTO cgka_group_other_account_activity (group_id, activity_epoch)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(group_id) DO UPDATE SET activity_epoch = excluded.activity_epoch",
+                params![group_id.as_slice(), epoch_to_i64(epoch)?],
+            )
+            .storage()?;
+        } else {
+            conn.execute_cached(
+                "DELETE FROM cgka_group_other_account_activity WHERE group_id = ?1",
+                params![group_id.as_slice()],
+            )
+            .storage()?;
+        }
+        Ok(())
+    }
+
+    fn group_authored_mutation(&self, group_id: &GroupId) -> StorageResult<Option<bool>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT authored_group_mutation FROM cgka_group_local_mutations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .storage()
+            .map(|opt| opt.map(|v| v != 0))
+    }
+
+    fn put_group_authored_mutation(
+        &self,
+        group_id: &GroupId,
+        authored: Option<bool>,
+    ) -> StorageResult<()> {
+        let conn = self.lock()?;
+        if let Some(authored) = authored {
+            conn.execute_cached(
+                "INSERT INTO cgka_group_local_mutations (group_id, authored_group_mutation)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(group_id) DO UPDATE SET authored_group_mutation = excluded.authored_group_mutation",
+                params![group_id.as_slice(), i64::from(authored)],
+            )
+            .storage()?;
+        } else {
+            conn.execute_cached(
+                "DELETE FROM cgka_group_local_mutations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+            )
+            .storage()?;
+        }
+        Ok(())
+    }
 }
 
 impl SqliteAccountStorage {
@@ -827,5 +900,116 @@ mod tests {
         let app = store.app_storage();
         assert_eq!(app.local_group_deletion_frontier(&active).unwrap(), Some(0));
         assert_eq!(app.local_group_deletion_frontier(&terminal).unwrap(), None);
+    }
+
+    #[test]
+    fn other_account_activity_epoch_persists_reopens_and_cascades_on_group_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other-activity.sqlite");
+        let key = crate::SqlCipherKey::raw([0x71; 32]);
+        let g1 = gid(11);
+        let g2 = gid(12);
+
+        let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        store.put_group(&sample_group(g1.clone(), 5, 0)).unwrap();
+        store.put_group(&sample_group(g2.clone(), 3, 0)).unwrap();
+        assert_eq!(store.other_account_activity_epoch(&g1).unwrap(), None);
+
+        store
+            .put_other_account_activity_epoch(&g1, Some(EpochId(4)))
+            .unwrap();
+        store
+            .put_other_account_activity_epoch(&g2, Some(EpochId(2)))
+            .unwrap();
+        assert_eq!(
+            store.other_account_activity_epoch(&g1).unwrap(),
+            Some(EpochId(4))
+        );
+        store.close().unwrap();
+
+        let reopened = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        assert_eq!(
+            reopened.other_account_activity_epoch(&g1).unwrap(),
+            Some(EpochId(4))
+        );
+        assert_eq!(
+            reopened.other_account_activity_epoch(&g2).unwrap(),
+            Some(EpochId(2))
+        );
+
+        // Clearing removes only the cleared row.
+        reopened
+            .put_other_account_activity_epoch(&g1, None)
+            .unwrap();
+        assert_eq!(reopened.other_account_activity_epoch(&g1).unwrap(), None);
+        assert_eq!(
+            reopened.other_account_activity_epoch(&g2).unwrap(),
+            Some(EpochId(2))
+        );
+
+        // Deleting a group cascades its activity row without touching siblings.
+        reopened
+            .put_other_account_activity_epoch(&g1, Some(EpochId(5)))
+            .unwrap();
+        reopened.delete_group(&g1).unwrap();
+        assert_eq!(reopened.other_account_activity_epoch(&g1).unwrap(), None);
+        assert_eq!(
+            reopened.other_account_activity_epoch(&g2).unwrap(),
+            Some(EpochId(2))
+        );
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn group_authored_mutation_persists_reopens_cascades_and_backfills_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authored-mutation.sqlite");
+        let key = crate::SqlCipherKey::raw([0x72; 32]);
+        let g1 = gid(21);
+        let g2 = gid(22);
+
+        let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        store.put_group(&sample_group(g1.clone(), 5, 0)).unwrap();
+        store.put_group(&sample_group(g2.clone(), 3, 0)).unwrap();
+        assert_eq!(store.group_authored_mutation(&g1).unwrap(), None);
+
+        store.put_group_authored_mutation(&g1, Some(false)).unwrap();
+        store.put_group_authored_mutation(&g2, Some(true)).unwrap();
+        store.close().unwrap();
+
+        let reopened = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        assert_eq!(reopened.group_authored_mutation(&g1).unwrap(), Some(false));
+        assert_eq!(reopened.group_authored_mutation(&g2).unwrap(), Some(true));
+
+        reopened.put_group_authored_mutation(&g1, None).unwrap();
+        assert_eq!(reopened.group_authored_mutation(&g1).unwrap(), None);
+        assert_eq!(reopened.group_authored_mutation(&g2).unwrap(), Some(true));
+
+        reopened
+            .put_group_authored_mutation(&g1, Some(true))
+            .unwrap();
+        reopened.delete_group(&g1).unwrap();
+        assert_eq!(reopened.group_authored_mutation(&g1).unwrap(), None);
+        assert_eq!(reopened.group_authored_mutation(&g2).unwrap(), Some(true));
+        reopened.close().unwrap();
+
+        // Migration 0270 -> 0271 upgrade test: any pre-existing `cgka_groups`
+        // row must be backfilled with `authored_group_mutation = 1` (`true`).
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::base::migrations::run_through(&mut conn, 270).unwrap();
+        let pre_existing = gid(99);
+        super::put_group_record(&conn, &sample_group(pre_existing.clone(), 4, 0)).unwrap();
+        crate::base::migrations::run_through(&mut conn, 271).unwrap();
+        let flag: i64 = conn
+            .query_row(
+                "SELECT authored_group_mutation FROM cgka_group_local_mutations WHERE group_id = ?1",
+                rusqlite::params![pre_existing.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            flag, 1,
+            "migration 0271 must seed pre-existing groups with authored_group_mutation = 1"
+        );
     }
 }

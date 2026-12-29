@@ -281,6 +281,46 @@ pub trait GroupStorage {
     /// List all persisted authenticated `G_old -> G_new` ReInit lineage edges.
     fn list_group_reinit_lineage(&self)
     -> StorageResult<Vec<crate::group::GroupReInitLineageEdge>>;
+
+    /// Highest epoch in which this copy authenticated non-self-account activity
+    /// (a commit, processed application message, or non-self Welcome) on its
+    /// current settled branch. Returns `None` when none has been recorded or
+    /// the backend does not persist it.
+    fn other_account_activity_epoch(&self, _group_id: &GroupId) -> StorageResult<Option<EpochId>> {
+        Ok(None)
+    }
+
+    /// Record or clear the highest authenticated non-self-account activity
+    /// epoch for `group_id` inside the caller's transaction.
+    fn put_other_account_activity_epoch(
+        &self,
+        _group_id: &GroupId,
+        _epoch: Option<EpochId>,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
+
+    /// Whether this copy of `group_id` has authored any confirmed non-`SelfUpdate`
+    /// local group mutation (or has unknown pre-upgrade history).
+    ///
+    /// Returns `Ok(Some(false))` only when the backend explicitly verified that
+    /// this copy started fresh (`CreateGroup`, `JoinWelcome`, `ReInit` creation,
+    /// or explicit `confirm_group_rejoin`) and has confirmed no non-`SelfUpdate`
+    /// own commits since. Returns `Ok(None)` when absent or unsupported — callers
+    /// MUST fail closed on `None` or `Some(true)`.
+    fn group_authored_mutation(&self, _group_id: &GroupId) -> StorageResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// Persist or clear (`None`) `authored_group_mutation` for `group_id`
+    /// inside the caller's transaction.
+    fn put_group_authored_mutation(
+        &self,
+        _group_id: &GroupId,
+        _authored: Option<bool>,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 // ── CommittedRosterStorage ──────────────────────────────────────────────────
@@ -1460,6 +1500,17 @@ pub trait KeyPackageBundleStorage {
 pub enum PrivateKeyPackageKind {
     #[default]
     Sibling,
+    /// Single-use private KeyPackage reserved exclusively for a `kind 479`
+    /// sibling recovery grant targeting `group_id` (`mdk#5252`). Isolated from
+    /// ordinary `kind 460` hand-off stock and `kind 461` joins.
+    SiblingRecovery {
+        group_id: GroupId,
+        /// Expiry timestamp of the signed recovery grant using this KeyPackage,
+        /// once signed. Lets retention pruning reclaim expired grants without
+        /// waiting for the 30-day MLS KeyPackage lifetime.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_expires_at: Option<u64>,
+    },
     ReInitOffer {
         old_group_id: GroupId,
         old_leaf_index: u32,
