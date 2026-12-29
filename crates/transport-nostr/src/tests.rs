@@ -330,7 +330,7 @@ async fn set_transport_signer_arms_the_sdk_client_for_nip42_auth() {
     .expect("account read must answer AUTH");
     activated.unwrap();
     assert!(directory_client.relays().await.is_empty());
-    directory_live_auth_challenge(&plane, false).await;
+    directory_live_auth_challenge(&plane, None).await;
 }
 
 #[test]
@@ -5954,7 +5954,10 @@ fn verified_directory_relay_event_record_rejects_forged_events() {
     );
 }
 
-async fn directory_live_auth_challenge(relay_plane: &MarmotRelayPlane, deny_read: bool) {
+async fn directory_live_auth_challenge(
+    relay_plane: &MarmotRelayPlane,
+    denial: Option<&'static str>,
+) {
     let keys = Keys::generate();
     let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"jack"}"#)
         .finalize(&keys)
@@ -5983,21 +5986,14 @@ async fn directory_live_auth_challenge(relay_plane: &MarmotRelayPlane, deny_read
                     .send(Message::Text(r#"["AUTH","optional-challenge"]"#.into()))
                     .await
                     .unwrap();
-                let reply = if deny_read {
-                    serde_json::json!([
-                        "CLOSED",
-                        subscription,
-                        "auth-required: read requires login"
-                    ])
-                } else {
-                    serde_json::json!(["EVENT", subscription, profile])
+                let replies = match denial {
+                    Some(reason) => vec![json!(["CLOSED", subscription, reason])],
+                    None => vec![
+                        json!(["EVENT", subscription, profile]),
+                        json!(["EOSE", subscription]),
+                    ],
                 };
-                send_frames(&mut socket, [reply]).await.unwrap();
-                if !deny_read {
-                    send_frames(&mut socket, [json!(["EOSE", subscription])])
-                        .await
-                        .unwrap();
-                }
+                send_frames(&mut socket, replies).await.unwrap();
             }
         })
     };
@@ -6017,7 +6013,7 @@ async fn directory_live_auth_challenge(relay_plane: &MarmotRelayPlane, deny_read
         .await
         .unwrap();
 
-    if deny_read {
+    if denial.is_some() {
         timeout(Duration::from_secs(5), async {
             loop {
                 let stats = relay_plane.inner.directory.stats().await;
@@ -6059,14 +6055,20 @@ async fn directory_live_auth_challenge(relay_plane: &MarmotRelayPlane, deny_read
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anonymous_live_directory_auth_required_is_visible_without_retry_loop() {
-    let plane = MarmotRelayPlane::full_history_with_loopback(true);
-    directory_live_auth_challenge(&plane, true).await;
+    // Some relays put the prefix behind an `error:` wrapper (mdk#3439).
+    for denial in [
+        "auth-required: read requires login",
+        "ERROR: auth-required: read requires login",
+    ] {
+        let plane = MarmotRelayPlane::full_history_with_loopback(true);
+        directory_live_auth_challenge(&plane, Some(denial)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anonymous_live_directory_accepts_event_after_optional_auth() {
     let plane = MarmotRelayPlane::full_history_with_loopback(true);
-    directory_live_auth_challenge(&plane, false).await;
+    directory_live_auth_challenge(&plane, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

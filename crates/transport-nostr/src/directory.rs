@@ -2257,13 +2257,14 @@ fn auth_evidence<Gap>(
                 status,
                 message,
             } if signed.contains(&event_id) => {
+                let reason = unwrapped_reason(&message);
                 reply = if status {
                     AuthReply::Accepted
-                } else if unwrapped_reason(&message).starts_with("rate-limited:") {
+                } else if reason.starts_with("rate-limited:") {
                     AuthReply::RateLimited
                 } else if ["restricted:", "blocked:", "payment-required:"]
                     .iter()
-                    .any(|policy| message.starts_with(policy))
+                    .any(|policy| reason.starts_with(policy))
                 {
                     AuthReply::Refused
                 } else {
@@ -2337,7 +2338,7 @@ fn inbox_closed_reason(reason: &str) -> DirectoryInspectionError {
 }
 
 /// `reason` without one leading `error:` wrapper (mdk#3439).
-fn unwrapped_reason(reason: &str) -> &str {
+pub(crate) fn unwrapped_reason(reason: &str) -> &str {
     reason
         .get(..6)
         .filter(|wrapper| wrapper.eq_ignore_ascii_case("error:"))
@@ -6340,7 +6341,7 @@ mod tests {
     async fn the_inbox_check_names_a_refusal_only_when_the_relay_does() {
         use DirectoryInspectionError::*;
         const NONE: &[(bool, Option<&str>)] = &[];
-        let cases: [(&str, InboxRelay, Result<(), DirectoryInspectionError>); 11] = [
+        let cases: [(&str, InboxRelay, Result<(), DirectoryInspectionError>); 12] = [
             (
                 "a close that names nothing",
                 InboxRelay {
@@ -6401,6 +6402,15 @@ mod tests {
                     req: Some("ERROR: auth-required: sign in"),
                     challenge: true,
                     auth_replies: &[(true, Some("restricted: not a member"))],
+                },
+                Err(AuthenticationRequired),
+            ),
+            (
+                "AUTH refused for a policy, wrapped",
+                InboxRelay {
+                    req: Some("ERROR: auth-required: sign in"),
+                    challenge: true,
+                    auth_replies: &[(true, Some("ERROR: restricted: not a member"))],
                 },
                 Err(AuthenticationRequired),
             ),
