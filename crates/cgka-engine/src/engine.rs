@@ -240,6 +240,8 @@ pub(crate) struct ScheduledSelfRemoveAutoCommit {
     pub(crate) due_at_ms: u64,
 }
 
+type PendingValidationMarker = (GroupId, u64, Vec<u8>);
+
 /// Coordinates authenticated group evolution, durable replay and native events
 /// over the caller-provided storage backend and transport peeler.
 pub struct Engine<S: StorageProvider> {
@@ -3442,6 +3444,7 @@ impl<S: StorageProvider> Engine<S> {
     fn hydrate_one_stored_group(
         &mut self,
         group_id: &GroupId,
+        markers: Option<&mut Vec<PendingValidationMarker>>,
     ) -> Result<EpochId, GroupHydrationQuarantineReason> {
         // Hydration and repair replace the live OpenMLS projection. Any
         // exporter-bearing candidate contexts from the prior projection are
@@ -3500,6 +3503,11 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(epoch);
         }
 
+        // Sample before loading so even a write during the load invalidates
+        // a delayed marker. Without generation tracking, skip the batch write.
+        let generation = markers
+            .as_ref()
+            .and_then(|_| self.storage.mls_group_write_generation(group_id));
         let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
         let mut mls_group = {
             let provider = crate::provider::EngineOpenMlsProvider::<S>::new(
@@ -3586,8 +3594,14 @@ impl<S: StorageProvider> Engine<S> {
             // A write failure is non-fatal: it only forfeits the optimization
             // (the next open re-validates), so it must not quarantine a healthy
             // group.
-            if let Some(marker) = &current_marker {
-                let _ = self.storage.put_validated_tree_marker(group_id, marker);
+            if let Some(marker) = current_marker {
+                if let Some(markers) = markers {
+                    if let Some(generation) = generation {
+                        markers.push((group_id.clone(), generation, marker));
+                    }
+                } else {
+                    let _ = self.storage.put_validated_tree_marker(group_id, &marker);
+                }
             }
         }
 
@@ -4869,6 +4883,14 @@ impl<S: StorageProvider> Engine<S> {
     /// caller observes `UnknownGroup` — the same view a quarantined group
     /// has always presented.
     pub fn ensure_hydrated(&mut self, group_id: &GroupId) -> Result<(), EngineError> {
+        self.ensure_hydrated_inner(group_id, None)
+    }
+
+    fn ensure_hydrated_inner(
+        &mut self,
+        group_id: &GroupId,
+        markers: Option<&mut Vec<PendingValidationMarker>>,
+    ) -> Result<(), EngineError> {
         if !self.unhydrated_groups.contains(group_id) {
             if !self.deferred_reinit_welcome_ids.is_empty()
                 && self.has_reinit_tombstone(group_id).unwrap_or(false)
@@ -4884,7 +4906,7 @@ impl<S: StorageProvider> Engine<S> {
         // over a pending evolution, so leaving the seed in place would hand
         // `restore_pending` a wrong `begin_pending` base.
         self.epoch_manager.clear_group_state(group_id);
-        match self.hydrate_one_stored_group(group_id) {
+        match self.hydrate_one_stored_group(group_id, markers) {
             Ok(_epoch) => {
                 self.route_backfill_pending.remove(group_id);
                 if !self.deferred_reinit_welcome_ids.is_empty() {
@@ -4898,6 +4920,24 @@ impl<S: StorageProvider> Engine<S> {
                 Err(EngineError::UnknownGroup(group_id.clone()))
             }
         }
+    }
+
+    /// Run [`Self::ensure_hydrated`] in input order, returning one result per
+    /// entry and continuing after quarantine. Only best-effort validation
+    /// marker writes share a transaction, never the groups' hydration or recovery.
+    pub fn ensure_hydrated_batch(&mut self, groups: &[GroupId]) -> Vec<Result<(), EngineError>> {
+        let mut outcomes = Vec::with_capacity(groups.len());
+        let mut markers = Vec::new();
+        for chunk in groups.chunks(4) {
+            for id in chunk {
+                outcomes.push(self.ensure_hydrated_inner(id, Some(&mut markers)));
+            }
+            if !markers.is_empty() {
+                self.storage.try_put_validated_tree_markers(&markers);
+            }
+            markers.clear();
+        }
+        outcomes
     }
 
     /// Group ids still awaiting full hydration, route-backfill-pending groups
@@ -4972,7 +5012,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             Some(_) => {}
         }
-        match self.hydrate_one_stored_group(group_id) {
+        match self.hydrate_one_stored_group(group_id, None) {
             Ok(recovered_epoch) => {
                 self.leave_hydration_quarantine(group_id);
                 let reason_tag = "recovered";

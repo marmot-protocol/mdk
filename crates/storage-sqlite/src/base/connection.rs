@@ -1320,6 +1320,47 @@ impl SharedConnection {
         Ok(value)
     }
 
+    /// One attempt for disposable cache writes. Keep both locks through
+    /// cleanup so no caller can join this transaction or inherit its timeout.
+    /// The callback may only use the supplied connection.
+    pub(crate) fn try_cache_write(
+        &self,
+        write: impl FnOnce(&rusqlite::Connection) -> StorageResult<()>,
+    ) {
+        let Ok(Some(mut conn)) = self.inner.connection.try_lock() else {
+            return;
+        };
+        let Ok(owner) = self.inner.transaction_owner.try_lock() else {
+            return;
+        };
+        if owner.is_some() || self.unusable_error().is_some() || !conn.is_autocommit() {
+            return;
+        }
+        let Ok(ms) = conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0)) else {
+            return;
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conn.busy_timeout(Duration::ZERO).storage()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .storage()?;
+            write(&tx)?;
+            tx.commit().storage()
+        }));
+        // rusqlite rolls back on drop, including after a failed commit or
+        // panic. Refuse all later work if that left a transaction open.
+        let restored = conn.busy_timeout(Duration::from_millis(ms.into()));
+        if !conn.is_autocommit() || restored.is_err() {
+            *lock_unpoisoned(&self.inner.transaction_unusable) =
+                Some("sqlite cache write cleanup failed, connection marked unusable".into());
+        }
+        drop(owner);
+        drop(conn);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     pub(crate) fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
     where
         E: From<StorageError>,
@@ -3079,6 +3120,30 @@ mod tests {
         assert!(store.get_group(&gid(1)).is_err());
         assert!(store.get_group(&gid(2)).is_ok());
         assert_eq!(observed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn abandoned_cache_write_blocks_reuse_if_rollback_fails() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store
+            .lock()
+            .unwrap()
+            .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        store.connection.try_cache_write(|conn| {
+            conn.execute_batch("CREATE TABLE abandoned(value INTEGER)")
+                .storage()?;
+            Err(StorageError::Backend("abandon write".into()))
+        });
+        assert!(
+            matches!(store.lock(), Err(StorageError::Backend(detail)) if detail.contains("cache write cleanup failed"))
+        );
     }
 
     #[test]

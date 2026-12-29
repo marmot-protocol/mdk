@@ -1970,8 +1970,8 @@ impl AccountDeviceSession {
             && self.engine.has_pending_deferred_reinit_welcomes();
         if !batch.is_empty() || retry_deferred_welcomes {
             self.with_welcome_publishes_paused(|session| -> SessionResult<()> {
-                for group_id in batch {
-                    match session.engine.ensure_hydrated(&group_id) {
+                for outcome in session.engine.ensure_hydrated_batch(&batch) {
+                    match outcome {
                         Ok(()) => {
                             session.founding_welcomes_unfinished = true;
                             progress.hydrated += 1;

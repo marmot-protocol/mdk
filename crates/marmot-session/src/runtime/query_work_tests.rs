@@ -1,6 +1,6 @@
 // Query budgets are part of the session's account-size scaling contract.
 // These tests trace the real SQLite connection, including cached statements.
-use cgka_traits::storage::MessageStorage;
+use cgka_traits::storage::{MessageStorage, MemberValidationCacheStorage};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use std::cell::RefCell;
 
@@ -261,6 +261,13 @@ async fn hydration_reconciles_detached_welcomes_once_for_the_whole_batch() {
         )
         .unwrap();
     assert_eq!(sender.session.detached_welcome_publishes.len(), 2);
+    // Two foreground markers already exist. Refuse the second background
+    // write so individual commits would leave the first one behind.
+    storage.execute_batch_for_test(
+        "CREATE TEMP TRIGGER refuse_second_marker BEFORE INSERT ON cgka_member_validation_cache
+         WHEN (SELECT count(*) FROM cgka_member_validation_cache) = 3
+         BEGIN SELECT RAISE(ABORT, 'marker refused'); END;"
+    ).unwrap();
     let trace = SessionQueryTrace::start(&storage);
     let progress = sender
         .session
@@ -276,6 +283,9 @@ async fn hydration_reconciles_detached_welcomes_once_for_the_whole_batch() {
     );
     assert_eq!(trace.count("from cgka_messages where id in"), 1);
     assert_eq!(trace.count("from cgka_messages where id ="), 0);
+    for id in &groups[2..] {
+        assert_eq!(storage.validated_tree_marker(id).unwrap(), None);
+    }
     let holds = sender.session.detached_welcome_holds.lock().unwrap();
     assert!(
         welcomes[..2]

@@ -598,6 +598,7 @@ struct FlakyGroupRecordStorage {
     fail_list_queued_outbound_intents: Arc<AtomicBool>,
     fail_disband_request: Arc<AtomicBool>,
     fail_private_key_package_list: Arc<AtomicBool>,
+    before_group_read: Arc<Mutex<Option<(GroupId, ForeignWrite)>>>,
     before_key_package_scan: Arc<Mutex<Option<ForeignWrite>>>,
     snapshot_refusal: Arc<Mutex<Option<SnapshotRefusal>>>,
     list_messages_calls: Arc<AtomicUsize>,
@@ -621,6 +622,7 @@ impl FlakyGroupRecordStorage {
             fail_list_queued_outbound_intents: Arc::new(AtomicBool::new(false)),
             fail_disband_request: Arc::new(AtomicBool::new(false)),
             fail_private_key_package_list: Arc::new(AtomicBool::new(false)),
+            before_group_read: Default::default(),
             before_key_package_scan: Arc::new(Mutex::new(None)),
             snapshot_refusal: Arc::new(Mutex::new(None)),
             list_messages_calls: Arc::new(AtomicUsize::new(0)),
@@ -747,6 +749,14 @@ impl GroupStorage for FlakyGroupRecordStorage {
     }
 
     fn get_group(&self, id: &GroupId) -> StorageResult<Group> {
+        let write = self
+            .before_group_read
+            .lock()
+            .unwrap()
+            .take_if(|(target, _)| target == id);
+        if let Some((_, write)) = write {
+            write();
+        }
         if self.fail_get_group.load(Ordering::SeqCst) {
             return Err(StorageError::Backend("injected get_group failure".into()));
         }
@@ -2799,6 +2809,110 @@ fn hydration_recovers_interrupted_convergence_apply() {
     );
 }
 
+#[test]
+fn marker_batch_never_enters_a_callers_transaction() {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut initial = build_engine(storage.clone());
+    let group = create_confirmed_group(&mut initial);
+    let unrelated = create_confirmed_group(&mut initial);
+    drop(initial);
+    let mut reopened = build_engine(storage.clone());
+    reopened.hydrate_stable_groups_from_storage().unwrap();
+    storage
+        .with_transaction(|db| {
+            db.put_validated_tree_marker(&unrelated, b"unrelated")?;
+            db.execute_batch_for_test(
+            "CREATE TEMP TRIGGER cancel_transaction BEFORE INSERT ON cgka_member_validation_cache
+             BEGIN SELECT RAISE(ROLLBACK, 'marker cancelled caller'); END;"
+        )?;
+            let results = reopened.ensure_hydrated_batch(std::slice::from_ref(&group));
+            assert!(matches!(results.as_slice(), [Ok(())]));
+            Ok::<_, StorageError>(())
+        })
+        .unwrap();
+    assert_eq!(
+        storage.validated_tree_marker(&unrelated).unwrap().unwrap(),
+        b"unrelated"
+    );
+    assert_eq!(storage.validated_tree_marker(&group).unwrap(), None);
+    assert_eq!(
+        reopened.epoch(&group).unwrap(),
+        storage.get_group(&group).unwrap().epoch
+    );
+}
+
+#[test]
+fn marker_batch_failure_preserves_hydration_and_other_writes() {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut initial = build_engine(storage.clone());
+    let groups: Vec<_> = (0..6)
+        .map(|_| create_confirmed_group(&mut initial))
+        .collect();
+    drop(initial);
+    let mut reopened = build_engine(storage.clone());
+    reopened.hydrate_stable_groups_from_storage().unwrap();
+    storage
+        .execute_batch_for_test(&format!(
+            "CREATE TEMP TRIGGER fail_second_marker BEFORE INSERT ON cgka_member_validation_cache
+         WHEN NEW.group_id = X'{}'
+         BEGIN SELECT RAISE(ROLLBACK, 'marker refused'); END;",
+            hex::encode(groups[1].as_slice())
+        ))
+        .unwrap();
+    let outcomes = reopened.ensure_hydrated_batch(&groups);
+    assert_eq!(outcomes.len(), groups.len());
+    for (result, id) in outcomes.into_iter().zip(&groups) {
+        result.unwrap();
+        assert_eq!(
+            reopened.epoch(id).unwrap(),
+            storage.get_group(id).unwrap().epoch
+        );
+    }
+    for id in &groups[..4] {
+        assert_eq!(storage.validated_tree_marker(id).unwrap(), None);
+    }
+    for id in &groups[4..] {
+        assert_eq!(
+            storage.validated_tree_marker(id).unwrap().unwrap().len(),
+            32
+        );
+    }
+}
+
+#[test]
+fn marker_batch_skips_tree_rewritten_before_flush() {
+    use openmls_traits::storage::StorageProvider as MlsStorage;
+    let storage = FlakyGroupRecordStorage::in_memory();
+    let mut initial = build_engine(storage.clone());
+    let first = create_confirmed_group(&mut initial);
+    let second = create_confirmed_group(&mut initial);
+    drop(initial);
+    let mut reopened = build_engine(storage.clone());
+    reopened.hydrate_stable_groups_from_storage().unwrap();
+    let db = storage.inner.clone();
+    let id = openmls::group::GroupId::from_slice(first.as_slice());
+    *storage.before_group_read.lock().unwrap() = Some((
+        second.clone(),
+        Box::new(move || {
+            let tree: openmls::treesync::TreeSync =
+                MlsStorage::tree(db.mls_storage(), &id).unwrap().unwrap();
+            MlsStorage::write_tree(db.mls_storage(), &id, &tree).unwrap();
+        }),
+    ));
+    for result in reopened.ensure_hydrated_batch(&[first.clone(), second.clone()]) {
+        result.unwrap();
+    }
+    assert_eq!(storage.validated_tree_marker(&first).unwrap(), None);
+    assert_eq!(
+        storage
+            .validated_tree_marker(&second)
+            .unwrap()
+            .unwrap()
+            .len(),
+        32
+    );
+}
+
 // A stale/garbage marker must never let a tampered group through: marker
 // mismatch forces full validation. A healthy group with a mismatched marker
 // still hydrates (full validation passes) and the marker is refreshed.
@@ -2889,8 +3003,19 @@ fn stale_validation_marker_forces_revalidation_and_refresh() {
     );
     drop(loaded);
 
-    let mut rejected = build_engine(storage);
-    rejected.hydrate_all_stored_groups().unwrap();
+    let mut rejected = build_engine(storage.clone());
+    rejected.hydrate_stable_groups_from_storage().unwrap();
+    let outcomes = rejected.ensure_hydrated_batch(&[invalid_group.clone(), group.clone()]);
+    assert!(
+        matches!(outcomes.as_slice(), [Err(EngineError::UnknownGroup(id)), Ok(())] if id == &invalid_group)
+    );
+    assert_eq!(
+        storage
+            .validated_tree_marker(&invalid_group)
+            .unwrap()
+            .unwrap(),
+        b"stale-invalid-tree"
+    );
     assert_eq!(rejected.epoch(&group).unwrap(), epoch);
     assert_eq!(
         rejected.quarantined_groups(),
