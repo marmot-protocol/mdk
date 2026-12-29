@@ -163,7 +163,8 @@ async fn check_relay_health_one_shot(ctx: &CommandContext<'_>) -> Result<Command
     let CommandContext { app, runtime, .. } = *ctx;
     let account = ctx.account()?;
     ensure_signing_ready(runtime, &account).await?;
-    runtime.reconcile_accounts().await?;
+    // Another account that cannot start must not fail this one's check.
+    runtime.restart_account(&account.account_id_hex).await?;
     match runtime.check_account_relays(&account.label).await {
         Ok(_) => {}
         // A fresh one-shot runtime's own worker may have just started its

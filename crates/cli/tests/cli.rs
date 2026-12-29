@@ -3561,7 +3561,11 @@ fn relay_health_check_probes_one_shot_and_through_daemon() {
         .expect("account id")
         .to_owned();
 
-    // One-shot active probe (no daemon running).
+    // One-shot active probe (no daemon running). An account that cannot start
+    // does not get in the way of another one's check.
+    let damaged = create_local_account_id(home.path());
+    let folder = home.path().join("accounts").join(damaged);
+    std::fs::write(folder.join("session.sqlite"), [7; 8192]).expect("damage the database");
     let checked_json = run_json_without_relay(
         home.path(),
         &["--account", &account_id, "relay", "health", "--check"],
@@ -5024,6 +5028,16 @@ fn messages_plural_send_and_list_are_the_canonical_message_surface() {
 
     let search_all = bob_cli.run(&["messages", "search-all", "plural"]);
     assert_message_plaintexts(&search_all, &["plural surface"]);
+
+    // Results are listed oldest first, and a limit keeps the newest.
+    let search_all = bob_cli.run(&["messages", "search-all", "a"]);
+    let all = search_all["messages"].as_array().expect("messages");
+    assert!(all.len() > 1, "{search_all}");
+    let newest = bob_cli.run(&["messages", "search-all", "a", "--limit", "1"]);
+    assert_eq!(
+        newest["messages"].as_array().expect("messages")[..],
+        all[all.len() - 1..]
+    );
 }
 
 #[test]
