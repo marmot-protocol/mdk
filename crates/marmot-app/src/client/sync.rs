@@ -1934,16 +1934,17 @@ impl AppClient {
 
     /// [`Self::sync_automatically_with_partial_progress`], cut off after `cap`.
     ///
-    /// A drain that is cut off cannot return the native output it has saved.
-    /// It joins the output waiting to be announced here: left for a later
-    /// drain, it could be announced after the user has deleted its chat.
+    /// A drain that is cut off cannot return its output. It joins the output
+    /// waiting to be announced here: left for a later drain, it could be
+    /// announced after the user has deleted its chat.
     pub(crate) async fn sync_automatically_within(
         &mut self,
         cap: Duration,
     ) -> Result<Result<SyncSummary, ClassifiedSyncFailure>, tokio::time::error::Elapsed> {
         let result = timeout(cap, self.sync_automatically_with_partial_progress()).await;
         if result.is_err() {
-            let waiting = self.take_pending_applied_sync_summary();
+            let mut waiting = self.take_pending_applied_sync_summary();
+            waiting.merge(std::mem::take(&mut self.pending_ordinary_sync_summary));
             self.pending_applied_sync_summary = self.take_native_sync_prefix(waiting);
         }
         result
@@ -3921,9 +3922,9 @@ impl AppClient {
     /// Drain the transport in one continuous pass until the relays go quiet or
     /// report overflow, for one-shot explicit, startup, and key-package drains
     /// that have no outer worker loop to resume yielded slices. Keeping this
-    /// one-shot pass un-sliced preserves the full in-progress summary on
-    /// `pending_applied_sync_summary` across awaits if a caller cancels it
-    /// (such as the 15 s key-package catch-up timeout).
+    /// one-shot pass un-sliced preserves the full in-progress summary on the
+    /// client across awaits if a caller cancels it (such as the 15 s
+    /// key-package catch-up timeout).
     async fn sync_sdk_relay_to_completion(
         &mut self,
         on_progress: Option<&CommittedSyncProgress<'_>>,
@@ -3958,6 +3959,7 @@ impl AppClient {
     ) -> Result<DrainSliceOutput, ClassifiedSyncFailure> {
         let mut counts = DrainCounts::default();
         let mut summary = std::mem::take(&mut self.pending_failed_sync_summary);
+        summary.merge(std::mem::take(&mut self.pending_ordinary_sync_summary));
         summary.merge(self.take_pending_applied_sync_summary());
         if let Err(error) = self.retry_applied_effect_projections(&mut summary).await {
             return Err(ClassifiedSyncFailure::at_stage(
@@ -3992,6 +3994,9 @@ impl AppClient {
             if should_yield(slice_items) {
                 break Ok(DrainCompletion::Yielded);
             }
+            // A native turn puts its own output into the pending buffer, so
+            // the prefix is parked beside it.
+            std::mem::swap(&mut self.pending_ordinary_sync_summary, &mut summary);
             let mut native_changes = self.adapter.replay_input_changes().await;
             let remaining_items = quantum
                 .map(|q| {
@@ -4012,6 +4017,7 @@ impl AppClient {
                     },
                 )
                 .await;
+            std::mem::swap(&mut self.pending_ordinary_sync_summary, &mut summary);
             counts.deliveries = self.native_sync_deliveries;
             let (native_progress, native_frames) = match native_result {
                 Ok(progress) => progress,
@@ -4395,9 +4401,10 @@ impl AppClient {
         deliveries: u64,
         settle_cursor: bool,
     ) -> Result<(), SyncCheckpointError> {
-        self.synchronize_native_replay()
-            .await
-            .map_err(SyncCheckpointError::BeforePersistence)?;
+        std::mem::swap(&mut self.pending_ordinary_sync_summary, summary);
+        let synchronized = self.synchronize_native_replay().await;
+        std::mem::swap(&mut self.pending_ordinary_sync_summary, summary);
+        synchronized.map_err(SyncCheckpointError::BeforePersistence)?;
         // The checkpoint re-runs `refresh_group_routes` only when the drained
         // prefix could have changed routing: deliveries advance epochs (which
         // gate prior-route pruning) and can mark groups disbanded. With zero
@@ -11057,6 +11064,53 @@ mod tests {
                 "cancelling a one-shot drain must not drop earlier ingested deliveries: missing {expected}"
             );
         }
+    }
+
+    /// Cut off a one-shot drain that has handled one message and is no longer
+    /// waiting for the next: the adapter's state is locked against it, so it
+    /// hangs in a native turn after a second message, or without one, at its
+    /// `closing` checkpoint. The wait for the next message cannot hang like
+    /// this, because it has a time limit of its own.
+    async fn cut_off_outside_the_wait(closing: bool) {
+        let (_dir, app, mut alice, _cursor_before, deliveries, texts) =
+            build_two_party_drain_fixture(2).await;
+        queue_and_wait(&app, &deliveries[..1], 1, "the first message queued").await;
+        let adapter = alice.adapter.clone();
+        tokio::time::pause();
+        let lock = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _reader = adapter.replay_admission().await;
+            if closing {
+                // Every later reader queues behind this writer.
+                adapter.change_replay_sources_for_test().await;
+            }
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(deliveries[1].clone());
+            std::future::pending::<()>().await;
+        };
+        let cut_off = tokio::select! {
+            cut_off = alice.sync_automatically_within(Duration::from_secs(5)) => cut_off,
+            () = lock => unreachable!("the lock is held for good"),
+        };
+        assert!(cut_off.is_err(), "the drain hangs until it is cut off");
+
+        let kept = alice.take_pending_applied_sync_summary().messages;
+        let kept = kept.into_iter().map(|message| message.plaintext);
+        let handled = if closing { 1 } else { 2 };
+        assert_eq!(kept.collect::<Vec<_>>(), texts[..handled]);
+    }
+
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_shot_drain_cut_off_in_a_native_turn_keeps_its_messages() {
+        cut_off_outside_the_wait(false).await;
+    }
+
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_shot_drain_cut_off_at_its_closing_checkpoint_keeps_its_messages() {
+        cut_off_outside_the_wait(true).await;
     }
 
     #[cfg(feature = "test-policy-overrides")]
