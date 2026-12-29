@@ -692,13 +692,15 @@ impl<S: StorageProvider> Engine<S> {
                     now,
                     defer_cutoff_freeze,
                 )?;
-                // A past-epoch proposal that did not open or join a pass (no
-                // parked commit at `source_epoch` is waiting for it and no
-                // active pass) parks atomically in `ConvergenceDeferred` so it
-                // stays out of `PASS_OPENING_STATES` and
-                // `OUTBOUND_GATING_STATES` while remaining loadable by any
-                // rival commit at `source_epoch` until `source_epoch` ages
-                // below the retained anchor floor.
+                // When admission returns `DormantNoPass` (no active pass and
+                // no parked commit at `source_epoch` waiting for this
+                // proposal), park a past-epoch proposal atomically in
+                // `ConvergenceDeferred` so it stays out of
+                // `PASS_OPENING_STATES` and `OUTBOUND_GATING_STATES` while
+                // remaining loadable by any later rival commit at
+                // `source_epoch`. Proposals arriving during an active
+                // `Frozen`/`Resolving` pass stay `Created` until a later pass
+                // or below-floor retirement.
                 let parked_dormant_proposal_tip = match admission {
                     ConvergenceAdmissionOutcome::DormantNoPass { tip }
                         if projection.kind == OpenMlsContentKind::Proposal

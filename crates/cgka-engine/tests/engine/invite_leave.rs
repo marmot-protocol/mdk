@@ -8110,16 +8110,8 @@ fn replacement_welcome_retires_parked_proposal_without_touching_prior_applicatio
         &mut [&mut bob, &mut carol],
     );
 
-    // Prior-interval application message at epoch 1 delivered to Bob.
+    // Prior-interval application message at epoch 1.
     let prior_app = post_eviction_app_message(&mut alice, &group_id, b"before-replacement");
-    bob.ingest(prior_app.clone()).unwrap();
-    assert_eq!(
-        bob_storage
-            .get_message(&content_id(&prior_app))
-            .unwrap()
-            .state,
-        MessageState::Processed
-    );
 
     // Carol emits a standalone SelfRemove proposal at epoch 1; Alice advances
     // epoch 1 -> 2 without consuming it so Bob parks it in ConvergenceDeferred.
@@ -8153,6 +8145,27 @@ fn replacement_welcome_retires_parked_proposal_without_touching_prior_applicatio
     );
     bob.ingest(remove_bob).unwrap();
     converge_buffered_commit(&mut bob, &group_id);
+    // Store the prior-interval application row in an unresolved
+    // (`ConvergenceDeferred`) state right before the replacement Welcome so
+    // `retire_commits_superseded_by_replacement_welcome`'s kind filter is
+    // genuinely exercised against an unresolved application row.
+    let prior_app_id = content_id(&prior_app);
+    let prior_app_wire = TransportMessage {
+        id: prior_app_id.clone(),
+        ..prior_app.clone()
+    };
+    bob_storage
+        .put_message(&MessageRecord {
+            id: prior_app_id.clone(),
+            group_id: group_id.clone(),
+            epoch: cgka_traits::EpochId(1),
+            state: MessageState::ConvergenceDeferred,
+            payload: StoredMessagePayload::openmls_wire(prior_app_wire)
+                .encode()
+                .unwrap(),
+            deferred_peel: None,
+        })
+        .unwrap();
     let (rejoin_welcome, _) =
         readd_bob_then_commit_ahead_of_the_welcome(&mut alice, &mut bob, &group_id);
     join_raw(&mut bob, rejoin_welcome).unwrap();
@@ -8166,11 +8179,8 @@ fn replacement_welcome_retires_parked_proposal_without_touching_prior_applicatio
         "parked proposal below replacement epoch must be retired on replacement Welcome"
     );
     assert_eq!(
-        bob_storage
-            .get_message(&content_id(&prior_app))
-            .unwrap()
-            .state,
-        MessageState::Processed,
-        "prior-interval application message must stay untouched across replacement Welcome"
+        bob_storage.get_message(&prior_app_id).unwrap().state,
+        MessageState::ConvergenceDeferred,
+        "unresolved prior-interval application message must stay untouched across replacement Welcome"
     );
 }

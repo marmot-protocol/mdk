@@ -4183,7 +4183,9 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 // terminal and stranded a device holding its own SelfRemove on
                 // a losing branch (mdk#3226). A proposal this path
                 // authenticates is stored below and stays live evidence
-                // (#963); a classified rejection stays `RejectedProposal`.
+                // (#963); classified/unauthorized rejections are isolated into
+                // `feedback.rejected_proposals` on candidate probes and remain
+                // `RejectedProposal` on direct replay and selected apply.
                 // The selected apply replays only proposals a selected commit
                 // consumed, so there any failure still fails the apply.
                 if accepted.is_none()

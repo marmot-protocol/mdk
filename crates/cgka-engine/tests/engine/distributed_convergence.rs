@@ -5922,15 +5922,15 @@ fn late_in_horizon_proposal_is_retained_and_materializes_winning_branch() {
 }
 
 /// Regression: a late in-horizon unauthorized standalone proposal (such as a
-/// standalone `Update`) parked into convergence must never poison an unrelated
-/// valid rival commit at the same epoch. Tested in both arrival orders and
-/// checked against a peer that saw the unauthorized proposal directly at its
-/// source epoch.
+/// non-admin `AppDataUpdate`) parked into convergence must never poison an
+/// unrelated valid rival commit at the same epoch. Tested in both arrival
+/// orders and checked against a peer that saw the unauthorized proposal
+/// directly at its source epoch.
 #[test]
 fn late_unauthorized_proposal_does_not_poison_unrelated_rival_commit() {
-    let build_unauthorized_update_proposal = |storage: &SqliteAccountStorage,
-                                              sender: &MemberId,
-                                              group_id: &GroupId|
+    let build_unauthorized_app_data_proposal = |storage: &SqliteAccountStorage,
+                                                sender: &MemberId,
+                                                group_id: &GroupId|
      -> TransportMessage {
         let crypto = cgka_engine::provider::new_crypto();
         let provider =
@@ -5977,10 +5977,10 @@ fn late_unauthorized_proposal_does_not_poison_unrelated_rival_commit() {
             &mut [&mut bob, &mut carol, &mut dave, &mut erin_direct],
         );
 
-        // Bob emits a standalone Update proposal at epoch 1 (forbidden by
-        // standalone proposal authorization policy).
+        // Bob (non-admin) emits an AppDataUpdate proposal at epoch 1
+        // (forbidden by standalone proposal authorization policy).
         let unauthorized_proposal =
-            build_unauthorized_update_proposal(&bob_storage, &bob.self_id(), &group_id);
+            build_unauthorized_app_data_proposal(&bob_storage, &bob.self_id(), &group_id);
 
         // Reference peer Erin sees the unauthorized proposal directly at epoch 1.
         let erin_outcome = erin_direct.ingest(unauthorized_proposal.clone()).unwrap();
@@ -5991,7 +5991,7 @@ fn late_unauthorized_proposal_does_not_poison_unrelated_rival_commit() {
                     category: cgka_traits::ingest::ProposalRejectionCategory::AuthorizationFailed
                 }
             ),
-            "reference peer at epoch 1 must reject standalone Update: {erin_outcome:?}"
+            "reference peer at epoch 1 must reject non-admin AppDataUpdate: {erin_outcome:?}"
         );
 
         // Carol advances to epoch 2 on Alice's branch.
@@ -6094,13 +6094,16 @@ fn late_past_epoch_proposal_parks_during_fairness_hold_without_blocking_quiescen
     );
     assert!(completed.fairness_slot_available);
 
-    // Queue a fair-scheduled admin intent so `load_or_open_convergence_pass`
-    // holds the fairness slot open on the Completed pass.
+    // Queue a genuine fair-scheduled admin intent (`UpdateGroupData`) so
+    // `load_or_open_convergence_pass` holds the fairness slot open on the
+    // Completed pass.
     let queued_intent = QueuedOutboundIntent {
         id: MessageId::new(vec![0xAB; 32]),
         group_id: group_id.clone(),
-        intent: SendIntent::SelfUpdate {
+        intent: SendIntent::UpdateGroupData {
             group_id: group_id.clone(),
+            name: Some("fairness-hold-rename".into()),
+            description: None,
         },
         created_at_ms: 10_000,
         reissue_attempts: 0,
@@ -6109,7 +6112,9 @@ fn late_past_epoch_proposal_parks_during_fairness_hold_without_blocking_quiescen
         .put_queued_outbound_intent(&queued_intent)
         .unwrap();
 
-    // Deliver Bob's late epoch-1 proposal while no commit at epoch 1 is parked.
+    // Subcase A: no parked commit at epoch 1 -> proposal parks immediately in
+    // `ConvergenceDeferred`, leaving the fairness slot intact and zero
+    // `Created` rows behind.
     let outcome = carol.ingest(leave_proposal.clone()).unwrap();
     assert_eq!(
         outcome,
@@ -6122,6 +6127,18 @@ fn late_past_epoch_proposal_parks_during_fairness_hold_without_blocking_quiescen
         &carol_storage,
         &leave_proposal,
         MessageState::ConvergenceDeferred,
+    );
+    let after_dormant = carol_storage
+        .convergence_pass(&group_id)
+        .unwrap()
+        .expect("completed pass stays held for the queued fair-scheduled intent");
+    assert_eq!(
+        after_dormant.phase,
+        cgka_traits::ConvergencePassPhase::Completed
+    );
+    assert!(
+        after_dormant.fairness_slot_available,
+        "fairness slot must remain held open after dormant proposal parking"
     );
     assert!(
         carol_storage
@@ -6138,6 +6155,78 @@ fn late_past_epoch_proposal_parks_during_fairness_hold_without_blocking_quiescen
             "dormant past-epoch proposal during fairness hold must not block quiescence: {snapshot:?}"
         );
     }
+
+    // Subcase B: when a parked `ConvergenceDeferred` commit at epoch 1 IS
+    // waiting during the same fairness hold, the arriving epoch-1 proposal
+    // must stay `Created` (not park dormantly) so it triggers convergence once
+    // the fairness slot completes.
+    let mut alice_b = client(b"alice-fair-prop-b");
+    let mut bob_b = client(b"bob-fair-prop-b");
+    let (mut carol_b, carol_b_storage) = client_and_storage(b"carol-fair-prop-b");
+    let dave_b_clock = ManualConvergenceClock::new(1_000, 10_000);
+    let mut dave_b = build_client_with_storage_and_clock(
+        b"dave-fair-prop-b",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        dave_b_clock.clone(),
+    );
+    let group_b = joined_group(
+        "late-proposal-fairness-hold-with-parked-commit",
+        vec![alice_b.self_id(), carol_b.self_id(), dave_b.self_id()],
+        &mut alice_b,
+        &mut [&mut bob_b, &mut carol_b, &mut dave_b],
+    );
+    let leave_b = route(
+        proposal(
+            bob_b
+                .send(SendIntent::Leave {
+                    group_id: group_b.clone(),
+                })
+                .unwrap(),
+        ),
+        &group_b,
+    );
+    let alice_b_commit = route(self_update(&mut alice_b, &group_b), &group_b);
+    carol_b.ingest(alice_b_commit).unwrap();
+    converge_at(&mut carol_b, &group_b, u64::MAX);
+
+    dave_b.ingest(leave_b.clone()).unwrap();
+    dave_b_clock.advance_ms(2_000);
+    dave_b.advance_convergence(&group_b).unwrap();
+    let dave_b_auto = dave_b.drain_auto_publish();
+    let dave_b_commit = route(dave_b_auto[0].msg.clone(), &group_b);
+    dave_b.confirm_published(dave_b_auto[0].pending).unwrap();
+
+    // Park `dave_b_commit` at epoch 1 awaiting `leave_b`.
+    carol_b.ingest(dave_b_commit.clone()).unwrap();
+    converge_at(&mut carol_b, &group_b, u64::MAX);
+    assert_message_state(
+        &carol_b_storage,
+        &dave_b_commit,
+        MessageState::ConvergenceDeferred,
+    );
+
+    // Hold the Completed pass fairness slot open with `UpdateGroupData`.
+    carol_b_storage
+        .put_queued_outbound_intent(&QueuedOutboundIntent {
+            id: MessageId::new(vec![0xAC; 32]),
+            group_id: group_b.clone(),
+            intent: SendIntent::UpdateGroupData {
+                group_id: group_b.clone(),
+                name: Some("fairness-hold-with-commit".into()),
+                description: None,
+            },
+            created_at_ms: 10_000,
+            reissue_attempts: 0,
+        })
+        .unwrap();
+
+    carol_b.ingest(leave_b.clone()).unwrap();
+    assert_message_state(&carol_b_storage, &leave_b, MessageState::Created);
+    let held = carol_b_storage
+        .convergence_pass(&group_b)
+        .unwrap()
+        .expect("fairness-held pass exists");
+    assert!(held.fairness_slot_available);
 }
 
 #[test]

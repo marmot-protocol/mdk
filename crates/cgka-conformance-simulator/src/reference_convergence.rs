@@ -143,11 +143,11 @@ pub enum ReferenceDisposition {
     DroppedUnauthorized,
     DroppedBeyondAnchor,
     DroppedBeyondRollbackHorizon,
+    DroppedInvalidCommit,
     /// Preserved for serde and API backwards compatibility; in-horizon
     /// unconsumed proposals now stay `DeferredAwaitingCommit` until they age
     /// past the retained anchor (`DroppedBeyondAnchor`).
     DroppedExpiredProposal,
-    DroppedInvalidCommit,
     InvalidatedBeyondAppRetention,
     InvalidatedLosingBranch,
     InvalidatedUndecryptable,
