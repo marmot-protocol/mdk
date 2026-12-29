@@ -89,7 +89,7 @@ impl SiblingAddStorage for SqliteAccountStorage {
 mod tests {
     use super::*;
     use crate::base::test_support::{gid, sample_group};
-    use cgka_traits::storage::{GroupStorage as _, MessageStorage as _, StorageProvider as _};
+    use cgka_traits::storage::{GroupStorage as _, MessageStorage as _};
 
     fn add(group: u8, slot: u8, added_at: u64) -> SiblingAdd {
         SiblingAdd {
@@ -147,7 +147,7 @@ mod tests {
             .record_sibling_adds(&gid(2), &[[2; 32]], 200 + SIBLING_ADD_RETENTION_SECS)
             .unwrap();
         store
-            .rollback_group_state_keeping_live_records(&gid(2), "anchor")
+            .rollback_group_state_to_snapshot(&gid(2), "anchor")
             .unwrap();
         assert_eq!(store.sibling_adds().unwrap().len(), 2);
         store.delete_group(&gid(2)).unwrap();

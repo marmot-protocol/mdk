@@ -1430,8 +1430,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   release file locks. Register every resource that can hold a lock in the root with `root_closers` while holding
   `begin_storage_open` admission (the engine's own `session.sqlite` connection included); `close_storage` closes that
   registry, not the handle caches. Closing is terminal — do not add a path that transparently reopens a database
-  afterwards, and put shutdown checks at engine-step boundaries (never inside a step, where a snapshot guard may be
-  live). See `docs/marmot-architecture/overview/local-artifact-safety.md`.
+  afterwards, and put shutdown checks at engine-step boundaries (never inside a step, which can consist of several
+  storage units). See `docs/marmot-architecture/overview/local-artifact-safety.md`.
 - Broadcast a projection update only after the write that produced it commits: build it inside the write's
   transaction and publish it from the worker at one of two points. Received and other summarized updates go out
   through the operation's summary once the operation returns. A local send publishes its own projection earlier,

@@ -5969,7 +5969,7 @@ mod pq {
         let rec_msg_id = rec_msg.id.clone();
         drop(alice);
         alice_storage
-            .rollback_group_state_keeping_live_records(&gid, "openmls-retained-anchor-3")
+            .rollback_group_state_to_snapshot(&gid, "openmls-retained-anchor-3")
             .unwrap();
         let mut rec_row = alice_storage.get_message(&rec_msg_id).unwrap();
         rec_row.state = cgka_traits::message::MessageState::ConvergenceDeferred;

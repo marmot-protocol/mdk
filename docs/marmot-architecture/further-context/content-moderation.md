@@ -21,11 +21,11 @@ account publication result, replay observation, durable pending application
 output, and app projection. A queued intent receives its verdict when it is
 actually encrypted. Receive-time current admin lists do not authorize an action.
 
-Historical source authorization restores the retained source snapshot under a
-rollback guard and authenticates the ciphertext and payload there before reading
-its policy. An equal epoch number on a different branch is insufficient. The
-guard restores live ratchets and group state even on failure. Out-of-epoch replay
-emits unresolved authority instead of nesting another rewind inside replay.
+Historical source authorization loads the retained source snapshot into memory
+and authenticates the ciphertext and payload there before reading its policy. An
+equal epoch number on a different branch is insufficient. Live ratchets and group
+state stay as they are. Out-of-epoch replay emits unresolved authority instead of
+reading another snapshot inside replay.
 
 A successful source probe supplies both authority and retention. If its
 authentication fails, ingestion keeps the existing source-epoch retention
@@ -40,8 +40,8 @@ batches of at most 32 pending records, independently of legacy projection
 backfill. Unknown authority stays retryable rather than becoming a denial.
 
 A memory-only attempt cache keys each source message ID to its named snapshot's
-content fingerprint. Repeated attempts that could not authenticate skip the
-rewind until those snapshot bytes change. Resolving authority clears its entry;
+content fingerprint. Repeated attempts that could not authenticate do not load
+the snapshot again until its bytes change. Resolving authority clears its entry;
 each full cursor pass reclaims entries for retry requests that disappeared.
 Pruning retained source bytes removes their retry requests atomically.
 

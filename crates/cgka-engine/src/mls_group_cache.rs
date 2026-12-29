@@ -150,8 +150,8 @@ impl<S: StorageProvider> Engine<S> {
     /// store, or the one a transaction hands its closure), for an engine path
     /// that acts on it. `None` for a group with no OpenMLS state.
     ///
-    /// Refused with `UnknownGroup` while the group's committing rewind window
-    /// has failed to restore (mdk#3272): until the next open its OpenMLS
+    /// Refused with `UnknownGroup` when the group's interrupted rewind could
+    /// not be restored at open (mdk#3272): until the next open its OpenMLS
     /// state is a retained anchor's, not live state. Only that quarantine
     /// reason is refused. Every other one keeps genuine local state, which
     /// its repair (a hydration retry, a re-join) reads, and the data-path
@@ -165,7 +165,11 @@ impl<S: StorageProvider> Engine<S> {
         mls: &M,
         group_id: &GroupId,
     ) -> Result<Option<MlsGroup>, EngineError> {
-        self.refuse_failed_rewind_restore(group_id)?;
+        if self.quarantined_reason(group_id)
+            == Some(cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed)
+        {
+            return Err(EngineError::UnknownGroup(group_id.clone()));
+        }
         #[expect(clippy::disallowed_methods, reason = "the gated load itself")]
         let group = MlsGroup::load(
             mls,
@@ -182,18 +186,6 @@ impl<S: StorageProvider> Engine<S> {
             .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))
     }
 
-    /// `UnknownGroup` while `group_id`'s rewind restore has failed, whether
-    /// or not the engine has moved it into quarantine yet.
-    fn refuse_failed_rewind_restore(&self, group_id: &GroupId) -> Result<(), EngineError> {
-        if self.rewinds.failed(group_id)
-            || self.quarantined_groups.get(group_id)
-                == Some(&cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed)
-        {
-            return Err(EngineError::UnknownGroup(group_id.clone()));
-        }
-        Ok(())
-    }
-
     /// The group's `MlsGroup`: the cached object when nothing has written to
     /// the group's OpenMLS state since it was stored, otherwise a fresh load through
     /// [`Self::load_mls_group_in`]. `None` for an unknown group.
@@ -201,8 +193,6 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<MlsGroup>, EngineError> {
-        // A cached object is as much the group's state as a load.
-        self.refuse_failed_rewind_restore(group_id)?;
         // Sampled before the load so a write that lands during the load still
         // invalidates the object on return.
         let generation = self.storage.mls_group_write_generation(group_id);

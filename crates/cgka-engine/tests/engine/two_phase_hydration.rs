@@ -245,14 +245,13 @@ fn seeded_group_is_listed_but_gated_until_hydrated() {
     ));
     let state_before = storage
         .group_replay_state_fingerprint(&group_id)
-        .expect("state before admission query")
-        .expect("SQLite tracks group state");
+        .expect("state before admission query");
     let requirements = reopened.invite_key_package_requirements(&group_id);
     assert!(
         storage
             .group_replay_state_fingerprint(&group_id)
             .expect("state after admission query")
-            == Some(state_before),
+            == state_before,
         "admission query must not change durable group state"
     );
     assert_eq!(reopened.unhydrated_group_ids(), vec![group_id.clone()]);

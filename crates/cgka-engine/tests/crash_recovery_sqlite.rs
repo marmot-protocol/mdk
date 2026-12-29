@@ -169,8 +169,8 @@ fn legacy_candidate_branch_guard_recovers() {
     );
 }
 
-// Historical context derivation is contained: process death rolls the whole
-// rewind back, including its temporary guard snapshot.
+// A past epoch's context is read from its anchor in memory, so a kill in
+// between leaves the stored group as it was.
 #[test]
 fn past_peel_kill_after_rewind_recovers_the_committed_tip() {
     run_parent_case(PAST_PEEL_POINT, EpochId(2), None);
@@ -805,7 +805,7 @@ fn run_child_case(database: &Path) {
             .create_group_state_snapshot(&group_id, legacy_guard_name)
             .unwrap();
         carol_storage
-            .rollback_group_state_keeping_live_records(&group_id, "openmls-retained-anchor-1")
+            .rollback_group_state_to_snapshot(&group_id, "openmls-retained-anchor-1")
             .unwrap();
         use std::io::Write as _;
         let mut stdout = std::io::stdout().lock();
@@ -1234,9 +1234,8 @@ fn resumable_slices_kill_with_live_state_restored_and_restart_from_durable_input
             &std::fs::read(database.with_extension("slice-expected.json")).unwrap(),
         )
         .unwrap();
-        // On SQLite, resumable slices run inside rolled-back savepoints, so
-        // killing either mid-rewind or after slice restoration leaves exact
-        // live state and zero stranded guard snapshots even before hydration.
+        // A slice works in memory, so a kill during or after it leaves the
+        // exact live state and no snapshot, even before hydration.
         assert!(
             slice_state(&storage, &group) == expected,
             "slice kill at {point} exposed speculative state or changed retained work before hydration"

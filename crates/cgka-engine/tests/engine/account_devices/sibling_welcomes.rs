@@ -235,20 +235,18 @@ fn an_applied_sibling_self_remove_holds_private_adds() {
         .find(|checkpoint| checkpoint.resulting_epoch == phone.engine.epoch(&gid).unwrap())
         .unwrap();
     let failed_probe: Result<(), cgka_traits::StorageError> =
-        phone
-            .storage
-            .with_group_savepoint(&gid, "departure-checkpoint-read", |storage| {
-                storage.restore_group_state_checkpoint(&gid, &checkpoint.id)?;
-                assert!(
-                    storage
-                        .get_group(&gid)?
-                        .self_removed_sibling_slots
-                        .contains(&slot(2))
-                );
-                Err(cgka_traits::StorageError::Backend(
-                    "rollback checkpoint read".into(),
-                ))
-            });
+        phone.storage.with_savepoint(|storage| {
+            storage.restore_group_state_checkpoint(&gid, &checkpoint.id)?;
+            assert!(
+                storage
+                    .get_group(&gid)?
+                    .self_removed_sibling_slots
+                    .contains(&slot(2))
+            );
+            Err(cgka_traits::StorageError::Backend(
+                "rollback checkpoint read".into(),
+            ))
+        });
     assert!(
         matches!(failed_probe, Err(cgka_traits::StorageError::Backend(message)) if message == "rollback checkpoint read")
     );
@@ -2425,7 +2423,7 @@ fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds_tag()
             MessageState::Processed
         );
         store.with_transaction(|outer| {
-            let aborted: Result<(), EngineError> = outer.with_group_savepoint(&gid, "rearm-audit-inner", |_| {
+            let aborted: Result<(), EngineError> = outer.with_savepoint(|_| {
                 phone.engine.rearm_sibling_welcome(&original.id, b"first", Timestamp(NOW), &roster)?;
                 Err(EngineError::Other("abort inner rearm".into()))
             });

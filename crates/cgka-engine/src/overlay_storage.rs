@@ -1,23 +1,19 @@
-//! In-memory copy-on-write [`StorageProvider`] overlay for speculative and
-//! read-only probes.
+//! The in-memory copy on which the engine tries things out.
 //!
-//! Speculative probes (branch replay, retained-anchor verification, peel
-//! context derivation, ReInit/Welcome sizing, moderation source checks) need to
-//! rewind canonical group state onto retained snapshots or checkpoints and
-//! step OpenMLS state forward without mutating durable storage.
-//!
-//! Running those probes against SQLite inside a rolled-back `SAVEPOINT` still
-//! acquires a SQLite write lock, executes `DELETE + INSERT` on `openmls_values`
-//! under `secure_delete = ON`, encrypts throwaway pages, and spills them to
-//! `-wal` once the 2 MiB default page cache fills.
-//!
-//! [`OverlayStorage`] instead executes the probe inside
+//! Branch replay, retained-anchor verification, peel-context derivation,
+//! ReInit/Welcome sizing and moderation source checks all have to put a group
+//! back onto a retained snapshot or checkpoint, or step its OpenMLS state
+//! forward, without changing what is stored. [`OverlayStorage::run_read_only`]
+//! is the only way to do that: it holds the backing store in
 //! [`StorageProvider::with_read_snapshot`] (`BEGIN DEFERRED` +
-//! `PRAGMA query_only = ON` on SQLite). Reads check the in-memory overlay first
-//! (respecting updates and tombstones) and fall back to the backing store (or
-//! an ephemeral read-only OpenMLS image loaded from a snapshot/checkpoint). All
-//! writes, deletes, OpenMLS mutations, and nested savepoint rollbacks stay
-//! strictly in RAM and vanish instantaneously when the overlay is dropped.
+//! `PRAGMA query_only = ON` on SQLite) and hands out a [`StorageProvider`]
+//! whose writes stay in memory.
+//!
+//! Reads look at the overlay first (updates and tombstones), then at the
+//! backing store, or at an ephemeral read-only OpenMLS image once a snapshot or
+//! checkpoint is restored. Nothing has to be put back afterwards, so a crash,
+//! an error or a panic leaves live state as it was. [`OverlayStorage::probe`]
+//! tries something out within such a copy and takes it back.
 
 use cgka_traits::app_event::PendingAppMessageAuthority;
 use cgka_traits::capabilities::{CapabilityRequirement, Feature};
@@ -1640,9 +1636,7 @@ impl<S: StorageProvider> RosterTagKeyStorage for OverlayRosterTagKey<'_, S> {
     }
 
     fn prune_roster_tag_keys(&self, _before: u64, _per_slot: usize) -> StorageResult<()> {
-        Err(StorageError::Backend(
-            "prune_roster_tag_keys is unsupported in read-only overlay".into(),
-        ))
+        Err(unsupported("prune_roster_tag_keys"))
     }
 
     fn renew_roster_tag_keys(
@@ -1652,9 +1646,7 @@ impl<S: StorageProvider> RosterTagKeyStorage for OverlayRosterTagKey<'_, S> {
         _since: u64,
         _seen_at: u64,
     ) -> StorageResult<()> {
-        Err(StorageError::Backend(
-            "renew_roster_tag_keys is unsupported in read-only overlay".into(),
-        ))
+        Err(unsupported("renew_roster_tag_keys"))
     }
 
     fn hold_roster_tag_keys_as_removed(
@@ -1663,9 +1655,7 @@ impl<S: StorageProvider> RosterTagKeyStorage for OverlayRosterTagKey<'_, S> {
         _slot: &[u8; 32],
         _since: u64,
     ) -> StorageResult<()> {
-        Err(StorageError::Backend(
-            "hold_roster_tag_keys_as_removed is unsupported in read-only overlay".into(),
-        ))
+        Err(unsupported("hold_roster_tag_keys_as_removed"))
     }
 
     fn roster_tag_keys(&self, group_id: &GroupId, since: u64) -> StorageResult<Vec<RosterTagKey>> {
@@ -1856,8 +1846,31 @@ pub(crate) struct OverlayStorage<'a, S: StorageProvider> {
     sibling_adds: Option<OverlaySiblingAdd<'a, S>>,
 }
 
+/// Puts an overlay back to where it was, unless `saved` is taken out.
+struct UndoOnDrop<'g, 'a, S: StorageProvider> {
+    overlay: &'g OverlayStorage<'a, S>,
+    saved: Option<FullOverlayCheckpoint<S::Mls>>,
+}
+
+impl<'g, 'a, S: StorageProvider> UndoOnDrop<'g, 'a, S> {
+    fn new(overlay: &'g OverlayStorage<'a, S>) -> Self {
+        Self {
+            overlay,
+            saved: Some(overlay.checkpoint_all()),
+        }
+    }
+}
+
+impl<S: StorageProvider> Drop for UndoOnDrop<'_, '_, S> {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            self.overlay.restore_all(saved);
+        }
+    }
+}
+
 impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
-    pub(crate) fn new(base: &'a S) -> Self {
+    fn new(base: &'a S) -> Self {
         let initial_gen = base.mls_write_generation().unwrap_or(0);
         Self {
             base,
@@ -1944,29 +1957,23 @@ impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
         }
     }
 
-    fn run_in_memory_savepoint<T, E, F>(&self, f: F) -> Result<T, E>
-    where
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        struct RollbackGuard<'g, 'a, S: StorageProvider> {
-            overlay: &'g OverlayStorage<'a, S>,
-            saved: Option<FullOverlayCheckpoint<S::Mls>>,
-        }
-        impl<S: StorageProvider> Drop for RollbackGuard<'_, '_, S> {
-            fn drop(&mut self) {
-                if let Some(saved) = self.saved.take() {
-                    self.overlay.restore_all(saved);
-                }
-            }
-        }
+    /// The stored state behind the copy.
+    pub(crate) fn stored(&self) -> &S {
+        self.base
+    }
 
-        let mut guard = RollbackGuard {
-            overlay: self,
-            saved: Some(self.checkpoint_all()),
-        };
+    /// Run `f` and take back everything it did, whatever it returns.
+    pub(crate) fn probe<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
+        let _undo = UndoOnDrop::new(self);
+        f(self)
+    }
+
+    /// Run `f` and take back what it did if it fails or panics.
+    fn run_in_memory_savepoint<T, E>(&self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
+        let mut undo = UndoOnDrop::new(self);
         let result = f(self);
         if result.is_ok() {
-            guard.saved = None;
+            undo.saved = None;
         }
         result
     }
@@ -2015,6 +2022,11 @@ impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
         self.mls.bump_gen();
         Ok(())
     }
+}
+
+/// The error of a storage operation that only makes sense on stored state.
+fn unsupported(operation: &str) -> StorageError {
+    StorageError::Backend(format!("{operation} is unsupported in read-only overlay"))
 }
 
 fn pending_event_key(event: &GroupEvent) -> StorageResult<MessageId> {
@@ -2703,12 +2715,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         }
         let image = self
             .base
-            .load_group_state_snapshot_readonly(group_id, name)?
-            .ok_or_else(|| {
-                StorageError::Backend(
-                    "backing store does not support read-only snapshot loading".into(),
-                )
-            })?;
+            .load_group_state_snapshot_readonly(group_id, name)?;
         self.install_snapshot_image(group_id, image)
     }
 
@@ -2768,12 +2775,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         }
         let image = self
             .base
-            .load_group_state_checkpoint_readonly(group_id, checkpoint_id)?
-            .ok_or_else(|| {
-                StorageError::Backend(
-                    "backing store does not support read-only checkpoint loading".into(),
-                )
-            })?;
+            .load_group_state_checkpoint_readonly(group_id, checkpoint_id)?;
         self.install_checkpoint_image(group_id, image)
     }
 
@@ -3877,8 +3879,12 @@ impl<'a, S: StorageProvider> StorageProvider for OverlayStorage<'a, S> {
         None
     }
 
-    fn past_peel_context_generation(&self) -> Option<u64> {
-        None
+    fn past_peel_context_generation(&self) -> StorageResult<u64> {
+        Err(unsupported("past_peel_context_generation"))
+    }
+
+    fn group_replay_state_fingerprint(&self, _group_id: &GroupId) -> StorageResult<[u8; 32]> {
+        Err(unsupported("group_replay_state_fingerprint"))
     }
 
     fn with_read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
@@ -3923,12 +3929,10 @@ impl<'a, S: StorageProvider> StorageProvider for OverlayStorage<'a, S> {
         self.run_in_memory_savepoint(f)
     }
 
-    fn with_group_savepoint<T, E, F>(
-        &self,
-        _group_id: &GroupId,
-        _fallback_snapshot: &str,
-        f: F,
-    ) -> Result<T, E>
+    /// Nothing written here ever commits, so there is nothing to observe.
+    fn after_commit(&self, _callback: Box<dyn FnOnce() + Send + 'static>) {}
+
+    fn with_savepoint<T, E, F>(&self, f: F) -> Result<T, E>
     where
         Self: Sized,
         E: From<StorageError>,
@@ -3937,24 +3941,27 @@ impl<'a, S: StorageProvider> StorageProvider for OverlayStorage<'a, S> {
         self.run_in_memory_savepoint(f)
     }
 
-    fn has_atomic_group_savepoints(&self) -> bool {
-        true
-    }
-
-    fn supports_readonly_overlay(&self) -> bool {
-        false
-    }
-
-    fn is_memory_overlay(&self) -> bool {
-        true
-    }
-
-    fn rollback_group_state_keeping_live_records(
+    fn load_group_state_snapshot_readonly(
         &self,
-        group_id: &GroupId,
-        name: &str,
-    ) -> StorageResult<()> {
-        self.rollback_group_state_to_snapshot(group_id, name)
+        _group_id: &GroupId,
+        _name: &str,
+    ) -> StorageResult<GroupStateImage<Self::Mls>> {
+        Err(unsupported("load_group_state_snapshot_readonly"))
+    }
+
+    fn load_group_state_checkpoint_readonly(
+        &self,
+        _group_id: &GroupId,
+        _checkpoint_id: &str,
+    ) -> StorageResult<GroupCheckpointImage<Self::Mls>> {
+        Err(unsupported("load_group_state_checkpoint_readonly"))
+    }
+
+    fn list_snapshots_with_prefixes(
+        &self,
+        _prefixes: &[&str],
+    ) -> StorageResult<Vec<(GroupId, String)>> {
+        Err(unsupported("list_snapshots_with_prefixes"))
     }
 
     fn backend(&self) -> Backend {

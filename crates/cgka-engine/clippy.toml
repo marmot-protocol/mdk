@@ -1,17 +1,18 @@
 # Engine paths read a group's stored record only through
 # `Engine::live_group_record` / `Engine::stored_group_record`, which refuse a
-# quarantined group: after a failed rewind restore its stored record is a
-# retained anchor's, not live state (mdk#3272). A read that needs a
-# quarantined group's raw record (open-time recovery and hydration, forget,
-# routing and retention of its input, code inside an already gated pass or
-# window) expects this lint at the site with its `reason`.
+# quarantined group: when an interrupted rewind could not be restored at open,
+# its stored record is a retained anchor's, not live state (mdk#3272). A read
+# that needs a quarantined group's raw record (open-time recovery and
+# hydration, forget, routing and retention of its input) or that runs inside an
+# already gated pass or on an in-memory copy expects this lint at the site with
+# its `reason`.
 #
 # Engine paths load a group's OpenMLS state only through
 # `Engine::load_mls_group_in` (and `load_mls_group` / `take_mls_group` above
-# it), which refuses a group whose rewind restore failed: until the next open
-# its OpenMLS state is that anchor's too (mdk#3280). A load that may skip the
-# check (hydration, a cleanup of state its own operation made, code inside a
-# rewind window or an already gated pass) expects this lint with its `reason`.
+# it), which refuses such a group: until the next open its OpenMLS state is that
+# anchor's too (mdk#3280). A load that may skip the check (hydration, a cleanup
+# of state its own operation made, code inside an already gated pass or on an
+# in-memory copy) expects this lint with its `reason`.
 #
 # Engine code reads time through its injected clocks: `Engine::monotonic` for
 # in-process budgets, deadlines and duration metrics, `wall_clock` for

@@ -2527,7 +2527,7 @@ async fn run_app_runtime_account_worker(
                         }
                         match client.retry_pending_runtime_group_subscription_refresh().await {
                             Ok(_) => {
-                                // Shutdown is safe here: no engine snapshot guard is live.
+                                // Shutdown is safe here, between two engine steps.
                                 if lifecycle.is_stopping() { return; }
                                 let progress = Arc::new(ProjectionPublicationProgress::new(
                                     events.clone(), &account_id_hex, &account_label,

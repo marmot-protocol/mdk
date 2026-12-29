@@ -16,7 +16,6 @@ use crate::openmls_projection::{
     retained_anchor_epoch_from_snapshot_name,
 };
 use crate::provider::EngineOpenMlsProvider;
-use crate::snapshot_guard::{RewindSite, SnapshotRollbackGuard};
 use crate::welcome_content::WelcomeContentId;
 use cgka_traits::app_event::AppMessageRetentionDecision;
 use cgka_traits::engine::{AutoPublish, GroupEvent, GroupStateChange};
@@ -101,12 +100,6 @@ struct PastPeelEntry {
 }
 
 impl PastPeelContexts {
-    fn clear(&mut self) {
-        self.by_snapshot.clear();
-        self.demoted.clear();
-        self.generation = None;
-    }
-
     /// Keep entries that a fingerprint can still revalidate; drop the rest.
     fn demote(&mut self) {
         for (name, entry) in self.by_snapshot.drain() {
@@ -116,34 +109,10 @@ impl PastPeelContexts {
         }
     }
 
-    fn synchronize(&mut self, generation: Option<u64>) {
-        if generation.is_none() {
-            self.clear();
-        } else if self.generation != generation {
+    fn synchronize(&mut self, generation: u64) {
+        if self.generation != Some(generation) {
             self.demote();
-            self.generation = generation;
-        }
-    }
-}
-
-type PastPeelReplayState = (u64, Option<[u8; 32]>);
-
-/// Holds a cache update through its storage commit. An error or panic at that
-/// boundary must not leave contexts stamped with a rolled-back generation.
-struct PastPeelContextUpdate<'a> {
-    cache: &'a PastPeelContextCache,
-    committed: bool,
-}
-
-impl Drop for PastPeelContextUpdate<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            let mut contexts = self
-                .cache
-                .contexts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            contexts.clear();
+            self.generation = Some(generation);
         }
     }
 }
@@ -154,7 +123,7 @@ struct PastPeelContext {
 }
 
 impl PastPeelContextCache {
-    fn synchronize_generation(&self, generation: Option<u64>) -> Result<(), EngineError> {
+    fn synchronize_generation(&self, generation: u64) -> Result<(), EngineError> {
         self.contexts()?.synchronize(generation);
         Ok(())
     }
@@ -180,7 +149,7 @@ impl PastPeelContextCache {
     fn get(
         &self,
         snapshot_name: &str,
-        generation: Option<u64>,
+        generation: u64,
     ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
         let mut contexts = self.contexts()?;
         contexts.synchronize(generation);
@@ -205,13 +174,10 @@ impl PastPeelContextCache {
         &self,
         snapshot_name: &str,
         fingerprint: [u8; 32],
-        generation: Option<u64>,
+        generation: u64,
     ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
         let mut contexts = self.contexts()?;
         contexts.synchronize(generation);
-        if generation.is_none() || contexts.generation != generation {
-            return Ok(None);
-        }
         let Some(entry) = contexts.demoted.remove(snapshot_name) else {
             return Ok(None);
         };
@@ -223,77 +189,23 @@ impl PastPeelContextCache {
         Ok(Some(context))
     }
 
-    fn begin_update(
-        &self,
-        generation: Option<u64>,
-    ) -> Result<PastPeelContextUpdate<'_>, EngineError> {
-        self.synchronize_generation(generation)?;
-        Ok(PastPeelContextUpdate {
-            cache: self,
-            committed: false,
-        })
-    }
-
     fn insert(
         &self,
         snapshot_name: &str,
         fingerprint: Option<[u8; 32]>,
         context: Option<Arc<PastPeelContext>>,
-        generation: Option<u64>,
+        generation: u64,
     ) -> Result<(), EngineError> {
         let mut contexts = self.contexts()?;
-        contexts.generation = generation;
-        if generation.is_some() {
-            contexts.demoted.remove(snapshot_name);
-            contexts.by_snapshot.insert(
-                snapshot_name.to_owned(),
-                PastPeelEntry {
-                    fingerprint,
-                    context,
-                },
-            );
-        } else {
-            contexts.clear();
-        }
-        Ok(())
-    }
-
-    /// Observe the content and generation together only at replay boundaries,
-    /// never on the ordinary cached-context path.
-    pub(super) fn replay_state(
-        storage: &impl StorageProvider,
-        group_id: &GroupId,
-    ) -> Result<Option<PastPeelReplayState>, EngineError> {
-        let Some(before) = storage.past_peel_context_generation() else {
-            return Ok(None);
-        };
-        let fingerprint = storage.group_replay_state_fingerprint(group_id)?;
-        let after = storage.past_peel_context_generation();
-        Ok((Some(before) == after).then_some((before, fingerprint)))
-    }
-
-    pub(super) fn advance_after_restore(
-        &self,
-        before: Option<PastPeelReplayState>,
-        after: Option<PastPeelReplayState>,
-    ) -> Result<(), EngineError> {
-        let mut contexts = self.contexts()?;
-        if let (Some((before_generation, before_state)), Some((after_generation, after_state))) =
-            (before, after)
-        {
-            let unchanged = before_generation == after_generation
-                || before_state
-                    .zip(after_state)
-                    .is_some_and(|(before, after)| before == after);
-            if contexts.generation == Some(before_generation) && unchanged {
-                contexts.generation = Some(after_generation);
-                return Ok(());
-            }
-        }
-        // Unproven: nothing stays valid unchecked, but a demoted entry can
-        // still prove itself by fingerprint.
-        contexts.demote();
-        contexts.generation = None;
+        contexts.synchronize(generation);
+        contexts.demoted.remove(snapshot_name);
+        contexts.by_snapshot.insert(
+            snapshot_name.to_owned(),
+            PastPeelEntry {
+                fingerprint,
+                context,
+            },
+        );
         Ok(())
     }
 
@@ -830,10 +742,6 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        // A failed rewind restore quarantines its group before anything below
-        // reads the group's record (mdk#3272).
-        self.quarantine_failed_rewinds();
-
         // A copy already marked removed refuses group traffic on the durable
         // record alone — before hydration and before the OpenMLS load — so
         // continued relay traffic for a group this device left costs no epoch
@@ -947,7 +855,7 @@ impl<S: StorageProvider> Engine<S> {
         let pre_past_peel_gen = sweep
             .uses_capacity_refusal_cache()
             .then(|| self.storage.past_peel_context_generation())
-            .flatten();
+            .transpose()?;
 
         // Load MlsGroup from storage.
         let mut mls_group = match self.take_mls_group(&group_id) {
@@ -1057,15 +965,10 @@ impl<S: StorageProvider> Engine<S> {
             return reported(self.peel_deferred_capacity_refused(&group_id, &msg.id));
         }
 
-        let live_past_contexts = if sweep.past_contexts.is_none() {
-            if sweep.uses_capacity_refusal_cache() {
-                self.past_peel_contexts_if_tracked(&group_id, pre_past_peel_gen.is_some())
-            } else {
-                self.past_peel_contexts(&group_id)
-            }
-        } else {
-            None
-        };
+        let live_past_contexts = sweep
+            .past_contexts
+            .is_none()
+            .then(|| self.past_peel_contexts(&group_id));
         let sweep = sweep.with_past_contexts(sweep.past_contexts.or(live_past_contexts.as_deref()));
 
         // Peel only after the group and its ingest gate have been checked.
@@ -1570,7 +1473,6 @@ impl<S: StorageProvider> Engine<S> {
                         let proven_local_history = match self.live_group_record(&group_id) {
                             Ok(group) => crate::openmls_projection::missing_anchor_is_proven_local_history_with_anchored_epochs(
                                 self.storage.as_ref(),
-                                &self.rewinds,
                                 &self.crypto,
                                 &group,
                                 msg_epoch.0,
@@ -2145,9 +2047,7 @@ impl<S: StorageProvider> Engine<S> {
                 };
                 crate::app_payload::historical_source(
                     self.storage.as_ref(),
-                    &self.rewinds,
                     &self.crypto,
-                    self.entropy.as_ref(),
                     &request,
                     &snapshot,
                     &msg.payload,
@@ -2176,11 +2076,7 @@ impl<S: StorageProvider> Engine<S> {
             match recovered {
                 Some(seconds) => Some(seconds),
                 None => self
-                    .message_retention_seconds_for_retained_source_epoch(
-                        group_id,
-                        msg_epoch,
-                        current_epoch,
-                    )?
+                    .message_retention_seconds_for_retained_source_epoch(group_id, msg_epoch)?
                     .map(|seconds| seconds.unwrap_or(0)),
             }
         };
@@ -3057,7 +2953,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<RecoveryPeel, EngineError> {
         let snapshots = self.available_past_peel_snapshots(group_id)?;
         if let Some(cache) = cache {
-            cache.synchronize_generation(self.storage.past_peel_context_generation())?;
+            cache.synchronize_generation(self.storage.past_peel_context_generation()?)?;
             cache.retain_snapshots(&snapshots)?;
         }
         let mut attempt_count = 0_u64;
@@ -3109,24 +3005,24 @@ impl<S: StorageProvider> Engine<S> {
 
     /// A cached context for `snapshot_name`: valid at the current generation,
     /// or demoted and proven unchanged by re-reading its anchor's fingerprint
-    /// with no write in between. One indexed read instead of a rewind.
+    /// with no write in between. One indexed read instead of loading the anchor.
     fn cached_past_peel_context(
         &self,
         cache: &PastPeelContextCache,
         group_id: &GroupId,
         snapshot_name: &str,
     ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
-        if let Some(hit) = cache.get(snapshot_name, self.storage.past_peel_context_generation())? {
+        if let Some(hit) = cache.get(snapshot_name, self.storage.past_peel_context_generation()?)? {
             return Ok(Some(hit));
         }
         let Some(fingerprint) = cache.demoted_fingerprint(snapshot_name)? else {
             return Ok(None);
         };
-        let before = self.storage.past_peel_context_generation();
+        let before = self.storage.past_peel_context_generation()?;
         let current = self
             .storage
             .group_snapshot_fingerprint(group_id, snapshot_name)?;
-        if before.is_none() || before != self.storage.past_peel_context_generation() {
+        if before != self.storage.past_peel_context_generation()? {
             return Ok(None);
         }
         if current != Some(fingerprint) {
@@ -3141,99 +3037,25 @@ impl<S: StorageProvider> Engine<S> {
         snapshot_name: &str,
         cache: Option<&PastPeelContextCache>,
     ) -> Result<Option<Arc<PastPeelContext>>, EngineError> {
-        // Restore live state before peeling. Contexts own only
-        // the exporter material and authenticated retention policy they need.
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-peel-restore/v2");
-        hasher.update(group_id.as_slice());
-        hasher.update(snapshot_name.as_bytes());
-        let suffix = hex::encode(&hasher.finalize()[..8]);
-        let own_context = |(context, message_retention_seconds)| {
-            Arc::new(PastPeelContext {
-                context,
-                message_retention_seconds,
-            })
-        };
-        if self.storage.past_peel_context_generation().is_none() {
-            // Without the generation no cached context can be validated, so
-            // capture this one in a committing window and never cache it.
-            if let Some(cache) = cache {
-                cache.synchronize_generation(None)?;
-            }
-            let guard = SnapshotRollbackGuard::rewind(
-                self.storage.as_ref(),
-                &self.rewinds,
-                group_id.clone(),
-                RewindSite::PastPeelContext,
-                &suffix,
-                snapshot_name,
-            )??;
+        // The writer lock keeps another process from replacing the snapshot
+        // between its bytes, its fingerprint and the generation that the cache
+        // is stamped with.
+        self.storage.with_transaction(|storage| {
+            let image = storage.load_group_state_snapshot_readonly(group_id, snapshot_name)?;
             crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
-            let context = self.context_from_rewound_group(group_id);
-            guard.commit()?;
-            return Ok(context?.map(own_context));
-        }
-        let readonly = self.storage.supports_readonly_overlay();
-        let (context, mut update) = self.storage.with_transaction(|storage| {
-            // Recheck under the writer lock: a foreign replacement before this
-            // transaction invalidates existing entries, even if our own restore
-            // would otherwise hide its generation change.
-            let update = cache
-                .map(|cache| cache.begin_update(storage.past_peel_context_generation()))
-                .transpose()?;
-            // Read under the same writer lock as the restore, so the
-            // fingerprint names exactly the bytes the context comes from.
-            let fingerprint = if update.is_some() {
-                storage.group_snapshot_fingerprint(group_id, snapshot_name)?
-            } else {
-                None
-            };
-            let context = if readonly {
-                // Hold the exclusive transaction boundary required by
-                // `past_peel_context_generation` so foreign writers cannot replace
-                // the snapshot between reading its fingerprint/bytes and stamping
-                // the cache, while reading into an isolated ephemeral in-memory
-                // OpenMLS store so zero SQLite rows, WAL frames, or fsyncs occur.
-                let image = storage
-                    .load_group_state_snapshot_readonly(group_id, snapshot_name)?
-                    .ok_or_else(|| {
-                        EngineError::Backend(
-                            "backing store missing read-only snapshot loader".into(),
-                        )
-                    })?;
-                crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
-                self.context_from_mls_storage(&image.openmls, group_id)?
-            } else {
-                SnapshotRollbackGuard::contained(
-                    storage,
-                    &self.rewinds,
-                    group_id,
-                    RewindSite::PastPeelContext,
-                    &suffix,
-                    |storage| {
-                        storage
-                            .rollback_group_state_keeping_live_records(group_id, snapshot_name)?;
-                        crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
-                        self.context_from_rewound_group(group_id)
-                    },
-                )?
-            }
-            .map(own_context);
-            if let Some(update) = &update {
-                // Any rewind is complete, and the writer lock still protects this generation.
-                update.cache.insert(
+            let context = self
+                .context_from_mls_storage(&image.openmls, group_id)?
+                .map(Arc::new);
+            if let Some(cache) = cache {
+                cache.insert(
                     snapshot_name,
-                    fingerprint,
+                    storage.group_snapshot_fingerprint(group_id, snapshot_name)?,
                     context.clone(),
-                    storage.past_peel_context_generation(),
+                    storage.past_peel_context_generation()?,
                 )?;
             }
-            Ok::<_, EngineError>((context, update))
-        })?;
-        if let Some(update) = &mut update {
-            update.committed = true;
-        }
-        Ok(context)
+            Ok(context)
+        })
     }
 
     /// Whether a collecting convergence pass already holds an unresolved commit
@@ -3281,25 +3103,12 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         group_id: &GroupId,
         source_epoch: EpochId,
-        current_epoch: EpochId,
     ) -> Result<Option<Option<u64>>, EngineError> {
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-retention-restore/v1");
-        hasher.update(group_id.as_slice());
-        hasher.update(source_epoch.0.to_be_bytes());
-        hasher.update(current_epoch.0.to_be_bytes());
         crate::openmls_projection::with_retained_anchor_group(
             self.storage.as_ref(),
-            &self.rewinds,
             &self.crypto,
             group_id,
             source_epoch,
-            RewindSite::RetentionSource,
-            &format!(
-                "{}-{}",
-                current_epoch.0,
-                hex::encode(&hasher.finalize()[..8])
-            ),
             |historical_group, _| {
                 crate::app_components::message_retention_seconds_of_group(historical_group)
                     .map(Some)
@@ -3329,7 +3138,6 @@ impl<S: StorageProvider> Engine<S> {
         self.ensure_group_live(group_id)?;
         crate::openmls_projection::retained_anchor_media_secret(
             self.storage.as_ref(),
-            &self.rewinds,
             &self.crypto,
             group_id,
             epoch,
@@ -3355,24 +3163,20 @@ impl<S: StorageProvider> Engine<S> {
         Ok(snapshots)
     }
 
-    /// `Ok(None)` means the retained snapshot cannot serve as a peel source:
-    /// its own leaf is evicted, so OpenMLS refuses every exporter derivation
+    /// The exporter context and retention policy of the group state that `mls`,
+    /// the image of a retained snapshot, holds. A context owns only what peeling
+    /// needs of it.
+    ///
+    /// `Ok(None)` means the snapshot cannot serve as a peel source: its own leaf
+    /// is evicted, so OpenMLS refuses every exporter derivation
     /// (`UseAfterEviction`). A re-added member keeps such snapshots from its
     /// pre-removal era; they must be skipped like an undecryptable snapshot,
     /// not surfaced as an ingest failure.
-    /// The exporter context and retention policy of `group_id`'s live
-    /// OpenMLS state, which a past-peel window has rewound onto an anchor.
     fn context_from_mls_storage(
         &self,
         mls: &S::Mls,
         group_id: &GroupId,
-    ) -> Result<
-        Option<(
-            cgka_traits::group_context::GroupContextSnapshot,
-            Option<u64>,
-        )>,
-        EngineError,
-    > {
+    ) -> Result<Option<PastPeelContext>, EngineError> {
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, mls);
         let mls_group = self
             .load_mls_group_in(mls, group_id)?
@@ -3380,25 +3184,12 @@ impl<S: StorageProvider> Engine<S> {
         if !mls_group.is_active() {
             return Ok(None);
         }
-        let message_retention_seconds =
-            crate::app_components::message_retention_seconds_of_group(&mls_group)?;
-        Ok(Some((
-            group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?,
-            message_retention_seconds,
-        )))
-    }
-
-    fn context_from_rewound_group(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<
-        Option<(
-            cgka_traits::group_context::GroupContextSnapshot,
-            Option<u64>,
-        )>,
-        EngineError,
-    > {
-        self.context_from_mls_storage(self.storage.mls_storage(), group_id)
+        Ok(Some(PastPeelContext {
+            context: group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?,
+            message_retention_seconds: crate::app_components::message_retention_seconds_of_group(
+                &mls_group,
+            )?,
+        }))
     }
 }
 

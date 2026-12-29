@@ -630,7 +630,7 @@ fn welcome_state_audit_waits_for_the_callers_outermost_transaction() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = recording_client(b"alice-outer-audit", storage.clone(), &audit_path);
     let mut bob = build_selfremove_client(b"bob-outer-audit");
-    let (group, result) = alice
+    let (_, result) = alice
         .create_group(group_request(
             "outer audit unit",
             vec![bob.fresh_key_package().unwrap()],
@@ -649,7 +649,7 @@ fn welcome_state_audit_waits_for_the_callers_outermost_transaction() {
     // The public engine call succeeds in an inner transaction, but that does
     // not grant permission to announce the outer transaction's pending write.
     let failed: Result<(), EngineError> = storage.with_transaction(|outer| {
-        outer.with_group_savepoint(&group, "unused-successful-savepoint", |unit| {
+        outer.with_savepoint(|unit| {
             unit.with_transaction(|_| {
                 alice.mark_sent_welcome_delivered(id)?;
                 assert_eq!(
@@ -676,11 +676,10 @@ fn welcome_state_audit_waits_for_the_callers_outermost_transaction() {
 
     storage
         .with_transaction(|outer| -> Result<(), EngineError> {
-            let failed: Result<(), EngineError> =
-                outer.with_group_savepoint(&group, "unused", |_| {
-                    alice.mark_sent_welcome_delivered(id)?;
-                    Err(StorageError::Backend("abandon savepoint audit unit".into()).into())
-                });
+            let failed: Result<(), EngineError> = outer.with_savepoint(|_| {
+                alice.mark_sent_welcome_delivered(id)?;
+                Err(StorageError::Backend("abandon savepoint audit unit".into()).into())
+            });
             assert!(
                 matches!(&failed, Err(EngineError::Storage(StorageError::Backend(detail)))
                 if detail == "abandon savepoint audit unit")

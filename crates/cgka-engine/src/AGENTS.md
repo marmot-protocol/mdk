@@ -8,9 +8,9 @@ Source-local rules. The full module map, invariants, and design notes are in [`.
 - `EpochManager` is the only owner of non-stable epoch-state transitions.
 - `message_processor/` is the traffic junction; keep helper behavior factored across `mod.rs`, `ingest.rs`, `send.rs`,
   `store.rs`, and `application_replay.rs` as it grows (roles in the parent module map).
-- `openmls_projection/resumable.rs`: restore live storage before yielding; cumulative probe limits and final selection
-  semantics span the entire search. Capture a replay fingerprint once when a continuation is first retained, and
-  again only when the write generation moved since; it reads the live group and every retained snapshot.
+- `openmls_projection/resumable.rs`: cumulative probe limits and final selection semantics span the entire search.
+  Capture a replay fingerprint once when a continuation is first retained, and again only when the write generation
+  moved since; it reads the live group and every retained snapshot.
 - `openmls_projection/tests/candidate_replay.rs` keeps the `candidate_branch_peel_halt_tests` module name so existing
   test filters work. Its missing-own-checkpoint halt owner also preserves exact authenticated stale-commit drops below
   the retained anchor through both Syncing and Blocked sliced results. Encrypted-database process-kill checks stay in
@@ -18,7 +18,7 @@ Source-local rules. The full module map, invariants, and design notes are in [`.
   Its `candidate_replay/read_faults.rs` child owns the initial/checkpoint/post-replay native reads and added-profile lookup
   categories with exact backend faults (#3171); direct wrapper owners do not imply public candidate-retention proof.
   `own_checkpoint_apply_parity` also owns preservation of the actual Sent signed carrier through native confirmation
-  and its generated checkpoint stamp; `replay_transaction_preserves_results_and_restores_after_error_and_panic`
+  and its generated checkpoint stamp; `a_replay_leaves_stored_state_alone_even_after_an_error_or_a_panic`
   owns the exported materializer's empty-path argument rejection without changing its encrypted native fixture (mdk#3190).
 - `message_processor/tests/application_replay.rs` holds the opt-in encrypted negative-discovery scan measurement and a
   test-only visited-row counter; keep aggregate measurements separate from app acceptance.

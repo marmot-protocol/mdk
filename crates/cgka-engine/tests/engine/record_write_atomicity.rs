@@ -549,8 +549,7 @@ impl DeferredUsageReadFault {
 
 /// `SqliteAccountStorage` wrapper that injects a transient `Busy` on
 /// selected record/cache writes and an armed deferred-account scan.
-/// Every other call delegates unchanged, unless [`Self::with_generic_rewind`]
-/// takes SQLite's rewind away.
+/// Every other call delegates unchanged.
 struct FaultStorage {
     inner: SqliteAccountStorage,
     fault: FailNext,
@@ -569,21 +568,11 @@ struct FaultStorage {
     /// Faults `list_messages`, the scan a Cancel of a blocked leave reads
     /// before its one durable step.
     message_list_fault: LeaveWriteFault,
-    generic_rewind: bool,
 }
 
 impl FaultStorage {
     fn new(inner: SqliteAccountStorage) -> Self {
         Self::with_leave_fault(inner, LeaveWriteFault::default())
-    }
-
-    /// Rewind as a backend whose rollback restores a snapshot's full image:
-    /// the live rows are put back afterwards.
-    fn with_generic_rewind(self) -> Self {
-        Self {
-            generic_rewind: true,
-            ..self
-        }
     }
 
     fn in_memory() -> Self {
@@ -606,7 +595,6 @@ impl FaultStorage {
             post_commit_disband_read_fault: LeaveWriteFault::default(),
             deferred_release_read_fault: DeferredReleaseReadFault::default(),
             message_list_fault: LeaveWriteFault::default(),
-            generic_rewind: false,
         }
     }
 
@@ -697,18 +685,12 @@ impl MessageStorage for FaultStorage {
         fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
         fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
         fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+        fn rollback_group_state_to_snapshot(
+            &self,
+            group_id: &GroupId,
+            name: &str,
+        ) -> StorageResult<()>;
         fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
-    }
-
-    fn rollback_group_state_to_snapshot(
-        &self,
-        group_id: &GroupId,
-        name: &str,
-    ) -> StorageResult<()> {
-        if self.generic_rewind {
-            return self.inner.rollback_group_to_snapshot(group_id, name);
-        }
-        self.inner.rollback_group_state_to_snapshot(group_id, name)
     }
 
     fn list_deferred_message_metadata(
@@ -961,25 +943,11 @@ impl StorageProvider for FaultStorage {
         ) -> Option<&dyn cgka_traits::storage::PrivateKeyPackageStorage>;
     }
 
-    fn rollback_group_state_keeping_live_records(
-        &self,
-        group_id: &GroupId,
-        name: &str,
-    ) -> StorageResult<()> {
-        if self.generic_rewind {
-            return cgka_traits::storage::rollback_group_state_and_put_back_live_records(
-                self, group_id, name,
-            );
-        }
-        self.inner
-            .rollback_group_state_keeping_live_records(group_id, name)
-    }
-
     fn load_group_state_snapshot_readonly(
         &self,
         group_id: &GroupId,
         name: &str,
-    ) -> StorageResult<Option<cgka_traits::storage::GroupStateImage<Self::Mls>>> {
+    ) -> StorageResult<cgka_traits::storage::GroupStateImage<Self::Mls>> {
         self.retained_anchor_reads.note(name);
         self.inner
             .load_group_state_snapshot_readonly(group_id, name)
@@ -1823,26 +1791,6 @@ fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_full_s
     );
 }
 
-/// One co-admin of [`reorg_onto_a_legacy_full_anchor`] on SQLite.
-fn sqlite_reorg_side(
-    id: &[u8],
-) -> (
-    cgka_engine::Engine<SqliteAccountStorage>,
-    SqliteAccountStorage,
-) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    (
-        build_selfremove_client_on_storage(id, storage.clone()),
-        storage,
-    )
-}
-
-fn generic_reorg_side(id: &[u8]) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
-    FaultStorage::in_memory()
-        .with_generic_rewind()
-        .selfremove_client(id)
-}
-
 /// Replace the retained anchor of `epoch` with a full snapshot, the shape
 /// anchors had before state-scoped capture: the group state of `epoch`, and
 /// the message ledger and outbound queue as they are now.
@@ -1916,133 +1864,20 @@ fn pending_message_ids(handle: &SqliteAccountStorage) -> Vec<MessageId> {
 /// also hold an older image of those rows, and no rewind may restore it: an
 /// application delivered after the capture keeps its pending app-visible
 /// output (its only durable copy until the app projects it), and a row or
-/// queued intent removed after the capture stays removed. Both the SQLite
-/// rewind and the generic one that puts the live rows back must hold this.
+/// queued intent removed after the capture stays removed.
 #[test]
 fn reorg_onto_a_legacy_full_anchor_keeps_live_records() {
-    reorg_onto_a_legacy_full_anchor("sqlite", sqlite_reorg_side);
-    reorg_onto_a_legacy_full_anchor("generic", generic_reorg_side);
-}
-
-/// The generic rewind must put back the complete pending app output when a
-/// legacy full snapshot removes its source row, and must undo itself as one
-/// unit when a write fails after its full rollback. Native SQLite produces the
-/// output before the delegating provider exists, and these calls have no outer
-/// probe or transaction that could undo or conceal their committed result.
-#[test]
-fn generic_rewind_puts_back_complete_pending_application_output() {
-    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-
-    let (mut alice, _) = sqlite_reorg_side(b"alice-generic-pending-output");
-    let (mut bob, handle) = sqlite_reorg_side(b"bob-generic-pending-output");
-    let sender = alice.self_id();
-    let group_id = joined_pair(&mut alice, &mut bob, "generic pending output", false);
-    bob.drain_events();
-
-    let snapshot = "test-generic-pending-output-anchor";
-    handle.create_group_snapshot(&group_id, snapshot).unwrap();
-    let payload = MarmotAppEvent::new(
-        hex::encode(sender.as_slice()),
-        1_700_000_000,
-        MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        "after the full snapshot",
-    )
-    .encode()
-    .unwrap();
-    let chat = send_chat(&mut alice, &group_id, "after the full snapshot");
-    let message_id = sha256_id(&chat.payload);
-    assert!(matches!(
-        bob.ingest(chat).unwrap(),
-        IngestOutcome::Processed
-    ));
-    let expected_output = bob
-        .drain_events()
-        .into_iter()
-        .find(|event| {
-            matches!(event, GroupEvent::MessageReceived { message_id: id, .. } if id == &message_id)
-        })
-        .expect("the public native producer emits the application output");
-    assert!(matches!(
-        &expected_output,
-        GroupEvent::MessageReceived {
-            group_id: id,
-            message_id: received,
-            sender: author,
-            epoch: EpochId(1),
-            payload: received_payload,
-            ..
-        } if id == &group_id && received == &message_id && author == &sender && received_payload == &payload
-    ));
-    let sorted_records = || {
-        let mut records = handle.list_messages(&group_id, EpochId(0)).unwrap();
-        records.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
-        records
+    let client = |id: &[u8]| {
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let engine = build_selfremove_client_on_storage(id, storage.clone());
+        (engine, storage)
     };
-    let records_before = sorted_records();
-    let pending_key = |event: &GroupEvent| match event {
-        GroupEvent::MessageReceived { message_id, .. } => message_id.as_slice().to_vec(),
-        GroupEvent::GroupJoined { via_welcome, .. } => via_welcome.as_slice().to_vec(),
-        _ => panic!("pending output must be MessageReceived or GroupJoined"),
-    };
-    let sorted_pending = || {
-        let mut pending = handle.list_pending_application_events().unwrap();
-        pending.sort_by_key(pending_key);
-        pending
-    };
-    let pending_before = sorted_pending();
-    assert!(pending_before.iter().any(|event| event == &expected_output));
-    drop(bob);
+    let (mut alice, alice_handle) = client(b"alice-legacy-anchor");
+    let (mut bob, bob_handle) = client(b"bob-legacy-anchor");
+    let mut david = build_selfremove_client(b"david-legacy-anchor");
+    let mut eve = build_selfremove_client(b"eve-legacy-anchor");
 
-    let fault = LeaveWriteFault::default();
-    let generic =
-        FaultStorage::with_leave_fault(handle.clone(), fault.clone()).with_generic_rewind();
-    // The full rollback has deleted the chat when the first message is put back.
-    fault.arm_on_write(1);
-    assert!(matches!(
-        generic.rollback_group_state_keeping_live_records(&group_id, snapshot),
-        Err(StorageError::Busy(_))
-    ));
-    assert_eq!(fault.remaining(), 0, "the fault never fired");
-    assert!(
-        sorted_pending() == pending_before,
-        "a failed rewind changed complete pending output"
-    );
-    assert!(
-        sorted_records() == records_before,
-        "a failed rewind changed complete message records"
-    );
-
-    generic
-        .rollback_group_state_keeping_live_records(&group_id, snapshot)
-        .unwrap();
-
-    let pending_after = sorted_pending();
-    assert!(pending_after.iter().any(|event| {
-        matches!(event, GroupEvent::MessageReceived { message_id: id, .. } if id == &message_id)
-    }));
-    assert!(
-        pending_after.iter().any(|event| event == &expected_output),
-        "the generic rewind must restore the complete pending output from the public native producer"
-    );
-    assert!(pending_after == pending_before);
-    assert!(sorted_records() == records_before);
-}
-
-/// Fork two co-admins at epoch 1 and reorg the loser onto a legacy full
-/// anchor of epoch 1.
-fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
-    label: &str,
-    build: impl Fn(&[u8]) -> (cgka_engine::Engine<S>, SqliteAccountStorage),
-) {
-    let alice_id = format!("alice-{label}");
-    let bob_id = format!("bob-{label}");
-    let (mut alice, alice_handle) = build(alice_id.as_bytes());
-    let (mut bob, bob_handle) = build(bob_id.as_bytes());
-    let mut david = build_selfremove_client(format!("david-{label}").as_bytes());
-    let mut eve = build_selfremove_client(format!("eve-{label}").as_bytes());
-
-    let group_id = joined_pair(&mut alice, &mut bob, label, true);
+    let group_id = joined_pair(&mut alice, &mut bob, "legacy anchor", true);
 
     // Each co-admin sends an application at epoch 1, then commits an invite
     // from epoch 1 without seeing the other's commit.
@@ -2069,7 +1904,7 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
         .into_iter()
         .next()
         .expect("the loser stores its own messages");
-    let removed_row = MessageId::new(format!("removed-after-capture-{label}").into_bytes());
+    let removed_row = MessageId::new(b"removed-after-capture".to_vec());
     handle
         .put_message(&MessageRecord {
             id: removed_row.clone(),
@@ -2077,7 +1912,7 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
             ..template
         })
         .unwrap();
-    let removed_intent = MessageId::new(format!("dequeued-after-capture-{label}").into_bytes());
+    let removed_intent = MessageId::new(b"dequeued-after-capture".to_vec());
     handle
         .put_queued_outbound_intent(&QueuedOutboundIntent {
             id: removed_intent.clone(),
@@ -2163,43 +1998,42 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
         result
             .accepted_commits
             .contains(&content_hex(&routed_winner)),
-        "{label}: the rival must win and rewind the loser to the epoch-1 anchor"
+        "the rival must win and rewind the loser to the epoch-1 anchor"
     );
-    assert_eq!(loser.members(&group_id).unwrap().len(), 3, "{label}");
+    assert_eq!(loser.members(&group_id).unwrap().len(), 3);
 
     assert_eq!(
         handle.get_message(&late_app).unwrap().state,
-        MessageState::Processed,
-        "{label}"
+        MessageState::Processed
     );
     let pending_after = pending_message_ids(&handle);
     assert!(
         pending_before.iter().all(|id| pending_after.contains(id)),
-        "{label}: the rewind dropped pending app output: before {pending_before:?}, after {pending_after:?}"
+        "the rewind dropped pending app output: before {pending_before:?}, after {pending_after:?}"
     );
     assert_eq!(
         sorted_rows(),
         rows_before,
-        "{label}: the rewind must neither drop live rows nor restore removed ones"
+        "the rewind must neither drop live rows nor restore removed ones"
     );
     assert_eq!(
         queued_intents(&handle, &group_id),
         queued_before,
-        "{label}: the rewind must not restore a dequeued intent"
+        "the rewind must not restore a dequeued intent"
     );
     assert!(
         sorted_pending_events() == pending_events_before,
-        "{label}: the reorg must preserve complete pending application outputs"
+        "the reorg must preserve complete pending application outputs"
     );
     assert!(
         handle.get_message(&late_app).unwrap() == late_record_before,
-        "{label}: the already-processed application must retain its complete record"
+        "the already-processed application must retain its complete record"
     );
     let mut expected_winning_record = winning_record_before;
     expected_winning_record.state = MessageState::Processed;
     assert!(
         handle.get_message(&winning_message_id).unwrap() == expected_winning_record,
-        "{label}: the selected commit must become Processed without changing its record data"
+        "the selected commit must become Processed without changing its record data"
     );
     // A reorg changes commit dispositions. Independently of those transitions,
     // every retained row must keep all of its original non-disposition data.
@@ -2211,7 +2045,7 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
                 && after.epoch == before.epoch
                 && after.payload == before.payload
                 && after.deferred_peel == before.deferred_peel,
-            "{label}: the reorg changed retained message data"
+            "the reorg changed retained message data"
         );
     }
 }
@@ -3837,7 +3671,6 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
         clock.advance_ms(1_500);
         let before_group = handle.get_group(&group_a).unwrap();
         let before_mls = handle.group_replay_state_fingerprint(&group_a).unwrap();
-        assert!(before_mls.is_some());
         let metadata = handle.list_deferred_message_metadata(&group_a).unwrap();
         assert_eq!(
             metadata
@@ -3926,7 +3759,6 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
         );
         let before_group = handle.get_group(&group_a).unwrap();
         let before_mls = handle.group_replay_state_fingerprint(&group_a).unwrap();
-        assert!(before_mls.is_some());
         backend_unavailable.store(true, Ordering::SeqCst);
         failed_state_fault.arm_on_state_write(MessageState::Retryable, 1);
         assert!(matches!(carol.retry_deferred_peels(&group_a),

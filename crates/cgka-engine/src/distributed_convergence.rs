@@ -1936,8 +1936,6 @@ impl<S: StorageProvider> Engine<S> {
             retained_anchor_epoch,
             &run_id,
         );
-        // A replay whose restore failed quarantines the group now (mdk#3272).
-        self.quarantine_failed_rewinds();
         let AppliedConvergencePass {
             result,
             completed_pass,
@@ -2200,7 +2198,6 @@ impl<S: StorageProvider> Engine<S> {
         let mut continuation = self.canonical_replays.remove(group_id);
         let result = canonicalize_stored_slice(
             self.storage.as_ref(),
-            &self.rewinds,
             group_id,
             state,
             vec![],
@@ -2382,7 +2379,6 @@ impl<S: StorageProvider> Engine<S> {
             .with_transaction(|storage| {
                 let output = apply_openmls_canonicalization_result_with_profile_policy(
                     storage,
-                    &self.rewinds,
                     group_id,
                     &result,
                     crate::openmls_projection::AnchorRetention {

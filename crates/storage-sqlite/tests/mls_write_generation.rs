@@ -241,7 +241,7 @@ fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() 
         store.mls_storage().group_state(&id).unwrap()
     };
     engine_side.with_transaction(|s| {
-        let result: Result<(), StorageError> = s.with_group_savepoint(&group_id, "sp", |s| {
+        let result: Result<(), StorageError> = s.with_savepoint(|s| {
             write_state(s, &group_id, 42);
             assert_eq!(state(s), Some(TestValue(vec![42])));
             Err(StorageError::Backend("rollback savepoint".into()))

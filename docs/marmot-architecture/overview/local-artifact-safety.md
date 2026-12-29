@@ -189,8 +189,8 @@ and the one its engine opens for itself.
   after all database closes have been attempted and the root lease has been released. Repeated and concurrent terminal
   closes are safe.
 - **Bail out at engine-step boundaries, not inside them.** Shutdown checks belong between whole engine operations
-  (`RuntimeLifecycle::is_stopping()` in the account worker's per-group loops), where no snapshot guard is live.
-  Interrupting *inside* a step can leave a `SnapshotRollbackGuard`'s window half-applied, which is worse than the kill.
+  (`RuntimeLifecycle::is_stopping()` in the account worker's per-group loops). A step can consist of several storage
+  units, and interrupting *inside* one can leave the later ones undone.
 
 `StorageError::Closed` is deliberately its own variant, and non-transient: work racing a close must be reportable as
 "we shut down" rather than as a storage fault the user is shown.

@@ -23,7 +23,7 @@ use crate::support::{
 
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{Engine, EngineBuilder};
-use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
+use cgka_traits::engine::{CgkaEngine, GroupEvent, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::IngestOutcome;
@@ -32,6 +32,7 @@ use cgka_traits::storage::{GroupStorage, MessageStorage};
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use storage_sqlite::SqliteAccountStorage;
 
 use crate::support;
@@ -493,6 +494,26 @@ fn deferred_rows(storage: &SqliteAccountStorage, group_id: &GroupId) -> usize {
         .len()
 }
 
+/// Sweep until every retained row is released, and return the events. The
+/// shortest residence is a millisecond, and several sweeps can fit into it.
+fn sweep_until_released(
+    engine: &mut Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+) -> Vec<GroupEvent> {
+    let started = Instant::now();
+    let mut events = Vec::new();
+    while deferred_rows(storage, group_id) > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a row stays past its residence"
+        );
+        engine.retry_deferred_peels(group_id).unwrap();
+        events.extend(engine.drain_events());
+    }
+    events
+}
+
 /// "Unopenable" is not "below this copy's history".
 ///
 /// A message sealed under an epoch whose commit has not arrived yet is just as
@@ -620,21 +641,8 @@ fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
     assert_eq!(deferred_rows(&bob_storage, &group_id), 2);
     bob.drain_events();
 
-    let mut events = Vec::new();
-    for _ in 0..8 {
-        bob.retry_deferred_peels(&group_id).unwrap();
-        events.extend(bob.drain_events());
-        if deferred_rows(&bob_storage, &group_id) == 0 {
-            break;
-        }
-    }
-
-    assert_eq!(
-        deferred_rows(&bob_storage, &group_id),
-        0,
-        "both rows are released on the same budget"
-    );
-    let refused: Vec<_> = events
+    // Both rows are released on the same budget.
+    let refused: Vec<_> = sweep_until_released(&mut bob, &bob_storage, &group_id)
         .into_iter()
         .filter_map(|event| match event {
             cgka_traits::engine::GroupEvent::TransportObjectResourceRefused {
@@ -854,13 +862,7 @@ fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
         .save_account_projection_state(&projection, 100, item_ts)
         .unwrap();
 
-    for _ in 0..8 {
-        bob.retry_deferred_peels(&group_id).unwrap();
-        if deferred_rows(&bob_storage, &group_id) == 0 {
-            break;
-        }
-    }
-    assert_eq!(deferred_rows(&bob_storage, &group_id), 0);
+    sweep_until_released(&mut bob, &bob_storage, &group_id);
 
     assert!(
         bob_storage

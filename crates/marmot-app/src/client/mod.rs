@@ -9272,7 +9272,7 @@ impl AppClient {
 
     /// Persist an already-resolved received source key. Resolve any live or
     /// retained exporter before opening the app projection transaction: the
-    /// engine's retained-anchor rail can need its own database savepoint.
+    /// engine may have to read a retained anchor in a transaction of its own.
     /// The caller commits this write together with the source attachment slots.
     fn remember_received_encrypted_media_secret(
         &self,

@@ -542,7 +542,7 @@ macro_rules! forward_provider {
             fn group_replay_state_fingerprint(
                 &self,
                 group_id: &GroupId,
-            ) -> StorageResult<Option<[u8; 32]>>;
+            ) -> StorageResult<[u8; 32]>;
             fn roster_tag_key_storage(
                 &self,
             ) -> Option<&dyn cgka_traits::storage::RosterTagKeyStorage>;
@@ -555,7 +555,7 @@ macro_rules! forward_provider {
                 &self,
                 group_id: &GroupId,
                 checkpoint_id: &str,
-            ) -> StorageResult<Option<cgka_traits::storage::GroupCheckpointImage<Self::Mls>>>;
+            ) -> StorageResult<cgka_traits::storage::GroupCheckpointImage<Self::Mls>>;
         }
     };
     (snapshot_loader) => {
@@ -564,7 +564,7 @@ macro_rules! forward_provider {
                 &self,
                 group_id: &GroupId,
                 name: &str,
-            ) -> StorageResult<Option<cgka_traits::storage::GroupStateImage<Self::Mls>>>;
+            ) -> StorageResult<cgka_traits::storage::GroupStateImage<Self::Mls>>;
         }
     };
     (transactions) => {
@@ -589,12 +589,7 @@ macro_rules! forward_provider {
             self.inner.with_transaction(|_inner| f(self))
         }
 
-        fn with_group_savepoint<T, E, F>(
-            &self,
-            group_id: &GroupId,
-            fallback_snapshot: &str,
-            f: F,
-        ) -> Result<T, E>
+        fn with_savepoint<T, E, F>(&self, f: F) -> Result<T, E>
         where
             Self: Sized,
             E: From<StorageError>,
@@ -602,8 +597,7 @@ macro_rules! forward_provider {
         {
             // Same delegation as `with_transaction`: the real savepoint, with the
             // wrapper's fault-injecting writes inside it.
-            self.inner
-                .with_group_savepoint(group_id, fallback_snapshot, |_inner| f(self))
+            self.inner.with_savepoint(|_inner| f(self))
         }
 
         fn after_commit(&self, callback: Box<dyn FnOnce() + Send + 'static>) {
@@ -611,9 +605,7 @@ macro_rules! forward_provider {
         }
 
         forward_sqlite! {
-            fn has_atomic_group_savepoints(&self) -> bool;
-            fn supports_readonly_overlay(&self) -> bool;
-            fn past_peel_context_generation(&self) -> Option<u64>;
+            fn past_peel_context_generation(&self) -> StorageResult<u64>;
         }
     };
 }

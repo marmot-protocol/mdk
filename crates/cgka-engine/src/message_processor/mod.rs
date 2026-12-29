@@ -419,11 +419,9 @@ pub(crate) struct DeferredPeelGroupState {
     /// generation only demotes entries: each is reused again once its anchor's
     /// stored bytes still match the fingerprint it was derived from, so a new
     /// epoch derives only its new anchor rather than every retained one.
-    /// Same-name anchor replacement changes that fingerprint. Untracked
-    /// storage never reuses entries. Successful temporary rewinds update only
-    /// a matching generation after restoring live state, before peeling.
-    /// A released anchor's entry is dropped at the group's next lookup and is
-    /// never reused after the release; entries are never persisted.
+    /// Same-name anchor replacement changes that fingerprint. A released
+    /// anchor's entry is dropped at the group's next lookup and is never
+    /// reused after the release; entries are never persisted.
     past_peel_contexts: Option<Arc<crate::message_processor::ingest::PastPeelContextCache>>,
     /// Per-row verdicts backing `stored_convergence_commit_edges`: the
     /// stored payload's hash, plus the commit's `(source_epoch, digest)` or
@@ -2991,10 +2989,7 @@ impl<S: StorageProvider> Engine<S> {
     ///   reconstruction. `Engine::enter_hydration_quarantine` moves the group's
     ///   bytes out of the account total at that moment (and
     ///   `leave_hydration_quarantine` back in), so the ordering cannot change
-    ///   the total. For that reason this reads the quarantine map itself, not
-    ///   [`Engine::quarantined_reason`]: a failed rewind restore (mdk#3272)
-    ///   counts from the moment `Engine::quarantine_failed_rewinds` moves it
-    ///   into the map, which is when its bytes leave the total.
+    ///   the total.
     pub(crate) fn deferred_peel_sweep_is_blocked(&self, group_id: &GroupId) -> bool {
         self.quarantined_groups.contains_key(group_id)
             || self.epoch_manager.is_unrecoverable(group_id)
@@ -3055,9 +3050,7 @@ impl<S: StorageProvider> Engine<S> {
         };
         // Durably blocked: quarantined or halted Unrecoverable. This is the
         // same question `ensure_peel_deferred_usage_initialized` asks when it
-        // decides whose rows the account budget is bounding. A failed rewind
-        // restore quarantines first, so the check sees it (mdk#3272).
-        self.quarantine_failed_rewinds();
+        // decides whose rows the account budget is bounding.
         // A seeded-but-unhydrated group holds a provisional Stable entry, so
         // the gate below would fall through and re-ingest retained rows
         // against unvalidated state (mdk#1161). Skip; the sweep after
@@ -3308,39 +3301,8 @@ impl<S: StorageProvider> Engine<S> {
             self.engine_metrics
                 .note_deferred_peel_candidate_cache_miss();
             let candidate_enumeration_started = self.monotonic.elapsed();
-            let past_contexts = self
-                .deferred_peel
-                .get(group_id)
-                .and_then(|state| state.past_peel_contexts.as_ref())
-                .map(Arc::clone);
-            let before_enumeration = past_contexts
-                .as_ref()
-                .map(|_| {
-                    ingest::PastPeelContextCache::replay_state(self.storage.as_ref(), group_id)
-                })
-                .transpose()?
-                .flatten();
             let enumerated =
                 self.candidate_branch_peel_with_deadline(group_id, execution.replay_deadline());
-            // A candidate replay whose restore failed quarantines the group
-            // now (mdk#3272).
-            self.quarantine_failed_rewinds();
-            if let Some(contexts) = past_contexts {
-                let after_enumeration = if matches!(&enumerated, Ok(Some(_))) {
-                    ingest::PastPeelContextCache::replay_state(self.storage.as_ref(), group_id)?
-                } else {
-                    None
-                };
-                // Candidate enumeration commits between replay windows. Only
-                // equal, coherently observed content proves preexisting anchor
-                // contexts survived those writes; never stamp a later sample.
-                let rebased = contexts.advance_after_restore(before_enumeration, after_enumeration);
-                if matches!(&enumerated, Ok(Some(_))) {
-                    rebased?;
-                }
-                // Otherwise preserve the enumeration's failure or pending
-                // result. A poisoned cache already refuses every later read.
-            }
             let enumerated = match enumerated {
                 Ok(Some(peel)) => peel,
                 Ok(None) => {
@@ -3409,7 +3371,7 @@ impl<S: StorageProvider> Engine<S> {
         );
         let past_contexts = self.past_peel_contexts(group_id);
         let sweep = crate::message_processor::ingest::DeferredPeelSweep::over_branches(&peel)
-            .with_past_contexts(past_contexts.as_deref());
+            .with_past_contexts(Some(&past_contexts));
         let preparation_ms = self.elapsed_ms_since(sweep_started);
 
         let mut progressed = 0usize;
@@ -3676,7 +3638,6 @@ impl<S: StorageProvider> Engine<S> {
         incoming_commit_edge: Option<(u64, [u8; 32])>,
         replacing_message_id: Option<&MessageId>,
     ) -> Result<bool, EngineError> {
-        self.quarantine_failed_rewinds();
         if self.deferred_peel_sweep_is_blocked(group_id)
             || self.unhydrated_groups.contains(group_id)
             || self
@@ -3771,7 +3732,6 @@ impl<S: StorageProvider> Engine<S> {
         let mut continuation = self.peel_replays.remove(group_id);
         let survey = crate::openmls_projection::candidate_peel_slice(
             self.storage.as_ref(),
-            &self.rewinds,
             group_id,
             anchor,
             max_rewind,
@@ -4364,14 +4324,14 @@ impl<S: StorageProvider> Engine<S> {
             // account-wide `past_peel_context_generation`. Revalidate this
             // group's retained-anchor fingerprints coherently and rebase on
             // match; otherwise drop the cache so the event peels normally.
-            let Some(before) = self.storage.past_peel_context_generation() else {
+            let Ok(before) = self.storage.past_peel_context_generation() else {
                 return false;
             };
             let Some(current_anchors) = self.past_peel_anchor_fingerprints(group_id, current_epoch)
             else {
                 return false;
             };
-            if self.storage.past_peel_context_generation() != Some(before)
+            if self.storage.past_peel_context_generation().ok() != Some(before)
                 || self.storage.mls_group_write_generation(group_id) != Some(mls_group_gen)
                 || cache.anchor_fingerprints != current_anchors
             {
@@ -4405,7 +4365,7 @@ impl<S: StorageProvider> Engine<S> {
         // Cache only when neither the group's OpenMLS state nor any snapshot
         // generation moved between loading `MlsGroup` and recording this refusal.
         if self.storage.mls_group_write_generation(group_id) != Some(pre_group_gen)
-            || self.storage.past_peel_context_generation() != Some(pre_past_gen)
+            || self.storage.past_peel_context_generation().ok() != Some(pre_past_gen)
         {
             return;
         }
@@ -4436,7 +4396,7 @@ impl<S: StorageProvider> Engine<S> {
             return;
         };
         if self.storage.mls_group_write_generation(group_id) != Some(pre_group_gen)
-            || self.storage.past_peel_context_generation() != Some(pre_past_gen)
+            || self.storage.past_peel_context_generation().ok() != Some(pre_past_gen)
         {
             return;
         }
@@ -4600,24 +4560,9 @@ impl<S: StorageProvider> Engine<S> {
     fn past_peel_contexts(
         &mut self,
         group_id: &GroupId,
-    ) -> Option<Arc<crate::message_processor::ingest::PastPeelContextCache>> {
-        let tracked = self.storage.past_peel_context_generation().is_some();
-        self.past_peel_contexts_if_tracked(group_id, tracked)
-    }
-
-    fn past_peel_contexts_if_tracked(
-        &mut self,
-        group_id: &GroupId,
-        tracked: bool,
-    ) -> Option<Arc<crate::message_processor::ingest::PastPeelContextCache>> {
-        if !tracked {
-            if let Some(state) = self.deferred_peel.get_mut(group_id) {
-                state.past_peel_contexts = None;
-            }
-            return None;
-        }
+    ) -> Arc<crate::message_processor::ingest::PastPeelContextCache> {
         let state = self.deferred_peel.entry(group_id.clone()).or_default();
-        Some(Arc::clone(state.past_peel_contexts.get_or_insert_default()))
+        Arc::clone(state.past_peel_contexts.get_or_insert_default())
     }
 
     /// Bookkeeping for a row leaving `PeelDeferred` (applied, reclassified,
@@ -5003,7 +4948,7 @@ impl<S: StorageProvider> Engine<S> {
             match self.ingest_group_message_from_sweep(
                 msg,
                 group_id.as_slice(),
-                ingest::DeferredPeelSweep::REPLAY.with_past_contexts(past_contexts.as_deref()),
+                ingest::DeferredPeelSweep::REPLAY.with_past_contexts(Some(&past_contexts)),
             ) {
                 Ok(
                     Deferred(_)
@@ -5702,7 +5647,7 @@ mod deferred_peel_accounting_tests {
         let (mut engine, group_id) = replay_engine("capacity refusal cache bound");
         let epoch = EpochId(1);
         let mls_gen = engine.storage.mls_group_write_generation(&group_id);
-        let past_gen = engine.storage.past_peel_context_generation();
+        let past_gen = engine.storage.past_peel_context_generation().ok();
         assert!(mls_gen.is_some() && past_gen.is_some());
         let overflow_count = 16;
         let total = MAX_CAPACITY_REFUSED_IDS_PER_GROUP + overflow_count;
@@ -5803,7 +5748,7 @@ mod deferred_peel_accounting_tests {
         let epoch = EpochId(1);
         let msg = sample_refusal_message(&group_id, MessageId::new(b"refused-id".to_vec()));
         let mls_gen = engine.storage.mls_group_write_generation(&group_id);
-        let past_gen = engine.storage.past_peel_context_generation();
+        let past_gen = engine.storage.past_peel_context_generation().ok();
 
         // Unavailable generation (`None`) must never cache or match `None == None`.
         engine.remember_capacity_refusal(
@@ -5898,7 +5843,7 @@ mod deferred_peel_accounting_tests {
         let epoch = EpochId(1);
         let msg = sample_refusal_message(&group_id, MessageId::new(b"refused-id".to_vec()));
         let mls_gen = engine.storage.mls_group_write_generation(&group_id);
-        let past_gen = engine.storage.past_peel_context_generation();
+        let past_gen = engine.storage.past_peel_context_generation().ok();
 
         // Direct `reset_for_recount()` invalidates via `global_invalidation_gen`
         // for any refusal resource, even when storage generations are unchanged.
