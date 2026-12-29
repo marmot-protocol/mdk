@@ -1049,6 +1049,7 @@ pub(crate) struct ScriptedPushRelayClient {
     /// Observe relay acceptance before the ACK returns to the worker.
     pub(crate) on_published: std::sync::Mutex<Option<PublishObserver>>,
     attempted_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
+    publish_attempted: tokio::sync::Notify,
     attempted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
     pub(crate) block_indexer_publish: std::sync::atomic::AtomicBool,
     indexer_publish_started: tokio::sync::Notify,
@@ -1815,6 +1816,16 @@ impl ScriptedPushRelayClient {
             .collect()
     }
 
+    pub(crate) async fn wait_for_publish_attempt(&self, mut ready: impl FnMut(&[String]) -> bool) {
+        loop {
+            let notified = registered_release(&self.publish_attempted);
+            if ready(&self.attempted_event_ids()) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub(crate) fn block_next_publish(&self) {
         self.block_next_publish
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2464,6 +2475,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             .lock()
             .unwrap()
             .push((event.kind, endpoints.to_vec()));
+        self.publish_attempted.notify_waiters();
         if self
             .block_indexer_publish
             .load(std::sync::atomic::Ordering::SeqCst)

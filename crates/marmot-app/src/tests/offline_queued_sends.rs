@@ -53,22 +53,26 @@ fn timeline_rows(app: &MarmotApp, group_id: &GroupId) -> Vec<(String, Option<Str
 
 /// Wait until every row in `group_id` carries a published id, or `budget` runs out.
 async fn wait_for_all_published(
+    runtime: &MarmotAppRuntime,
     app: &MarmotApp,
     group_id: &GroupId,
     expected: usize,
     budget: Duration,
 ) -> bool {
+    let mut events = runtime.subscribe_events();
     tokio::time::timeout(budget, async {
         loop {
             let rows = timeline_rows(app, group_id);
             if rows.len() == expected && rows.iter().all(|(_, published)| published.is_some()) {
-                return;
+                return true;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            if events.recv().await.is_none() {
+                return false;
+            }
         }
     })
     .await
-    .is_ok()
+    .unwrap_or(false)
 }
 
 /// One sender, one group with no other members, and a running account worker.
@@ -115,7 +119,7 @@ impl OfflineQueue {
             .await
             .unwrap();
         assert!(
-            wait_for_all_published(&app, &group_id, 1, Duration::from_secs(5)).await,
+            wait_for_all_published(&runtime, &app, &group_id, 1, Duration::from_secs(5)).await,
             "the online send must publish: {:?}",
             timeline_rows(&app, &group_id)
         );
@@ -167,19 +171,15 @@ impl OfflineQueue {
         // waits for this send's own event: with several relays, the previous send's later
         // attempts would satisfy a bare count and leave this one untried.
         let relays = self.relay_count;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let attempted = self.relay.attempted_event_ids();
-                let tried_everywhere = attempted
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.relay.wait_for_publish_attempt(|attempted| {
+                attempted
                     .iter()
                     .filter(|id| !earlier.contains(*id))
-                    .any(|id| attempted.iter().filter(|other| *other == id).count() >= relays);
-                if tried_everywhere {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+                    .any(|id| attempted.iter().filter(|other| *other == id).count() >= relays)
+            }),
+        )
         .await
         .expect("the worker must attempt the offline send on every relay while it fails");
         // The worker records the failure after the relay sees the attempt. A command queued
@@ -239,8 +239,14 @@ impl OfflineQueue {
     /// Require every send to publish within `budget`, accepted at most once per relay and
     /// first accepted in send order.
     async fn assert_all_published_once_in_order(&self, budget: Duration, context: &str) {
-        let published =
-            wait_for_all_published(&self.app, &self.group_id, self.offline_sends + 1, budget).await;
+        let published = wait_for_all_published(
+            &self.runtime,
+            &self.app,
+            &self.group_id,
+            self.offline_sends + 1,
+            budget,
+        )
+        .await;
         let rows = timeline_rows(&self.app, &self.group_id);
         assert!(
             published,
@@ -363,23 +369,25 @@ async fn long_offline_batch_survives_restart_and_publishes_on_reconnect() {
     queue.send_offline(OfflineFailure::PossiblyExposed).await;
     queue.send_offline(OfflineFailure::PossiblyExposed).await;
     let published = queue.relay.published_event_ids();
-    let retained_attempts = |queue: &OfflineQueue| {
-        queue
-            .relay
-            .attempted_event_ids()
-            .into_iter()
-            .filter(|id| !published.contains(id))
-            .count()
-    };
-    let attempts_before_restart = retained_attempts(&queue);
+    let attempts_before_restart = queue
+        .relay
+        .attempted_event_ids()
+        .into_iter()
+        .filter(|id| !published.contains(id))
+        .count();
     queue.restart_after_long_offline(7, false).await;
     // Let the startup wake spend its retry while the relay still fails. Allowing
     // publishes before it lands would let that retry succeed with no edge.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while retained_attempts(&queue) <= attempts_before_restart {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        queue.relay.wait_for_publish_attempt(|attempted| {
+            attempted
+                .iter()
+                .filter(|id| !published.contains(*id))
+                .count()
+                > attempts_before_restart
+        }),
+    )
     .await
     .expect("the startup wake must retry the head of the batch while offline");
     queue.runtime.drain_in_flight_work().await.unwrap();
@@ -419,8 +427,17 @@ async fn repeated_connectivity_edges_release_the_batch_once() {
     for _ in 0..3 {
         queue.send_offline(OfflineFailure::PossiblyExposed).await;
     }
+    let attempts_before_edge = queue.relay.attempted_event_ids().len();
     queue.reconnect().await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        queue
+            .relay
+            .wait_for_publish_attempt(|attempted| attempted.len() > attempts_before_edge),
+    )
+    .await
+    .expect("the failing connectivity edge must spend a retry");
+    queue.runtime.drain_in_flight_work().await.unwrap();
     assert_eq!(
         queue.unpublished(),
         3,

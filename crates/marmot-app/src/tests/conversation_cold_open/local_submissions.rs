@@ -558,21 +558,10 @@ async fn rejected_original_cannot_publish_a_retained_pending_edit() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if matches!(
-                runtime
-                    .local_send_status("alice", &h.group, "edit-token")
-                    .unwrap(),
-                Some(crate::LocalSendStatus::Rejected)
-            ) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(matches!(
+        local_send_settled(&runtime, &h.group, "edit-token").await,
+        crate::LocalSendStatus::Rejected
+    ));
     assert!(
         reopened
             .account_storage("alice")
@@ -851,6 +840,7 @@ async fn completion_write_failure_does_not_stall_later_submissions() {
         WHEN NEW.outcome_json IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected finish failure'); END;").unwrap();
     drop(connection);
     let runtime = MarmotAppRuntime::new(h.app.clone());
+    let mut events = runtime.subscribe_events();
     runtime.start().await.unwrap();
     let store = h.app.account_storage("alice").unwrap().app_storage();
     let group = hex::encode(h.group.as_slice());
@@ -865,7 +855,9 @@ async fn completion_write_failure_does_not_stall_later_submissions() {
             }) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if events.recv().await.is_none() {
+                panic!("runtime event stream closed before all sends published");
+            }
         }
     })
     .await
@@ -1690,7 +1682,10 @@ async fn local_send_settled(
                     crate::LocalSendStatus::Queued { .. }
                     | crate::LocalSendStatus::EngineOwned { .. },
                 )
-                | None => tokio::time::sleep(Duration::from_millis(10)).await,
+                | None => {
+                    runtime.drain_in_flight_work().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
                 Some(settled) => break settled,
             }
         }
