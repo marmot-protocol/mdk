@@ -72,6 +72,108 @@ fn spawn_login(
     })
 }
 
+/// External signer for setup logins that must leave KeyPackage signing to a
+/// later NIP-46 adoption: rejects kind-30443 signing so background worker
+/// maintenance before `sign_out` cannot stage or publish a signed KeyPackage.
+#[derive(Debug)]
+struct RejectKeyPackageSigner(TestExternalAccountSigner);
+
+impl RejectKeyPackageSigner {
+    fn new(keys: Keys) -> Self {
+        Self(TestExternalAccountSigner::new(keys))
+    }
+}
+
+impl transport_nostr_peeler::MarmotNostrSigner for RejectKeyPackageSigner {
+    fn get_public_key(
+        &self,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<PublicKey, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.0.get_public_key()
+    }
+
+    fn sign_event(
+        &self,
+        unsigned: nostr::prelude::UnsignedEvent,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<Event, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        if u64::from(unsigned.kind.as_u16()) == KEY_PACKAGE_KIND {
+            return Box::pin(async {
+                Err(transport_nostr_peeler::MarmotSignerError::new(
+                    "setup signer rejects KeyPackage signing",
+                ))
+            });
+        }
+        self.0.sign_event(unsigned)
+    }
+
+    fn nip04_encrypt<'a>(
+        &'a self,
+        public_key: &'a PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.0.nip04_encrypt(public_key, content)
+    }
+
+    fn nip04_decrypt<'a>(
+        &'a self,
+        public_key: &'a PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.0.nip04_decrypt(public_key, payload)
+    }
+
+    fn nip44_encrypt<'a>(
+        &'a self,
+        public_key: &'a PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.0.nip44_encrypt(public_key, content)
+    }
+
+    fn nip44_decrypt<'a>(
+        &'a self,
+        public_key: &'a PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.0.nip44_decrypt(public_key, payload)
+    }
+}
+
+impl marmot_session::AccountIdentityProofSigner for RejectKeyPackageSigner {
+    fn sign_account_identity_proof(
+        &self,
+        request: &marmot_session::AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        self.0.sign_account_identity_proof(request)
+    }
+}
+
+impl marmot_session::AccountIdentityProofV3ClassicalSigner for RejectKeyPackageSigner {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &marmot_session::AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        self.0.sign_account_identity_proof_v3(request)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nip46_restore_and_signout() {
     let dir = tempfile::tempdir().unwrap();
@@ -548,7 +650,7 @@ async fn run_nip46_drop(settlement: DropSettlement) {
     let completed = runtime
         .login_external_signer(
             peer.user.public_key().to_hex(),
-            TestExternalAccountSigner::new(peer.user.clone()),
+            RejectKeyPackageSigner::new(peer.user.clone()),
             login_setup(false),
         )
         .await
@@ -563,6 +665,31 @@ async fn run_nip46_drop(settlement: DropSettlement) {
         )
         .await
         .unwrap();
+    let storage = app.account_storage(&id).unwrap();
+    for (ciphersuite, lifecycle) in
+        cgka_traits::MaintenanceStorage::list_key_package_lifecycles(&storage).unwrap()
+    {
+        assert!(
+            lifecycle.current_key_package.is_none(),
+            "setup must not promote a current KeyPackage before sign_out (ciphersuite {ciphersuite:#06x})"
+        );
+        assert!(
+            lifecycle
+                .pending_replacement
+                .as_ref()
+                .is_none_or(|pending| pending.signed_event.is_none()),
+            "setup must not stage a signed KeyPackage before sign_out (ciphersuite {ciphersuite:#06x})"
+        );
+    }
+    assert!(
+        relay
+            .attempted_events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| event.kind != KEY_PACKAGE_KIND),
+        "setup must not attempt any KeyPackage publish before sign_out"
+    );
     app.register_external_signer(&id, TestExternalAccountSigner::new(peer.user.clone()))
         .await
         .unwrap();
@@ -739,8 +866,20 @@ async fn run_nip46_drop(settlement: DropSettlement) {
 
     assert!(signed_out.local_cleanup.completed && originally_signed_out);
     assert!(
-        held && adopting && pending && aborted,
-        "waiter must drop during Native adoption"
+        held,
+        "LoginPeer must observe and hold KeyPackage sign_event during Native adoption"
+    );
+    assert!(
+        adopting,
+        "account must be signed in with a NIP-46 pairing during Native adoption"
+    );
+    assert!(
+        pending,
+        "nip46_login must remain pending while KeyPackage signing is held"
+    );
+    assert!(
+        aborted,
+        "aborting nip46_login must cancel the waiter task during Native adoption"
     );
     assert_eq!(
         restored_signed_out, expected_signed_out,
