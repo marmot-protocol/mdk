@@ -1,747 +1,88 @@
 {
-  "baseline_sha": "17ed88612429cab69d16886fd2660a4572bbfd75",
-  "baseline_tag": "v0.24.0",
-  "baseline_version": "0.24.0",
+  "baseline_sha": "cf2cf675c4a39ceabaa182be62ccf134a731a0dd",
+  "baseline_tag": "v0.25.0",
+  "baseline_version": "0.25.0",
   "c_abi": {
-    "breaking": [
-      "changed C signature `marmot_create_identity`",
-      "changed C signature `marmot_create_identity_with_initial_profile`",
-      "changed C signature `marmot_create_identity_with_profile`",
-      "changed C signature `marmot_login`",
-      "changed C signature `marmot_login_recovering_incomplete_setup`",
-      "changed C signature `marmot_nip46_login`",
-      "changed C type `MarmotAccountRelayHealth`",
-      "changed C type `MarmotAccountRelayWarning`",
-      "changed C type `MarmotAppGroupMlsState`",
-      "changed C type `MarmotChatNotificationSettings`",
-      "changed C type `MarmotNip46Error`",
-      "changed C type `MarmotRelayHealthRow`",
-      "changed C type `MarmotRelayRepairAction`",
-      "changed C type `MarmotRelayWarningKind`",
-      "changed C type `enum MarmotStatus`"
-    ],
+    "breaking": [],
     "functions": {
       "added": [
         {
-          "name": "marmot_account_selected_relays_only",
-          "signature": "MarmotStatus marmot_account_selected_relays_only(const struct MarmotClient *client, const char *account_ref, bool *out);",
+          "name": "marmot_catch_up_group",
+          "signature": "MarmotStatus marmot_catch_up_group(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, uint8_t has_max_wait_ms, uint32_t max_wait_ms, enum MarmotGroupCatchUpOutcome *out);",
           "source": "crates/marmot-c/abi.json"
         },
         {
-          "name": "marmot_account_setup_destination_list_free",
-          "signature": "void marmot_account_setup_destination_list_free(struct MarmotAccountSetupDestinationList *list);",
+          "name": "marmot_thread_reply_context",
+          "signature": "MarmotStatus marmot_thread_reply_context(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *parent_message_id, struct MarmotThreadReplyContext **out);",
           "source": "crates/marmot-c/abi.json"
         },
         {
-          "name": "marmot_account_setup_destinations",
-          "signature": "MarmotStatus marmot_account_setup_destinations(const struct MarmotClient *client, const char *account_ref, const char *const *declared_relays, uintptr_t declared_relays_len, const char *const *selected_relays, uintptr_t selected_relays_len, uint8_t selected_relays_only, struct MarmotAccountSetupDestinationList **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_apply_relay_repair",
-          "signature": "MarmotStatus marmot_apply_relay_repair(const struct MarmotClient *client, const char *account_ref, const struct MarmotRelayRepairProposal *proposal, struct MarmotRelayRepairApplyOutcome **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_catch_up_accounts_with_id",
-          "signature": "MarmotStatus marmot_catch_up_accounts_with_id(const struct MarmotClient *client, uint64_t *out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_check_network_policy",
-          "signature": "MarmotStatus marmot_check_network_policy(const struct MarmotNetworkPolicy *policy, enum MarmotNetworkCheckOutcome *out_outcome);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_clear_dismissed_relay_warnings",
-          "signature": "MarmotStatus marmot_clear_dismissed_relay_warnings(const struct MarmotClient *client, const char *account_ref, struct MarmotAccountRelayHealth **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_client_load_network_policy",
-          "signature": "MarmotStatus marmot_client_load_network_policy(const struct MarmotClient *client, struct MarmotNetworkStatus **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_client_set_network_policy",
-          "signature": "MarmotStatus marmot_client_set_network_policy(const struct MarmotClient *client, const struct MarmotNetworkPolicy *policy, enum MarmotNetworkPolicySave *out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_dismiss_relay_warning",
-          "signature": "MarmotStatus marmot_dismiss_relay_warning(const struct MarmotClient *client, const char *account_ref, uint32_t kind, const char *affected_relays_fingerprint, struct MarmotAccountRelayHealth **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_load_network_policy",
-          "signature": "MarmotStatus marmot_load_network_policy(const char *root_path, struct MarmotNetworkStatus **out_policy);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_network_status",
-          "signature": "MarmotStatus marmot_network_status(struct MarmotNetworkStatus **out_status);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_network_status_free",
-          "signature": "void marmot_network_status_free(struct MarmotNetworkStatus *ptr);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_nip46_replace",
-          "signature": "MarmotStatus marmot_nip46_replace(const struct MarmotClient *client, const struct MarmotNip46Session *current, const struct MarmotNip46Session *replacement);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_notification_subscription_event_free",
-          "signature": "void marmot_notification_subscription_event_free(struct MarmotNotificationSubscriptionEvent *ptr);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_notifications_subscription_next_event",
-          "signature": "MarmotStatus marmot_notifications_subscription_next_event(const struct MarmotNotificationsSubscription *sub, uint32_t timeout_ms, struct MarmotNotificationSubscriptionEvent **out_event);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_propose_relay_repair",
-          "signature": "MarmotStatus marmot_propose_relay_repair(const struct MarmotClient *client, const char *account_ref, uint32_t scope, struct MarmotRelayRepairProposal **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_relay_repair_apply_outcome_free",
-          "signature": "void marmot_relay_repair_apply_outcome_free(struct MarmotRelayRepairApplyOutcome *ptr);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_relay_repair_proposal_free",
-          "signature": "void marmot_relay_repair_proposal_free(struct MarmotRelayRepairProposal *ptr);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_report_device_link_mismatch",
-          "signature": "MarmotStatus marmot_report_device_link_mismatch(const struct MarmotClient *client, const char *account_ref, struct MarmotDeviceLinkSnapshot **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_report_device_link_prompt_mismatch",
-          "signature": "MarmotStatus marmot_report_device_link_prompt_mismatch(const struct MarmotClient *client, const char *account_ref, const char *prompt_id, struct MarmotDeviceLinkSnapshot **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_set_account_selected_relays_only",
-          "signature": "MarmotStatus marmot_set_account_selected_relays_only(const struct MarmotClient *client, const char *account_ref, uint8_t selected_relays_only);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_set_chat_notification_mode",
-          "signature": "MarmotStatus marmot_set_chat_notification_mode(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, uint32_t mode, struct MarmotChatNotificationSettings **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_set_network_policy",
-          "signature": "MarmotStatus marmot_set_network_policy(const char *root_path, const char *keychain_service, const struct MarmotNetworkPolicy *policy, enum MarmotNetworkPolicySave *out_saved);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_submit_tagged_poll",
-          "signature": "MarmotStatus marmot_submit_tagged_poll(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *question, const char *const *options, uintptr_t options_len, uint32_t poll_type, uint8_t has_ends_at, uint64_t ends_at, const struct MarmotStringArray *tags, uintptr_t tags_len, const char *client_token, struct MarmotLocalSendAcceptance **out);",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "name": "marmot_subscribe_notification_events",
-          "signature": "MarmotStatus marmot_subscribe_notification_events(const struct MarmotClient *client, struct MarmotNotificationsSubscription **out_sub);",
+          "name": "marmot_thread_reply_context_free",
+          "signature": "void marmot_thread_reply_context_free(struct MarmotThreadReplyContext *ptr);",
           "source": "crates/marmot-c/abi.json"
         }
       ],
-      "changed": [
-        {
-          "after": "MarmotStatus marmot_create_identity(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
-          "before": "MarmotStatus marmot_create_identity(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotAccountSummary **out);",
-          "name": "marmot_create_identity",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "after": "MarmotStatus marmot_create_identity_with_initial_profile(const struct MarmotClient *client, const struct MarmotUserProfileMetadata *profile, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotIdentityCreationResult **out);",
-          "before": "MarmotStatus marmot_create_identity_with_initial_profile(const struct MarmotClient *client, const struct MarmotUserProfileMetadata *profile, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotIdentityCreationResult **out);",
-          "name": "marmot_create_identity_with_initial_profile",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "after": "MarmotStatus marmot_create_identity_with_profile(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotIdentityCreationResult **out);",
-          "before": "MarmotStatus marmot_create_identity_with_profile(const struct MarmotClient *client, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotIdentityCreationResult **out);",
-          "name": "marmot_create_identity_with_profile",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "after": "MarmotStatus marmot_login(const struct MarmotClient *client, const char *identity, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
-          "before": "MarmotStatus marmot_login(const struct MarmotClient *client, const char *identity, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotAccountSummary **out);",
-          "name": "marmot_login",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "after": "MarmotStatus marmot_login_recovering_incomplete_setup(const struct MarmotClient *client, const char *nsec, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, uint8_t acknowledge_possible_key_package_orphan, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
-          "before": "MarmotStatus marmot_login_recovering_incomplete_setup(const struct MarmotClient *client, const char *nsec, const char *const *default_relays, uintptr_t default_relays_len, const char *const *bootstrap_relays, uintptr_t bootstrap_relays_len, uint8_t acknowledge_possible_key_package_orphan, const char *const *inbox_relays, uintptr_t inbox_relays_len, struct MarmotAccountSummary **out);",
-          "name": "marmot_login_recovering_incomplete_setup",
-          "source": "crates/marmot-c/abi.json"
-        },
-        {
-          "after": "MarmotStatus marmot_nip46_login(const struct MarmotClient *client, const struct MarmotNip46Session *session, const char *const *default_relays, uintptr_t default_len, const char *const *bootstrap_relays, uintptr_t bootstrap_len, const char *const *inbox_relays, uintptr_t inbox_len, uint8_t selected_relays_only, struct MarmotAccountSummary **out);",
-          "before": "MarmotStatus marmot_nip46_login(const struct MarmotClient *client, const struct MarmotNip46Session *session, const char *const *default_relays, uintptr_t default_len, const char *const *bootstrap_relays, uintptr_t bootstrap_len, const char *const *inbox_relays, uintptr_t inbox_len, struct MarmotAccountSummary **out);",
-          "name": "marmot_nip46_login",
-          "source": "crates/marmot-c/abi.json"
-        }
-      ],
+      "changed": [],
       "removed": []
     },
     "types": {
       "added": [
         {
-          "definition": "typedef struct MarmotAccountSetupDestination {{ char *endpoint; bool declared; bool selected; bool public_indexer; } MarmotAccountSetupDestination;",
-          "name": "MarmotAccountSetupDestination"
+          "definition": "typedef enum MarmotGroupCatchUpOutcome {{ MARMOT_GROUP_CATCH_UP_OUTCOME_NOT_BEHIND, MARMOT_GROUP_CATCH_UP_OUTCOME_CAUGHT_UP, MARMOT_GROUP_CATCH_UP_OUTCOME_STILL_BEHIND, MARMOT_GROUP_CATCH_UP_OUTCOME_TIMED_OUT, MARMOT_GROUP_CATCH_UP_OUTCOME_CANCELLED, } MarmotGroupCatchUpOutcome;",
+          "name": "MarmotGroupCatchUpOutcome"
         },
         {
-          "definition": "typedef struct MarmotAccountSetupDestinationList {{ struct MarmotAccountSetupDestination *items; uintptr_t len; } MarmotAccountSetupDestinationList;",
-          "name": "MarmotAccountSetupDestinationList"
-        },
-        {
-          "definition": "typedef enum MarmotChatNotificationMode {{ MARMOT_CHAT_NOTIFICATION_MODE_ALL, MARMOT_CHAT_NOTIFICATION_MODE_DIRECT_MENTIONS_ONLY, } MarmotChatNotificationMode;",
-          "name": "MarmotChatNotificationMode"
-        },
-        {
-          "definition": "typedef enum MarmotGroupEncryptionStatus {{ MARMOT_GROUP_ENCRYPTION_STATUS_UNAVAILABLE, MARMOT_GROUP_ENCRYPTION_STATUS_CLASSICAL, MARMOT_GROUP_ENCRYPTION_STATUS_POST_QUANTUM, } MarmotGroupEncryptionStatus;",
-          "name": "MarmotGroupEncryptionStatus"
-        },
-        {
-          "definition": "typedef enum MarmotNetworkCheckOutcome {{ MARMOT_NETWORK_CHECK_OUTCOME_OFF, MARMOT_NETWORK_CHECK_OUTCOME_INVALID_CANDIDATE, MARMOT_NETWORK_CHECK_OUTCOME_TOR, MARMOT_NETWORK_CHECK_OUTCOME_NOT_TOR, MARMOT_NETWORK_CHECK_OUTCOME_PROXY_UNREACHABLE, MARMOT_NETWORK_CHECK_OUTCOME_TIMEOUT, MARMOT_NETWORK_CHECK_OUTCOME_INVALID_RESPONSE, } MarmotNetworkCheckOutcome;",
-          "name": "MarmotNetworkCheckOutcome"
-        },
-        {
-          "definition": "typedef enum MarmotNetworkMode {{ MARMOT_NETWORK_MODE_OFF, MARMOT_NETWORK_MODE_REQUIRED, } MarmotNetworkMode;",
-          "name": "MarmotNetworkMode"
-        },
-        {
-          "definition": "typedef struct MarmotNetworkPolicy {{ uint32_t mode; char *proxy_endpoint; char *username; char *password; uint8_t tor_egress; } MarmotNetworkPolicy;",
-          "name": "MarmotNetworkPolicy"
-        },
-        {
-          "definition": "typedef enum MarmotNetworkPolicySave {{ MARMOT_NETWORK_POLICY_SAVE_INSTALLED, MARMOT_NETWORK_POLICY_SAVE_SAVED_FOR_RESTART, } MarmotNetworkPolicySave;",
-          "name": "MarmotNetworkPolicySave"
-        },
-        {
-          "definition": "typedef struct MarmotNetworkStatus {{ enum MarmotNetworkMode mode; char *proxy_endpoint; bool authenticated; bool tor_egress; } MarmotNetworkStatus;",
-          "name": "MarmotNetworkStatus"
-        },
-        {
-          "definition": "typedef struct MarmotNotificationSubscriptionEvent {{ MarmotNotificationSubscriptionEvent_Tag tag; union { MarmotNotificationSubscriptionEvent_Notification_Body NOTIFICATION; MarmotNotificationSubscriptionEvent_DrainedThrough_Body DRAINED_THROUGH; }; } MarmotNotificationSubscriptionEvent;",
-          "name": "MarmotNotificationSubscriptionEvent"
-        },
-        {
-          "definition": "typedef struct MarmotNotificationSubscriptionEvent_DrainedThrough_Body {{ uint64_t catch_up_id; } MarmotNotificationSubscriptionEvent_DrainedThrough_Body;",
-          "name": "MarmotNotificationSubscriptionEvent_DrainedThrough_Body"
-        },
-        {
-          "definition": "typedef struct MarmotNotificationSubscriptionEvent_Notification_Body {{ struct MarmotNotificationUpdate update; } MarmotNotificationSubscriptionEvent_Notification_Body;",
-          "name": "MarmotNotificationSubscriptionEvent_Notification_Body"
-        },
-        {
-          "definition": "typedef enum MarmotNotificationSubscriptionEvent_Tag {{ MARMOT_NOTIFICATION_SUBSCRIPTION_EVENT_NOTIFICATION, MARMOT_NOTIFICATION_SUBSCRIPTION_EVENT_DRAINED_THROUGH, } MarmotNotificationSubscriptionEvent_Tag;",
-          "name": "MarmotNotificationSubscriptionEvent_Tag"
-        },
-        {
-          "definition": "typedef struct MarmotRelayCapabilitiesSummary {{ enum MarmotRelayNip11Status nip11_status; bool has_effective_max_event_bytes; uint64_t effective_max_event_bytes; bool has_max_content_length; uint64_t max_content_length; bool has_min_pow_difficulty; uint8_t min_pow_difficulty; bool auth_required; bool payment_required; bool restricted_writes; bool supports_negentropy; char *name; char *software; char *version; } MarmotRelayCapabilitiesSummary;",
-          "name": "MarmotRelayCapabilitiesSummary"
-        },
-        {
-          "definition": "typedef enum MarmotRelayNip11Status {{ MARMOT_RELAY_NIP11_STATUS_UNKNOWN, MARMOT_RELAY_NIP11_STATUS_AVAILABLE, MARMOT_RELAY_NIP11_STATUS_UNAVAILABLE, MARMOT_RELAY_NIP11_STATUS_MALFORMED, } MarmotRelayNip11Status;",
-          "name": "MarmotRelayNip11Status"
-        },
-        {
-          "definition": "typedef struct MarmotRelayRepairApplyOutcome {{ bool inbox_published; bool nip65_published; char *inbox_event_id; char *nip65_event_id; char *inbox_error; char *nip65_error; struct MarmotAccountRelayHealth health; } MarmotRelayRepairApplyOutcome;",
-          "name": "MarmotRelayRepairApplyOutcome"
-        },
-        {
-          "definition": "typedef struct MarmotRelayRepairEntry {{ char *url; uint32_t *roles; uintptr_t roles_len; uint8_t has_reason; uint32_t reason; } MarmotRelayRepairEntry;",
-          "name": "MarmotRelayRepairEntry"
-        },
-        {
-          "definition": "typedef enum MarmotRelayRepairMode {{ MARMOT_RELAY_REPAIR_MODE_APPLICABLE, MARMOT_RELAY_REPAIR_MODE_NO_CHANGES, MARMOT_RELAY_REPAIR_MODE_MANUAL_REVIEW, } MarmotRelayRepairMode;",
-          "name": "MarmotRelayRepairMode"
-        },
-        {
-          "definition": "typedef struct MarmotRelayRepairProposal {{ uint32_t scope; uint32_t mode; char *proposal_id; char *base_inbox_event_id; char *base_nip65_event_id; uint8_t has_base_inbox_created_at; uint64_t base_inbox_created_at; uint8_t has_base_nip65_created_at; uint64_t base_nip65_created_at; struct MarmotRelayRepairTagChange *inbox_changes; uintptr_t inbox_changes_len; struct MarmotRelayRepairTagChange *nip65_changes; uintptr_t nip65_changes_len; struct MarmotRelayRepairEntry *adding; uintptr_t adding_len; struct MarmotRelayRepairEntry *removing; uintptr_t removing_len; struct MarmotRelayRepairEntry *retaining; uintptr_t retaining_len; } MarmotRelayRepairProposal;",
-          "name": "MarmotRelayRepairProposal"
-        },
-        {
-          "definition": "typedef enum MarmotRelayRepairReason {{ MARMOT_RELAY_REPAIR_REASON_RETIRED, MARMOT_RELAY_REPAIR_REASON_INVALID, MARMOT_RELAY_REPAIR_REASON_UNSAFE, MARMOT_RELAY_REPAIR_REASON_FAILING, MARMOT_RELAY_REPAIR_REASON_PERSISTENTLY_UNREACHABLE, MARMOT_RELAY_REPAIR_REASON_EVENT_LIMIT_TOO_SMALL, MARMOT_RELAY_REPAIR_REASON_RESTRICTS_SENDERS, MARMOT_RELAY_REPAIR_REASON_REQUIRES_HIGH_POW, MARMOT_RELAY_REPAIR_REASON_EXCESS_COUNT, MARMOT_RELAY_REPAIR_REASON_RESTORES_MINIMUM_REDUNDANCY, } MarmotRelayRepairReason;",
-          "name": "MarmotRelayRepairReason"
-        },
-        {
-          "definition": "typedef enum MarmotRelayRepairScope {{ MARMOT_RELAY_REPAIR_SCOPE_ALL, MARMOT_RELAY_REPAIR_SCOPE_INBOX_ONLY, MARMOT_RELAY_REPAIR_SCOPE_NIP65_ONLY, } MarmotRelayRepairScope;",
-          "name": "MarmotRelayRepairScope"
-        },
-        {
-          "definition": "typedef struct MarmotRelayRepairTagChange {{ uint32_t disposition; char *url; char **raw_fields; uintptr_t raw_fields_len; uint32_t *roles; uintptr_t roles_len; uint8_t has_reason; uint32_t reason; } MarmotRelayRepairTagChange;",
-          "name": "MarmotRelayRepairTagChange"
-        },
-        {
-          "definition": "typedef enum MarmotRelayRepairTagDisposition {{ MARMOT_RELAY_REPAIR_TAG_DISPOSITION_RETAINED, MARMOT_RELAY_REPAIR_TAG_DISPOSITION_REMOVED, MARMOT_RELAY_REPAIR_TAG_DISPOSITION_ADDED, } MarmotRelayRepairTagDisposition;",
-          "name": "MarmotRelayRepairTagDisposition"
+          "definition": "typedef struct MarmotThreadReplyContext {{ char *root_message_id_hex; char *root_author; char *parent_author; uint64_t root_kind; uint64_t parent_kind; } MarmotThreadReplyContext;",
+          "name": "MarmotThreadReplyContext"
         }
       ],
-      "changed": [
-        {
-          "after": "typedef struct MarmotAccountRelayHealth {{ enum MarmotRelayListPresence inbox_list; struct MarmotRelayHealthRow *rows; uintptr_t rows_len; struct MarmotAccountRelayWarning *warnings; uintptr_t warnings_len; bool has_highest_severity; enum MarmotRelayWarningSeverity highest_severity; bool falls_back_to_defaults; bool has_active_highest_severity; enum MarmotRelayWarningSeverity active_highest_severity; } MarmotAccountRelayHealth;",
-          "before": "typedef struct MarmotAccountRelayHealth {{ enum MarmotRelayListPresence inbox_list; struct MarmotRelayHealthRow *rows; uintptr_t rows_len; struct MarmotAccountRelayWarning *warnings; uintptr_t warnings_len; bool has_highest_severity; enum MarmotRelayWarningSeverity highest_severity; bool falls_back_to_defaults; } MarmotAccountRelayHealth;",
-          "name": "MarmotAccountRelayHealth"
-        },
-        {
-          "after": "typedef struct MarmotAccountRelayWarning {{ enum MarmotRelayWarningKind kind; enum MarmotRelayWarningSeverity severity; char **relays; uintptr_t relays_len; enum MarmotRelayRepairAction *actions; uintptr_t actions_len; bool has_observed_value; uint64_t observed_value; bool has_recommended_value; uint64_t recommended_value; bool dismissed; char *affected_relays_fingerprint; bool has_dismissed_until_unix; uint64_t dismissed_until_unix; } MarmotAccountRelayWarning;",
-          "before": "typedef struct MarmotAccountRelayWarning {{ enum MarmotRelayWarningKind kind; enum MarmotRelayWarningSeverity severity; char **relays; uintptr_t relays_len; enum MarmotRelayRepairAction *actions; uintptr_t actions_len; } MarmotAccountRelayWarning;",
-          "name": "MarmotAccountRelayWarning"
-        },
-        {
-          "after": "typedef struct MarmotAppGroupMlsState {{ char *group_id_hex; enum MarmotAppProtocolProfile protocol_profile; enum MarmotGroupLifecycleState lifecycle_state; uint64_t epoch; uint32_t member_count; bool unrecoverable; uint16_t *required_app_components; uintptr_t required_app_components_len; bool disbanding_enabled; bool disbanding; char **disbanding_blockers; uintptr_t disbanding_blockers_len; struct MarmotDisbandRequest *disband_request; bool convergence_parked; bool has_disbanding_blockers; bool own_account_blocks_disbanding; enum MarmotGroupEncryptionStatus encryption_status; } MarmotAppGroupMlsState;",
-          "before": "typedef struct MarmotAppGroupMlsState {{ char *group_id_hex; enum MarmotAppProtocolProfile protocol_profile; enum MarmotGroupLifecycleState lifecycle_state; uint64_t epoch; uint32_t member_count; bool unrecoverable; uint16_t *required_app_components; uintptr_t required_app_components_len; bool disbanding_enabled; bool disbanding; char **disbanding_blockers; uintptr_t disbanding_blockers_len; struct MarmotDisbandRequest *disband_request; bool convergence_parked; bool has_disbanding_blockers; bool own_account_blocks_disbanding; } MarmotAppGroupMlsState;",
-          "name": "MarmotAppGroupMlsState"
-        },
-        {
-          "after": "typedef struct MarmotChatNotificationSettings {{ char *account_ref; char *account_id_hex; char *group_id_hex; bool muted; bool has_muted_until_ms; int64_t muted_until_ms; int64_t updated_at_ms; enum MarmotChatNotificationMode mode; } MarmotChatNotificationSettings;",
-          "before": "typedef struct MarmotChatNotificationSettings {{ char *account_ref; char *account_id_hex; char *group_id_hex; bool muted; bool has_muted_until_ms; int64_t muted_until_ms; int64_t updated_at_ms; } MarmotChatNotificationSettings;",
-          "name": "MarmotChatNotificationSettings"
-        },
-        {
-          "after": "typedef enum MarmotNip46Error {{ MARMOT_NIP46_ERROR_INVALID, MARMOT_NIP46_ERROR_PROXY_CONFIG, MARMOT_NIP46_ERROR_UNAVAILABLE, MARMOT_NIP46_ERROR_RELAY_PUBLISH, MARMOT_NIP46_ERROR_REJECTED, MARMOT_NIP46_ERROR_MISMATCH, MARMOT_NIP46_ERROR_TIMEOUT, MARMOT_NIP46_ERROR_CANCELLED, MARMOT_NIP46_ERROR_LOGGED_OUT, MARMOT_NIP46_ERROR_UNSUPPORTED, MARMOT_NIP46_ERROR_PERMISSION_APPROVAL_REQUIRED, MARMOT_NIP46_ERROR_STORAGE, MARMOT_NIP46_ERROR_BUSY, MARMOT_NIP46_ERROR_DISCONNECTED, MARMOT_NIP46_ERROR_REQUEST_NOT_FOUND, MARMOT_NIP46_ERROR_ACCOUNT_BOUND, MARMOT_NIP46_ERROR_CLIENT_KEY_IN_USE, } MarmotNip46Error;",
-          "before": "typedef enum MarmotNip46Error {{ MARMOT_NIP46_ERROR_INVALID, MARMOT_NIP46_ERROR_PROXY_CONFIG, MARMOT_NIP46_ERROR_UNAVAILABLE, MARMOT_NIP46_ERROR_RELAY_PUBLISH, MARMOT_NIP46_ERROR_REJECTED, MARMOT_NIP46_ERROR_MISMATCH, MARMOT_NIP46_ERROR_TIMEOUT, MARMOT_NIP46_ERROR_CANCELLED, MARMOT_NIP46_ERROR_LOGGED_OUT, MARMOT_NIP46_ERROR_UNSUPPORTED, MARMOT_NIP46_ERROR_PERMISSION_APPROVAL_REQUIRED, MARMOT_NIP46_ERROR_STORAGE, MARMOT_NIP46_ERROR_BUSY, MARMOT_NIP46_ERROR_DISCONNECTED, MARMOT_NIP46_ERROR_REQUEST_NOT_FOUND, } MarmotNip46Error;",
-          "name": "MarmotNip46Error"
-        },
-        {
-          "after": "typedef struct MarmotRelayHealthRow {{ char *url; enum MarmotRelayRole *roles; uintptr_t roles_len; enum MarmotRelayHealthState state; bool has_fault; enum MarmotRelayHealthFault fault; enum MarmotRelayStatus liveness; bool has_checked_at_unix; uint64_t checked_at_unix; bool checking; bool has_last_healthy_unix; uint64_t last_healthy_unix; bool has_unhealthy_since_unix; uint64_t unhealthy_since_unix; uint32_t consecutive_failures; struct MarmotRelayCapabilitiesSummary capabilities; } MarmotRelayHealthRow;",
-          "before": "typedef struct MarmotRelayHealthRow {{ char *url; enum MarmotRelayRole *roles; uintptr_t roles_len; enum MarmotRelayHealthState state; bool has_fault; enum MarmotRelayHealthFault fault; enum MarmotRelayStatus liveness; bool has_checked_at_unix; uint64_t checked_at_unix; bool checking; } MarmotRelayHealthRow;",
-          "name": "MarmotRelayHealthRow"
-        },
-        {
-          "after": "typedef enum MarmotRelayRepairAction {{ MARMOT_RELAY_REPAIR_ACTION_ADD_INBOX_RELAY, MARMOT_RELAY_REPAIR_ACTION_REMOVE_INBOX_RELAY, MARMOT_RELAY_REPAIR_ACTION_REMOVE_NIP65_RELAY, MARMOT_RELAY_REPAIR_ACTION_TRIM_INBOX_RELAYS, MARMOT_RELAY_REPAIR_ACTION_TRIM_RELAYS, } MarmotRelayRepairAction;",
-          "before": "typedef enum MarmotRelayRepairAction {{ MARMOT_RELAY_REPAIR_ACTION_ADD_INBOX_RELAY, MARMOT_RELAY_REPAIR_ACTION_REMOVE_INBOX_RELAY, } MarmotRelayRepairAction;",
-          "name": "MarmotRelayRepairAction"
-        },
-        {
-          "after": "typedef enum MarmotRelayWarningKind {{ MARMOT_RELAY_WARNING_KIND_INBOX_LIST_EMPTY, MARMOT_RELAY_WARNING_KIND_NO_ALLOWED_INBOX_RELAY, MARMOT_RELAY_WARNING_KIND_INBOX_RELAYS_NOT_ALLOWED, MARMOT_RELAY_WARNING_KIND_SINGLE_INBOX_RELAY, MARMOT_RELAY_WARNING_KIND_INBOX_RELAY_FAILING, MARMOT_RELAY_WARNING_KIND_TOO_MANY_INBOX_RELAYS, MARMOT_RELAY_WARNING_KIND_TOO_MANY_RELAYS, MARMOT_RELAY_WARNING_KIND_INBOX_RELAY_UNREACHABLE, MARMOT_RELAY_WARNING_KIND_ALL_INBOX_RELAYS_UNREACHABLE, MARMOT_RELAY_WARNING_KIND_NIP65_RELAY_UNREACHABLE, MARMOT_RELAY_WARNING_KIND_NIP65_RELAYS_NOT_ALLOWED, MARMOT_RELAY_WARNING_KIND_RELAY_EVENT_LIMIT_TOO_SMALL, MARMOT_RELAY_WARNING_KIND_INBOX_RELAY_RESTRICTS_SENDERS, MARMOT_RELAY_WARNING_KIND_RELAY_REQUIRES_HIGH_POW, } MarmotRelayWarningKind;",
-          "before": "typedef enum MarmotRelayWarningKind {{ MARMOT_RELAY_WARNING_KIND_INBOX_LIST_EMPTY, MARMOT_RELAY_WARNING_KIND_NO_ALLOWED_INBOX_RELAY, MARMOT_RELAY_WARNING_KIND_INBOX_RELAYS_NOT_ALLOWED, MARMOT_RELAY_WARNING_KIND_SINGLE_INBOX_RELAY, MARMOT_RELAY_WARNING_KIND_INBOX_RELAY_FAILING, } MarmotRelayWarningKind;",
-          "name": "MarmotRelayWarningKind"
-        },
-        {
-          "after": "enum MarmotStatus #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L : int32_t #endif {{ MARMOT_STATUS_OK = 0, MARMOT_STATUS_NULL_POINTER = 1, MARMOT_STATUS_INVALID_UTF8 = 2, MARMOT_STATUS_PANIC_CAUGHT = 3, MARMOT_STATUS_TIMEOUT = 4, MARMOT_STATUS_CLOSED = 5, MARMOT_STATUS_INVALID_ARGUMENT = 6, MARMOT_STATUS_DUPLICATE_IDENTITY = 10, MARMOT_STATUS_UNKNOWN_ACCOUNT = 11, MARMOT_STATUS_UNKNOWN_GROUP = 12, MARMOT_STATUS_INVALID_HEX = 13, MARMOT_STATUS_INVALID_IDENTITY = 14, MARMOT_STATUS_MISSING_KEY_PACKAGE = 15, MARMOT_STATUS_PUBLISH = 16, MARMOT_STATUS_TRANSPORT_CLOSED = 17, MARMOT_STATUS_RUNTIME_STOPPING = 18, MARMOT_STATUS_NOT_GROUP_ADMIN = 19, MARMOT_STATUS_ADMIN_CANNOT_SELF_REMOVE = 20, MARMOT_STATUS_WOULD_REMOVE_LAST_ADMIN = 21, MARMOT_STATUS_MEMBER_NOT_IN_GROUP = 22, MARMOT_STATUS_ALREADY_ADMIN = 23, MARMOT_STATUS_NOT_ADMIN = 24, MARMOT_STATUS_STORAGE_BUSY = 25, MARMOT_STATUS_SECRET_NOT_FOUND = 26, MARMOT_STATUS_KEYSTORE_UNAVAILABLE = 27, MARMOT_STATUS_EMPTY_PASSPHRASE = 28, MARMOT_STATUS_ENCRYPTION_FAILED = 29, MARMOT_STATUS_IO = 30, MARMOT_STATUS_RUNTIME = 31, MARMOT_STATUS_EXTERNAL_SIGNER_UNAVAILABLE = 32, MARMOT_STATUS_EXTERNAL_SIGNER_MISMATCH = 33, MARMOT_STATUS_EXTERNAL_SIGNER_REJECTED = 34, MARMOT_STATUS_INVALID_GROUP_MEMBERSHIP_PAGE = 35, MARMOT_STATUS_GROUP_HYDRATION_PENDING = 36, MARMOT_STATUS_INVALID_CHAT_PIN = 37, MARMOT_STATUS_INVALID_MESSAGE_DRAFT = 38, MARMOT_STATUS_INVALID_MEDIA_REFERENCE = 39, MARMOT_STATUS_INVALID_KEY_PACKAGE_EVENT = 40, MARMOT_STATUS_FOLLOW_LIST_UNAVAILABLE = 41, MARMOT_STATUS_RUNTIME_BUSY = 42, MARMOT_STATUS_ACCOUNT_SESSION_BUSY = 43, MARMOT_STATUS_ACCOUNT_SETUP_RECOVERY_REQUIRED = 44, MARMOT_STATUS_ACCOUNT_SETUP_RETRY_REQUIRED = 45, MARMOT_STATUS_ACCOUNT_SETUP_RESET_NOT_APPLICABLE = 46, MARMOT_STATUS_ACCOUNT_SETUP_KEY_PACKAGE_RECOVERY_AVAILABLE = 47, MARMOT_STATUS_ACCOUNT_CATCH_UP = 48, MARMOT_STATUS_LEAVE_ALREADY_REQUESTED = 49, MARMOT_STATUS_DISBANDING_UNSUPPORTED_MEMBERS = 50, MARMOT_STATUS_DISBANDING_NOT_ENABLED = 51, MARMOT_STATUS_GROUP_DISBANDING = 52, MARMOT_STATUS_STORAGE_CLOSED = 53, MARMOT_STATUS_GROUP_SEND_QUEUE_FULL = 54, MARMOT_STATUS_CREATED_GROUP_PROJECTION_UNAVAILABLE = 55, MARMOT_STATUS_INVALID_CACHED_IDENTITY_PAGE = 56, MARMOT_STATUS_DIRECT_CONVERSATION_INDEX_NOT_READY = 57, MARMOT_STATUS_GROUP_UNRECOVERABLE_REPAIR_REQUIRED = 58, MARMOT_STATUS_ACCOUNT_WORKER_BUSY = 59, MARMOT_STATUS_ACCOUNT_WORKER_RESPONSE_TIMED_OUT = 60, MARMOT_STATUS_GROUP_INVITE_NOT_PENDING = 61, MARMOT_STATUS_MISSING_MEMBER_INBOX_ROUTE = 62, MARMOT_STATUS_GROUP_REMOVED = 63, MARMOT_STATUS_ONBOARDING_ACTION_UNAVAILABLE = 64, MARMOT_STATUS_ONBOARDING_REQUIRED = 65, MARMOT_STATUS_CONSENT_REQUIRED = 66, MARMOT_STATUS_INVALID_PRODUCT_ANALYTICS_CONFIGURATION = 67, MARMOT_STATUS_INVALID_PRODUCT_OBSERVATION = 68, MARMOT_STATUS_CHAT_PRESENTATION_NOT_READY = 69, MARMOT_STATUS_MEDIA_ATTACHMENT_REJECTED = 70, MARMOT_STATUS_MEDIA_UNFETCHABLE = 71, MARMOT_STATUS_MEDIA_DOWNLOAD_FAILED = 72, MARMOT_STATUS_CHAT_WINDOW_INVALID_LIMIT = 73, MARMOT_STATUS_CHAT_WINDOW_STALE = 74, MARMOT_STATUS_CHAT_WINDOW_ANCHOR_OUTSIDE = 75, MARMOT_STATUS_CHAT_WINDOW_CLOSED = 76, MARMOT_STATUS_CHAT_WINDOW_QUERY = 77, MARMOT_STATUS_USER_BLOCKED = 78, MARMOT_STATUS_BLOCK_LIST_UNAVAILABLE = 79, MARMOT_STATUS_BLOCK_PUBLICATION_UNCERTAIN = 80, MARMOT_STATUS_CONVERSATION_WINDOW_INVALID_LIMIT = 81, MARMOT_STATUS_CONVERSATION_WINDOW_STALE = 82, MARMOT_STATUS_CONVERSATION_WINDOW_WRONG_GENERATION = 83, MARMOT_STATUS_CONVERSATION_WINDOW_ANCHOR_OUTSIDE = 84, MARMOT_STATUS_CONVERSATION_WINDOW_CLOSED = 85, MARMOT_STATUS_CONVERSATION_WINDOW_NOT_READY = 86, MARMOT_STATUS_CONVERSATION_WINDOW_TIMED_OUT = 87, MARMOT_STATUS_CONVERSATION_WINDOW_INVALID_TARGET = 88, MARMOT_STATUS_CONVERSATION_WINDOW_QUERY = 89, MARMOT_STATUS_CONVERSATION_WINDOW_PRESENTATION = 90, MARMOT_STATUS_MESSAGE_DRAFT_REVISION_CONFLICT = 91, MARMOT_STATUS_CONVERSATION_WINDOW_MESSAGE_NOT_RETAINED = 92, MARMOT_STATUS_ATTACHMENT_MODE_REQUIRED = 93, MARMOT_STATUS_ATTACHMENT_ACCOUNT_SIGNED_OUT = 94, MARMOT_STATUS_INVALID_APP_COMPONENT = 95, MARMOT_STATUS_MODERATION_REPORTING_NOT_CONFIGURED = 96, MARMOT_STATUS_INVALID_MODERATION_REPORT_CONFIG = 97, MARMOT_STATUS_INVALID_REPORTED_PUBLIC_KEY = 98, MARMOT_STATUS_CANNOT_REPORT_SELF = 99, MARMOT_STATUS_MODERATION_REPORT_RATE_LIMITED = 100, MARMOT_STATUS_GROUP_CATCHING_UP = 101, MARMOT_STATUS_GROUP_COMMIT_UNDELIVERED = 102, MARMOT_STATUS_INVALID_PUBLIC_EVENT_REFERENCES = 103, MARMOT_STATUS_DIRECTORY_LOOKUP_INCOMPLETE = 104, MARMOT_STATUS_INVALID_EDIT_TARGET = 105, MARMOT_STATUS_STORAGE_FULL = 106, MARMOT_STATUS_FOLLOW_LIST_TOO_LARGE = 107, MARMOT_STATUS_MEDIA_REFERENCE_STALE_EPOCH = 108, MARMOT_STATUS_MEDIA_REFERENCE_EPOCH_UNSETTLED = 109, MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED = 110, MARMOT_STATUS_INVALID_STICKER = 111, MARMOT_STATUS_STICKER_NOT_FOUND = 112, MARMOT_STATUS_STICKER_NETWORK = 113, MARMOT_STATUS_STICKER_IMPORT = 114, MARMOT_STATUS_STICKER_IMPORT_UNSUPPORTED = 115, MARMOT_STATUS_ACCOUNT_UNLINKED = 116, MARMOT_STATUS_GROUP_RECOVERY_UNSETTLED = 117, MARMOT_STATUS_GROUP_RECOVERY_SOURCE_MISMATCH = 118, MARMOT_STATUS_EVENT_TOO_LARGE = 119, MARMOT_STATUS_INVALID_CHAT_LIST_QUERY = 120, MARMOT_STATUS_INVALID_EMOJI_SET = 121, MARMOT_STATUS_EMOJI_SET_NOT_FOUND = 122, MARMOT_STATUS_EMOJI_SET_NETWORK = 123, MARMOT_STATUS_EMOJI_IMAGE_TOO_LARGE = 124, MARMOT_STATUS_EMOJI_IMAGE_UNSUPPORTED = 125, MARMOT_STATUS_EMOJI_SET_LIMIT = 126, MARMOT_STATUS_EMOJI_SET_CHANGED = 127, MARMOT_STATUS_EMOJI_SET_INSTALL_CANCELLED = 128, MARMOT_STATUS_LEAVE_NOT_BLOCKED = 129, MARMOT_STATUS_CREATED_GROUP_MEMBER_REPORT_UNAVAILABLE = 130, MARMOT_STATUS_GROUP_COMMIT_PENDING = 131, MARMOT_STATUS_REACTION_NOT_FOUND = 132, MARMOT_STATUS_NO_USABLE_RELAY = 133, MARMOT_STATUS_INCOMPATIBLE_KEY_PACKAGE = 134, MARMOT_STATUS_RELAY_CHECK_RUNNING = 135, MARMOT_STATUS_RATCHET_TREE_BLOB_UPLOAD_FAILED = 136, MARMOT_STATUS_EXTERNAL_SIGNER_UNANSWERED = 137, MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED = 138, MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT = 139, MARMOT_STATUS_REFERENCE_UNREPRESENTABLE = 140, MARMOT_STATUS_RELAY_WARNING_NOT_DISMISSIBLE = 141, MARMOT_STATUS_STALE_RELAY_REPAIR_PROPOSAL = 142, MARMOT_STATUS_NIP46_ACCOUNT_BOUND = 143, MARMOT_STATUS_NIP46_CLIENT_KEY_IN_USE = 144, MARMOT_STATUS_REFUSED = 145, MARMOT_STATUS_NETWORK_POLICY_UNAVAILABLE = 146, MARMOT_STATUS_INVALID_NETWORK_POLICY = 147, } ;",
-          "before": "enum MarmotStatus #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L : int32_t #endif {{ MARMOT_STATUS_OK = 0, MARMOT_STATUS_NULL_POINTER = 1, MARMOT_STATUS_INVALID_UTF8 = 2, MARMOT_STATUS_PANIC_CAUGHT = 3, MARMOT_STATUS_TIMEOUT = 4, MARMOT_STATUS_CLOSED = 5, MARMOT_STATUS_INVALID_ARGUMENT = 6, MARMOT_STATUS_DUPLICATE_IDENTITY = 10, MARMOT_STATUS_UNKNOWN_ACCOUNT = 11, MARMOT_STATUS_UNKNOWN_GROUP = 12, MARMOT_STATUS_INVALID_HEX = 13, MARMOT_STATUS_INVALID_IDENTITY = 14, MARMOT_STATUS_MISSING_KEY_PACKAGE = 15, MARMOT_STATUS_PUBLISH = 16, MARMOT_STATUS_TRANSPORT_CLOSED = 17, MARMOT_STATUS_RUNTIME_STOPPING = 18, MARMOT_STATUS_NOT_GROUP_ADMIN = 19, MARMOT_STATUS_ADMIN_CANNOT_SELF_REMOVE = 20, MARMOT_STATUS_WOULD_REMOVE_LAST_ADMIN = 21, MARMOT_STATUS_MEMBER_NOT_IN_GROUP = 22, MARMOT_STATUS_ALREADY_ADMIN = 23, MARMOT_STATUS_NOT_ADMIN = 24, MARMOT_STATUS_STORAGE_BUSY = 25, MARMOT_STATUS_SECRET_NOT_FOUND = 26, MARMOT_STATUS_KEYSTORE_UNAVAILABLE = 27, MARMOT_STATUS_EMPTY_PASSPHRASE = 28, MARMOT_STATUS_ENCRYPTION_FAILED = 29, MARMOT_STATUS_IO = 30, MARMOT_STATUS_RUNTIME = 31, MARMOT_STATUS_EXTERNAL_SIGNER_UNAVAILABLE = 32, MARMOT_STATUS_EXTERNAL_SIGNER_MISMATCH = 33, MARMOT_STATUS_EXTERNAL_SIGNER_REJECTED = 34, MARMOT_STATUS_INVALID_GROUP_MEMBERSHIP_PAGE = 35, MARMOT_STATUS_GROUP_HYDRATION_PENDING = 36, MARMOT_STATUS_INVALID_CHAT_PIN = 37, MARMOT_STATUS_INVALID_MESSAGE_DRAFT = 38, MARMOT_STATUS_INVALID_MEDIA_REFERENCE = 39, MARMOT_STATUS_INVALID_KEY_PACKAGE_EVENT = 40, MARMOT_STATUS_FOLLOW_LIST_UNAVAILABLE = 41, MARMOT_STATUS_RUNTIME_BUSY = 42, MARMOT_STATUS_ACCOUNT_SESSION_BUSY = 43, MARMOT_STATUS_ACCOUNT_SETUP_RECOVERY_REQUIRED = 44, MARMOT_STATUS_ACCOUNT_SETUP_RETRY_REQUIRED = 45, MARMOT_STATUS_ACCOUNT_SETUP_RESET_NOT_APPLICABLE = 46, MARMOT_STATUS_ACCOUNT_SETUP_KEY_PACKAGE_RECOVERY_AVAILABLE = 47, MARMOT_STATUS_ACCOUNT_CATCH_UP = 48, MARMOT_STATUS_LEAVE_ALREADY_REQUESTED = 49, MARMOT_STATUS_DISBANDING_UNSUPPORTED_MEMBERS = 50, MARMOT_STATUS_DISBANDING_NOT_ENABLED = 51, MARMOT_STATUS_GROUP_DISBANDING = 52, MARMOT_STATUS_STORAGE_CLOSED = 53, MARMOT_STATUS_GROUP_SEND_QUEUE_FULL = 54, MARMOT_STATUS_CREATED_GROUP_PROJECTION_UNAVAILABLE = 55, MARMOT_STATUS_INVALID_CACHED_IDENTITY_PAGE = 56, MARMOT_STATUS_DIRECT_CONVERSATION_INDEX_NOT_READY = 57, MARMOT_STATUS_GROUP_UNRECOVERABLE_REPAIR_REQUIRED = 58, MARMOT_STATUS_ACCOUNT_WORKER_BUSY = 59, MARMOT_STATUS_ACCOUNT_WORKER_RESPONSE_TIMED_OUT = 60, MARMOT_STATUS_GROUP_INVITE_NOT_PENDING = 61, MARMOT_STATUS_MISSING_MEMBER_INBOX_ROUTE = 62, MARMOT_STATUS_GROUP_REMOVED = 63, MARMOT_STATUS_ONBOARDING_ACTION_UNAVAILABLE = 64, MARMOT_STATUS_ONBOARDING_REQUIRED = 65, MARMOT_STATUS_CONSENT_REQUIRED = 66, MARMOT_STATUS_INVALID_PRODUCT_ANALYTICS_CONFIGURATION = 67, MARMOT_STATUS_INVALID_PRODUCT_OBSERVATION = 68, MARMOT_STATUS_CHAT_PRESENTATION_NOT_READY = 69, MARMOT_STATUS_MEDIA_ATTACHMENT_REJECTED = 70, MARMOT_STATUS_MEDIA_UNFETCHABLE = 71, MARMOT_STATUS_MEDIA_DOWNLOAD_FAILED = 72, MARMOT_STATUS_CHAT_WINDOW_INVALID_LIMIT = 73, MARMOT_STATUS_CHAT_WINDOW_STALE = 74, MARMOT_STATUS_CHAT_WINDOW_ANCHOR_OUTSIDE = 75, MARMOT_STATUS_CHAT_WINDOW_CLOSED = 76, MARMOT_STATUS_CHAT_WINDOW_QUERY = 77, MARMOT_STATUS_USER_BLOCKED = 78, MARMOT_STATUS_BLOCK_LIST_UNAVAILABLE = 79, MARMOT_STATUS_BLOCK_PUBLICATION_UNCERTAIN = 80, MARMOT_STATUS_CONVERSATION_WINDOW_INVALID_LIMIT = 81, MARMOT_STATUS_CONVERSATION_WINDOW_STALE = 82, MARMOT_STATUS_CONVERSATION_WINDOW_WRONG_GENERATION = 83, MARMOT_STATUS_CONVERSATION_WINDOW_ANCHOR_OUTSIDE = 84, MARMOT_STATUS_CONVERSATION_WINDOW_CLOSED = 85, MARMOT_STATUS_CONVERSATION_WINDOW_NOT_READY = 86, MARMOT_STATUS_CONVERSATION_WINDOW_TIMED_OUT = 87, MARMOT_STATUS_CONVERSATION_WINDOW_INVALID_TARGET = 88, MARMOT_STATUS_CONVERSATION_WINDOW_QUERY = 89, MARMOT_STATUS_CONVERSATION_WINDOW_PRESENTATION = 90, MARMOT_STATUS_MESSAGE_DRAFT_REVISION_CONFLICT = 91, MARMOT_STATUS_CONVERSATION_WINDOW_MESSAGE_NOT_RETAINED = 92, MARMOT_STATUS_ATTACHMENT_MODE_REQUIRED = 93, MARMOT_STATUS_ATTACHMENT_ACCOUNT_SIGNED_OUT = 94, MARMOT_STATUS_INVALID_APP_COMPONENT = 95, MARMOT_STATUS_MODERATION_REPORTING_NOT_CONFIGURED = 96, MARMOT_STATUS_INVALID_MODERATION_REPORT_CONFIG = 97, MARMOT_STATUS_INVALID_REPORTED_PUBLIC_KEY = 98, MARMOT_STATUS_CANNOT_REPORT_SELF = 99, MARMOT_STATUS_MODERATION_REPORT_RATE_LIMITED = 100, MARMOT_STATUS_GROUP_CATCHING_UP = 101, MARMOT_STATUS_GROUP_COMMIT_UNDELIVERED = 102, MARMOT_STATUS_INVALID_PUBLIC_EVENT_REFERENCES = 103, MARMOT_STATUS_DIRECTORY_LOOKUP_INCOMPLETE = 104, MARMOT_STATUS_INVALID_EDIT_TARGET = 105, MARMOT_STATUS_STORAGE_FULL = 106, MARMOT_STATUS_FOLLOW_LIST_TOO_LARGE = 107, MARMOT_STATUS_MEDIA_REFERENCE_STALE_EPOCH = 108, MARMOT_STATUS_MEDIA_REFERENCE_EPOCH_UNSETTLED = 109, MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED = 110, MARMOT_STATUS_INVALID_STICKER = 111, MARMOT_STATUS_STICKER_NOT_FOUND = 112, MARMOT_STATUS_STICKER_NETWORK = 113, MARMOT_STATUS_STICKER_IMPORT = 114, MARMOT_STATUS_STICKER_IMPORT_UNSUPPORTED = 115, MARMOT_STATUS_ACCOUNT_UNLINKED = 116, MARMOT_STATUS_GROUP_RECOVERY_UNSETTLED = 117, MARMOT_STATUS_GROUP_RECOVERY_SOURCE_MISMATCH = 118, MARMOT_STATUS_EVENT_TOO_LARGE = 119, MARMOT_STATUS_INVALID_CHAT_LIST_QUERY = 120, MARMOT_STATUS_INVALID_EMOJI_SET = 121, MARMOT_STATUS_EMOJI_SET_NOT_FOUND = 122, MARMOT_STATUS_EMOJI_SET_NETWORK = 123, MARMOT_STATUS_EMOJI_IMAGE_TOO_LARGE = 124, MARMOT_STATUS_EMOJI_IMAGE_UNSUPPORTED = 125, MARMOT_STATUS_EMOJI_SET_LIMIT = 126, MARMOT_STATUS_EMOJI_SET_CHANGED = 127, MARMOT_STATUS_EMOJI_SET_INSTALL_CANCELLED = 128, MARMOT_STATUS_LEAVE_NOT_BLOCKED = 129, MARMOT_STATUS_CREATED_GROUP_MEMBER_REPORT_UNAVAILABLE = 130, MARMOT_STATUS_GROUP_COMMIT_PENDING = 131, MARMOT_STATUS_REACTION_NOT_FOUND = 132, MARMOT_STATUS_NO_USABLE_RELAY = 133, MARMOT_STATUS_INCOMPATIBLE_KEY_PACKAGE = 134, MARMOT_STATUS_RELAY_CHECK_RUNNING = 135, MARMOT_STATUS_RATCHET_TREE_BLOB_UPLOAD_FAILED = 136, MARMOT_STATUS_EXTERNAL_SIGNER_UNANSWERED = 137, MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED = 138, MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT = 139, MARMOT_STATUS_REFERENCE_UNREPRESENTABLE = 140, } ;",
-          "name": "enum MarmotStatus"
-        }
-      ],
+      "changed": [],
       "removed": []
     }
   },
   "impact": "minor",
   "schema": 1,
   "storage_migrations": [
-    "crates/nostr-directory/src/cache/migrations.rs",
-    "crates/storage-sqlite/src/base/migrations.rs",
-    "crates/storage-sqlite/src/base/migrations/0011_chat_list_avatar_url.rs",
-    "crates/storage-sqlite/src/base/migrations/0072_chat_list_pages.rs",
-    "crates/storage-sqlite/src/base/migrations/0073_message_draft_revisions.rs",
-    "crates/storage-sqlite/src/base/migrations/0074_chat_list_invite_attention.rs",
-    "crates/storage-sqlite/src/base/migrations/0076_accepted_edits.rs",
-    "crates/storage-sqlite/src/base/migrations/0083_attachment_acquisition.rs",
-    "crates/storage-sqlite/src/base/migrations/0084_attachment_worker_demand.rs",
-    "crates/storage-sqlite/src/base/migrations/0087_attachment_automatic_history.rs",
-    "crates/storage-sqlite/src/base/migrations/0088_draft_attachment_descriptors.rs",
-    "crates/storage-sqlite/src/base/migrations/0097_loss_created_at_bound.rs",
-    "crates/storage-sqlite/src/base/migrations/0099_attachment_preparation_deferrals.rs",
-    "crates/storage-sqlite/src/base/migrations/0102_attachment_emoji_role.rs",
-    "crates/storage-sqlite/src/base/migrations/0103_outgoing_attachment_upload_bodies.rs",
-    "crates/storage-sqlite/src/base/migrations/0104_file_attachment_retention.rs",
-    "crates/storage-sqlite/src/base/migrations/0105_file_attachment_partials.rs",
-    "crates/storage-sqlite/src/base/migrations/0106_retained_attachment_chunks.rs",
-    "crates/storage-sqlite/src/base/migrations/0108_account_attachment_history.rs",
-    "crates/storage-sqlite/src/base/migrations/0109_attachment_storage_block.rs",
-    "crates/storage-sqlite/src/base/migrations/0113_staged_media.rs",
-    "crates/storage-sqlite/src/base/migrations/0114_avatar_media_files.rs",
-    "crates/storage-sqlite/src/base/migrations/0115_recovery_replay_admission.rs",
-    "crates/storage-sqlite/src/base/migrations/0116_attachment_keep_media.rs",
-    "crates/storage-sqlite/src/base/migrations/0117_push_token_reshare_repair.rs",
-    "crates/storage-sqlite/src/base/migrations/0118_push_token_gossip_state.rs",
-    "crates/storage-sqlite/src/base/migrations/0119_push_snapshot_owed.rs",
-    "crates/storage-sqlite/src/base/migrations/0120_member_count_accounts.rs",
-    "crates/storage-sqlite/src/base/migrations/0121_drop_member_capabilities.rs",
-    "crates/storage-sqlite/src/base/migrations/0122_push_join_window.rs",
-    "crates/storage-sqlite/src/base/migrations/0123_recovery_coverage_ledger.rs",
-    "crates/storage-sqlite/src/base/migrations/0124_recovery_attempt_cap.rs",
-    "crates/storage-sqlite/src/base/migrations/0126_recovery_coverage_uncovers.rs",
-    "crates/storage-sqlite/src/base/migrations/0127_recovery_units.rs",
-    "crates/storage-sqlite/src/base/migrations/0128_loss_evidence_routes.rs",
-    "crates/storage-sqlite/src/base/migrations/0130_recovery_coverage_remainders.rs",
-    "crates/storage-sqlite/src/base/migrations/0132_loss_import_revision.rs",
-    "crates/storage-sqlite/src/base/migrations/0134_recovery_recheck_revision.rs",
-    "crates/storage-sqlite/src/base/migrations/0135_recovery_unit_fences.rs",
-    "crates/storage-sqlite/src/base/migrations/0136_recovery_conversion.rs",
-    "crates/storage-sqlite/src/base/migrations/0147_device_removed_membership.rs",
-    "crates/storage-sqlite/src/base/migrations/0151_recovery_unit_saturated_second.rs",
-    "crates/storage-sqlite/src/base/migrations/0152_reopened_epoch_gaps.rs",
-    "crates/storage-sqlite/src/base/migrations/0153_recovery_copies.rs",
-    "crates/storage-sqlite/src/base/migrations/0164_backup_ledger.rs",
-    "crates/storage-sqlite/src/base/migrations/0166_blossom_history_deliveries.rs",
-    "crates/storage-sqlite/src/base/migrations/0167_reaction_attachment_sources.rs",
-    "crates/storage-sqlite/src/base/migrations/0168_backup_restore.rs",
-    "crates/storage-sqlite/src/base/migrations/0174_heartbeat_welcome_repair.rs",
-    "crates/storage-sqlite/src/base/migrations/0175_pending_ref_watermark.rs",
-    "crates/storage-sqlite/src/base/migrations/0177_welcome_failure_size_class.rs",
-    "crates/storage-sqlite/src/base/migrations/0179_chat_list_kind.rs",
-    "crates/storage-sqlite/src/base/migrations/0200_chat_list_search_text.rs",
-    "crates/storage-sqlite/src/base/migrations/0204_deleted_failed_sends.rs",
-    "crates/storage-sqlite/src/base/migrations/0205_attachment_storage_readmitted.rs",
-    "crates/storage-sqlite/src/base/migrations/0206_committed_rosters.rs",
-    "crates/storage-sqlite/src/base/migrations/0208_nip22_comments.rs",
-    "crates/storage-sqlite/src/base/migrations/0209_file_backed_draft_attachments.rs",
-    "crates/storage-sqlite/src/base/migrations/0212_attachment_body_removals.rs",
-    "crates/storage-sqlite/src/base/migrations/0213_epoch_gap_visit_window.rs",
-    "crates/storage-sqlite/src/base/migrations/0215_released_receipt_stall_evidence.rs",
-    "crates/storage-sqlite/src/base/migrations/0216_welcome_key_package_event_id.rs",
-    "crates/storage-sqlite/src/base/migrations/0217_untyped_thread_messages.rs",
-    "crates/storage-sqlite/src/base/migrations/0218_retired_agent_text_streams.rs",
-    "crates/storage-sqlite/src/base/migrations/0219_agent_item_order.rs",
-    "crates/storage-sqlite/src/base/migrations/0220_chat_activity_creation_fallback.rs",
-    "crates/storage-sqlite/src/base/migrations/0223_local_deletion_invitation.rs",
-    "crates/storage-sqlite/src/base/migrations/0224_epoch_gap_evidence_floor.rs",
-    "crates/storage-sqlite/src/base/migrations/0226_local_submission_refused.rs",
-    "crates/storage-sqlite/src/base/migrations/0227_welcome_expiry_mark.rs",
-    "crates/storage-sqlite/src/base/migrations/0228_canonicalize_group_id_hex.rs",
-    "crates/storage-sqlite/src/base/migrations/0229_unsealed_welcome.rs",
-    "crates/storage-sqlite/src/base/migrations/0230_recovery_hot_path_indexes.rs",
-    "crates/storage-sqlite/src/base/migrations/0231_link_chat_closed_count.rs",
-    "crates/storage-sqlite/src/base/migrations/0232_epoch_gap_gen3.rs",
-    "crates/storage-sqlite/src/base/migrations/0233_drop_gen2_recovery_tables.rs",
-    "crates/storage-sqlite/src/base/migrations/0236_recovery_route_pacing.rs",
-    "crates/storage-sqlite/src/base/migrations/0237_transport_fanout_schedule.rs",
-    "crates/storage-sqlite/src/base/migrations/0239_multi_suite_lifecycle_and_history_keys.rs",
-    "crates/storage-sqlite/src/base/migrations/0240_durable_invite_plans.rs",
-    "crates/storage-sqlite/src/base/migrations/0241_drop_legacy_attachment_partials.rs",
-    "crates/storage-sqlite/src/base/migrations/0243_chat_activity_anchors.rs",
-    "crates/storage-sqlite/src/base/migrations/0244_sign_in_ciphersuite.rs",
-    "crates/storage-sqlite/src/base/migrations/0246_widen_backup_recovery_keys.rs",
-    "crates/storage-sqlite/src/base/migrations/0255_sign_in_pq_key.rs",
-    "crates/storage-sqlite/src/base/migrations/0258_peer_pq_key_pin_sets.rs",
-    "crates/storage-sqlite/src/base/migrations/0261_salted_push_token_fingerprints.rs",
-    "crates/storage-sqlite/src/base/migrations/0262_app_event_content_scrubbed.rs",
-    "crates/storage-sqlite/src/base/migrations/0265_reinit_dismissed_chat_list_scope.rs",
-    "crates/storage-sqlite/src/base/migrations/0266_chat_list_write_epoch.rs",
-    "crates/storage-sqlite/src/base/migrations/0267_mobile_push_gossip_resilience.rs",
-    "crates/storage-sqlite/src/base/migrations/0268_chat_notification_modes.rs",
-    "crates/storage-sqlite/src/base/migrations/0269_openmls_key_packages_v3.rs",
-    "crates/storage-sqlite/src/base/migrations/baseline.sql",
-    "crates/storage-sqlite/src/shared/migrations.rs"
+    "crates/storage-sqlite/src/base/migrations.rs"
   ],
-  "target_base_version": "0.25.0",
-  "target_sha": "92218ec792fb602e07b869f4dd97d23fea2f255e",
+  "target_base_version": "0.26.0",
+  "target_sha": "70ccdbd304c0880f04a88f08982974a2f4b3c8dd",
   "uniffi": {
     "breaking": [
-      "changed UniFFI signature `Marmot::create_identity`",
-      "changed UniFFI signature `Marmot::create_identity_with_initial_profile`",
-      "changed UniFFI signature `Marmot::create_identity_with_profile`",
-      "changed UniFFI signature `Marmot::login`",
-      "changed UniFFI signature `Marmot::login_external_signer`",
-      "changed UniFFI signature `Marmot::login_recovering_incomplete_setup`",
-      "changed UniFFI signature `Marmot::nip46_login`",
-      "changed UniFFI type `AccountRelayHealthFfi`",
-      "changed UniFFI type `AccountRelayWarningFfi`",
-      "changed UniFFI type `AppGroupMlsStateFfi`",
-      "changed UniFFI type `ChatNotificationSettingsFfi`",
-      "changed UniFFI type `MarmotKitError`",
-      "changed UniFFI type `Nip46ErrorFfi`",
-      "changed UniFFI type `OnboardingOptionsFfi`",
-      "changed UniFFI type `RelayHealthRowFfi`",
-      "changed UniFFI type `RelayRepairActionFfi`",
-      "changed UniFFI type `RelayWarningKindFfi`"
+      "changed UniFFI type `MarmotKitError`"
     ],
     "functions": {
       "added": [
         {
-          "name": "Marmot::account_selected_relays_only",
-          "signature": "pub fn account_selected_relays_only( &self, account_ref: String, ) -> Result<bool, MarmotKitError>",
-          "source": "src/commands/account.rs#L239"
+          "name": "Marmot::catch_up_group",
+          "signature": "pub async fn catch_up_group( &self, account_ref: String, group_id_hex: String, max_wait_ms: Option<u32>, ) -> Result<GroupCatchUpOutcomeFfi, MarmotKitError>",
+          "source": "src/commands/group.rs#L1188"
         },
         {
-          "name": "Marmot::account_setup_destinations",
-          "signature": "pub fn account_setup_destinations( &self, account_ref: Option<String>, declared_relays: Vec<String>, selected_relays: Vec<String>, selected_relays_only: bool, ) -> Result<Vec<conversions::AccountSetupDestinationFfi>, MarmotKitError>",
-          "source": "src/commands/account.rs#L217"
-        },
-        {
-          "name": "Marmot::apply_relay_repair",
-          "signature": "pub async fn apply_relay_repair( &self, account_ref: String, proposal: conversions::RelayRepairProposalFfi, ) -> Result<conversions::RelayRepairApplyOutcomeFfi, MarmotKitError>",
-          "source": "src/commands/relay.rs#L167"
-        },
-        {
-          "name": "Marmot::catch_up_accounts_with_id",
-          "signature": "pub async fn catch_up_accounts_with_id(&self) -> Result<u64, MarmotKitError>",
-          "source": "src/commands/notification.rs#L53"
-        },
-        {
-          "name": "Marmot::clear_dismissed_relay_warnings",
-          "signature": "pub async fn clear_dismissed_relay_warnings( &self, account_ref: String, ) -> Result<conversions::AccountRelayHealthFfi, MarmotKitError>",
-          "source": "src/commands/relay.rs#L132"
-        },
-        {
-          "name": "Marmot::dismiss_relay_warning",
-          "signature": "pub async fn dismiss_relay_warning( &self, account_ref: String, kind: conversions::RelayWarningKindFfi, affected_relays_fingerprint: String, ) -> Result<conversions::AccountRelayHealthFfi, MarmotKitError>",
-          "source": "src/commands/relay.rs#L115"
-        },
-        {
-          "name": "Marmot::load_network_policy",
-          "signature": "pub fn load_network_policy(&self) -> Result<Option<crate::NetworkStatusFfi>, MarmotKitError>",
-          "source": "src/lib.rs#L586"
-        },
-        {
-          "name": "Marmot::nip46_replace",
-          "signature": "pub async fn nip46_replace( &self, current: Arc<Nip46SessionFfi>, replacement: Arc<Nip46SessionFfi>, ) -> Result<(), MarmotKitError>",
-          "source": "src/nip46.rs#L333"
-        },
-        {
-          "name": "Marmot::propose_relay_repair",
-          "signature": "pub async fn propose_relay_repair( &self, account_ref: String, scope: conversions::RelayRepairScopeFfi, ) -> Result<conversions::RelayRepairProposalFfi, MarmotKitError>",
-          "source": "src/commands/relay.rs#L148"
-        },
-        {
-          "name": "Marmot::report_device_link_mismatch",
-          "signature": "pub async fn report_device_link_mismatch( &self, account_ref: String, ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError>",
-          "source": "src/commands/device_link.rs#L53"
-        },
-        {
-          "name": "Marmot::report_device_link_prompt_mismatch",
-          "signature": "pub async fn report_device_link_prompt_mismatch( &self, account_ref: String, prompt_id: String, ) -> Result<DeviceLinkSnapshotFfi, MarmotKitError>",
-          "source": "src/commands/device_link.rs#L98"
-        },
-        {
-          "name": "Marmot::set_account_selected_relays_only",
-          "signature": "pub fn set_account_selected_relays_only( &self, account_ref: String, selected_relays_only: bool, ) -> Result<(), MarmotKitError>",
-          "source": "src/commands/account.rs#L251"
-        },
-        {
-          "name": "Marmot::set_chat_notification_mode",
-          "signature": "pub fn set_chat_notification_mode( &self, account_ref: String, group_id_hex: String, mode: ChatNotificationModeFfi, ) -> Result<ChatNotificationSettingsFfi, MarmotKitError>",
-          "source": "src/commands/chat_list.rs#L249"
-        },
-        {
-          "name": "Marmot::set_network_policy",
-          "signature": "pub fn set_network_policy( &self, policy: crate::NetworkPolicyFfi, ) -> Result<crate::NetworkPolicySaveFfi, MarmotKitError>",
-          "source": "src/lib.rs#L574"
-        },
-        {
-          "name": "Marmot::submit_tagged_poll",
-          "signature": "pub async fn submit_tagged_poll( &self, account_ref: String, group_id_hex: String, question: String, options: Vec<String>, poll_type: PollTypeFfi, ends_at: Option<u64>, tags: Vec<Vec<String>>, client_token: String, ) -> Result<LocalSendAcceptanceFfi, MarmotKitError>",
-          "source": "src/commands/local_submissions.rs#L256"
-        },
-        {
-          "name": "Marmot::subscribe_notification_events",
-          "signature": "pub async fn subscribe_notification_events( &self, ) -> Result<Arc<NotificationsSubscription>, MarmotKitError>",
-          "source": "src/commands/subscription.rs#L42"
-        },
-        {
-          "name": "NotificationsSubscription::next_event",
-          "signature": "pub async fn next_event(&self) -> Option<NotificationSubscriptionEventFfi>",
-          "source": "src/subscriptions.rs#L397"
-        },
-        {
-          "name": "check_network_policy",
-          "signature": "pub fn check_network_policy(policy: NetworkPolicyFfi) -> NetworkCheckOutcomeFfi",
-          "source": "src/network.rs#L196"
-        },
-        {
-          "name": "load_network_policy",
-          "signature": "pub fn load_network_policy(root_path: String) -> Result<Option<NetworkStatusFfi>, MarmotKitError>",
-          "source": "src/network.rs#L172"
-        },
-        {
-          "name": "network_status",
-          "signature": "pub fn network_status() -> Result<Option<NetworkStatusFfi>, MarmotKitError>",
-          "source": "src/network.rs#L182"
-        },
-        {
-          "name": "set_network_policy",
-          "signature": "pub fn set_network_policy( root_path: String, keychain_service: String, policy: NetworkPolicyFfi, ) -> Result<NetworkPolicySaveFfi, MarmotKitError>",
-          "source": "src/network.rs#L153"
+          "name": "Marmot::thread_reply_context",
+          "signature": "pub fn thread_reply_context( &self, account_ref: String, group_id_hex: String, parent_message_id: String, ) -> Result<Option<ThreadReplyContextFfi>, MarmotKitError>",
+          "source": "src/commands/message.rs#L36"
         }
       ],
-      "changed": [
-        {
-          "after": "pub async fn create_identity( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "before": "pub async fn create_identity( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "name": "Marmot::create_identity",
-          "source": "src/commands/account.rs#L127"
-        },
-        {
-          "after": "pub async fn create_identity_with_initial_profile( &self, profile: UserProfileMetadataFfi, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
-          "before": "pub async fn create_identity_with_initial_profile( &self, profile: UserProfileMetadataFfi, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
-          "name": "Marmot::create_identity_with_initial_profile",
-          "source": "src/commands/account.rs#L189"
-        },
-        {
-          "after": "pub async fn create_identity_with_profile( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
-          "before": "pub async fn create_identity_with_profile( &self, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<IdentityCreationResultFfi, MarmotKitError>",
-          "name": "Marmot::create_identity_with_profile",
-          "source": "src/commands/account.rs#L158"
-        },
-        {
-          "after": "pub async fn login( &self, identity: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "before": "pub async fn login( &self, identity: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "name": "Marmot::login",
-          "source": "src/commands/account.rs#L287"
-        },
-        {
-          "after": "pub async fn login_external_signer( &self, public_key: String, signer: std::sync::Arc<dyn ExternalAccountSignerFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "before": "pub async fn login_external_signer( &self, public_key: String, signer: std::sync::Arc<dyn ExternalAccountSignerFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "name": "Marmot::login_external_signer",
-          "source": "src/commands/account.rs#L403"
-        },
-        {
-          "after": "pub async fn login_recovering_incomplete_setup( &self, nsec: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, acknowledge_possible_key_package_orphan: bool, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "before": "pub async fn login_recovering_incomplete_setup( &self, nsec: String, default_relays: Vec<String>, bootstrap_relays: Vec<String>, acknowledge_possible_key_package_orphan: bool, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "name": "Marmot::login_recovering_incomplete_setup",
-          "source": "src/commands/account.rs#L349"
-        },
-        {
-          "after": "pub async fn nip46_login( &self, session: Arc<Nip46SessionFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, selected_relays_only: bool, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "before": "pub async fn nip46_login( &self, session: Arc<Nip46SessionFfi>, default_relays: Vec<String>, bootstrap_relays: Vec<String>, inbox_relays: Vec<String>, ) -> Result<AccountSummaryFfi, MarmotKitError>",
-          "name": "Marmot::nip46_login",
-          "source": "src/nip46.rs#L278"
-        }
-      ],
+      "changed": [],
       "removed": []
     },
     "types": {
       "added": [
         {
-          "definition": "pub struct AccountSetupDestinationFfi {{ pub endpoint: String, pub declared: bool, pub selected: bool, pub public_indexer: bool,}",
-          "name": "AccountSetupDestinationFfi"
+          "definition": "pub enum GroupCatchUpOutcomeFfi {{ NotBehind, CaughtUp, StillBehind, TimedOut, Cancelled,}",
+          "name": "GroupCatchUpOutcomeFfi"
         },
         {
-          "definition": "pub enum ChatNotificationModeFfi {{ All, DirectMentionsOnly,}",
-          "name": "ChatNotificationModeFfi"
-        },
-        {
-          "definition": "pub enum GroupEncryptionStatusFfi {{ #[default] Unavailable, Classical, PostQuantum,}",
-          "name": "GroupEncryptionStatusFfi"
-        },
-        {
-          "definition": "pub enum NetworkCheckOutcomeFfi {{ Off, InvalidCandidate, Tor, NotTor, ProxyUnreachable, Timeout, InvalidResponse,}",
-          "name": "NetworkCheckOutcomeFfi"
-        },
-        {
-          "definition": "pub enum NetworkModeFfi {{ Off, Required,}",
-          "name": "NetworkModeFfi"
-        },
-        {
-          "definition": "pub struct NetworkPolicyFfi {{ pub mode: NetworkModeFfi, pub proxy_endpoint: String, pub username: String, pub password: String, pub tor_egress: bool,}",
-          "name": "NetworkPolicyFfi"
-        },
-        {
-          "definition": "pub enum NetworkPolicySaveFfi {{ Installed, SavedForRestart,}",
-          "name": "NetworkPolicySaveFfi"
-        },
-        {
-          "definition": "pub struct NetworkStatusFfi {{ pub mode: NetworkModeFfi, pub proxy_endpoint: Option<String>, pub authenticated: bool, pub tor_egress: bool,}",
-          "name": "NetworkStatusFfi"
-        },
-        {
-          "definition": "pub enum NotificationSubscriptionEventFfi {{ Notification { update: NotificationUpdateFfi }, DrainedThrough { catch_up_id: u64 },}",
-          "name": "NotificationSubscriptionEventFfi"
-        },
-        {
-          "definition": "pub struct RelayCapabilitiesSummaryFfi {{ pub nip11_status: RelayNip11StatusFfi, pub effective_max_event_bytes: Option<u64>, pub max_content_length: Option<u64>, pub min_pow_difficulty: Option<u8>, pub auth_required: bool, pub payment_required: bool, pub restricted_writes: bool, pub supports_negentropy: bool, pub name: Option<String>, pub software: Option<String>, pub version: Option<String>,}",
-          "name": "RelayCapabilitiesSummaryFfi"
-        },
-        {
-          "definition": "pub enum RelayNip11StatusFfi {{ #[default] Unknown, Available, Unavailable, Malformed,}",
-          "name": "RelayNip11StatusFfi"
-        },
-        {
-          "definition": "pub struct RelayRepairApplyOutcomeFfi {{ pub inbox_published: bool, pub nip65_published: bool, pub inbox_event_id: Option<String>, pub nip65_event_id: Option<String>, pub inbox_error: Option<String>, pub nip65_error: Option<String>, pub health: AccountRelayHealthFfi,}",
-          "name": "RelayRepairApplyOutcomeFfi"
-        },
-        {
-          "definition": "pub struct RelayRepairEntryFfi {{ pub url: String, pub roles: Vec<RelayRoleFfi>, pub reason: Option<RelayRepairReasonFfi>,}",
-          "name": "RelayRepairEntryFfi"
-        },
-        {
-          "definition": "pub enum RelayRepairModeFfi {{ Applicable, NoChanges, ManualReview,}",
-          "name": "RelayRepairModeFfi"
-        },
-        {
-          "definition": "pub struct RelayRepairProposalFfi {{ pub scope: RelayRepairScopeFfi, pub mode: RelayRepairModeFfi, pub proposal_id: String, pub base_inbox_event_id: Option<String>, pub base_nip65_event_id: Option<String>, pub base_inbox_created_at: Option<u64>, pub base_nip65_created_at: Option<u64>, pub inbox_changes: Vec<RelayRepairTagChangeFfi>, pub nip65_changes: Vec<RelayRepairTagChangeFfi>, pub adding: Vec<RelayRepairEntryFfi>, pub removing: Vec<RelayRepairEntryFfi>, pub retaining: Vec<RelayRepairEntryFfi>,}",
-          "name": "RelayRepairProposalFfi"
-        },
-        {
-          "definition": "pub enum RelayRepairReasonFfi {{ Retired, Invalid, Unsafe, Failing, PersistentlyUnreachable, EventLimitTooSmall, RestrictsSenders, RequiresHighPow, ExcessCount, RestoresMinimumRedundancy,}",
-          "name": "RelayRepairReasonFfi"
-        },
-        {
-          "definition": "pub enum RelayRepairScopeFfi {{ All, InboxOnly, Nip65Only,}",
-          "name": "RelayRepairScopeFfi"
-        },
-        {
-          "definition": "pub struct RelayRepairTagChangeFfi {{ pub disposition: RelayRepairTagDispositionFfi, pub url: Option<String>, pub raw_fields: Vec<String>, pub roles: Vec<RelayRoleFfi>, pub reason: Option<RelayRepairReasonFfi>,}",
-          "name": "RelayRepairTagChangeFfi"
-        },
-        {
-          "definition": "pub enum RelayRepairTagDispositionFfi {{ Retained, Removed, Added,}",
-          "name": "RelayRepairTagDispositionFfi"
+          "definition": "pub struct ThreadReplyContextFfi {{ pub root_message_id_hex: String, pub root_author: String, pub parent_author: String, pub root_kind: u64, pub parent_kind: u64,}",
+          "name": "ThreadReplyContextFfi"
         }
       ],
       "changed": [
         {
-          "after": "pub struct AccountRelayHealthFfi {{ pub inbox_list: RelayListPresenceFfi, pub rows: Vec<RelayHealthRowFfi>, pub warnings: Vec<AccountRelayWarningFfi>, pub highest_severity: Option<RelayWarningSeverityFfi>, pub falls_back_to_defaults: bool, pub active_highest_severity: Option<RelayWarningSeverityFfi>,}",
-          "before": "pub struct AccountRelayHealthFfi {{ pub inbox_list: RelayListPresenceFfi, pub rows: Vec<RelayHealthRowFfi>, pub warnings: Vec<AccountRelayWarningFfi>, pub highest_severity: Option<RelayWarningSeverityFfi>, pub falls_back_to_defaults: bool,}",
-          "name": "AccountRelayHealthFfi"
-        },
-        {
-          "after": "pub struct AccountRelayWarningFfi {{ pub kind: RelayWarningKindFfi, pub severity: RelayWarningSeverityFfi, pub relays: Vec<String>, pub actions: Vec<RelayRepairActionFfi>, pub observed_value: Option<u64>, pub recommended_value: Option<u64>, pub dismissed: bool, pub affected_relays_fingerprint: String, pub dismissed_until_unix: Option<u64>,}",
-          "before": "pub struct AccountRelayWarningFfi {{ pub kind: RelayWarningKindFfi, pub severity: RelayWarningSeverityFfi, pub relays: Vec<String>, pub actions: Vec<RelayRepairActionFfi>,}",
-          "name": "AccountRelayWarningFfi"
-        },
-        {
-          "after": "pub struct AppGroupMlsStateFfi {{ pub group_id_hex: String, pub protocol_profile: AppProtocolProfileFfi, pub lifecycle_state: GroupLifecycleStateFfi, pub epoch: u64, pub member_count: u32, pub unrecoverable: bool, pub required_app_components: Vec<u16>, pub disbanding_enabled: bool, pub disbanding: bool, #[uniffi(default = false)] pub has_disbanding_blockers: bool, #[uniffi(default = false)] pub own_account_blocks_disbanding: bool, pub disbanding_blockers: Vec<String>, pub disband_request: Option<DisbandRequestFfi>, #[uniffi(default = false)] pub convergence_parked: bool, pub encryption_status: GroupEncryptionStatusFfi,}",
-          "before": "pub struct AppGroupMlsStateFfi {{ pub group_id_hex: String, pub protocol_profile: AppProtocolProfileFfi, pub lifecycle_state: GroupLifecycleStateFfi, pub epoch: u64, pub member_count: u32, pub unrecoverable: bool, pub required_app_components: Vec<u16>, pub disbanding_enabled: bool, pub disbanding: bool, #[uniffi(default = false)] pub has_disbanding_blockers: bool, #[uniffi(default = false)] pub own_account_blocks_disbanding: bool, pub disbanding_blockers: Vec<String>, pub disband_request: Option<DisbandRequestFfi>, #[uniffi(default = false)] pub convergence_parked: bool,}",
-          "name": "AppGroupMlsStateFfi"
-        },
-        {
-          "after": "pub struct ChatNotificationSettingsFfi {{ pub account_ref: String, pub account_id_hex: String, pub group_id_hex: String, pub muted: bool, pub muted_until_ms: Option<i64>, pub updated_at_ms: i64, pub mode: ChatNotificationModeFfi,}",
-          "before": "pub struct ChatNotificationSettingsFfi {{ pub account_ref: String, pub account_id_hex: String, pub group_id_hex: String, pub muted: bool, pub muted_until_ms: Option<i64>, pub updated_at_ms: i64,}",
-          "name": "ChatNotificationSettingsFfi"
-        },
-        {
-          "after": "pub enum MarmotKitError {{ #[error(\"user is blocked\")] UserBlocked, #[error(\"block list synchronization unavailable\")] BlockListUnavailable, #[error(\"block list publication outcome uncertain\")] BlockPublicationUncertain, #[error(\"moderation reporting is not configured\")] ModerationReportingNotConfigured, #[error(\"invalid moderation report configuration: {details}\")] InvalidModerationReportConfig { details: String }, #[error(\"reported user public key is invalid\")] InvalidReportedPublicKey, #[error(\"an account cannot report itself\")] CannotReportSelf, #[error(\"too many moderation reports; try again later\")] ModerationReportRateLimited, #[error(\"edit target must be an available self-authored chat message\")] InvalidEditTarget, #[error(\"usage and diagnostics consent required\")] ConsentRequired, #[error(\"invalid product analytics configuration\")] InvalidProductAnalyticsConfiguration, #[error(\"unregistered or invalid product observation\")] InvalidProductObservation, #[error(\"identity already exists: {account}\")] DuplicateIdentity { account: String }, #[error(\"unknown account: {account_ref}\")] UnknownAccount { account_ref: String }, #[error(\"unknown group: {group_id_hex}\")] UnknownGroup { group_id_hex: String }, #[error(\"group invite is not pending\")] GroupInviteNotPending, #[error(\"a peer's quantum-safe key changed and is not yet confirmed\")] PeerPqKeyUnconfirmed, #[error(\"group was created but its local chat projection is unavailable: {group_id_hex}\")] CreatedGroupProjectionUnavailable { group_id_hex: String }, #[error(\"group was created but its original member report is unavailable: {group_id_hex}\")] CreatedGroupMemberReportUnavailable { group_id_hex: String }, #[error(\"group membership page exceeds the maximum of {max_groups} groups\")] InvalidGroupMembershipPage { max_groups: u64 }, #[error(\"cached identity page exceeds the maximum of {max_accounts} accounts\")] InvalidCachedIdentityPage { max_accounts: u64 }, #[error(\"public event preview batch exceeds the maximum of {max_references} references\")] InvalidPublicEventReferences { max_references: u64 }, #[error(\"group hydration pending: {group_id_hex}\")] GroupHydrationPending { group_id_hex: String }, #[error(\"direct conversation index is not ready; retry after account hydration\")] DirectConversationIndexNotReady, #[error(\"chat presentation preparation is incomplete; retry after local maintenance\")] ChatPresentationNotReady, #[error(\"invalid chat pin: {details}\")] InvalidChatPin { details: String }, #[error(\"invalid message draft: {details}\")] InvalidMessageDraft { details: String }, #[error(\"invalid media reference: {details}\")] InvalidMediaReference { details: String }, #[error( \"media reference was encrypted at epoch {source_epoch} but the group has moved off it (now at epoch {current_epoch}); upload it again\" )] MediaReferenceStaleEpoch { source_epoch: u64, current_epoch: u64, }, #[error( \"the group's epoch is unsettled, so media encrypted at epoch {source_epoch} cannot be sent yet; sync and send again\" )] MediaReferenceEpochUnsettled { source_epoch: u64 }, #[error(\"invalid media attachment [{kind}]: {details}\")] MediaAttachmentRejected { kind: crate::conversions::MediaAttachmentRejectionKindFfi, details: String, }, #[error(\"media is unfetchable under the current locator policy: {details}\")] MediaUnfetchable { details: String }, #[error(\"media download failed: {details}\")] MediaDownloadFailed { details: String }, #[error(\"fetch held for a blocked account\")] HeldForBlockedAccount, #[error(\"invalid hex: {details}\")] InvalidHex { details: String }, #[error(\"invalid nostr identity: {details}\")] InvalidIdentity { details: String }, #[error(\"invalid key package event: {details}\")] InvalidKeyPackageEvent { details: String }, #[error(\"missing key package for {account} [{reason}]\")] MissingKeyPackage { account: String, reason: MissingKeyPackageReasonFfi, }, #[error(\"member {account} has no valid Marmot inbox relay\")] MissingMemberInboxRoute { account: String }, #[error(\"directory lookup did not complete\")] DirectoryLookupIncomplete { account: String }, #[error(\"publish failed: {details}\")] Publish { details: String }, #[error(\"event too large: {artifact} ({size_class})\")] EventTooLarge { artifact: OversizedArtifactFfi, size_class: EventSizeClassFfi, }, #[error(\"no usable relay\")] NoUsableRelay, #[error(\"ratchet tree blob upload failed\")] RatchetTreeBlobUploadFailed, #[error(\"current account follow list is unavailable\")] FollowListUnavailable, #[error(\"current account follow list is too large to update\")] FollowListTooLarge, #[error(\"transport closed\")] TransportClosed, #[error(\"marmot runtime root is already in use\")] RuntimeBusy, #[error(\"marmot account session is already in use\")] AccountSessionBusy, #[error(\"incomplete account setup requires explicit recovery\")] AccountSetupRecoveryRequired, #[error(\"durable account setup can be resumed by retrying\")] AccountSetupRetryRequired, #[error(\"onboarding action is unavailable or stale\")] OnboardingActionUnavailable, #[error(\"account must complete interactive onboarding\")] OnboardingRequired, #[error(\"account is not eligible for incomplete-setup reset\")] AccountSetupResetNotApplicable, #[error(\"recoverable KeyPackage setup state exists; retry instead of resetting\")] AccountSetupKeyPackageRecoveryAvailable, #[error(\"marmot runtime is shutting down\")] RuntimeStopping, #[error(\"host-managed attachment mode required\")] AttachmentModeRequired, #[error(\"automatic attachment approval requires a signed-in account\")] AttachmentAccountSignedOut, #[error(\"account catch-up failed: {details}\")] AccountCatchUp { details: String }, #[error(\"local account is not an admin of group {group_id_hex}\")] NotGroupAdmin { group_id_hex: String }, #[error(\"admin must self-demote before leaving group {group_id_hex}\")] AdminCannotSelfRemove { group_id_hex: String }, #[error(\"a leave request is already pending for group {group_id_hex}\")] LeaveAlreadyRequested { group_id_hex: String }, #[error(\"the leave for group {group_id_hex} is not blocked\")] LeaveNotBlocked { group_id_hex: String }, #[error(\"operation would remove the last admin from group {group_id_hex}\")] WouldRemoveLastAdmin { group_id_hex: String }, #[error(\"group {group_id_hex} cannot enable disbanding until all members support it\")] DisbandingUnsupportedMembers { group_id_hex: String, member_ids_hex: Vec<String>, }, #[error(\"group {group_id_hex} has not enabled disbanding\")] DisbandingNotEnabled { group_id_hex: String }, #[error(\"group {group_id_hex} cannot turn on account-devices now: {reason:?}\")] AccountDevicesActivationRefused { group_id_hex: String, reason: crate::conversions::AccountDevicesActivationFfi, }, #[error(\"group {group_id_hex} is disbanding or disbanded\")] GroupDisbanding { group_id_hex: String }, #[error(\"this device was removed from group {group_id_hex}\")] GroupRemoved { group_id_hex: String }, #[error(\"group {group_id_hex} is still catching up on missed changes\")] GroupCatchingUp { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change has not reached every relay yet\")] GroupCommitUndelivered { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change is still being sent\")] GroupCommitPending { group_id_hex: String }, #[error(\"member {member_id_hex} is not in group {group_id_hex}\")] MemberNotInGroup { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is already an admin of group {group_id_hex}\")] AlreadyAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is not an admin of group {group_id_hex}\")] NotAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"storage busy: {details}\")] StorageBusy { details: String }, #[error(\"storage closed: {details}\")] StorageClosed { details: String }, #[error(\"storage full: {details}\")] StorageFull { details: String }, #[error(\"account secret not found: {details}\")] SecretNotFound { details: String }, #[error(\"account keystore unavailable: {details}\")] KeystoreUnavailable { details: String }, #[error(\"passphrase cannot be empty\")] EmptyPassphrase, #[error(\"encrypted secret-key export failed: {details}\")] EncryptionFailed { details: String }, #[error(\"io error: {details}\")] Io { details: String }, #[error(\"external signer unavailable for account {account}\")] ExternalSignerUnavailable { account: String }, #[error(\"external signer did not answer for account {account}\")] ExternalSignerUnanswered { account: String }, #[error(\"external signer public key does not match account\")] ExternalSignerMismatch, #[error(\"{reason}\")] Nip46 { reason: crate::Nip46ErrorFfi }, #[error(\"external signer request was rejected or cancelled\")] ExternalSignerRejected, #[error(\"group {group_id_hex} has too many messages waiting to be sent\")] GroupSendQueueFull { group_id_hex: String }, #[error(\"group {group_id_hex} is unrecoverable and needs to be re-joined before sending\")] GroupUnrecoverableRepairRequired { group_id_hex: String }, #[error(\"invalid sticker data: {details}\")] InvalidSticker { details: String }, #[error(\"sticker pack or asset is unavailable\")] StickerNotFound, #[error(\"sticker network operation failed: {details}\")] StickerNetwork { details: String }, #[error(\"sticker import failed: {details}\")] StickerImport { details: String }, #[error(\"Signal sticker import is unavailable for external-signing accounts\")] StickerImportUnsupported, #[error(\"invalid emoji set: {details}\")] InvalidEmojiSet { details: String }, #[error(\"emoji set or emoji is unavailable\")] EmojiSetNotFound, #[error(\"emoji set network operation failed: {details}\")] EmojiSetNetwork { details: String }, #[error(\"emoji image is too large: {details}\")] EmojiImageTooLarge { details: String }, #[error(\"emoji image is unsupported: {details}\")] EmojiImageUnsupported { details: String }, #[error(\"emoji set limit reached: {details}\")] EmojiSetLimit { details: String }, #[error(\"emoji set changed; current version {current_event_id_hex}\")] EmojiSetChanged { current_event_id_hex: String }, #[error(\"emoji set install was cancelled\")] EmojiSetInstallCancelled, #[error(\"this device was unlinked from the account: {account_ref}\")] AccountUnlinked { account_ref: String }, #[error(\"group recovery requires a settled source\")] GroupRecoveryUnsettled { group_id_hex: String }, #[error(\"group recovery requires a fresh challenge\")] GroupRecoverySourceMismatch { group_id_hex: String }, #[error(\"{code}\")] Refused { code: String }, #[error(\"marmot runtime error: {details}\")] Runtime { details: String }, #[error(\"marmot account worker is busy catching up; operation was not started\")] AccountWorkerBusy, #[error(\"marmot account worker response timed out; operation completion is unknown\")] AccountWorkerResponseTimedOut, #[error(\"chat window requests require 1 to 100 rows\")] ChatWindowInvalidLimit, #[error(\"chat window changed; use the latest sequence\")] ChatWindowStale, #[error(\"visible anchor must belong to the retained window\")] ChatWindowAnchorOutside, #[error(\"chat window is closed; reopen it\")] ChatWindowClosed, #[error(\"chat window query failed: {details}\")] ChatWindowQuery { details: String }, #[error(\"invalid chat-list query: {reason}\")] InvalidChatListQuery { reason: crate::conversions::ChatListQueryErrorFfi, }, #[error(\"conversation window requests require 1 to 200 rows\")] ConversationWindowInvalidLimit, #[error(\"selected draft changed; refresh before retrying\")] MessageDraftRevisionConflict, #[error(\"conversation changed; refresh the sequence before retrying\")] ConversationWindowStale, #[error(\"revision belongs to another conversation window generation\")] ConversationWindowWrongGeneration, #[error(\"visible anchor must belong to the retained conversation window\")] ConversationWindowAnchorOutside, #[error(\"conversation window closed; reopen it\")] ConversationWindowClosed, #[error(\"conversation capture temporarily unavailable; retry pending\")] ConversationWindowNotReady, #[error(\"conversation operation timed out; accepted commands may still complete\")] ConversationWindowTimedOut, #[error(\"conversation opening mode and message target disagree\")] ConversationWindowInvalidTarget, #[error(\"conversation query failed: {details}\")] ConversationWindowQuery { details: String }, #[error(\"conversation presentation failed: {details}\")] ConversationWindowPresentation { details: String }, #[error(\"conversation target message is no longer retained\")] ConversationWindowMessageNotRetained, #[error(\"invalid app component: {details}\")] InvalidAppComponent { details: String }, #[error(\"no matching reaction to remove\")] ReactionNotFound, #[error(\"incompatible KeyPackage\")] IncompatibleKeyPackage, #[error(\"a relay check of this account is already running\")] RelayCheckRunning, #[error(\"critical relay warnings cannot be dismissed\")] RelayWarningNotDismissible, #[error(\"relay repair proposal is stale; refresh and confirm again\")] StaleRelayRepairProposal, #[error(\"invalid network policy: {details}\")] InvalidNetworkPolicy { details: String }, #[error(\"network policy is unavailable: {details}\")] NetworkPolicyUnavailable { details: String },}",
-          "before": "pub enum MarmotKitError {{ #[error(\"user is blocked\")] UserBlocked, #[error(\"block list synchronization unavailable\")] BlockListUnavailable, #[error(\"block list publication outcome uncertain\")] BlockPublicationUncertain, #[error(\"moderation reporting is not configured\")] ModerationReportingNotConfigured, #[error(\"invalid moderation report configuration: {details}\")] InvalidModerationReportConfig { details: String }, #[error(\"reported user public key is invalid\")] InvalidReportedPublicKey, #[error(\"an account cannot report itself\")] CannotReportSelf, #[error(\"too many moderation reports; try again later\")] ModerationReportRateLimited, #[error(\"edit target must be an available self-authored chat message\")] InvalidEditTarget, #[error(\"usage and diagnostics consent required\")] ConsentRequired, #[error(\"invalid product analytics configuration\")] InvalidProductAnalyticsConfiguration, #[error(\"unregistered or invalid product observation\")] InvalidProductObservation, #[error(\"identity already exists: {account}\")] DuplicateIdentity { account: String }, #[error(\"unknown account: {account_ref}\")] UnknownAccount { account_ref: String }, #[error(\"unknown group: {group_id_hex}\")] UnknownGroup { group_id_hex: String }, #[error(\"group invite is not pending\")] GroupInviteNotPending, #[error(\"a peer's quantum-safe key changed and is not yet confirmed\")] PeerPqKeyUnconfirmed, #[error(\"group was created but its local chat projection is unavailable: {group_id_hex}\")] CreatedGroupProjectionUnavailable { group_id_hex: String }, #[error(\"group was created but its original member report is unavailable: {group_id_hex}\")] CreatedGroupMemberReportUnavailable { group_id_hex: String }, #[error(\"group membership page exceeds the maximum of {max_groups} groups\")] InvalidGroupMembershipPage { max_groups: u64 }, #[error(\"cached identity page exceeds the maximum of {max_accounts} accounts\")] InvalidCachedIdentityPage { max_accounts: u64 }, #[error(\"public event preview batch exceeds the maximum of {max_references} references\")] InvalidPublicEventReferences { max_references: u64 }, #[error(\"group hydration pending: {group_id_hex}\")] GroupHydrationPending { group_id_hex: String }, #[error(\"direct conversation index is not ready; retry after account hydration\")] DirectConversationIndexNotReady, #[error(\"chat presentation preparation is incomplete; retry after local maintenance\")] ChatPresentationNotReady, #[error(\"invalid chat pin: {details}\")] InvalidChatPin { details: String }, #[error(\"invalid message draft: {details}\")] InvalidMessageDraft { details: String }, #[error(\"invalid media reference: {details}\")] InvalidMediaReference { details: String }, #[error( \"media reference was encrypted at epoch {source_epoch} but the group has moved off it (now at epoch {current_epoch}); upload it again\" )] MediaReferenceStaleEpoch { source_epoch: u64, current_epoch: u64, }, #[error( \"the group's epoch is unsettled, so media encrypted at epoch {source_epoch} cannot be sent yet; sync and send again\" )] MediaReferenceEpochUnsettled { source_epoch: u64 }, #[error(\"invalid media attachment [{kind}]: {details}\")] MediaAttachmentRejected { kind: crate::conversions::MediaAttachmentRejectionKindFfi, details: String, }, #[error(\"media is unfetchable under the current locator policy: {details}\")] MediaUnfetchable { details: String }, #[error(\"media download failed: {details}\")] MediaDownloadFailed { details: String }, #[error(\"fetch held for a blocked account\")] HeldForBlockedAccount, #[error(\"invalid hex: {details}\")] InvalidHex { details: String }, #[error(\"invalid nostr identity: {details}\")] InvalidIdentity { details: String }, #[error(\"invalid key package event: {details}\")] InvalidKeyPackageEvent { details: String }, #[error(\"missing key package for {account} [{reason}]\")] MissingKeyPackage { account: String, reason: MissingKeyPackageReasonFfi, }, #[error(\"member {account} has no valid Marmot inbox relay\")] MissingMemberInboxRoute { account: String }, #[error(\"directory lookup did not complete\")] DirectoryLookupIncomplete { account: String }, #[error(\"publish failed: {details}\")] Publish { details: String }, #[error(\"event too large: {artifact} ({size_class})\")] EventTooLarge { artifact: OversizedArtifactFfi, size_class: EventSizeClassFfi, }, #[error(\"no usable relay\")] NoUsableRelay, #[error(\"ratchet tree blob upload failed\")] RatchetTreeBlobUploadFailed, #[error(\"current account follow list is unavailable\")] FollowListUnavailable, #[error(\"current account follow list is too large to update\")] FollowListTooLarge, #[error(\"transport closed\")] TransportClosed, #[error(\"marmot runtime root is already in use\")] RuntimeBusy, #[error(\"marmot account session is already in use\")] AccountSessionBusy, #[error(\"incomplete account setup requires explicit recovery\")] AccountSetupRecoveryRequired, #[error(\"durable account setup can be resumed by retrying\")] AccountSetupRetryRequired, #[error(\"onboarding action is unavailable or stale\")] OnboardingActionUnavailable, #[error(\"account must complete interactive onboarding\")] OnboardingRequired, #[error(\"account is not eligible for incomplete-setup reset\")] AccountSetupResetNotApplicable, #[error(\"recoverable KeyPackage setup state exists; retry instead of resetting\")] AccountSetupKeyPackageRecoveryAvailable, #[error(\"marmot runtime is shutting down\")] RuntimeStopping, #[error(\"host-managed attachment mode required\")] AttachmentModeRequired, #[error(\"automatic attachment approval requires a signed-in account\")] AttachmentAccountSignedOut, #[error(\"account catch-up failed: {details}\")] AccountCatchUp { details: String }, #[error(\"local account is not an admin of group {group_id_hex}\")] NotGroupAdmin { group_id_hex: String }, #[error(\"admin must self-demote before leaving group {group_id_hex}\")] AdminCannotSelfRemove { group_id_hex: String }, #[error(\"a leave request is already pending for group {group_id_hex}\")] LeaveAlreadyRequested { group_id_hex: String }, #[error(\"the leave for group {group_id_hex} is not blocked\")] LeaveNotBlocked { group_id_hex: String }, #[error(\"operation would remove the last admin from group {group_id_hex}\")] WouldRemoveLastAdmin { group_id_hex: String }, #[error(\"group {group_id_hex} cannot enable disbanding until all members support it\")] DisbandingUnsupportedMembers { group_id_hex: String, member_ids_hex: Vec<String>, }, #[error(\"group {group_id_hex} has not enabled disbanding\")] DisbandingNotEnabled { group_id_hex: String }, #[error(\"group {group_id_hex} cannot turn on account-devices now: {reason:?}\")] AccountDevicesActivationRefused { group_id_hex: String, reason: crate::conversions::AccountDevicesActivationFfi, }, #[error(\"group {group_id_hex} is disbanding or disbanded\")] GroupDisbanding { group_id_hex: String }, #[error(\"this device was removed from group {group_id_hex}\")] GroupRemoved { group_id_hex: String }, #[error(\"group {group_id_hex} is still catching up on missed changes\")] GroupCatchingUp { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change has not reached every relay yet\")] GroupCommitUndelivered { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change is still being sent\")] GroupCommitPending { group_id_hex: String }, #[error(\"member {member_id_hex} is not in group {group_id_hex}\")] MemberNotInGroup { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is already an admin of group {group_id_hex}\")] AlreadyAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is not an admin of group {group_id_hex}\")] NotAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"storage busy: {details}\")] StorageBusy { details: String }, #[error(\"storage closed: {details}\")] StorageClosed { details: String }, #[error(\"storage full: {details}\")] StorageFull { details: String }, #[error(\"account secret not found: {details}\")] SecretNotFound { details: String }, #[error(\"account keystore unavailable: {details}\")] KeystoreUnavailable { details: String }, #[error(\"passphrase cannot be empty\")] EmptyPassphrase, #[error(\"encrypted secret-key export failed: {details}\")] EncryptionFailed { details: String }, #[error(\"io error: {details}\")] Io { details: String }, #[error(\"external signer unavailable for account {account}\")] ExternalSignerUnavailable { account: String }, #[error(\"external signer did not answer for account {account}\")] ExternalSignerUnanswered { account: String }, #[error(\"external signer public key does not match account\")] ExternalSignerMismatch, #[error(\"{reason}\")] Nip46 { reason: crate::Nip46ErrorFfi }, #[error(\"external signer request was rejected or cancelled\")] ExternalSignerRejected, #[error(\"group {group_id_hex} has too many messages waiting to be sent\")] GroupSendQueueFull { group_id_hex: String }, #[error(\"group {group_id_hex} is unrecoverable and needs to be re-joined before sending\")] GroupUnrecoverableRepairRequired { group_id_hex: String }, #[error(\"invalid sticker data: {details}\")] InvalidSticker { details: String }, #[error(\"sticker pack or asset is unavailable\")] StickerNotFound, #[error(\"sticker network operation failed: {details}\")] StickerNetwork { details: String }, #[error(\"sticker import failed: {details}\")] StickerImport { details: String }, #[error(\"Signal sticker import is unavailable for external-signing accounts\")] StickerImportUnsupported, #[error(\"invalid emoji set: {details}\")] InvalidEmojiSet { details: String }, #[error(\"emoji set or emoji is unavailable\")] EmojiSetNotFound, #[error(\"emoji set network operation failed: {details}\")] EmojiSetNetwork { details: String }, #[error(\"emoji image is too large: {details}\")] EmojiImageTooLarge { details: String }, #[error(\"emoji image is unsupported: {details}\")] EmojiImageUnsupported { details: String }, #[error(\"emoji set limit reached: {details}\")] EmojiSetLimit { details: String }, #[error(\"emoji set changed; current version {current_event_id_hex}\")] EmojiSetChanged { current_event_id_hex: String }, #[error(\"emoji set install was cancelled\")] EmojiSetInstallCancelled, #[error(\"this device was unlinked from the account: {account_ref}\")] AccountUnlinked { account_ref: String }, #[error(\"group recovery requires a settled source\")] GroupRecoveryUnsettled { group_id_hex: String }, #[error(\"group recovery requires a fresh challenge\")] GroupRecoverySourceMismatch { group_id_hex: String }, #[error(\"marmot runtime error: {details}\")] Runtime { details: String }, #[error(\"marmot account worker is busy catching up; operation was not started\")] AccountWorkerBusy, #[error(\"marmot account worker response timed out; operation completion is unknown\")] AccountWorkerResponseTimedOut, #[error(\"chat window requests require 1 to 100 rows\")] ChatWindowInvalidLimit, #[error(\"chat window changed; use the latest sequence\")] ChatWindowStale, #[error(\"visible anchor must belong to the retained window\")] ChatWindowAnchorOutside, #[error(\"chat window is closed; reopen it\")] ChatWindowClosed, #[error(\"chat window query failed: {details}\")] ChatWindowQuery { details: String }, #[error(\"invalid chat-list query: {reason}\")] InvalidChatListQuery { reason: crate::conversions::ChatListQueryErrorFfi, }, #[error(\"conversation window requests require 1 to 200 rows\")] ConversationWindowInvalidLimit, #[error(\"selected draft changed; refresh before retrying\")] MessageDraftRevisionConflict, #[error(\"conversation changed; refresh the sequence before retrying\")] ConversationWindowStale, #[error(\"revision belongs to another conversation window generation\")] ConversationWindowWrongGeneration, #[error(\"visible anchor must belong to the retained conversation window\")] ConversationWindowAnchorOutside, #[error(\"conversation window closed; reopen it\")] ConversationWindowClosed, #[error(\"conversation capture temporarily unavailable; retry pending\")] ConversationWindowNotReady, #[error(\"conversation operation timed out; accepted commands may still complete\")] ConversationWindowTimedOut, #[error(\"conversation opening mode and message target disagree\")] ConversationWindowInvalidTarget, #[error(\"conversation query failed: {details}\")] ConversationWindowQuery { details: String }, #[error(\"conversation presentation failed: {details}\")] ConversationWindowPresentation { details: String }, #[error(\"conversation target message is no longer retained\")] ConversationWindowMessageNotRetained, #[error(\"invalid app component: {details}\")] InvalidAppComponent { details: String }, #[error(\"no matching reaction to remove\")] ReactionNotFound, #[error(\"incompatible KeyPackage\")] IncompatibleKeyPackage, #[error(\"a relay check of this account is already running\")] RelayCheckRunning,}",
+          "after": "pub enum MarmotKitError {{ #[error(\"user is blocked\")] UserBlocked, #[error(\"block list synchronization unavailable\")] BlockListUnavailable, #[error(\"block list publication outcome uncertain\")] BlockPublicationUncertain, #[error(\"moderation reporting is not configured\")] ModerationReportingNotConfigured, #[error(\"invalid moderation report configuration: {details}\")] InvalidModerationReportConfig { details: String }, #[error(\"reported user public key is invalid\")] InvalidReportedPublicKey, #[error(\"an account cannot report itself\")] CannotReportSelf, #[error(\"too many moderation reports; try again later\")] ModerationReportRateLimited, #[error(\"edit target must be an available self-authored chat message\")] InvalidEditTarget, #[error(\"usage and diagnostics consent required\")] ConsentRequired, #[error(\"invalid product analytics configuration\")] InvalidProductAnalyticsConfiguration, #[error(\"unregistered or invalid product observation\")] InvalidProductObservation, #[error(\"identity already exists: {account}\")] DuplicateIdentity { account: String }, #[error(\"unknown account: {account_ref}\")] UnknownAccount { account_ref: String }, #[error(\"unknown group: {group_id_hex}\")] UnknownGroup { group_id_hex: String }, #[error(\"group invite is not pending\")] GroupInviteNotPending, #[error(\"a peer's quantum-safe key changed and is not yet confirmed\")] PeerPqKeyUnconfirmed, #[error(\"group was created but its local chat projection is unavailable: {group_id_hex}\")] CreatedGroupProjectionUnavailable { group_id_hex: String }, #[error(\"group was created but its original member report is unavailable: {group_id_hex}\")] CreatedGroupMemberReportUnavailable { group_id_hex: String }, #[error(\"group membership page exceeds the maximum of {max_groups} groups\")] InvalidGroupMembershipPage { max_groups: u64 }, #[error(\"cached identity page exceeds the maximum of {max_accounts} accounts\")] InvalidCachedIdentityPage { max_accounts: u64 }, #[error(\"public event preview batch exceeds the maximum of {max_references} references\")] InvalidPublicEventReferences { max_references: u64 }, #[error(\"group hydration pending: {group_id_hex}\")] GroupHydrationPending { group_id_hex: String }, #[error(\"direct conversation index is not ready; retry after account hydration\")] DirectConversationIndexNotReady, #[error(\"chat presentation preparation is incomplete; retry after local maintenance\")] ChatPresentationNotReady, #[error(\"invalid chat pin: {details}\")] InvalidChatPin { details: String }, #[error(\"invalid message draft: {details}\")] InvalidMessageDraft { details: String }, #[error(\"invalid media reference: {details}\")] InvalidMediaReference { details: String }, #[error( \"media reference was encrypted at epoch {source_epoch} but the group has moved off it (now at epoch {current_epoch}); upload it again\" )] MediaReferenceStaleEpoch { source_epoch: u64, current_epoch: u64, }, #[error( \"the group's epoch is unsettled, so media encrypted at epoch {source_epoch} cannot be sent yet; sync and send again\" )] MediaReferenceEpochUnsettled { source_epoch: u64 }, #[error(\"invalid media attachment [{kind}]: {details}\")] MediaAttachmentRejected { kind: crate::conversions::MediaAttachmentRejectionKindFfi, details: String, }, #[error(\"media cannot be fetched: {details}\")] MediaUnfetchable { details: String }, #[error(\"media download failed: {details}\")] MediaDownloadFailed { details: String }, #[error(\"fetch held for a blocked account\")] HeldForBlockedAccount, #[error(\"invalid hex: {details}\")] InvalidHex { details: String }, #[error(\"invalid nostr identity: {details}\")] InvalidIdentity { details: String }, #[error(\"invalid key package event: {details}\")] InvalidKeyPackageEvent { details: String }, #[error(\"missing key package for {account} [{reason}]\")] MissingKeyPackage { account: String, reason: MissingKeyPackageReasonFfi, }, #[error(\"member {account} has no valid Marmot inbox relay\")] MissingMemberInboxRoute { account: String }, #[error(\"directory lookup did not complete\")] DirectoryLookupIncomplete { account: String }, #[error(\"publish failed: {details}\")] Publish { details: String }, #[error(\"event too large: {artifact} ({size_class})\")] EventTooLarge { artifact: OversizedArtifactFfi, size_class: EventSizeClassFfi, }, #[error(\"no usable relay\")] NoUsableRelay, #[error(\"ratchet tree blob upload failed\")] RatchetTreeBlobUploadFailed, #[error(\"current account follow list is unavailable\")] FollowListUnavailable, #[error(\"current account follow list is too large to update\")] FollowListTooLarge, #[error(\"transport closed\")] TransportClosed, #[error(\"marmot runtime root is already in use\")] RuntimeBusy, #[error(\"marmot account session is already in use\")] AccountSessionBusy, #[error(\"incomplete account setup requires explicit recovery\")] AccountSetupRecoveryRequired, #[error(\"durable account setup can be resumed by retrying\")] AccountSetupRetryRequired, #[error(\"onboarding action is unavailable or stale\")] OnboardingActionUnavailable, #[error(\"account must complete interactive onboarding\")] OnboardingRequired, #[error(\"account is not eligible for incomplete-setup reset\")] AccountSetupResetNotApplicable, #[error(\"recoverable KeyPackage setup state exists; retry instead of resetting\")] AccountSetupKeyPackageRecoveryAvailable, #[error(\"marmot runtime is shutting down\")] RuntimeStopping, #[error(\"host-managed attachment mode required\")] AttachmentModeRequired, #[error(\"automatic attachment approval requires a signed-in account\")] AttachmentAccountSignedOut, #[error(\"account catch-up failed: {details}\")] AccountCatchUp { details: String }, #[error(\"local account is not an admin of group {group_id_hex}\")] NotGroupAdmin { group_id_hex: String }, #[error(\"admin must self-demote before leaving group {group_id_hex}\")] AdminCannotSelfRemove { group_id_hex: String }, #[error(\"a leave request is already pending for group {group_id_hex}\")] LeaveAlreadyRequested { group_id_hex: String }, #[error(\"the leave for group {group_id_hex} is not blocked\")] LeaveNotBlocked { group_id_hex: String }, #[error(\"operation would remove the last admin from group {group_id_hex}\")] WouldRemoveLastAdmin { group_id_hex: String }, #[error(\"group {group_id_hex} cannot enable disbanding until all members support it\")] DisbandingUnsupportedMembers { group_id_hex: String, member_ids_hex: Vec<String>, }, #[error(\"group {group_id_hex} has not enabled disbanding\")] DisbandingNotEnabled { group_id_hex: String }, #[error(\"group {group_id_hex} cannot turn on account-devices now: {reason:?}\")] AccountDevicesActivationRefused { group_id_hex: String, reason: crate::conversions::AccountDevicesActivationFfi, }, #[error(\"group {group_id_hex} is disbanding or disbanded\")] GroupDisbanding { group_id_hex: String }, #[error(\"this device was removed from group {group_id_hex}\")] GroupRemoved { group_id_hex: String }, #[error(\"group {group_id_hex} is still catching up on missed changes\")] GroupCatchingUp { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change has not reached every relay yet\")] GroupCommitUndelivered { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change is still being sent\")] GroupCommitPending { group_id_hex: String }, #[error(\"member {member_id_hex} is not in group {group_id_hex}\")] MemberNotInGroup { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is already an admin of group {group_id_hex}\")] AlreadyAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is not an admin of group {group_id_hex}\")] NotAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"storage busy: {details}\")] StorageBusy { details: String }, #[error(\"storage closed: {details}\")] StorageClosed { details: String }, #[error(\"storage full: {details}\")] StorageFull { details: String }, #[error(\"account secret not found: {details}\")] SecretNotFound { details: String }, #[error(\"account keystore unavailable: {details}\")] KeystoreUnavailable { details: String }, #[error(\"passphrase cannot be empty\")] EmptyPassphrase, #[error(\"encrypted secret-key export failed: {details}\")] EncryptionFailed { details: String }, #[error(\"io error: {details}\")] Io { details: String }, #[error(\"external signer unavailable for account {account}\")] ExternalSignerUnavailable { account: String }, #[error(\"external signer did not answer for account {account}\")] ExternalSignerUnanswered { account: String }, #[error(\"external signer public key does not match account\")] ExternalSignerMismatch, #[error(\"{reason}\")] Nip46 { reason: crate::Nip46ErrorFfi }, #[error(\"external signer request was rejected or cancelled\")] ExternalSignerRejected, #[error(\"group {group_id_hex} has too many messages waiting to be sent\")] GroupSendQueueFull { group_id_hex: String }, #[error(\"group {group_id_hex} is unrecoverable and needs to be re-joined before sending\")] GroupUnrecoverableRepairRequired { group_id_hex: String }, #[error(\"invalid sticker data: {details}\")] InvalidSticker { details: String }, #[error(\"sticker pack or asset is unavailable\")] StickerNotFound, #[error(\"sticker network operation failed: {details}\")] StickerNetwork { details: String }, #[error(\"sticker import failed: {details}\")] StickerImport { details: String }, #[error(\"Signal sticker import is unavailable for external-signing accounts\")] StickerImportUnsupported, #[error(\"invalid emoji set: {details}\")] InvalidEmojiSet { details: String }, #[error(\"emoji set or emoji is unavailable\")] EmojiSetNotFound, #[error(\"emoji set network operation failed: {details}\")] EmojiSetNetwork { details: String }, #[error(\"emoji image is too large: {details}\")] EmojiImageTooLarge { details: String }, #[error(\"emoji image is unsupported: {details}\")] EmojiImageUnsupported { details: String }, #[error(\"emoji set limit reached: {details}\")] EmojiSetLimit { details: String }, #[error(\"emoji set changed; current version {current_event_id_hex}\")] EmojiSetChanged { current_event_id_hex: String }, #[error(\"emoji set install was cancelled\")] EmojiSetInstallCancelled, #[error(\"this device was unlinked from the account: {account_ref}\")] AccountUnlinked { account_ref: String }, #[error(\"group recovery requires a settled source\")] GroupRecoveryUnsettled { group_id_hex: String }, #[error(\"group recovery requires a fresh challenge\")] GroupRecoverySourceMismatch { group_id_hex: String }, #[error(\"{code}\")] Refused { code: String }, #[error(\"marmot runtime error: {details}\")] Runtime { details: String }, #[error(\"marmot account worker is busy catching up; operation was not started\")] AccountWorkerBusy, #[error(\"marmot account worker response timed out; operation completion is unknown\")] AccountWorkerResponseTimedOut, #[error(\"chat window requests require 1 to 100 rows\")] ChatWindowInvalidLimit, #[error(\"chat window changed; use the latest sequence\")] ChatWindowStale, #[error(\"visible anchor must belong to the retained window\")] ChatWindowAnchorOutside, #[error(\"chat window is closed; reopen it\")] ChatWindowClosed, #[error(\"chat window query failed: {details}\")] ChatWindowQuery { details: String }, #[error(\"invalid chat-list query: {reason}\")] InvalidChatListQuery { reason: crate::conversions::ChatListQueryErrorFfi, }, #[error(\"conversation window requests require 1 to 200 rows\")] ConversationWindowInvalidLimit, #[error(\"selected draft changed; refresh before retrying\")] MessageDraftRevisionConflict, #[error(\"conversation changed; refresh the sequence before retrying\")] ConversationWindowStale, #[error(\"revision belongs to another conversation window generation\")] ConversationWindowWrongGeneration, #[error(\"visible anchor must belong to the retained conversation window\")] ConversationWindowAnchorOutside, #[error(\"conversation window closed; reopen it\")] ConversationWindowClosed, #[error(\"conversation capture temporarily unavailable; retry pending\")] ConversationWindowNotReady, #[error(\"conversation operation timed out; accepted commands may still complete\")] ConversationWindowTimedOut, #[error(\"conversation opening mode and message target disagree\")] ConversationWindowInvalidTarget, #[error(\"conversation query failed: {details}\")] ConversationWindowQuery { details: String }, #[error(\"conversation presentation failed: {details}\")] ConversationWindowPresentation { details: String }, #[error(\"conversation target message is no longer retained\")] ConversationWindowMessageNotRetained, #[error(\"invalid app component: {details}\")] InvalidAppComponent { details: String }, #[error(\"no matching reaction to remove\")] ReactionNotFound, #[error(\"incompatible KeyPackage\")] IncompatibleKeyPackage, #[error(\"a relay check of this account is already running\")] RelayCheckRunning, #[error(\"critical relay warnings cannot be dismissed\")] RelayWarningNotDismissible, #[error(\"relay repair proposal is stale; refresh and confirm again\")] StaleRelayRepairProposal, #[error(\"invalid network policy: {details}\")] InvalidNetworkPolicy { details: String }, #[error(\"network policy is unavailable: {details}\")] NetworkPolicyUnavailable { details: String },}",
+          "before": "pub enum MarmotKitError {{ #[error(\"user is blocked\")] UserBlocked, #[error(\"block list synchronization unavailable\")] BlockListUnavailable, #[error(\"block list publication outcome uncertain\")] BlockPublicationUncertain, #[error(\"moderation reporting is not configured\")] ModerationReportingNotConfigured, #[error(\"invalid moderation report configuration: {details}\")] InvalidModerationReportConfig { details: String }, #[error(\"reported user public key is invalid\")] InvalidReportedPublicKey, #[error(\"an account cannot report itself\")] CannotReportSelf, #[error(\"too many moderation reports; try again later\")] ModerationReportRateLimited, #[error(\"edit target must be an available self-authored chat message\")] InvalidEditTarget, #[error(\"usage and diagnostics consent required\")] ConsentRequired, #[error(\"invalid product analytics configuration\")] InvalidProductAnalyticsConfiguration, #[error(\"unregistered or invalid product observation\")] InvalidProductObservation, #[error(\"identity already exists: {account}\")] DuplicateIdentity { account: String }, #[error(\"unknown account: {account_ref}\")] UnknownAccount { account_ref: String }, #[error(\"unknown group: {group_id_hex}\")] UnknownGroup { group_id_hex: String }, #[error(\"group invite is not pending\")] GroupInviteNotPending, #[error(\"a peer's quantum-safe key changed and is not yet confirmed\")] PeerPqKeyUnconfirmed, #[error(\"group was created but its local chat projection is unavailable: {group_id_hex}\")] CreatedGroupProjectionUnavailable { group_id_hex: String }, #[error(\"group was created but its original member report is unavailable: {group_id_hex}\")] CreatedGroupMemberReportUnavailable { group_id_hex: String }, #[error(\"group membership page exceeds the maximum of {max_groups} groups\")] InvalidGroupMembershipPage { max_groups: u64 }, #[error(\"cached identity page exceeds the maximum of {max_accounts} accounts\")] InvalidCachedIdentityPage { max_accounts: u64 }, #[error(\"public event preview batch exceeds the maximum of {max_references} references\")] InvalidPublicEventReferences { max_references: u64 }, #[error(\"group hydration pending: {group_id_hex}\")] GroupHydrationPending { group_id_hex: String }, #[error(\"direct conversation index is not ready; retry after account hydration\")] DirectConversationIndexNotReady, #[error(\"chat presentation preparation is incomplete; retry after local maintenance\")] ChatPresentationNotReady, #[error(\"invalid chat pin: {details}\")] InvalidChatPin { details: String }, #[error(\"invalid message draft: {details}\")] InvalidMessageDraft { details: String }, #[error(\"invalid media reference: {details}\")] InvalidMediaReference { details: String }, #[error( \"media reference was encrypted at epoch {source_epoch} but the group has moved off it (now at epoch {current_epoch}); upload it again\" )] MediaReferenceStaleEpoch { source_epoch: u64, current_epoch: u64, }, #[error( \"the group's epoch is unsettled, so media encrypted at epoch {source_epoch} cannot be sent yet; sync and send again\" )] MediaReferenceEpochUnsettled { source_epoch: u64 }, #[error(\"invalid media attachment [{kind}]: {details}\")] MediaAttachmentRejected { kind: crate::conversions::MediaAttachmentRejectionKindFfi, details: String, }, #[error(\"media is unfetchable under the current locator policy: {details}\")] MediaUnfetchable { details: String }, #[error(\"media download failed: {details}\")] MediaDownloadFailed { details: String }, #[error(\"fetch held for a blocked account\")] HeldForBlockedAccount, #[error(\"invalid hex: {details}\")] InvalidHex { details: String }, #[error(\"invalid nostr identity: {details}\")] InvalidIdentity { details: String }, #[error(\"invalid key package event: {details}\")] InvalidKeyPackageEvent { details: String }, #[error(\"missing key package for {account} [{reason}]\")] MissingKeyPackage { account: String, reason: MissingKeyPackageReasonFfi, }, #[error(\"member {account} has no valid Marmot inbox relay\")] MissingMemberInboxRoute { account: String }, #[error(\"directory lookup did not complete\")] DirectoryLookupIncomplete { account: String }, #[error(\"publish failed: {details}\")] Publish { details: String }, #[error(\"event too large: {artifact} ({size_class})\")] EventTooLarge { artifact: OversizedArtifactFfi, size_class: EventSizeClassFfi, }, #[error(\"no usable relay\")] NoUsableRelay, #[error(\"ratchet tree blob upload failed\")] RatchetTreeBlobUploadFailed, #[error(\"current account follow list is unavailable\")] FollowListUnavailable, #[error(\"current account follow list is too large to update\")] FollowListTooLarge, #[error(\"transport closed\")] TransportClosed, #[error(\"marmot runtime root is already in use\")] RuntimeBusy, #[error(\"marmot account session is already in use\")] AccountSessionBusy, #[error(\"incomplete account setup requires explicit recovery\")] AccountSetupRecoveryRequired, #[error(\"durable account setup can be resumed by retrying\")] AccountSetupRetryRequired, #[error(\"onboarding action is unavailable or stale\")] OnboardingActionUnavailable, #[error(\"account must complete interactive onboarding\")] OnboardingRequired, #[error(\"account is not eligible for incomplete-setup reset\")] AccountSetupResetNotApplicable, #[error(\"recoverable KeyPackage setup state exists; retry instead of resetting\")] AccountSetupKeyPackageRecoveryAvailable, #[error(\"marmot runtime is shutting down\")] RuntimeStopping, #[error(\"host-managed attachment mode required\")] AttachmentModeRequired, #[error(\"automatic attachment approval requires a signed-in account\")] AttachmentAccountSignedOut, #[error(\"account catch-up failed: {details}\")] AccountCatchUp { details: String }, #[error(\"local account is not an admin of group {group_id_hex}\")] NotGroupAdmin { group_id_hex: String }, #[error(\"admin must self-demote before leaving group {group_id_hex}\")] AdminCannotSelfRemove { group_id_hex: String }, #[error(\"a leave request is already pending for group {group_id_hex}\")] LeaveAlreadyRequested { group_id_hex: String }, #[error(\"the leave for group {group_id_hex} is not blocked\")] LeaveNotBlocked { group_id_hex: String }, #[error(\"operation would remove the last admin from group {group_id_hex}\")] WouldRemoveLastAdmin { group_id_hex: String }, #[error(\"group {group_id_hex} cannot enable disbanding until all members support it\")] DisbandingUnsupportedMembers { group_id_hex: String, member_ids_hex: Vec<String>, }, #[error(\"group {group_id_hex} has not enabled disbanding\")] DisbandingNotEnabled { group_id_hex: String }, #[error(\"group {group_id_hex} cannot turn on account-devices now: {reason:?}\")] AccountDevicesActivationRefused { group_id_hex: String, reason: crate::conversions::AccountDevicesActivationFfi, }, #[error(\"group {group_id_hex} is disbanding or disbanded\")] GroupDisbanding { group_id_hex: String }, #[error(\"this device was removed from group {group_id_hex}\")] GroupRemoved { group_id_hex: String }, #[error(\"group {group_id_hex} is still catching up on missed changes\")] GroupCatchingUp { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change has not reached every relay yet\")] GroupCommitUndelivered { group_id_hex: String }, #[error(\"group {group_id_hex}'s last change is still being sent\")] GroupCommitPending { group_id_hex: String }, #[error(\"member {member_id_hex} is not in group {group_id_hex}\")] MemberNotInGroup { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is already an admin of group {group_id_hex}\")] AlreadyAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"member {member_id_hex} is not an admin of group {group_id_hex}\")] NotAdmin { group_id_hex: String, member_id_hex: String, }, #[error(\"storage busy: {details}\")] StorageBusy { details: String }, #[error(\"storage closed: {details}\")] StorageClosed { details: String }, #[error(\"storage full: {details}\")] StorageFull { details: String }, #[error(\"account secret not found: {details}\")] SecretNotFound { details: String }, #[error(\"account keystore unavailable: {details}\")] KeystoreUnavailable { details: String }, #[error(\"passphrase cannot be empty\")] EmptyPassphrase, #[error(\"encrypted secret-key export failed: {details}\")] EncryptionFailed { details: String }, #[error(\"io error: {details}\")] Io { details: String }, #[error(\"external signer unavailable for account {account}\")] ExternalSignerUnavailable { account: String }, #[error(\"external signer did not answer for account {account}\")] ExternalSignerUnanswered { account: String }, #[error(\"external signer public key does not match account\")] ExternalSignerMismatch, #[error(\"{reason}\")] Nip46 { reason: crate::Nip46ErrorFfi }, #[error(\"external signer request was rejected or cancelled\")] ExternalSignerRejected, #[error(\"group {group_id_hex} has too many messages waiting to be sent\")] GroupSendQueueFull { group_id_hex: String }, #[error(\"group {group_id_hex} is unrecoverable and needs to be re-joined before sending\")] GroupUnrecoverableRepairRequired { group_id_hex: String }, #[error(\"invalid sticker data: {details}\")] InvalidSticker { details: String }, #[error(\"sticker pack or asset is unavailable\")] StickerNotFound, #[error(\"sticker network operation failed: {details}\")] StickerNetwork { details: String }, #[error(\"sticker import failed: {details}\")] StickerImport { details: String }, #[error(\"Signal sticker import is unavailable for external-signing accounts\")] StickerImportUnsupported, #[error(\"invalid emoji set: {details}\")] InvalidEmojiSet { details: String }, #[error(\"emoji set or emoji is unavailable\")] EmojiSetNotFound, #[error(\"emoji set network operation failed: {details}\")] EmojiSetNetwork { details: String }, #[error(\"emoji image is too large: {details}\")] EmojiImageTooLarge { details: String }, #[error(\"emoji image is unsupported: {details}\")] EmojiImageUnsupported { details: String }, #[error(\"emoji set limit reached: {details}\")] EmojiSetLimit { details: String }, #[error(\"emoji set changed; current version {current_event_id_hex}\")] EmojiSetChanged { current_event_id_hex: String }, #[error(\"emoji set install was cancelled\")] EmojiSetInstallCancelled, #[error(\"this device was unlinked from the account: {account_ref}\")] AccountUnlinked { account_ref: String }, #[error(\"group recovery requires a settled source\")] GroupRecoveryUnsettled { group_id_hex: String }, #[error(\"group recovery requires a fresh challenge\")] GroupRecoverySourceMismatch { group_id_hex: String }, #[error(\"{code}\")] Refused { code: String }, #[error(\"marmot runtime error: {details}\")] Runtime { details: String }, #[error(\"marmot account worker is busy catching up; operation was not started\")] AccountWorkerBusy, #[error(\"marmot account worker response timed out; operation completion is unknown\")] AccountWorkerResponseTimedOut, #[error(\"chat window requests require 1 to 100 rows\")] ChatWindowInvalidLimit, #[error(\"chat window changed; use the latest sequence\")] ChatWindowStale, #[error(\"visible anchor must belong to the retained window\")] ChatWindowAnchorOutside, #[error(\"chat window is closed; reopen it\")] ChatWindowClosed, #[error(\"chat window query failed: {details}\")] ChatWindowQuery { details: String }, #[error(\"invalid chat-list query: {reason}\")] InvalidChatListQuery { reason: crate::conversions::ChatListQueryErrorFfi, }, #[error(\"conversation window requests require 1 to 200 rows\")] ConversationWindowInvalidLimit, #[error(\"selected draft changed; refresh before retrying\")] MessageDraftRevisionConflict, #[error(\"conversation changed; refresh the sequence before retrying\")] ConversationWindowStale, #[error(\"revision belongs to another conversation window generation\")] ConversationWindowWrongGeneration, #[error(\"visible anchor must belong to the retained conversation window\")] ConversationWindowAnchorOutside, #[error(\"conversation window closed; reopen it\")] ConversationWindowClosed, #[error(\"conversation capture temporarily unavailable; retry pending\")] ConversationWindowNotReady, #[error(\"conversation operation timed out; accepted commands may still complete\")] ConversationWindowTimedOut, #[error(\"conversation opening mode and message target disagree\")] ConversationWindowInvalidTarget, #[error(\"conversation query failed: {details}\")] ConversationWindowQuery { details: String }, #[error(\"conversation presentation failed: {details}\")] ConversationWindowPresentation { details: String }, #[error(\"conversation target message is no longer retained\")] ConversationWindowMessageNotRetained, #[error(\"invalid app component: {details}\")] InvalidAppComponent { details: String }, #[error(\"no matching reaction to remove\")] ReactionNotFound, #[error(\"incompatible KeyPackage\")] IncompatibleKeyPackage, #[error(\"a relay check of this account is already running\")] RelayCheckRunning, #[error(\"critical relay warnings cannot be dismissed\")] RelayWarningNotDismissible, #[error(\"relay repair proposal is stale; refresh and confirm again\")] StaleRelayRepairProposal, #[error(\"invalid network policy: {details}\")] InvalidNetworkPolicy { details: String }, #[error(\"network policy is unavailable: {details}\")] NetworkPolicyUnavailable { details: String },}",
           "name": "MarmotKitError"
-        },
-        {
-          "after": "pub enum Nip46ErrorFfi {{ #[error(\"invalid NIP-46 configuration or protocol response\")] Invalid, #[error(\"invalid proxy configuration\")] ProxyConfig, #[error(\"remote signer unavailable\")] Unavailable, #[error(\"remote signer request publication failed\")] RelayPublish, #[error(\"remote signer rejected the request\")] Rejected, #[error(\"remote signer identity or signed event mismatch\")] Mismatch, #[error(\"remote signer request timed out\")] Timeout, #[error(\"remote signer request cancelled\")] Cancelled, #[error(\"remote signer session logged out\")] LoggedOut, #[error(\"remote signer does not support the method\")] Unsupported, #[error(\"remote signer permissions require approval\")] PermissionApprovalRequired, #[error(\"remote signer credential storage failed\")] Storage, #[error(\"local NIP-46 request queue full\")] Busy, #[error(\"remote signer disconnected\")] Disconnected, #[error(\"remote signer request not found\")] RequestNotFound, #[error(\"account already has a different NIP-46 pairing\")] AccountBound, #[error(\"NIP-46 client key already in use\")] ClientKeyInUse,}",
-          "before": "pub enum Nip46ErrorFfi {{ #[error(\"invalid NIP-46 configuration or protocol response\")] Invalid, #[error(\"invalid proxy configuration\")] ProxyConfig, #[error(\"remote signer unavailable\")] Unavailable, #[error(\"remote signer request publication failed\")] RelayPublish, #[error(\"remote signer rejected the request\")] Rejected, #[error(\"remote signer identity or signed event mismatch\")] Mismatch, #[error(\"remote signer request timed out\")] Timeout, #[error(\"remote signer request cancelled\")] Cancelled, #[error(\"remote signer session logged out\")] LoggedOut, #[error(\"remote signer does not support the method\")] Unsupported, #[error(\"remote signer permissions require approval\")] PermissionApprovalRequired, #[error(\"remote signer credential storage failed\")] Storage, #[error(\"remote signer is busy\")] Busy, #[error(\"remote signer disconnected\")] Disconnected, #[error(\"remote signer request not found\")] RequestNotFound,}",
-          "name": "Nip46ErrorFfi"
-        },
-        {
-          "after": "pub struct OnboardingOptionsFfi {{ pub default_relays: Vec<String>, pub discovery_relays: Vec<String>, #[uniffi(default = [])] pub inbox_relays: Vec<String>, #[uniffi(default = false)] pub create_missing_inbox_list: bool, #[uniffi(default = false)] pub pass_device_notice_when_none_found: bool, #[uniffi(default = false)] pub selected_relays_only: bool,}",
-          "before": "pub struct OnboardingOptionsFfi {{ pub default_relays: Vec<String>, pub discovery_relays: Vec<String>, #[uniffi(default = [])] pub inbox_relays: Vec<String>, #[uniffi(default = false)] pub create_missing_inbox_list: bool, #[uniffi(default = false)] pub pass_device_notice_when_none_found: bool,}",
-          "name": "OnboardingOptionsFfi"
-        },
-        {
-          "after": "pub struct RelayHealthRowFfi {{ pub url: String, pub roles: Vec<RelayRoleFfi>, pub state: RelayHealthStateFfi, pub fault: Option<RelayHealthFaultFfi>, pub liveness: RelayStatusFfi, pub checked_at_unix: Option<u64>, pub checking: bool, pub last_healthy_unix: Option<u64>, pub unhealthy_since_unix: Option<u64>, pub consecutive_failures: u32, pub capabilities: RelayCapabilitiesSummaryFfi,}",
-          "before": "pub struct RelayHealthRowFfi {{ pub url: String, pub roles: Vec<RelayRoleFfi>, pub state: RelayHealthStateFfi, pub fault: Option<RelayHealthFaultFfi>, pub liveness: RelayStatusFfi, pub checked_at_unix: Option<u64>, pub checking: bool,}",
-          "name": "RelayHealthRowFfi"
-        },
-        {
-          "after": "pub enum RelayRepairActionFfi {{ AddInboxRelay, RemoveInboxRelay, RemoveNip65Relay, TrimInboxRelays, TrimRelays,}",
-          "before": "pub enum RelayRepairActionFfi {{ AddInboxRelay, RemoveInboxRelay,}",
-          "name": "RelayRepairActionFfi"
-        },
-        {
-          "after": "pub enum RelayWarningKindFfi {{ InboxListEmpty, NoAllowedInboxRelay, InboxRelaysNotAllowed, SingleInboxRelay, InboxRelayFailing, TooManyInboxRelays, TooManyRelays, InboxRelayUnreachable, AllInboxRelaysUnreachable, Nip65RelayUnreachable, Nip65RelaysNotAllowed, RelayEventLimitTooSmall, InboxRelayRestrictsSenders, RelayRequiresHighPow,}",
-          "before": "pub enum RelayWarningKindFfi {{ InboxListEmpty, NoAllowedInboxRelay, InboxRelaysNotAllowed, SingleInboxRelay, InboxRelayFailing,}",
-          "name": "RelayWarningKindFfi"
         }
       ],
       "removed": []
