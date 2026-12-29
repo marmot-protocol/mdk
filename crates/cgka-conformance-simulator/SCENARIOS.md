@@ -689,10 +689,14 @@ These are real simulator scenarios that are still tied to Rust harness details.
 
 ### `convergence-e2e-group-events/v1`
 
-- Setup: Alice creates a four-member group. Alice and Bob race invite commits and each branch has an app payload. Carol
-  and Frank ingest through the real Nostr peeler path.
-- Expected: observers accept the selected branch payload, exclude the losing branch payload, and converge at epoch 2.
-- Reason: the trace does not yet carry enough selected-branch detail for a portable fixture.
+- Replay: `scenario_report_records_convergence_e2e_group_events` uses the observer prefix of
+  `convergence-e2e-delivery/v1` generator 2, seed 99, cases 2 (FIFO) and 1 (applications first).
+  Alice invites David then Grace while Bob invites Eve. Both branches publish a payload.
+- Expected: Carol and Frank stay at epoch 1 on the initial virtual tick. After 1,000 ms each reports one
+  1→3 change, adds David and Grace, and sees only Alice’s payload. Neither retracts Bob’s parked payload.
+  Stopping before the founder drain isolates the two reported changes.
+- The separate equal-depth harness race (`convergence_e2e_from_peeler_ingest_to_group_events`) checks
+  the winning identity at epoch 2, input dispositions and quiescence.
 
 ### `welcome_before_commit_rejects_commit_echo_cleanly_via_harness`
 
