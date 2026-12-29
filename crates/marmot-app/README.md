@@ -1398,4 +1398,11 @@ cargo test -p marmot-app -p marmot-app-tests --features test-policy-overrides
 cargo test -p marmot-app -p marmot-app-tests --features otlp-export
 ```
 
+Cargo and nextest normally enable an extra live read after read-state publications in integration tests.
+The startup (including retained history), DM, group-image and send benchmarks run each case in a fresh
+process without the runner’s package name. This keeps those test-only reads out of the timings while
+preserving the production publication path and the fixture assertions. The small startup and DM smoke
+cases exercise the same harness and check that the oracle ran zero times. Process startup is outside
+the reported timings.
+
 See [`AGENTS.md`](AGENTS.md) for the module map, invariants, and privacy-safe telemetry rules.

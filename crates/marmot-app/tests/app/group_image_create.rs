@@ -244,26 +244,8 @@ async fn run_measurement_matrix() {
     let _ = blossom.task.await;
 }
 
-fn run_benchmark(name: &'static str, body: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(body)
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 #[test]
 #[ignore = "group-image create benchmark; run via `just bench-group-image-create`"]
 fn prepared_group_image_create_measurement_matrix() {
-    run_benchmark("group-image-create-bench", || {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_stack_size(8 * 1024 * 1024)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(run_measurement_matrix());
-    });
+    crate::run_app_benchmark("group-image-create-bench", run_measurement_matrix);
 }

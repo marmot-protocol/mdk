@@ -7,6 +7,9 @@
     reason = "reads a relay's stored events with nostr-sdk's deprecated `fetch_events`"
 )]
 
+#[path = "support/benchmark.rs"]
+mod benchmark;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -62,9 +65,14 @@ fn use_fast_audit_batches(runtime: &MarmotAppRuntime) {
 
 const AUDIT_TRACKER_NON_BLOCKING_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[test]
 #[ignore = "diagnostic active-group send and publication timing matrix"]
-async fn active_group_send_timings() {
+fn active_group_send_timings() {
+    benchmark::run(run_active_group_send_timings);
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 16)]
+async fn run_active_group_send_timings() {
     for member_count in [2, 5, 9] {
         eprintln!("starting members={member_count}");
         let dir = tempfile::tempdir().unwrap();
@@ -195,9 +203,14 @@ async fn active_group_send_timings() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[ignore = "send latency and connection reuse diagnostic"]
-async fn send_connection_reuse() {
+fn send_connection_reuse() {
+    benchmark::run(run_send_connection_reuse);
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn run_send_connection_reuse() {
     // Warm-up plus thirty messages and pushes exceed the mock's 60-event
     // budget once group setup uses the same persistent connection.
     let relay = app_relay_builder()
