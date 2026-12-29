@@ -74,6 +74,16 @@ unused `pub` or feature-gated items.
 
 ## Cost
 
+- When writing or refactoring frequently edited async tests, prefer ordinary
+  synchronous helpers for cohesive fixture setup and related assertions.
+  For example, build a recovery request and check the resulting jobs in
+  separate helpers. Keep the awaits, timeout and ordering visible in the
+  test. Preserve the existing Tokio runtime, clock and task lifetimes.
+  [MDK measurements](https://github.com/marmot-protocol/mdk/issues/5157#issuecomment-8189137025)
+  showed faster warm rebuilds for some helper edits. Avoid bulk conversions
+  or a custom runtime just for compile speed. Before a performance-only
+  refactor, compare the same representative warm edits on both layouts
+  with the same test filter and features.
 - Add tests to an existing binary unless features, a nextest test group or
   process isolation need a new one. For a `[[bin]]` in a package with a
   library, set `test = false` and run its unit tests from the library
