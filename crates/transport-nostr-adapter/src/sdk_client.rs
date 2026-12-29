@@ -9510,9 +9510,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ambiguous_publish_timeout_resets_stale_durable_relay_before_retry() {
-        let (relay_url, connection_count, stale_connection_closed) =
-            stale_then_healthy_relay_url().await;
-        let endpoint = TransportEndpoint(relay_url);
+        let relay = stale_then_healthy_relay().await;
+        let endpoint = TransportEndpoint(relay.url);
         let client = Client::builder()
             .authenticator(nostr_sdk::authenticator::SignerAuthenticator::new(
                 SdkSigner(Arc::new(Keys::generate())),
@@ -9527,36 +9526,44 @@ mod tests {
         let first_sdk = sdk.clone();
         let first_endpoint = endpoint.clone();
         let first_dto = dto.clone();
-        let first_publish = tokio::spawn(async move {
+        let mut first_publish = tokio::spawn(async move {
             first_sdk
                 .publish_event(std::slice::from_ref(&first_endpoint), &first_dto, 1)
                 .await
         });
 
-        for _ in 0..100 {
-            if *connection_count.lock().await == 1 {
-                break;
+        tokio::select! {
+            result = &mut first_publish => {
+                panic!("first publish finished before reaching the stale connection: {result:?}");
             }
-            tokio::task::yield_now().await;
+            () = relay.first_publish_received.notified() => {}
+            () = hold_clock_until_wire_deadline() => {
+                panic!("the first publish must reach the stale connection");
+            }
         }
         assert_eq!(
-            *connection_count.lock().await,
+            relay.publishing_connections.load(Ordering::Acquire),
             1,
             "the first publish must reach the stale connection"
         );
 
         advance(SDK_RELAY_PUBLISH_OVERALL_WAIT + Duration::from_secs(1)).await;
-        first_publish
+        let err = first_publish
             .await
             .expect("first publish task must not panic")
             .expect_err("the stale connection must miss the acknowledgement deadline");
+        assert_eq!(
+            err.publish_endpoint_failures()[0].kind,
+            TransportEndpointFailureKind::PossiblyExposed,
+            "the first publish must fail ambiguously after reaching the stale socket"
+        );
 
         let health = sdk.relay_health().await;
         assert_eq!(
             health.terminated, 1,
             "an ambiguous timeout must invalidate the SDK's stale Connected status"
         );
-        stale_connection_closed.notified().await;
+        relay.stale_connection_closed.notified().await;
         tokio::time::resume();
 
         let retry = sdk
@@ -9564,7 +9571,7 @@ mod tests {
             .await
             .expect("the next publish must reconnect through a fresh socket");
         assert_eq!(retry.accepted.len(), 1);
-        assert_eq!(*connection_count.lock().await, 2);
+        assert_eq!(relay.publishing_connections.load(Ordering::Acquire), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -11879,27 +11886,40 @@ mod tests {
         (format!("ws://{addr}"), notify)
     }
 
-    async fn stale_then_healthy_relay_url() -> (String, Arc<Mutex<usize>>, Arc<tokio::sync::Notify>)
-    {
+    struct StaleThenHealthyRelay {
+        url: String,
+        first_publish_received: Arc<tokio::sync::Notify>,
+        publishing_connections: Arc<AtomicUsize>,
+        stale_connection_closed: Arc<tokio::sync::Notify>,
+    }
+
+    async fn stale_then_healthy_relay() -> StaleThenHealthyRelay {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let connection_count = Arc::new(Mutex::new(0));
-        let server_connection_count = connection_count.clone();
+        let first_publish_received = Arc::new(tokio::sync::Notify::new());
+        let server_first_publish_received = first_publish_received.clone();
+        let publishing_connections = Arc::new(AtomicUsize::new(0));
+        let server_publishing_connections = publishing_connections.clone();
         let stale_connection_closed = Arc::new(tokio::sync::Notify::new());
         let server_stale_connection_closed = stale_connection_closed.clone();
         tokio::spawn(async move {
+            let mut connection_number = 0usize;
             while let Ok((stream, _)) = listener.accept().await {
-                let connection_number = {
-                    let mut count = server_connection_count.lock().await;
-                    *count += 1;
-                    *count
-                };
+                connection_number += 1;
+                let first_publish_received = server_first_publish_received.clone();
+                let publishing_connections = server_publishing_connections.clone();
                 let stale_connection_closed = server_stale_connection_closed.clone();
                 tokio::spawn(async move {
                     let Ok(mut websocket) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
+                    let mut notified_first_publish = false;
                     while let Some(id) = next_publish_id(&mut websocket).await {
+                        publishing_connections.fetch_max(connection_number, Ordering::AcqRel);
+                        if connection_number == 1 && !notified_first_publish {
+                            notified_first_publish = true;
+                            first_publish_received.notify_one();
+                        }
                         // The first WebSocket models iOS's silently dead socket:
                         // writes appear to work but no OK or disconnect arrives.
                         // A fresh connection after MDK invalidates that socket is
@@ -11917,11 +11937,12 @@ mod tests {
                 });
             }
         });
-        (
-            format!("ws://{addr}"),
-            connection_count,
+        StaleThenHealthyRelay {
+            url: format!("ws://{addr}"),
+            first_publish_received,
+            publishing_connections,
             stale_connection_closed,
-        )
+        }
     }
 
     async fn hanging_connect_relay_url() -> String {
