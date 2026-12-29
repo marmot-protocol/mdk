@@ -936,11 +936,29 @@ impl AppClient {
         let settle = self.push_announce_timing.catch_up_settle;
         let timeout = self.push_announce_timing.catch_up_timeout;
         let mut earliest_ms: Option<u64> = None;
-        let mut consider = |wait_ms: Option<u64>| {
+        let record_wait = |earliest_ms: &mut Option<u64>, wait_ms: Option<u64>| {
             if let Some(ms) = wait_ms.filter(|ms| *ms > 0) {
-                earliest_ms = Some(earliest_ms.map_or(ms, |cur| cur.min(ms)));
+                *earliest_ms = Some(earliest_ms.map_or(ms, |cur| cur.min(ms)));
             }
         };
+        let consider_settle =
+            |earliest_ms: &mut Option<u64>, group_id: &GroupId, group_id_hex: &str| {
+                if matches!(
+                    self.push_gossip_gate(group_id_hex, None),
+                    PushGossipGate::Due
+                ) {
+                    record_wait(
+                        earliest_ms,
+                        self.push_fetch_clock
+                            .remaining_settle_ms_for(group_id, settle, now_ms),
+                    );
+                    record_wait(
+                        earliest_ms,
+                        self.push_fetch_clock
+                            .remaining_catch_up_timeout_ms_for(group_id, timeout, now_ms),
+                    );
+                }
+            };
 
         if let Ok(joining) = self.app.joining_group_push_gossip_states(&self.state.label) {
             for state in joining {
@@ -958,99 +976,49 @@ impl AppClient {
                     let remaining_window_ms =
                         effective_ms.saturating_sub(state.join_window_counted_ms);
                     let target_step_ms = remaining_window_ms.min(PUSH_JOIN_WINDOW_SAMPLE_MS);
-                    consider(self.push_fetch_clock.remaining_sample_ms_for(
-                        &group_id,
-                        target_step_ms,
-                        now_ms,
-                    ));
-                    consider(
+                    record_wait(
+                        &mut earliest_ms,
+                        self.push_fetch_clock.remaining_sample_ms_for(
+                            &group_id,
+                            target_step_ms,
+                            now_ms,
+                        ),
+                    );
+                    record_wait(
+                        &mut earliest_ms,
                         self.push_fetch_clock
                             .remaining_catch_up_timeout_ms_for(&group_id, timeout, now_ms),
                     );
-                } else if !self.announce_left_in_outbox(&group_id, Some(&state))
-                    && matches!(
-                        self.push_gossip_gate(&state.group_id_hex, None),
-                        PushGossipGate::Due
-                    )
-                {
-                    consider(
-                        self.push_fetch_clock
-                            .remaining_settle_ms_for(&group_id, settle, now_ms),
-                    );
-                    consider(
-                        self.push_fetch_clock
-                            .remaining_catch_up_timeout_ms_for(&group_id, timeout, now_ms),
-                    );
+                } else if !self.announce_left_in_outbox(&group_id, Some(&state)) {
+                    consider_settle(&mut earliest_ms, &group_id, &state.group_id_hex);
                 }
             }
         }
 
-        if let Ok(owed) = self.app.owed_group_push_announce_states(&self.state.label) {
-            for state in owed {
-                let Ok(group_id) = hex::decode(&state.group_id_hex).map(GroupId::new) else {
-                    continue;
-                };
-                if self.push_join_window(&group_id, Some(&state)) != PushJoinWindow::Open
-                    && !self.announce_left_in_outbox(&group_id, Some(&state))
-                    && matches!(
-                        self.push_gossip_gate(&state.group_id_hex, None),
-                        PushGossipGate::Due
-                    )
-                {
-                    consider(
-                        self.push_fetch_clock
-                            .remaining_settle_ms_for(&group_id, settle, now_ms),
-                    );
-                    consider(
-                        self.push_fetch_clock
-                            .remaining_catch_up_timeout_ms_for(&group_id, timeout, now_ms),
-                    );
-                }
-            }
-        }
-
-        if let Ok(due_retries) = self
+        let settle_candidates = self
             .app
-            .due_group_push_announce_retry_states(&self.state.label, now_ms)
-        {
-            for state in due_retries {
-                let Ok(group_id) = hex::decode(&state.group_id_hex).map(GroupId::new) else {
-                    continue;
-                };
-                if self.push_join_window(&group_id, Some(&state)) != PushJoinWindow::Open
-                    && !self.announce_left_in_outbox(&group_id, Some(&state))
-                    && matches!(
-                        self.push_gossip_gate(&state.group_id_hex, None),
-                        PushGossipGate::Due
-                    )
-                {
-                    consider(
-                        self.push_fetch_clock
-                            .remaining_settle_ms_for(&group_id, settle, now_ms),
-                    );
-                    consider(
-                        self.push_fetch_clock
-                            .remaining_catch_up_timeout_ms_for(&group_id, timeout, now_ms),
-                    );
-                }
+            .owed_group_push_announce_states(&self.state.label)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(
+                self.app
+                    .due_group_push_announce_retry_states(&self.state.label, now_ms)
+                    .unwrap_or_default(),
+            );
+        for state in settle_candidates {
+            let Ok(group_id) = hex::decode(&state.group_id_hex).map(GroupId::new) else {
+                continue;
+            };
+            if self.push_join_window(&group_id, Some(&state)) != PushJoinWindow::Open
+                && !self.announce_left_in_outbox(&group_id, Some(&state))
+            {
+                consider_settle(&mut earliest_ms, &group_id, &state.group_id_hex);
             }
         }
 
         for group_id in self.push_repairs.groups_awaiting_settle(now_ms) {
             let group_id_hex = hex::encode(group_id.as_slice());
-            if matches!(
-                self.push_gossip_gate(&group_id_hex, None),
-                PushGossipGate::Due
-            ) {
-                consider(
-                    self.push_fetch_clock
-                        .remaining_settle_ms_for(&group_id, settle, now_ms),
-                );
-                consider(
-                    self.push_fetch_clock
-                        .remaining_catch_up_timeout_ms_for(&group_id, timeout, now_ms),
-                );
-            }
+            consider_settle(&mut earliest_ms, &group_id, &group_id_hex);
         }
 
         earliest_ms.map(Duration::from_millis)
