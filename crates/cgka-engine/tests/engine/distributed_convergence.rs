@@ -5728,9 +5728,17 @@ fn in_horizon_unconsumed_proposal_survives_to_materialize_later_winning_branch()
 fn late_in_horizon_proposal_is_retained_and_materializes_winning_branch() {
     // Subcase 1: late past-epoch proposal arrives BEFORE the rival commit.
     {
+        let audit_dir = tempfile::tempdir().unwrap();
+        let audit_path = audit_dir.path().join("carol-late-proposal.audit.jsonl");
+        let recorder = crate::support::open_test_audit_recorder(&audit_path, "late-proposal-audit");
         let mut alice = client(b"alice-prop-a1");
         let mut bob = client(b"bob-prop-a1");
-        let (mut carol, carol_storage) = client_and_storage(b"carol-prop-a1");
+        let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut carol = build_client_with_storage_and_recorder(
+            b"carol-prop-a1",
+            carol_storage.clone(),
+            recorder,
+        );
         let dave_clock = ManualConvergenceClock::new(1_000, 10_000);
         let mut dave = build_client_with_storage_and_clock(
             b"dave-prop-a1",
@@ -5822,6 +5830,30 @@ fn late_in_horizon_proposal_is_retained_and_materializes_winning_branch() {
                 .iter()
                 .any(|member| member.id == bob.self_id())
         );
+
+        // Forensic audit must record the dormant-parking transition at Carol's
+        // current tip (epoch 2), not the proposal's source epoch (1).
+        drop(carol);
+        let audit_events = crate::support::read_operational_audit_rows(&audit_path);
+        let expected_prop_ref = crate::support::v5_msg_ref(&content_id(&leave_proposal));
+        assert!(
+            audit_events.iter().any(|event| matches!(
+                &event.kind,
+                AuditEventKind::MessageStateChanged {
+                    msg_id,
+                    previous_state: Some(previous_state),
+                    new_state,
+                    epoch,
+                    reason,
+                    ..
+                } if *msg_id == expected_prop_ref
+                    && previous_state == "created"
+                    && new_state == "convergence_deferred"
+                    && reason == "canonicalization_deferred"
+                    && *epoch == Some(2)
+            )),
+            "dormant proposal parking audit row must report current tip epoch 2: {audit_events:?}"
+        );
     }
 
     // Subcase 2: rival commit arrives BEFORE the late past-epoch proposal.
@@ -5886,6 +5918,225 @@ fn late_in_horizon_proposal_is_retained_and_materializes_winning_branch() {
         assert_message_state(&carol_storage, &leave_proposal, MessageState::Processed);
         assert_message_state(&carol_storage, &dave_commit_1, MessageState::Processed);
         assert_message_state(&carol_storage, &dave_commit_2, MessageState::Processed);
+    }
+}
+
+/// Regression: a late in-horizon unauthorized standalone proposal (such as a
+/// standalone `Update`) parked into convergence must never poison an unrelated
+/// valid rival commit at the same epoch. Tested in both arrival orders and
+/// checked against a peer that saw the unauthorized proposal directly at its
+/// source epoch.
+#[test]
+fn late_unauthorized_proposal_does_not_poison_unrelated_rival_commit() {
+    let build_unauthorized_update_proposal = |storage: &SqliteAccountStorage,
+                                              sender: &MemberId,
+                                              group_id: &GroupId|
+     -> TransportMessage {
+        let crypto = cgka_engine::provider::new_crypto();
+        let provider =
+            EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+        let (mut mls_group, signer) = load_group_and_signer(storage, sender, group_id);
+        let (msg_out, _) = mls_group
+            .propose_app_data_update(
+                &provider,
+                &signer,
+                GROUP_ADMIN_POLICY_COMPONENT_ID,
+                AppDataUpdateOperation::Update(vec![0u8].into()),
+            )
+            .expect("build unauthorized non-admin AppDataUpdate proposal");
+        let payload = msg_out.tls_serialize_detached().expect("serialize");
+        route(
+            TransportMessage {
+                id: hash_id(&payload),
+                payload,
+                timestamp: Timestamp(1_000),
+                source: TransportSource("unauth-prop".into()),
+                causal_deps: vec![],
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: group_id.as_slice().to_vec(),
+                },
+            },
+            group_id,
+        )
+    };
+
+    // Subcase 1: late unauthorized epoch-1 proposal arrives BEFORE Dave's
+    // independent rival commits; Subcase 2: Dave's rival commits arrive BEFORE
+    // the late unauthorized proposal (in the same collecting pass).
+    for proposal_first in [true, false] {
+        let mut alice = client(b"alice-unauth-prop");
+        let (mut bob, bob_storage) = client_and_storage(b"bob-unauth-prop");
+        let (mut carol, carol_storage) = client_and_storage(b"carol-unauth-prop");
+        let mut dave = client(b"dave-unauth-prop");
+        let mut erin_direct = client(b"erin-unauth-prop");
+
+        let group_id = joined_group(
+            "late-unauthorized-proposal",
+            vec![alice.self_id(), dave.self_id()],
+            &mut alice,
+            &mut [&mut bob, &mut carol, &mut dave, &mut erin_direct],
+        );
+
+        // Bob emits a standalone Update proposal at epoch 1 (forbidden by
+        // standalone proposal authorization policy).
+        let unauthorized_proposal =
+            build_unauthorized_update_proposal(&bob_storage, &bob.self_id(), &group_id);
+
+        // Reference peer Erin sees the unauthorized proposal directly at epoch 1.
+        let erin_outcome = erin_direct.ingest(unauthorized_proposal.clone()).unwrap();
+        assert!(
+            matches!(
+                erin_outcome,
+                IngestOutcome::Rejected {
+                    category: cgka_traits::ingest::ProposalRejectionCategory::AuthorizationFailed
+                }
+            ),
+            "reference peer at epoch 1 must reject standalone Update: {erin_outcome:?}"
+        );
+
+        // Carol advances to epoch 2 on Alice's branch.
+        let alice_commit = route(self_update(&mut alice, &group_id), &group_id);
+        carol.ingest(alice_commit.clone()).unwrap();
+        converge_at(&mut carol, &group_id, u64::MAX);
+        assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+
+        // Dave (still at epoch 1) builds an independent valid deeper branch
+        // (1 -> 2 -> 3) that does NOT reference Bob's unauthorized proposal.
+        let dave_commit_1 = route(self_update(&mut dave, &group_id), &group_id);
+        let dave_commit_2 = route(self_update(&mut dave, &group_id), &group_id);
+
+        erin_direct.ingest(alice_commit).unwrap();
+        erin_direct.ingest(dave_commit_1.clone()).unwrap();
+        erin_direct.ingest(dave_commit_2.clone()).unwrap();
+        converge_at(&mut erin_direct, &group_id, u64::MAX);
+        assert_eq!(erin_direct.epoch(&group_id).unwrap(), EpochId(3));
+
+        if proposal_first {
+            carol.ingest(unauthorized_proposal.clone()).unwrap();
+            assert_message_state(
+                &carol_storage,
+                &unauthorized_proposal,
+                MessageState::ConvergenceDeferred,
+            );
+            carol.ingest(dave_commit_1.clone()).unwrap();
+            carol.ingest(dave_commit_2.clone()).unwrap();
+        } else {
+            carol.ingest(dave_commit_1.clone()).unwrap();
+            carol.ingest(unauthorized_proposal.clone()).unwrap();
+            carol.ingest(dave_commit_2.clone()).unwrap();
+        }
+        converge_at(&mut carol, &group_id, u64::MAX);
+
+        assert_eq!(
+            carol.epoch(&group_id).unwrap(),
+            EpochId(3),
+            "unauthorized proposal must not strand Carol (proposal_first={proposal_first})"
+        );
+        assert_eq!(
+            carol.group_context(&group_id).unwrap().epoch(),
+            erin_direct.group_context(&group_id).unwrap().epoch(),
+            "Carol must converge with the peer that saw the proposal at epoch 1"
+        );
+        assert_message_state(
+            &carol_storage,
+            &unauthorized_proposal,
+            MessageState::EpochInvalidated,
+        );
+        assert_message_state(&carol_storage, &dave_commit_1, MessageState::Processed);
+        assert_message_state(&carol_storage, &dave_commit_2, MessageState::Processed);
+    }
+}
+
+/// Regression: a late past-epoch proposal arriving while a `Completed` pass
+/// still holds its fairness slot open (with no parked commit at its epoch)
+/// parks immediately in `ConvergenceDeferred` instead of lingering in `Created`
+/// and blocking quiescence snapshots.
+#[test]
+fn late_past_epoch_proposal_parks_during_fairness_hold_without_blocking_quiescence() {
+    let mut alice = client(b"alice-fair-prop");
+    let mut bob = client(b"bob-fair-prop");
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let mut carol =
+        build_client_with_storage_and_clock(b"carol-fair-prop", carol_storage.clone(), clock);
+
+    let group_id = joined_group(
+        "late-proposal-fairness-hold",
+        vec![alice.self_id(), carol.self_id()],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
+
+    // Bob creates a standalone SelfRemove proposal at epoch 1.
+    let leave_proposal = route(
+        proposal(
+            bob.send(SendIntent::Leave {
+                group_id: group_id.clone(),
+            })
+            .unwrap(),
+        ),
+        &group_id,
+    );
+
+    // Carol converges epoch 1 -> 2 on Alice's commit so a Completed pass with
+    // `fairness_slot_available = true` exists.
+    let alice_commit = route(self_update(&mut alice, &group_id), &group_id);
+    carol.ingest(alice_commit).unwrap();
+    converge_at(&mut carol, &group_id, u64::MAX);
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+    let completed = carol_storage
+        .convergence_pass(&group_id)
+        .unwrap()
+        .expect("completed pass exists");
+    assert_eq!(
+        completed.phase,
+        cgka_traits::ConvergencePassPhase::Completed
+    );
+    assert!(completed.fairness_slot_available);
+
+    // Queue a fair-scheduled admin intent so `load_or_open_convergence_pass`
+    // holds the fairness slot open on the Completed pass.
+    let queued_intent = QueuedOutboundIntent {
+        id: MessageId::new(vec![0xAB; 32]),
+        group_id: group_id.clone(),
+        intent: SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        },
+        created_at_ms: 10_000,
+        reissue_attempts: 0,
+    };
+    carol_storage
+        .put_queued_outbound_intent(&queued_intent)
+        .unwrap();
+
+    // Deliver Bob's late epoch-1 proposal while no commit at epoch 1 is parked.
+    let outcome = carol.ingest(leave_proposal.clone()).unwrap();
+    assert_eq!(
+        outcome,
+        IngestOutcome::Buffered {
+            group_id: group_id.clone(),
+            epoch: EpochId(1),
+        }
+    );
+    assert_message_state(
+        &carol_storage,
+        &leave_proposal,
+        MessageState::ConvergenceDeferred,
+    );
+    assert!(
+        carol_storage
+            .list_messages_in_states(&group_id, &[MessageState::Created], EpochId(0))
+            .unwrap()
+            .is_empty(),
+        "dormant past-epoch proposal during fairness hold must not linger in Created"
+    );
+    #[cfg(feature = "test-conformance-snapshot")]
+    {
+        let snapshot = carol.conformance_pending_work_snapshot(&group_id).unwrap();
+        assert_eq!(
+            snapshot.stored_created_messages, 0,
+            "dormant past-epoch proposal during fairness hold must not block quiescence: {snapshot:?}"
+        );
     }
 }
 

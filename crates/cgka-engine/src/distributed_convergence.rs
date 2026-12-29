@@ -680,30 +680,35 @@ impl<S: StorageProvider> Engine<S> {
         // The retained row and its pass membership are one durability
         // boundary. A crash may leave an unassigned row only when admission is
         // intentionally blocked by an unstable local mutation owner.
-        let (admission, opened, parked_dormant_proposal) =
+        let (admission, opened, parked_dormant_proposal_tip) =
             self.storage.with_transaction(|storage| {
                 storage.put_message(&record)?;
                 storage.put_processed_transport_id(group_id, &transport_id)?;
                 let (admission, opened) = self.admit_stored_message_to_convergence_pass(
                     group_id,
                     &content_id,
+                    projection.kind,
+                    source_epoch,
                     now,
                     defer_cutoff_freeze,
                 )?;
                 // A past-epoch proposal that did not open or join a pass (no
-                // parked commit at `source_epoch` is waiting for it, no active
-                // pass, and no fairness hold) parks atomically in
-                // `ConvergenceDeferred` so it stays out of `PASS_OPENING_STATES`
-                // and `OUTBOUND_GATING_STATES` while remaining loadable by any
-                // rival commit at `source_epoch` until `source_epoch` ages below
-                // the retained anchor floor.
-                let parked_dormant_proposal = matches!(
-                    admission,
+                // parked commit at `source_epoch` is waiting for it and no
+                // active pass) parks atomically in `ConvergenceDeferred` so it
+                // stays out of `PASS_OPENING_STATES` and
+                // `OUTBOUND_GATING_STATES` while remaining loadable by any
+                // rival commit at `source_epoch` until `source_epoch` ages
+                // below the retained anchor floor.
+                let parked_dormant_proposal_tip = match admission {
                     ConvergenceAdmissionOutcome::DormantNoPass { tip }
                         if projection.kind == OpenMlsContentKind::Proposal
-                            && source_epoch < tip.0
-                );
-                if parked_dormant_proposal {
+                            && source_epoch < tip.0 =>
+                    {
+                        Some(tip)
+                    }
+                    _ => None,
+                };
+                if parked_dormant_proposal_tip.is_some() {
                     storage.update_message_state(&content_id, MessageState::ConvergenceDeferred)?;
                 }
                 if admission == ConvergenceAdmissionOutcome::FrozenIntegrityFailure {
@@ -713,20 +718,18 @@ impl<S: StorageProvider> Engine<S> {
                     group.unrecoverable = true;
                     storage.put_group_keeping_roster(&group)?;
                 }
-                Ok::<(ConvergenceAdmissionOutcome, bool, bool), OpenMlsProjectionError>((
-                    admission,
-                    opened,
-                    parked_dormant_proposal,
-                ))
+                Ok::<(ConvergenceAdmissionOutcome, bool, Option<EpochId>), OpenMlsProjectionError>(
+                    (admission, opened, parked_dormant_proposal_tip),
+                )
             })?;
-        if parked_dormant_proposal {
+        if let Some(tip) = parked_dormant_proposal_tip {
             self.audit_group(
                 group_id,
                 crate::audit_helpers::message_state_transition_event(
                     hex::encode(content_id.as_slice()),
                     Some(MessageState::Created),
                     MessageState::ConvergenceDeferred,
-                    Some(EpochId(source_epoch)),
+                    Some(tip),
                     "canonicalization_deferred",
                 ),
             );
@@ -744,7 +747,7 @@ impl<S: StorageProvider> Engine<S> {
                 .epoch;
             self.realize_group_unrecoverable_for_frozen_pass(group_id, epoch);
         }
-        Ok(if parked_dormant_proposal {
+        Ok(if parked_dormant_proposal_tip.is_some() {
             BufferConvergenceDisposition::ParkedDormantProposal
         } else {
             BufferConvergenceDisposition::ActiveOrRetained
@@ -755,6 +758,8 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         group_id: &GroupId,
         message_id: &MessageId,
+        kind: OpenMlsContentKind,
+        source_epoch: u64,
         now: ConvergenceTime,
         defer_cutoff_freeze: bool,
     ) -> Result<(ConvergenceAdmissionOutcome, bool), OpenMlsProjectionError> {
@@ -769,6 +774,20 @@ impl<S: StorageProvider> Engine<S> {
         let Some(mut pass) = pass else {
             return Ok((ConvergenceAdmissionOutcome::DormantNoPass { tip }, opened));
         };
+        if pass.phase == ConvergencePassPhase::Completed {
+            // A Completed pass is returned only when its fairness slot is held
+            // open for a queued fair-scheduled intent. Keep a past-epoch
+            // proposal `Created` only when a parked commit at `source_epoch`
+            // is waiting for it; otherwise park it dormantly so it does not
+            // linger in `Created` or block quiescence snapshots.
+            if kind == OpenMlsContentKind::Proposal
+                && source_epoch < tip.0
+                && !self.has_deferred_commit_at_epoch(group_id, source_epoch)?
+            {
+                return Ok((ConvergenceAdmissionOutcome::DormantNoPass { tip }, opened));
+            }
+            return Ok((ConvergenceAdmissionOutcome::Retained, opened));
+        }
         if pass.phase != ConvergencePassPhase::Collecting {
             return Ok((ConvergenceAdmissionOutcome::Retained, opened));
         }
@@ -857,6 +876,29 @@ impl<S: StorageProvider> Engine<S> {
             .put_convergence_pass(&pass)
             .map_err(storage_projection_error)?;
         Ok((ConvergenceAdmissionOutcome::Admitted, opened))
+    }
+
+    fn has_deferred_commit_at_epoch(
+        &self,
+        group_id: &GroupId,
+        source_epoch: u64,
+    ) -> Result<bool, OpenMlsProjectionError> {
+        Ok(self
+            .storage
+            .list_messages_in_states(
+                group_id,
+                &[MessageState::ConvergenceDeferred],
+                EpochId(source_epoch),
+            )
+            .map_err(storage_projection_error)?
+            .into_iter()
+            .any(|record| {
+                crate::openmls_projection::decode_openmls_wire_projection(&record.payload)
+                    .is_some_and(|(_, projection)| {
+                        projection.kind == OpenMlsContentKind::Commit
+                            && projection.source_epoch == Some(source_epoch)
+                    })
+            }))
     }
 
     fn freeze_collecting_convergence_pass(
@@ -1220,7 +1262,7 @@ impl<S: StorageProvider> Engine<S> {
         let ceiling = base_epoch
             .0
             .saturating_add(policy.convergence.max_rewind_commits);
-        for (message_id, source_epoch) in retire_stale_convergence_deferred_commits(
+        for (message_id, from_state, source_epoch) in retire_stale_convergence_deferred_commits(
             self.storage.as_ref(),
             group_id,
             floor,
@@ -1230,7 +1272,7 @@ impl<S: StorageProvider> Engine<S> {
                 group_id,
                 crate::audit_helpers::message_state_transition_event(
                     hex::encode(message_id.as_slice()),
-                    Some(MessageState::ConvergenceDeferred),
+                    Some(from_state),
                     MessageState::EpochInvalidated,
                     Some(source_epoch),
                     "beyond_retained_anchor",

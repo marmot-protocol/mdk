@@ -295,13 +295,17 @@ fn with_replay_context<T>(
     .unwrap()
 }
 
-/// Probe a path of `commits` with `pending_proposals` spliced in by epoch.
-fn probe_path(
+/// Probe a path of `commits` with `pending_proposals` spliced in by epoch,
+/// returning both the probe outcome and any proposals rejected during replay.
+fn probe_path_with_rejections(
     storage: &SqliteAccountStorage,
     group_id: &GroupId,
     commits: &[TransportMessage],
     pending_proposals: &[TransportMessage],
-) -> super::CandidatePathProbeResult {
+) -> (
+    super::CandidatePathProbeResult,
+    Vec<crate::canonicalization::DroppedMessage>,
+) {
     let digests: Vec<_> = commits
         .iter()
         .map(|commit| {
@@ -310,7 +314,8 @@ fn probe_path(
                 .message_digest
         })
         .collect();
-    with_replay_context(
+    let mut rejected = Vec::new();
+    let result = with_replay_context(
         storage,
         group_id,
         &super::PrevalidatedOwnCommits::default(),
@@ -322,11 +327,12 @@ fn probe_path(
                 &digests,
                 &super::PendingReplayMessages::new(pending_proposals).unwrap(),
                 &mut super::ReplayBudget::for_pass(commits.len(), V1_MAX_REWIND_COMMITS),
-                &mut Vec::new(),
+                &mut rejected,
             )
         },
     )
-    .unwrap()
+    .unwrap();
+    (result, rejected)
 }
 
 #[test]
@@ -334,24 +340,30 @@ fn candidate_probe_preserves_a_real_proposal_rejection() {
     let (_root, storage, group_id, commits) = encrypted_replay_graph_fixture(2, 1, 1);
     assert_eq!(commits.len(), 1);
     let proposal = observer_self_update_proposal(&storage, &group_id);
-    match probe_path(
+    let proposal_id = hex::encode(proposal.id.as_slice());
+    let (probe, rejected) = probe_path_with_rejections(
         &storage,
         &group_id,
         &commits,
         std::slice::from_ref(&proposal),
-    ) {
-        super::CandidatePathProbeResult::RejectedProposal {
-            message_id,
-            category,
-        } => {
-            assert_eq!(message_id, hex::encode(proposal.id.as_slice()));
-            assert_eq!(
-                category,
-                cgka_traits::ingest::ProposalRejectionCategory::AuthorizationFailed
-            );
-        }
-        other => panic!("a real proposal rejection must remain typed: {other:?}"),
-    }
+    );
+    assert!(
+        matches!(
+            probe,
+            super::CandidatePathProbeResult::Materialized(Some(ref candidate))
+                if candidate.commit_message_ids == vec![hex::encode(commits[0].id.as_slice())]
+        ),
+        "an unrelated valid commit must still materialize past an unauthorized proposal: {probe:?}"
+    );
+    assert!(
+        rejected.iter().any(|drop| {
+            drop.message_id == proposal_id
+                && drop.kind == crate::canonicalization::MessageKind::Proposal
+                && drop.rejection_category
+                    == Some(cgka_traits::ingest::ProposalRejectionCategory::AuthorizationFailed)
+        }),
+        "a real proposal rejection must remain typed in rejected_proposals: {rejected:?}"
+    );
 }
 
 /// mdk#3226: past a fork, branches share epoch numbers but not epoch state.
@@ -371,8 +383,11 @@ fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
     });
     assert_eq!(storage.get_group(&group_id).unwrap().epoch.0, fork_epoch);
     let pending = std::slice::from_ref(&proposal);
+    let proposal_id = hex::encode(proposal.id.as_slice());
 
-    match probe_path(&storage, &group_id, std::slice::from_ref(&rival), pending) {
+    let (rival_probe, rival_rejected) =
+        probe_path_with_rejections(&storage, &group_id, std::slice::from_ref(&rival), pending);
+    match rival_probe {
         super::CandidatePathProbeResult::Materialized(Some(candidate)) => {
             assert_eq!(candidate.tip_epoch, fork_epoch + 1);
             assert_eq!(
@@ -383,21 +398,42 @@ fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
                 candidate
                     .observations
                     .contains(&super::OpenMlsReplayObservation::Ignored {
-                        message_id: hex::encode(proposal.id.as_slice()),
+                        message_id: proposal_id.clone(),
                         kind: super::OpenMlsContentKind::Proposal,
                     })
+            );
+            assert!(
+                rival_rejected.is_empty(),
+                "unauthenticated rival-branch proposal must not be recorded as a terminal rejection: {rival_rejected:?}"
             );
         }
         other => {
             panic!("the rival path must materialize past another branch's proposal: {other:?}")
         }
     }
-    // Where the proposal authenticates it is judged as before.
-    assert!(matches!(
-        probe_path(&storage, &group_id, std::slice::from_ref(&sealing_branch), pending),
-        super::CandidatePathProbeResult::RejectedProposal { message_id, .. }
-            if message_id == hex::encode(proposal.id.as_slice())
-    ));
+    // Where the proposal authenticates it is judged as before without
+    // poisoning an unrelated commit at the same epoch.
+    let (sealing_probe, sealing_rejected) = probe_path_with_rejections(
+        &storage,
+        &group_id,
+        std::slice::from_ref(&sealing_branch),
+        pending,
+    );
+    assert!(
+        matches!(
+            sealing_probe,
+            super::CandidatePathProbeResult::Materialized(Some(_))
+        ),
+        "sealing branch commit must still materialize: {sealing_probe:?}"
+    );
+    assert!(
+        sealing_rejected.iter().any(|drop| {
+            drop.message_id == proposal_id
+                && drop.rejection_category
+                    == Some(cgka_traits::ingest::ProposalRejectionCategory::AuthorizationFailed)
+        }),
+        "authenticated unauthorized proposal must be recorded as AuthorizationFailed: {sealing_rejected:?}"
+    );
 }
 
 #[test]

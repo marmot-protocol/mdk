@@ -234,24 +234,6 @@ impl CandidateSearch {
                             .or_insert(commit.source_epoch);
                         continue;
                     }
-                    CandidatePathProbeResult::RejectedProposal {
-                        message_id,
-                        category,
-                    } => {
-                        self.invalid_commit_drops.push(DroppedMessage {
-                            message_id,
-                            kind: MessageKind::Proposal,
-                            reason: DroppedMessageReason::InvalidAgainstCandidateState,
-                            rejection_category: Some(category),
-                        });
-                        self.invalid_commit_drops.push(DroppedMessage {
-                            message_id: commit.message.id.to_string(),
-                            kind: MessageKind::Commit,
-                            reason: DroppedMessageReason::InvalidAgainstCandidateState,
-                            rejection_category: None,
-                        });
-                        continue;
-                    }
                     CandidatePathProbeResult::InvalidCommit {
                         message_id,
                         rejection_category,

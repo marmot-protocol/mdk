@@ -311,9 +311,9 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   `MissingRetainedAnchor`. The eviction belongs to the authenticated Welcome join: alongside
   `delete_convergence_pass`, `do_join_welcome` calls
   `openmls_projection::retire_commits_superseded_by_replacement_welcome` in the same transaction, terminalizing
-  unresolved *commits* below the new copy's `MlsGroup::epoch()`. Bound it by locally derived authenticated epochs only,
-  keep it to commits (prior-interval applications may still decrypt, which is why a replacement Welcome records
-  `join_epoch = 0`), and never move it to a seam that reads inbound claims.
+  unresolved *commits* and *proposals* below the new copy's `MlsGroup::epoch()`. Bound it by locally derived
+  authenticated epochs only, leave application messages untouched (prior-interval applications may still decrypt,
+  which is why a replacement Welcome records `join_epoch = 0`), and never move it to a seam that reads inbound claims.
 - **A sibling's voluntary departure is local current-membership knowledge (mdk#2628 D99).** Only an authenticated
   `Proposal::SelfRemove` in an actually selected/applied staged commit records its source leaf's own-account tagged
   slot in `Group.self_removed_sibling_slots`; ordinary Remove, proposal receipt and candidate probes record nothing.
