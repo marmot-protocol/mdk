@@ -4240,42 +4240,7 @@ fn group_state_wake_uses_only_snapshotted_target_tokens() {
 
 #[test]
 fn recover_notification_updates_rebuilds_fresh_kind_1210_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = marmot_account::AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    app.notification_settings("alice").unwrap();
-    let local = account.account_id_hex.clone();
-    let actor = "bb".repeat(32);
-    let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
-    let change = cgka_traits::engine::GroupStateChange::MemberRemoved {
-        member: member_id_from_hex(&local),
-    };
-    let actor_id = member_id_from_hex(&actor);
-    let material =
-        cgka_traits::app_event::group_system_event_material(&group_id, 4, Some(&actor_id), &change)
-            .unwrap();
-    app.record_account_app_event_at(
-        "alice",
-        &crate::AppMessageProjection {
-            authority: None,
-            message_id_hex: material.message_id_hex.clone(),
-            source_message_id_hex: None,
-            direction: "system".to_owned(),
-            group_id_hex: material.group_id_hex,
-            sender: actor,
-            plaintext: material.content,
-            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
-            tags: material.tags,
-            source_epoch: Some(4),
-            retention: None,
-            recorded_at: Some(40),
-            origin_commit_id: Some("ab".repeat(32)),
-            moderation_grant: false,
-        },
-        40,
-    )
-    .unwrap();
+    let (_dir, app, local, message_id_hex) = recovery_kind_1210_app("system", None, false);
 
     let recovered = recover_notification_updates(&app, Some(40)).unwrap();
     assert_eq!(recovered.len(), 1);
@@ -4285,7 +4250,7 @@ fn recover_notification_updates_rebuilds_fresh_kind_1210_rows() {
     ));
     assert_eq!(
         recovered[0].notification_key,
-        format!("group-state:{local}:{}", material.message_id_hex)
+        format!("group-state:{local}:{message_id_hex}")
     );
 
     let stale = recover_notification_updates(&app, Some(41)).unwrap();
