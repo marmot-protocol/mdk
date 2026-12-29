@@ -5071,6 +5071,17 @@ impl MarmotApp {
             .groups_with_pending_retention_erasure()?)
     }
 
+    pub(crate) fn retry_pending_retention_erasure(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<SecureDeleteExpiredResult, AppError> {
+        Ok(self
+            .app_storage_for(label)?
+            .retry_pending_retention_erasure(group_id_hex)?
+            .into())
+    }
+
     pub(crate) fn earliest_retention_expiry_after(
         &self,
         label: &str,

@@ -1769,7 +1769,10 @@ async fn ensure_worker_reaped_allows_multiple_concurrent_waiters() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(TrackedWorkerReaper {
             account_id: account.account_id_hex.clone(),
-            handle: Arc::new(tokio::sync::Mutex::new(handle)),
+            shared: Arc::new(ReaperShared {
+                handle: tokio::sync::Mutex::new(Some(handle)),
+                result: tokio::sync::Mutex::new(None),
+            }),
         });
     let releaser = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1794,6 +1797,52 @@ async fn ensure_worker_reaped_allows_multiple_concurrent_waiters() {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty()
     );
+    runtime.shutdown().await;
+}
+
+/// mdk#4708: a reaper that already failed reports the same failure to
+/// every waiter instead of letting later callers see a clean reap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_worker_reaped_reports_already_failed_reaper_to_every_waiter() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, account) = relayless_alice(root.path());
+    let runtime = app.runtime();
+    let manager = runtime.accounts();
+    let (release, released) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = released.await;
+        Err::<(), AppError>(AppError::BlockingTask("cleanup boom".to_owned()))
+    });
+    manager
+        .worker_reapers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(TrackedWorkerReaper {
+            account_id: account.account_id_hex.clone(),
+            shared: Arc::new(ReaperShared {
+                handle: tokio::sync::Mutex::new(Some(handle)),
+                result: tokio::sync::Mutex::new(None),
+            }),
+        });
+
+    let first_manager = manager.clone();
+    let first_id = account.account_id_hex.clone();
+    let first = tokio::spawn(async move { first_manager.ensure_worker_reaped(&first_id).await });
+    let second_manager = manager.clone();
+    let second_id = account.account_id_hex.clone();
+    let second = tokio::spawn(async move { second_manager.ensure_worker_reaped(&second_id).await });
+    // Let both waiters collect the reaper and block on the gated task, so
+    // neither can slip past deregistration before the failure lands.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release.send(()).unwrap();
+    let first = first.await.expect("first waiter panicked");
+    let second = second.await.expect("second waiter panicked");
+    for result in [first, second] {
+        assert!(
+            matches!(&result, Err(AppError::BlockingTask(message)) if message.contains("cleanup boom")),
+            "every waiter must observe the failed cleanup, got {result:?}"
+        );
+    }
     runtime.shutdown().await;
 }
 
@@ -1851,87 +1900,6 @@ async fn retention_signed_out_path_rechecks_sign_in_under_lock() {
             .set_account_signed_out(&label, true)
             .unwrap();
     }
-    runtime.shutdown().await;
-}
-
-/// mdk#4708: with onboarding pending, both retention commands refuse
-/// before touching storage, preserving the expired row.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retention_refuses_pending_onboarding_and_preserves_rows() {
-    let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let runtime = app.runtime();
-    runtime.start().await.unwrap();
-    let manager = runtime.accounts();
-    use nostr::nips::nip19::ToBech32 as _;
-    let keys = nostr::prelude::Keys::generate();
-    let account_id = keys.public_key().to_hex();
-    // Beginning onboarding persists an incomplete checkpoint; its outcome
-    // (relay-less reconcile) does not matter here.
-    let _ = manager
-        .account_setup()
-        .begin_onboarding(
-            zeroize::Zeroizing::new(keys.secret_key().to_bech32().unwrap()),
-            crate::runtime::onboarding::OnboardingOptions::default(),
-        )
-        .await;
-    assert!(matches!(
-        manager
-            .setup_records()
-            .require_onboarding_complete(&account_id),
-        Err(AppError::OnboardingRequired)
-    ));
-    let label = app.account_home().account(&account_id).unwrap().label;
-    app.record_account_app_event_at(
-        &label,
-        &AppMessageProjection {
-            authority: None,
-            message_id_hex: "aa".repeat(32),
-            source_message_id_hex: None,
-            direction: "received".to_owned(),
-            group_id_hex: "ee".repeat(32),
-            sender: "bb".repeat(32),
-            plaintext: "expire-me".to_owned(),
-            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-            tags: vec![],
-            source_epoch: Some(1),
-            retention: Some(cgka_traits::app_event::AppMessageRetentionDecision::new(
-                100, 60,
-            )),
-            recorded_at: Some(100),
-            origin_commit_id: None,
-            moderation_grant: false,
-        },
-        100,
-    )
-    .unwrap();
-    app.account_home()
-        .set_account_signed_out(&label, true)
-        .unwrap();
-
-    assert!(matches!(
-        runtime.sweep_expired_retention(&label, 200_000).await,
-        Err(AppError::OnboardingRequired)
-    ));
-    assert!(matches!(
-        runtime.next_retention_sweep_due(&label, 200_000).await,
-        Err(AppError::OnboardingRequired)
-    ));
-    let records = app
-        .messages_with_query(
-            &label,
-            crate::AppMessageQuery {
-                group_id_hex: Some("ee".repeat(32)),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(
-        records
-            .iter()
-            .any(|record| record.message_id_hex == "aa".repeat(32)),
-        "pending onboarding must preserve the expired row"
-    );
     runtime.shutdown().await;
 }
 

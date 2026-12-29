@@ -2271,6 +2271,22 @@ impl SqliteAppStorage {
             .storage()
     }
 
+    /// Retry only the secure WAL checkpoint for a group's pending
+    /// retention erasure, without pruning any rows. Preserves the
+    /// caller's sweep deferral gates (clock skew, unread) while still
+    /// recovering the eviction hashes the original prune reported.
+    pub fn retry_pending_retention_erasure(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
+        let finish = finish_secure_delete_checkpoint_intent::<
+            crate::app::timeline::SecurePruneAppEventsResult,
+        >(self, SECURE_DELETE_RETENTION_OPERATION, group_id_hex)?;
+        let mut outcome = finish.result.unwrap_or_default();
+        outcome.erasure_pending = finish.erasure_pending;
+        Ok(outcome)
+    }
+
     fn secure_prune_app_events(
         &self,
         group_id_hex: &str,

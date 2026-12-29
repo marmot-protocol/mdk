@@ -138,28 +138,30 @@ impl MarmotApp {
         let scan =
             self.retention_expiry_scan(label, group_id_hex, raw_now_seconds, skew_now_seconds)?;
         let decision = decide_expired_group_action(&scan);
-        if decision != ExpiredGroupDecision::Prune {
-            // Retry a pending secure-erasure checkpoint from an earlier
-            // prune: the secure prune always finishes the durable intent,
-            // even when it deletes no rows this pass (mdk#4708).
-            self.secure_prune_read_expired_account_app_events(
-                label,
-                group_id_hex,
-                skew_now_seconds,
-            )?;
-        }
+        // Retry a pending secure-erasure checkpoint from an earlier prune
+        // without pruning rows: the deferral gates above (clock skew,
+        // unread) must preserve every row this pass, while the recovered
+        // eviction hashes still reach the host (mdk#4708).
+        let recovered = if decision != ExpiredGroupDecision::Prune {
+            self.retry_pending_retention_erasure(label, group_id_hex)?
+        } else {
+            SecureDeleteExpiredResult::default()
+        };
         match decision {
-            ExpiredGroupDecision::NoExpiredMessages => Ok(empty_group_outcome(
+            ExpiredGroupDecision::NoExpiredMessages => Ok(recovered_group_outcome(
                 group_id_hex,
                 RetentionSweepStatus::NoExpiredMessages,
+                recovered,
             )),
-            ExpiredGroupDecision::DeferClockSkew => Ok(empty_group_outcome(
+            ExpiredGroupDecision::DeferClockSkew => Ok(recovered_group_outcome(
                 group_id_hex,
                 RetentionSweepStatus::DeferredClockSkew,
+                recovered,
             )),
-            ExpiredGroupDecision::DeferUnread => Ok(empty_group_outcome(
+            ExpiredGroupDecision::DeferUnread => Ok(recovered_group_outcome(
                 group_id_hex,
                 RetentionSweepStatus::DeferredUnread,
+                recovered,
             )),
             ExpiredGroupDecision::Prune => {
                 let group_id_bytes = hex::decode(group_id_hex)?;
@@ -288,6 +290,21 @@ fn empty_group_outcome(
         media_ciphertext_sha256: Vec::new(),
         failure_kind: None,
     }
+}
+
+/// A deferred/no-work outcome carrying the eviction hashes recovered by a
+/// checkpoint-only erasure retry, so the host can purge attachments whose
+/// rows an earlier prune already deleted (mdk#4708).
+fn recovered_group_outcome(
+    group_id_hex: &str,
+    status: RetentionSweepStatus,
+    recovered: SecureDeleteExpiredResult,
+) -> RetentionSweepGroupOutcome {
+    let mut outcome = empty_group_outcome(group_id_hex, status);
+    outcome.pruned_messages = recovered.pruned_messages;
+    outcome.secrets_deleted = recovered.secrets_deleted;
+    outcome.media_ciphertext_sha256 = recovered.media_ciphertext_sha256;
+    outcome
 }
 
 fn pruned_group_outcome(
@@ -664,6 +681,71 @@ mod tests {
         assert!(timeline_ids().is_empty());
     }
 
+    /// mdk#4708: a checkpoint-only erasure retry must not bypass the
+    /// clock-skew gate — when one row is prunable but another expires
+    /// within the tolerance window, the sweep defers and preserves both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_clock_skew_preserves_rows_during_erasure_retry() {
+        use cgka_traits::app_event::AppMessageRetentionDecision;
+        use storage_sqlite::StoredAppEvent;
+
+        let (_dir, app) = retention_app();
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group("skew deferral", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let storage = app.account_storage("alice").unwrap().app_storage();
+        let record = |id: &str, at: u64| {
+            storage
+                .record_app_event_with_retention(
+                    &StoredAppEvent {
+                        group_id_hex: group_id_hex.clone(),
+                        message_id_hex: id.to_owned(),
+                        source_message_id_hex: Some(format!("src-{id}")),
+                        source_epoch: Some(1),
+                        direction: "received".to_owned(),
+                        sender: "bb".repeat(32),
+                        plaintext: "skew secret".to_owned(),
+                        kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                        tags: Vec::new(),
+                        recorded_at: at,
+                        received_at: at,
+                        origin_commit_id: None,
+                        moderation_grant: false,
+                    },
+                    Some(AppMessageRetentionDecision::new(at, 60)),
+                )
+                .unwrap();
+        };
+        record("msg-old-read", 1_000); // expires 1_060, long before the sweep
+        record("msg-borderline", 1_938); // expires 1_998, inside the tolerance window
+        app.mark_timeline_message_read("alice", &group_id_hex, "msg-old-read")
+            .unwrap();
+
+        // At 2_000s the scan sees a boundary row and defers on clock skew;
+        // the pending-erasure retry must not delete the older row instead.
+        let report = app
+            .sweep_expired_retention_for_label("alice", 2_000 * 1_000)
+            .unwrap();
+        let outcome = report
+            .groups
+            .iter()
+            .find(|outcome| outcome.group_id_hex == group_id_hex)
+            .expect("skew-deferred group reported");
+        assert_eq!(outcome.status, RetentionSweepStatus::DeferredClockSkew);
+        let mut ids: Vec<String> = timeline(&app, group_id_hex.clone())
+            .messages
+            .into_iter()
+            .map(|message| message.message_id_hex)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["msg-borderline", "msg-old-read"]);
+    }
+
     /// mdk#4708: when the secure WAL checkpoint behind a prune is deferred,
     /// the pending erasure keeps the group due after its last expired row
     /// is gone, and a later sweep retries the checkpoint to completion.
@@ -705,27 +787,24 @@ mod tests {
         app.mark_timeline_message_read("alice", &group_id_hex, "msg-deferred")
             .unwrap();
 
-        // Defer the checkpoint finish: deleting the intent row fails, so the
-        // prune commits with `erasure_pending` and keeps its intent.
         let path = app.account_storage_path("alice");
         let keys = app.account_home().load_signing_keys("alice").unwrap();
         let key = app
             .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
             .unwrap();
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        // Hold an open WAL read snapshot so the prune's checkpoint truncate
+        // returns Busy: the deletion commits with erasure pending, exactly
+        // as in production when a reader holds the snapshot (mdk#4708).
+        let snapshot = rusqlite::Connection::open(&path).unwrap();
         storage_sqlite::open_hardened_sqlcipher(
-            &conn,
+            &snapshot,
             &key,
             storage_sqlite::SqlCipherHardening::cipher_only(),
         )
         .unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER fail_finish BEFORE DELETE ON secure_delete_checkpoint_intents
-             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
-        )
-        .unwrap();
-        drop(conn);
+        snapshot
+            .execute_batch("BEGIN; SELECT count(*) FROM app_events;")
+            .unwrap();
 
         let sweep_now_ms = 2_000 * 1_000;
         let first = app
@@ -753,16 +832,7 @@ mod tests {
             "pending erasure keeps retention due with no expired rows left"
         );
 
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &conn,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
-        conn.execute_batch("DROP TRIGGER fail_finish").unwrap();
-        drop(conn);
+        drop(snapshot);
 
         app.sweep_expired_retention_for_label("alice", sweep_now_ms)
             .unwrap();
