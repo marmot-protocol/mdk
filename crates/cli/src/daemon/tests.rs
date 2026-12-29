@@ -1804,6 +1804,92 @@ async fn a_recorded_daemon_that_is_busy_or_silent_is_an_error() {
     }
 }
 
+/// Any other failure than an unused socket can hide a daemon that is alive.
+#[tokio::test]
+async fn daemon_status_says_not_running_only_when_nobody_listens() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let socket = elsewhere.path().join("wnd.sock");
+    let pid_path = default_pid_path(home.path());
+    std::fs::create_dir(pid_path.parent().expect("dev")).expect("create the dev directory");
+    write_pid_file(&pid_path).expect("write the pid file");
+    let mut cli = daemon_test_cli(crate::Command::Daemon {
+        command: DaemonCommand::Status,
+    });
+    cli.home = Some(home.path().to_owned());
+    cli.socket = Some(socket.clone());
+    let status = || run_daemon_command(cli.clone(), DaemonCommand::Status);
+    let listener = UnixListener::bind(&socket).expect("bind the socket");
+    let daemon = tokio::spawn(async move {
+        listener.accept().await.expect("a client to hang up on");
+        let (mut stream, _) = listener.accept().await.expect("a client to keep");
+        read_daemon_request(&mut stream).await.expect("request");
+        tokio::time::pause();
+        std::future::pending::<()>().await;
+    });
+
+    let hung_up = status().await;
+    let silent = status().await;
+    tokio::time::resume();
+    daemon.abort();
+    assert!(daemon.await.expect_err("the daemon is gone").is_cancelled());
+    let gone = status().await;
+
+    for alive in [hung_up, silent] {
+        let alive: serde_json::Value = serde_json::from_str(&alive.stdout).expect("JSON");
+        assert_eq!(alive["error"]["code"], "daemon_unavailable", "{alive}");
+    }
+    assert_eq!(gone.code, 0);
+    let gone: serde_json::Value = serde_json::from_str(&gone.stdout).expect("JSON");
+    let gone = &gone["result"];
+    assert_eq!(gone["running"], false, "{gone}");
+    assert_eq!(gone["home"], serde_json::json!(home.path()));
+    assert_eq!(gone["pid_file"], serde_json::json!(pid_path));
+    assert_eq!(gone["stale_pid"], std::process::id());
+    let denied = DaemonClientError::Connect {
+        socket,
+        source: ErrorKind::PermissionDenied.into(),
+    };
+    assert!(!denied.to_string().contains("not running"), "{denied}");
+}
+
+/// A daemon at its connection limit answers and hangs up without reading the
+/// request. These requests are too long to be written before it does.
+#[tokio::test]
+async fn a_busy_daemon_is_heard_although_it_never_reads_the_request() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket = home.path().join("wnd.sock");
+    let listener = UnixListener::bind(&socket).expect("bind the socket");
+    let daemon = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("client");
+            write_daemon_server_busy(stream).await;
+        }
+    });
+    let _daemon_guard = AbortDaemonTaskOnDrop(daemon.abort_handle());
+    let daemon = DaemonClient::new(&socket);
+    let cli = || {
+        let mut cli = daemon_test_cli(crate::Command::Daemon {
+            command: DaemonCommand::Status,
+        });
+        cli.account = Some("a".repeat(MAX_DAEMON_REQUEST_BYTES / 2));
+        cli
+    };
+
+    let executed = send_execute(&daemon, cli(), None, None).await;
+    let paired = send_nip46_pair(&daemon, cli()).await;
+    let subscription = DaemonRequest::MessagesSubscribe {
+        cli: Box::new(cli()),
+    };
+    let subscribed = stream_request(&daemon, &subscription, true).await;
+
+    for refused in [executed, paired] {
+        let err = refused.expect_err("the daemon is busy").err;
+        assert!(matches!(err, DaemonClientError::ServerBusy), "{err}");
+    }
+    assert_eq!(subscribed.expect("the daemon answers").code, 1);
+}
+
 struct AbortDaemonTaskOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortDaemonTaskOnDrop {

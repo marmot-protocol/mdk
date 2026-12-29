@@ -8,7 +8,7 @@ pub(crate) const DAEMON_SERVER_BUSY_MESSAGE: &str = "daemon connection capacity 
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonClientError {
-    #[error("daemon not running at {socket}: {source}")]
+    #[error("{} at {socket}: {source}", if nobody_listens(.source) { "daemon not running" } else { "cannot connect to the daemon" })]
     Connect {
         socket: PathBuf,
         source: std::io::Error,
@@ -29,15 +29,16 @@ impl DaemonClientError {
     /// Whether there is no daemon on the socket: nobody listens, or the path leads to no socket.
     /// After any other failure one can be alive, and then no command may run beside it.
     pub(crate) fn daemon_is_gone(&self) -> bool {
-        let Self::Connect { source, .. } = self else {
-            return false;
-        };
-        // A file that is no socket gives `ENOTSOCK` on macOS and `ConnectionRefused` on Linux.
-        matches!(
-            source.kind(),
-            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::ConnectionRefused
-        ) || source.raw_os_error() == Some(libc::ENOTSOCK)
+        matches!(self, Self::Connect { source, .. } if nobody_listens(source))
     }
+}
+
+fn nobody_listens(connect: &std::io::Error) -> bool {
+    // A file that is no socket gives `ENOTSOCK` on macOS and `ConnectionRefused` on Linux.
+    matches!(
+        connect.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::ConnectionRefused
+    ) || connect.raw_os_error() == Some(libc::ENOTSOCK)
 }
 
 /// Failed daemon execute with the original `Cli` and stdin secret sidecars when
@@ -216,9 +217,7 @@ pub(crate) async fn send_nip46_pair(
     let request = DaemonRequest::Nip46Pair { cli: Box::new(cli) };
     let result = async {
         let bytes = encode_daemon_request(&request)?;
-        let mut stream = daemon.connect().await?;
-        stream.write_all(&bytes).await?;
-        let mut reader = BufReader::new(stream);
+        let mut reader = send_frame(daemon.connect().await?, &bytes).await?;
         let mut line = String::new();
         loop {
             line.clear();
@@ -498,7 +497,27 @@ pub(crate) async fn send_request(
     exchange_daemon_request(&mut stream, &bytes).await
 }
 
-/// Write one request frame, then read the daemon's whole answer.
+/// Write one request frame. The daemon's answer is read from the result.
+///
+/// A daemon at its connection limit answers and hangs up without reading the
+/// request, so the write can fail although there is an answer. Then the answer
+/// says more than the write's error.
+async fn send_frame<S>(stream: S, frame: &[u8]) -> Result<BufReader<S>, DaemonClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut stream = BufReader::new(stream);
+    if let Err(err) = stream.write_all(frame).await
+        && stream.fill_buf().await.map_or(true, <[u8]>::is_empty)
+    {
+        return Err(err.into());
+    }
+    Ok(stream)
+}
+
+/// Write one request frame, then read the daemon's answer, which is one line.
+/// What follows it is nothing, or on Linux a reset by a daemon that never read
+/// the request.
 ///
 /// The client does not half-close its write side. The daemon reads only up to
 /// the frame's newline, so it may answer and close before a half-close runs,
@@ -512,9 +531,11 @@ pub(crate) async fn exchange_daemon_request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    stream.write_all(frame).await?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).await?;
+    send_frame(stream, frame)
+        .await?
+        .read_until(b'\n', &mut response)
+        .await?;
     if response.is_empty() {
         return Err(DaemonClientError::EmptyResponse);
     }
@@ -546,10 +567,7 @@ pub(crate) async fn stream_request(
     json_output: bool,
 ) -> Result<CliOutput, DaemonClientError> {
     let bytes = encode_daemon_request(request)?;
-    let mut stream = daemon.connect().await?;
-    stream.write_all(&bytes).await?;
-
-    let mut reader = BufReader::new(stream);
+    let mut reader = send_frame(daemon.connect().await?, &bytes).await?;
     let mut line = String::new();
     let mut had_error = false;
     loop {
@@ -562,10 +580,14 @@ pub(crate) async fn stream_request(
         if response.stream_end {
             break;
         }
-        if response.error.is_some() {
-            had_error = true;
-        }
         write_client_stream_response(json_output, &response)?;
+        if let Some(error) = response.error {
+            had_error = true;
+            // A busy daemon hangs up after this line.
+            if error.code == DAEMON_SERVER_BUSY_CODE {
+                break;
+            }
+        }
     }
 
     Ok(CliOutput {

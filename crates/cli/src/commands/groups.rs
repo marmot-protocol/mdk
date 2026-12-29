@@ -571,13 +571,18 @@ async fn groups_command_once(
             app.status(&account.label)?;
             let group_id = normalize_group_id_hex(&group_id)?;
             let group = require_group(app, &account.label, &group_id)?;
+            let relays = group.nostr_routing.relays;
+            let plain: Vec<_> = relays
+                .iter()
+                .map(|relay| terminal_safe_text(relay))
+                .collect();
             Ok(CommandOutput {
-                plain: terminal_safe_text(&group.endpoint),
+                plain: plain.join("\n"),
                 json: json!({
                     "account_id": account.account_id_hex,
                     "npub": npub_for_account_id(&account.account_id_hex)?,
                     "group_id": group_id,
-                    "relays": [group.endpoint],
+                    "relays": relays,
                 }),
             })
         }
@@ -1922,6 +1927,55 @@ mod tests {
         assert_eq!(accepted.profile.name, "invite still in flight");
         assert!(!accepted.pending_confirmation);
         assert!(!accepted.archived);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn groups_relays_names_every_relay_of_the_group() {
+        let first = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let second = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let mut relays = vec![
+            first.url().await.to_string(),
+            second.url().await.to_string(),
+        ];
+        // A group stores its relays in this order.
+        relays.sort();
+        let home = tempfile::tempdir().unwrap();
+        let account_home = AccountHome::open(home.path());
+        account_home.create_account("alice").unwrap();
+        let app = MarmotApp::with_relays_and_account_home_and_config(
+            home.path(),
+            relays.clone(),
+            account_home.clone(),
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        )
+        .unwrap();
+        let run = |command| {
+            crate::commands::run_one_shot(&account_home, &app, command, None, None, None, None)
+        };
+        let created = run(crate::Command::Group {
+            command: crate::GroupCommand::Create {
+                name: "two relays".into(),
+                members: Vec::new(),
+                description: None,
+            },
+            accept_stale: false,
+            accept_undelivered: false,
+        })
+        .await
+        .unwrap();
+
+        let shown = run(crate::Command::Groups {
+            command: GroupsCommand::Relays {
+                group_id: created.json["group_id"].as_str().unwrap().to_owned(),
+            },
+            accept_stale: false,
+            accept_undelivered: false,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(shown.json["relays"], json!(relays));
+        assert_eq!(shown.plain, relays.join("\n"));
     }
 
     #[tokio::test]

@@ -898,6 +898,8 @@ wn daemon stop
   one it recorded in the home. They run without it only when it is gone: a daemon that is busy or cannot be reached
   makes them fail. `wn daemon status` and `wn daemon stop` handle daemon access directly. Use `--socket` or `WN_SOCKET`
   to target a specific daemon.
+- `wn daemon status` prints `daemon not running` and exits 0 only when nobody listens on the socket. When a daemon may be
+  there but is busy, cannot be reached or does not answer within a minute, the command fails.
 - `wnd` answers on its socket as soon as it binds it, before it has opened its accounts, which the runtime allows 45
   seconds. Meanwhile `wn daemon status` prints `daemon starting` (`"starting": true` in `--json`), `wn daemon stop`
   stops it, and other commands wait until the accounts are open.

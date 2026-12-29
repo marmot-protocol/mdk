@@ -792,7 +792,8 @@ fn search_messages(
         .filter(|message| message.plaintext.contains(query))
         .collect::<Vec<_>>();
     if let Some(limit) = limit {
-        matches.truncate(limit);
+        // Oldest first, so the newest matches are the last ones.
+        matches.drain(..matches.len().saturating_sub(limit));
     }
     Ok(matches)
 }

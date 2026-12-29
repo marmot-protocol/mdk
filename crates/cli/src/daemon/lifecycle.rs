@@ -205,7 +205,7 @@ pub(crate) async fn run_daemon_command(cli: Cli, command: DaemonCommand) -> CliO
         DaemonCommand::Status => {
             let home = resolve_home(cli.home.clone());
             match find_daemon(&cli, &home).await {
-                Ok(daemon) => status_daemon(cli.json, &daemon).await,
+                Ok(daemon) => status_daemon(cli.json, &daemon, &home).await,
                 Err(output) => output,
             }
         }
@@ -753,37 +753,33 @@ fn process_running(pid: u32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
-pub(crate) async fn status_daemon(json: bool, daemon: &DaemonClient) -> CliOutput {
+pub(crate) async fn status_daemon(json: bool, daemon: &DaemonClient, home: &Path) -> CliOutput {
     let socket = daemon.socket();
-    let status = match daemon.status().await {
+    let status = tokio::time::timeout(DAEMON_START_TIMEOUT, daemon.status())
+        .await
+        .unwrap_or_else(|elapsed| Err(std::io::Error::from(elapsed).into()));
+    let status = match status {
         Ok(status) => status,
-        Err(err @ DaemonClientError::ServerBusy) => {
-            return daemon_error(json, DAEMON_SERVER_BUSY_CODE, err.to_string());
-        }
-        Err(_) => {
-            let home = socket
-                .parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf);
-            let stale_pid = home
-                .as_deref()
-                .and_then(|home| read_pid_file(&default_pid_path(home)).ok().flatten());
+        Err(err) if err.daemon_is_gone() => {
+            let pid_file = default_pid_path(home);
             DaemonStatus {
                 running: false,
                 starting: false,
                 socket: socket.to_path_buf(),
                 pid: None,
-                pid_file: home.as_deref().map(default_pid_path),
-                stale_pid,
+                stale_pid: read_pid_file(&pid_file).ok().flatten(),
+                pid_file: Some(pid_file),
                 started_at: None,
-                log: home.as_deref().map(default_log_path),
-                home,
+                log: Some(default_log_path(home)),
+                home: Some(home.to_path_buf()),
                 last_runtime_activity: None,
                 relay_health: None,
                 device_groups: false,
                 client_token_send: false,
             }
         }
+        // A daemon can be alive behind every other failure.
+        Err(err) => return daemon_error(json, daemon_error_code(&err), err.to_string()),
     };
     let plain = if status.running && status.starting {
         format!("daemon starting\nsocket: {}", socket.display())

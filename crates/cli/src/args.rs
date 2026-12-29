@@ -1281,14 +1281,14 @@ pub(crate) enum MessageCommand {
         group_id: String,
         #[arg(help = "Search query")]
         query: String,
-        #[arg(long, help = "Maximum number of results to return")]
+        #[arg(long, help = "Maximum number of results to return, the newest ones")]
         limit: Option<usize>,
     },
     #[command(name = "search-all", about = "Search messages across all local groups")]
     SearchAll {
         #[arg(help = "Search query")]
         query: String,
-        #[arg(long, help = "Maximum number of results to return")]
+        #[arg(long, help = "Maximum number of results to return, the newest ones")]
         limit: Option<usize>,
     },
     #[command(about = "Subscribe to live message updates through the daemon")]
