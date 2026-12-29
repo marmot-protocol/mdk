@@ -3794,6 +3794,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listed_directory_read_with_cut_off_cancels_on_shutdown() {
+        let keys = Keys::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let stalled_server = tokio::spawn({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                accepted.notify_one();
+                std::future::pending::<()>().await;
+                drop(stream);
+            }
+        });
+        let plane =
+            crate::MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(120), true);
+        let read = tokio::spawn({
+            let plane = plane.clone();
+            let pubkey = keys.public_key().to_hex();
+            let stalled = stalled.clone();
+            async move {
+                plane
+                    .fetch_listed_directory_events(
+                        vec![stalled],
+                        vec![DirectoryEventQuery::new(1, vec![pubkey], 4)],
+                        DirectoryReadWait::AfterRecords,
+                        Some(Instant::now() + Duration::from_secs(30)),
+                    )
+                    .await
+            }
+        });
+        accepted.notified().await;
+        plane.shutdown().await;
+        let err = read
+            .await
+            .unwrap()
+            .expect_err("shutdown must cancel inline cut-off listed reads");
+        stalled_server.abort();
+        let _ = stalled_server.await;
+        assert_eq!(err, DIRECTORY_PLANE_SHUTTING_DOWN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_fetch_distinguishes_stalled_endpoints_from_closed_and_truncated() {
         let keys = Keys::generate();
         let note_a = signed_event(&keys, Kind::from(1_u16), "a");

@@ -94,7 +94,11 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   applies that budget to connect and read together and keeps verified partial records. Both report unfinished relays
   as incomplete, record timed-out or settle-aborted relays in `DirectoryFetchOutcome::stalled_endpoints` (disjoint
   from `complete_endpoints`, excluding `CLOSED`/`more`/`auth`/truncated replies), and coalesce separately from each
-  other and from a full read.
+  other and from a full read. `MarmotRelayPlane::fetch_listed_directory_events` admits up to
+  `MAX_LISTED_DIRECTORY_READ_ENDPOINTS` (two ordinary routes, 32) for published relay-list reads while keeping
+  ordinary routes at `MAX_RELAY_ENDPOINTS_PER_ROUTE` (16); when given a stage `cut_off`, the read runs inline on the
+  caller's task (without coalescing different deadlines, tracked by `shutdown_cancel` so `shutdown()` cancels it with
+  `DIRECTORY_PLANE_SHUTTING_DOWN` without joining it) and returns completed relays' verified records at `cut_off`.
 - Recovery debt, retry selection and native input qualification belong to the app's recovery runner.
   Bridge the runner's fence plans and borrowed source guards; never fetch history of the plane's own or schedule quiet-period
   repair here. Import actual loss before cursor authorization and retain placement/spill locking through the owner's

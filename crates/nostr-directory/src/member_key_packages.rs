@@ -56,12 +56,14 @@ const MEMBER_RESOLUTION_DEADLINE: Duration = Duration::from_secs(50);
 /// Relay-list and KeyPackage reads each send one REQ.
 const MEMBER_RESOLUTION_READ_WORST: Duration = Duration::from_secs(8);
 /// Under Partial, how long after the start each step that waits for the whole
-/// set may wait. At its cut-off the members that cleared the step go on and
-/// the rest report `Incomplete`. A step that ends sooner leaves its time to
-/// the steps after it. Each cut-off leaves every later step one wave at its
-/// worst: a discovery hop is a batch read and its single-author retry, a
-/// KeyPackage batch is one read, and the single-author read that decides a
-/// member is one more. Atomic resolution has no cut-offs.
+/// set may wait. At its cut-off a listed read stops waiting for unfinished
+/// relays and returns verified records from relays that finished before the
+/// cut-off; any batch that has not answered leaves its members `Incomplete`.
+/// A step that ends sooner leaves its time to the steps after it. Each cut-off
+/// leaves every later step one wave at its worst: a discovery hop is a batch
+/// read and its single-author retry, a KeyPackage batch is one read, and the
+/// single-author read that decides a member is one more. Atomic resolution has
+/// no cut-offs.
 const PARTIAL_KEY_PACKAGE_BATCH_CUT_OFF: Duration =
     MEMBER_RESOLUTION_DEADLINE.saturating_sub(MEMBER_RESOLUTION_READ_WORST);
 const PARTIAL_OUTBOX_HOP_CUT_OFF: Duration =
@@ -551,6 +553,7 @@ mod tests {
             relay_records: Vec::new(),
             completed_relay_records: Vec::new(),
             tied_relays: Vec::new(),
+            indexer_supplemented_write_relays: false,
             relay_list_coverage: RelayListCoverage::Unconfirmed,
         }
     }
@@ -1121,6 +1124,10 @@ struct MemberTarget {
     /// Outboxes of a served relay list that ties the remembered one on its
     /// timestamp but names other relays. KeyPackage reads include them.
     tied_relays: Vec<String>,
+    /// True when discovery indexers supplied write relays for a member whose
+    /// directory/outbox lookup had none, so KeyPackage reads still include the
+    /// directory relays alongside the indexer-supplied outboxes.
+    indexer_supplemented_write_relays: bool,
     relay_list_coverage: RelayListCoverage,
 }
 
@@ -1658,6 +1665,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 relay_records: Vec::new(),
                 completed_relay_records: Vec::new(),
                 tied_relays: Vec::new(),
+                indexer_supplemented_write_relays: false,
                 relay_list_coverage: RelayListCoverage::Unconfirmed,
             });
         }
@@ -1868,6 +1876,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let mut primary = safe(&target.relay_lists.nip65.relays);
         if primary.is_empty() {
             primary = defaults.to_vec();
+        } else if target.indexer_supplemented_write_relays {
+            primary.extend(defaults.iter().cloned());
         }
         // A list can name one relay twice, spelled the same or with an
         // optional root slash, and a tied list can repeat the listed relays.
@@ -2029,7 +2039,17 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .iter()
             .map(|index| {
                 let lists = &targets[*index].relay_lists;
-                (lists.nip65.clone(), lists.inbox.clone())
+                let had_no_safe_write_relays = self
+                    .safe_discovered_relays(
+                        &lists.nip65.relays,
+                        "member KeyPackage relay discovery",
+                    )
+                    .is_empty();
+                (
+                    lists.nip65.clone(),
+                    lists.inbox.clone(),
+                    had_no_safe_write_relays,
+                )
             })
             .collect::<Vec<_>>();
         // Members who already have a usable inbox only need NIP-65 write
@@ -2051,7 +2071,16 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         if read.is_err() {
             return;
         }
-        for (index, (nip65, inbox)) in members.into_iter().zip(before) {
+        for (index, (nip65, inbox, had_no_safe_write_relays)) in members.into_iter().zip(before) {
+            let has_safe_write_relays = !self
+                .safe_discovered_relays(
+                    &targets[index].relay_lists.nip65.relays,
+                    "member KeyPackage relay discovery",
+                )
+                .is_empty();
+            if had_no_safe_write_relays && has_safe_write_relays {
+                targets[index].indexer_supplemented_write_relays = true;
+            }
             let lists = &targets[index].relay_lists;
             if targets[index].relay_list_coverage == RelayListCoverage::Confirmed
                 && (lists.nip65 != nip65 || lists.inbox != inbox)
@@ -2075,6 +2104,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         if endpoints.is_empty() {
             return Ok(RelayListResolution::default());
         }
+        // Configured directory relays keep the ordinary 16-endpoint route cap;
+        // only published relay lists use the 32-endpoint listed-read limit.
+        let endpoints = self
+            .relay_plane
+            .sanitize_relay_endpoints(endpoints, "member relay list discovery")
+            .map_err(DirectoryError::RelayDirectory)?;
         let first_hop = self
             .resolve_relay_list_hop(
                 targets,
@@ -2317,6 +2352,13 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         batch_cut_off: Option<tokio::time::Instant>,
     ) -> Result<(), DirectoryError> {
         let defaults = self.directory_source_relays(&[]);
+        let defaults = if defaults.is_empty() {
+            defaults
+        } else {
+            self.relay_plane
+                .sanitize_relay_endpoints(defaults, "member KeyPackage default discovery")
+                .map_err(DirectoryError::RelayDirectory)?
+        };
         let mut by_endpoints = BTreeMap::<Vec<TransportEndpoint>, Vec<usize>>::new();
         for index in unresolved.iter().copied() {
             let mut endpoints = self.member_key_package_routes(&targets[index], &defaults);

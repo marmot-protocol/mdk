@@ -523,7 +523,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .await?;
         let mut source_relays =
             self.safe_discovered_relays(&relay_lists.nip65.relays, "key package directory fetch");
-        if source_relays.is_empty() {
+        let listed_source = !source_relays.is_empty();
+        if !listed_source {
             source_relays = self.directory_source_relays(&[]);
         }
         if source_relays.is_empty() {
@@ -531,17 +532,23 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 MissingRelayListKind::Nip65,
             ]));
         }
-        let outcome = self
-            .fetch_listed_relays(
+        let outcome = if listed_source {
+            self.fetch_listed_relays(
                 ListedRelayRead::Complete,
                 source_relays.clone(),
                 key_package_queries(vec![account_id_hex.to_owned()]),
                 None,
             )
             .await
-            .map_err(|error| {
-                DirectoryError::RelayDirectory(format!("fetch key packages: {error}"))
-            })?;
+        } else {
+            self.relay_plane
+                .fetch_directory_events_with_completion(
+                    source_relays.clone(),
+                    key_package_queries(vec![account_id_hex.to_owned()]),
+                )
+                .await
+        }
+        .map_err(|error| DirectoryError::RelayDirectory(format!("fetch key packages: {error}")))?;
         self.journal_key_package_records(account_id_hex, &outcome.records)
             .await?;
         let cached_entry = {
