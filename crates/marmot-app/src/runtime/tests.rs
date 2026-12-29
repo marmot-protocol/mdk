@@ -8455,6 +8455,103 @@ async fn failed_account_startup_preserves_ready_sibling() {
     runtime.shutdown().await;
 }
 
+/// An account that cannot start fails `start`, but holds back no work that
+/// concerns the whole runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_does_runtime_wide_work_when_an_account_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = MarmotApp::with_relays(dir.path(), vec![]);
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.set_usage_diagnostics_consent(true).unwrap();
+    let alice_client = open_runtime_local_test_client(&app, &runtime, "alice").await;
+
+    assert!(matches!(
+        runtime.start().await,
+        Err(AppError::AccountSessionBusy)
+    ));
+
+    assert!(runtime.shared.lifecycle().is_running());
+    assert!(
+        runtime.shared.product_worker.lock().unwrap().is_some(),
+        "product statistics are delivered"
+    );
+    assert!(
+        runtime.initial_directory_sync.lock().await.is_some(),
+        "the first directory sync is scheduled"
+    );
+    drop(alice_client);
+    runtime.shutdown().await;
+}
+
+/// A generated setup that cannot be read fails `start`, but the other accounts
+/// start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_brings_up_the_others_when_a_generated_setup_is_unreadable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = MarmotApp::with_relays(dir.path(), vec![]);
+    let home = app.account_home();
+    home.create_account("alice").expect("create alice");
+    let broken = home.create_account("broken").expect("create broken");
+    let setup_state = dir
+        .path()
+        .join("accounts")
+        .join(&broken.label)
+        .join(".account-setup.json");
+    fs_private::write_private(&setup_state, b"{").expect("damage the setup state");
+    let runtime = MarmotAppRuntime::new(app.clone());
+
+    assert!(matches!(
+        runtime.start().await,
+        Err(AppError::AccountHome(_))
+    ));
+
+    runtime
+        .accounts()
+        .worker_commands("alice")
+        .await
+        .expect("alice serves commands");
+    assert!(
+        runtime.initial_directory_sync.lock().await.is_some(),
+        "the first directory sync is scheduled"
+    );
+    runtime.shutdown().await;
+}
+
+/// Shutdown ends the directory worker once. A start that is still waiting for
+/// an account leaves no second one behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_overtaken_by_shutdown_leaves_no_directory_worker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = MarmotApp::with_relays(dir.path(), vec![]);
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let (reached, proceed) = install_local_open_gate(&app, "alice");
+    let past_directory_sync =
+        runtime.stall_shutdown_for_test(ShutdownTestPhase::InitialDirectorySync);
+
+    let starting = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.start().await }
+    });
+    wait_for_test_signal(reached, "alice open").await;
+    let stopping = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.shutdown().await }
+    });
+    past_directory_sync.wait_until_entered().await;
+    proceed.send(()).expect("release alice");
+    let _ = starting.await.expect("start task");
+
+    assert!(app.directory().take_sync_worker().is_none());
+    past_directory_sync.release();
+    stopping.await.expect("shutdown task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_worker_startup_is_suppressed_until_explicit_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
