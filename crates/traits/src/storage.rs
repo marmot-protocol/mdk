@@ -300,23 +300,24 @@ pub trait GroupStorage {
         Ok(())
     }
 
-    /// Opaque durable record of confirmed non-`SelfUpdate` local group
-    /// mutations authored by this device on its current copy of `group_id`.
-    /// Used by sibling recovery to require explicit confirmation whenever
-    /// auto-install cannot establish that those mutations survive replacement.
-    fn group_local_confirmed_mutations(
-        &self,
-        _group_id: &GroupId,
-    ) -> StorageResult<Option<Vec<u8>>> {
+    /// Whether this copy of `group_id` has authored any confirmed non-`SelfUpdate`
+    /// local group mutation (or has unknown pre-upgrade history).
+    ///
+    /// Returns `Ok(Some(false))` only when the backend explicitly verified that
+    /// this copy started fresh (`CreateGroup`, `JoinWelcome`, `ReInit` creation,
+    /// or explicit `confirm_group_rejoin`) and has confirmed no non-`SelfUpdate`
+    /// own commits since. Returns `Ok(None)` when absent or unsupported — callers
+    /// MUST fail closed on `None` or `Some(true)`.
+    fn group_authored_mutation(&self, _group_id: &GroupId) -> StorageResult<Option<bool>> {
         Ok(None)
     }
 
-    /// Persist or clear (`None`) the opaque durable record of confirmed local
-    /// group mutations for `group_id` inside the caller's transaction.
-    fn put_group_local_confirmed_mutations(
+    /// Persist or clear (`None`) `authored_group_mutation` for `group_id`
+    /// inside the caller's transaction.
+    fn put_group_authored_mutation(
         &self,
         _group_id: &GroupId,
-        _mutations: Option<&[u8]>,
+        _authored: Option<bool>,
     ) -> StorageResult<()> {
         Ok(())
     }

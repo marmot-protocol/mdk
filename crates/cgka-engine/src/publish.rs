@@ -284,17 +284,7 @@ impl<S: StorageProvider> Engine<S> {
                 let mut leaf_snapshot_before = None;
                 let mut roster_before = None;
                 let mut removed_leaf_indices = std::collections::BTreeSet::new();
-                let mut pre_merge_mutation_snapshot = None;
-                let own_device_tag = if has_pending_commit
-                    && kind != crate::epoch_manager::PendingKind::CreateGroup
-                    && !is_terminal_pending_kind
-                {
-                    // Unavailable device-group attribution must never block an
-                    // ordinary chat Commit; fall back to leaf signature keys.
-                    self.own_device_tag(storage).ok().flatten()
-                } else {
-                    None
-                };
+                let mut authored_non_self_update_mutation = false;
                 if has_pending_commit {
                     let mut pre_record = self.live_group_record_in(storage, &group_id)?;
                     // `staged` borrows `mls_group`; scope it so the subsequent
@@ -310,13 +300,13 @@ impl<S: StorageProvider> Engine<S> {
                             && !is_terminal_pending_kind
                             && !self_removed
                         {
-                            pre_merge_mutation_snapshot =
-                                crate::sibling_recovery::capture_pre_merge_own_commit_snapshot(
-                                    &mls_group,
-                                    staged,
-                                    self.identity.self_id(),
-                                    own_device_tag.as_ref(),
-                                )?;
+                            let class = crate::commit_class::classify_staged_commit(
+                                &mls_group,
+                                staged,
+                                Some(mls_group.own_leaf_index()),
+                            )?;
+                            authored_non_self_update_mutation =
+                                class != crate::commit_class::CommitClass::SelfUpdate;
                         }
                         crate::capability_manager::check_added_leaf_profiles(
                             pre_record.protocol_profile,
@@ -438,15 +428,8 @@ impl<S: StorageProvider> Engine<S> {
                             ),
                         );
                     }
-                    if let Some(pre_snapshot) = pre_merge_mutation_snapshot.take() {
-                        crate::sibling_recovery::record_confirmed_own_mutation_in(
-                            storage,
-                            &group_id,
-                            pre_snapshot,
-                            &mls_group,
-                            self.identity.self_id(),
-                            own_device_tag.as_ref(),
-                        )?;
+                    if authored_non_self_update_mutation {
+                        storage.put_group_authored_mutation(&group_id, Some(true))?;
                     }
                 }
 
@@ -519,6 +502,7 @@ impl<S: StorageProvider> Engine<S> {
                             via_welcome: None,
                         }),
                     )?;
+                    storage.put_group_authored_mutation(&group_id, Some(false))?;
                 }
                 crate::capability_manager::check_own_leaf(
                     &mls_group,

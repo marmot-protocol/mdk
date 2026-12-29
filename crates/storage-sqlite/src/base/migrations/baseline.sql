@@ -1983,7 +1983,7 @@ CREATE TABLE cgka_group_other_account_activity (
         ) WITHOUT ROWID;
 CREATE TABLE cgka_group_local_mutations (
             group_id BLOB PRIMARY KEY NOT NULL REFERENCES cgka_groups(id) ON DELETE CASCADE,
-            mutations BLOB NOT NULL
+            authored_group_mutation INTEGER NOT NULL CHECK(authored_group_mutation IN (0, 1))
         ) WITHOUT ROWID;
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);

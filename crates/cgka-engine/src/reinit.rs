@@ -3789,6 +3789,7 @@ impl<S: StorageProvider> Engine<S> {
                 via_welcome: None,
             }),
         )?;
+        storage.put_group_authored_mutation(new_group_id, Some(false))?;
         crate::group_lifecycle::persist_new_group_maintenance(
             storage,
             new_group_id,

@@ -4364,8 +4364,7 @@ fn delivery_only_rejection_and_wrapper_error_preserve_recovery_key_for_retry_car
 }
 
 #[test]
-fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition_and_allow_preserved_prefork()
- {
+fn authored_group_mutation_flag_fails_closed_and_resets_only_on_explicit_rejoin() {
     let coord_slot = slot(1);
     let req_slot = slot(2);
     let exp = future_expiry();
@@ -4538,20 +4537,83 @@ fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition
 
         let outcome =
             run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x81; 32]);
+        let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
+            welcome_id,
+            local_state_token,
+            ..
+        } = outcome
+        else {
+            panic!("aged-out fork-local RemoveMembers must still block silent auto-install");
+        };
+        assert_eq!(
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(true)
+        );
+
+        // Explicit `confirm_group_rejoin` resets `authored_group_mutation` to
+        // `Some(false)` on the newly joined epoch so a subsequent corroborated
+        // fork with only a SelfUpdate auto-heals silently!
+        let stored_w = bob2
+            .engine
+            .stored_welcome(&welcome_id, &local_state_token)
+            .unwrap();
+        let peeled_w = bob2
+            .engine
+            .peel_stored_sibling_recovery_welcome(&stored_w)
+            .unwrap()
+            .expect("peeled");
+        assert_eq!(
+            bob2.engine
+                .confirm_group_rejoin(&welcome_id, &local_state_token, peeled_w)
+                .unwrap(),
+            gid
+        );
+        assert_eq!(
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(false),
+            "explicit confirm_group_rejoin must reset authored_group_mutation to false"
+        );
+        let (owed_prev, _) = take_owed_recovery_welcome(&bob1, &gid);
         assert!(
-            matches!(
-                outcome,
-                SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
-            ),
-            "aged-out fork-local RemoveMembers must still block silent auto-install"
+            bob1.engine
+                .carry_sibling_recovery_welcome(&owed_prev.id, &[0x81; 32])
+                .unwrap()
+        );
+        assert!(
+            bob1.engine
+                .sibling_recovery_welcome_delivered(&owed_prev.id, &[0x81; 32])
+                .unwrap()
+        );
+
+        // Now bob2 only does a SelfUpdate on a new fork while alice advances;
+        // corroborated heal auto-installs cleanly and preserves `Some(false)`.
+        let _bob2_su = send_commit(&mut bob2, self_update(&gid), &gid);
+        assert_eq!(
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(false),
+            "SelfUpdate must never flip authored_group_mutation to true"
+        );
+        for _ in 0..2 {
+            let c = send_commit(&mut alice, self_update(&gid), &gid);
+            assert_accepted(&mut bob1, &c, &gid);
+        }
+        assert_eq!(
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x86; 32]),
+            SiblingRecoveryJoinOutcome::Installed {
+                group_id: gid.clone()
+            },
+            "ordinary SelfUpdate-only copy after explicit rejoin must auto-install cleanly"
+        );
+        assert_eq!(
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(false)
         );
         drop(bob2);
         reopened_storage.close().unwrap();
     }
 
     // Case B: Fork-local RemoveOwnAccountDevices (which never creates an
-    // OwnCommitIntent) blocks auto-install even when the removed sibling
-    // rotates its leaf key on the canonical branch!
+    // OwnCommitIntent) sets authored_group_mutation = true and blocks auto-install.
     {
         let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
             v4_capable_device(b"bob"),
@@ -4585,8 +4647,11 @@ fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition
                 .is_empty(),
             "RemoveOwnAccountDevices creates no OwnCommitIntent"
         );
+        assert_eq!(
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(true)
+        );
 
-        // On canonical branch, bob3 rotates its leaf key AND alice advances!
         let r = send_commit(&mut bob3, self_update(&gid), &gid);
         assert_accepted(&mut alice, &r, &gid);
         assert_accepted(&mut bob1, &r, &gid);
@@ -4602,7 +4667,7 @@ fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition
                 outcome,
                 SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
             ),
-            "fork-local RemoveOwnAccountDevices must block auto-install even after bob3 rotates its key"
+            "fork-local RemoveOwnAccountDevices must block auto-install"
         );
     }
 
@@ -4676,9 +4741,11 @@ fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition
         );
     }
 
-    // Case D: Shared pre-fork RemoveMembers whose effect demonstrably survives
-    // replacement (even while OwnCommitIntent is still within 5 epochs!) MUST
-    // auto-install cleanly and clear `group_local_confirmed_mutations`.
+    // Case D: Missing/unknown history (`None`, e.g. custom storage using default
+    // trait methods) AND pre-0271 upgraded groups (`Some(true)` backfilled by
+    // migration 0271) BOTH fail closed to `AwaitingConfirmation`, whereas an
+    // ordinary member with only chat messages + SelfUpdates (`Some(false)`)
+    // auto-heals silently.
     {
         let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
             v4_capable_device(b"bob"),
@@ -4686,64 +4753,100 @@ fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition
         ]);
         let mut bob2 = rest.pop().unwrap();
         let mut alice = v4_capable_device(b"alice");
-        let mut mallory = v4_capable_device(b"mallory");
-        let kps = vec![
-            bob1.engine.fresh_key_package().unwrap(),
-            bob2.engine.fresh_key_package().unwrap(),
-            mallory.engine.fresh_key_package().unwrap(),
-        ];
-        let gid = found_group_with_admins(
-            &mut alice,
-            kps,
-            true,
-            vec![bob1.engine.self_id()],
-            &mut [&mut bob1, &mut bob2, &mut mallory],
-        );
+        let gid = found_routed_group(&mut alice, &mut [&mut bob1, &mut bob2]);
         let roster = current_roster(&bob1, &device_gid);
 
-        // Shared pre-fork removal by bob2 accepted by alice and bob1!
-        let rm_mallory = send_commit(
-            &mut bob2,
-            SendIntent::RemoveMembers {
-                group_id: gid.clone(),
-                members: vec![mallory.engine.self_id()],
-            },
-            &gid,
+        assert_eq!(
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(false)
         );
-        assert_accepted(&mut alice, &rm_mallory, &gid);
-        assert_accepted(&mut bob1, &rm_mallory, &gid);
-        assert!(
-            bob2.storage
-                .group_local_confirmed_mutations(&gid)
-                .unwrap()
-                .is_some()
+        // bob2 sends an ordinary chat message (delivered) and a SelfUpdate.
+        let chat = send_app_msg(&mut bob2, &gid, "ordinary chat msg");
+        assert_eq!(
+            bob1.engine.ingest(chat.clone()).unwrap(),
+            IngestOutcome::Processed
+        );
+        assert_eq!(alice.engine.ingest(chat).unwrap(), IngestOutcome::Processed);
+        let _bob2_su = send_commit(&mut bob2, self_update(&gid), &gid);
+        assert_eq!(
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(false)
         );
 
-        // Now bob2 forks (misses alice's commits) without unpreserved mutations.
         let a1 = send_commit(&mut alice, self_update(&gid), &gid);
         assert_accepted(&mut bob1, &a1, &gid);
         let a2 = send_commit(&mut alice, self_update(&gid), &gid);
         assert_accepted(&mut bob1, &a2, &gid);
 
-        let outcome =
+        // 1. Missing row (`None`, as from default-trait custom storage) fails closed!
+        bob2.storage
+            .put_group_authored_mutation(&gid, None)
+            .unwrap();
+        let outcome_none =
             run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x84; 32]);
+        let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
+            welcome_id: w_none, ..
+        } = outcome_none
+        else {
+            panic!("missing authored_group_mutation row (None) must fail closed");
+        };
+        bob2.engine.decline_group_rejoin(&w_none).unwrap();
+        let (owed_none, _) = take_owed_recovery_welcome(&bob1, &gid);
+        assert!(
+            bob1.engine
+                .carry_sibling_recovery_welcome(&owed_none.id, &[0x84; 32])
+                .unwrap()
+        );
+        assert!(
+            bob1.engine
+                .sibling_recovery_welcome_delivered(&owed_none.id, &[0x84; 32])
+                .unwrap()
+        );
+
+        // 2. Upgraded pre-0271 group (`Some(true)` backfilled by migration 0271) fails closed!
+        bob2.storage
+            .put_group_authored_mutation(&gid, Some(true))
+            .unwrap();
+        let outcome_upgrade =
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x87; 32]);
+        let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
+            welcome_id: w_up, ..
+        } = outcome_upgrade
+        else {
+            panic!("pre-0271 upgraded group (Some(true)) must fail closed");
+        };
+        bob2.engine.decline_group_rejoin(&w_up).unwrap();
+        let (owed_up, _) = take_owed_recovery_welcome(&bob1, &gid);
+        assert!(
+            bob1.engine
+                .carry_sibling_recovery_welcome(&owed_up.id, &[0x87; 32])
+                .unwrap()
+        );
+        assert!(
+            bob1.engine
+                .sibling_recovery_welcome_delivered(&owed_up.id, &[0x87; 32])
+                .unwrap()
+        );
+
+        // 3. Verified clean copy (`Some(false)`) auto-heals silently!
+        bob2.storage
+            .put_group_authored_mutation(&gid, Some(false))
+            .unwrap();
         assert_eq!(
-            outcome,
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x88; 32]),
             SiblingRecoveryJoinOutcome::Installed {
                 group_id: gid.clone()
             },
-            "shared pre-fork RemoveMembers surviving in replacement must auto-install cleanly"
+            "ordinary member with only chat + SelfUpdates must auto-heal silently"
         );
         assert_eq!(
-            bob2.storage.group_local_confirmed_mutations(&gid).unwrap(),
-            None,
-            "replacement install must clear old copy's local_confirmed_mutations"
+            bob2.storage.group_authored_mutation(&gid).unwrap(),
+            Some(false)
         );
     }
 
-    // Case E: Isolated owed outbound invite Welcome (with NO RemoveMembers
-    // intent and even when the invited member is present in the replacement!)
-    // must still require confirmation.
+    // Case E: Isolated owed outbound invite Welcome (even if `authored_group_mutation`
+    // is `Some(false)` and `OwnCommitIntent` is cleared!) must still require confirmation.
     {
         let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
             v4_capable_device(b"bob"),
@@ -4806,6 +4909,16 @@ fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition
         bob2.engine.confirm_published(pending).unwrap();
         assert_accepted(&mut alice, &add_dave, &gid);
         assert_accepted(&mut bob1, &add_dave, &gid);
+        // Isolate the owed-invite check from both `authored_group_mutation` and
+        // `OwnCommitIntent` so removing the owed-Welcome loop fails this test.
+        bob2.storage
+            .put_group_authored_mutation(&gid, Some(false))
+            .unwrap();
+        for intent in bob2.storage.list_own_commit_intents(Some(&gid)).unwrap() {
+            bob2.storage
+                .delete_own_commit_intent(&intent.commit_id)
+                .unwrap();
+        }
 
         // Now bob2 forks (misses alice's commits) while still owing dave's Welcome.
         let a1 = send_commit(&mut alice, self_update(&gid), &gid);

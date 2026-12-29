@@ -1457,6 +1457,7 @@ impl<S: StorageProvider> Engine<S> {
                             via_welcome: None,
                         }),
                     )?;
+                    storage.put_group_authored_mutation(&group_id, Some(false))?;
                     persist_new_group_maintenance(storage, &group_id, enrolled_at, None, None)?;
                     crate::roster_tag_keys::record_roster_tag_keys(
                         storage,
@@ -3645,8 +3646,6 @@ impl<S: StorageProvider> Engine<S> {
                 repaired_unrecoverable: bool,
                 discarded: Option<Group>,
                 confirmation_token: Option<Vec<u8>>,
-                sibling_recovery_mutation_check:
-                    Option<(Vec<u8>, crate::sibling_recovery::ActiveLocalMutationCheck)>,
                 reinit_origin: Option<GroupReInitLineage>,
                 predecessors_to_settle: Vec<GroupId>,
                 is_reinit_epoch1: bool,
@@ -3827,7 +3826,6 @@ impl<S: StorageProvider> Engine<S> {
                         repaired_unrecoverable: false,
                         discarded: None,
                         confirmation_token: None,
-                        sibling_recovery_mutation_check: None,
                         reinit_origin: Some(GroupReInitLineage {
                             old_group_id: psk_old_group_id.clone(),
                             old_group_epoch: tombstone.old_group_epoch,
@@ -3883,7 +3881,6 @@ impl<S: StorageProvider> Engine<S> {
                     )?;
 
                     let mut confirmation_token = None;
-                    let mut sibling_recovery_mutation_check = None;
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "a re-join replaces a copy in any quarantine, so it reads the record the gate refuses"
@@ -3958,18 +3955,13 @@ impl<S: StorageProvider> Engine<S> {
                                         if expected_group != &group_id || expected_token != token {
                                             return Err(rejoin_confirmation_required());
                                         }
-                                    } else if !sibling_recovery_auto {
-                                        confirmation_token = Some(token);
-                                    } else {
-                                        let own_tag = self.own_device_tag(storage).ok().flatten();
-                                        let check = crate::sibling_recovery::capture_active_local_mutations_for_replacement(
+                                    } else if !sibling_recovery_auto
+                                        || !crate::sibling_recovery::usable_copy_allows_sibling_recovery_auto_install(
                                             storage,
                                             &group_id,
-                                            &old,
-                                            self.identity.self_id(),
-                                            own_tag.as_ref(),
-                                        )?;
-                                        sibling_recovery_mutation_check = Some((token, check));
+                                        )?
+                                    {
+                                        confirmation_token = Some(token);
                                     }
                                 }
                             }
@@ -4145,7 +4137,6 @@ impl<S: StorageProvider> Engine<S> {
                         repaired_unrecoverable,
                         discarded,
                         confirmation_token,
-                        sibling_recovery_mutation_check,
                         reinit_origin,
                         predecessors_to_settle,
                         is_reinit_epoch1: false,
@@ -4165,8 +4156,7 @@ impl<S: StorageProvider> Engine<S> {
                 local_state_is_stale,
                 repaired_unrecoverable,
                 discarded,
-                mut confirmation_token,
-                sibling_recovery_mutation_check,
+                confirmation_token,
                 reinit_origin,
                 predecessors_to_settle,
                 is_reinit_epoch1,
@@ -4262,20 +4252,6 @@ impl<S: StorageProvider> Engine<S> {
                 });
                 if !bound {
                     return Err(EngineError::UnexpectedDeviceGroupWelcome);
-                }
-            }
-
-            if confirmation_token.is_none()
-                && let Some((old_token, active_check)) = sibling_recovery_mutation_check
-            {
-                let own_tag = self.own_device_tag(storage).ok().flatten();
-                if !crate::sibling_recovery::active_local_mutations_survive_replacement(
-                    &active_check,
-                    &mls_group,
-                    self.identity.self_id(),
-                    own_tag.as_ref(),
-                ) {
-                    confirmation_token = Some(old_token);
                 }
             }
 
@@ -4375,7 +4351,19 @@ impl<S: StorageProvider> Engine<S> {
                 &group_id,
                 (welcome_sender_id != own_account).then_some(EpochId(mls_group.epoch().as_u64())),
             )?;
-            storage.put_group_local_confirmed_mutations(&group_id, None)?;
+            // Fresh initial join, `Unrecoverable` install, trusted-removal
+            // rejoin, or explicit `confirm_group_rejoin` (`consent.is_some()`)
+            // resets `authored_group_mutation` to `false`. Automatic usable-copy
+            // replacement leaves the flag untouched (and is only reachable when
+            // it is already verified `Some(false)`).
+            let trusted_removal_rejoin = discarded.as_ref().is_some_and(|g| g.removed);
+            if !local_state_is_stale
+                || repaired_unrecoverable
+                || consent.is_some()
+                || trusted_removal_rejoin
+            {
+                storage.put_group_authored_mutation(&group_id, Some(false))?;
+            }
             let mut recorded_reinit_predecessor = None;
             if is_reinit_epoch1
                 && !crate::app_components::group_requires_device_roster_extensions(
