@@ -21,13 +21,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgka_traits::TransportEndpointRejectionCategory;
+use futures::StreamExt;
+use futures::future::join_all;
 use limit_relay::{LimitConfig, LimitRelay, NegFault};
 use nostr_memory::MemoryDatabase;
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::NostrDatabase;
 use nostr_sdk::prelude::{
-    Client, Event, EventBuilder, EventId, FinalizeEvent, Keys, Kind, RelayUrl, Tag, Timestamp,
+    Client, Event, EventBuilder, EventId, FinalizeEvent, Keys, Kind, RelayMessage,
+    RelayNotification, RelayOptions, RelayStatus, RelayUrl, Tag, Timestamp,
 };
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::NostrSdkRelayClient;
@@ -66,12 +69,16 @@ impl Fixture {
     }
 
     async fn with_limits(config: LimitConfig) -> Self {
+        Self::with_relay_options(config, fast_retry_options()).await
+    }
+
+    async fn with_relay_options(config: LimitConfig, options: RelayOptions) -> Self {
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
         let (upstream, database) = start_upstream(16_384).await;
         let limit = LimitRelay::start(upstream.url().await.to_string(), config).await;
         sdk.client()
             .add_relay(limit.url())
-            .opts(fast_retry_options())
+            .opts(options)
             .await
             .unwrap();
         sdk.client().connect().await;
@@ -102,6 +109,13 @@ impl Fixture {
             Duration::from_secs(10),
         )
     }
+}
+
+/// A relay with these stays away once its connection ends.
+fn slow_retry_options() -> RelayOptions {
+    RelayOptions::new()
+        .retry_interval(Duration::from_secs(60))
+        .adjust_retry_interval(false)
 }
 
 fn group_event(keys: &Keys, group: [u8; 32], created_at: u64, n: usize) -> Event {
@@ -420,6 +434,115 @@ async fn a_connection_lost_after_the_relay_answered_a_second_reads_as_unreachabl
     );
     assert_eq!(report.outcome(), SweepOutcomeKind::RelayUnreachable);
     assert!(sink.slices.is_empty());
+}
+
+/// A relay past its NIP-77 session cap may say so and drop the connection. The
+/// sweep waits, then asks again, perhaps before the relay is back. Nothing went
+/// out then, so nothing was refused: the relay is unreachable, and its second
+/// is no answer without progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_is_not_held_against_a_relay_that_has_not_reconnected() {
+    let fixture = Fixture::with_relay_options(
+        LimitConfig {
+            max_neg_sessions: 0,
+            ..LimitConfig::default()
+        },
+        slow_retry_options(),
+    )
+    .await;
+    fixture
+        .store(&[group_event(&Keys::generate(), GROUP, T0, 0)])
+        .await;
+    let url = RelayUrl::parse(&fixture.limit.url()).unwrap();
+    let sdk_relay = fixture.sdk.client().relay(&url).await.unwrap().unwrap();
+    let mut seen = sdk_relay.notifications();
+    let relay = SdkSweepRelay::from_optional_caps(&fixture.sdk, url, None, Duration::from_secs(20));
+
+    let (capped, ()) = tokio::join!(relay.fetch_second(GROUP_ROUTE, T0, None), async {
+        // The client must read the NOTICE before the connection ends.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let update = seen.next().await.expect("the relay stays in the pool");
+                if matches!(&update, RelayNotification::Message { message }
+                    if matches!(message.as_ref(), RelayMessage::Notice(_)))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the client reads the NOTICE");
+        fixture.limit.drop_all_connections();
+    });
+    assert!(
+        matches!(
+            capped,
+            SecondReply::Closed(ClosedReason(Some(
+                TransportEndpointRejectionCategory::RateLimited
+            )))
+        ),
+        "{capped:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while sdk_relay.status() == RelayStatus::Connected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the client notices the drop");
+    let again = relay.fetch_second(GROUP_ROUTE, T0, None).await;
+    assert!(
+        matches!(
+            again,
+            SecondReply::Unreachable(UnreachableKind::Disconnected)
+        ),
+        "{again:?}"
+    );
+}
+
+/// A relay that drops while nine calls ask about a second had been sent only
+/// the eight comparisons a relay is allowed at once. Those it left unanswered,
+/// perhaps as its refusal. The ninth still waited for its turn, so it was
+/// never asked and refused nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_still_waiting_its_turn_when_the_relay_drops_was_not_refused() {
+    const AT_ONCE: usize = 8;
+    let fixture = Fixture::with_relay_options(LimitConfig::default(), slow_retry_options()).await;
+    fixture.limit.set_neg_fault(NegFault::SilentOpen);
+    let relay = SdkSweepRelay::from_optional_caps(
+        &fixture.sdk,
+        RelayUrl::parse(&fixture.limit.url()).unwrap(),
+        None,
+        Duration::from_secs(20),
+    );
+
+    let calls = (0..=AT_ONCE).map(|_| relay.fetch_second(GROUP_ROUTE, T0, None));
+    let (replies, ()) = tokio::join!(join_all(calls), async {
+        assert!(
+            fixture
+                .limit
+                .wait_for(Duration::from_secs(20), |stats| stats.neg_opens == AT_ONCE)
+                .await
+        );
+        fixture.limit.drop_all_connections();
+    });
+
+    let asked = replies
+        .iter()
+        .filter(|reply| matches!(reply, SecondReply::Inconclusive))
+        .count();
+    let never_asked = replies
+        .iter()
+        .filter(|reply| {
+            matches!(
+                reply,
+                SecondReply::Unreachable(UnreachableKind::Disconnected)
+            )
+        })
+        .count();
+    assert_eq!((asked, never_asked), (AT_ONCE, 1), "{replies:?}");
+    assert_eq!(fixture.limit.stats().neg_opens, AT_ONCE);
 }
 
 /// This client's own shutdown cuts the exchange of a second as it cuts any
