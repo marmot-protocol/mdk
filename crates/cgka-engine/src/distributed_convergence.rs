@@ -2727,8 +2727,8 @@ impl<S: StorageProvider> Engine<S> {
             // "branch selection put this commit on the losing side", which is
             // the one thing a withdrawal is entitled to say. On the production
             // path a stored commit reaches it through
-            // `classify_losing_materialized_candidate_commits`, which early
-            // returns unless a branch was actually selected.
+            // `classify_losing_materialized_candidate_commits`, only on a
+            // branch that was eligible itself and so lost to a selected one.
             //
             // The other commit deferral, `MissingCandidateParent`, cannot mean
             // that, and the reason is a state invariant rather than a judgement

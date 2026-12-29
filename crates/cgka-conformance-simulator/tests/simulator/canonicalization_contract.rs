@@ -5,24 +5,24 @@ use cgka_conformance_simulator::canonicalization::{
     ConvergenceStatus, DeferredMessage, DeferredMessageReason, DroppedMessage,
     DroppedMessageReason, InvalidatedAppMessage, InvalidatedAppMessageReason,
     MaterializedCandidate, MessageKind, PeeledMessage, PeeledMessageKind, canonicalize,
-    canonicalize_with_materialized_candidates,
 };
 use cgka_conformance_simulator::convergence::{BranchCandidate, ConvergencePolicy};
 use cgka_traits::engine::CommitOrderingPriority;
 
-fn digest(byte: u8) -> [u8; 32] {
-    [byte; 32]
-}
-
-fn branch(id: &str, fork_epoch: u64, tip_epoch: u64, digest_byte: u8) -> BranchCandidate {
-    BranchCandidate {
-        id: id.into(),
-        fork_epoch,
-        tip_epoch,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"alice".to_vec(),
-        tip_digest: digest(digest_byte),
-        app_witnesses: vec![],
+/// A branch whose commits and proposals a test does not look at.
+fn branch(id: &str, fork_epoch: u64, tip_epoch: u64, digest_byte: u8) -> MaterializedCandidate {
+    MaterializedCandidate {
+        branch: BranchCandidate {
+            id: id.into(),
+            fork_epoch,
+            tip_epoch,
+            tip_priority: CommitOrderingPriority::Ordinary,
+            tip_committer: b"alice".to_vec(),
+            tip_digest: [digest_byte; 32],
+            app_witnesses: vec![],
+        },
+        commit_message_ids: vec![],
+        consumed_proposal_ids: vec![],
     }
 }
 
@@ -51,94 +51,14 @@ fn state(current_tip_epoch: u64, retained_anchor_epoch: u64) -> Canonicalization
 
 fn input(
     pending_messages: Vec<PeeledMessage>,
-    candidate_branches: Vec<BranchCandidate>,
+    candidates: Vec<MaterializedCandidate>,
 ) -> CanonicalizationInput {
     CanonicalizationInput {
         state: state(3, 1),
+        candidates,
         pending_messages,
-        candidate_branches,
         policy: policy(),
         now_ms: 2_000,
-    }
-}
-
-fn commit(id: &str, branch_id: &str, fork_epoch: u64) -> PeeledMessage {
-    commit_edge(id, branch_id, None, fork_epoch, fork_epoch + 1, 0x00)
-}
-
-fn commit_edge(
-    id: &str,
-    branch_id: &str,
-    parent_branch_id: Option<&str>,
-    fork_epoch: u64,
-    resulting_epoch: u64,
-    tip_digest: u8,
-) -> PeeledMessage {
-    commit_with_proposals(
-        id,
-        CommitEdge {
-            branch_id,
-            parent_branch_id,
-            fork_epoch,
-            source_epoch: fork_epoch,
-            resulting_epoch,
-            tip_digest,
-        },
-        &[],
-    )
-}
-
-struct CommitEdge<'a> {
-    branch_id: &'a str,
-    parent_branch_id: Option<&'a str>,
-    fork_epoch: u64,
-    source_epoch: u64,
-    resulting_epoch: u64,
-    tip_digest: u8,
-}
-
-fn child_commit_edge(
-    id: &str,
-    branch_id: &str,
-    parent_branch_id: &str,
-    fork_epoch: u64,
-    source_epoch: u64,
-    resulting_epoch: u64,
-    tip_digest: u8,
-) -> PeeledMessage {
-    commit_with_proposals(
-        id,
-        CommitEdge {
-            branch_id,
-            parent_branch_id: Some(parent_branch_id),
-            fork_epoch,
-            source_epoch,
-            resulting_epoch,
-            tip_digest,
-        },
-        &[],
-    )
-}
-
-fn commit_with_proposals(
-    id: &str,
-    edge: CommitEdge<'_>,
-    consumed_proposal_ids: &[&str],
-) -> PeeledMessage {
-    PeeledMessage {
-        message_id: id.into(),
-        group_id: "group".into(),
-        sender: b"alice".to_vec(),
-        source_epoch: edge.source_epoch,
-        kind: PeeledMessageKind::Commit {
-            branch_id: edge.branch_id.into(),
-            parent_branch_id: edge.parent_branch_id.map(str::to_owned),
-            fork_epoch: edge.fork_epoch,
-            resulting_epoch: edge.resulting_epoch,
-            tip_priority: CommitOrderingPriority::Ordinary,
-            tip_digest: digest(edge.tip_digest),
-            consumed_proposal_ids: super::labels(consumed_proposal_ids),
-        },
     }
 }
 
@@ -160,14 +80,14 @@ fn dropped(id: &str, kind: MessageKind, reason: DroppedMessageReason) -> Dropped
 }
 
 fn materialized(
-    branch: BranchCandidate,
+    branch: MaterializedCandidate,
     commits: &[&str],
     proposals: &[&str],
 ) -> MaterializedCandidate {
     MaterializedCandidate {
-        branch,
         commit_message_ids: super::labels(commits),
         consumed_proposal_ids: super::labels(proposals),
+        ..branch
     }
 }
 
@@ -248,71 +168,9 @@ fn shared_history_messages_do_not_witness_a_post_fork_branch() {
 }
 
 #[test]
-fn commit_edges_materialize_candidate_branches_before_selection() {
+fn duplicate_proposal_and_app_message_return_already_seen() {
     let result = canonicalize(input(
         vec![
-            child_commit_edge("live-2", "live-tip", "live-mid", 1, 2, 3, 0xff),
-            commit_edge("withheld-1", "withheld-tip", None, 1, 2, 0x00),
-            commit_edge("live-1", "live-mid", None, 1, 2, 0xff),
-            // The parent exists at epoch 2; this child's source is epoch 1.
-            // Its higher tip would win if parent/source validation vanished.
-            child_commit_edge("wrong-source-child", "wrong-tip", "live-mid", 1, 1, 4, 0x00),
-        ],
-        vec![],
-    ));
-
-    assert_eq!(result.selected_branch_id.as_deref(), Some("live-tip"));
-    assert_eq!(result.selected_tip, Some(3));
-    assert_eq!(
-        result.accepted_commits,
-        vec!["live-1".to_string(), "live-2".to_string()]
-    );
-    assert_eq!(
-        result.deferred_messages,
-        vec![
-            deferred(
-                "withheld-1",
-                MessageKind::Commit,
-                DeferredMessageReason::NonSelectedEligibleBranch
-            ),
-            deferred(
-                "wrong-source-child",
-                MessageKind::Commit,
-                DeferredMessageReason::MissingCandidateParent
-            ),
-        ]
-    );
-    assert!(result.dropped_messages.is_empty());
-}
-
-#[test]
-fn commit_with_missing_parent_is_deferred() {
-    let result = canonicalize(input(
-        vec![child_commit_edge(
-            "orphan", "child", "missing", 1, 2, 3, 0x00,
-        )],
-        vec![branch("live", 1, 3, 0x00)],
-    ));
-
-    assert_eq!(result.selected_branch_id.as_deref(), Some("live"));
-    assert!(result.accepted_commits.is_empty());
-    assert!(result.dropped_messages.is_empty());
-    assert_eq!(
-        result.deferred_messages,
-        vec![deferred(
-            "orphan",
-            MessageKind::Commit,
-            DeferredMessageReason::MissingCandidateParent
-        )]
-    );
-}
-
-#[test]
-fn duplicate_commit_proposal_and_app_message_return_already_seen() {
-    let result = canonicalize(input(
-        vec![
-            commit("commit-1", "live", 1),
-            commit("commit-1", "live", 1),
             proposal("proposal-1", "live"),
             proposal("proposal-1", "live"),
             app_message("app-1", "alice", 2, &["live"], Some("payload-1")),
@@ -327,10 +185,6 @@ fn duplicate_commit_proposal_and_app_message_return_already_seen() {
             AlreadySeen {
                 message_id: "app-1".into(),
                 kind: MessageKind::AppMessage,
-            },
-            AlreadySeen {
-                message_id: "commit-1".into(),
-                kind: MessageKind::Commit,
             },
             AlreadySeen {
                 message_id: "proposal-1".into(),
@@ -400,41 +254,31 @@ fn losing_branch_app_message_is_invalidated_with_payload_ref() {
 fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
     let result = canonicalize(input(
         vec![
-            proposal("accepted-proposal", "live-parent"),
-            proposal("pending-proposal", "live-parent"),
-            proposal("losing-proposal", "losing-parent"),
-            commit_with_proposals(
-                "live-commit",
-                CommitEdge {
-                    branch_id: "live-tip",
-                    parent_branch_id: Some("live-parent"),
-                    fork_epoch: 1,
-                    source_epoch: 3,
-                    resulting_epoch: 4,
-                    tip_digest: 0x00,
-                },
-                &["accepted-proposal"],
+            proposal("accepted-proposal-a", "live"),
+            proposal("accepted-proposal-b", "live"),
+            proposal("pending-proposal", "live"),
+            proposal("losing-proposal", "losing"),
+        ],
+        vec![
+            materialized(
+                branch("live", 1, 4, 0x00),
+                &["live-commit"],
+                &["accepted-proposal-a", "accepted-proposal-b"],
             ),
-            commit_with_proposals(
-                "losing-commit",
-                CommitEdge {
-                    branch_id: "losing-tip",
-                    parent_branch_id: Some("losing-parent"),
-                    fork_epoch: 1,
-                    source_epoch: 3,
-                    resulting_epoch: 4,
-                    tip_digest: 0xff,
-                },
+            materialized(
+                branch("losing", 1, 4, 0xff),
+                &["losing-commit"],
                 &["losing-proposal"],
             ),
         ],
-        vec![
-            branch("live-parent", 1, 3, 0x00),
-            branch("losing-parent", 1, 3, 0xff),
-        ],
     ));
 
-    assert_eq!(result.accepted_proposals, vec!["accepted-proposal"]);
+    assert_eq!(result.selected_branch_id.as_deref(), Some("live"));
+    assert_eq!(result.accepted_commits, vec!["live-commit"]);
+    assert_eq!(
+        result.accepted_proposals,
+        vec!["accepted-proposal-a", "accepted-proposal-b"]
+    );
     assert_eq!(
         result.dropped_messages,
         vec![dropped(
@@ -458,11 +302,6 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
             ),
         ]
     );
-    assert!(
-        !result
-            .accepted_proposals
-            .contains(&"pending-proposal".into())
-    );
 }
 
 #[test]
@@ -482,88 +321,6 @@ fn proposal_below_retained_anchor_expires_instead_of_witnessing_selection() {
             DroppedMessageReason::BeyondAnchor
         )]
     );
-}
-
-#[test]
-fn canonical_commit_can_close_multiple_proposal_dependencies_atomically() {
-    // MLS has exactly one prior group-state parent per commit. The
-    // "multi-parent" campaign dimension therefore means multiple standalone
-    // proposal dependencies consumed by one commit, not a DAG merge of two
-    // incompatible MLS states.
-    let result = canonicalize(input(
-        vec![
-            proposal("proposal-a", "live-parent"),
-            proposal("proposal-b", "live-parent"),
-            commit_with_proposals(
-                "multi-dependency-commit",
-                CommitEdge {
-                    branch_id: "live-tip",
-                    parent_branch_id: Some("live-parent"),
-                    fork_epoch: 1,
-                    source_epoch: 3,
-                    resulting_epoch: 4,
-                    tip_digest: 0x00,
-                },
-                &["proposal-a", "proposal-b"],
-            ),
-        ],
-        vec![branch("live-parent", 1, 3, 0x00)],
-    ));
-
-    assert_eq!(
-        result.accepted_proposals,
-        vec!["proposal-a".to_string(), "proposal-b".to_string()]
-    );
-    assert_eq!(
-        result.accepted_commits,
-        vec!["multi-dependency-commit".to_string()]
-    );
-    assert!(result.dropped_messages.is_empty());
-}
-
-#[test]
-fn materialized_candidates_drive_commit_and_proposal_dispositions() {
-    let result = canonicalize_with_materialized_candidates(
-        input(
-            vec![
-                proposal("accepted-proposal", "live"),
-                proposal("losing-proposal", "losing"),
-            ],
-            vec![],
-        ),
-        vec![
-            materialized(
-                branch("live", 1, 4, 0x00),
-                &["live-commit"],
-                &["accepted-proposal"],
-            ),
-            materialized(
-                branch("losing", 1, 4, 0xff),
-                &["losing-commit"],
-                &["losing-proposal"],
-            ),
-        ],
-    );
-
-    assert_eq!(result.selected_branch_id.as_deref(), Some("live"));
-    assert_eq!(result.accepted_commits, vec!["live-commit"]);
-    assert_eq!(result.accepted_proposals, vec!["accepted-proposal"]);
-    assert_eq!(
-        result.deferred_messages,
-        vec![
-            deferred(
-                "losing-commit",
-                MessageKind::Commit,
-                DeferredMessageReason::NonSelectedEligibleBranch
-            ),
-            deferred(
-                "losing-proposal",
-                MessageKind::Proposal,
-                DeferredMessageReason::NonSelectedEligibleBranch
-            ),
-        ]
-    );
-    assert!(result.dropped_messages.is_empty());
 }
 
 #[test]
@@ -587,13 +344,10 @@ fn proposal_consumed_only_by_permanently_ineligible_branch_is_dropped() {
         // disposition is driven by the consuming branch's permanent
         // ineligibility, not the proposal's source epoch alone.
         stale_proposal.source_epoch = 6;
-        let mut canonicalization_input = input(vec![stale_proposal], vec![]);
-        canonicalization_input.state = state(10, retained_anchor_epoch);
-
-        let result = canonicalize_with_materialized_candidates(
-            canonicalization_input,
+        let mut canonicalization_input = input(
+            vec![stale_proposal],
             vec![
-                materialized(branch("live", 8, 10, 0x00), &[], &[]),
+                branch("live", 8, 10, 0x00),
                 materialized(
                     branch("stale", 4, 7, 0xff),
                     &["stale-commit"],
@@ -601,6 +355,9 @@ fn proposal_consumed_only_by_permanently_ineligible_branch_is_dropped() {
                 ),
             ],
         );
+        canonicalization_input.state = state(10, retained_anchor_epoch);
+
+        let result = canonicalize(canonicalization_input);
 
         assert_eq!(result.selected_branch_id.as_deref(), Some("live"), "{case}");
         assert_eq!(
@@ -617,14 +374,14 @@ fn proposal_consumed_only_by_permanently_ineligible_branch_is_dropped() {
 
 #[test]
 fn materialized_candidate_preserves_commit_application_order() {
-    let result = canonicalize_with_materialized_candidates(
-        input(vec![], vec![]),
+    let result = canonicalize(input(
+        vec![],
         vec![materialized(
             branch("live", 1, 4, 0x00),
             &["z-first-commit", "a-second-commit"],
             &[],
         )],
-    );
+    ));
 
     assert_eq!(
         result.accepted_commits,
@@ -661,9 +418,12 @@ fn a_pass_that_selects_no_branch_keeps_only_epoch_verdicts_terminal() {
             app_message("expired-app", "alice", 4, &[], None),
             app_message("at-tip-app", "alice", 10, &[], None),
             app_message("future-app", "alice", 11, &[], None),
-            commit("stale-commit", "stale", 4),
         ],
-        vec![],
+        vec![materialized(
+            branch("stale", 4, 7, 0xff),
+            &["stale-commit"],
+            &[],
+        )],
     );
     input.state = state(10, 3);
 
@@ -714,26 +474,6 @@ fn a_pass_that_selects_no_branch_keeps_only_epoch_verdicts_terminal() {
 }
 
 #[test]
-fn commit_beyond_rollback_horizon_is_discarded() {
-    let mut input = input(
-        vec![commit("stale-commit", "stale", 4)],
-        vec![branch("live", 8, 10, 0x00), branch("stale", 4, 7, 0xff)],
-    );
-    input.state.current_tip_epoch = 10;
-
-    let result = canonicalize(input);
-
-    assert_eq!(
-        result.dropped_messages,
-        vec![dropped(
-            "stale-commit",
-            MessageKind::Commit,
-            DroppedMessageReason::BeyondRollbackHorizon
-        )]
-    );
-}
-
-#[test]
 fn quiescence_with_no_input_is_settled() {
     let mut input = input(vec![], vec![branch("live", 1, 3, 0x00)]);
     input.now_ms = 5_000; // window definitely closed
@@ -744,43 +484,5 @@ fn quiescence_with_no_input_is_settled() {
         result.convergence_status,
         ConvergenceStatus::Settled,
         "quiesced + nothing pending = Settled"
-    );
-}
-
-#[test]
-fn frozen_batch_defers_orphan_commit_and_settles_at_fixed_point() {
-    // Construct a commit whose parent branch isn't materialized AND
-    // doesn't fork from a tracked candidate. The canonicalizer cannot
-    // apply it in this frozen batch. The adopted protocol gives it an explicit
-    // deferred disposition for a later pass; a missing parent does not keep
-    // this completed frozen pass in Resolving.
-    let orphan = commit_edge(
-        "orphan-1",
-        "orphan-branch",
-        Some("missing-parent"),
-        5,
-        6,
-        0x99,
-    );
-    let mut inp = input(vec![orphan], vec![]);
-    inp.now_ms = 5_000; // window closed
-
-    let result = canonicalize(inp);
-
-    assert_eq!(
-        result.convergence_status,
-        ConvergenceStatus::Settled,
-        "the frozen batch reached a fixed point after deferring the orphan"
-    );
-    assert!(result.accepted_commits.is_empty());
-    assert!(result.dropped_messages.is_empty());
-    assert!(result.invalidated_app_messages.is_empty());
-    assert_eq!(
-        result.deferred_messages,
-        vec![deferred(
-            "orphan-1",
-            MessageKind::Commit,
-            DeferredMessageReason::MissingCandidateParent
-        )]
     );
 }

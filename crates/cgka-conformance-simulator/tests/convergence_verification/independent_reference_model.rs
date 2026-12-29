@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cgka_conformance_simulator::canonicalization::{
     CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState, DeferredMessageReason,
-    DroppedMessageReason, PeeledMessage, PeeledMessageKind, canonicalize,
+    DroppedMessageReason, MaterializedCandidate, PeeledMessage, PeeledMessageKind, canonicalize,
 };
 use cgka_conformance_simulator::convergence::{
     AppWitness, BranchCandidate, ConvergencePolicy, select_canonical_branch,
@@ -109,31 +109,6 @@ fn candidate(id: &str, fork_epoch: u64, tip_epoch: u64, digest: u8) -> BranchCan
     }
 }
 
-fn commit(
-    id: &str,
-    branch_id: &str,
-    parent: Option<&str>,
-    source_epoch: u64,
-    resulting_epoch: u64,
-    proposals: &[&str],
-) -> PeeledMessage {
-    PeeledMessage {
-        message_id: id.into(),
-        group_id: "group".into(),
-        sender: b"alice".to_vec(),
-        source_epoch,
-        kind: PeeledMessageKind::Commit {
-            branch_id: branch_id.into(),
-            parent_branch_id: parent.map(str::to_owned),
-            fork_epoch: 1,
-            resulting_epoch,
-            tip_priority: CommitOrderingPriority::Ordinary,
-            tip_digest: [resulting_epoch as u8; 32],
-            consumed_proposal_ids: proposals.iter().map(|id| (*id).to_owned()).collect(),
-        },
-    }
-}
-
 fn proposal(id: &str, branch_id: &str, source_epoch: u64) -> PeeledMessage {
     PeeledMessage {
         message_id: id.into(),
@@ -146,7 +121,10 @@ fn proposal(id: &str, branch_id: &str, source_epoch: u64) -> PeeledMessage {
     }
 }
 
-fn canonical_input(messages: Vec<PeeledMessage>) -> CanonicalizationInput {
+fn canonical_input(
+    candidates: Vec<MaterializedCandidate>,
+    messages: Vec<PeeledMessage>,
+) -> CanonicalizationInput {
     CanonicalizationInput {
         state: CanonicalizationState {
             current_tip_epoch: 3,
@@ -154,8 +132,8 @@ fn canonical_input(messages: Vec<PeeledMessage>) -> CanonicalizationInput {
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),
         },
+        candidates,
         pending_messages: messages,
-        candidate_branches: vec![candidate("parent", 1, 3, 0)],
         policy: CanonicalizationPolicy::default(),
         now_ms: 5_000,
     }
@@ -193,20 +171,20 @@ fn reference_at_tip(commits: Vec<ReferenceCommit>) -> ReferenceInput {
 
 #[test]
 fn dependency_closure_multi_proposal_and_expiry_match_production_canonicalizer() {
-    let messages = vec![
-        proposal("proposal-a", "parent", 3),
-        proposal("proposal-b", "parent", 3),
-        proposal("expired", "parent", 2),
-        commit(
-            "commit-4",
-            "tip",
-            Some("parent"),
-            3,
-            4,
-            &["proposal-a", "proposal-b"],
-        ),
-    ];
-    let production = canonicalize(canonical_input(messages));
+    // Production gets the branch that the commit leads to; the reference model
+    // builds it from the commit itself.
+    let production = canonicalize(canonical_input(
+        vec![MaterializedCandidate {
+            branch: candidate("tip", 1, 4, 4),
+            commit_message_ids: vec!["commit-4".into()],
+            consumed_proposal_ids: vec!["proposal-a".into(), "proposal-b".into()],
+        }],
+        vec![
+            proposal("proposal-a", "tip", 3),
+            proposal("proposal-b", "tip", 3),
+            proposal("expired", "tip", 2),
+        ],
+    ));
 
     let mut commit = commit_at_tip("commit-4", "tip");
     commit.consumed_proposal_ids = vec!["proposal-a".into(), "proposal-b".into()];
@@ -248,38 +226,22 @@ fn dependency_closure_multi_proposal_and_expiry_match_production_canonicalizer()
 }
 
 #[test]
-fn missing_parent_disposition_matches_production_canonicalizer() {
-    let orphan = commit("orphan", "tip", Some("absent"), 3, 4, &[]);
-    let production = canonicalize(canonical_input(vec![orphan]));
-    let mut orphan = commit_at_tip("orphan", "tip");
-    orphan.parent_branch_id = Some("absent".into());
-    let reference = evaluate(&reference_at_tip(vec![orphan]));
-    assert_eq!(
-        reference.dispositions["orphan"],
-        ReferenceDisposition::DeferredMissingParent
-    );
-    assert!(production.deferred_messages.iter().any(|entry| {
-        entry.message_id == "orphan"
-            && entry.reason == DeferredMessageReason::MissingCandidateParent
-    }));
-}
-
-#[test]
 fn unselected_pass_application_disposition_matches_production_canonicalizer() {
-    let mut input = canonical_input(vec![PeeledMessage {
-        message_id: "at-tip-app".into(),
-        group_id: "group".into(),
-        sender: b"alice".to_vec(),
-        source_epoch: 3,
-        kind: PeeledMessageKind::AppMessage {
-            epoch: 3,
-            decrypts_on_branches: Vec::new(),
-            decrypted_payload_ref: None,
-            already_delivered: false,
-        },
-    }]);
-    input.candidate_branches.clear();
-    let production = canonicalize(input);
+    let production = canonicalize(canonical_input(
+        Vec::new(),
+        vec![PeeledMessage {
+            message_id: "at-tip-app".into(),
+            group_id: "group".into(),
+            sender: b"alice".to_vec(),
+            source_epoch: 3,
+            kind: PeeledMessageKind::AppMessage {
+                epoch: 3,
+                decrypts_on_branches: Vec::new(),
+                decrypted_payload_ref: None,
+                already_delivered: false,
+            },
+        }],
+    ));
     let mut reference_input = ReferenceInput {
         current_tip_epoch: 0,
         retained_anchor_epoch: 0,
@@ -318,15 +280,22 @@ fn unselected_pass_application_disposition_matches_production_canonicalizer() {
 }
 
 #[test]
-fn invalid_commit_shape_is_not_misclassified_as_a_missing_parent() {
+fn a_missing_parent_defers_a_commit_and_an_invalid_shape_drops_it() {
+    let mut orphan = commit_at_tip("orphan", "tip");
+    orphan.parent_branch_id = Some("absent".into());
     let mut non_advancing = commit_at_tip("non-advancing", "non-advancing-tip");
     non_advancing.resulting_epoch = 3;
     non_advancing.tip_digest = [3; 32];
     let reference = evaluate(&reference_at_tip(vec![
+        orphan,
         non_advancing,
         commit_at_tip("duplicate-branch", "parent"),
     ]));
 
+    assert_eq!(
+        reference.dispositions["orphan"],
+        ReferenceDisposition::DeferredMissingParent
+    );
     assert_eq!(
         reference.dispositions["non-advancing"],
         ReferenceDisposition::DroppedInvalidCommit

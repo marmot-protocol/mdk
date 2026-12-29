@@ -281,9 +281,9 @@ More rules: [`vectors/AGENTS.md`](vectors/AGENTS.md).
 `openmls_projection` is bytes-first. Probe tests capture `TransportMessage` values from the harness, replay their MLS
 payload bytes against a `SqliteAccountStorage` group snapshot, collect observations such as `ProposalRef`s from
 `StagedCommit::queued_proposals()`, and rely on the helper to roll storage back. Candidate materialization turns those
-observations into `MaterializedCandidate` values, then calls `canonicalize_with_materialized_candidates` so commit ids,
-consumed proposal ids, and losing-branch dispositions are handled by the canonicalizer. Do not store OpenMLS protocol
-objects in conformance fixtures. For a full replay-to-canonicalization pass use `canonicalize_openmls_batch`: it maps
+observations into `MaterializedCandidate` values, then calls `canonicalize` so commit ids, consumed proposal ids, and
+losing-branch dispositions are handled by the canonicalizer. Do not store OpenMLS protocol objects in conformance
+fixtures. For a full replay-to-canonicalization pass use `canonicalize_openmls_batch`: it maps
 `ProposalRef`s back to canonical message ids and turns successful application replays into branch witnesses plus stored
 payload refs. Candidate paths carry commits; the batch's `pending_messages` supplies proposals and app messages. Use
 `canonicalize_stored_openmls_messages` to prove durable `MessageRecord` rows reconstruct the same batch after restart or

@@ -5,7 +5,7 @@ use cgka_conformance_simulator::canonicalization::{
     CanonicalizationError, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationResult,
     CanonicalizationState, ConvergenceStatus, DeferredMessage, DeferredMessageReason,
     DroppedMessage, DroppedMessageReason, InvalidatedAppMessage, InvalidatedAppMessageReason,
-    MessageKind, canonicalize_with_materialized_candidates,
+    MessageKind, canonicalize,
 };
 use cgka_conformance_simulator::convergence::ConvergencePolicy;
 use cgka_conformance_simulator::openmls_projection::{
@@ -542,19 +542,16 @@ async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
             .all(|candidate| candidate.commit_message_ids.len() == 1)
     );
     assert_ne!(candidates[0].tip_digest, candidates[1].tip_digest);
-    let canonicalized = canonicalize_with_materialized_candidates(
-        CanonicalizationInput {
-            state: state(1, 1),
-            pending_messages: vec![],
-            candidate_branches: vec![],
-            policy: base_test_policy(),
-            now_ms: 2_000,
-        },
-        candidates
+    let canonicalized = canonicalize(CanonicalizationInput {
+        state: state(1, 1),
+        candidates: candidates
             .iter()
             .map(|candidate| candidate.canonical_materialized_candidate())
             .collect(),
-    );
+        pending_messages: vec![],
+        policy: base_test_policy(),
+        now_ms: 2_000,
+    });
     let selected_candidate = candidates
         .iter()
         .min_by_key(|candidate| {

@@ -39,8 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use cgka_conformance_simulator::canonicalization::{
     AlreadySeen, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState,
     ConvergenceStatus, DeferredMessageReason, DroppedMessageReason, InvalidatedAppMessageReason,
-    MaterializedCandidate, MessageKind, PeeledMessage, PeeledMessageKind,
-    canonicalize_with_materialized_candidates,
+    MaterializedCandidate, MessageKind, PeeledMessage, PeeledMessageKind, canonicalize,
 };
 use cgka_conformance_simulator::convergence::{
     AppWitness, BranchCandidate, ConvergencePolicy, is_branch_eligible, select_canonical_branch,
@@ -707,15 +706,9 @@ fn canonicalize_disposition_case(
     let accepted_proposal_ids: Vec<String> = (0..case.accepted_proposals)
         .map(|i| format!("accepted-proposal-{i}"))
         .collect();
-    canonicalize_with_materialized_candidates(
-        CanonicalizationInput {
-            state: canonical_state(),
-            pending_messages: messages,
-            candidate_branches: vec![],
-            policy: canonical_policy(),
-            now_ms: 2_000,
-        },
-        vec![
+    canonicalize(CanonicalizationInput {
+        state: canonical_state(),
+        candidates: vec![
             MaterializedCandidate {
                 branch: canonical_branch("selected", 1, 4, case.selected_priority, 0),
                 commit_message_ids: vec!["selected-commit".into()],
@@ -729,7 +722,10 @@ fn canonicalize_disposition_case(
                     .collect(),
             },
         ],
-    )
+        pending_messages: messages,
+        policy: canonical_policy(),
+        now_ms: 2_000,
+    })
 }
 
 fn build_canonical_messages(case: &CanonicalDispositionCase) -> Vec<PeeledMessage> {
@@ -930,21 +926,16 @@ fn canonicalization_replay_is_already_seen(case: CanonicalDispositionCase) {
         .iter()
         .map(|message| message.message_id.clone())
         .collect::<BTreeSet<_>>();
-    let observed = canonicalize_with_materialized_candidates(
-        CanonicalizationInput {
-            state: CanonicalizationState {
-                current_tip_epoch: 4,
-                retained_anchor_epoch: 1,
-                last_convergence_relevant_input_ms: 0,
-                seen_message_ids,
-            },
-            pending_messages: messages.clone(),
-            candidate_branches: vec![],
-            policy: canonical_policy(),
-            now_ms: 2_000,
+    let observed = canonicalize(CanonicalizationInput {
+        state: CanonicalizationState {
+            seen_message_ids,
+            ..canonical_state()
         },
-        vec![],
-    );
+        candidates: vec![],
+        pending_messages: messages.clone(),
+        policy: canonical_policy(),
+        now_ms: 2_000,
+    });
 
     prop_assert(
         observed.accepted_commits,
@@ -1006,31 +997,6 @@ proptest! {
 
 // ── Property (h) — quiescence/settlement gate ─────────────────────────────
 
-fn commit_message(
-    id: &str,
-    branch_id: &str,
-    fork_epoch: u64,
-    resulting_epoch: u64,
-    tip_priority: CommitOrderingPriority,
-    digest_rank: u64,
-) -> PeeledMessage {
-    PeeledMessage {
-        message_id: id.into(),
-        group_id: "group".into(),
-        sender: b"alice".to_vec(),
-        source_epoch: fork_epoch,
-        kind: PeeledMessageKind::Commit {
-            branch_id: branch_id.into(),
-            parent_branch_id: None,
-            fork_epoch,
-            resulting_epoch,
-            tip_priority,
-            tip_digest: digest_from_u64(digest_rank),
-            consumed_proposal_ids: vec![],
-        },
-    }
-}
-
 fn canonicalization_quiescence_gate_holds(
     settlement_quiescence_ms: u64,
     early_elapsed_ms: u64,
@@ -1038,14 +1004,6 @@ fn canonicalization_quiescence_gate_holds(
     payload_tag: u8,
 ) {
     let last_input_ms = 10_000;
-    let commit = commit_message(
-        "selected-commit",
-        "selected",
-        1,
-        2,
-        tip_priority,
-        payload_tag as u64,
-    );
     let candidate = MaterializedCandidate {
         branch: canonical_branch("selected", 1, 2, tip_priority, payload_tag as u64),
         commit_message_ids: vec!["selected-commit".into()],
@@ -1062,26 +1020,20 @@ fn canonicalization_quiescence_gate_holds(
             last_convergence_relevant_input_ms: last_input_ms,
             seen_message_ids: BTreeSet::new(),
         },
-        pending_messages: vec![commit.clone()],
-        candidate_branches: vec![],
+        candidates: vec![candidate.clone()],
+        pending_messages: vec![],
         policy: policy.clone(),
         now_ms,
     };
 
-    let early = canonicalize_with_materialized_candidates(
-        input_at(last_input_ms + early_elapsed_ms),
-        vec![candidate.clone()],
-    );
+    let early = canonicalize(input_at(last_input_ms + early_elapsed_ms));
     prop_assert(
         early.convergence_status,
         ConvergenceStatus::Syncing,
         "window must stay syncing before quiescence",
     );
 
-    let settled = canonicalize_with_materialized_candidates(
-        input_at(last_input_ms + settlement_quiescence_ms),
-        vec![candidate],
-    );
+    let settled = canonicalize(input_at(last_input_ms + settlement_quiescence_ms));
     prop_assert(
         settled.convergence_status,
         ConvergenceStatus::Settled,

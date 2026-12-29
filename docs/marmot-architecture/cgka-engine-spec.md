@@ -577,7 +577,7 @@ Dropped messages use explicit reasons:
 - `UnsupportedPolicy`
 - `Malformed`
 
-`AlreadySeen` is observable for commits, proposals, and application messages.
+`AlreadySeen` is observable for proposals and application messages. Ingest answers a second copy of a commit.
 
 ## Conformance Requirements
 
@@ -593,7 +593,7 @@ A conforming engine MUST pass scenario tests for:
 - late same-epoch commit replayed from a retained anchor,
 - missing retained anchor reported without mutation,
 - commit older than retained anchor dropped as `BeyondAnchor`,
-- duplicate commit, proposal, and app message reported as `AlreadySeen`,
+- duplicate proposal and app message reported as `AlreadySeen`, and duplicate commit answered at ingest,
 - outbound app and commit intents queued while syncing,
 - app message retained across a pending publish and regenerated under the epoch the publish established,
 - epoch-pinned app message refused rather than retained while a publish is pending, and refused at encryption when

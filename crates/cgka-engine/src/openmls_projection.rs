@@ -1277,13 +1277,13 @@ fn canonicalize_openmls_batch_with_materialized(
         shared_seen_message_ids,
     } = batch;
     let proposal_id_by_ref = proposal_id_by_ref(&materialized);
-    let materialized_candidates: Vec<_> = materialized
+    let candidates: Vec<_> = materialized
         .iter()
         .map(|candidate| {
             candidate.canonical_materialized_candidate_with_proposal_ids(&proposal_id_by_ref)
         })
         .collect();
-    let proposal_branch_by_id = proposal_branch_by_id(&materialized_candidates);
+    let proposal_branch_by_id = proposal_branch_by_id(&candidates);
     let app_messages_by_id = app_messages_by_id(&materialized);
     let pending_messages = project_pending_canonicalization_messages(
         group_id,
@@ -1295,8 +1295,8 @@ fn canonicalize_openmls_batch_with_materialized(
 
     let input = CanonicalizationInput {
         state: batch.state,
+        candidates,
         pending_messages,
-        candidate_branches: vec![],
         policy: batch.policy,
         now_ms: batch.now_ms,
     };
@@ -1307,8 +1307,7 @@ fn canonicalize_openmls_batch_with_materialized(
     );
     Ok(crate::canonicalization::canonicalize_with_shared_seen(
         input,
-        shared_seen_message_ids.as_ref(),
-        materialized_candidates,
+        shared_seen_message_ids.as_deref(),
         admit_app_witnesses,
     ))
 }

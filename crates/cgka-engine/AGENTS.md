@@ -484,9 +484,9 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
     unconditionally (`ConvergenceInputContext::gates_outbound`, `CommitEdge => true`), and widening to any pending
     commit lets one forged beyond-ceiling row hold every parked application back.
   - Keep in step: `handle_app_message` parks on exactly the materialized/eligible/non-selected branches for which
-    `handle_commit` answers `NonSelectedEligibleBranch`, so a branch-parked application always has a parked commit
-    beside it. The branchless park `NoCanonicalBranchSelected` (a pass that selected nothing may not answer
-    `UndecryptableInCanonicalState`) is meant to reach the drain.
+    `classify_losing_materialized_candidate_commits` answers `NonSelectedEligibleBranch`, so a branch-parked application
+    always has a parked commit beside it. The branchless park `NoCanonicalBranchSelected` (a pass that selected nothing
+    may not answer `UndecryptableInCanonicalState`) is meant to reach the drain.
   - The gate cannot see *why* a row is parked (`FutureEpoch`, `NonSelectedEligibleBranch`, `NoCanonicalBranchSelected`
     share `ConvergenceDeferred`; the only stored epoch authenticator, `OwnApplicationConvergenceStamp`, is on local rows
     the drain skips). Withholding all three is safe only because a pass re-seeds and re-evaluates every parked
@@ -512,10 +512,10 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   `ClassifiedConvergenceInput::replays_after_delivered_applications`). If replay ever starts below the lowest
   unresolved commit, or witnesses start counting shared-prefix epochs, revisit the floor. Pinned by
   `tests/engine/distributed_convergence/delivered_witnesses.rs`.
-- **Only `NonSelectedEligibleBranch` may drive a withdrawal.** `handle_commit` also returns `MissingCandidateParent`
-  when the pass selected no branch at all (the common case); withdrawing there would tombstone a device's applied
-  history on a pass that decided nothing — the hazard `emit_superseded_processed_commits` guards with its
-  `selected_tip.is_none()` early return.
+- **Only `NonSelectedEligibleBranch` may drive a withdrawal.** It means that another branch was selected. The other
+  commit deferral, `MissingCandidateParent` (`append_missing_parent_deferred_commits`), only means that no branch of the
+  pass reaches the commit. A pass that selected no branch decided nothing and must not tombstone a device's applied
+  history — the hazard `emit_superseded_processed_commits` guards with its `selected_tip.is_none()` early return.
 - **Announce-once is paid for by derived-state reconciliation, not a durable event queue.** `events_buf` is in-memory,
   so a crash between the convergence apply and the app projection loses an announcement. A commit's branch-selection
   tombstone state is derivable from `cgka_messages.state`, and engine messages and `app_events` share one account
@@ -682,7 +682,7 @@ From the 2026-05-09 engine audit and follow-ups. Grep the rule when touching the
 | Convergence-side replay refreshes the recipient's Marmot record (`required_capabilities`, `name`, `description`) via `update_group_record_from_replay` | `tests/engine/update_group_data.rs::convergence_refreshes_recipient_marmot_record_name_and_description`, `tests/engine/capabilities.rs::convergence_refreshes_recipient_required_capabilities_on_upgrade` |
 | `GroupContextView::exporter_secret` returns `None` when asked for more bytes than cached | `src/group_context_view.rs::tests`; exact-length assembly and staged-source exports: `tests/engine/group_creation.rs` |
 | Snapshot names never embed plaintext group ids (hash to a digest) | `tests/engine/group_creation.rs::snapshot_names_do_not_embed_plaintext_group_id` |
-| Every admitted message gets a current disposition; a child commit missing its frozen-batch parent is explicitly `deferred` and the pass reaches its fixed point | simulator `simulator/canonicalization_contract.rs::frozen_batch_defers_orphan_commit_and_settles_at_fixed_point` |
+| Every admitted message gets a current disposition; a child commit missing its frozen-batch parent is explicitly `deferred` and the pass reaches its fixed point | `tests/engine/distributed_convergence.rs::engine_defers_child_commit_until_parent_arrives` |
 | No `MessageReceived` with an empty/unresolvable sender on either seam (direct: `Failed`; replay: `Ignored`; `emit_application_replay_events` skips empty senders as a backstop) | `app_payload::tests`; `tests/engine/distributed_convergence.rs::terminal_undecryptable_app_emits_invalidation_without_message_received` |
 | `EpochManager::confirm_publish` / `rollback_publish` / `prepare_pending` run the fallible transition before mutating maps (mdk#146) and commit-staging paths validate via `prepare_pending` before durable SQLite writes (mdk#3794); auto-commit ingest staging requires `EpochState::is_stable` | `epoch_manager::tests::prepare_pending_validates_without_mutating_and_commits_infallibly`, `engine::prepare_pending_rollback_tests` |
 | `convergence_ingest_outcome` reports `Stale` for terminal dispositions and `Buffered` only for retryable ones. A future-epoch app message whose commit hasn't arrived gets an explicit `deferred` disposition, is not marked seen, and emits no `AppMessageInvalidated` (mdk#144); legacy results encoding it as `UndecryptableInCanonicalState` keep the `Retryable` compatibility path. At or below the tip it is terminal and emits invalidation (mdk#995), but only from a pass that selected a branch; otherwise it is deferred `NoCanonicalBranchSelected` | `tests/engine/distributed_convergence.rs::future_epoch_app_message_stays_deferred_until_commit_arrives`, `::terminal_undecryptable_app_emits_invalidation_without_message_received` |

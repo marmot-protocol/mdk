@@ -1,17 +1,16 @@
 //! Executable model for the CGKA canonicalization contract.
 //!
-//! This module stays above OpenMLS. It models the post-peeling contract with
-//! symbolic candidate branches and messages, while OpenMLS-specific adapters
-//! materialize the candidate states from stored protocol bytes.
+//! This module stays above OpenMLS. It takes candidate branches that
+//! `openmls_projection` replayed from stored protocol bytes, and the peeled
+//! proposals and application messages of the same pass, and decides which branch
+//! is canonical and what becomes of every message. It never builds a branch.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use crate::convergence::{
     AppWitness, BranchCandidate, BranchSelectionTrace, ConvergencePolicy, ConvergencePolicyError,
     is_branch_eligible, select_canonical_branch, select_canonical_branch_traced,
 };
-use cgka_traits::engine::CommitOrderingPriority;
 use serde::{Deserialize, Serialize};
 
 /// Adopted v1 app-message past-epoch delivery/decrypt window.
@@ -138,8 +137,9 @@ pub enum ConvergenceStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalizationInput {
     pub state: CanonicalizationState,
+    /// The branches to choose from, each replayed to its tip.
+    pub candidates: Vec<MaterializedCandidate>,
     pub pending_messages: Vec<PeeledMessage>,
-    pub candidate_branches: Vec<BranchCandidate>,
     pub policy: CanonicalizationPolicy,
     pub now_ms: u64,
 }
@@ -162,15 +162,6 @@ pub struct PeeledMessage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeeledMessageKind {
-    Commit {
-        branch_id: String,
-        parent_branch_id: Option<String>,
-        fork_epoch: u64,
-        resulting_epoch: u64,
-        tip_priority: CommitOrderingPriority,
-        tip_digest: [u8; 32],
-        consumed_proposal_ids: Vec<String>,
-    },
     Proposal {
         branch_id: String,
     },
@@ -192,7 +183,6 @@ pub enum PeeledMessageKind {
 impl PeeledMessage {
     fn kind_name(&self) -> MessageKind {
         match self.kind {
-            PeeledMessageKind::Commit { .. } => MessageKind::Commit,
             PeeledMessageKind::Proposal { .. } => MessageKind::Proposal,
             PeeledMessageKind::AppMessage { .. } => MessageKind::AppMessage,
         }
@@ -288,6 +278,8 @@ pub struct DeferredMessage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DeferredMessageReason {
+    /// A commit that no candidate branch reaches. `openmls_projection` reports
+    /// it when it builds the branches; the decision over them never sees it.
     MissingCandidateParent,
     NonSelectedEligibleBranch,
     AwaitingCanonicalCommit,
@@ -303,46 +295,24 @@ pub enum CanonicalizationError {
 }
 
 pub fn canonicalize(input: CanonicalizationInput) -> CanonicalizationResult {
-    canonicalize_internal(input, &[], true, None)
-}
-
-pub fn canonicalize_with_materialized_candidates(
-    input: CanonicalizationInput,
-    materialized_candidates: Vec<MaterializedCandidate>,
-) -> CanonicalizationResult {
-    canonicalize_internal(input, &materialized_candidates, true, None)
+    canonicalize_with_shared_seen(input, None, true)
 }
 
 /// Crate-private entry for the engine's stored-message convergence path: the
 /// dedup snapshot holds up to 100k ids and a drain canonicalizes up to 16
-/// times, so the engine hands it in shared (`Arc`) instead of copying it into
+/// times, so the engine lends it instead of copying it into
 /// `CanonicalizationState.seen_message_ids`, which stays a plain owned set on
 /// the public model type. Both sources are honored: ids in the shared set and
 /// ids in the state's own set dedup identically.
+///
+/// `admit_app_witnesses` is the engine-internal test seam the conformance
+/// simulator uses (under `test-policy-overrides`) to compare the stored-message
+/// path with and without the speculative app-witness ranking term. Production
+/// callers always admit witnesses.
 pub(crate) fn canonicalize_with_shared_seen(
     input: CanonicalizationInput,
-    shared_seen_message_ids: Option<&Arc<BTreeSet<String>>>,
-    materialized_candidates: Vec<MaterializedCandidate>,
-    admit_app_witnesses: bool,
-) -> CanonicalizationResult {
-    canonicalize_internal(
-        input,
-        &materialized_candidates,
-        admit_app_witnesses,
-        shared_seen_message_ids.map(Arc::as_ref),
-    )
-}
-
-// `admit_app_witnesses` is the engine-internal test seam the conformance
-// simulator uses (through `canonicalize_with_shared_seen` under
-// `test-policy-overrides`) to compare the stored-message path with and
-// without the speculative app-witness ranking term. Production callers
-// always admit witnesses.
-fn canonicalize_internal(
-    input: CanonicalizationInput,
-    materialized_candidates: &[MaterializedCandidate],
-    admit_app_witnesses: bool,
     shared_seen_message_ids: Option<&BTreeSet<String>>,
+    admit_app_witnesses: bool,
 ) -> CanonicalizationResult {
     let mut already_seen = Vec::new();
     // Dedup against the base sets by lookup; only ids first observed in this
@@ -353,10 +323,9 @@ fn canonicalize_internal(
 
     for message in input.pending_messages.iter() {
         // An already-delivered app is intentionally in `seen_message_ids`, but it
-        // must still reach materialization + `attach_app_witnesses` to witness its
-        // branch. Exempt it from the seen-dedup here; `handle_app_message` resolves
-        // it as already-seen so it is counted (not `Resolving`) yet never
-        // re-delivered.
+        // must still reach `attach_app_witnesses` to witness its branch. Exempt
+        // it from the seen-dedup here; `handle_app_message` resolves it as
+        // already-seen so it is counted (not `Resolving`) yet never re-delivered.
         let readmitted_witness = matches!(
             message.kind,
             PeeledMessageKind::AppMessage {
@@ -378,49 +347,55 @@ fn canonicalize_internal(
         unique_messages.push(message);
     }
 
-    let mut materialized_graph =
-        materialize_candidate_graph(&input, &unique_messages, materialized_candidates);
-    if admit_app_witnesses {
-        attach_app_witnesses(&mut materialized_graph, &unique_messages, &input.policy);
-    }
-    let selected_branch = select_canonical_branch(
-        input.state.current_tip_epoch,
-        &materialized_graph.candidates,
-        &input.policy.convergence,
-    );
-    let selection_trace = Some(select_canonical_branch_traced(
-        input.state.current_tip_epoch,
-        &materialized_graph.candidates,
-        &input.policy.convergence,
-    ));
-    let candidate_count = materialized_graph.candidates.len();
-    let eligible_count = materialized_graph
+    // By branch id; of two candidates with one id the later one counts.
+    let mut candidates: BTreeMap<String, MaterializedCandidate> = input
         .candidates
         .iter()
-        .filter(|candidate| {
+        .map(|candidate| (candidate.branch.id.clone(), candidate.clone()))
+        .collect();
+    if admit_app_witnesses {
+        attach_app_witnesses(&mut candidates, &unique_messages, &input.policy);
+    }
+    let branches: Vec<BranchCandidate> = candidates
+        .values()
+        .map(|candidate| candidate.branch.clone())
+        .collect();
+    let selected = select_canonical_branch(
+        input.state.current_tip_epoch,
+        &branches,
+        &input.policy.convergence,
+    )
+    .and_then(|branch| candidates.get(&branch.id));
+    let selection_trace = Some(select_canonical_branch_traced(
+        input.state.current_tip_epoch,
+        &branches,
+        &input.policy.convergence,
+    ));
+    let eligible_count = branches
+        .iter()
+        .filter(|branch| {
             is_branch_eligible(
                 input.state.current_tip_epoch,
-                candidate,
+                branch,
                 &input.policy.convergence,
             )
         })
         .count();
-    let selected_branch_id = selected_branch.map(|branch| branch.id.clone());
-    let selected_tip = selected_branch.map(|branch| branch.tip_epoch);
-    let selected_fork_epoch = selected_branch.map(|branch| branch.fork_epoch);
 
     let mut result = CanonicalizationResult {
         previous_tip: input.state.current_tip_epoch,
-        selected_tip,
-        selected_fork_epoch,
-        selected_branch_id: selected_branch_id.clone(),
-        candidate_count,
+        selected_tip: selected.map(|candidate| candidate.branch.tip_epoch),
+        selected_fork_epoch: selected.map(|candidate| candidate.branch.fork_epoch),
+        selected_branch_id: selected.map(|candidate| candidate.branch.id.clone()),
+        candidate_count: branches.len(),
         eligible_count,
         // Provisional; recomputed after dispositions are known so a completed
         // frozen batch can distinguish a fixed point from an actual blocking
         // error. Missing dependencies receive explicit deferred dispositions.
         convergence_status: ConvergenceStatus::Syncing,
-        accepted_commits: Vec::new(),
+        accepted_commits: selected
+            .map(|candidate| candidate.commit_message_ids.clone())
+            .unwrap_or_default(),
         accepted_proposals: Vec::new(),
         accepted_app_messages: Vec::new(),
         deferred_messages: Vec::new(),
@@ -433,65 +408,20 @@ fn canonicalize_internal(
         selection_trace,
     };
 
-    if selected_branch_id.is_none() {
+    if selected.is_none() {
         result
             .errors
             .push(CanonicalizationError::CandidateStateUnavailable);
     }
 
-    let selected_commit_ids = selected_branch_id
-        .as_deref()
-        .and_then(|branch_id| materialized_graph.commit_path_by_branch.get(branch_id))
-        .cloned()
-        .unwrap_or_default();
-    let selected_commit_id_set: BTreeSet<String> = selected_commit_ids.iter().cloned().collect();
-    let selected_branch_path = selected_branch_id
-        .as_deref()
-        .and_then(|branch_id| materialized_graph.branch_path_by_branch.get(branch_id))
-        .cloned()
-        .unwrap_or_default();
-    let selected_consumed_proposal_ids = selected_branch_id
-        .as_deref()
-        .and_then(|branch_id| {
-            materialized_graph
-                .consumed_proposal_ids_by_branch
-                .get(branch_id)
-        })
-        .cloned()
-        .unwrap_or_default();
-    let all_consumed_proposal_ids = materialized_graph
-        .consumed_proposal_ids_by_branch
-        .values()
-        .flat_map(|ids| ids.iter().cloned())
-        .collect::<BTreeSet<_>>();
     let proposal_disposition_context = ProposalDispositionContext {
-        selected_consumed_proposal_ids: &selected_consumed_proposal_ids,
-        all_consumed_proposal_ids: &all_consumed_proposal_ids,
-        selected_branch_path: &selected_branch_path,
-        materialized_branch_ids: &materialized_graph.branch_ids,
-        candidate_branches: &materialized_graph.candidates,
+        selected_consumed_proposal_ids: consumed_proposal_ids(selected),
+        all_consumed_proposal_ids: consumed_proposal_ids(candidates.values()),
+        candidates: &candidates,
     };
-    result.accepted_commits = selected_commit_ids;
 
     for message in unique_messages {
         match &message.kind {
-            PeeledMessageKind::Commit {
-                branch_id,
-                parent_branch_id: _,
-                fork_epoch,
-                resulting_epoch: _,
-                tip_priority: _,
-                tip_digest: _,
-                consumed_proposal_ids: _,
-            } => handle_commit(
-                &mut result,
-                &input,
-                message,
-                branch_id,
-                *fork_epoch,
-                &selected_commit_id_set,
-                &materialized_graph.branch_ids,
-            ),
             PeeledMessageKind::Proposal { branch_id } => handle_proposal(
                 &mut result,
                 &input,
@@ -513,17 +443,12 @@ fn canonicalize_internal(
                     decrypts_on_branches,
                     decrypted_payload_ref: decrypted_payload_ref.clone(),
                     already_delivered: *already_delivered,
-                    candidates: &materialized_graph.candidates,
+                    candidates: &candidates,
                 },
             ),
         }
     }
-    classify_losing_materialized_candidate_commits(
-        &mut result,
-        &input,
-        &materialized_graph.candidates,
-        &materialized_graph.materialized_commit_ids_by_branch,
-    );
+    classify_losing_materialized_candidate_commits(&mut result, &input, &candidates);
 
     // Compute the convergence status now that dispositions are known. Spec
     // (cgka-engine-canonicalization-contract.md §Lifecycle):
@@ -544,223 +469,18 @@ fn canonicalize_internal(
     result
 }
 
-#[derive(Clone, Debug)]
-struct MaterializedGraph {
-    candidates: Vec<BranchCandidate>,
-    commit_path_by_branch: BTreeMap<String, Vec<String>>,
-    branch_path_by_branch: BTreeMap<String, BTreeSet<String>>,
-    consumed_proposal_ids_by_branch: BTreeMap<String, BTreeSet<String>>,
-    materialized_commit_ids_by_branch: BTreeMap<String, BTreeSet<String>>,
-    branch_ids: BTreeSet<String>,
-}
-
-#[derive(Clone, Debug)]
-struct ResolvedParent {
-    fork_epoch: u64,
-    commit_path: Vec<String>,
-    branch_path: BTreeSet<String>,
-    consumed_proposal_ids: BTreeSet<String>,
-}
-
-fn materialize_candidate_graph(
-    input: &CanonicalizationInput,
-    unique_messages: &[&PeeledMessage],
-    materialized_candidates: &[MaterializedCandidate],
-) -> MaterializedGraph {
-    let mut candidates: BTreeMap<String, BranchCandidate> = input
-        .candidate_branches
-        .iter()
-        .cloned()
-        .map(|candidate| (candidate.id.clone(), candidate))
-        .collect();
-    let mut commit_path_by_branch: BTreeMap<String, Vec<String>> = input
-        .candidate_branches
-        .iter()
-        .map(|candidate| (candidate.id.clone(), Vec::new()))
-        .collect();
-    let mut branch_path_by_branch: BTreeMap<String, BTreeSet<String>> = input
-        .candidate_branches
-        .iter()
-        .map(|candidate| (candidate.id.clone(), BTreeSet::from([candidate.id.clone()])))
-        .collect();
-    let mut consumed_proposal_ids_by_branch: BTreeMap<String, BTreeSet<String>> = input
-        .candidate_branches
-        .iter()
-        .map(|candidate| (candidate.id.clone(), BTreeSet::new()))
-        .collect();
-    let mut materialized_commit_ids_by_branch = BTreeMap::new();
-
-    for materialized in materialized_candidates {
-        let branch_id = materialized.branch.id.clone();
-        candidates.insert(branch_id.clone(), materialized.branch.clone());
-        commit_path_by_branch.insert(branch_id.clone(), materialized.commit_message_ids.clone());
-        branch_path_by_branch.insert(branch_id.clone(), BTreeSet::from([branch_id.clone()]));
-        consumed_proposal_ids_by_branch.insert(
-            branch_id.clone(),
-            materialized.consumed_proposal_ids.iter().cloned().collect(),
-        );
-        materialized_commit_ids_by_branch.insert(
-            branch_id,
-            materialized.commit_message_ids.iter().cloned().collect(),
-        );
-    }
-
-    let mut materialized_commit_ids = BTreeSet::new();
-
-    let mut commit_messages: Vec<&PeeledMessage> = unique_messages
-        .iter()
-        .copied()
-        .filter(|message| matches!(message.kind, PeeledMessageKind::Commit { .. }))
-        .collect();
-    commit_messages.sort_by(|a, b| {
-        a.source_epoch
-            .cmp(&b.source_epoch)
-            .then_with(|| a.message_id.cmp(&b.message_id))
-    });
-
-    loop {
-        let mut progressed = false;
-
-        for message in &commit_messages {
-            let PeeledMessageKind::Commit {
-                branch_id,
-                parent_branch_id,
-                fork_epoch,
-                resulting_epoch,
-                tip_priority,
-                tip_digest,
-                consumed_proposal_ids,
-            } = &message.kind
-            else {
-                continue;
-            };
-
-            if materialized_commit_ids.contains(&message.message_id)
-                || candidates.contains_key(branch_id)
-                || *fork_epoch < input.state.retained_anchor_epoch
-                || input.state.current_tip_epoch.saturating_sub(*fork_epoch)
-                    > input.policy.convergence.max_rewind_commits
-                || *resulting_epoch <= message.source_epoch
-            {
-                continue;
-            }
-
-            let Some(mut resolved_parent) = resolve_parent(
-                parent_branch_id.as_deref(),
-                *fork_epoch,
-                &candidates,
-                &commit_path_by_branch,
-                &branch_path_by_branch,
-                &consumed_proposal_ids_by_branch,
-            ) else {
-                continue;
-            };
-
-            if !source_epoch_matches_parent(
-                parent_branch_id.as_deref(),
-                message.source_epoch,
-                *fork_epoch,
-                &candidates,
-            ) {
-                continue;
-            }
-
-            resolved_parent.commit_path.push(message.message_id.clone());
-            resolved_parent.branch_path.insert(branch_id.clone());
-            resolved_parent
-                .consumed_proposal_ids
-                .extend(consumed_proposal_ids.iter().cloned());
-            candidates.insert(
-                branch_id.clone(),
-                BranchCandidate {
-                    id: branch_id.clone(),
-                    fork_epoch: resolved_parent.fork_epoch,
-                    tip_epoch: *resulting_epoch,
-                    tip_priority: *tip_priority,
-                    tip_committer: message.sender.clone(),
-                    tip_digest: *tip_digest,
-                    app_witnesses: vec![],
-                },
-            );
-            commit_path_by_branch.insert(branch_id.clone(), resolved_parent.commit_path);
-            branch_path_by_branch.insert(branch_id.clone(), resolved_parent.branch_path);
-            consumed_proposal_ids_by_branch
-                .insert(branch_id.clone(), resolved_parent.consumed_proposal_ids);
-            materialized_commit_ids.insert(message.message_id.clone());
-            progressed = true;
-        }
-
-        if !progressed {
-            break;
-        }
-    }
-
-    let branch_ids = candidates.keys().cloned().collect();
-    MaterializedGraph {
-        candidates: candidates.into_values().collect(),
-        commit_path_by_branch,
-        branch_path_by_branch,
-        consumed_proposal_ids_by_branch,
-        materialized_commit_ids_by_branch,
-        branch_ids,
-    }
-}
-
-fn resolve_parent(
-    parent_branch_id: Option<&str>,
-    fork_epoch: u64,
-    candidates: &BTreeMap<String, BranchCandidate>,
-    commit_path_by_branch: &BTreeMap<String, Vec<String>>,
-    branch_path_by_branch: &BTreeMap<String, BTreeSet<String>>,
-    consumed_proposal_ids_by_branch: &BTreeMap<String, BTreeSet<String>>,
-) -> Option<ResolvedParent> {
-    if let Some(parent_id) = parent_branch_id {
-        let parent = candidates.get(parent_id)?;
-        let commit_path = commit_path_by_branch
-            .get(parent_id)
-            .cloned()
-            .unwrap_or_default();
-        let branch_path = branch_path_by_branch
-            .get(parent_id)
-            .cloned()
-            .unwrap_or_default();
-        let consumed_proposal_ids = consumed_proposal_ids_by_branch
-            .get(parent_id)
-            .cloned()
-            .unwrap_or_default();
-        Some(ResolvedParent {
-            fork_epoch: parent.fork_epoch,
-            commit_path,
-            branch_path,
-            consumed_proposal_ids,
-        })
-    } else {
-        Some(ResolvedParent {
-            fork_epoch,
-            commit_path: Vec::new(),
-            branch_path: BTreeSet::new(),
-            consumed_proposal_ids: BTreeSet::new(),
-        })
-    }
-}
-
-fn source_epoch_matches_parent(
-    parent_branch_id: Option<&str>,
-    source_epoch: u64,
-    fork_epoch: u64,
-    candidates: &BTreeMap<String, BranchCandidate>,
-) -> bool {
-    if let Some(parent_id) = parent_branch_id {
-        candidates
-            .get(parent_id)
-            .is_some_and(|parent| parent.tip_epoch == source_epoch)
-    } else {
-        source_epoch == fork_epoch
-    }
+fn consumed_proposal_ids<'a>(
+    candidates: impl IntoIterator<Item = &'a MaterializedCandidate>,
+) -> BTreeSet<&'a str> {
+    candidates
+        .into_iter()
+        .flat_map(|candidate| &candidate.consumed_proposal_ids)
+        .map(String::as_str)
+        .collect()
 }
 
 fn attach_app_witnesses(
-    graph: &mut MaterializedGraph,
+    candidates: &mut BTreeMap<String, MaterializedCandidate>,
     unique_messages: &[&PeeledMessage],
     policy: &CanonicalizationPolicy,
 ) {
@@ -774,16 +494,12 @@ fn attach_app_witnesses(
             continue;
         };
         for branch_id in decrypts_on_branches {
-            if let Some(candidate) = graph
-                .candidates
-                .iter_mut()
-                .find(|candidate| candidate.id == *branch_id)
-            {
+            if let Some(MaterializedCandidate { branch, .. }) = candidates.get_mut(branch_id) {
                 // Shared-history traffic is not evidence that a branch was
                 // actually used. Only messages from branch epochs strictly
                 // after the divergence point can witness this candidate
                 // (convergence-v1, #964).
-                if *epoch <= candidate.fork_epoch {
+                if *epoch <= branch.fork_epoch {
                     continue;
                 }
                 // Witness counting evaluates the retained app-payload window with
@@ -792,10 +508,10 @@ fn attach_app_witnesses(
                 // convergence.md "App-payload witnesses"). Active convergence
                 // retains the ability to authenticate the frozen input at its
                 // source epoch; it does not make an expired witness eligible.
-                if app_message_expired(candidate.tip_epoch, policy, *epoch) {
+                if app_message_expired(branch.tip_epoch, policy, *epoch) {
                     continue;
                 }
-                candidate.app_witnesses.push(AppWitness {
+                branch.app_witnesses.push(AppWitness {
                     epoch: *epoch,
                     sender: message.sender.clone(),
                 });
@@ -804,50 +520,10 @@ fn attach_app_witnesses(
     }
 }
 
-fn handle_commit(
-    result: &mut CanonicalizationResult,
-    input: &CanonicalizationInput,
-    message: &PeeledMessage,
-    branch_id: &str,
-    fork_epoch: u64,
-    selected_commit_ids: &BTreeSet<String>,
-    materialized_branch_ids: &BTreeSet<String>,
-) {
-    if fork_epoch < input.state.retained_anchor_epoch {
-        result
-            .dropped_messages
-            .push(dropped(message, DroppedMessageReason::BeyondAnchor));
-    } else if input.state.current_tip_epoch.saturating_sub(fork_epoch)
-        > input.policy.convergence.max_rewind_commits
-    {
-        result.dropped_messages.push(dropped(
-            message,
-            DroppedMessageReason::BeyondRollbackHorizon,
-        ));
-    } else if !selected_commit_ids.contains(&message.message_id) {
-        if Some(branch_id) == result.selected_branch_id.as_deref() {
-            result.accepted_commits.push(message.message_id.clone());
-        } else if materialized_branch_ids.contains(branch_id) && result.selected_branch_id.is_some()
-        {
-            result.deferred_messages.push(deferred(
-                message,
-                DeferredMessageReason::NonSelectedEligibleBranch,
-            ));
-        } else {
-            result.deferred_messages.push(deferred(
-                message,
-                DeferredMessageReason::MissingCandidateParent,
-            ));
-        }
-    }
-}
-
 struct ProposalDispositionContext<'a> {
-    selected_consumed_proposal_ids: &'a BTreeSet<String>,
-    all_consumed_proposal_ids: &'a BTreeSet<String>,
-    selected_branch_path: &'a BTreeSet<String>,
-    materialized_branch_ids: &'a BTreeSet<String>,
-    candidate_branches: &'a [BranchCandidate],
+    selected_consumed_proposal_ids: BTreeSet<&'a str>,
+    all_consumed_proposal_ids: BTreeSet<&'a str>,
+    candidates: &'a BTreeMap<String, MaterializedCandidate>,
 }
 
 fn handle_proposal(
@@ -863,22 +539,19 @@ fn handle_proposal(
             .push(dropped(message, DroppedMessageReason::BeyondAnchor));
     } else if context
         .selected_consumed_proposal_ids
-        .contains(&message.message_id)
+        .contains(message.message_id.as_str())
     {
         result.accepted_proposals.push(message.message_id.clone());
     } else if context
         .all_consumed_proposal_ids
-        .contains(&message.message_id)
-        && context.materialized_branch_ids.contains(branch_id)
-        && !context.selected_branch_path.contains(branch_id)
-        && result.selected_branch_id.is_some()
+        .contains(message.message_id.as_str())
+        && let Some(candidate) = context.candidates.get(branch_id)
+        && result
+            .selected_branch_id
+            .as_deref()
+            .is_some_and(|selected| selected != branch_id)
     {
-        let ineligibility_reason = context
-            .candidate_branches
-            .iter()
-            .find(|candidate| candidate.id == branch_id)
-            .and_then(|candidate| branch_ineligibility_reason(input, candidate));
-        if let Some(reason) = ineligibility_reason {
+        if let Some(reason) = branch_ineligibility_reason(input, &candidate.branch) {
             result.dropped_messages.push(dropped(message, reason));
         } else {
             result.deferred_messages.push(deferred(
@@ -909,7 +582,7 @@ struct AppDispositionContext<'a> {
     /// Already applied/delivered on a prior pass, re-admitted only to witness
     /// its branch. See `PeeledMessageKind::AppMessage`.
     already_delivered: bool,
-    candidates: &'a [BranchCandidate],
+    candidates: &'a BTreeMap<String, MaterializedCandidate>,
 }
 
 fn handle_app_message(
@@ -1001,12 +674,8 @@ fn handle_app_message(
         ));
     } else if decrypts_on_branches
         .iter()
-        .filter_map(|branch_id| {
-            candidates
-                .iter()
-                .find(|candidate| candidate.id == *branch_id)
-        })
-        .any(|candidate| branch_ineligibility_reason(input, candidate).is_none())
+        .filter_map(|branch_id| candidates.get(branch_id))
+        .any(|candidate| branch_ineligibility_reason(input, &candidate.branch).is_none())
     {
         // Parked exactly like the commits of the branch it rode
         // (`classify_losing_materialized_candidate_commits`): the branch is
@@ -1031,23 +700,20 @@ fn handle_app_message(
     }
 }
 
+/// Answers the commits of every branch that did not win. An eligible branch
+/// loses only to another one, so `NonSelectedEligibleBranch` always means that
+/// a branch was selected; a branch that is too old is dropped either way.
 fn classify_losing_materialized_candidate_commits(
     result: &mut CanonicalizationResult,
     input: &CanonicalizationInput,
-    candidates: &[BranchCandidate],
-    materialized_commit_ids_by_branch: &BTreeMap<String, BTreeSet<String>>,
+    candidates: &BTreeMap<String, MaterializedCandidate>,
 ) {
-    let Some(selected_branch_id) = result.selected_branch_id.as_deref() else {
-        return;
-    };
-    for (branch_id, commit_ids) in materialized_commit_ids_by_branch {
-        if branch_id == selected_branch_id {
+    for (branch_id, candidate) in candidates {
+        if result.selected_branch_id.as_ref() == Some(branch_id) {
             continue;
         }
-        let candidate = candidates
-            .iter()
-            .find(|candidate| candidate.id == *branch_id);
-        for message_id in commit_ids {
+        let ineligibility_reason = branch_ineligibility_reason(input, &candidate.branch);
+        for message_id in &candidate.commit_message_ids {
             if result.accepted_commits.contains(message_id)
                 || result
                     .deferred_messages
@@ -1060,21 +726,18 @@ fn classify_losing_materialized_candidate_commits(
             {
                 continue;
             }
-            let ineligibility_reason =
-                candidate.and_then(|candidate| branch_ineligibility_reason(input, candidate));
-            if candidate.is_some() && ineligibility_reason.is_none() {
+            if let Some(reason) = ineligibility_reason {
+                result.dropped_messages.push(DroppedMessage {
+                    message_id: message_id.clone(),
+                    kind: MessageKind::Commit,
+                    reason,
+                    rejection_category: None,
+                });
+            } else {
                 result.deferred_messages.push(DeferredMessage {
                     message_id: message_id.clone(),
                     kind: MessageKind::Commit,
                     reason: DeferredMessageReason::NonSelectedEligibleBranch,
-                });
-            } else {
-                result.dropped_messages.push(DroppedMessage {
-                    message_id: message_id.clone(),
-                    kind: MessageKind::Commit,
-                    reason: ineligibility_reason
-                        .unwrap_or(DroppedMessageReason::BeyondRollbackHorizon),
-                    rejection_category: None,
                 });
             }
         }

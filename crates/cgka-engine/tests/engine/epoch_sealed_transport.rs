@@ -22,8 +22,10 @@ use crate::support::{
 };
 
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::{Engine, EngineBuilder};
-use cgka_traits::engine::{CgkaEngine, GroupEvent, SendIntent, SendResult};
+use cgka_engine::{
+    ConvergenceClock, Engine, EngineBuilder, ManualConvergenceClock, SystemConvergenceClock,
+};
+use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::IngestOutcome;
@@ -32,7 +34,7 @@ use cgka_traits::storage::{GroupStorage, MessageStorage};
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use storage_sqlite::SqliteAccountStorage;
 
 use crate::support;
@@ -47,6 +49,13 @@ fn build_client(id: &[u8]) -> Engine<SqliteAccountStorage> {
 }
 
 fn build_client_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+    build_client_at(id, Arc::new(SystemConvergenceClock::default()))
+}
+
+fn build_client_at(
+    id: &[u8],
+    clock: Arc<dyn ConvergenceClock>,
+) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let engine = EngineBuilder::new(storage.clone())
         .legacy_compatibility_profile()
@@ -54,6 +63,7 @@ fn build_client_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, Sqlite
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(FeatureRegistry::new())
         .peeler(Box::new(EpochSealedPeeler))
+        .convergence_clock(clock)
         .build()
         .unwrap();
     (engine, storage)
@@ -434,9 +444,11 @@ fn chat_at(
 }
 
 /// Create a two-member group, remove bob, and let him realize the removal.
-/// Returns the pair plus bob's storage and the group id.
+/// Returns the pair plus bob's storage and the group id. Time passes for bob
+/// only when the test moves `clock`.
 fn alice_and_a_removed_bob(
     tag: &[u8],
+    clock: &ManualConvergenceClock,
 ) -> (
     Engine<SqliteAccountStorage>,
     Engine<SqliteAccountStorage>,
@@ -444,7 +456,8 @@ fn alice_and_a_removed_bob(
     GroupId,
 ) {
     let mut alice = build_client(&[b"sealed-alice-", tag].concat());
-    let (mut bob, bob_storage) = build_client_with_storage(&[b"sealed-bob-", tag].concat());
+    let bob_id = [b"sealed-bob-", tag].concat();
+    let (mut bob, bob_storage) = build_client_at(&bob_id, Arc::new(clock.clone()));
 
     let group_id = create_pair(
         &mut alice,
@@ -494,26 +507,6 @@ fn deferred_rows(storage: &SqliteAccountStorage, group_id: &GroupId) -> usize {
         .len()
 }
 
-/// Sweep until every retained row is released, and return the events. The
-/// shortest residence is a millisecond, and several sweeps can fit into it.
-fn sweep_until_released(
-    engine: &mut Engine<SqliteAccountStorage>,
-    storage: &SqliteAccountStorage,
-    group_id: &GroupId,
-) -> Vec<GroupEvent> {
-    let started = Instant::now();
-    let mut events = Vec::new();
-    while deferred_rows(storage, group_id) > 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "a row stays past its residence"
-        );
-        engine.retry_deferred_peels(group_id).unwrap();
-        events.extend(engine.drain_events());
-    }
-    events
-}
-
 /// "Unopenable" is not "below this copy's history".
 ///
 /// A message sealed under an epoch whose commit has not arrived yet is just as
@@ -524,7 +517,8 @@ fn sweep_until_released(
 /// arrival re-peels it.
 #[test]
 fn unopenable_traffic_from_an_epoch_this_copy_has_not_reached_still_defers() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"future");
+    let (mut alice, mut bob, bob_storage, group_id) =
+        alice_and_a_removed_bob(b"future", &ManualConvergenceClock::new(0, 0));
 
     let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
     join_raw(&mut bob, welcome).unwrap();
@@ -606,7 +600,8 @@ fn unopenable_traffic_from_an_epoch_this_copy_has_not_reached_still_defers() {
 /// suppressed — a wrong guess delays recovery evidence but loses no message.
 #[test]
 fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"release");
+    let clock = ManualConvergenceClock::new(0, 0);
+    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"release", &clock);
 
     let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
     join_raw(&mut bob, welcome).unwrap();
@@ -627,8 +622,7 @@ fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
         "from after this copy",
         PAST_THE_WELCOME_MARGIN + 60,
     );
-    // Their residence budget is spent the moment they are retained.
-    bob.set_deferred_peel_residence_ms(0);
+    bob.set_deferred_peel_residence_ms(1);
     for msg in [&predating, &live] {
         assert!(
             matches!(
@@ -642,7 +636,11 @@ fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
     bob.drain_events();
 
     // Both rows are released on the same budget.
-    let refused: Vec<_> = sweep_until_released(&mut bob, &bob_storage, &group_id)
+    clock.advance_ms(1);
+    bob.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(deferred_rows(&bob_storage, &group_id), 0);
+    let refused: Vec<_> = bob
+        .drain_events()
         .into_iter()
         .filter_map(|event| match event {
             cgka_traits::engine::GroupEvent::TransportObjectResourceRefused {
@@ -673,7 +671,8 @@ fn unix_seconds_now() -> u64 {
 /// live traffic as the group's history.
 #[test]
 fn a_welcome_dated_in_the_future_is_clamped_to_this_devices_clock() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"clamp");
+    let (mut alice, mut bob, bob_storage, group_id) =
+        alice_and_a_removed_bob(b"clamp", &ManualConvergenceClock::new(0, 0));
 
     let far_future = u64::MAX;
     let welcome = readd(&mut alice, &mut bob, &group_id, far_future);
@@ -707,7 +706,8 @@ fn a_welcome_dated_in_the_future_is_clamped_to_this_devices_clock() {
 /// is behind, so it is skipped before the limit counts.
 #[test]
 fn deferred_stall_evidence_lists_current_epoch_rows_newer_than_the_welcome() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"evidence");
+    let (mut alice, mut bob, bob_storage, group_id) =
+        alice_and_a_removed_bob(b"evidence", &ManualConvergenceClock::new(0, 0));
 
     let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
     join_raw(&mut bob, welcome).unwrap();
@@ -785,7 +785,8 @@ fn deferred_stall_evidence_lists_current_epoch_rows_newer_than_the_welcome() {
 /// (even when the row has no inventory record, e.g. after 30-day retention).
 #[test]
 fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"expired");
+    let clock = ManualConvergenceClock::new(0, 0);
+    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"expired", &clock);
 
     let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
     join_raw(&mut bob, welcome).unwrap();
@@ -830,7 +831,7 @@ fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
             WELCOME_CREATED_AT,
         )
     };
-    bob.set_deferred_peel_residence_ms(0);
+    bob.set_deferred_peel_residence_ms(1);
     for msg in [&with_inventory, &without_inventory, &predating] {
         assert!(matches!(
             bob.ingest(msg.clone()).unwrap(),
@@ -862,7 +863,9 @@ fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
         .save_account_projection_state(&projection, 100, item_ts)
         .unwrap();
 
-    sweep_until_released(&mut bob, &bob_storage, &group_id);
+    clock.advance_ms(1);
+    bob.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(deferred_rows(&bob_storage, &group_id), 0);
 
     assert!(
         bob_storage
