@@ -54,6 +54,17 @@ impl RecordingPublisher {
         }
     }
 
+    async fn wait_for_publish_count(&self, expected: usize) {
+        loop {
+            let mut notified = Box::pin(self.started.notified());
+            notified.as_mut().enable();
+            if self.publish_count() >= expected {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     fn publish_count(&self) -> usize {
         self.publishes.lock().unwrap().len()
     }
@@ -1423,8 +1434,9 @@ mod runtime {
         fixture.publisher.set_mode(Mode::Accept);
         let _ = fixture.runtime.catch_up_accounts().await;
         tokio::time::timeout(Duration::from_secs(10), async {
+            fixture.publisher.wait_for_publish_count(2).await;
             while fixture.pending_count() > 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await

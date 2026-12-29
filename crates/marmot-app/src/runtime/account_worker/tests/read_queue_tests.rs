@@ -681,7 +681,7 @@ async fn host_reads_wait_behind_a_held_convergence_pass() {
     let storage = app.account_storage("bob").unwrap();
     timeout(Duration::from_secs(30), async {
         while storage.convergence_pass(&group).unwrap().is_none() {
-            sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await

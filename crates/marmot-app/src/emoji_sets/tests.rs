@@ -522,6 +522,7 @@ struct ImageHost {
     requests: Arc<AtomicUsize>,
     stalled_open: Arc<AtomicUsize>,
     stalled_dropped: Arc<AtomicUsize>,
+    stalled_changed: Arc<tokio::sync::Notify>,
     routes: Arc<Mutex<HashMap<String, Canned>>>,
 }
 
@@ -532,9 +533,14 @@ impl ImageHost {
         let requests = Arc::new(AtomicUsize::new(0));
         let stalled_open = Arc::new(AtomicUsize::new(0));
         let stalled_dropped = Arc::new(AtomicUsize::new(0));
+        let stalled_changed = Arc::new(tokio::sync::Notify::new());
         let routes = Arc::new(Mutex::new(HashMap::<String, Canned>::new()));
         let (counter, table) = (requests.clone(), routes.clone());
-        let (open, dropped) = (stalled_open.clone(), stalled_dropped.clone());
+        let (open, dropped, changed) = (
+            stalled_open.clone(),
+            stalled_dropped.clone(),
+            stalled_changed.clone(),
+        );
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -542,7 +548,7 @@ impl ImageHost {
                 };
                 counter.fetch_add(1, Ordering::SeqCst);
                 let table = table.clone();
-                let (open, dropped) = (open.clone(), dropped.clone());
+                let (open, dropped, changed) = (open.clone(), dropped.clone(), changed.clone());
                 tokio::spawn(async move {
                     let mut buffer = vec![0; 8192];
                     let mut read = 0;
@@ -567,10 +573,12 @@ impl ImageHost {
                     });
                     if canned.stall {
                         open.fetch_add(1, Ordering::SeqCst);
+                        changed.notify_waiters();
                         // Wait for the client to hang up.
                         let mut byte = [0; 1];
                         while !matches!(stream.read(&mut byte).await, Ok(0) | Err(_)) {}
                         dropped.fetch_add(1, Ordering::SeqCst);
+                        changed.notify_waiters();
                         return;
                     }
                     let mut head = format!("HTTP/1.1 {}\r\nConnection: close\r\n", canned.status);
@@ -592,8 +600,24 @@ impl ImageHost {
             requests,
             stalled_open,
             stalled_dropped,
+            stalled_changed,
             routes,
         }
+    }
+
+    async fn wait_stalled(&self, what: &str, ready: impl Fn(&Self) -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let mut notified = Box::pin(self.stalled_changed.notified());
+                notified.as_mut().enable();
+                if ready(self) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
     fn url(&self, path: &str) -> String {
@@ -1440,17 +1464,6 @@ async fn a_cancelled_install_write_keeps_the_mutation_lock_until_it_lands() {
     drop(lock.lock().await);
 }
 
-/// Wait, bounded, until `ready` holds.
-async fn wait_until(what: &str, ready: impl Fn() -> bool) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !ready() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
-
 /// Install, preview and cover downloads are bound to the version the user
 /// was shown: a sync that stores a newer version between the read and the
 /// tap makes them fail before any image request, and passing the current
@@ -1574,7 +1587,7 @@ async fn a_cancelled_reinstall_keeps_the_previous_snapshot() {
     let before = host.requests();
     let control = Arc::new(EmojiSetInstallControl::new());
     let install = fixture.start_install(shown.event_id_hex, &control);
-    wait_until("the stalled downloads", || {
+    host.wait_stalled("the stalled downloads", |host| {
         host.stalled_open.load(Ordering::SeqCst) == EMOJI_DOWNLOAD_CONCURRENCY
     })
     .await;
@@ -1591,7 +1604,7 @@ async fn a_cancelled_reinstall_keeps_the_previous_snapshot() {
         matches!(result, Err(AppError::EmojiSetInstallCancelled)),
         "{result:?}"
     );
-    wait_until("the in-flight downloads to drop", || {
+    host.wait_stalled("the in-flight downloads to drop", |host| {
         host.stalled_dropped.load(Ordering::SeqCst) == EMOJI_DOWNLOAD_CONCURRENCY
     })
     .await;
@@ -1637,7 +1650,7 @@ where
     let shown = fixture.publish_and_fetch(&next).await;
     let control = Arc::new(EmojiSetInstallControl::new());
     let install = fixture.start_install(shown.event_id_hex, &control);
-    wait_until("the stalled download", || {
+    host.wait_stalled("the stalled download", |host| {
         host.stalled_open.load(Ordering::SeqCst) == 1
     })
     .await;
@@ -1653,7 +1666,7 @@ where
         "{result:?}"
     );
     assert!(control.is_cancelled(), "the host reads the cancellation");
-    wait_until("the in-flight download to drop", || {
+    host.wait_stalled("the in-flight download to drop", |host| {
         host.stalled_dropped.load(Ordering::SeqCst) == 1
     })
     .await;

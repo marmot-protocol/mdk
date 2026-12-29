@@ -140,6 +140,7 @@ async fn blocked_account_lock_does_not_stall_directory_drain_or_rebuild_completi
             ))
             .unwrap();
     }
+    let mut profile_updates = app.inner.presentation_signals.profile_updates.subscribe();
     let remote = nostr::prelude::Keys::generate();
     let profile = nostr::prelude::EventBuilder::new(
         nostr::prelude::Kind::Metadata,
@@ -164,21 +165,14 @@ async fn blocked_account_lock_does_not_stall_directory_drain_or_rebuild_completi
         .expect("rebuild response must not wait for block reconciliation")
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if app
-                .directory()
-                .directory_entry_for_test(&remote.public_key().to_hex())
-                .unwrap()
-                .is_some_and(|entry| entry.profile.is_some())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("blocked adoption must not park the directory event drain");
+    wait_for_profile_name(
+        &app,
+        &mut profile_updates,
+        &remote.public_key().to_hex(),
+        "directory stays live",
+        Duration::from_secs(2),
+    )
+    .await;
     commands.send(DirectorySyncCommand::Shutdown).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), worker)
         .await
