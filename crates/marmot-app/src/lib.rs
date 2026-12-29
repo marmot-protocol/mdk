@@ -3130,6 +3130,7 @@ impl MarmotApp {
             pending_failed_sync_summary: SyncSummary::default(),
             unannounced_summaries: Vec::new(),
             pending_native_sync_summary: SyncSummary::default(),
+            pending_ordinary_sync_summary: SyncSummary::default(),
             native_sync_deliveries: 0,
             ordinary_drain_yielded_cursor_fence: false,
             pending_convergence_groups: std::collections::HashSet::new(),

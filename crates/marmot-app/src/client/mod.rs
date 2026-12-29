@@ -1499,6 +1499,9 @@ pub struct AppClient {
     /// at its end, or hands it over when its time limit cuts it off
     /// ([`AppClient::sync_automatically_within`]), so none is left between drains.
     pub(super) pending_native_sync_summary: crate::SyncSummary,
+    /// The rest of the running drain's output, parked here while the drain
+    /// waits for native replay. It is handed over in the same way.
+    pub(super) pending_ordinary_sync_summary: crate::SyncSummary,
     pub(super) native_sync_deliveries: u64,
     /// Fences native live-tail cursor promotion while an ordinary bounded drain
     /// slice is yielded with an unsettled `state.last_transport_timestamp`
