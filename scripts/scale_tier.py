@@ -74,15 +74,16 @@ CROSS_ROUTE_SOAK_TESTS = (
     "four_party_cross_route_process_restart_permutations_match_unified_route",
 )
 
+RETAINED_HISTORY_TEST = "startup_scaling::startup_retained_history"
 STARTUP_SCALING_TESTS = (
     "startup_scaling::startup_scaling_groups_0",
     "startup_scaling::startup_scaling_groups_10",
     "startup_scaling::startup_scaling_groups_100",
     "startup_scaling::startup_scaling_groups_1000",
+    "startup_scaling::startup_scaling_groups_3000",
     "startup_scaling::startup_scaling_roster_8",
     "startup_scaling::startup_scaling_roster_64",
     "startup_scaling::startup_scaling_messages_32",
-    "startup_scaling::startup_retained_history",
 )
 
 CREATE_DM_SCALING_TESTS = (
@@ -147,11 +148,11 @@ LANES: tuple[LaneSpec, ...] = (
                 name="startup-scaling",
                 package="marmot-app-tests",
                 target_args=("--test", "app"),
-                filter_expr="test(/^startup_scaling::/)",
+                filter_expr=f"test(/^startup_scaling::/) - test(={RETAINED_HISTORY_TEST})",
                 expected_tests=STARTUP_SCALING_TESTS,
                 release=True,
                 test_threads=1,
-                success_output="final",
+                success_output="immediate",
             ),
             StepSpec(
                 name="create-direct-message-scaling",
@@ -161,7 +162,18 @@ LANES: tuple[LaneSpec, ...] = (
                 expected_tests=CREATE_DM_SCALING_TESTS,
                 release=True,
                 test_threads=1,
-                success_output="final",
+                success_output="immediate",
+            ),
+            # Run both scaling suites before the 10,000-message fixture.
+            StepSpec(
+                name="startup-retained-history",
+                package="marmot-app-tests",
+                target_args=("--test", "app"),
+                filter_expr=f"test(={RETAINED_HISTORY_TEST})",
+                expected_tests=(RETAINED_HISTORY_TEST,),
+                release=True,
+                test_threads=1,
+                success_output="immediate",
             ),
         ),
     ),

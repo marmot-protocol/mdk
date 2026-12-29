@@ -66,7 +66,10 @@ class ScaleTierCommandAndValidationTests(unittest.TestCase):
         self.assertIn("--test-threads", cmd)
         self.assertEqual(cmd[cmd.index("--test-threads") + 1], "1")
         self.assertIn("--success-output", cmd)
-        self.assertEqual(cmd[cmd.index("--success-output") + 1], "final")
+        self.assertEqual(cmd[cmd.index("--success-output") + 1], "immediate")
+        history = "test(=startup_scaling::startup_retained_history)"
+        self.assertEqual(cmd[cmd.index("-E") + 1], f"test(/^startup_scaling::/) - {history}")
+        self.assertEqual(large_account.steps[-1].filter_expr, history)
 
     def test_heavy_proof_kill_and_strfry_lanes_use_release_single_thread_no_retries(self) -> None:
         for lane_name in ("recovery-proofs", "large-account", "process-kills", "strfry-scale"):
@@ -142,7 +145,7 @@ class ScaleTierExecutionAndPrivacyTests(unittest.TestCase):
                 summary["lanes"],
                 ["pq-wire-sizes", "recovery-proofs", "large-account", "process-kills"],
             )
-            self.assertEqual(len(summary["steps"]), 7)
+            self.assertEqual(len(summary["steps"]), 8)
             summary_path = out_dir / "summary.v1.json"
             self.assertTrue(summary_path.is_file())
             self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
@@ -186,10 +189,18 @@ class ScaleTierExecutionAndPrivacyTests(unittest.TestCase):
             args_cont = scale_tier.parse_args(["--lane", "large-account", "--continue-on-error"])
             summary_cont = scale_tier.run_lanes(lanes, args=args_cont)
             self.assertEqual(summary_cont["status"], "failed")
-            self.assertEqual(len(summary_cont["steps"]), 3)
+            self.assertEqual(
+                [row["step"] for row in summary_cont["steps"]],
+                [
+                    "large-account-send",
+                    "startup-scaling",
+                    "create-direct-message-scaling",
+                    "startup-retained-history",
+                ],
+            )
             self.assertEqual(
                 [row["status"] for row in summary_cont["steps"]],
-                ["failed", "passed", "passed"],
+                ["failed", "passed", "passed", "passed"],
             )
 
     def test_verify_selectors_forwards_cargo_target_dir_and_pager(self) -> None:

@@ -41,8 +41,24 @@ use std::time::{Duration, Instant};
 
 use marmot_account::AccountHome;
 use marmot_app::{MarmotApp, MarmotAppConfig, MarmotAppRuntime};
+use nostr_sdk::local_relay::{LocalRelay, RateLimit};
 
 const BENCH_ACCOUNT: &str = "bench";
+
+/// A relay without the SDK's per-minute limits. Its default of 60 events a
+/// minute refuses most of a large fixture's Welcomes and messages.
+pub(crate) async fn unlimited_relay() -> LocalRelay {
+    let relay = crate::limited_relay::app_relay_builder()
+        .rate_limit(RateLimit {
+            notes_per_minute: u32::MAX,
+            ..RateLimit::default()
+        })
+        .queries_per_minute(u32::MAX)
+        .messages_per_minute(u32::MAX)
+        .build();
+    relay.run().await.unwrap();
+    relay
+}
 
 fn open_store(dir: &tempfile::TempDir, relay_url: &str) -> MarmotApp {
     MarmotApp::with_relay_and_config(
@@ -68,7 +84,7 @@ struct BenchReport {
     /// published read state, waiting for the worker only while startup has
     /// not hydrated the group. Zero for the zero-group case.
     group_read: Duration,
-    /// Worker-routed reconciliation, outside the session-open metric.
+    /// Time from the group read through the worker drain and Welcome query.
     pending_welcome_query: Duration,
     /// Stage sums from the runtime's `AppPerformanceSnapshot` (one account,
     /// so each stage holds exactly one startup sample).
@@ -117,7 +133,7 @@ fn database_footprint(path: &Path) -> (u64, u64) {
 
 /// Build the fixture store, then cold-reopen it and measure. See module docs.
 async fn run_case(groups: usize, roster: usize, messages_per_group: usize) -> BenchReport {
-    let relay = crate::limited_relay::app_relay().await;
+    let relay = unlimited_relay().await;
     let url = relay.url().await.to_string();
 
     // --- donor store: `roster` member accounts, one published key package each ---
@@ -198,6 +214,10 @@ async fn run_case(groups: usize, roster: usize, messages_per_group: usize) -> Be
     };
 
     let pending_started = Instant::now();
+    // The worker defers the drain through startup. Include that wait in
+    // the measurement, outside the Welcome read's two-minute reply budget:
+    // hydrating thousands of groups can take longer than the read allows.
+    runtime.drain_in_flight_work().await.unwrap();
     let pending = runtime
         .pending_welcome_deliveries(BENCH_ACCOUNT)
         .await
@@ -283,6 +303,12 @@ fn startup_scaling_groups_1000() {
 
 #[test]
 #[ignore = "startup scaling benchmark; run via `just bench-startup`"]
+fn startup_scaling_groups_3000() {
+    run_bench("groups_3000", 3000, 1, 0);
+}
+
+#[test]
+#[ignore = "startup scaling benchmark; run via `just bench-startup`"]
 fn startup_scaling_roster_8() {
     run_bench("roster_8", 10, 8, 0);
 }
@@ -310,4 +336,24 @@ fn startup_retained_history() {
         })
         .unwrap_or(10_000);
     run_bench("retained_history", 1, 1, messages);
+}
+
+/// The smoke fixtures alone stay below the SDK's 60-event burst limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scaling_relay_acknowledges_a_hundred_events_on_one_connection() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
+    use nostr_sdk::relay::Relay;
+
+    let relay = unlimited_relay().await;
+    let publisher = Relay::new(relay.url().await);
+    publisher.try_connect().await.unwrap();
+    let keys = Keys::generate();
+    for index in 0..100 {
+        let event = EventBuilder::new(Kind::TextNote, index.to_string())
+            .finalize(&keys)
+            .unwrap();
+        let receipt = publisher.send_event(&event).await.unwrap();
+        assert!(receipt.status().is_ack());
+    }
+    publisher.shutdown();
 }
