@@ -175,7 +175,8 @@ pub(crate) use audit_tracker::{
     AuditLogTrackerUploader, post_audit_log_tracker_update_for_runtime,
 };
 pub(crate) use onboarding::{
-    onboarding_defers_key_package_maintenance, try_onboarding_defers_key_package_maintenance,
+    onboarding_defers_key_package_maintenance, onboarding_worker_allowed,
+    try_onboarding_defers_key_package_maintenance,
 };
 
 // Surface the split-out `pub(crate)` items the test modules reach for: the
@@ -733,6 +734,8 @@ pub struct RuntimeSharedServices {
     product_worker: Arc<StdMutex<Option<JoinHandle<()>>>>,
     diagnostics_executor: Arc<StdMutex<Option<tokio::runtime::Handle>>>,
     relay_plane: MarmotRelayPlane,
+    directory_sync: Arc<StdMutex<Option<DirectorySyncHandle>>>,
+    directory_sync_rebuild: Arc<StdMutex<Option<JoinHandle<()>>>>,
     lifecycle: RuntimeLifecycle,
     relay_telemetry_exporter: Arc<StdMutex<Option<JoinHandle<()>>>>,
     relay_telemetry_runtime_config: Arc<StdMutex<RelayTelemetryRuntimeConfig>>,
@@ -856,6 +859,8 @@ impl Default for RuntimeSharedServices {
             backup_background_conditions: watch::channel(BackupBackgroundConditions::default()).0,
             attachment_permissions: attachment_permission::Permissions::default(),
             relay_plane: MarmotRelayPlane::runtime_default(APP_RUNTIME_RELAY_REBUILD_LOOKBACK),
+            directory_sync: Arc::new(StdMutex::new(None)),
+            directory_sync_rebuild: Arc::new(StdMutex::new(None)),
             observer: marmot_observability::Observer::default(),
             product_worker: Arc::new(StdMutex::new(None)),
             diagnostics_executor: Arc::new(StdMutex::new(None)),
@@ -979,6 +984,8 @@ impl RuntimeSharedServices {
             backup_background_conditions: watch::channel(BackupBackgroundConditions::default()).0,
             attachment_permissions: attachment_permission::Permissions::default(),
             relay_plane: app.inner.relay_plane.clone(),
+            directory_sync: Arc::new(StdMutex::new(None)),
+            directory_sync_rebuild: Arc::new(StdMutex::new(None)),
             observer: marmot_observability::Observer::sharing(&app.inner.product_analytics),
             product_worker: Arc::new(StdMutex::new(None)),
             diagnostics_executor: Arc::new(StdMutex::new(None)),
@@ -1003,6 +1010,45 @@ impl RuntimeSharedServices {
 
     pub fn relay_plane(&self) -> &MarmotRelayPlane {
         &self.relay_plane
+    }
+
+    pub(super) fn set_directory_sync(&self, handle: Option<DirectorySyncHandle>) {
+        *self
+            .directory_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = handle;
+    }
+
+    pub(super) fn request_directory_sync_rebuild_if_running(&self) {
+        let slot = self
+            .directory_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.lifecycle.is_running() {
+            return;
+        }
+        let Some(handle) = slot.clone() else {
+            return;
+        };
+        let task = tokio::spawn(async move {
+            let _ = handle.request_rebuild_and_wait().await;
+        });
+        let previous = self
+            .directory_sync_rebuild
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(task);
+        drop(slot);
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+    }
+
+    pub(super) fn take_directory_sync_rebuild(&self) -> Option<JoinHandle<()>> {
+        self.directory_sync_rebuild
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn app_performance_telemetry(&self) -> AppPerformanceTelemetry {
@@ -2467,7 +2513,9 @@ impl MarmotAppRuntime {
     }
 
     async fn ensure_directory_sync_worker(&self) -> DirectorySyncHandle {
-        self.accounts.app.directory().sync_worker()
+        let handle = self.accounts.app.directory().sync_worker();
+        self.shared.set_directory_sync(Some(handle.clone()));
+        handle
     }
 
     pub async fn reconcile_accounts(&self) -> Result<(), AppError> {
@@ -7625,8 +7673,12 @@ impl MarmotAppRuntime {
         #[cfg(test)]
         self.stall_shutdown_phase_for_test(ShutdownTestPhase::DirectorySync)
             .await;
+        self.shared.set_directory_sync(None);
         if let Some(directory_sync) = self.accounts.app.directory().take_sync_worker() {
             directory_sync.shutdown().await;
+        }
+        if let Some(directory_sync_rebuild) = self.shared.take_directory_sync_rebuild() {
+            let _ = directory_sync_rebuild.await;
         }
         #[cfg(test)]
         self.stall_shutdown_phase_for_test(ShutdownTestPhase::InitialDirectorySync)
@@ -9187,6 +9239,10 @@ impl AccountManager {
                             if !worker.handle.is_finished() && !worker.commands.is_closed() =>
                         {
                             worker.ready = true;
+                            // Request the coalesced rebuild as soon as the worker
+                            // becomes ready so dropping a multi-account reconcile
+                            // while another worker is starting cannot lose it.
+                            self.shared.request_directory_sync_rebuild_if_running();
                         }
                         _ => {
                             outcome = Err(AppError::TransportClosed);
