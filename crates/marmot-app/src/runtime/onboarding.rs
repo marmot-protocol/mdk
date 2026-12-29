@@ -667,10 +667,11 @@ pub struct OnboardingOptions {
     /// keeping `single_device_notice` in the snapshot for display.
     #[serde(default)]
     pub pass_device_notice_when_none_found: bool,
-    /// Keep this account off public indexers, now and after setup, and never
-    /// create a missing inbox list automatically. `false` leaves an existing
-    /// account's saved choice, which the checkpoint does not copy
-    /// (see [`crate::MarmotApp::set_account_selected_relays_only`]).
+    /// Omit the deployment's public indexers from saved discovery relays for
+    /// lookups and repairs, falling back to `default_relays` if none remain.
+    /// Account declarations and explicit [`AccountSetup::set_onboarding_discovery_relays`]
+    /// choices still apply. Creating an inbox list requires approval. Only
+    /// [`crate::MarmotApp::set_account_selected_relays_only`] lifts the restriction.
     #[serde(skip)]
     pub selected_relays_only: bool,
 }
@@ -1527,6 +1528,28 @@ pub(crate) fn onboarding_defers_key_package_maintenance(
 }
 
 impl MarmotApp {
+    fn discovery_indexer_keys(&self) -> HashSet<String> {
+        self.deployment()
+            .discovery_indexer_relays
+            .iter()
+            .map(|endpoint| canonical_relay(endpoint))
+            .collect()
+    }
+
+    /// A host can include deployment indexers in the initial discovery list.
+    /// Only a later explicit choice selects those relays independently.
+    fn without_implicit_indexers(
+        &self,
+        c: &OnboardingCheckpoint,
+        mut endpoints: Vec<String>,
+    ) -> Vec<String> {
+        if !c.explicit_discovery {
+            let indexers = self.discovery_indexer_keys();
+            endpoints.retain(|relay| !indexers.contains(&canonical_relay(relay)));
+        }
+        endpoints
+    }
+
     /// Relays an earlier setup call saved for this account, which a resumed
     /// setup uses whatever its caller passes.
     pub(crate) fn saved_setup_relays(
@@ -1544,9 +1567,13 @@ impl MarmotApp {
             relays.indexers.extend(saved.discovery_relays);
         }
         if let Some(checkpoint) = records.read_onboarding_checkpoint_for(&account)? {
+            // The preview already includes the deployment's current indexers.
+            relays.selected.extend(self.without_implicit_indexers(
+                &checkpoint,
+                checkpoint.options.discovery_relays.clone(),
+            ));
             relays.declared.extend(checkpoint.options.default_relays);
             relays.declared.extend(checkpoint.options.inbox_relays);
-            relays.selected.extend(checkpoint.options.discovery_relays);
             // An approved repair publishes to the relays it names.
             if let Some(proposal) = checkpoint.snapshot.proposal {
                 relays.declared.extend(proposal.read_relays);
@@ -2705,6 +2732,25 @@ impl AccountSetup<'_> {
         }
         Ok(())
     }
+    /// The directory turns source endpoints into bootstrap routes for later
+    /// publications. Keep implicit indexers out of that cache even before
+    /// restriction, without changing any saved publication receipts.
+    fn ingest_onboarding_directory_event(
+        &self,
+        c: &OnboardingCheckpoint,
+        endpoints: Vec<String>,
+        event: NostrTransportEvent,
+    ) -> Result<(), AppError> {
+        let bootstrap = self.app().without_implicit_indexers(c, endpoints);
+        self.app()
+            .directory()
+            .ingest_directory_relay_event(DirectoryRelayEventRecord {
+                endpoints: bootstrap.into_iter().map(TransportEndpoint).collect(),
+                event,
+            })?;
+        Ok(())
+    }
+
     fn apply_checked_step(
         &self,
         c: &mut OnboardingCheckpoint,
@@ -2726,21 +2772,8 @@ impl AccountSetup<'_> {
             }
         }
         c.records[step.index()] = event.clone();
-        // Cache even imperfect signed data for settings visibility;
-        // routing still filters it through the relay safety chokepoint.
         if let Some(event) = event {
-            self.app()
-                .directory()
-                .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                    endpoints: c
-                        .options
-                        .discovery_relays
-                        .iter()
-                        .cloned()
-                        .map(TransportEndpoint)
-                        .collect(),
-                    event,
-                })?;
+            self.ingest_onboarding_directory_event(c, self.onboarding_discovery(c).0, event)?;
         }
         c.set(step, status, findings);
         Ok(())
@@ -2987,11 +3020,9 @@ impl AccountSetup<'_> {
         }
         Ok(c.snapshot)
     }
-    /// Retry discovery through an explicitly selected source set. This never
-    /// changes existing published relay declarations; when
-    /// `create_missing_inbox_list` is enabled, a complete lookup that confirms
-    /// no kind-10050 inbox list exists can trigger automatic creation of the
-    /// recommended inbox list.
+    /// Retry discovery through these explicit choices, even on a restricted
+    /// account. Published relay declarations stay unchanged. Only unrestricted
+    /// accounts can automatically create a missing inbox list.
     pub async fn set_onboarding_discovery_relays(
         &self,
         account_ref: &str,
@@ -3411,12 +3442,7 @@ impl AccountSetup<'_> {
         let mut seen = HashSet::new();
         // Public indexers are dialed on top of the cap, so they never take a
         // host or declared relay's slot and are never dropped themselves.
-        let indexers: HashSet<String> = self
-            .app()
-            .discovery_indexer_relays()
-            .iter()
-            .map(|endpoint| canonical_relay(&endpoint.0))
-            .collect();
+        let indexers = self.app().discovery_indexer_keys();
         let mut capped = 0;
         for c in classifications {
             // Retain Tor declarations, but never send them to the direct dialer.
@@ -3802,12 +3828,7 @@ impl AccountSetup<'_> {
         sources: &[String],
         completed: &'a HashMap<String, CompletedInspectionSource>,
     ) -> Vec<&'a String> {
-        let indexers: HashSet<String> = self
-            .app()
-            .discovery_indexer_relays()
-            .iter()
-            .map(|endpoint| canonical_relay(&endpoint.0))
-            .collect();
+        let indexers = self.app().discovery_indexer_keys();
         let indexer_searched = sources
             .iter()
             .any(|source| indexers.contains(&canonical_relay(source)));
@@ -3848,38 +3869,54 @@ impl AccountSetup<'_> {
             .authoritative_completed_keys(c, sources, completed)
             .is_empty()
     }
-    /// Public indexers this onboarding may ask: none once the host selected
-    /// the discovery relays or restricted the account to its own.
-    fn onboarding_indexers(&self, c: &OnboardingCheckpoint) -> Vec<TransportEndpoint> {
-        if c.explicit_discovery
-            || !self
+    /// Resolve saved discovery relays and additional public indexers together
+    /// from the current account choice, without changing the checkpoint.
+    fn onboarding_discovery(
+        &self,
+        c: &OnboardingCheckpoint,
+    ) -> (Vec<String>, Vec<TransportEndpoint>) {
+        if !c.explicit_discovery
+            && self
                 .app()
                 .account_allows_public_indexers(&c.snapshot.account_id_hex)
         {
-            return Vec::new();
+            return (
+                c.options.discovery_relays.clone(),
+                self.app().discovery_indexer_relays(),
+            );
         }
-        self.app().discovery_indexer_relays()
+        (self.restricted_discovery_relays(c), Vec::new())
+    }
+
+    fn restricted_discovery_relays(&self, c: &OnboardingCheckpoint) -> Vec<String> {
+        let mut selected = self
+            .app()
+            .without_implicit_indexers(c, c.options.discovery_relays.clone());
+        if selected.is_empty() {
+            selected.clone_from(&c.options.default_relays);
+        }
+        selected
     }
     async fn onboarding_sources(
         &self,
         c: &OnboardingCheckpoint,
         step: OnboardingStep,
     ) -> Vec<String> {
-        // KeyPackages live on the account's own relays, not on indexers.
-        let indexers = if step == OnboardingStep::SingleDevice {
-            Vec::new()
-        } else {
-            self.onboarding_indexers(c)
-        };
-        self.onboarding_sources_with(c, step, &indexers).await
+        let (sources, mut indexers) = self.onboarding_discovery(c);
+        // KeyPackages live on the account's own relays.
+        if step == OnboardingStep::SingleDevice {
+            indexers.clear();
+        }
+        self.onboarding_sources_with(c, step, sources, &indexers)
+            .await
     }
     async fn onboarding_sources_with(
         &self,
         c: &OnboardingCheckpoint,
         step: OnboardingStep,
+        mut sources: Vec<String>,
         indexers: &[TransportEndpoint],
     ) -> Vec<String> {
-        let mut sources = c.options.discovery_relays.clone();
         let list = if let Some(event) = &c.records[OnboardingStep::Relays.index()] {
             Some(event.clone())
         } else if step.optional() {
@@ -3918,7 +3955,7 @@ impl AccountSetup<'_> {
     /// Whether inspecting the current NIP-65 declaration and discovery sources
     /// exceeds `MAX_RELAYS` non-indexer dialable endpoints (mdk#3727).
     fn nip65_exceeds_dial_cap(&self, c: &OnboardingCheckpoint) -> bool {
-        let mut sources = c.options.discovery_relays.clone();
+        let (mut sources, _) = self.onboarding_discovery(c);
         if let Some(event) = c.records[OnboardingStep::Relays.index()]
             .as_ref()
             .filter(|e| e.created_at <= unix_now_seconds() + FUTURE_CLOCK_SKEW)
@@ -5089,16 +5126,7 @@ impl AccountSetup<'_> {
         event: NostrTransportEvent,
         accepted_endpoints: Vec<String>,
     ) -> Result<bool, AppError> {
-        let endpoints = accepted_endpoints
-            .into_iter()
-            .map(TransportEndpoint)
-            .collect();
-        self.app()
-            .directory()
-            .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                endpoints,
-                event: event.clone(),
-            })?;
+        self.ingest_onboarding_directory_event(c, accepted_endpoints, event.clone())?;
         c.records[proposal.step.index()] = Some(event);
         if proposal.step == OnboardingStep::InboxRelays {
             c.seen_signed_inbox_list = true;
@@ -5217,14 +5245,14 @@ impl AccountSetup<'_> {
         if self.require_live_onboarding_attempt(c).is_err() {
             return Ok(false);
         }
-        // Repairs publish where they did before indexers were searched: the
-        // host's discovery relays and the account's declared relays. Indexers
-        // pick up replaceable records from those relays themselves.
+        // Repairs use the effective saved list and the account's declarations.
+        // Extra public indexers are for lookup only.
+        let (sources, _) = self.onboarding_discovery(c);
         let mut endpoints = self
             .await_while_onboarding_live(
                 &c.snapshot.account_id_hex,
                 c.attempt(),
-                self.onboarding_sources_with(c, proposal.step, &[]),
+                self.onboarding_sources_with(c, proposal.step, sources, &[]),
             )
             .await?;
         endpoints.extend(

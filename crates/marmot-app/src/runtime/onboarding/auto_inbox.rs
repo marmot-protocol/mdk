@@ -108,9 +108,9 @@ impl AccountSetup<'_> {
         c: &OnboardingCheckpoint,
         recommended: Option<&str>,
     ) -> (Vec<String>, Vec<String>) {
-        let indexers = self.onboarding_indexers(c);
+        let (discovery, indexers) = self.onboarding_discovery(c);
         let mut non_indexers = self
-            .onboarding_sources_with(c, OnboardingStep::InboxRelays, &[])
+            .onboarding_sources_with(c, OnboardingStep::InboxRelays, discovery, &[])
             .await;
         if let Some(relay) = recommended
             && !non_indexers
@@ -425,7 +425,7 @@ impl AccountSetup<'_> {
             }
 
             // Phase 2: Sending -> Verifying (after acceptance) or RetryableFailure
-            let (relays, target_urls, event) = match c.auto_inbox.as_ref() {
+            let (relays, mut target_urls, event) = match c.auto_inbox.as_ref() {
                 Some(PendingAutoInbox {
                     relays,
                     targets,
@@ -434,6 +434,31 @@ impl AccountSetup<'_> {
                 }) => (relays.clone(), targets.clone(), event.clone()),
                 _ => return Err(onboarding_error()),
             };
+            #[cfg(test)]
+            self.await_onboarding_test_hold(&self.state.onboarding_test_holds.auto_inbox_send)
+                .await;
+            if !self.app().account_allows_public_indexers(&account_id) {
+                if !prior_exposed {
+                    c.auto_inbox = None;
+                    return self.request_manual_inbox(c);
+                }
+                // Retry the exact event, but only on previously checked targets
+                // that are still selected or declared by the account.
+                let sources = self
+                    .onboarding_sources_with(
+                        c,
+                        OnboardingStep::InboxRelays,
+                        self.restricted_discovery_relays(c),
+                        &[],
+                    )
+                    .await;
+                let permitted: HashSet<_> = sources
+                    .iter()
+                    .chain(&relays)
+                    .map(|r| canonical_relay(r))
+                    .collect();
+                target_urls.retain(|r| permitted.contains(&canonical_relay(r)));
+            }
             let endpoints = self
                 .app()
                 .inner
@@ -453,16 +478,6 @@ impl AccountSetup<'_> {
                         OnboardingCheckPurpose::EventPublication,
                     )],
                 );
-            }
-            #[cfg(test)]
-            self.await_onboarding_test_hold(&self.state.onboarding_test_holds.auto_inbox_send)
-                .await;
-            // The account can be restricted at any point up to here. A list no
-            // relay can have needs approval then; one that may be out is
-            // finished with its exact bytes.
-            if !prior_exposed && !self.app().account_allows_public_indexers(&account_id) {
-                c.auto_inbox = None;
-                return self.request_manual_inbox(c);
             }
             let Some(outcome) = self
                 .publish_onboarding_event(c, &account, signer, &endpoints, &event)
@@ -554,12 +569,7 @@ impl AccountSetup<'_> {
         } else {
             accepted_endpoints
         };
-        self.app()
-            .directory()
-            .ingest_directory_relay_event(DirectoryRelayEventRecord {
-                endpoints: urls.iter().cloned().map(TransportEndpoint).collect(),
-                event: event.clone(),
-            })?;
+        self.ingest_onboarding_directory_event(c, urls.clone(), event.clone())?;
 
         // Check whether a newer or equal-timestamp different declaration in
         // the directory superseded this accepted event (e.g. a lagging relay

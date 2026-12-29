@@ -566,11 +566,11 @@ pub struct OnboardingOptionsFfi {
     /// `NoneFound`, while keeping `single_device_notice` in the snapshot.
     #[uniffi(default = false)]
     pub pass_device_notice_when_none_found: bool,
-    /// Keep the account off the deployment's public indexers, now and until
-    /// `set_account_selected_relays_only` changes it. Onboarding then asks
-    /// only `discovery_relays` and relays the account declares, and never
-    /// creates an inbox list without approval. `false` does not lift a saved
-    /// restriction.
+    /// Omit the deployment's public indexers from saved `discovery_relays`
+    /// for lookups and repairs, using `default_relays` if none remain.
+    /// Relays the account declares or the host explicitly chooses with
+    /// `set_onboarding_discovery_relays` stay in use. Inbox creation requires
+    /// approval. Only `set_account_selected_relays_only` lifts this restriction.
     #[uniffi(default = false)]
     pub selected_relays_only: bool,
 }
