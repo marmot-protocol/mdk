@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 /// Most relays an ordinary read, subscription or publish addresses.
-pub const MAX_RELAY_ENDPOINTS_PER_ROUTE: usize = 16;
+pub(crate) const MAX_RELAY_ENDPOINTS_PER_ROUTE: usize = 16;
 /// Most relays in one listed-relay directory read (two ordinary routes sharing
 /// one settling deadline).
 pub const MAX_LISTED_DIRECTORY_READ_ENDPOINTS: usize = 2 * MAX_RELAY_ENDPOINTS_PER_ROUTE;

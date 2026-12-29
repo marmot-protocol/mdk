@@ -47,7 +47,8 @@ Composition prewarm retains its atomic readiness contract.
 The outbox hop skips every relay discovery already asked, whether it answered or stalled.
 Members still missing a safe inbox list or a safe NIP-65 write relay are then looked up on the discovery indexers. For
 members that already have a usable inbox, the indexers are asked only for the NIP-65 list so a stalled or incomplete
-indexer read cannot replace that inbox.
+indexer read cannot replace that inbox; outboxes found on indexers are read after the directory relays and are not
+saved.
 A partial discovery remains incomplete, and commits read fresh KeyPackages after route selection.
 Within one member lookup, later reads can reuse a relay connection that completed an earlier read.
 Each read still sends fresh queries and checks its own coverage.

@@ -3682,7 +3682,7 @@ mod tests {
             spawn_query_relay(vec![note.clone()], QueryRelayEnd::Eose).await;
         let mut endpoints = vec![healthy];
         let mut servers = vec![healthy_server];
-        for _ in 1..crate::MAX_RELAY_ENDPOINTS_PER_ROUTE {
+        for _ in 1..crate::safety::MAX_RELAY_ENDPOINTS_PER_ROUTE {
             let (endpoint, server) = spawn_query_relay(Vec::new(), QueryRelayEnd::Eose).await;
             endpoints.push(endpoint);
             servers.push(server);
@@ -3732,7 +3732,7 @@ mod tests {
         assert!(!outcome.complete);
         assert_eq!(
             outcome.complete_endpoints.len(),
-            crate::MAX_RELAY_ENDPOINTS_PER_ROUTE
+            crate::safety::MAX_RELAY_ENDPOINTS_PER_ROUTE
         );
         let [stalled_endpoint] = outcome.stalled_endpoints.as_slice() else {
             panic!(

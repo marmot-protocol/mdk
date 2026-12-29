@@ -552,8 +552,7 @@ mod tests {
             cached_relay_lists: AccountRelayListStatus::empty(),
             relay_records: Vec::new(),
             completed_relay_records: Vec::new(),
-            tied_relays: Vec::new(),
-            indexer_supplemented_write_relays: false,
+            added_outboxes: Vec::new(),
             relay_list_coverage: RelayListCoverage::Unconfirmed,
         }
     }
@@ -1121,13 +1120,11 @@ struct MemberTarget {
     /// The relay-list records replies that completed returned. Only these
     /// confirm the list a verdict rests on; the rest are route hints.
     completed_relay_records: Vec<transport_nostr::DirectoryRelayEventRecord>,
-    /// Outboxes of a served relay list that ties the remembered one on its
-    /// timestamp but names other relays. KeyPackage reads include them.
-    tied_relays: Vec<String>,
-    /// True when discovery indexers supplied write relays for a member whose
-    /// directory/outbox lookup had none, so KeyPackage reads still include the
-    /// directory relays alongside the indexer-supplied outboxes.
-    indexer_supplemented_write_relays: bool,
+    /// Extra outboxes that KeyPackage reads add after the member's own routes
+    /// and that are never saved (outboxes from a same-second tied relay list,
+    /// or indexer-supplied outboxes for a member that already has a usable
+    /// inbox).
+    added_outboxes: Vec<String>,
     relay_list_coverage: RelayListCoverage,
 }
 
@@ -1664,8 +1661,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 cached_relay_lists: relay_lists,
                 relay_records: Vec::new(),
                 completed_relay_records: Vec::new(),
-                tied_relays: Vec::new(),
-                indexer_supplemented_write_relays: false,
+                added_outboxes: Vec::new(),
                 relay_list_coverage: RelayListCoverage::Unconfirmed,
             });
         }
@@ -1865,7 +1861,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     }
 
     /// A member's listed KeyPackage routes, or `defaults` when the list names
-    /// none, then any tied relays.
+    /// none, followed by any added outboxes (same-second tied lists or
+    /// unsaved indexer-supplied outboxes).
     fn member_key_package_routes(
         &self,
         target: &MemberTarget,
@@ -1876,16 +1873,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let mut primary = safe(&target.relay_lists.nip65.relays);
         if primary.is_empty() {
             primary = defaults.to_vec();
-        } else if target.indexer_supplemented_write_relays {
-            primary.extend(defaults.iter().cloned());
         }
         // A list can name one relay twice, spelled the same or with an
-        // optional root slash, and a tied list can repeat the listed relays.
-        // Each relay is read once and counts once toward the limit.
+        // optional root slash, and added outboxes can repeat the primary
+        // routes. Each relay is read once and counts once toward the limit.
         let mut named = BTreeSet::new();
         primary
             .into_iter()
-            .chain(safe(&target.tied_relays))
+            .chain(safe(&target.added_outboxes))
             .filter(|endpoint| {
                 RelayUrl::parse(endpoint.as_str()).is_ok_and(|relay| named.insert(relay))
             })
@@ -2037,20 +2032,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         }
         let before = members
             .iter()
-            .map(|index| {
-                let lists = &targets[*index].relay_lists;
-                let had_no_safe_write_relays = self
-                    .safe_discovered_relays(
-                        &lists.nip65.relays,
-                        "member KeyPackage relay discovery",
-                    )
-                    .is_empty();
-                (
-                    lists.nip65.clone(),
-                    lists.inbox.clone(),
-                    had_no_safe_write_relays,
-                )
-            })
+            .map(|index| targets[*index].relay_lists.clone())
             .collect::<Vec<_>>();
         // Members who already have a usable inbox only need NIP-65 write
         // relays from the indexers: a partial or stalled indexer read must
@@ -2071,21 +2053,20 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         if read.is_err() {
             return;
         }
-        for (index, (nip65, inbox, had_no_safe_write_relays)) in members.into_iter().zip(before) {
-            let has_safe_write_relays = !self
-                .safe_discovered_relays(
-                    &targets[index].relay_lists.nip65.relays,
-                    "member KeyPackage relay discovery",
-                )
-                .is_empty();
-            if had_no_safe_write_relays && has_safe_write_relays {
-                targets[index].indexer_supplemented_write_relays = true;
-            }
-            let lists = &targets[index].relay_lists;
-            if targets[index].relay_list_coverage == RelayListCoverage::Confirmed
-                && (lists.nip65 != nip65 || lists.inbox != inbox)
+        for (index, before) in members.into_iter().zip(before) {
+            let target = &mut targets[index];
+            if target.relay_list_coverage == RelayListCoverage::Confirmed
+                && (target.relay_lists.nip65 != before.nip65
+                    || target.relay_lists.inbox != before.inbox)
             {
-                targets[index].relay_list_coverage = RelayListCoverage::Unconfirmed;
+                target.relay_list_coverage = RelayListCoverage::Unconfirmed;
+            }
+            // A member with a usable inbox only gains KeyPackage routes. Saving
+            // the indexer's list would make later reads skip the directory
+            // relays.
+            if write_only.contains(&index) {
+                let supplied = std::mem::replace(&mut target.relay_lists, before);
+                target.added_outboxes.extend(supplied.nip65.relays);
             }
         }
     }
@@ -2267,7 +2248,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 .collect::<Vec<_>>();
             let tied = !conflicting.is_empty();
             if tied {
-                target.tied_relays = conflicting.into_iter().flatten().collect();
+                target.added_outboxes = conflicting.into_iter().flatten().collect();
             }
 
             // A list found on an outbox can name another outbox after the
@@ -3105,7 +3086,7 @@ where
 
 /// Sort a member's relays so members with the same relays share a read. Past
 /// [`LISTED_RELAY_LIMIT`] the order stays, because it decides which are read:
-/// first those listed first, and listed relays before tied ones.
+/// primary routes first, then added outboxes (tied or unsaved indexer lists).
 fn sort_shared_route(endpoints: &mut [TransportEndpoint]) {
     if endpoints.len() <= LISTED_RELAY_LIMIT {
         endpoints.sort();

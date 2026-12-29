@@ -94,8 +94,8 @@ pub use directory::{
 };
 use directory::{VERIFIED_SIGNATURE_CACHE_CAPACITY, VerifiedEventSignatureCache};
 pub use safety::{
-    MAX_LISTED_DIRECTORY_READ_ENDPOINTS, MAX_RELAY_ENDPOINTS_PER_ROUTE, RelaySafetyPolicy,
-    canonical_relay, recovery_required_endpoints, same_relay,
+    MAX_LISTED_DIRECTORY_READ_ENDPOINTS, RelaySafetyPolicy, canonical_relay,
+    recovery_required_endpoints, same_relay,
 };
 pub use telemetry::rollup_from_snapshots;
 
@@ -2432,7 +2432,7 @@ impl MarmotRelayPlane {
     /// ordinary routes (`2 * max_endpoints_per_route`) in one request so every
     /// endpoint shares a single settling grace and optional stage `cut_off`.
     /// Ordinary directory, publish, subscription, and inbox admission retain
-    /// [`MAX_RELAY_ENDPOINTS_PER_ROUTE`].
+    /// `MAX_RELAY_ENDPOINTS_PER_ROUTE`.
     #[doc(hidden)]
     pub async fn fetch_listed_directory_events(
         &self,

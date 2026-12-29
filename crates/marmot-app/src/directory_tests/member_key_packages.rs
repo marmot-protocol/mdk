@@ -1382,8 +1382,9 @@ async fn completed_indexer_read_supplies_newer_inbox_when_directory_lacks_one() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 /// When directory relays already serve a member's usable inbox and KeyPackage
-/// without a NIP-65 list, an indexer supplying an offline outbox must not
-/// break selection of the KeyPackage on the directory relays (mdk#4921).
+/// without a NIP-65 list, an indexer supplying an offline outbox alongside a
+/// live outbox serving only that NIP-65 list must not break repeated lookups,
+/// `CommitFresh`, or single-account KeyPackage reads (mdk#4921).
 async fn offline_indexer_outbox_still_selects_directory_key_package() {
     use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
 
@@ -1398,28 +1399,119 @@ async fn offline_indexer_outbox_still_selects_directory_key_package() {
         .filter(|event| event.kind != KIND_NIP65_RELAY_LIST)
         .cloned()
         .collect::<Vec<_>>();
-    let mut offline_nip65 = events
+    let mut indexer_nip65 = events
         .iter()
         .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
         .cloned()
         .expect("fixture seeds a NIP-65 list");
-    offline_nip65.id = format!("{:064x}", 0x10002_u64);
-    offline_nip65.tags = vec![vec![
-        "r".into(),
-        "wss://offline-outbox.example".into(),
-        "write".into(),
-    ]];
+    indexer_nip65.id = format!("{:064x}", 0x10002_u64);
+    indexer_nip65.tags = vec![
+        vec![
+            "r".into(),
+            "wss://offline-outbox.example".into(),
+            "write".into(),
+        ],
+        vec![
+            "r".into(),
+            "wss://live-outbox.example".into(),
+            "write".into(),
+        ],
+    ];
     fetcher.events_by_endpoint.lock().unwrap().extend([
         ("wss://directory.example".to_owned(), directory_events),
-        ("wss://indexer.example".to_owned(), vec![offline_nip65]),
+        (
+            "wss://indexer.example".to_owned(),
+            vec![indexer_nip65.clone()],
+        ),
+        ("wss://live-outbox.example".to_owned(), vec![indexer_nip65]),
     ]);
     fetcher.leave_unanswered("wss://offline-outbox.example");
 
-    let resolved =
-        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+    for purpose in [
+        MemberResolutionPurpose::Commit,
+        MemberResolutionPurpose::Commit,
+        MemberResolutionPurpose::CommitFresh,
+    ] {
+        let resolved = app
+            .directory()
+            .resolve_member_key_packages_for_purpose_for_test(
+                vec![account_id.clone()],
+                purpose,
+                None,
+            )
             .await
-            .expect("directory KeyPackage must stay selectable when indexer outbox is offline");
-    assert_eq!(resolved.len(), 1);
+            .expect("directory KeyPackage must stay selectable across repeated lookups");
+        assert_eq!(resolved.key_packages.len(), 1);
+    }
+
+    let cached = app
+        .directory()
+        .directory_entry_for_account_id(&account_id)
+        .unwrap()
+        .expect("commit lookup persists directory entry");
+    assert!(
+        cached.relay_lists.nip65.relays.is_empty(),
+        "indexer-only outboxes must not be persisted when the member already has a usable inbox: {:?}",
+        cached.relay_lists.nip65.relays
+    );
+
+    let single = app
+        .directory()
+        .fetch_latest_key_package_for_account_id(&account_id, Vec::new())
+        .await
+        .expect("single-account lookup must still read the directory relay's KeyPackage");
+    assert_eq!(single.account_id_hex, account_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// When an indexer supplies 32 outboxes for a member whose inbox and
+/// KeyPackage live on the directory relay, the directory relay stays ahead of
+/// the 32-relay cut and the KeyPackage is selected (mdk#4921, mdk#3907).
+async fn indexer_32_outboxes_still_select_directory_key_package() {
+    use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+    let events = fetcher.events.lock().unwrap().clone();
+    let directory_events = events
+        .iter()
+        .filter(|event| event.kind != KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut indexer_32 = events
+        .iter()
+        .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .expect("fixture seeds a NIP-65 list");
+    indexer_32.id = format!("{:064x}", 0x10032_u64);
+    indexer_32.tags = (0..32)
+        .map(|index| {
+            vec![
+                "r".into(),
+                format!("wss://indexer-outbox-{index}.example"),
+                "write".into(),
+            ]
+        })
+        .collect();
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), directory_events),
+        ("wss://indexer.example".to_owned(), vec![indexer_32]),
+    ]);
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            vec![account_id],
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("directory KeyPackage must stay ahead of 32 indexer-supplied outboxes");
+    assert_eq!(resolved.key_packages.len(), 1);
+    assert_eq!(resolved.stats.key_package_reads.relays_asked, 32);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1445,8 +1537,9 @@ async fn configured_directory_relays_keep_the_16_endpoint_limit() {
         member_err.to_string().contains("exceeds limit 16"),
         "unexpected error: {member_err:?}"
     );
-    // Single-account KeyPackage lookup falling back to configured relays must
-    // also reject 17 configured relays.
+    // Single-account KeyPackage lookup with 1 bootstrap relay serving no
+    // NIP-65 list falls back to the 17 configured relays for the KeyPackage
+    // read itself and must reject them with the ordinary 16-relay limit.
     let events = fetcher.events.lock().unwrap().clone();
     let no_nip65 = events
         .iter()
@@ -1456,11 +1549,21 @@ async fn configured_directory_relays_keep_the_16_endpoint_limit() {
     *fetcher.events.lock().unwrap() = no_nip65;
     let single_err = app
         .directory()
-        .fetch_latest_key_package_for_account_id(&account_id, Vec::new())
+        .fetch_latest_key_package_for_account_id(
+            &account_id,
+            vec![cgka_traits::TransportEndpoint(
+                "wss://directory.example".into(),
+            )],
+        )
         .await
-        .expect_err("single-account fallback must reject 17 configured relays");
+        .expect_err("single-account KeyPackage fallback must reject 17 configured relays");
     assert!(
-        single_err.to_string().contains("exceeds limit 16"),
+        matches!(
+            single_err,
+            DirectoryError::RelayDirectory(ref message)
+                if message.starts_with("fetch key packages:")
+                    && message.contains("exceeds limit 16")
+        ),
         "unexpected error: {single_err:?}"
     );
 
