@@ -10272,6 +10272,7 @@ impl AppKeyPackagePublisher {
     /// Send one deletion request to each of `endpoints`, each checked on its
     /// own: an unusable endpoint must not stop the deletion at the others,
     /// and one relay's acknowledgement must not cancel the send to the rest.
+    /// They share one signature, so a remote signer is asked once.
     async fn publish_deletion_request(
         &self,
         account_id: &MemberId,
@@ -10279,8 +10280,9 @@ impl AppKeyPackagePublisher {
         endpoints: &[TransportEndpoint],
         purpose: &'static str,
     ) -> KeyPackagePublishReceipt {
+        let mut accepted = Vec::new();
         let mut failed = Vec::new();
-        let mut requests: Vec<NostrEventPublishRequest> = Vec::new();
+        let mut usable = Vec::new();
         for endpoint in endpoints {
             match self
                 .app
@@ -10289,29 +10291,37 @@ impl AppKeyPackagePublisher {
                 .sanitize_relay_endpoints(vec![endpoint.clone()], purpose)
             {
                 Ok(endpoints) => {
-                    if !requests
-                        .iter()
-                        .any(|request| request.endpoints == endpoints)
-                    {
-                        requests.push(NostrEventPublishRequest {
-                            endpoints,
-                            event: event.clone(),
-                            required_acks: 1,
-                        });
+                    if !usable.contains(&endpoints) {
+                        usable.push(endpoints);
                     }
                 }
                 Err(_) => failed.push(endpoint.clone()),
             }
         }
-        let relay_client = self.app.relay_client_for_account_id(
-            &hex::encode(account_id.as_slice()),
-            self.signer.as_nostr_signer(),
-        );
-        let mut outcomes = relay_client
+        if usable.is_empty() {
+            return KeyPackagePublishReceipt { accepted, failed };
+        }
+        let signer = self.signer.as_nostr_signer();
+        let Ok(event) =
+            transport_nostr_adapter::sign_transport_event_for_publish(signer.clone(), &event).await
+        else {
+            failed.extend(usable.into_iter().flatten());
+            return KeyPackagePublishReceipt { accepted, failed };
+        };
+        let requests = usable
+            .into_iter()
+            .map(|endpoints| NostrEventPublishRequest {
+                endpoints,
+                event: event.clone(),
+                required_acks: 1,
+            })
+            .collect::<Vec<_>>();
+        let mut outcomes = self
+            .app
+            .relay_client_for_account_id(&hex::encode(account_id.as_slice()), signer)
             .publish_events_for_account(account_id, &requests)
             .await
             .into_iter();
-        let mut accepted = Vec::new();
         for request in requests {
             match outcomes.next() {
                 Some(Ok(outcome)) if !outcome.accepted.is_empty() => {
