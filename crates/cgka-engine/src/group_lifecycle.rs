@@ -167,6 +167,11 @@ pub(crate) fn welcome_key_package_of_this_device(
     }
 }
 
+/// Synthetic [`cgka_traits::transport::TransportSource`] marker stamped only
+/// by [`Engine::join_sibling_recovery_welcome`] when storing an unconfirmed
+/// `kind 479` sibling recovery Welcome as a `PendingWelcome` rejoin offer.
+pub(crate) const SIBLING_RECOVERY_WELCOME_SOURCE: &str = "sibling-recovery";
+
 /// The route a Welcome arrived by, which decides whether it may consume a
 /// private KeyPackage (mdk#2628 3.5).
 #[derive(Clone, Debug)]
@@ -174,14 +179,28 @@ pub(crate) enum WelcomeRoute {
     /// A transport delivery, a stored rejoin offer or a direct join. It never
     /// consumes a private KeyPackage.
     Delivery,
-    /// A sibling Welcome the app admitted from the trusted device group. It
-    /// consumes only the private KeyPackage it names, and only one this
-    /// device issued to `from`'s slot.
+    /// A sibling Welcome (`kind 461`) the app admitted from the trusted device
+    /// group. It consumes only the private KeyPackage it names, and only one
+    /// this device issued to `from`'s slot. Always D72-held on an active usable
+    /// copy.
     Sibling {
         from: DeviceSlotId,
         key_package_ref: Vec<u8>,
         invitation_generation: Option<[u8; 32]>,
         forwarded: cgka_traits::engine::ForwardedInvitation,
+    },
+    /// A self-requested sibling recovery Welcome (`kind 479`) matching an
+    /// active self-signed grant (or an explicitly confirmed stored sibling
+    /// recovery offer). Consumes only the private KeyPackage issued to `from`
+    /// named by the grant, never weakens D72 on `kind 461`.
+    SiblingRecovery {
+        from: DeviceSlotId,
+        key_package_ref: Vec<u8>,
+        invitation_generation: Option<[u8; 32]>,
+        forwarded: cgka_traits::engine::ForwardedInvitation,
+        expected_group_id: GroupId,
+        expected_local_state_token: Option<[u8; 32]>,
+        allow_auto_install: bool,
     },
 }
 
@@ -2218,13 +2237,37 @@ impl<S: StorageProvider> Engine<S> {
         if unsealed.id != candidate.message_id {
             return Err(EngineError::InvalidWelcome);
         }
+        let route = if welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE {
+            let sibling_welcome =
+                crate::private_key_packages::SiblingWelcome::decode(&welcome.payload)
+                    .map_err(|_| EngineError::InvalidWelcome)?;
+            match &unsealed.content {
+                cgka_traits::ingest::PeeledContent::Welcome { bytes, .. }
+                    if bytes.as_slice() == sibling_welcome.welcome.as_slice() => {}
+                _ => return Err(EngineError::InvalidWelcome),
+            }
+            let expected_token: [u8; 32] = local_state_token
+                .try_into()
+                .map_err(|_| rejoin_confirmation_required())?;
+            WelcomeRoute::SiblingRecovery {
+                from: sibling_welcome.from,
+                key_package_ref: sibling_welcome.key_package_ref,
+                invitation_generation: sibling_welcome.invitation_generation,
+                forwarded: sibling_welcome.forwarded,
+                expected_group_id: candidate.group_id.clone(),
+                expected_local_state_token: Some(expected_token),
+                allow_auto_install: true,
+            }
+        } else {
+            WelcomeRoute::Delivery
+        };
         let content_id = WelcomeContentId::of(&unsealed)?;
         self.join_peeled_welcome_with_consent(
             welcome,
             &unsealed,
             content_id,
             Some((&candidate.group_id, local_state_token)),
-            WelcomeRoute::Delivery,
+            route,
             ratchet_tree,
         )
     }
@@ -2437,12 +2480,42 @@ impl<S: StorageProvider> Engine<S> {
         welcome_msg: &TransportMessage,
         peeled: &cgka_traits::ingest::PeeledMessage,
     ) -> Result<RatchetTreeFetchInspection, EngineError> {
-        self.inspect_welcome_route_for_ratchet_tree_fetch(
-            welcome_msg,
-            peeled,
-            WelcomeRoute::Delivery,
-            true,
-        )
+        let route = if welcome_msg.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE {
+            let sibling_welcome =
+                match crate::private_key_packages::SiblingWelcome::decode(&welcome_msg.payload) {
+                    Ok(sw) => sw,
+                    Err(_) => {
+                        return Ok(RatchetTreeFetchInspection::Rejected(
+                            EngineError::InvalidWelcome,
+                        ));
+                    }
+                };
+            let group_id = match self
+                .storage
+                .list_welcomes()?
+                .into_iter()
+                .find(|candidate| candidate.message_id == welcome_msg.id)
+            {
+                Some(candidate) => candidate.group_id,
+                None => {
+                    return Ok(RatchetTreeFetchInspection::Rejected(
+                        EngineError::InvalidWelcome,
+                    ));
+                }
+            };
+            WelcomeRoute::SiblingRecovery {
+                from: sibling_welcome.from,
+                key_package_ref: sibling_welcome.key_package_ref,
+                invitation_generation: sibling_welcome.invitation_generation,
+                forwarded: sibling_welcome.forwarded,
+                expected_group_id: group_id,
+                expected_local_state_token: None,
+                allow_auto_install: true,
+            }
+        } else {
+            WelcomeRoute::Delivery
+        };
+        self.inspect_welcome_route_for_ratchet_tree_fetch(welcome_msg, peeled, route, true)
     }
 
     /// Non-consuming pre-fetch inspection for a `SiblingWelcomeV4` received via
@@ -2726,6 +2799,11 @@ impl<S: StorageProvider> Engine<S> {
                     from,
                     key_package_ref,
                     ..
+                }
+                | WelcomeRoute::SiblingRecovery {
+                    from,
+                    key_package_ref,
+                    ..
                 },
                 Some(record),
             ) if matches!(record.kind, PrivateKeyPackageKind::Sibling)
@@ -3002,6 +3080,7 @@ impl<S: StorageProvider> Engine<S> {
         consumed_key_package_ref: Vec<u8>,
         welcome_created_at: Option<Timestamp>,
         sibling_record: Option<&cgka_traits::storage::IssuedPrivateKeyPackage>,
+        route: &WelcomeRoute,
         reinit: Option<ReInitWelcomeTarget<'_>>,
         inspect_at: Timestamp,
     ) -> Result<RatchetTreeFetchInspection, EngineError> {
@@ -3013,6 +3092,17 @@ impl<S: StorageProvider> Engine<S> {
             ));
         }
         let group_id = GroupId::new(info.group_id().as_slice().to_vec());
+        if let WelcomeRoute::SiblingRecovery {
+            expected_group_id, ..
+        } = route
+            && &group_id != expected_group_id
+        {
+            return Ok(RatchetTreeFetchInspection::Rejected(
+                EngineError::GroupRecoverySourceMismatch {
+                    group_id: expected_group_id.clone(),
+                },
+            ));
+        }
         if let Some(reinit) = &reinit
             && &group_id != reinit.successor
         {
@@ -3059,7 +3149,7 @@ impl<S: StorageProvider> Engine<S> {
                 other => Ok(RatchetTreeFetchInspection::Rejected(other)),
             };
         }
-        if sibling_record.is_some() {
+        if sibling_record.is_some() && matches!(route, WelcomeRoute::Sibling { .. }) {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "sibling welcome inspection checks whether a local copy exists even when quarantined"
@@ -3122,7 +3212,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    fn inspect_welcome_route_for_ratchet_tree_fetch(
+    pub(crate) fn inspect_welcome_route_for_ratchet_tree_fetch(
         &self,
         welcome_msg: &TransportMessage,
         peeled: &cgka_traits::ingest::PeeledMessage,
@@ -3260,6 +3350,7 @@ impl<S: StorageProvider> Engine<S> {
                         consumed_key_package_ref,
                         reset_cutoff_welcome_time,
                         None,
+                        &route,
                         Some(ReInitWelcomeTarget {
                             predecessor: &psk_old_group_id,
                             successor: &tombstone.new_group_id,
@@ -3289,6 +3380,7 @@ impl<S: StorageProvider> Engine<S> {
                         consumed_key_package_ref,
                         reset_cutoff_welcome_time,
                         sibling_record.as_ref(),
+                        &route,
                         None,
                         inspect_at,
                     )
@@ -3311,13 +3403,16 @@ impl<S: StorageProvider> Engine<S> {
         let forwarded = match &route {
             // An inviter that is no valid account key, or is this account, is
             // no other account to show; the confirmation still stands.
-            WelcomeRoute::Sibling { forwarded, .. } => cgka_traits::engine::ForwardedInvitation {
-                inviter: forwarded.inviter.filter(|inviter| {
-                    crate::identity::validate_credential_identity(inviter).is_ok()
-                        && inviter.as_slice() != self.identity.self_id().as_slice()
-                }),
-                confirmed: forwarded.confirmed,
-            },
+            WelcomeRoute::Sibling { forwarded, .. }
+            | WelcomeRoute::SiblingRecovery { forwarded, .. } => {
+                cgka_traits::engine::ForwardedInvitation {
+                    inviter: forwarded.inviter.filter(|inviter| {
+                        crate::identity::validate_credential_identity(inviter).is_ok()
+                            && inviter.as_slice() != self.identity.self_id().as_slice()
+                    }),
+                    confirmed: forwarded.confirmed,
+                }
+            }
             WelcomeRoute::Delivery => Default::default(),
         };
         let own_account = self.identity.self_id().clone();
@@ -3585,6 +3680,15 @@ impl<S: StorageProvider> Engine<S> {
                         .build(&provider)
                         .map_err(classify_openmls_welcome_error)?;
                     let (group_id, supplied_ratchet_tree) = target(&processed)?;
+                    if let WelcomeRoute::SiblingRecovery {
+                        expected_group_id, ..
+                    } = &route
+                        && &group_id != expected_group_id
+                    {
+                        return Err(EngineError::GroupRecoverySourceMismatch {
+                            group_id: expected_group_id.clone(),
+                        });
+                    }
                     let group_info_app_data = processed
                         .unverified_group_info()
                         .extensions()
@@ -3625,6 +3729,22 @@ impl<S: StorageProvider> Engine<S> {
                     };
                     let (local_state_is_stale, repaired_unrecoverable) = match discarded.as_ref() {
                         Some(group) => {
+                            if let WelcomeRoute::SiblingRecovery {
+                                expected_local_state_token: Some(expected_tok),
+                                ..
+                            } = &route
+                            {
+                                let old = self
+                                    .load_mls_group_in(provider.storage(), &group_id)?
+                                    .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+                                let live_tok: [u8; 32] =
+                                    Sha256::digest(old.epoch_authenticator().as_slice()).into();
+                                if &live_tok != expected_tok {
+                                    return Err(EngineError::GroupRecoverySourceMismatch {
+                                        group_id: group_id.clone(),
+                                    });
+                                }
+                            }
                             let copy_is_member = crate::identity::local_copy_is_member(
                                 group,
                                 self.identity.self_id(),
@@ -3648,11 +3768,18 @@ impl<S: StorageProvider> Engine<S> {
                                     let token =
                                         Sha256::digest(old.epoch_authenticator().as_slice())
                                             .to_vec();
+                                    let sibling_recovery_auto = matches!(
+                                        route,
+                                        WelcomeRoute::SiblingRecovery {
+                                            allow_auto_install: true,
+                                            ..
+                                        }
+                                    );
                                     if let Some((expected_group, expected_token)) = consent {
                                         if expected_group != &group_id || expected_token != token {
                                             return Err(rejoin_confirmation_required());
                                         }
-                                    } else {
+                                    } else if !sibling_recovery_auto {
                                         confirmation_token = Some(token);
                                     }
                                 }
@@ -3662,7 +3789,14 @@ impl<S: StorageProvider> Engine<S> {
                             }
                             (true, group.unrecoverable)
                         }
-                        None => (false, false),
+                        None => {
+                            if matches!(route, WelcomeRoute::SiblingRecovery { .. }) {
+                                return Err(EngineError::GroupRecoverySourceMismatch {
+                                    group_id: group_id.clone(),
+                                });
+                            }
+                            (false, false)
+                        }
                     };
                     if local_state_is_stale
                         && let Some(state) = self.epoch_manager.state(&group_id)
@@ -3762,7 +3896,8 @@ impl<S: StorageProvider> Engine<S> {
                                 }
                             }
                         }
-                        WelcomeRoute::Sibling { .. } => {
+                        WelcomeRoute::Sibling { .. }
+                        | WelcomeRoute::SiblingRecovery { .. } => {
                             for old in &existing_groups {
                                 let matches_origin = origin_opt
                                     .as_ref()
@@ -3940,7 +4075,10 @@ impl<S: StorageProvider> Engine<S> {
             }
 
             if let Some(local_state_token) = confirmation_token {
-                if sibling_record.is_some() {
+                // D72: ordinary `kind 461` sibling Welcomes are always held on an
+                // active usable copy. Only `kind 479` `SiblingRecovery` (matching
+                // a self-signed grant) or ordinary deliveries may store a rejoin offer.
+                if matches!(route, WelcomeRoute::Sibling { .. }) {
                     return Err(EngineError::SiblingWelcomeHeld { group_id });
                 }
                 pending_rejoin = Some(PendingWelcome {
@@ -4012,6 +4150,10 @@ impl<S: StorageProvider> Engine<S> {
                 WelcomeRoute::Sibling {
                     invitation_generation,
                     ..
+                }
+                | WelcomeRoute::SiblingRecovery {
+                    invitation_generation,
+                    ..
                 } => invitation_generation.map(|generation| {
                     cgka_traits::group::InvitationAdmission {
                         generation,
@@ -4024,6 +4166,10 @@ impl<S: StorageProvider> Engine<S> {
                 storage.complete_group_local_reset(&group_id)?;
             }
             storage.put_group_with_roster(&group_record, &committed_members(&mls_group))?;
+            storage.put_other_account_activity_epoch(
+                &group_id,
+                (welcome_sender_id != own_account).then_some(EpochId(mls_group.epoch().as_u64())),
+            )?;
             let mut recorded_reinit_predecessor = None;
             if is_reinit_epoch1
                 && !crate::app_components::group_requires_device_roster_extensions(
@@ -4047,8 +4193,10 @@ impl<S: StorageProvider> Engine<S> {
             crate::roster_tag_keys::record_roster_tag_keys(
                 storage, &group_id, &mls_group, joined_at,
             )?;
+            let full_branch_replacement = consent.is_some()
+                || matches!(route, WelcomeRoute::SiblingRecovery { .. });
             let superseded = if local_state_is_stale {
-                if consent.is_some() {
+                if full_branch_replacement {
                     for snapshot in storage.list_group_snapshots(&group_id)? {
                         storage.release_group_snapshot(&group_id, &snapshot)?;
                     }
@@ -4058,11 +4206,12 @@ impl<S: StorageProvider> Engine<S> {
                 crate::openmls_projection::retire_commits_superseded_by_replacement_welcome(
                     storage,
                     &group_id,
-                    if consent.is_some() {
+                    if full_branch_replacement {
                         u64::MAX
                     } else {
                         mls_group.epoch().as_u64()
                     },
+                    full_branch_replacement,
                     self.wall_clock.now().0,
                 )?
             } else {
@@ -4090,7 +4239,14 @@ impl<S: StorageProvider> Engine<S> {
                 &cgka_traits::engine::GroupEvent::GroupJoined {
                     group_id: group_id.clone(),
                     via_welcome: welcome_id.clone(),
-                    explicitly_confirmed: consent.is_some(),
+                    explicitly_confirmed: consent.is_some()
+                        || matches!(
+                            route,
+                            WelcomeRoute::SiblingRecovery {
+                                allow_auto_install: true,
+                                ..
+                            }
+                        ),
                     welcomer: Some(welcome_sender_id.clone()),
                     forwarded: forwarded_from(&forwarded, &welcome_sender_id, &own_account),
                 },
@@ -4340,6 +4496,8 @@ impl<S: StorageProvider> Engine<S> {
                 .set_stable(group_id.clone(), joined_epoch);
             if consent.is_some() {
                 "recipient_confirmed_rejoin"
+            } else if matches!(route, WelcomeRoute::SiblingRecovery { .. }) {
+                "sibling_recovery_auto_install"
             } else {
                 "join_welcome"
             }
@@ -5034,13 +5192,42 @@ impl<S: StorageProvider> PreparedRejoin<'_, S> {
     ) -> Result<bool, EngineError> {
         let outcome = match unsealed.map_err(EngineError::Peeler).and_then(|peeled| {
             let content_id = WelcomeContentId::of(&peeled)?;
-            Ok((peeled, content_id))
+            let route = if self.welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE {
+                let sibling_welcome =
+                    crate::private_key_packages::SiblingWelcome::decode(&self.welcome.payload)
+                        .map_err(|_| EngineError::InvalidWelcome)?;
+                match &peeled.content {
+                    cgka_traits::ingest::PeeledContent::Welcome { bytes, .. }
+                        if bytes.as_slice() == sibling_welcome.welcome.as_slice() => {}
+                    _ => return Err(EngineError::InvalidWelcome),
+                }
+                let group_id = self
+                    .engine
+                    .storage
+                    .list_welcomes()?
+                    .into_iter()
+                    .find(|candidate| candidate.message_id == self.message_id)
+                    .map(|candidate| candidate.group_id)
+                    .ok_or(EngineError::InvalidWelcome)?;
+                WelcomeRoute::SiblingRecovery {
+                    from: sibling_welcome.from,
+                    key_package_ref: sibling_welcome.key_package_ref,
+                    invitation_generation: sibling_welcome.invitation_generation,
+                    forwarded: sibling_welcome.forwarded,
+                    expected_group_id: group_id,
+                    expected_local_state_token: None,
+                    allow_auto_install: true,
+                }
+            } else {
+                WelcomeRoute::Delivery
+            };
+            Ok((peeled, content_id, route))
         }) {
-            Ok((peeled, content_id)) => self.engine.join_checked_welcome(
+            Ok((peeled, content_id, route)) => self.engine.join_checked_welcome(
                 self.welcome,
                 &peeled,
                 content_id,
-                WelcomeRoute::Delivery,
+                route,
                 ratchet_tree,
             ),
             Err(error) => Err(error),

@@ -2136,6 +2136,15 @@ impl<S: StorageProvider> Engine<S> {
         self.storage
             .update_message_state(&msg.id, MessageState::Processed)?;
         self.storage.put_pending_application_event(&event)?;
+        if let GroupEvent::MessageReceived { sender, epoch, .. } = &event
+            && sender != self.identity.self_id()
+        {
+            crate::openmls_projection::record_other_account_activity_epoch_in(
+                self.storage.as_ref(),
+                group_id,
+                *epoch,
+            )?;
+        }
         if let GroupEvent::MessageReceived {
             sender,
             sender_leaf_index: Some(leaf),

@@ -1240,20 +1240,10 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Stage only the requested by-value Adds/Removes, leaving the proposal
-    /// store untouched. Callers authorize the complete staged Commit before
-    /// exposing it; this primitive grants no membership authority itself.
-    pub(crate) fn stage_member_edits(
-        &self,
-        group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, S>,
-        adds: &[openmls::prelude::KeyPackage],
-        removals: &[LeafNodeIndex],
-    ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
-        self.stage_member_edits_with_ratchet_tree(group, provider, adds, removals, true)
-    }
-
-    /// Variant of [`Self::stage_member_edits`] controlling whether this Commit
-    /// carries the inline `ratchet_tree` extension or omits it per Commit (`R7`).
+    /// store untouched, and controlling whether this Commit carries the inline
+    /// `ratchet_tree` extension or omits it per Commit (`R7`). Callers
+    /// authorize the complete staged Commit before exposing it; this primitive
+    /// grants no membership authority itself.
     pub(crate) fn stage_member_edits_with_ratchet_tree(
         &self,
         group: &mut MlsGroup,

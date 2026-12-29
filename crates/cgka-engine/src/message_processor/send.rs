@@ -524,7 +524,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    fn do_send_member_adds(
+    pub(crate) fn do_send_member_adds(
         &mut self,
         group_id: GroupId,
         key_packages: Vec<cgka_traits::engine::KeyPackage>,
@@ -533,11 +533,6 @@ impl<S: StorageProvider> Engine<S> {
         ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> Result<SendResult, EngineError> {
         let include_ratchet_tree = ratchet_tree_mode == OutboundRatchetTreeMode::Inline;
-        if !include_ratchet_tree && !recovery_sources.is_empty() {
-            return Err(EngineError::Other(
-                "member recovery commits always use inline ratchet tree delivery".into(),
-            ));
-        }
         self.epoch_manager.ensure_pending_space()?;
         // Load group + require Stable.
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
@@ -625,11 +620,12 @@ impl<S: StorageProvider> Engine<S> {
                 // Preparing already owns this attempt. A kill inside OpenMLS
                 // staging leaves either the original state or a complete
                 // pending commit that hydration can atomically abandon.
-                let (commit, welcome) = self.stage_member_edits(
+                let (commit, welcome) = self.stage_member_edits_with_ratchet_tree(
                     &mut mls_group,
                     &tx_provider,
                     &parsed_kps,
                     &recovery_removals,
+                    include_ratchet_tree,
                 )?;
                 (
                     commit,
@@ -720,7 +716,12 @@ impl<S: StorageProvider> Engine<S> {
 
             let staged_ratchet_tree_blob = if !include_ratchet_tree {
                 let mut added_leaves = Vec::with_capacity(parsed_kps.len());
-                for (source_kp, parsed_kp) in key_packages.iter().zip(&parsed_kps) {
+                for (index, parsed_kp) in parsed_kps.iter().enumerate() {
+                    let source_kp = if index < key_packages.len() {
+                        &key_packages[index]
+                    } else {
+                        &recovery_sources[index - key_packages.len()].key_package
+                    };
                     let kp_ref = crate::key_package::key_package_ref(parsed_kp)?;
                     let kp_event_id = source_kp
                         .source
@@ -737,7 +738,7 @@ impl<S: StorageProvider> Engine<S> {
                             .signature_key()
                             .as_slice()
                             .to_vec(),
-                        is_own_device: false,
+                        is_own_device: member_id == *self.identity.self_id(),
                     });
                 }
                 Some(

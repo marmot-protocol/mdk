@@ -99,6 +99,7 @@ pub mod reinit;
 mod roster_key_binding;
 mod roster_tag_keys;
 pub mod self_update;
+pub mod sibling_recovery;
 pub(crate) mod test_crash_hooks;
 pub mod update_group_data;
 pub mod upgrade;
@@ -143,6 +144,13 @@ pub use ratchet_tree_blob::{
     encrypt_ratchet_tree_blob, padded_len,
 };
 pub use reinit::ReInitAccountProofTransition;
+pub use sibling_recovery::{
+    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SiblingRecoveryGrant,
+    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryMessage,
+    SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeResponse,
+    SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
+};
 pub use wire_format::{
     DEFAULT_MAX_PAST_EPOCHS, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, WIRE_FORMAT_POLICY_REVIEW_REQUIRED,
     application_message_len, default_join_config, join_config,

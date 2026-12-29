@@ -1764,6 +1764,7 @@ struct MarmotState<Snapshots, Checkpoints> {
     transport_routes: HashMap<Vec<u8>, Option<TransportGroupRoute>>,
     cleared_transport_routes_for_group: HashSet<GroupId>,
     reinit_lineage: HashMap<GroupId, GroupReInitLineageEdge>,
+    other_account_activity_epochs: HashMap<GroupId, Option<EpochId>>,
     committed_rosters: HashMap<GroupId, Option<CommittedRoster>>,
     last_roster_revision: u64,
     messages: OrderedOverlay<MessageId, MessageRecord>,
@@ -2111,6 +2112,9 @@ impl<S: StorageProvider> GroupStorage for OverlayStorage<'_, S> {
         {
             let mut marmot = self.lock_marmot();
             marmot.groups.insert(id.clone(), None);
+            marmot
+                .other_account_activity_epochs
+                .insert(id.clone(), None);
             marmot.invitation_admissions.insert(id.clone(), None);
             marmot.committed_rosters.insert(id.clone(), None);
             marmot.validated_tree_markers.insert(id.clone(), None);
@@ -2312,6 +2316,28 @@ impl<S: StorageProvider> GroupStorage for OverlayStorage<'_, S> {
             }
         }
         Ok(out)
+    }
+
+    fn other_account_activity_epoch(&self, group_id: &GroupId) -> StorageResult<Option<EpochId>> {
+        if let Some(entry) = self
+            .lock_marmot()
+            .other_account_activity_epochs
+            .get(group_id)
+        {
+            return Ok(*entry);
+        }
+        self.base.other_account_activity_epoch(group_id)
+    }
+
+    fn put_other_account_activity_epoch(
+        &self,
+        group_id: &GroupId,
+        epoch: Option<EpochId>,
+    ) -> StorageResult<()> {
+        self.lock_marmot()
+            .other_account_activity_epochs
+            .insert(group_id.clone(), epoch);
+        Ok(())
     }
 }
 

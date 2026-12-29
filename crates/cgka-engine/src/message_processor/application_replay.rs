@@ -312,6 +312,14 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
                 for event in &events {
                     storage.put_pending_application_event(event)?;
+                    if let GroupEvent::MessageReceived { sender, epoch, .. } = event
+                        && sender != self.identity.self_id()
+                    {
+                        crate::openmls_projection::record_other_account_activity_epoch_in(
+                            storage, group_id, *epoch,
+                        )
+                        .map_err(|error| OpenMlsProjectionError::Storage(format!("{error:?}")))?;
+                    }
                 }
                 crate::test_crash_hooks::pause_if_requested("canonical-application-before-commit");
                 Ok::<_, OpenMlsProjectionError>((events, invalidated, fetched_source))

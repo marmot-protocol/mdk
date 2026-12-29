@@ -117,6 +117,10 @@ mod roster_tag_keys;
 #[path = "account_devices/sibling_welcomes.rs"]
 mod sibling_welcomes;
 
+// Sibling device-group recovery (`kind 479`, mdk#5252).
+#[path = "account_devices/sibling_recovery.rs"]
+mod sibling_recovery;
+
 // The setup every test that adds a sibling to a chat shares.
 #[path = "account_devices/tagged_siblings.rs"]
 mod tagged_siblings;

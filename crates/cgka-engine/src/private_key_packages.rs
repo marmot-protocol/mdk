@@ -669,7 +669,7 @@ pub(crate) fn issued_record<S: StorageProvider>(
     })
 }
 
-fn private_storage<S: StorageProvider>(
+pub(crate) fn private_storage<S: StorageProvider>(
     storage: &S,
 ) -> Result<&dyn PrivateKeyPackageStorage, EngineError> {
     storage

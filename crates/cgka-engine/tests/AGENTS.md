@@ -465,6 +465,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   The engine cases also pin the carried list's exact row/carrier and Ready/Held/Withdrawn visibility across
   reconstruction. App effects dispatch remains in the app's held-carrier journey.
 
+- **File:** `engine/account_devices/sibling_recovery.rs`
+  - **Owns:** Phase 1 sibling device-group healing (`kind 479`, `mdk#5252`): D72 structural preservation on `kind 461`, `#2672` `sign_group_recovery` usable-copy refusal, `AlreadyConverged` refusal across probe/grant/staging, coordinator eligibility matrix (device group prohibition, `account-devices.v1` non-admin vs admin, removed/absent leaf, `self_removed_sibling_slots`), durable other-account application-message corroboration across encrypted SQLite reopen, hybrid consent (`Installed` vs `AwaitingConfirmation` -> `confirm_group_rejoin` / `decline_group_rejoin`), taller-fork superseded commit retirement, stale `local_state_token` and mismatched grant/expiry refusals, `Unrecoverable` auto-install, and `SiblingWelcomeV4` external ratchet-tree fetch/join round-trip.
+
 - **File:** `engine/account_devices/tagged_siblings.rs`
   - **Owns:** No tests. Its fixtures (`tagged_devices`, `tag_devices`, `found_routed_group`,
     `found_group_routed_with`, `handed`, `assert_joins_from`) are how the same-account tests in

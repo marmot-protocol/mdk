@@ -281,6 +281,24 @@ pub trait GroupStorage {
     /// List all persisted authenticated `G_old -> G_new` ReInit lineage edges.
     fn list_group_reinit_lineage(&self)
     -> StorageResult<Vec<crate::group::GroupReInitLineageEdge>>;
+
+    /// Highest epoch in which this copy authenticated non-self-account activity
+    /// (a commit, processed application message, or non-self Welcome) on its
+    /// current settled branch. Returns `None` when none has been recorded or
+    /// the backend does not persist it.
+    fn other_account_activity_epoch(&self, _group_id: &GroupId) -> StorageResult<Option<EpochId>> {
+        Ok(None)
+    }
+
+    /// Record or clear the highest authenticated non-self-account activity
+    /// epoch for `group_id` inside the caller's transaction.
+    fn put_other_account_activity_epoch(
+        &self,
+        _group_id: &GroupId,
+        _epoch: Option<EpochId>,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 // ── CommittedRosterStorage ──────────────────────────────────────────────────

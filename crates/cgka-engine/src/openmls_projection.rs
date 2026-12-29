@@ -775,11 +775,15 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
     storage: &S,
     group_id: &GroupId,
     replacement_epoch: u64,
+    retire_processed: bool,
     now: u64,
 ) -> Result<Vec<(MessageId, EpochId)>, cgka_traits::error::EngineError> {
     let mut retired = Vec::new();
     for record in storage.list_messages(group_id, EpochId(0))? {
-        if record.state != MessageState::Sent && !unresolved_commit_state(record.state) {
+        let retireable = record.state == MessageState::Sent
+            || unresolved_commit_state(record.state)
+            || (retire_processed && record.state == MessageState::Processed);
+        if !retireable {
             continue;
         }
         // Fail open on unreadable rows, exactly as the stale-deferred sweep
@@ -2833,7 +2837,32 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
             storage
                 .rollback_group_state_to_snapshot(group_id, &anchor_snapshot)
                 .map_err(|e| OpenMlsProjectionError::Snapshot(format!("{e:?}")))?;
+            // Fail closed on rewind: discard any corroborated other-account
+            // activity recorded above the rewind point so a discarded branch's
+            // traffic can never corroborate the newly selected lineage.
+            if storage
+                .other_account_activity_epoch(group_id)
+                .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?
+                .is_some_and(|recorded| recorded.0 > apply_start_epoch)
+            {
+                storage
+                    .put_other_account_activity_epoch(group_id, None)
+                    .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?;
+            }
         }
+        let local_self_id = {
+            let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
+            MlsGroup::load(storage.mls_storage(), &mls_gid)
+                .ok()
+                .flatten()
+                .and_then(|group| {
+                    group.own_leaf_node().and_then(|leaf| {
+                        crate::identity::validated_member_id_of_leaf(leaf)
+                            .ok()
+                            .map(|id| id.as_slice().to_vec())
+                    })
+                })
+        };
         // Use the same parent-authenticated own-checkpoint reconstruction as
         // candidate selection, including own commits after remote commits.
         // Leaving own-application stamps out is load-bearing: those apps
@@ -2852,6 +2881,31 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
             }),
             None,
         )?;
+        if let Some(self_id) = local_self_id.as_deref() {
+            let mut max_other_epoch: Option<EpochId> = None;
+            for observation in &output.observations {
+                let other_epoch = match observation {
+                    OpenMlsReplayObservation::CommitStaged {
+                        resulting_epoch,
+                        committer,
+                        ..
+                    } if committer.as_slice() != self_id => Some(EpochId(*resulting_epoch)),
+                    OpenMlsReplayObservation::ApplicationProcessed {
+                        source_epoch,
+                        sender,
+                        ..
+                    } if sender.as_slice() != self_id => Some(EpochId(*source_epoch)),
+                    _ => None,
+                };
+                if let Some(epoch) = other_epoch {
+                    max_other_epoch = Some(max_other_epoch.map_or(epoch, |prev| prev.max(epoch)));
+                }
+            }
+            if let Some(epoch) = max_other_epoch {
+                record_other_account_activity_epoch_in(storage, group_id, epoch)
+                    .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?;
+            }
+        }
         persist_openmls_canonicalization_dispositions(storage, result)?;
         attach_late_application_source_metadata(&mut output.observations, &late_sources)?;
         if rewind_to_retained_anchor {
@@ -2864,6 +2918,22 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
             roster_tag_keys: output.roster_tag_keys,
         })
     })
+}
+
+/// Monotonically raise `group_id`'s recorded highest authenticated non-self
+/// account activity epoch inside the caller's transaction.
+pub(crate) fn record_other_account_activity_epoch_in<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    epoch: EpochId,
+) -> Result<(), StorageError> {
+    if storage
+        .other_account_activity_epoch(group_id)?
+        .is_none_or(|prev| epoch > prev)
+    {
+        storage.put_other_account_activity_epoch(group_id, Some(epoch))?;
+    }
+    Ok(())
 }
 
 /// Source-epoch encrypted-media secrets and retention policies for
