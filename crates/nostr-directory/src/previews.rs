@@ -742,10 +742,8 @@ fn persist_refresh(
     ) {
         Admitted::Nothing => return Ok(()),
         Admitted::Cleared => {
-            conn.execute(
-                "DELETE FROM public_event_previews WHERE cache_key = ?1",
-                [key],
-            )?;
+            conn.prepare_cached("DELETE FROM public_event_previews WHERE cache_key = ?1")?
+                .execute([key])?;
             return Ok(());
         }
         Admitted::Row(row) => row,
@@ -782,7 +780,7 @@ fn persist_refresh(
         }
         // A partial read can add a relay hint without changing freshness.
         let confirmed_at = fetched.complete.then(|| i64_secs(now));
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE public_event_previews
              SET complete = complete OR ?2 IS NOT NULL,
                  fetched_at = COALESCE(?2, fetched_at),
@@ -790,8 +788,8 @@ fn persist_refresh(
                  bytes = bytes - length(COALESCE(share_reference, '')) + length(COALESCE(?3, '')),
                  share_reference = ?3
              WHERE cache_key = ?1",
-            params![key, confirmed_at, share_reference],
-        )?;
+        )?
+        .execute(params![key, confirmed_at, share_reference])?;
         if stored.share_reference.as_ref().map_or(0, String::len)
             >= share_reference.as_ref().map_or(0, String::len)
         {
@@ -826,7 +824,7 @@ fn write_row(
                 + share_reference.map_or(0, str::len),
         )
         .unwrap_or(i64::MAX);
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO public_event_previews
             (cache_key, event_json, deleted_through, complete, bytes, fetched_at, touched_at, share_reference)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
@@ -838,16 +836,16 @@ fn write_row(
             fetched_at = excluded.fetched_at,
             touched_at = excluded.touched_at,
             share_reference = excluded.share_reference",
-        params![
-            key,
-            event_json,
-            row.deleted_through.map(i64_secs),
-            complete,
-            bytes,
-            i64_secs(now),
-            share_reference,
-        ],
-    )?;
+    )?
+    .execute(params![
+        key,
+        event_json,
+        row.deleted_through.map(i64_secs),
+        complete,
+        bytes,
+        i64_secs(now),
+        share_reference,
+    ])?;
     Ok(())
 }
 
@@ -855,15 +853,13 @@ fn write_row(
 /// deletion time first. The row just written (`keep`) is never evicted, so a
 /// cache full of deletion times still admits new previews.
 fn trim(conn: &Connection, keep: &str) -> Result<(), DirectoryError> {
-    let (mut count, mut total): (i64, i64) = conn.query_row(
-        "SELECT count(*), coalesce(sum(bytes), 0) FROM public_event_previews",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (mut count, mut total): (i64, i64) = conn
+        .prepare_cached("SELECT count(*), coalesce(sum(bytes), 0) FROM public_event_previews")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     if count <= MAX_ENTRIES && total <= MAX_TOTAL_BYTES {
         return Ok(());
     }
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         "SELECT cache_key, bytes FROM public_event_previews WHERE cache_key != ?1
          ORDER BY deleted_through IS NOT NULL, touched_at, cache_key",
     )?;
@@ -876,11 +872,14 @@ fn trim(conn: &Connection, keep: &str) -> Result<(), DirectoryError> {
         count -= 1;
     }
     drop(rows);
-    for key in evict {
-        conn.execute(
-            "DELETE FROM public_event_previews WHERE cache_key = ?1",
-            [key],
-        )?;
+    drop(statement);
+    if !evict.is_empty() {
+        let evict_json = serde_json::to_string(&evict)?;
+        conn.prepare_cached(
+            "DELETE FROM public_event_previews
+             WHERE cache_key IN (SELECT value FROM json_each(?1))",
+        )?
+        .execute([&evict_json])?;
     }
     Ok(())
 }
