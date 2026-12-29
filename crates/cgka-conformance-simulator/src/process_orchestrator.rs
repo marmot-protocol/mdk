@@ -1094,7 +1094,6 @@ impl ProcessOrchestrator {
         // the action's relays holds the known publication count, so a delayed
         // Welcome cannot be omitted from this action or counted by the next.
         let deadline = tokio::time::Instant::now() + RELAY_ACTION_PUBLICATION_TIMEOUT;
-        let has_shared_accounts = self.has_shared_accounts();
         let exact_identities = expected_tokens.len() == expected_publications;
         let expect_anonymous_welcomes = include_welcomes && !exact_identities;
         let expected_welcomes = expected_publications.saturating_sub(expected_tokens.len());
@@ -1142,18 +1141,12 @@ impl ProcessOrchestrator {
                 }
             }
             if exact_identities {
-                if !has_shared_accounts && !admitted.is_subset(&expected_tokens) {
-                    return Err(ProcessOrchestratorError::new(
-                        "relay_action_publication_identity_mismatch",
-                        "a retained relay event admitted after the action cursor was not published by that action",
-                    ));
-                }
-                if !has_shared_accounts && admitted.len() > expected_publications {
-                    return Err(ProcessOrchestratorError::new(
-                        "relay_action_publication_count_mismatch",
-                        "the process action published more retained relay events than expected",
-                    ));
-                }
+                // We already hold every expected outer transport event id for
+                // this action, so attribute strictly those publications once
+                // the relay union admits them and leave unrelated concurrent
+                // background traffic (such as kind-447 push announces or
+                // device-group upkeep) unattributed on both single-device and
+                // multi-device topologies.
                 if expected_tokens.is_subset(&admitted) {
                     break expected_tokens.clone();
                 }
@@ -3163,7 +3156,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn relay_attribution_still_rejects_missing_extra_and_foreign_publications() {
+    async fn relay_attribution_still_rejects_missing_and_extra_publications() {
         let relay_a = Arc::new(FakeRelayControl::default());
         let relay_b = Arc::new(FakeRelayControl::default());
         let mut orchestrator = relay_attribution_orchestrator(&[
@@ -3178,12 +3171,15 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing.code, "relay_action_publication_timeout");
 
+        // An unrelated event admitted while the action's expected event id is
+        // still missing must neither satisfy nor be attributed to the action.
         relay_a.admit("foreign", false);
         let foreign = orchestrator
             .record_relay_action_events("foreign", cursors(), false, 1, &["expected".into()])
             .await
             .unwrap_err();
-        assert_eq!(foreign.code, "relay_action_publication_identity_mismatch");
+        assert_eq!(foreign.code, "relay_action_publication_timeout");
+        assert!(!relay_a.recorded.lock().unwrap().contains_key("foreign"));
 
         relay_b.admit("second", false);
         let extra = orchestrator
@@ -3191,6 +3187,102 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(extra.code, "relay_action_publication_count_mismatch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_device_exact_identity_attribution_excludes_background_group_messages_and_rejects_missing()
+     {
+        let relay_a = Arc::new(FakeRelayControl::default());
+        let relay_b = Arc::new(FakeRelayControl::default());
+        let mut orchestrator = relay_attribution_orchestrator(&[
+            ("relay:a", Arc::clone(&relay_a)),
+            ("relay:b", Arc::clone(&relay_b)),
+        ]);
+        orchestrator
+            .account_ids
+            .insert("alice".into(), "acct_alice".into());
+        orchestrator
+            .account_ids
+            .insert("bob".into(), "acct_bob".into());
+        orchestrator
+            .account_ids
+            .insert("carol".into(), "acct_carol".into());
+        assert!(!orchestrator.has_shared_accounts());
+
+        let cursors = |a: usize, b: usize| {
+            BTreeMap::from([("relay:a".to_owned(), a), ("relay:b".to_owned(), b)])
+        };
+
+        // Background group traffic (such as kind-447 push announces from a live
+        // peer) admitted before the action's expected event must not satisfy
+        // the wait when the expected publication is missing.
+        relay_a.admit("background_push_announce", false);
+        let missing = orchestrator
+            .record_relay_action_events(
+                "missing_commit",
+                cursors(0, 0),
+                false,
+                1,
+                &["expected_commit".into()],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "relay_action_publication_timeout");
+        assert!(
+            !relay_a
+                .recorded
+                .lock()
+                .unwrap()
+                .contains_key("missing_commit")
+        );
+
+        // Once the expected commit is admitted alongside background group
+        // traffic on a single-device topology, attribute strictly the expected
+        // token and leave the background event unattributed.
+        let delayed_relay = Arc::clone(&relay_b);
+        let delayed_admit = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            delayed_relay.admit("expected_commit", false);
+        });
+        orchestrator
+            .record_relay_action_events(
+                "rename",
+                cursors(0, 0),
+                false,
+                1,
+                &["expected_commit".into()],
+            )
+            .await
+            .unwrap();
+        delayed_admit.await.unwrap();
+        assert!(relay_a.recorded("rename").is_empty());
+        assert_eq!(relay_b.recorded("rename"), ["expected_commit"]);
+
+        // Follow-up exact-identity send_app_message on a single-device topology
+        // also tolerates concurrent background MlsGroupMessage traffic.
+        relay_a.admit("background_upkeep", false);
+        relay_a.admit("chat_outer_id", false);
+        orchestrator
+            .record_relay_action_events(
+                "send_app",
+                cursors(1, 1),
+                false,
+                1,
+                &["chat_outer_id".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(relay_a.recorded("send_app"), ["chat_outer_id"]);
+
+        // Zero-publication actions (e.g. a queued/retained send) do not fail
+        // on concurrent background traffic and record no publications.
+        relay_b.admit("background_other_peer", false);
+        orchestrator
+            .record_relay_action_events("queued_send", cursors(3, 1), false, 0, &[])
+            .await
+            .unwrap();
+        assert!(relay_a.recorded("queued_send").is_empty());
+        assert!(relay_b.recorded("queued_send").is_empty());
     }
 
     #[tokio::test(start_paused = true)]

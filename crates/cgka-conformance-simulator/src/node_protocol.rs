@@ -928,16 +928,33 @@ impl NodeServer {
             }
             NodeCommandV1::SendApplication { action_id, payload } => {
                 let group_id = active_group(state)?;
-                let summary = state
+                let mut summary = state
                     .runtime
                     .send_message(&state.account_id, &group_id, payload.into_bytes())
                     .await
                     .map_err(app_node_error)?;
-                // The public app API reports the canonical application-event
-                // id here, not the outer transport event id recorded by the
-                // relay. Preserve the publication count without pretending
-                // that the two identity domains are interchangeable.
-                Ok(ack(action_id, summary.published, Vec::new()))
+                // Resolve canonical application-event ids to the outer
+                // transport event ids recorded by the relay, matching
+                // AppRuntimeHarness::run_group_action.
+                if summary.published == 0 {
+                    summary.message_ids.clear();
+                } else {
+                    let group_hex = hex::encode(group_id.as_slice());
+                    for id in &mut summary.message_ids {
+                        *id = state
+                            .runtime
+                            .timeline_message(&state.account_id, &group_hex, id)
+                            .map_err(app_node_error)?
+                            .and_then(|message| message.source_message_id_hex)
+                            .ok_or_else(|| {
+                                protocol_error(
+                                    "published_message_transport_identity_missing",
+                                    "a published chat message has no public transport identity",
+                                )
+                            })?;
+                    }
+                }
+                Ok(ack(action_id, summary.published, summary.message_ids))
             }
             NodeCommandV1::Leave { action_id } => {
                 let group_id = active_group(state)?;
@@ -1861,5 +1878,126 @@ mod tests {
                 ("acc_b".into(), "bob:phone".into()),
             ])
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn send_application_returns_outer_transport_event_id_recorded_by_relay() {
+        let control = crate::relay_control::RelayControl::new();
+        let relay = control
+            .relay_builder()
+            .addr(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            .build();
+        relay.run().await.unwrap();
+        let relay_url = relay.url().await.to_string();
+        let root = tempfile::tempdir().unwrap();
+        let mut server = NodeServer::new();
+
+        let account_id = match server
+            .handle(NodeRequestV1::new(
+                "init",
+                NodeCommandV1::Initialize {
+                    participant: "alice".into(),
+                    root: root.path().to_path_buf(),
+                    relay_urls: vec![relay_url],
+                    blossom_endpoints: Vec::new(),
+                    relay_max_event_bytes: None,
+                    import_nsec: None,
+                },
+            ))
+            .await
+            .body
+        {
+            NodeResponseBodyV1::Initialized { account_id } => account_id,
+            other => panic!("unexpected initialize response: {other:?}"),
+        };
+
+        assert!(matches!(
+            server
+                .handle(NodeRequestV1::new(
+                    "peers",
+                    NodeCommandV1::ConfigurePeers {
+                        accounts_by_participant: BTreeMap::from([(
+                            "alice".into(),
+                            account_id.clone()
+                        )]),
+                    },
+                ))
+                .await
+                .body,
+            NodeResponseBodyV1::Ack { .. }
+        ));
+        assert!(matches!(
+            server
+                .handle(NodeRequestV1::new(
+                    "create",
+                    NodeCommandV1::CreateGroup {
+                        action_id: "step-0:create_group@main".into(),
+                        group: "main".into(),
+                        name: "send-id-group".into(),
+                        member_accounts: Vec::new(),
+                        initial_admin_accounts: vec![account_id],
+                    },
+                ))
+                .await
+                .body,
+            NodeResponseBodyV1::Ack {
+                group_id_hex: Some(_),
+                ..
+            }
+        ));
+
+        let before = control.publication_cursor().await;
+        let (published, message_ids) = match server
+            .handle(NodeRequestV1::new(
+                "send",
+                NodeCommandV1::SendApplication {
+                    action_id: "step-1:send_app_message@main".into(),
+                    payload: "outer transport id check".into(),
+                },
+            ))
+            .await
+            .body
+        {
+            NodeResponseBodyV1::Ack {
+                published,
+                message_ids,
+                ..
+            } => (published, message_ids),
+            other => panic!("unexpected send_application response: {other:?}"),
+        };
+        assert_eq!(published, 1);
+        assert_eq!(
+            message_ids.len(),
+            1,
+            "SendApplication must return the published message's outer transport event id"
+        );
+        let admitted = control.action_publication_ids(before, false).await.unwrap();
+        assert!(
+            admitted.contains(&message_ids[0]),
+            "expected outer transport id {} in relay publications {:?}",
+            message_ids[0],
+            admitted
+        );
+
+        let observation = match server
+            .handle(NodeRequestV1::new(
+                "observe",
+                NodeCommandV1::Observe {
+                    action_id: "step-2:observe@main".into(),
+                },
+            ))
+            .await
+            .body
+        {
+            NodeResponseBodyV1::Observation { observation, .. } => observation,
+            other => panic!("unexpected observe response: {other:?}"),
+        };
+        assert_eq!(observation.application.visible_message_ids.len(), 1);
+        assert_ne!(
+            message_ids[0], observation.application.visible_message_ids[0],
+            "SendApplication ack must carry the outer relay event id, not the inner app event id"
+        );
+
+        server.shutdown().await;
     }
 }
