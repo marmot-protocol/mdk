@@ -1,7 +1,7 @@
 ---
 title: "Marmot App Runtime Shape"
 created: 2026-05-19
-updated: 2026-12-20
+updated: 2026-12-29
 tags: [marmot, overview, app-runtime, daemon]
 status: implemented-first-slice
 ---
@@ -168,12 +168,10 @@ rather than by one monolithic pipeline. The engine's live MLS roster/epoch state
 add the incremental, bounded, non-blocking, single-source properties around it so new code inherits them.
 
 1. **Storage ordering surfaces** (`storage-sqlite`). Two DISTINCT, separately-named orders that MUST NOT be conflated:
-   - **Raw-event replay cursor** — `AppEventReplayCursor` = `(recorded_at, message_id_hex, insert_order)` over the
-     `app_events` table (queried via `SqliteAppStorage::app_messages`), with a matching
-     `APP_EVENT_REPLAY_ORDER_ASC/_DESC` SQL fragment. `insert_order` is a LOCAL rowid,
-     correct here because this cursor is only a per-client lag-recovery cut-point (never cross-client display). The
-     third field is load-bearing for unscoped (all-groups) recovery, where the same `message_id_hex` can appear in two
-     groups.
+   - **Raw-event replay order** — `(recorded_at, message_id_hex, insert_order)` over the `app_events` table (queried via
+     `SqliteAppStorage::app_messages`), the `APP_EVENT_REPLAY_ORDER_ASC/_DESC` SQL fragment. `insert_order` is a LOCAL
+     rowid, correct here because this order is never a cross-client display. The third field is load-bearing for an
+     unscoped (all-groups) read, where the same `message_id_hex` can appear in two groups.
    - **Materialized-timeline order** — authenticated `source_epoch` boundaries define the cross-client order for a
      single group's `message_timeline`/chat-list rows. `TIMELINE_GROUP_ORDER_BY_ASC/_DESC` places synthesized state
      changes before authenticated application messages in the epoch they establish and uses stable message ids to
@@ -181,12 +179,12 @@ add the incremental, bounded, non-blocking, single-source properties around it s
      that canonical key; if the row was pruned, the caller must refresh instead of applying a wall-clock predicate to
      canonical order. `TIMELINE_WALL_ORDER_BY_ASC/_DESC` = `(timeline_at, message_id_hex)` remains the order for
      cross-group queries and retention scans. Cross-group queries use wall-clock order because epochs are not
-     comparable; retention scans use it for time-based expiry. The replay cursor MUST NOT be applied to either
+     comparable; retention scans use it for time-based expiry. The replay order MUST NOT be applied to either
      timeline order.
-2. **Runtime recovery** (`marmot-app` runtime). The lag-recovery watermark capture and `recovery_row_is_pre_subscription`
-   suppression are the SAME `AppEventReplayCursor` the recovery query orders by, so the suppression boundary can never
-   drift from the query order. Lag replay reads a bounded window (broadcast-depth/watermark-keyed), never the full
-   history.
+2. **Runtime recovery** (`marmot-app` runtime). A message subscription attaches to the live feed and then notes the
+   newest `insert_order`. What is stored after that position is new. After a lag it reads those messages, in that order,
+   and never the full history. The sender's time does not decide what is new: a message can arrive long after it was
+   written. Imported history is stored late too, but is not new, and is left out.
 3. **Engine convergence scheduling** (`marmot-app` account worker). Pending convergence groups are drained via
    `take_pending_convergence_groups()` → `ScheduledConvergence::schedule_groups` at EVERY worker loop entry, including
    the deferred-startup replay loop, so buffered convergence work is never stranded.
@@ -195,9 +193,9 @@ add the incremental, bounded, non-blocking, single-source properties around it s
    activate/sync_groups/deactivate, with canonicalized relay endpoints cached), so per-event routing is O(1)-ish and no
    unauthenticated peer can force an O(groups) pre-auth scan.
 
-Canonical derived-state owners: timeline display order + raw-event replay cursor = `storage-sqlite` (the two helpers
-above); lag watermark/suppression = the subscription runtime, typed on `AppEventReplayCursor`; pending-convergence
-scheduling = `ScheduledConvergence`; transport routing = the engine + adapter indexes; message dedup = the engine's
+Canonical derived-state owners: timeline display order + raw-event replay order = `storage-sqlite` (the two helpers
+above); lag recovery = the subscription runtime, by `insert_order`; pending-convergence scheduling =
+`ScheduledConvergence`; transport routing = the engine + adapter indexes; message dedup = the engine's
 bounded `seen_message_ids` set (borrowed, not re-serialized, per convergence pass). Authenticated app-message
 `recorded_at` is cross-client-stable: the outer transport envelope's `created_at` is bound to the inner app event's
 `created_at` at wrap time, so a sender and every receiver record the same value. Synthesized state rows have only local

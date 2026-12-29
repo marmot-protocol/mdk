@@ -328,6 +328,8 @@ enum AppMessageRead {
     RawReplay,
     VisibleReplay,
     VisibleAfter(i64),
+    /// `VisibleAfter` without imported history.
+    LiveAfter(i64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,20 +355,9 @@ pub struct StoredAppMessageRecord {
     /// was recorded. False for every non-delete event.
     pub moderation_grant: bool,
     /// Local `app_events` insert order (rowid). The final, LOCAL tiebreak of the
-    /// raw-event replay ordering; see [`AppEventReplayCursor`]. Never used for
-    /// cross-client display order (that is the materialized-timeline surface).
+    /// raw-event replay ordering. Never used for cross-client display order
+    /// (that is the materialized-timeline surface).
     pub insert_order: i64,
-}
-
-impl StoredAppMessageRecord {
-    /// The raw-event replay cursor for this row (recovery ordering only).
-    pub fn replay_cursor(&self) -> AppEventReplayCursor {
-        AppEventReplayCursor {
-            recorded_at: self.recorded_at,
-            message_id_hex: self.message_id_hex.clone(),
-            insert_order: self.insert_order,
-        }
-    }
 }
 
 /// Column list for [`SqliteAppStorage::app_messages`], decoded by
@@ -376,49 +367,16 @@ const APP_EVENT_REPLAY_COLUMNS: &str = "message_id_hex, direction, group_id_hex,
      received_at, insert_order, moderation_grant, invalidated, authority_state, \
      authority_context";
 
-/// The ONE ascending order for the raw-event replay surface (recovery / lag
-/// replay), shared by [`SqliteAppStorage::app_messages`] and — via
-/// [`AppEventReplayCursor`]'s `Ord` — the runtime recovery watermark and
-/// suppression, so the query order and the watermark cut-point can never drift
-/// (#630, #736 boundary contract 1). This is the RAW-EVENT surface only: it is
-/// NOT the materialized-timeline `(timeline_at, message_id_hex)` display order.
+/// The ONE ascending order for the raw-event replay surface, shared by every read of
+/// [`SqliteAppStorage::app_messages`] (#630, #736 boundary contract 1). `insert_order` is a LOCAL
+/// rowid; it decides between two groups' rows that share a second and an id, since
+/// `message_id_hex` is unique only per group. This is the RAW-EVENT surface only: it is NOT the
+/// materialized-timeline `(timeline_at, message_id_hex)` display order.
 pub(crate) const APP_EVENT_REPLAY_ORDER_ASC: &str = "recorded_at, message_id_hex, insert_order";
 /// Descending variant of [`APP_EVENT_REPLAY_ORDER_ASC`] for the newest-first
 /// `LIMIT` window that a bounded replay materializes before re-sorting ascending.
 pub(crate) const APP_EVENT_REPLAY_ORDER_DESC: &str =
     "recorded_at DESC, message_id_hex DESC, insert_order DESC";
-
-/// Total order over the RAW-EVENT replay surface: `(recorded_at, message_id_hex,
-/// insert_order)`. `insert_order` is a LOCAL rowid, which is correct here because
-/// this cursor is only ever a per-client recovery cut-point (the lag-recovery
-/// watermark + suppression), never the cross-client user-visible timeline order.
-/// The third field is load-bearing for unscoped (all-groups) recovery: the same
-/// `message_id_hex` can appear in two groups (it is unique only per group — e.g.
-/// a sender posting identical content to two groups in the same second), so a
-/// two-field cut-point could wrongly suppress a genuinely-new same-second row.
-/// This is the single canonical comparator behind #630; keep it byte-identical
-/// to [`APP_EVENT_REPLAY_ORDER_ASC`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppEventReplayCursor {
-    pub recorded_at: u64,
-    pub message_id_hex: String,
-    pub insert_order: i64,
-}
-
-impl Ord for AppEventReplayCursor {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.recorded_at
-            .cmp(&other.recorded_at)
-            .then_with(|| self.message_id_hex.cmp(&other.message_id_hex))
-            .then_with(|| self.insert_order.cmp(&other.insert_order))
-    }
-}
-
-impl PartialOrd for AppEventReplayCursor {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
 
 struct RawStoredAccountGroup {
     group_id_hex: String,
@@ -1782,6 +1740,16 @@ impl SqliteAppStorage {
         self.read_app_messages(query, AppMessageRead::VisibleAfter(after))
     }
 
+    /// [`Self::visible_app_messages_after_insert_order`] without the history that was imported
+    /// from another device or a backup, which is stored late but is not new.
+    pub fn live_app_messages_after_insert_order(
+        &self,
+        query: StoredAppMessageQuery,
+        after: i64,
+    ) -> StorageResult<Vec<StoredAppMessageRecord>> {
+        self.read_app_messages(query, AppMessageRead::LiveAfter(after))
+    }
+
     /// The insert position of the newest stored source row in the group, or in the whole
     /// account; zero when there is none. Every row stored later has a greater position, so
     /// [`Self::visible_app_messages_after_insert_order`] from it returns only those.
@@ -1850,11 +1818,21 @@ impl SqliteAppStorage {
         }
         let conn = self.lock()?;
         let mut values: Vec<Value> = Vec::new();
-        if let AppMessageRead::VisibleAfter(after) = read {
+        if let AppMessageRead::VisibleAfter(after) | AppMessageRead::LiveAfter(after) = read {
             conditions.push("insert_order > ?".into());
             values.push(Value::Integer(after));
             conditions.push(
                 "(retention_expires_at IS NULL OR retention_expires_at > unixepoch())".into(),
+            );
+        }
+        if matches!(read, AppMessageRead::LiveAfter(_)) {
+            conditions.push(
+                "NOT EXISTS (
+                     SELECT 1 FROM app_event_imports AS imported
+                     WHERE imported.group_id_hex = app_events.group_id_hex
+                       AND imported.message_id_hex = app_events.message_id_hex
+                 )"
+                .into(),
             );
         }
         let mut resolved_head = None::<String>;
@@ -1889,10 +1867,11 @@ impl SqliteAppStorage {
         } else {
             format!("WHERE {}", conditions.join(" AND "))
         };
-        // The replay query and its lag-recovery watermark share the same order
-        // (#630, #736). A limited replay selects the newest window first.
+        // A limited replay selects the newest window first.
         let (order, reverse_page) = match (read, query.limit) {
-            (AppMessageRead::VisibleAfter(_), _) => ("insert_order", false),
+            (AppMessageRead::VisibleAfter(_) | AppMessageRead::LiveAfter(_), _) => {
+                ("insert_order", false)
+            }
             (_, Some(_)) => (APP_EVENT_REPLAY_ORDER_DESC, true),
             (_, None) => (APP_EVENT_REPLAY_ORDER_ASC, false),
         };

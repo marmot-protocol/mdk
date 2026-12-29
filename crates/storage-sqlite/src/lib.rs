@@ -51,10 +51,9 @@ pub use app::transport::user_blocks::{
 };
 
 pub use app::account_projection::{
-    AppEventReplayCursor, DeleteLocalGroupDataResult, LocalGroupDeletionInvitation, SelfMembership,
-    StoredAccountGroup, StoredAccountGroupComponent, StoredAccountState, StoredAppMessageQuery,
-    StoredAppMessageRecord, StoredEpochBackfillIntent, StoredGroupStanding, StoredNostrRoute,
-    clamp_to_max_future_skew,
+    DeleteLocalGroupDataResult, LocalGroupDeletionInvitation, SelfMembership, StoredAccountGroup,
+    StoredAccountGroupComponent, StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord,
+    StoredEpochBackfillIntent, StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
 };
 pub use app::attachment_acquisition::{
     ATTACHMENT_ACQUISITION_BATCH_LIMIT, ATTACHMENT_CHECKPOINT_BYTES, ATTACHMENT_REMOVAL_BATCH,

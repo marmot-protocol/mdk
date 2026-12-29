@@ -1485,7 +1485,7 @@ pub struct AppMessageRecord {
     pub received_at: u64,
     /// Insertion position in this account-device database. Pass it to
     /// [`MarmotApp::messages_after_insert_order`] to resume after this row.
-    /// Also the local tiebreaker in the timestamp-based replay cursor (#630).
+    /// Also the last tiebreaker of the raw-event replay order (#630).
     #[serde(default)]
     pub insert_order: i64,
     /// True when convergence retained this raw row only as an invalidated

@@ -5028,10 +5028,8 @@ fn all_row_count(store: &SqliteAccountStorage, table: &str) -> i64 {
 }
 
 #[test]
-fn app_messages_replay_order_matches_cursor_comparator() {
-    // #630/#736 boundary contract 1: the raw-event replay query order
-    // (`app_messages`) MUST equal the `AppEventReplayCursor` Rust comparator, so
-    // the recovery watermark/suppression and the recovery query can never drift.
+fn app_messages_replay_in_one_total_order() {
+    // #630/#736 boundary contract 1: the raw-event replay order.
     // Covers the unscoped (all-groups) case where two groups share the same
     // `(recorded_at, message_id_hex)` and only the local `insert_order`
     // distinguishes them.
@@ -5055,16 +5053,6 @@ fn app_messages_replay_order_matches_cursor_comparator() {
     let rows = store
         .app_messages(StoredAppMessageQuery::default())
         .unwrap();
-
-    // The SQL ORDER BY must equal sorting the same rows by the cursor comparator.
-    let mut by_cursor = rows.clone();
-    by_cursor.sort_by_key(|r| r.replay_cursor());
-    let key = |r: &StoredAppMessageRecord| (r.message_id_hex.clone(), r.group_id_hex.clone());
-    assert_eq!(
-        rows.iter().map(key).collect::<Vec<_>>(),
-        by_cursor.iter().map(key).collect::<Vec<_>>(),
-        "app_messages SQL order must equal the AppEventReplayCursor comparator"
-    );
 
     // Concrete order: same-second by id (aaa<bbb<dup), the two `dup` rows by
     // insert_order (group aa inserted before bb), then the later second.

@@ -2852,6 +2852,87 @@ async fn message_subscription_shows_its_own_accounts_copy() {
     runtime.shutdown().await;
 }
 
+/// Once the feed ran ahead of a subscriber, it gets the messages that came
+/// since it subscribed, also one that was written long before. It gets no
+/// earlier message as new, and no history that another device sent meanwhile.
+/// There is one thread, so no stream reads an event before all are sent.
+#[tokio::test]
+async fn a_message_subscription_that_fell_behind_gets_what_came_since_it_opened() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, account) = relayless_alice(root.path());
+    let group_id_hex = "ee".repeat(16);
+    let store = |text: &str, written_at: u64| {
+        let message = AppMessageProjection {
+            authority: None,
+            message_id_hex: format!("{written_at:064x}"),
+            source_message_id_hex: None,
+            direction: "received".into(),
+            group_id_hex: group_id_hex.clone(),
+            sender: "cc".repeat(32),
+            plaintext: text.into(),
+            kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            source_epoch: Some(1),
+            retention: None,
+            recorded_at: Some(written_at),
+            origin_commit_id: None,
+            moderation_grant: false,
+        };
+        app.record_account_app_event_at("alice", &message, 10)
+            .unwrap();
+    };
+    store("earlier", 5);
+    let runtime = app.runtime();
+    let mut subscriptions = Vec::new();
+    for (limit, at_once) in [(Some(0), 0), (Some(1), 1), (None, 1)] {
+        let query = AppMessageQuery {
+            limit,
+            ..AppMessageQuery::default()
+        };
+        let subscription = runtime.subscribe_messages("alice", query).await.unwrap();
+        assert_eq!(subscription.snapshot.len(), at_once);
+        subscriptions.push((limit, subscription));
+    }
+
+    let from_another_device = storage_sqlite::ImportedAppEvent {
+        message_id_hex: format!("{:064x}", 4),
+        source_epoch: 1,
+        sender: "cc".repeat(32),
+        plaintext: "from another device".into(),
+        kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        created_at: 4,
+        retention: None,
+        moderation_grant: None,
+        file_keys: Vec::new(),
+    };
+    app.app_storage_by_label("alice")
+        .unwrap()
+        .import_app_events(&group_id_hex, &[7; 32], &[from_another_device], 10)
+        .unwrap();
+    store("latest", 6);
+    store("written long before", 1);
+    for _ in 0..=RUNTIME_EVENT_CAPACITY {
+        let unrelated = MarmotAppEvent::GroupStateUpdated {
+            account_id_hex: account.account_id_hex.clone(),
+            account_label: account.label.clone(),
+            group_id: GroupId::new(vec![0xEE; 16]),
+        };
+        runtime.events.send(unrelated).unwrap();
+    }
+
+    for (limit, mut subscription) in subscriptions {
+        for expected in ["latest", "written long before"] {
+            let shown = timeout(Duration::from_secs(5), subscription.recv())
+                .await
+                .expect("a message must arrive")
+                .expect("subscription must remain open");
+            assert_eq!(shown.message().plaintext, expected, "limit {limit:?}");
+        }
+    }
+    runtime.shutdown().await;
+}
+
 #[test]
 fn stamp_published_profile_created_at_replaces_zero_with_now() {
     // FFI-published profiles arrive with created_at == 0; they must be
@@ -5193,84 +5274,6 @@ fn messages_recovery_query_preserves_absent_group_filter() {
     let recovery = messages_recovery_query(&query);
     assert_eq!(recovery.group_id_hex, None);
     assert_eq!(recovery.limit, None);
-}
-
-#[test]
-fn limited_subscription_recovery_suppresses_pre_subscription_history() {
-    // Regression for the limited-snapshot lag-replay bug: a caller using
-    // `limit: Some(N)` to avoid full-history replay must NOT receive the entire
-    // older history as live updates on the first broadcast lag. Recovery drops
-    // the limit and reloads the full group history, so the watermark
-    // (the newest row that existed at subscription time = the last row of the
-    // ascending limited snapshot) is what distinguishes pre-existing history
-    // (suppress) from genuinely-new post-subscription messages (emit).
-    //
-    // Scenario: full history is rows recorded_at 10,20,30,40,50; a `limit: 2`
-    // snapshot holds 40,50, so the watermark is (50, "id50"). On lag, recovery
-    // reloads ALL five rows. Rows 10-50 are at/below the watermark and must be
-    // suppressed; a genuinely-new row (60) arriving after subscription must be
-    // emitted.
-    // #630/#736: the watermark and every compared row are the SAME
-    // `AppEventReplayCursor` the store orders by — `(recorded_at, message_id_hex,
-    // insert_order)` — so the suppression boundary can never disagree with the
-    // recovery query order.
-    use storage_sqlite::AppEventReplayCursor;
-    fn cur(recorded_at: u64, message_id_hex: &str, insert_order: i64) -> AppEventReplayCursor {
-        AppEventReplayCursor {
-            recorded_at,
-            message_id_hex: message_id_hex.to_owned(),
-            insert_order,
-        }
-    }
-    let watermark = Some(cur(50, "id50", 5));
-    let wm = watermark.as_ref();
-
-    // Every pre-subscription row (including the watermark row itself) is
-    // suppressed — even the ones the limited snapshot never contained (10/20/30),
-    // and a same-second row with a SMALLER id (existed at subscription time).
-    for row in [
-        cur(10, "id10", 1),
-        cur(20, "id20", 2),
-        cur(30, "id30", 3),
-        cur(40, "id40", 4),
-        cur(50, "id40", 4),
-        cur(50, "id50", 5),
-    ] {
-        assert!(
-            recovery_row_is_pre_subscription(wm, &row),
-            "row {row:?} at/below the watermark must be suppressed on recovery"
-        );
-    }
-
-    // Genuinely-new rows strictly greater than the watermark are emitted:
-    // a later second, and a same-second row with a greater id.
-    assert!(
-        !recovery_row_is_pre_subscription(wm, &cur(60, "id60", 6)),
-        "a later-second message must be emitted"
-    );
-    assert!(
-        !recovery_row_is_pre_subscription(wm, &cur(50, "id99", 7)),
-        "same-second row with a greater id sorts after the watermark and must be emitted"
-    );
-
-    // Unscoped (all-groups) case: the same `message_id_hex` can appear in two
-    // groups at the same second (it is unique only per group). `insert_order`
-    // then distinguishes them: a later-inserted duplicate (strictly greater
-    // cursor) is emitted, an earlier one is suppressed. A two-field key could
-    // not tell these apart.
-    let dup_watermark = Some(cur(50, "dup", 5));
-    assert!(
-        !recovery_row_is_pre_subscription(dup_watermark.as_ref(), &cur(50, "dup", 8)),
-        "a later-inserted same-(recorded_at,id) row is genuinely new and must be emitted"
-    );
-    assert!(
-        recovery_row_is_pre_subscription(dup_watermark.as_ref(), &cur(50, "dup", 3)),
-        "an earlier-inserted same-(recorded_at,id) row existed already and must be suppressed"
-    );
-
-    // An empty snapshot has no watermark, so recovery suppresses nothing
-    // (unchanged behavior for unlimited / empty-history subscriptions).
-    assert!(!recovery_row_is_pre_subscription(None, &cur(10, "id10", 1)));
 }
 
 #[test]
