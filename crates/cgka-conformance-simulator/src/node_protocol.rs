@@ -928,7 +928,7 @@ impl NodeServer {
             }
             NodeCommandV1::SendApplication { action_id, payload } => {
                 let group_id = active_group(state)?;
-                let mut summary = state
+                let summary = state
                     .runtime
                     .send_message(&state.account_id, &group_id, payload.into_bytes())
                     .await
@@ -936,25 +936,21 @@ impl NodeServer {
                 // Resolve canonical application-event ids to the outer
                 // transport event ids recorded by the relay, matching
                 // AppRuntimeHarness::run_group_action.
-                if summary.published == 0 {
-                    summary.message_ids.clear();
-                } else {
-                    let group_hex = hex::encode(group_id.as_slice());
-                    for id in &mut summary.message_ids {
-                        *id = state
+                let group_hex = hex::encode(group_id.as_slice());
+                let message_ids = resolve_application_transport_ids(
+                    summary.published,
+                    summary.message_ids,
+                    |id| {
+                        state
                             .runtime
                             .timeline_message(&state.account_id, &group_hex, id)
-                            .map_err(app_node_error)?
-                            .and_then(|message| message.source_message_id_hex)
-                            .ok_or_else(|| {
-                                protocol_error(
-                                    "published_message_transport_identity_missing",
-                                    "a published chat message has no public transport identity",
-                                )
-                            })?;
-                    }
-                }
-                Ok(ack(action_id, summary.published, summary.message_ids))
+                            .map_err(app_node_error)
+                            .map(|message| {
+                                message.and_then(|message| message.source_message_id_hex)
+                            })
+                    },
+                )?;
+                Ok(ack(action_id, summary.published, message_ids))
             }
             NodeCommandV1::Leave { action_id } => {
                 let group_id = active_group(state)?;
@@ -1559,6 +1555,29 @@ fn active_group(state: &NodeRuntimeState) -> Result<GroupId, NodeErrorV1> {
         .ok_or_else(|| protocol_error("unknown_group", "selected scenario group is unknown"))
 }
 
+fn resolve_application_transport_ids<F>(
+    published: usize,
+    mut message_ids: Vec<String>,
+    mut lookup_transport_id: F,
+) -> Result<Vec<String>, NodeErrorV1>
+where
+    F: FnMut(&str) -> Result<Option<String>, NodeErrorV1>,
+{
+    if published == 0 {
+        message_ids.clear();
+        return Ok(message_ids);
+    }
+    for id in &mut message_ids {
+        *id = lookup_transport_id(id)?.ok_or_else(|| {
+            protocol_error(
+                "published_message_transport_identity_missing",
+                "a published chat message has no public transport identity",
+            )
+        })?;
+    }
+    Ok(message_ids)
+}
+
 fn parse_group_id(value: &str) -> Result<GroupId, NodeErrorV1> {
     let bytes = hex::decode(value)
         .map_err(|_| protocol_error("invalid_group_id", "group id must be hexadecimal"))?;
@@ -1999,5 +2018,33 @@ mod tests {
         );
 
         server.shutdown().await;
+    }
+
+    #[test]
+    fn resolve_application_transport_ids_clears_unpublished_ids_and_rejects_missing_published_id() {
+        let mut lookup_called = false;
+        let cleared = resolve_application_transport_ids(0, vec!["canonical-app-id".into()], |_| {
+            lookup_called = true;
+            Ok(Some("outer-id".into()))
+        })
+        .unwrap();
+        assert!(cleared.is_empty());
+        assert!(
+            !lookup_called,
+            "retained sends with published == 0 must clear app ids without timeline lookup"
+        );
+
+        let resolved =
+            resolve_application_transport_ids(1, vec!["canonical-app-id".into()], |id| {
+                assert_eq!(id, "canonical-app-id");
+                Ok(Some("outer-transport-id".into()))
+            })
+            .unwrap();
+        assert_eq!(resolved, vec!["outer-transport-id"]);
+
+        let missing =
+            resolve_application_transport_ids(1, vec!["canonical-app-id".into()], |_| Ok(None))
+                .unwrap_err();
+        assert_eq!(missing.code, "published_message_transport_identity_missing");
     }
 }

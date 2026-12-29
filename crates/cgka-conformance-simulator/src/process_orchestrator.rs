@@ -344,6 +344,34 @@ struct RelayActionAttribution {
     tokens: BTreeSet<String>,
 }
 
+enum RelayPublicationExpectation<'a> {
+    /// Exact outer transport event ids are known for every publication of the
+    /// action (group mutations, current-node chat sends, and zero-publish
+    /// retained sends). Concurrent background traffic — including invite
+    /// Welcomes delivered separately from the invite commit — is left
+    /// unattributed.
+    ExactIds {
+        include_welcomes: bool,
+        event_ids: &'a [String],
+    },
+    /// `CreateGroup`: exact admin-promotion commit ids plus a strict count of
+    /// anonymous GiftWrap founding Welcomes (including zero for a solo group).
+    /// Concurrent `MlsGroupMessage` traffic is ignored, while any unexpected
+    /// GiftWrap Welcome fails with `relay_action_publication_count_mismatch`.
+    CreateGroup {
+        expected_welcomes: usize,
+        commit_ids: &'a [String],
+    },
+    /// Count-based fallback when fewer event ids than publications are
+    /// reported (for example, an older `cgka-conformance-node` binary that
+    /// returns empty `message_ids` for `SendApplication`).
+    Counted {
+        include_welcomes: bool,
+        expected_publications: usize,
+        expected_event_ids: &'a [String],
+    },
+}
+
 struct NodeProcess {
     participant: String,
     root: PathBuf,
@@ -1059,9 +1087,7 @@ impl ProcessOrchestrator {
         &mut self,
         action_id: &str,
         cursors: BTreeMap<String, usize>,
-        include_welcomes: bool,
-        expected_publications: usize,
-        expected_event_ids: &[String],
+        expectation: RelayPublicationExpectation<'_>,
     ) -> Result<(), ProcessOrchestratorError> {
         let mut controls = Vec::with_capacity(cursors.len());
         for (relay, before) in &cursors {
@@ -1076,32 +1102,55 @@ impl ProcessOrchestrator {
         let Some((first, _)) = controls.first() else {
             return Ok(());
         };
-        if expected_event_ids.len() > expected_publications {
+        let (include_welcomes, expected_event_ids) = match expectation {
+            RelayPublicationExpectation::ExactIds {
+                include_welcomes,
+                event_ids,
+            } => (include_welcomes, event_ids),
+            RelayPublicationExpectation::CreateGroup { commit_ids, .. } => (true, commit_ids),
+            RelayPublicationExpectation::Counted {
+                include_welcomes,
+                expected_publications,
+                expected_event_ids,
+            } => {
+                if expected_event_ids.len() > expected_publications {
+                    return Err(ProcessOrchestratorError::new(
+                        "relay_action_publication_identity_count_mismatch",
+                        "the action's expected relay event ids do not match its publication count",
+                    ));
+                }
+                (include_welcomes, expected_event_ids)
+            }
+        };
+        let expected_tokens = expected_event_ids
+            .iter()
+            .map(|event_id| first.publication_token(event_id))
+            .collect::<BTreeSet<_>>();
+        if matches!(
+            expectation,
+            RelayPublicationExpectation::ExactIds { .. }
+                | RelayPublicationExpectation::CreateGroup { .. }
+        ) && expected_tokens.len() != expected_event_ids.len()
+        {
             return Err(ProcessOrchestratorError::new(
                 "relay_action_publication_identity_count_mismatch",
                 "the action's expected relay event ids do not match its publication count",
             ));
         }
-        let expected_tokens = expected_event_ids
-            .iter()
-            .map(|event_id| first.publication_token(event_id))
-            .collect::<BTreeSet<_>>();
         // A node acknowledges its command after the durable app-runtime
         // mutation, while the Nostr transport may still be admitting the
         // resulting events. The transport also stops at its acknowledgement
         // quorum and abandons the slower relays, so one relay may never retain
         // a publication another relay already holds. Wait until the union of
-        // the action's relays holds the known publication count, so a delayed
-        // Welcome cannot be omitted from this action or counted by the next.
+        // the action's relays holds its expected publications (for CreateGroup,
+        // every founding Welcome and admin commit; for exact-identity actions
+        // such as invites and chat sends, strictly the acknowledged event ids).
         let deadline = tokio::time::Instant::now() + RELAY_ACTION_PUBLICATION_TIMEOUT;
-        let exact_identities = expected_tokens.len() == expected_publications;
-        let expect_anonymous_welcomes = include_welcomes && !exact_identities;
-        let expected_welcomes = expected_publications.saturating_sub(expected_tokens.len());
         let action_tokens = loop {
             let mut admitted = BTreeSet::new();
             let mut admitted_welcomes = BTreeSet::new();
             for (control, before) in &controls {
-                if expect_anonymous_welcomes {
+                if matches!(expectation, RelayPublicationExpectation::CreateGroup { .. }) {
                     // Snapshot `include_welcomes = true` before `false`: the
                     // publication log is append-only, so any MlsGroupMessage
                     // present in the first read is still present in the second,
@@ -1140,45 +1189,58 @@ impl ProcessOrchestrator {
                     );
                 }
             }
-            if exact_identities {
-                // We already hold every expected outer transport event id for
-                // this action, so attribute strictly those publications once
-                // the relay union admits them and leave unrelated concurrent
-                // background traffic (such as kind-447 push announces or
-                // device-group upkeep) unattributed on both single-device and
-                // multi-device topologies.
-                if expected_tokens.is_subset(&admitted) {
-                    break expected_tokens.clone();
+            match expectation {
+                RelayPublicationExpectation::ExactIds { .. } => {
+                    // We already hold every acknowledged outer transport event
+                    // id for this action, so attribute strictly those
+                    // publications once the relay union admits them and leave
+                    // concurrent background traffic (such as kind-447 push
+                    // announces, device-group upkeep, or separately delivered
+                    // invite Welcomes) unattributed on both single-device and
+                    // multi-device topologies.
+                    if expected_tokens.is_subset(&admitted) {
+                        break expected_tokens.clone();
+                    }
                 }
-            } else if expect_anonymous_welcomes {
-                // Match anonymous founding Welcomes strictly as GiftWrap events
-                // alongside the exact expected commit ids on both single-device
-                // and multi-device topologies, so background MlsGroupMessage
-                // traffic (such as kind-447 push announces or device-group
-                // upkeep) neither trips a count mismatch nor gets attributed
-                // to the create action.
-                if admitted_welcomes.len() > expected_welcomes {
-                    return Err(ProcessOrchestratorError::new(
-                        "relay_action_publication_count_mismatch",
-                        "the process action published more retained relay events than expected",
-                    ));
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes, ..
+                } => {
+                    // Match anonymous founding Welcomes strictly as GiftWrap
+                    // events alongside the exact expected admin commit ids on
+                    // both single-device and multi-device topologies (including
+                    // when `expected_welcomes == 0`), so background
+                    // MlsGroupMessage traffic neither trips a count mismatch
+                    // nor gets attributed to the create action while any
+                    // unexpected GiftWrap Welcome is still rejected.
+                    if admitted_welcomes.len() > expected_welcomes {
+                        return Err(ProcessOrchestratorError::new(
+                            "relay_action_publication_count_mismatch",
+                            "the process action published more retained relay events than expected",
+                        ));
+                    }
+                    if admitted_welcomes.len() == expected_welcomes
+                        && expected_tokens.is_subset(&admitted)
+                    {
+                        let mut attributed = expected_tokens.clone();
+                        attributed.extend(admitted_welcomes);
+                        break attributed;
+                    }
                 }
-                if admitted_welcomes.len() == expected_welcomes
-                    && expected_tokens.is_subset(&admitted)
-                {
-                    let mut attributed = expected_tokens.clone();
-                    attributed.extend(admitted_welcomes);
-                    break attributed;
-                }
-            } else {
-                if admitted.len() > expected_publications {
-                    return Err(ProcessOrchestratorError::new(
-                        "relay_action_publication_count_mismatch",
-                        "the process action published more retained relay events than expected",
-                    ));
-                }
-                if admitted.len() == expected_publications && expected_tokens.is_subset(&admitted) {
-                    break admitted;
+                RelayPublicationExpectation::Counted {
+                    expected_publications,
+                    ..
+                } => {
+                    if admitted.len() > expected_publications {
+                        return Err(ProcessOrchestratorError::new(
+                            "relay_action_publication_count_mismatch",
+                            "the process action published more retained relay events than expected",
+                        ));
+                    }
+                    if admitted.len() == expected_publications
+                        && expected_tokens.is_subset(&admitted)
+                    {
+                        break admitted;
+                    }
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1308,28 +1370,27 @@ impl ProcessOrchestrator {
                             },
                         )
                         .await?;
-                    let (group_id, admin_publications, message_ids, founding_welcomes) =
-                        match response {
-                            NodeResponseBodyV1::Ack {
-                                published,
-                                message_ids,
-                                group_id_hex: Some(group_id),
-                                welcome_count,
-                                ..
-                            } if published == message_ids.len() => (
-                                group_id,
-                                published,
-                                message_ids,
-                                welcome_count.unwrap_or(invited_member_count),
-                            ),
-                            body => return Err((Some(creator.clone()), unexpected_response(body))),
-                        };
+                    let (group_id, message_ids, founding_welcomes) = match response {
+                        NodeResponseBodyV1::Ack {
+                            published,
+                            message_ids,
+                            group_id_hex: Some(group_id),
+                            welcome_count,
+                            ..
+                        } if published == message_ids.len() => (
+                            group_id,
+                            message_ids,
+                            welcome_count.unwrap_or(invited_member_count),
+                        ),
+                        body => return Err((Some(creator.clone()), unexpected_response(body))),
+                    };
                     self.record_relay_action_events(
                         action_id,
                         relay_cursors,
-                        true,
-                        founding_welcomes + admin_publications,
-                        &message_ids,
+                        RelayPublicationExpectation::CreateGroup {
+                            expected_welcomes: founding_welcomes,
+                            commit_ids: &message_ids,
+                        },
                     )
                     .await
                     .map_err(orchestrator_failure)?;
@@ -1467,15 +1528,21 @@ impl ProcessOrchestrator {
                             },
                         )
                         .await?;
-                    self.record_relay_action_events(
-                        action_id,
-                        relay_cursors,
-                        false,
-                        published,
-                        &message_ids,
-                    )
-                    .await
-                    .map_err(orchestrator_failure)
+                    let expectation = if message_ids.len() == published {
+                        RelayPublicationExpectation::ExactIds {
+                            include_welcomes: false,
+                            event_ids: &message_ids,
+                        }
+                    } else {
+                        RelayPublicationExpectation::Counted {
+                            include_welcomes: false,
+                            expected_publications: published,
+                            expected_event_ids: &message_ids,
+                        }
+                    };
+                    self.record_relay_action_events(action_id, relay_cursors, expectation)
+                        .await
+                        .map_err(orchestrator_failure)
                 }
                 .await;
                 result.and(self.set_all_maintenance_paused(action_id, false).await)?;
@@ -2042,9 +2109,10 @@ impl ProcessOrchestrator {
         self.record_relay_action_events(
             action_id,
             cursors,
-            include_welcomes,
-            message_ids.len(),
-            &message_ids,
+            RelayPublicationExpectation::ExactIds {
+                include_welcomes,
+                event_ids: &message_ids,
+            },
         )
         .await
         .map_err(orchestrator_failure)?;
@@ -3120,7 +3188,14 @@ mod tests {
         // abandoned its relay:b send, so relay:b never retained it.
         relay_a.admit("welcome", true);
         orchestrator
-            .record_relay_action_events("create", cursors(0, 0), true, 1, &[])
+            .record_relay_action_events(
+                "create",
+                cursors(0, 0),
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes: 1,
+                    commit_ids: &[],
+                },
+            )
             .await
             .unwrap();
         assert_eq!(relay_a.recorded("create"), ["welcome"]);
@@ -3131,7 +3206,14 @@ mod tests {
         relay_b.admit("welcome", true);
         relay_b.admit("commit", false);
         orchestrator
-            .record_relay_action_events("invite", cursors(1, 0), true, 1, &["commit".into()])
+            .record_relay_action_events(
+                "invite",
+                cursors(1, 0),
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: true,
+                    event_ids: &["commit".into()],
+                },
+            )
             .await
             .unwrap();
         assert!(relay_a.recorded("invite").is_empty());
@@ -3166,7 +3248,15 @@ mod tests {
         let cursors = || BTreeMap::from([("relay:a".to_owned(), 0), ("relay:b".to_owned(), 0)]);
 
         let missing = orchestrator
-            .record_relay_action_events("missing", cursors(), false, 1, &[])
+            .record_relay_action_events(
+                "missing",
+                cursors(),
+                RelayPublicationExpectation::Counted {
+                    include_welcomes: false,
+                    expected_publications: 1,
+                    expected_event_ids: &[],
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(missing.code, "relay_action_publication_timeout");
@@ -3175,7 +3265,14 @@ mod tests {
         // still missing must neither satisfy nor be attributed to the action.
         relay_a.admit("foreign", false);
         let foreign = orchestrator
-            .record_relay_action_events("foreign", cursors(), false, 1, &["expected".into()])
+            .record_relay_action_events(
+                "foreign",
+                cursors(),
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: false,
+                    event_ids: &["expected".into()],
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(foreign.code, "relay_action_publication_timeout");
@@ -3183,7 +3280,15 @@ mod tests {
 
         relay_b.admit("second", false);
         let extra = orchestrator
-            .record_relay_action_events("extra", cursors(), false, 1, &[])
+            .record_relay_action_events(
+                "extra",
+                cursors(),
+                RelayPublicationExpectation::Counted {
+                    include_welcomes: false,
+                    expected_publications: 1,
+                    expected_event_ids: &[],
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(extra.code, "relay_action_publication_count_mismatch");
@@ -3221,9 +3326,10 @@ mod tests {
             .record_relay_action_events(
                 "missing_commit",
                 cursors(0, 0),
-                false,
-                1,
-                &["expected_commit".into()],
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: false,
+                    event_ids: &["expected_commit".into()],
+                },
             )
             .await
             .unwrap_err();
@@ -3248,9 +3354,10 @@ mod tests {
             .record_relay_action_events(
                 "rename",
                 cursors(0, 0),
-                false,
-                1,
-                &["expected_commit".into()],
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: false,
+                    event_ids: &["expected_commit".into()],
+                },
             )
             .await
             .unwrap();
@@ -3266,19 +3373,49 @@ mod tests {
             .record_relay_action_events(
                 "send_app",
                 cursors(1, 1),
-                false,
-                1,
-                &["chat_outer_id".into()],
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: false,
+                    event_ids: &["chat_outer_id".into()],
+                },
             )
             .await
             .unwrap();
         assert_eq!(relay_a.recorded("send_app"), ["chat_outer_id"]);
 
+        // Exact-identity invite attributes only its acknowledged commit and
+        // leaves separately delivered invite Welcomes unattributed.
+        relay_a.admit("invite_commit", false);
+        relay_a.admit("invite_welcome", true);
+        orchestrator
+            .record_relay_action_events(
+                "invite",
+                cursors(3, 1),
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: true,
+                    event_ids: &["invite_commit".into()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(relay_a.recorded("invite"), ["invite_commit"]);
+        assert!(
+            !orchestrator
+                .attributed_relay_publications
+                .contains("invite_welcome")
+        );
+
         // Zero-publication actions (e.g. a queued/retained send) do not fail
         // on concurrent background traffic and record no publications.
         relay_b.admit("background_other_peer", false);
         orchestrator
-            .record_relay_action_events("queued_send", cursors(3, 1), false, 0, &[])
+            .record_relay_action_events(
+                "queued_send",
+                cursors(5, 1),
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: false,
+                    event_ids: &[],
+                },
+            )
             .await
             .unwrap();
         assert!(relay_a.recorded("queued_send").is_empty());
@@ -3325,7 +3462,14 @@ mod tests {
             BTreeMap::from([("relay:a".to_owned(), a), ("relay:b".to_owned(), b)])
         };
         orchestrator
-            .record_relay_action_events("create", cursors(0, 0), true, 3, &["admin_commit".into()])
+            .record_relay_action_events(
+                "create",
+                cursors(0, 0),
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes: 2,
+                    commit_ids: &["admin_commit".into()],
+                },
+            )
             .await
             .unwrap();
         delayed_admit.await.unwrap();
@@ -3341,7 +3485,14 @@ mod tests {
         relay_a.admit("dg_upkeep", false);
         relay_a.admit("chat_commit", false);
         orchestrator
-            .record_relay_action_events("send", cursors(3, 1), false, 1, &["chat_commit".into()])
+            .record_relay_action_events(
+                "send",
+                cursors(3, 1),
+                RelayPublicationExpectation::ExactIds {
+                    include_welcomes: false,
+                    event_ids: &["chat_commit".into()],
+                },
+            )
             .await
             .unwrap();
         assert_eq!(relay_a.recorded("send"), ["chat_commit"]);
@@ -3351,7 +3502,14 @@ mod tests {
         relay_a.admit("extra_w1", true);
         relay_b.admit("extra_w2", true);
         let overflow = orchestrator
-            .record_relay_action_events("overflow", cursors(5, 1), true, 1, &[])
+            .record_relay_action_events(
+                "overflow",
+                cursors(5, 1),
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes: 1,
+                    commit_ids: &[],
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(overflow.code, "relay_action_publication_count_mismatch");
@@ -3391,19 +3549,65 @@ mod tests {
             BTreeMap::from([("relay:a".to_owned(), a), ("relay:b".to_owned(), b)])
         };
         orchestrator
-            .record_relay_action_events("create", cursors(0, 0), true, 3, &["admin_commit".into()])
+            .record_relay_action_events(
+                "create",
+                cursors(0, 0),
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes: 2,
+                    commit_ids: &["admin_commit".into()],
+                },
+            )
             .await
             .unwrap();
 
         assert_eq!(relay_a.recorded("create"), ["welcome_bob", "admin_commit"]);
         assert_eq!(relay_b.recorded("create"), ["welcome_carol"]);
 
-        // An extra GiftWrap Welcome beyond the expected founding Welcome count
-        // is still rejected on single-device topologies.
+        // Creating a solo group (zero expected founding Welcomes) still ignores
+        // concurrent background MlsGroupMessage traffic...
+        relay_a.admit("background_push_announce_solo", false);
+        orchestrator
+            .record_relay_action_events(
+                "create_solo",
+                cursors(3, 1),
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes: 0,
+                    commit_ids: &[],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(relay_a.recorded("create_solo").is_empty());
+        assert!(relay_b.recorded("create_solo").is_empty());
+
+        // ...but rejects an unexpected GiftWrap Welcome even when expected_welcomes == 0.
+        relay_a.admit("unexpected_solo_welcome", true);
+        let stray = orchestrator
+            .record_relay_action_events(
+                "create_solo_stray",
+                cursors(4, 1),
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes: 0,
+                    commit_ids: &[],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stray.code, "relay_action_publication_count_mismatch");
+
+        // An extra GiftWrap Welcome beyond a non-zero expected founding
+        // Welcome count is also rejected on single-device topologies.
         relay_a.admit("extra_w1", true);
         relay_b.admit("extra_w2", true);
         let overflow = orchestrator
-            .record_relay_action_events("overflow", cursors(3, 1), true, 1, &[])
+            .record_relay_action_events(
+                "overflow",
+                cursors(5, 1),
+                RelayPublicationExpectation::CreateGroup {
+                    expected_welcomes: 1,
+                    commit_ids: &[],
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(overflow.code, "relay_action_publication_count_mismatch");
