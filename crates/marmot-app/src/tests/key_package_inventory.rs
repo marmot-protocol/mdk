@@ -1389,6 +1389,23 @@ async fn slot_withdrawal_reaches_every_usable_relay_on_its_own() {
             .iter()
             .all(|(_, tags)| *tags == slot_deletion_tags(&account, SLOT))
     );
+    // The account's signer, which may be remote, is asked once.
+    let sent = relay.attempted_events();
+    assert!(sent[0].sig.is_some());
+    assert!(sent.iter().all(|event| *event == sent[0]));
+
+    // Without the account's signature, no relay is asked.
+    let unsigned = crate::AppKeyPackagePublisher {
+        signer: crate::AccountSigner::Local(nostr::prelude::Keys::generate()),
+        ..publisher
+    };
+    let receipt = unsigned
+        .withdraw_key_package_slot(&withdrawal)
+        .await
+        .unwrap();
+    assert!(receipt.accepted.is_empty());
+    assert_eq!(receipt.failed.len(), 4);
+    assert_eq!(relay.attempted_events().len(), sent.len());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
