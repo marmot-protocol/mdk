@@ -620,7 +620,7 @@ CREATE TABLE avatar_acquisition (
             failures INTEGER NOT NULL DEFAULT 0 CHECK(typeof(failures) = 'integer' AND failures BETWEEN 0 AND 16),
             priority INTEGER NOT NULL DEFAULT 0 CHECK(priority IN (0, 1)),
             attempt BLOB CHECK(attempt IS NULL OR (typeof(attempt) = 'blob' AND length(attempt) = 16))
-        , policy_held INTEGER NOT NULL DEFAULT 0 CHECK (policy_held IN (0, 1)));
+        , policy_held INTEGER NOT NULL DEFAULT 0 CHECK (policy_held IN (0, 1)), explicit_request INTEGER NOT NULL DEFAULT 0 CHECK (explicit_request IN (0, 1)), user_approved INTEGER NOT NULL DEFAULT 0 CHECK (user_approved IN (0, 1)));
 CREATE TABLE avatar_acquisition_bootstrap (
             group_id_hex TEXT PRIMARY KEY NOT NULL REFERENCES chat_list_rows(group_id_hex) ON DELETE CASCADE
         );
@@ -1985,6 +1985,10 @@ CREATE TABLE cgka_group_local_mutations (
             group_id BLOB PRIMARY KEY NOT NULL REFERENCES cgka_groups(id) ON DELETE CASCADE,
             authored_group_mutation INTEGER NOT NULL CHECK(authored_group_mutation IN (0, 1))
         ) WITHOUT ROWID;
+CREATE TABLE approved_avatar_owners (
+             public_key TEXT PRIMARY KEY NOT NULL CHECK (length(public_key) = 64),
+             created_at INTEGER NOT NULL
+         );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message
@@ -2320,6 +2324,10 @@ CREATE INDEX idx_outbound_fanout_pending_welcomes_welcome
 CREATE INDEX group_push_gossip_state_announce_retry
             ON group_push_gossip_state(announce_retry_after_ms, group_id_hex)
             WHERE announce_retry_after_ms IS NOT NULL;
+CREATE INDEX cgka_committed_roster_members_member_idx
+             ON cgka_committed_roster_members(member_id, group_id);
+CREATE INDEX chat_presentation_members_member_idx
+             ON chat_presentation_members(member_id_hex, group_id_hex);
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
@@ -3518,3 +3526,8 @@ CREATE TRIGGER chat_list_keys_app_group_reinit_continuity_DELETE
         OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0 THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
         list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.predecessor_group_id_hex;
         END;
+CREATE TRIGGER avatar_approved_owner_blocked
+             AFTER INSERT ON user_blocks
+         BEGIN
+             DELETE FROM approved_avatar_owners WHERE public_key = NEW.public_key;
+         END;

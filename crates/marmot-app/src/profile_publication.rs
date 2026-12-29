@@ -302,19 +302,24 @@ impl MarmotApp {
                     .collect(),
                 created_at: event.created_at,
             };
-            if let Err(error) = blocking_app_task(move || {
+            match blocking_app_task(move || {
                 Ok(app
                     .directory()
                     .remember_directory_follow_edges_for_search(&account_id, &follow_list)?)
             })
             .await
             {
-                tracing::warn!(
-                    target: "marmot_app::profile_publication",
-                    method = "publish_account_follow_list_event",
-                    error_kind = error.privacy_safe_kind(),
-                    "follow list published but local cache update failed"
-                );
+                Ok(()) => {
+                    self.inner.presentation_signals.wake_account(&account.label);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "marmot_app::profile_publication",
+                        method = "publish_account_follow_list_event",
+                        error_kind = error.privacy_safe_kind(),
+                        "follow list published but local cache update failed"
+                    );
+                }
             }
         }
         Ok(())

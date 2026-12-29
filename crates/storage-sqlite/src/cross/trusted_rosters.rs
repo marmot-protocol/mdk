@@ -1,16 +1,72 @@
-//! The committed rosters the app trusts (mdk#3273 PR 6): an app read of the
-//! engine's roster tables, bound to the `(group, revision)` pairs one version
-//! of the app's published read state names. A roster matches only where its
-//! stored revision is the named one, so a group that version leaves out, or
-//! recorded at another revision, never matches: a reader between the
-//! engine's roster write and the next publish sees a revision mismatch, never
-//! a roster the read state has not validated. One statement reads every
-//! roster, so its rows come from one snapshot and no roster is torn.
+//! App reads of the engine's committed rosters (`cgka_committed_rosters` /
+//! `cgka_committed_roster_members`).
+//!
+//! - [`SqliteAppStorage::trusted_roster_members`] (mdk#3273 PR 6) binds every
+//!   read strictly to the `(group, revision)` pairs one version of the app's
+//!   published read state names, so a reader never sees a torn or unvalidated
+//!   roster.
+//! - [`is_member_of_accepted_chat_conn`] is intentionally exempt from the
+//!   read-state revision check: it is an advisory local remote-avatar
+//!   auto-load policy check asking only whether a peer appears in any accepted
+//!   chat's committed roster (with 2-party `chat_presentation_members` fallback
+//!   before first hydrate).
 
+use crate::base::connection::CachedSql;
 use crate::{SqliteAppStorage, SqliteResultExt, u64_to_i64};
 use cgka_traits::storage::{CommittedMembers, RosterRevision, StorageResult};
 use cgka_traits::types::{GroupId, MemberId};
 use rusqlite::params;
+
+/// Whether `member_id_hex` (64-char hex pubkey) belongs to any accepted chat's
+/// full committed roster (`cgka_committed_roster_members`, covering both 1:1
+/// DMs and 3+ member groups), falling back to `chat_presentation_members` for
+/// accepted 2-party chats whose committed roster has not yet been hydrated.
+pub(crate) fn is_member_of_accepted_chat_conn(
+    conn: &rusqlite::Connection,
+    member_id_hex: &str,
+) -> StorageResult<bool> {
+    let Ok(canonical) = crate::canonical_fetch_sender_pubkey(member_id_hex) else {
+        return Ok(false);
+    };
+    let Ok(member_bytes) = hex::decode(&canonical) else {
+        return Ok(false);
+    };
+    let in_committed_roster: bool = conn
+        .query_row_cached(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM cgka_committed_roster_members AS m
+                 JOIN chat_list_rows AS r
+                   ON r.group_id_hex = lower(hex(m.group_id))
+                 LEFT JOIN account_groups AS g
+                   ON g.group_id_hex = r.group_id_hex
+                 WHERE m.member_id = ?1
+                   AND COALESCE(g.pending_confirmation, r.pending_confirmation) = 0
+                   AND COALESCE(g.self_membership, r.self_membership)
+                       NOT IN ('left', 'removed', 'device_removed')
+             )",
+            [&member_bytes],
+            |r| r.get(0),
+        )
+        .storage()?;
+    if in_committed_roster {
+        return Ok(true);
+    }
+    conn.query_row_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM chat_presentation_members m
+             JOIN chat_list_rows r ON r.group_id_hex = m.group_id_hex
+             LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
+             WHERE m.member_id_hex = ?1
+               AND COALESCE(g.pending_confirmation, r.pending_confirmation) = 0
+               AND COALESCE(g.self_membership, r.self_membership)
+                   NOT IN ('left', 'removed', 'device_removed')
+         )",
+        [&canonical],
+        |r| r.get(0),
+    )
+    .storage()
+}
 
 /// Each trusted pair's roster and members. A roster with no members still
 /// matches, with a NULL member: it is known.

@@ -2305,6 +2305,12 @@ Register up to 16 visible avatar targets without awaiting HTTP. Free the returne
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrequest_avatar_assets)
 
+### `marmot_request_explicit_avatar_assets`
+
+Explicit user tap to load up to 16 opaque avatar targets, bypassing automatic fetch policy holds and persisting owner approval in MDK's local account store without awaiting HTTP. Free the returned list with `marmot_avatar_asset_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrequest_explicit_avatar_assets)
+
 ### `marmot_read_avatar_assets`
 
 Read up to 16 local avatar references with a 1-byte..16-MiB aggregate byte budget. Budget-deferred entries are explicit. Free with `marmot_avatar_bytes_list_free`.

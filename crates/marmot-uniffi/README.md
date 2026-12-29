@@ -1521,17 +1521,25 @@ group images remain eligible for acquisition.
 
 Chat rows and conversation header/identity records include `avatarAsset` metadata. For visible content, batch its
 opaque `target` values into `requestAvatarAssets`, then pass returned `reference` values to `readAvatarAssets`.
-Explicit `requestAvatarAssets` calls can still queue public avatars with the option set. The worker fetches them
-only when public acquisition is enabled. Both methods accept at most 16 items. Byte reads additionally require a
-1-byte to 16-MiB aggregate budget. A `deferred` result means that the complete image did not fit the remaining
-budget. Ready or stale images can render offline. Decode and render on the
-host, caching decoded images by reference plus content revision. Screen subscriptions update metadata when acquisition
-completes. `clearAvatarCache` clears durable bytes and demand. Later visible requests can acquire eligible avatars again.
+Under the default automatic fetch policy (`AllMembers` + `TrustedServersOnly`), `RemoteImage` profile avatars
+auto-load from arbitrary HTTPS hosts (subject to dial safety) for accepted groups and DMs, members of any accepted
+chat, locally cached Nostr follows (`kind:3`), own account, `trusted_fetch_senders`, and previously approved avatar
+owners. Pending or ended chats from unfollowed strangers outside accepted chats remain restricted to deployment-trusted
+origins (`HeldForPolicy` otherwise). When a user explicitly taps a held avatar, call `requestExplicitAvatarAssets`
+instead of `requestAvatarAssets`: it bypasses automatic fetch policy holds for that fetch, queues durable acquisition
+into MDK's avatar cache, and persists per-account approval so future views and profile updates for that person load
+automatically under `AllMembers` without tapping again. `requestAvatarAssets`, `requestExplicitAvatarAssets`, and
+`readAvatarAssets` each accept at most 16 items. Byte reads additionally require a 1-byte to 16-MiB aggregate budget.
+A `deferred` result means that the complete image did not fit the remaining budget. Ready or stale images can render
+offline. Decode and render on the host, caching decoded images by reference plus content revision. Screen subscriptions
+update metadata when acquisition completes. `clearAvatarCache` clears durable bytes and demand. Later visible requests
+can acquire eligible avatars again.
 
 MDK does not fetch a held chat's avatars on its own: a pending invitation, or a chat the account declined, left or was
-removed from. Their `avatarAsset` stays without bytes until the host passes that target to `requestAvatarAssets`, which
-fetches it as usual. Accepting the invitation (or rejoining) restores automatic fetching. A host that loads such
-pictures only on the user's click should hold their targets back from `requestAvatarAssets` until then.
+removed from. Their `avatarAsset` stays without bytes until the host passes that target to `requestAvatarAssets`
+(which auto-loads if the owner is followed, already in an accepted chat, previously approved, or hosted on a
+deployment-trusted origin, and otherwise reports `HeldForPolicy`) or to `requestExplicitAvatarAssets` on the user's
+tap. Accepting the invitation (or rejoining) restores automatic fetching.
 
 A blocked account's pictures are never fetched while the block stands: a blocked member's own avatar, a direct chat's
 whose peer is blocked, and `downloadProfileImage` for a URL from a blocked account's kind:0. The block list is read

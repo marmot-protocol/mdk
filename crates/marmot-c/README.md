@@ -625,11 +625,12 @@ ownership and draft migration.
 
 Avatar screen metadata is mirrored as `MarmotAvatarAsset`; resolved chat/conversation records carry an optional
 avatar metadata pointer. Use `marmot_request_avatar_assets` for up to 16 visible
-opaque targets, `marmot_read_avatar_assets` for bounded local bytes (at most 16 references / 16 MiB), and
+opaque targets, `marmot_request_explicit_avatar_assets` for explicit user taps that bypass automatic fetch policy holds
+and persist owner approval, `marmot_read_avatar_assets` for bounded local bytes (at most 16 references / 16 MiB), and
 `marmot_clear_avatar_cache` for explicit local removal. Free returned lists with their matching
 `marmot_avatar_asset_list_free` / `marmot_avatar_bytes_list_free` functions. A held chat's avatars (a pending
-invitation, an ended membership, a blocked direct-chat peer) are fetched only once requested this way or once the hold
-ends.
+invitation, an ended membership) wait for an explicit tap unless the owner is followed, already in an accepted chat,
+previously approved, or hosted on a deployment-trusted origin; a blocked account's avatars never load while blocked.
 ## Advanced timeline search
 
 `marmot_timeline_messages` takes a borrowed `MarmotTimelineMessageQuery`. See the

@@ -24,6 +24,38 @@ fn validate_count(count: usize) -> Result<(), AppError> {
     }
     Ok(())
 }
+fn resolve_selected_target(
+    app: &crate::MarmotApp,
+    storage: &storage_sqlite::SqliteAppStorage,
+    account_id_hex: &str,
+    target: &AvatarAssetTarget,
+) -> Result<
+    Option<(
+        String,
+        storage_sqlite::SelectedAvatar,
+        Option<storage_sqlite::ChatPresentationVersion>,
+    )>,
+    AppError,
+> {
+    let Some(group) = storage.resolve_avatar_target(target)? else {
+        return Ok(None);
+    };
+    let (selected, version) = if let Some(member) = target.member() {
+        let Some(input) = storage.chat_presentation_input(&group)? else {
+            return Ok(None);
+        };
+        let (selected, version) =
+            super::avatar::selected_identity(app, &input, account_id_hex, member)?;
+        (selected, Some(version))
+    } else {
+        let ChatPresentationRead::Ready(value) = storage.chat_presentation(&group)? else {
+            return Ok(None);
+        };
+        (value.presentation.avatar, None)
+    };
+    Ok(Some((group, selected, version)))
+}
+
 impl MarmotAppRuntime {
     async fn avatar_task<T: Send + 'static>(
         &self,
@@ -66,7 +98,7 @@ impl MarmotAppRuntime {
             let avatar_filter = permissions.avatar_work_filter(
                 &store_identity,
                 &account.account_id_hex,
-                &app.inner.config,
+                &app,
                 fetch_policy,
             );
             let mut changed = false;
@@ -74,27 +106,10 @@ impl MarmotAppRuntime {
             let result = targets
                 .into_iter()
                 .map(|target| {
-                    let Some(group) = storage.resolve_avatar_target(&target)? else {
+                    let Some((group, selected, version)) =
+                        resolve_selected_target(&app, &storage, &account.account_id_hex, &target)?
+                    else {
                         return Ok(AvatarAssetPresentation::invalidated(target));
-                    };
-                    let (selected, version) = if let Some(member) = target.member() {
-                        let Some(input) = storage.chat_presentation_input(&group)? else {
-                            return Ok(AvatarAssetPresentation::invalidated(target));
-                        };
-                        let (selected, version) = super::avatar::selected_identity(
-                            &app,
-                            &input,
-                            &account.account_id_hex,
-                            member,
-                        )?;
-                        (selected, Some(version))
-                    } else {
-                        let ChatPresentationRead::Ready(value) =
-                            storage.chat_presentation(&group)?
-                        else {
-                            return Ok(AvatarAssetPresentation::invalidated(target));
-                        };
-                        (value.presentation.avatar, None)
                     };
                     let now = crate::unix_now_seconds();
                     let before = storage.avatar_target_presentation(
@@ -106,20 +121,41 @@ impl MarmotAppRuntime {
                     let mut after =
                         storage.request_avatar_target(&target, &selected, version.as_ref(), now)?;
                     if let storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. } = selected
-                        && after.acquisition
-                            != Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
-                        && !storage.avatar_remote_image_allowed(
+                        && !matches!(
+                            after.acquisition,
+                            Some(
+                                storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount
+                                    | storage_sqlite::AvatarAcquisitionState::Fetching
+                            )
+                        )
+                    {
+                        let allowed = storage.avatar_remote_image_allowed_for_target(
                             &group,
                             target.member(),
+                            after.reference.as_ref(),
                             url,
                             &avatar_filter,
-                        )?
-                    {
-                        if let Some(reference) = after.reference.as_ref() {
-                            storage.set_avatar_policy_held(reference, true, now)?;
+                        )?;
+                        if !allowed {
+                            if let Some(reference) = after.reference.as_ref() {
+                                storage.set_avatar_policy_held(reference, true, now)?;
+                            }
+                            after.acquisition =
+                                Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy);
+                        } else if after.acquisition
+                            == Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+                            && let Some(reference) = after.reference.as_ref()
+                            && storage.set_avatar_policy_held(reference, false, now)?
+                        {
+                            after = storage
+                                .avatar_target_presentation(
+                                    &group,
+                                    target.member(),
+                                    &selected,
+                                    now,
+                                )?
+                                .unwrap_or(after);
                         }
-                        after.acquisition =
-                            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy);
                     }
                     if after.status.availability != storage_sqlite::AvatarAvailability::Invalidated
                     {
@@ -137,6 +173,99 @@ impl MarmotAppRuntime {
                 let _ = app.inner.presentation_signals.avatars.send(account.label);
             }
             result
+        })
+        .await
+    }
+
+    /// Explicit user tap to load one or more avatar targets: bypasses automatic
+    /// fetch policy holds (such as `HeldForPolicy` on a pending invitation from
+    /// a stranger, `TrustedOnly`, or a restricted/metered network rule), queues
+    /// immediate durable acquisition into MDK's avatar cache, and remembers the
+    /// avatar owner's approval so future views and profile updates for that
+    /// person load without tapping again. Never overrides `HeldForBlockedAccount`
+    /// or process-wide `disable_public_avatar_acquisition`.
+    pub async fn request_explicit_avatar_assets(
+        &self,
+        account_ref: &str,
+        targets: Vec<AvatarAssetTarget>,
+    ) -> Result<Vec<AvatarAssetPresentation>, AppError> {
+        validate_count(targets.len())?;
+        let permissions = self.shared.attachment_permissions.clone();
+        self.avatar_task(account_ref, move |app, account| {
+            let storage = app.account_storage(&account.label)?.app_storage();
+            let store_identity = storage.attachment_store_identity()?;
+            let fetch_policy = storage.automatic_fetch_policy()?;
+            let avatar_filter = permissions.avatar_work_filter(
+                &store_identity,
+                &account.account_id_hex,
+                &app,
+                fetch_policy,
+            );
+            let now = crate::unix_now_seconds();
+            let mut changed = false;
+            let mut requested = false;
+            let mut resolved = Vec::with_capacity(targets.len());
+            for target in targets {
+                let Some((group, selected, version)) =
+                    resolve_selected_target(&app, &storage, &account.account_id_hex, &target)?
+                else {
+                    resolved.push((AvatarAssetPresentation::invalidated(target), None));
+                    continue;
+                };
+                let before =
+                    storage.avatar_target_presentation(&group, target.member(), &selected, now)?;
+                let mut after = storage.request_explicit_avatar_target(
+                    &target,
+                    &selected,
+                    version.as_ref(),
+                    now,
+                )?;
+                if matches!(selected, storage_sqlite::SelectedAvatar::RemoteImage { .. })
+                    && !app.inner.config.acquire_public_avatars
+                    && after.acquisition
+                        != Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
+                {
+                    if let Some(reference) = after.reference.as_ref() {
+                        storage.set_avatar_policy_held(reference, true, now)?;
+                    }
+                    after.acquisition = Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy);
+                }
+                if after.status.availability != storage_sqlite::AvatarAvailability::Invalidated {
+                    requested = true;
+                    changed |= before.as_ref() != Some(&after);
+                    resolved.push((after, Some((group, target, selected))));
+                } else {
+                    resolved.push((after, None));
+                }
+            }
+            if requested {
+                let synced = storage.sync_avatar_policy_holds(now, &avatar_filter)?;
+                changed |= synced;
+                if synced {
+                    for (presentation, meta) in &mut resolved {
+                        if presentation.acquisition
+                            == Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+                            && let Some((group, target, selected)) = meta.as_ref()
+                            && let Some(refreshed) = storage.avatar_target_presentation(
+                                group,
+                                target.member(),
+                                selected,
+                                now,
+                            )?
+                        {
+                            *presentation = refreshed;
+                        }
+                    }
+                }
+                app.inner.presentation_signals.wake_account(&account.label);
+            }
+            if changed {
+                let _ = app.inner.presentation_signals.avatars.send(account.label);
+            }
+            Ok(resolved
+                .into_iter()
+                .map(|(presentation, _)| presentation)
+                .collect())
         })
         .await
     }

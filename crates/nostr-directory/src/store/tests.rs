@@ -2500,3 +2500,73 @@ async fn profiles_for_account_ids_with_handles_matches_unbatched_and_bounds_sql_
     shared.close().unwrap();
     plane.shutdown().await;
 }
+
+/// Regression (`claude` Round 2): `cached_follows_for_account_id` must
+/// reconcile an existing `directory_users` entry against a newer follow list in
+/// `directory_search_graph_follows` (as well as reading search-graph-only
+/// follows when no `directory_users` entry exists yet).
+#[tokio::test]
+async fn cached_follows_for_account_id_reconciles_newer_search_graph_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = storage_sqlite::SqlCipherKey::raw([0x36; 32]);
+    let cache = DirectoryCache::open(dir.path().join("cache.sqlite3"), &key).unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let alice = Keys::generate().public_key().to_hex();
+    let old_follow = Keys::generate().public_key().to_hex();
+    let newer_follow = Keys::generate().public_key().to_hex();
+    let resources = Resources::new(&alice, &cache, &shared);
+    let plane = MarmotRelayPlane::full_history();
+    let directory = resources.directory(&plane);
+
+    // First verify the search-graph-only path when no directory_users row exists yet.
+    let fresh_alice = Keys::generate().public_key().to_hex();
+    let fresh_npub = directory.empty_directory_record_for_test(&fresh_alice).npub;
+    let fresh_follow = Keys::generate().public_key().to_hex();
+    cache
+        .remember_search_graph_follows(
+            &fresh_alice,
+            &fresh_npub,
+            std::slice::from_ref(&fresh_follow),
+            150,
+            false,
+        )
+        .unwrap();
+    assert!(
+        directory
+            .directory_entry_for_account_id(&fresh_alice)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        directory
+            .cached_follows_for_account_id(&fresh_alice)
+            .unwrap(),
+        vec![fresh_follow]
+    );
+
+    // Seed an older promoted directory_users entry for Alice.
+    let mut entry = directory.empty_directory_record_for_test(&alice);
+    entry.follows = vec![old_follow.clone()];
+    entry.follows_created_at = 100;
+    cache.put(&entry).unwrap();
+
+    // Write a newer follow list into directory_search_graph_follows only.
+    cache
+        .remember_search_graph_follows(
+            &alice,
+            &entry.npub,
+            std::slice::from_ref(&newer_follow),
+            200,
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(
+        directory.cached_follows_for_account_id(&alice).unwrap(),
+        vec![newer_follow]
+    );
+
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}

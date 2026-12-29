@@ -570,10 +570,24 @@ Delete one local JSONL audit log file (e.g. behind a "clear audit log" button).
 
 **Current.**
 
-Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP. This is the only way a held chat's
-avatar (a pending invitation, an ended membership) is fetched before the hold ends. A blocked account's picture (a
-blocked member's own, or a direct chat's whose peer is blocked) is never fetched while the block stands, whatever is
-requested: its asset reports `HeldForBlockedAccount` until the account is unblocked.
+Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP. Remote avatars in accepted groups and
+DMs, for members of any accepted chat, and for Nostr follows auto-load from arbitrary hosts by default; pending or
+ended chats from strangers stay `HeldForPolicy` unless their URL is on a deployment-trusted origin or the owner was
+previously approved. A blocked account's picture (a blocked member's own, or a direct chat's whose peer is blocked) is
+never fetched while the block stands, whatever is requested: its asset reports `HeldForBlockedAccount` until the
+account is unblocked.
+
+### `Marmot::request_explicit_avatar_assets`
+
+**Current.**
+
+Explicit user tap to load up to 16 opaque avatar targets, bypassing automatic fetch policy holds (such as
+`HeldForPolicy` on a pending invitation from a stranger, `TrustedOnly`, or a restricted/metered network rule) for that
+one-shot fetch attempt, queuing durable acquisition into MDK's avatar cache, and persisting owner approval in the local
+account store so future views and profile updates for that person load automatically under `AllMembers` without tapping
+again. If the tapped fetch fails or is interrupted under `Restricted`, `Never`, or `TrustedOnly`, the one-shot bypass
+is already consumed at claim time, so the row returns to `HeldForPolicy` until the user taps again. Never overrides
+`HeldForBlockedAccount` or `disable_public_avatar_acquisition`. Does not await HTTP.
 
 ### `Marmot::read_avatar_assets`
 

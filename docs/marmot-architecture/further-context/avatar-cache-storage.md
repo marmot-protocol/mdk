@@ -70,8 +70,11 @@ rule those follow). Someone the user has not accepted chose those pictures: a
 direct invitation's avatar is the inviter's kind:0 `picture`, a URL the inviter controls. Fetching it unasked would show
 that server the device's address and when it is active. So for a held chat, presentation maintenance, the bootstrap
 pass and identity maintenance bind the selected source (RemoteImage and EncryptedGroupImage alike) without queuing
-acquisition. A host request for that target (`request_avatar_assets`, the user's click) still queues it. After that
-request MDK treats the source as approved: it retries and refreshes it like any other until the source changes.
+acquisition. A passive viewport request (`request_avatar_assets`) queues the target under `AutomaticFetchPolicy` (which
+auto-loads if the owner is followed, already in an accepted chat, previously approved, or hosted on a deployment-trusted
+origin, and otherwise marks it `HeldForPolicy`); an explicit user tap (`request_explicit_avatar_assets`) bypasses
+`HeldForPolicy` for that fetch and persists owner/target approval so future views and refreshes under `AllMembers`
+load automatically while still obeying network/Lockdown rules on later refreshes.
 
 Migration 0253's triggers keep queued work in step with the hold. Accepting an invitation, rejoining or unblocking
 puts the chat back in the bootstrap ledger, so the next avatar pass queues it as for any chat. A chat becoming held,
@@ -144,8 +147,14 @@ account/store and conversation-incarnation locators, not URLs, filesystem paths 
 0079 adds an index on the existing chat-row incarnation, so resolving a visible target does not scan the account chat list.
 
 - Pass targets for **visible** images to `request_avatar_assets`. MDK revalidates the current source and registers
-  demand without awaiting HTTP. This also restores an evicted visible image. It does not enumerate historical rosters
-  or automatically register every identity in a potentially large sidecar.
+  demand without awaiting HTTP, applying the account's `AutomaticFetchPolicy` (auto-loading arbitrary hosts for
+  accepted chats, members of accepted chats, Nostr follows, own account, `trusted_fetch_senders`, and explicitly
+  approved avatar owners; holding stranger pending/ended chats outside deployment-trusted origins as `HeldForPolicy`).
+  This also restores an evicted visible image. It does not enumerate historical rosters or automatically register every
+  identity in a potentially large sidecar.
+- Call `request_explicit_avatar_assets` on an explicit user tap to bypass `HeldForPolicy`, queue immediate durable
+  acquisition into MDK's avatar cache, and durably approve that avatar owner in `approved_avatar_owners` (cleared if
+  the account blocks the owner). It never overrides `HeldForBlockedAccount` or `disable_public_avatar_acquisition`.
 - Call `read_avatar_assets` with returned references. It reads SQLCipher on the blocking pool, without engine hydration,
   account-worker startup, relay synchronization or an HTTP prerequisite. Ready and stale bytes are both usable.
 - Both batches accept at most **16 items**. A byte read requires a budget of **1 byte through 16 MiB**; each image must

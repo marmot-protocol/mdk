@@ -167,6 +167,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("app_sticker_outbox_events", Side::App, TableClass::Ledger),
     ("app_sticker_packs", Side::App, TableClass::Ledger),
     ("app_stickers", Side::App, TableClass::Ledger),
+    ("approved_avatar_owners", Side::App, TableClass::LocalState),
     ("attachment_acquisition", Side::App, TableClass::Ledger),
     ("attachment_body_removal_meta", Side::App, TableClass::Ledger),
     ("attachment_body_removals", Side::App, TableClass::Ledger),
