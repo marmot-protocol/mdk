@@ -1526,6 +1526,15 @@ pub(crate) fn onboarding_defers_key_package_maintenance(
     try_onboarding_defers_key_package_maintenance(app, account_ref).unwrap_or(true)
 }
 
+/// Whether durable setup and onboarding records allow background account work
+/// (workers, attention reads, and block-list sync) for `account_ref`.
+pub(crate) fn onboarding_worker_allowed(
+    app: &MarmotApp,
+    account_ref: &str,
+) -> Result<bool, AppError> {
+    SetupRecords::new(app).onboarding_worker_allowed(account_ref)
+}
+
 impl MarmotApp {
     /// Relays an earlier setup call saved for this account, which a resumed
     /// setup uses whatever its caller passes.

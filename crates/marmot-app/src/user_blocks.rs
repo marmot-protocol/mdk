@@ -2,11 +2,12 @@
 use crate::{AppError, MarmotApp};
 use cgka_traits::{TransportEndpoint, TransportEndpointFailureKind};
 use futures::{StreamExt, stream};
+use marmot_account::AccountSummary;
 use nostr::prelude::{EventBuilder, FinalizeEventAsync, Kind, PublicKey, Tag, Timestamp};
 use nostr_directory::BlockListSink;
 use nostr_directory::error::{DirectoryError, blocking_directory_task};
 use std::sync::Arc;
-use storage_sqlite::{PendingBlockPublication, StoredBlockList};
+use storage_sqlite::{PendingBlockPublication, SqliteAppStorage, StoredBlockList};
 use transport_nostr::DirectoryEventQuery;
 use transport_nostr_peeler::{EventVersion, NostrTransportEvent, SdkSigner};
 
@@ -14,8 +15,89 @@ use nostr_directory::MUTE_LIST_KIND;
 pub use storage_sqlite::{BlockListSnapshot, BlockedUser};
 
 impl MarmotApp {
-    /// Fetch and reconcile every local account's block list; the directory
-    /// sync worker runs this through [`BlockListSink`].
+    /// Background block-list reconciliation and live mute-list adoption run
+    /// only for active signing accounts past pre-local-ready setup, sharing
+    /// `is_active_signing()` and durable `onboarding_worker_allowed` readiness
+    /// with account attention (external signer registration is separate and
+    /// triggers a rebuild when its worker starts) so directory sync never
+    /// creates `session.sqlite` for unfinished setup or inactive accounts.
+    fn account_accepts_background_block_list_sync(&self, account: &AccountSummary) -> bool {
+        if !account.is_active_signing() {
+            return false;
+        }
+        match crate::runtime::onboarding_worker_allowed(self, &account.label) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::user_blocks",
+                    method = "account_accepts_background_block_list_sync",
+                    error_kind = error.privacy_safe_kind(),
+                    "skipping background block-list sync after onboarding state read error"
+                );
+                false
+            }
+        }
+    }
+
+    async fn account_still_accepts_background_block_list_sync(
+        &self,
+        label: &str,
+        expected_account_id: &str,
+    ) -> Result<bool, AppError> {
+        let app = self.clone();
+        let label = label.to_owned();
+        let expected_account_id = expected_account_id.to_owned();
+        crate::blocking_app_task(move || {
+            let current = match app.inner.account_home.account(&label) {
+                Ok(current) => current,
+                Err(marmot_account::AccountHomeError::UnknownAccount(_)) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            Ok(current.account_id_hex == expected_account_id
+                && app.account_accepts_background_block_list_sync(&current))
+        })
+        .await
+    }
+
+    /// Re-verify background block-list eligibility and open account storage
+    /// atomically under `account_preparation` so sign-out cache eviction and
+    /// account removal cannot interleave between the readiness check and the
+    /// storage open. Callers retain the returned handle through adoption and
+    /// pending reconciliation instead of reopening storage later.
+    async fn background_block_list_storage(
+        &self,
+        label: &str,
+        expected_account_id: &str,
+    ) -> Result<Option<(AccountSummary, SqliteAppStorage)>, AppError> {
+        let app = self.clone();
+        let label = label.to_owned();
+        let expected_account_id = expected_account_id.to_owned();
+        crate::blocking_app_task(move || {
+            let _preparation = app.inner.account_preparation.lock();
+            let current = match app.inner.account_home.account(&label) {
+                Ok(current) => current,
+                Err(marmot_account::AccountHomeError::UnknownAccount(_)) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if current.account_id_hex != expected_account_id
+                || !app.account_accepts_background_block_list_sync(&current)
+            {
+                return Ok(None);
+            }
+            let storage = match app.account_storage(&current.label) {
+                Ok(storage) => storage.app_storage(),
+                Err(AppError::AccountHome(marmot_account::AccountHomeError::UnknownAccount(_))) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(Some((current, storage)))
+        })
+        .await
+    }
+
+    /// Fetch and reconcile every eligible local account's block list; the
+    /// directory sync worker runs this through [`BlockListSink`].
     pub(crate) async fn reconcile_block_lists(&self) {
         let app = self.clone();
         // Install live subscriptions first. Reconcile accounts concurrently with a
@@ -26,7 +108,12 @@ impl MarmotApp {
             Ok(app_for_accounts
                 .account_home()
                 .accounts()
-                .map_err(AppError::from)?)
+                .map_err(AppError::from)?
+                .into_iter()
+                .filter(|account| {
+                    app_for_accounts.account_accepts_background_block_list_sync(account)
+                })
+                .collect::<Vec<_>>())
         })
         .await
         {
@@ -41,7 +128,9 @@ impl MarmotApp {
             async move {
                 let lock = app.block_update_lock(&account.label).await;
                 let _guard = lock.lock().await;
-                app.fetch_block_list(&account.label).await.is_err()
+                app.reconcile_account_block_list(&account.label, &account.account_id_hex)
+                    .await
+                    .is_err()
             }
         }))
         .buffer_unordered(4)
@@ -52,6 +141,30 @@ impl MarmotApp {
         if failures != 0 {
             tracing::warn!(target: "marmot_app::user_blocks", method = "reconcile_block_lists", failed_account_count = failures, "block list reconciliation incomplete");
         }
+    }
+
+    async fn reconcile_account_block_list(
+        &self,
+        label: &str,
+        expected_account_id: &str,
+    ) -> Result<(), AppError> {
+        if !self
+            .account_still_accepts_background_block_list_sync(label, expected_account_id)
+            .await?
+        {
+            return Ok(());
+        }
+        let newest = self
+            .fetch_remote_block_list_event(expected_account_id)
+            .await?;
+        let Some((current, storage)) = self
+            .background_block_list_storage(label, expected_account_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.apply_fetched_block_list_in_storage(&current, storage, newest)
+            .await
     }
 
     pub(crate) async fn block_update_lock(&self, label: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -75,20 +188,28 @@ impl MarmotApp {
         &self,
         event: NostrTransportEvent,
     ) -> Result<(), AppError> {
-        let Some(account) = self
-            .inner
-            .account_home
-            .accounts()?
-            .into_iter()
-            .find(|a| a.account_id_hex == event.pubkey)
+        let app = self.clone();
+        let pubkey = event.pubkey.clone();
+        let Some(account) = crate::blocking_app_task(move || {
+            Ok(app.inner.account_home.accounts()?.into_iter().find(|a| {
+                a.account_id_hex == pubkey && app.account_accepts_background_block_list_sync(a)
+            }))
+        })
+        .await?
         else {
             return Ok(());
         };
         let lock = self.block_update_lock(&account.label).await;
         let _guard = lock.lock().await;
-        self.adopt_block_event(&account.label, &event).await?;
-        self.reconcile_block_pending(&account.label)?;
-        Ok(())
+        let Some((current, storage)) = self
+            .background_block_list_storage(&account.label, &event.pubkey)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.adopt_block_event_in_storage(&current, storage.clone(), &event)
+            .await?;
+        Self::reconcile_block_pending_in_storage(&storage)
     }
 
     async fn adopt_block_event(
@@ -97,6 +218,17 @@ impl MarmotApp {
         event: &NostrTransportEvent,
     ) -> Result<(), AppError> {
         let account = self.inner.account_home.account(label)?;
+        let storage = self.account_storage(label)?.app_storage();
+        self.adopt_block_event_in_storage(&account, storage, event)
+            .await
+    }
+
+    async fn adopt_block_event_in_storage(
+        &self,
+        account: &AccountSummary,
+        storage: SqliteAppStorage,
+        event: &NostrTransportEvent,
+    ) -> Result<(), AppError> {
         if event.kind != MUTE_LIST_KIND
             || event.pubkey != account.account_id_hex
             || event.to_verified_nostr_event().is_err()
@@ -106,12 +238,11 @@ impl MarmotApp {
         if event.created_at > crate::unix_now_seconds().saturating_add(300) {
             return Err(AppError::BlockListUnavailable);
         }
-        let storage = self.account_storage(label)?.app_storage();
         let current = storage.stored_block_list()?;
         if !event_is_newer(event, &current) {
             return Ok(());
         }
-        let signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
+        let signer = self.account_signer_for_summary(account)?.as_nostr_signer();
         let own = PublicKey::from_hex(&account.account_id_hex)
             .map_err(|_| AppError::BlockListUnavailable)?;
         let private_tags = async {
@@ -148,12 +279,12 @@ impl MarmotApp {
         let local_account_id = account.account_id_hex.clone();
         let app = self.clone();
         let commit = self
-            .timeline_read_policy(label)
+            .timeline_read_policy(&account.label)
             .block_commit
             .clone()
             .lock_owned()
             .await;
-        let label = label.to_owned();
+        let label = account.label.clone();
         crate::blocking_app_task(move || {
             // A cache reopen can replace the connection without replacing the
             // database. The on-disk epoch survives only the former.
@@ -194,8 +325,7 @@ impl MarmotApp {
         Ok(())
     }
 
-    fn reconcile_block_pending(&self, label: &str) -> Result<(), AppError> {
-        let storage = self.account_storage(label)?.app_storage();
+    fn reconcile_block_pending_in_storage(storage: &SqliteAppStorage) -> Result<(), AppError> {
         if let Some(pending) = storage.pending_block_publication()? {
             let event: NostrTransportEvent = serde_json::from_str(&pending.event_json)
                 .map_err(|_| AppError::BlockListUnavailable)?;
@@ -206,16 +336,18 @@ impl MarmotApp {
         Ok(())
     }
 
-    pub(crate) async fn fetch_block_list(&self, label: &str) -> Result<(), AppError> {
-        let account = self.inner.account_home.account(label)?;
+    async fn fetch_remote_block_list_event(
+        &self,
+        account_id_hex: &str,
+    ) -> Result<Option<NostrTransportEvent>, AppError> {
         let outcome = self
             .inner
             .relay_plane
             .fetch_directory_events_with_completion(
-                self.block_list_endpoints(&account.account_id_hex),
+                self.block_list_endpoints(account_id_hex),
                 vec![DirectoryEventQuery::new(
                     MUTE_LIST_KIND,
-                    vec![account.account_id_hex.clone()],
+                    vec![account_id_hex.to_owned()],
                     // One replaceable event is expected; leave room to prove EOSE was not truncated.
                     2,
                 )],
@@ -225,23 +357,64 @@ impl MarmotApp {
         if !outcome.complete {
             return Err(AppError::BlockListUnavailable);
         }
-        let newest = outcome
+        Ok(outcome
             .records
             .into_iter()
             .map(|r| r.event)
-            .filter(|e| e.kind == MUTE_LIST_KIND && e.pubkey == account.account_id_hex)
-            .max_by(|a, b| a.version().cmp(&b.version()));
+            .filter(|e| e.kind == MUTE_LIST_KIND && e.pubkey == account_id_hex)
+            .max_by(|a, b| a.version().cmp(&b.version())))
+    }
+
+    async fn apply_fetched_block_list_in_storage(
+        &self,
+        account: &AccountSummary,
+        storage: SqliteAppStorage,
+        newest: Option<NostrTransportEvent>,
+    ) -> Result<(), AppError> {
         if let Some(event) = newest {
-            self.adopt_block_event(label, &event).await?;
+            self.adopt_block_event_in_storage(account, storage.clone(), &event)
+                .await?;
         }
-        if self
-            .account_storage(label)?
-            .app_storage()
-            .block_list_has_unreadable_replacement()?
-        {
+        if storage.block_list_has_unreadable_replacement()? {
             return Err(AppError::BlockListUnavailable);
         }
-        self.reconcile_block_pending(label)
+        Self::reconcile_block_pending_in_storage(&storage)
+    }
+
+    /// Open `label`'s storage while verifying under `account_preparation` that
+    /// `label` still names `expected_account_id`, so a removal and label reuse
+    /// during a foreground relay fetch cannot apply the previous identity's
+    /// mute list to the replacement account.
+    async fn validated_block_list_storage(
+        &self,
+        label: &str,
+        expected_account_id: &str,
+    ) -> Result<(AccountSummary, SqliteAppStorage), AppError> {
+        let app = self.clone();
+        let label = label.to_owned();
+        let expected_account_id = expected_account_id.to_owned();
+        crate::blocking_app_task(move || {
+            let _preparation = app.inner.account_preparation.lock();
+            let current = app.inner.account_home.account(&label)?;
+            if current.account_id_hex != expected_account_id {
+                return Err(AppError::BlockListUnavailable);
+            }
+            let storage = app.account_storage(&current.label)?.app_storage();
+            Ok((current, storage))
+        })
+        .await
+    }
+
+    pub(crate) async fn fetch_block_list(&self, label: &str) -> Result<(), AppError> {
+        let account = self.inner.account_home.account(label)?;
+        let newest = self
+            .fetch_remote_block_list_event(&account.account_id_hex)
+            .await?;
+        let (current, storage) = self
+            .validated_block_list_storage(label, &account.account_id_hex)
+            .await?;
+        self.apply_fetched_block_list_in_storage(&current, storage, newest)
+            .await
     }
 
     pub(crate) async fn set_user_blocked(
@@ -534,5 +707,93 @@ mod tests {
         assert!(runtime.is_user_blocked("alice", "bad key").is_err());
         runtime.shutdown().await;
         assert!(subscription.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_reconcile_recheck_skips_signed_out_removed_and_reused_label_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relays(dir.path(), vec![]);
+        let home = app.account_home();
+
+        let signed_out = home.create_account("signed-out").unwrap();
+        home.set_account_signed_out(&signed_out.label, true)
+            .unwrap();
+        app.reconcile_account_block_list(&signed_out.label, &signed_out.account_id_hex)
+            .await
+            .unwrap();
+        assert!(!app.account_storage_path(&signed_out.label).exists());
+
+        let replaced = home.create_account("reused").unwrap();
+        let original_id = replaced.account_id_hex.clone();
+        home.remove_account(&replaced.label).unwrap();
+        app.reconcile_account_block_list(&replaced.label, &original_id)
+            .await
+            .unwrap();
+        assert!(!app.account_storage_path(&replaced.label).exists());
+
+        // Label reused for a different identity must not reconcile under the old id.
+        let replacement = home.create_account("reused").unwrap();
+        assert_ne!(replacement.account_id_hex, original_id);
+        app.reconcile_account_block_list(&replacement.label, &original_id)
+            .await
+            .unwrap();
+        assert!(!app.account_storage_path(&replacement.label).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ingest_block_list_event_paused_across_sign_out_does_not_reopen_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relays(dir.path(), vec![]);
+        app.account_home().create_account("alice").unwrap();
+        let keys = app.account_home().load_signing_keys("alice").unwrap();
+        let target = nostr::prelude::Keys::generate().public_key().to_hex();
+        let event = EventBuilder::new(Kind::MuteList, "")
+            .tags([Tag::parse(["p", target.as_str()]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let event = NostrTransportEvent::from_nostr_event(&event).unwrap();
+
+        let runtime = app.runtime();
+        app.drop_account_caches("alice");
+        assert!(app.account_context("alice").open.storage.lock().is_none());
+
+        let commit = app
+            .timeline_read_policy("alice")
+            .block_commit
+            .clone()
+            .lock_owned()
+            .await;
+        let app_for_ingest = app.clone();
+        let ingest =
+            tokio::spawn(async move { app_for_ingest.ingest_block_list_event(event).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.account_context("alice").open.storage.lock().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ingest should open storage before waiting on block_commit");
+
+        runtime
+            .sign_out(
+                "alice",
+                crate::SignOutOptions {
+                    delete_key_packages: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            app.account_context("alice").open.storage.lock().is_none(),
+            "sign-out must evict cached storage"
+        );
+
+        drop(commit);
+        ingest.await.unwrap().unwrap();
+        assert!(
+            app.account_context("alice").open.storage.lock().is_none(),
+            "resumed background adoption and pending reconciliation must not reopen storage after sign-out"
+        );
+        runtime.shutdown().await;
     }
 }
