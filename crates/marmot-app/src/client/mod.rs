@@ -2508,9 +2508,13 @@ impl AppClient {
         boxed(|| self.drive_sign_ins()).await;
         boxed(|| self.drive_small_state()).await;
         boxed(|| self.drive_invitation_decisions()).await;
-        boxed(|| self.drive_backup_takeover()).await;
-        boxed(|| self.drive_device_removals()).await;
-        boxed(|| self.device_rename_upkeep()).await;
+        // The other passes read the pause themselves. A user's own removal of
+        // a device takes the same path as the pass and is not held back.
+        if !self.runtime.maintenance_is_paused() {
+            boxed(|| self.drive_backup_takeover()).await;
+            boxed(|| self.drive_device_removals()).await;
+            boxed(|| self.device_rename_upkeep()).await;
+        }
         boxed(|| self.drive_history_deliveries()).await;
         boxed(|| self.drive_relay_list_replication()).await;
         let prepared = self.epoch_gap_held_groups().and_then(|held| {
