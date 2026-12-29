@@ -17,10 +17,13 @@ these helpers is
   blocking on FIFOs (`open_existing_regular_nofollow`).
 - Prepares SQLite databases without disturbing live connections (`ensure_private_db_files`): it never opens an
   existing database or sidecar, because closing that descriptor would drop the connection's POSIX locks.
-- Creates directories atomically at mode `0700`: `create_dir_all_private` tightens an existing leaf, and
-  `create_missing_dirs_private` leaves existing directories as found. It also prepares directory paths
-  descriptor-relatively without following symlinks (`prepare_directory_path`). `inspect_directory_path` runs the same
-  checks without creating or changing anything, for read-only diagnostics.
+- Creates directories atomically at mode `0700`: `create_dir_all_private` tightens an existing leaf,
+  `create_missing_dirs_private` leaves existing directories as found,
+  `create_missing_dirs_private_following_symlinks` does the same for caller-chosen paths that may traverse symlinks,
+  and `create_dir_private` / `ensure_private_dir` create a single directory level without creating parents or following
+  a final symlink. It also prepares directory paths descriptor-relatively without following symlinks
+  (`prepare_directory_path`). `inspect_directory_path` runs the same checks without creating or changing anything, for
+  read-only diagnostics.
 - Acquires nonblocking, kernel-released leases on private lock files, including shared leases relative to a prepared
   Unix directory. Keep the lock file in place so every holder uses the same inode.
 - Binds Unix sockets through a private staging directory and hard-links them into the final path

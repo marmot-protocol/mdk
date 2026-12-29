@@ -992,6 +992,137 @@ pub fn create_missing_dirs_private(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Create `path` and its missing ancestors at 0700 on Unix, leaving existing
+/// directories unchanged, while explicitly traversing caller-chosen symlinks.
+///
+/// Unlike [`create_missing_dirs_private`], this helper follows symlinks in
+/// `path`. Use it only for caller-supplied output or log paths that may
+/// legitimately traverse user symlinks, never for MDK-owned storage roots.
+/// An empty path (the parent of a bare file name) creates nothing.
+pub fn create_missing_dirs_private_following_symlinks(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, PRIVATE_DIR_MODE);
+    builder.create(path)
+}
+
+/// Create one directory level at `path` with mode 0700 on Unix, without
+/// creating missing parent directories.
+///
+/// Fails with [`io::ErrorKind::NotFound`] when the parent does not exist and
+/// [`io::ErrorKind::AlreadyExists`] when any entry (including a symlink or
+/// file) already occupies `path`.
+pub fn create_dir_private(path: &Path) -> io::Result<()> {
+    create_dir_private_normalized(normalized_single_dir_path(path)?)
+}
+
+/// Ensure one directory level exists at `path` with mode 0700 on Unix, without
+/// creating missing parent directories and without following a final symlink.
+///
+/// Missing directories are created atomically at 0700. An existing entry is
+/// accepted only if it is a real directory (not a symlink, regular file, or
+/// FIFO) and is tightened to 0700 on Unix through an `O_DIRECTORY | O_NOFOLLOW`
+/// descriptor.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    let path = normalized_single_dir_path(path)?;
+    match create_dir_private_normalized(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            verify_existing_private_dir(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn create_dir_private_normalized(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, PRIVATE_DIR_MODE);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(path)
+    }
+}
+
+#[cfg(unix)]
+fn normalized_single_dir_path(path: &Path) -> io::Result<&Path> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "directory path is empty",
+        ));
+    }
+    let Some(last) = bytes.iter().rposition(|&b| b != b'/') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to create or modify the root directory",
+        ));
+    };
+    let trimmed = &bytes[..=last];
+    if trimmed == b"." || trimmed == b".." || trimmed.ends_with(b"/.") || trimmed.ends_with(b"/..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must end with a directory name",
+        ));
+    }
+    Ok(Path::new(std::ffi::OsStr::from_bytes(trimmed)))
+}
+
+#[cfg(not(unix))]
+fn normalized_single_dir_path(path: &Path) -> io::Result<&Path> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "directory path is empty",
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must end with a directory name",
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn verify_existing_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    // SAFETY: `directory` is an open directory descriptor owned by this call.
+    if unsafe { libc::fchmod(directory.as_raw_fd(), PRIVATE_DIR_MODE as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_existing_private_dir(path: &Path) -> io::Result<()> {
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private directory target must be a real directory",
+        ));
+    }
+    Ok(())
+}
+
 /// Write `bytes` to `path`, creating the file 0600; verifies it is a regular
 /// file and tightens a pre-existing file to 0600 before truncating and writing.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1609,6 +1740,51 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"short");
     }
 
+    #[test]
+    fn create_dir_private_creates_one_level_and_rejects_existing_or_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("lease");
+        create_dir_private(&child).unwrap();
+        assert!(child.is_dir());
+
+        let err = create_dir_private(&child).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        let missing_parent = dir.path().join("absent");
+        let nested = missing_parent.join("lease");
+        let err = create_dir_private(&nested).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!missing_parent.exists());
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_or_accepts_existing_real_dir_without_creating_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = dir.path().join("handoff");
+        ensure_private_dir(&handoff).unwrap();
+        assert!(handoff.is_dir());
+        ensure_private_dir(&handoff).unwrap();
+
+        let missing_parent = dir.path().join("absent");
+        let err = ensure_private_dir(&missing_parent.join("handoff")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!missing_parent.exists());
+
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"data").unwrap();
+        assert!(ensure_private_dir(&file).is_err());
+    }
+
+    #[test]
+    fn create_missing_dirs_private_following_symlinks_creates_nested_and_accepts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+        create_missing_dirs_private_following_symlinks(&nested).unwrap();
+        assert!(nested.is_dir());
+        create_missing_dirs_private_following_symlinks(&nested).unwrap();
+        create_missing_dirs_private_following_symlinks(Path::new("")).unwrap();
+    }
+
     // Same contract on flock and LockFileEx: a second holder (another open
     // file, as another process would have) is refused without waiting, and
     // dropping the owner releases the lease.
@@ -1731,6 +1907,44 @@ mod unix_tests {
             .unwrap();
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+    }
+
+    #[test]
+    fn open_private_append_traverses_symlinked_parent_and_refuses_final_symlink() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (target_dir, linked_dir) = directory_symlink(dir.path(), "logs-link");
+
+        // Ancestor symlink in caller-chosen path is traversed; file is 0600.
+        let log_through_link = linked_dir.join("wnd.log");
+        open_private_append(&log_through_link)
+            .unwrap()
+            .write_all(b"first\n")
+            .unwrap();
+        let real_log = target_dir.join("wnd.log");
+        assert_eq!(mode_of(&real_log), 0o600);
+        assert_eq!(std::fs::read(&real_log).unwrap(), b"first\n");
+
+        // Pre-existing permissive file reached through symlinked parent is
+        // tightened and appended without truncating.
+        set_mode(&real_log, 0o644);
+        open_private_append(&log_through_link)
+            .unwrap()
+            .write_all(b"second\n")
+            .unwrap();
+        assert_eq!(mode_of(&real_log), 0o600);
+        assert_eq!(std::fs::read(&real_log).unwrap(), b"first\nsecond\n");
+
+        // A final symlink inside that same symlinked parent is still refused.
+        let victim = dir.path().join("victim.txt");
+        write_permissive(&victim, b"unchanged");
+        let final_link = target_dir.join("alias.log");
+        symlink(&victim, &final_link).unwrap();
+        let err = open_private_append(&linked_dir.join("alias.log")).unwrap_err();
+        assert!(refused_symlink(&err), "{err}");
+        assert_eq!(mode_of(&victim), 0o644);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
     }
 
     #[test]
@@ -2113,6 +2327,144 @@ mod unix_tests {
 
         let before = mode_of(Path::new("."));
         create_missing_dirs_private(Path::new("")).unwrap();
+        assert_eq!(mode_of(Path::new(".")), before);
+    }
+
+    #[test]
+    fn create_dir_private_creates_0700_and_rejects_existing_symlinks_and_missing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("lease");
+        create_dir_private(&child).unwrap();
+        assert_eq!(mode_of(&child), 0o700);
+
+        let err = create_dir_private(&child).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        let (target, link) = directory_symlink(dir.path(), "dir-link");
+        let err = create_dir_private(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(mode_of(&target), 0o755);
+
+        let missing_target = dir.path().join("missing-target");
+        let dangling = dir.path().join("dangling");
+        symlink(&missing_target, &dangling).unwrap();
+        let err = create_dir_private(&dangling).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!missing_target.exists());
+
+        let missing_parent = dir.path().join("absent");
+        let err = create_dir_private(&missing_parent.join("child")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!missing_parent.exists());
+
+        for invalid in [
+            Path::new("/"),
+            Path::new("."),
+            Path::new(".."),
+            &link.join("."),
+            &link.join(".."),
+        ] {
+            let err = create_dir_private(invalid).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_0700_tightens_existing_and_refuses_symlinks_and_non_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = dir.path().join("handoff");
+        ensure_private_dir(&handoff).unwrap();
+        assert_eq!(mode_of(&handoff), 0o700);
+
+        // Pre-existing real directory is accepted and tightened to 0700.
+        set_mode(&handoff, 0o755);
+        ensure_private_dir(&handoff).unwrap();
+        assert_eq!(mode_of(&handoff), 0o700);
+
+        // Final symlink (with or without trailing slash, or trailing `/.`) is refused.
+        let (target, link) = directory_symlink(dir.path(), "dir-link");
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert!(refused_symlink(&err), "{err}");
+        assert_eq!(mode_of(&target), 0o755);
+
+        let mut with_slash = link.as_os_str().to_owned();
+        with_slash.push("/");
+        let err = ensure_private_dir(Path::new(&with_slash)).unwrap_err();
+        assert!(refused_symlink(&err), "{err}");
+        assert_eq!(mode_of(&target), 0o755);
+
+        let err = ensure_private_dir(&link.join(".")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert_eq!(mode_of(&target), 0o755);
+
+        // Dangling symlink is refused.
+        let missing_target = dir.path().join("missing-target");
+        let dangling = dir.path().join("dangling");
+        symlink(&missing_target, &dangling).unwrap();
+        let err = ensure_private_dir(&dangling).unwrap_err();
+        assert!(refused_symlink(&err), "{err}");
+        assert!(!missing_target.exists());
+
+        // Regular file and FIFO are refused without modifying modes or blocking.
+        let regular = dir.path().join("regular");
+        write_permissive(&regular, b"keep");
+        let err = ensure_private_dir(&regular).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        assert_eq!(mode_of(&regular), 0o644);
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
+
+        let fifo = dir.path().join("fifo");
+        create_fifo(&fifo, 0o644);
+        set_mode(&fifo, 0o644);
+        let err = ensure_private_dir(&fifo).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        assert_eq!(mode_of(&fifo), 0o644);
+
+        // Missing parent is never created.
+        let missing_parent = dir.path().join("absent");
+        let err = ensure_private_dir(&missing_parent.join("handoff")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!missing_parent.exists());
+
+        // Root and current directory modes are never altered.
+        for special in [Path::new("/"), Path::new(".")] {
+            let before = mode_of(special);
+            let err = ensure_private_dir(special).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{special:?}");
+            assert_eq!(mode_of(special), before);
+        }
+    }
+
+    #[test]
+    fn create_missing_dirs_private_following_symlinks_traverses_symlinks_at_0700_and_preserves_existing()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = directory_symlink(dir.path(), "caller-link");
+
+        // Existing directory reached via symlink keeps its mode.
+        create_missing_dirs_private_following_symlinks(&link).unwrap();
+        assert_eq!(mode_of(&target), 0o755);
+
+        // Missing directories below the symlink are created at 0700 while the
+        // existing target directory keeps 0755.
+        let nested = link.join("a").join("b");
+        create_missing_dirs_private_following_symlinks(&nested).unwrap();
+        assert_eq!(mode_of(&target), 0o755);
+        assert_eq!(mode_of(&target.join("a")), 0o700);
+        assert_eq!(mode_of(&target.join("a").join("b")), 0o700);
+
+        // A regular file in the path fails without modifying it.
+        let file = target.join("blocker");
+        write_permissive(&file, b"keep");
+        assert!(
+            create_missing_dirs_private_following_symlinks(&link.join("blocker").join("sub"))
+                .is_err()
+        );
+        assert_eq!(mode_of(&file), 0o644);
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+
+        let before = mode_of(Path::new("."));
+        create_missing_dirs_private_following_symlinks(Path::new("")).unwrap();
         assert_eq!(mode_of(Path::new(".")), before);
     }
 

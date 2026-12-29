@@ -479,7 +479,13 @@ pub(crate) async fn start_daemon(
     };
     let log = match open_daemon_log(&log_path) {
         Ok(log) => log,
-        Err(err) => return daemon_error(cli.json, "daemon_start_failed", err.to_string()),
+        Err(err) => {
+            return daemon_error(
+                cli.json,
+                "daemon_start_failed",
+                format!("failed to open daemon log {}: {err}", log_path.display()),
+            );
+        }
     };
     let stderr = match log.try_clone() {
         Ok(stderr) => stderr,
