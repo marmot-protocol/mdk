@@ -1883,119 +1883,156 @@ impl ReadStatePublisher {
                 reinit_lineage_heads = Arc::new(heads);
             }
         }
-        let quarantined_ids: HashSet<GroupId> = client
-            .runtime
-            .quarantined_groups()
-            .into_iter()
-            .map(|(group_id, _)| group_id)
-            .collect();
-        // Check every entry, even on a scoped build. Only a rebuilt entry
-        // copies its record (two fifths of an unchanged publish, mdk#3273).
-        let mirror: Vec<_> = client
-            .state
-            .groups
-            .iter()
-            .filter_map(|record| {
-                let id = GroupId::new(hex::decode(&record.group_id_hex).ok()?);
-                Some((id, record))
-            })
-            .filter(|(group_id, _)| {
-                reinit_lineage_heads.get(group_id).is_none_or(|head| {
-                    head == group_id
-                        || (!client.state.groups.contains(head) && !quarantined_ids.contains(head))
+        // A mark opens the gate, but writes through another connection can
+        // change any group. Check them all using the IDs we already own.
+        // Equal lengths and a mirror hit for each distinct ID rule out
+        // missing, duplicate and malformed records. Lineages still need
+        // the eligibility filter below, and a fresh read its notice checks.
+        let entries = self.entries.iter();
+        let ids = entries.clone().map(|(id, _)| id);
+        let keep_groups = recovery_read_kept
+            && reinit_lineage_heads.is_empty()
+            && self.entries.len() == client.state.groups.len()
+            && self.entries.len() == current.groups.len()
+            && entries
+                .zip(client.runtime.group_change_generations(ids))
+                .all(|((id, validity), generation)| {
+                    current
+                        .groups
+                        .get(id)
+                        .zip(client.state.groups.get(id))
+                        .is_some_and(|(answers, record)| {
+                            validity.holds(
+                                &generation,
+                                &answers.record,
+                                record,
+                                maintenance_paused,
+                                now,
+                                system_now,
+                            )
+                        })
+                });
+        let (groups, rebuilt, changed, dropped) = if keep_groups {
+            (Arc::clone(&current.groups), 0, 0, false)
+        } else {
+            let quarantined_ids: HashSet<GroupId> = client
+                .runtime
+                .quarantined_groups()
+                .into_iter()
+                .map(|(group_id, _)| group_id)
+                .collect();
+            // Check every entry, even on a scoped build. Only a rebuilt entry
+            // copies its record (two fifths of an unchanged publish, mdk#3273).
+            let mirror: Vec<_> = client
+                .state
+                .groups
+                .iter()
+                .filter_map(|record| {
+                    let id = GroupId::new(hex::decode(&record.group_id_hex).ok()?);
+                    Some((id, record))
                 })
-            })
-            .collect();
-        let generations = client
-            .runtime
-            .group_change_generations(mirror.iter().map(|(group_id, _)| group_id));
-        let mut earlier_entries = std::mem::take(&mut self.entries);
-        let mut groups = HashMap::with_capacity(mirror.len());
-        let mut entries = HashMap::with_capacity(mirror.len());
-        let mut rebuilt = 0usize;
-        let mut changed = 0usize;
-        // Loaded once, for the first entry rebuilt. A failed load leaves each
-        // entry to the per-group reads, so its errors are theirs.
-        let mut maintenance_rows = None;
-        let mut invitation_rows = None;
-        for ((group_id, record), generation) in mirror.into_iter().zip(generations) {
-            let published = current.groups.get(&group_id);
-            let earlier = earlier_entries.remove(&group_id).zip(published);
-            let (answers, validity) = match earlier {
-                Some((validity, answers))
-                    if validity.holds(
-                        &generation,
-                        &answers.record,
-                        record,
-                        maintenance_paused,
-                        now,
-                        system_now,
-                    ) && (recovery_read_kept
-                        || validity.notices_hold(
-                            recovery_read
-                                .read()
-                                .ok()
-                                .map(|read| read.group_notices(&group_id)),
-                        )) =>
-                {
-                    (Arc::clone(answers), validity)
-                }
-                earlier => {
-                    rebuilt += 1;
-                    let rows = maintenance_rows
-                        .get_or_insert_with(|| client.runtime.group_maintenance_rows())
-                        .as_ref()
-                        .ok();
-                    let invitations = invitation_rows
-                        .get_or_insert_with(|| client.invitation_rows())
-                        .as_ref()
-                        .ok();
-                    let (answers, validity) = group_entry(
-                        client,
-                        &group_id,
-                        record.clone(),
-                        generation,
-                        maintenance_paused,
-                        earlier
+                .filter(|(group_id, _)| {
+                    reinit_lineage_heads.get(group_id).is_none_or(|head| {
+                        head == group_id
+                            || (!client.state.groups.contains(head)
+                                && !quarantined_ids.contains(head))
+                    })
+                })
+                .collect();
+            let generations = client
+                .runtime
+                .group_change_generations(mirror.iter().map(|(group_id, _)| group_id));
+            let mut earlier_entries = std::mem::take(&mut self.entries);
+            let mut groups = HashMap::with_capacity(mirror.len());
+            let mut entries = HashMap::with_capacity(mirror.len());
+            let mut rebuilt = 0usize;
+            let mut changed = 0usize;
+            // Loaded once, for the first entry rebuilt. A failed load leaves each
+            // entry to the per-group reads, so its errors are theirs.
+            let mut maintenance_rows = None;
+            let mut invitation_rows = None;
+            for ((group_id, record), generation) in mirror.into_iter().zip(generations) {
+                let published = current.groups.get(&group_id);
+                let earlier = earlier_entries.remove(&group_id).zip(published);
+                let (answers, validity) = match earlier {
+                    Some((validity, answers))
+                        if validity.holds(
+                            &generation,
+                            &answers.record,
+                            record,
+                            maintenance_paused,
+                            now,
+                            system_now,
+                        ) && (recovery_read_kept
+                            || validity.notices_hold(
+                                recovery_read
+                                    .read()
+                                    .ok()
+                                    .map(|read| read.group_notices(&group_id)),
+                            )) =>
+                    {
+                        (Arc::clone(answers), validity)
+                    }
+                    earlier => {
+                        rebuilt += 1;
+                        let rows = maintenance_rows
+                            .get_or_insert_with(|| client.runtime.group_maintenance_rows())
                             .as_ref()
-                            .map(|(validity, answers)| (validity, *answers)),
-                        rows,
-                        invitations,
-                        recovery_read.read(),
-                        system_now,
-                    );
-                    // A rebuild whose answers are the published ones keeps
-                    // them, and so does not by itself move the version.
-                    match published {
-                        Some(published) if answers.same_as(published) => {
-                            (Arc::clone(published), validity)
-                        }
-                        _ => {
-                            changed += 1;
-                            (Arc::new(answers), validity)
+                            .ok();
+                        let invitations = invitation_rows
+                            .get_or_insert_with(|| client.invitation_rows())
+                            .as_ref()
+                            .ok();
+                        let (answers, validity) = group_entry(
+                            client,
+                            &group_id,
+                            record.clone(),
+                            generation,
+                            maintenance_paused,
+                            earlier
+                                .as_ref()
+                                .map(|(validity, answers)| (validity, *answers)),
+                            rows,
+                            invitations,
+                            recovery_read.read(),
+                            system_now,
+                        );
+                        // A rebuild whose answers are the published ones keeps
+                        // them, and so does not by itself move the version.
+                        match published {
+                            Some(published) if answers.same_as(published) => {
+                                (Arc::clone(published), validity)
+                            }
+                            _ => {
+                                changed += 1;
+                                (Arc::new(answers), validity)
+                            }
                         }
                     }
-                }
-            };
-            entries.insert(group_id.clone(), validity);
-            groups.insert(group_id, answers);
-        }
-        self.groups_window = WallClockWindow::ALWAYS;
-        self.groups_key_packages = WallClockWindow::ALWAYS;
-        self.unsettled = false;
-        for validity in entries.values() {
-            self.groups_window = intersect(self.groups_window, validity.window);
-            self.groups_key_packages = intersect(self.groups_key_packages, validity.key_packages);
-            self.unsettled |= !validity.reusable;
-        }
-        let dropped = current
-            .groups
-            .keys()
-            .any(|group_id| !groups.contains_key(group_id));
+                };
+                entries.insert(group_id.clone(), validity);
+                groups.insert(group_id, answers);
+            }
+            self.groups_window = WallClockWindow::ALWAYS;
+            self.groups_key_packages = WallClockWindow::ALWAYS;
+            self.unsettled = false;
+            for validity in entries.values() {
+                self.groups_window = intersect(self.groups_window, validity.window);
+                self.groups_key_packages =
+                    intersect(self.groups_key_packages, validity.key_packages);
+                self.unsettled |= !validity.reusable;
+            }
+            let dropped = current
+                .groups
+                .keys()
+                .any(|group_id| !groups.contains_key(group_id));
 
+            self.entries = entries;
+            (Arc::new(groups), rebuilt, changed, dropped)
+        };
         let facts = EntryFacts {
             client,
-            entries: &entries,
+            entries: &self.entries,
         };
         let (recovery, recovery_status_kept) = match recovery_read {
             PublishRecoveryRead::Kept(answer)
@@ -2031,7 +2068,6 @@ impl ReadStatePublisher {
         };
         let account_changed = updated_account.is_some();
         let account = updated_account.map_or_else(|| Arc::clone(&current.account), Arc::new);
-        self.entries = entries;
         // An entry that may change with no write, or a failed account read,
         // is read again at every publish until it settles, as before marks.
         self.unsettled_account = !account.settled()
@@ -2060,7 +2096,7 @@ impl ReadStatePublisher {
             version,
             valid_until,
             account,
-            groups: Arc::new(groups),
+            groups,
             reinit_lineage_heads,
         }));
         let elapsed = started.elapsed();
@@ -3470,6 +3506,47 @@ mod tests {
                 .operation
                 .unwrap()
         })
+    }
+
+    /// A mark opens the gate for the whole account, but unchanged groups
+    /// should keep the validity map as well as the subscriber's snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn steady_rechecks_keep_the_first_snapshots_group_maps() {
+        let (_dir, _app, mut client) = read_fixture().await;
+        let marked = create_group(&mut client, "marked").await;
+        for size in [36, 64] {
+            for _ in client.state.groups.len()..size {
+                create_group(&mut client, "other").await;
+            }
+            let (sender, reader) = read_state_channel();
+            client.start_read_state(sender, UploadsInFlight::default());
+            client.close_read_state_unit();
+            client.publish_read_state();
+            let state = client.subscribe_read_state().unwrap();
+            let first = Arc::clone(&state.borrow());
+            assert_eq!(first.version, 1);
+            assert_eq!(first.groups.len(), size);
+            // A replacement map must allocate while the old one still owns
+            // this slot. Compare addresses without dereferencing a stale one.
+            let validity = || {
+                let publisher = client.read_state_publisher().unwrap();
+                std::ptr::from_ref(&publisher.entries[&marked])
+            };
+            let original = validity();
+            let check = || {
+                client.publish_read_state();
+                assert!(!state.has_changed().unwrap());
+                assert!(Arc::ptr_eq(&first, &state.borrow()));
+                assert_eq!(original, validity());
+            };
+            client.mark_read_state_groups_dirty([&marked]);
+            check();
+            client.mark_read_state_recheck();
+            check();
+            assert_eq!(reader.counts().scoped_builds(), 2);
+            client.mark_read_state_dirty();
+            check();
+        }
     }
 
     /// A group entry holds only while the system clock is inside the window

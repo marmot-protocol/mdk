@@ -406,6 +406,7 @@ async fn a_bulk_delete_rebuilds_every_group_entry_it_touches() {
         invite_plans::create_solo_group(&mut client, "first").await,
         invite_plans::create_solo_group(&mut client, "second").await,
     ];
+    let untouched = invite_plans::create_solo_group(&mut client, "untouched").await;
     relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
     for group in &groups {
         client
@@ -414,6 +415,8 @@ async fn a_bulk_delete_rebuilds_every_group_entry_it_touches() {
             .unwrap();
     }
     let state = watch_reads(&mut client);
+    client.close_read_state_unit();
+    client.publish_read_state();
     let owed: Vec<_> = groups.iter().map(|group| entry(&state, group).1).collect();
     for group in &groups {
         assert_owed(&state, group);
@@ -424,6 +427,8 @@ async fn a_bulk_delete_rebuilds_every_group_entry_it_touches() {
         .app_storage()
         .execute_batch_for_test("DELETE FROM cgka_outbound_fanout")
         .unwrap();
+    // Neither write through the other connection is named by this mark.
+    client.mark_read_state_groups_dirty([&untouched]);
     client.publish_read_state();
     for (group, owed) in groups.iter().zip(owed) {
         assert!(!Arc::ptr_eq(&owed, &entry(&state, group).1));
