@@ -323,23 +323,14 @@ impl<S: StorageProvider> Engine<S> {
                 "the device to link is already in the device group".into(),
             ));
         }
-        let mut required = existing.required_capabilities.clone();
-        crate::capability_manager::merge_capabilities(
-            &mut required,
-            &crate::capability_manager::required_role_capabilities_from_group(mls_group),
-        );
-        let had = crate::capabilities::capabilities_of_key_package(&parsed);
-        if !required.missing_from(&had).is_empty() {
-            return Err(EngineError::MissingRequiredCapabilities {
-                required: Box::new(required),
-                had: Box::new(had),
-            });
-        }
-        crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+        let required = crate::capability_manager::effective_required_capabilities(
+            &existing.required_capabilities,
             mls_group,
-            parsed.leaf_node(),
-            parsed.ciphersuite(),
-            crate::account_identity_proof::ProofScope::Local,
+        );
+        crate::capability_manager::check_key_package_capabilities_and_proofs(
+            mls_group,
+            &required,
+            &parsed,
             "link KeyPackage",
         )?;
         Ok(parsed)

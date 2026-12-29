@@ -73,6 +73,31 @@ pub(crate) fn check_own_leaf_of_group(mls_group: &MlsGroup) -> Result<(), Engine
     check_own_leaf(mls_group, &self_id, mls_group.ciphersuite())
 }
 
+/// Check that `parsed` advertises every capability in `required` and satisfies
+/// `mls_group`'s account identity proof policy in `ProofScope::Local`.
+pub(crate) fn check_key_package_capabilities_and_proofs(
+    mls_group: &MlsGroup,
+    required: &GroupCapabilities,
+    parsed: &KeyPackage,
+    context: &str,
+) -> Result<(), EngineError> {
+    let had = crate::capabilities::capabilities_of_key_package(parsed);
+    if !required.missing_from(&had).is_empty() {
+        return Err(EngineError::MissingRequiredCapabilities {
+            required: Box::new(required.clone()),
+            had: Box::new(had),
+        });
+    }
+    crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+        mls_group,
+        parsed.leaf_node(),
+        parsed.ciphersuite(),
+        crate::account_identity_proof::ProofScope::Local,
+        context,
+    )?;
+    Ok(())
+}
+
 /// Check that every validated invitee KeyPackage carries a proof of the
 /// group's profile. Called from create_group / invite / link paths after
 /// the capability check passes.
@@ -172,19 +197,21 @@ pub(crate) fn required_capabilities_from_extensions(
     out
 }
 
-/// Per-member role capabilities a group requires because it carries the
-/// agent-text-stream-QUIC (`0x8006`) component with a non-empty
-/// `required_member_roles` mask.
-///
-/// `spec/app-components/agent-text-stream-quic-v1.md` requires every member to
-/// advertise each role capability named by `required_member_roles`. This reads
-/// the component bytes from the live group and maps the mask to its role
-/// capabilities (`cgka_traits::agent_text_stream::required_role_capabilities`).
-/// Empty when the component is absent or the mask requires no roles. Returns
-/// `GroupCapabilities` so callers reuse the same `missing_from` check used for
-/// required components.
-pub(crate) fn required_role_capabilities_from_group(mls_group: &MlsGroup) -> GroupCapabilities {
-    required_role_capabilities_from_extensions(mls_group.extensions())
+/// Effective capabilities a live group requires from every admitted KeyPackage:
+/// the group's stored `required_capabilities` plus any per-member role
+/// capabilities demanded by an agent-text-stream-QUIC (`0x8006`) component's
+/// `required_member_roles` mask (`spec/app-components/agent-text-stream-quic-v1.md`,
+/// `#177`).
+pub(crate) fn effective_required_capabilities(
+    group_required: &GroupCapabilities,
+    mls_group: &MlsGroup,
+) -> GroupCapabilities {
+    let mut required = group_required.clone();
+    merge_capabilities(
+        &mut required,
+        &required_role_capabilities_from_extensions(mls_group.extensions()),
+    );
+    required
 }
 
 pub(crate) fn required_role_capabilities_from_extensions(
@@ -208,7 +235,7 @@ pub(crate) fn required_role_capabilities_from_extensions(
 
 /// Per-member role capabilities demanded by an agent-text-stream-QUIC (`0x8006`)
 /// component supplied in a `create_group` request, before the group exists.
-/// Mirrors [`required_role_capabilities_from_group`] but reads the policy bytes
+/// Mirrors [`required_role_capabilities_from_extensions`] but reads the policy bytes
 /// from the request's component list (#177). Empty when the component is absent.
 pub(crate) fn required_role_capabilities_from_request_components(
     components: &[cgka_traits::app_components::AppComponentData],

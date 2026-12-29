@@ -1291,10 +1291,9 @@ impl<S: StorageProvider> Engine<S> {
         key_packages: &[KeyPackage],
         account: &[u8; 32],
     ) -> Result<Vec<openmls::prelude::KeyPackage>, EngineError> {
-        let mut required = existing.required_capabilities.clone();
-        crate::capability_manager::merge_capabilities(
-            &mut required,
-            &crate::capability_manager::required_role_capabilities_from_group(mls_group),
+        let required = crate::capability_manager::effective_required_capabilities(
+            &existing.required_capabilities,
+            mls_group,
         );
         let mut parsed_kps = Vec::with_capacity(key_packages.len());
         for kp in key_packages {
@@ -1321,18 +1320,10 @@ impl<S: StorageProvider> Engine<S> {
                     "a KeyPackage to add belongs to another account".into(),
                 ));
             }
-            let had = crate::capabilities::capabilities_of_key_package(&parsed);
-            if !required.missing_from(&had).is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(required),
-                    had: Box::new(had),
-                });
-            }
-            crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+            crate::capability_manager::check_key_package_capabilities_and_proofs(
                 mls_group,
-                parsed.leaf_node(),
-                parsed.ciphersuite(),
-                crate::account_identity_proof::ProofScope::Local,
+                &required,
+                &parsed,
                 "own account KeyPackage",
             )?;
             parsed_kps.push(parsed);
