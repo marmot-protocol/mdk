@@ -860,7 +860,8 @@ other devices removed it. No new storage migration or background scheduler is in
 
 `wn daemon start` launches `wnd` in the background for the selected home. The daemon owns the Unix socket, writes
 `dev/wnd.pid`, records its socket in `dev/wnd.socket-path`, appends startup errors to `dev/wnd.log`, and hosts one
-`MarmotAppRuntime`. The runtime keeps long-lived relay subscriptions for local signing accounts using the daemon's
+`MarmotAppRuntime`. On Unix, `wn daemon start` sets `wnd.log` to `0600` and refuses a symlink or non-regular file in
+place of the log file (ancestor symlinks in `--logs-dir` remain allowed). The runtime keeps long-lived relay subscriptions for local signing accounts using the daemon's
 discovery and account-relay defaults, and updates them automatically after identity, group, and message mutations
 forwarded through it.
 

@@ -366,6 +366,34 @@ fn daemon_pid_and_log_writers_create_private_files() {
 
 #[test]
 #[cfg(unix)]
+fn open_daemon_log_refuses_a_symlinked_log_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let target = home.path().join("victim.log");
+    std::fs::write(&target, b"keep\n").expect("write target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("set mode");
+
+    let logs_dir = home.path().join("logs");
+    std::fs::create_dir(&logs_dir).expect("create logs dir");
+    let log_path = logs_dir.join("wnd.log");
+    symlink(&target, &log_path).expect("symlink log");
+
+    assert!(open_daemon_log(&log_path).is_err());
+    assert_eq!(std::fs::read(&target).expect("read target"), b"keep\n");
+    assert_eq!(
+        target
+            .metadata()
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn daemon_socket_parent_rejects_symlink_without_chmodding_target() {
     use std::os::unix::fs::symlink;
 
