@@ -689,10 +689,14 @@ These are real simulator scenarios that are still tied to Rust harness details.
 
 ### `convergence-e2e-group-events/v1`
 
-- Setup: Alice creates a four-member group. Alice and Bob race invite commits and each branch has an app payload. Carol
-  and Frank ingest through the real Nostr peeler path.
-- Expected: observers accept the selected branch payload, exclude the losing branch payload, and converge at epoch 2.
-- Reason: the trace does not yet carry enough selected-branch detail for a portable fixture.
+- Replay: `scenario_report_records_convergence_e2e_group_events` uses the observer prefix of
+  `convergence-e2e-delivery/v1` generator 2, seed 99, cases 2 (FIFO) and 1 (applications first).
+  Alice invites David then Grace while Bob invites Eve. Both branches publish a payload.
+- Expected: Carol and Frank stay at epoch 1 on the initial virtual tick. After 1,000 ms each reports one
+  1→3 change, adds David and Grace, and sees only Alice’s payload. Neither retracts Bob’s parked payload.
+  Stopping before the founder drain isolates the two reported changes.
+- The separate equal-depth harness race (`convergence_e2e_from_peeler_ingest_to_group_events`) checks
+  the winning identity at epoch 2, input dispositions and quiescence.
 
 ### `welcome_before_commit_rejects_commit_echo_cleanly_via_harness`
 
@@ -849,6 +853,10 @@ See also the separate public companions below; they do not replace this engine o
   ticks the founders, accepts outstanding outbound work, runs an active bidirectional decryptability probe, and
   observes the founders exactly.
 - Pressure: duplicate, delay, release, and reorder before observer clients tick.
+- Replay: `convergence_e2e_delivery_family_runs_generated_variants` checks all 12 seed 99 inputs
+  against single-case regeneration. It executes each distinct schedule once, including its expectations.
+  The first representatives are 0 (release), 1 (reverse), 2 (FIFO), 4 (duplicate then reverse),
+  6 (duplicate) and 7 (deliver before release).
 - Expected: the mid-schedule observation stays branch-dependent, and so does the selected branch itself — app-witness
   scoring can hand the win to either committer depending on the delivery schedule, and the losing branch's commits
   deliberately remain reconsiderable deferred candidates on non-committing clients. The generated expectations

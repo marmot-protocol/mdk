@@ -13,11 +13,11 @@ use cgka_conformance_simulator::{
     ScenarioTransportClass, SubjectOutboundOutcome, TraceExpectation, TransportBus, VectorFixture,
     compare_trace_expectations, compile_scenario, generate_admin_churn_family,
     generate_bounded_convergence_pressure_family, generate_convergence_chaos_family,
-    generate_convergence_e2e_delivery_family, generate_send_leave_family, observe_client,
-    observe_client_exact, run_generated_case_report, run_generated_case_report_with_storage_mode,
-    run_scenario_report, run_scenario_report_with_outcomes,
-    run_scenario_report_with_outcomes_and_storage_mode, run_scenario_spec,
-    run_vector_fixture_report, run_vector_fixture_report_with_storage_mode,
+    generate_convergence_e2e_delivery_case, generate_convergence_e2e_delivery_family,
+    generate_send_leave_family, observe_client, observe_client_exact, run_generated_case_report,
+    run_generated_case_report_with_storage_mode, run_scenario_report,
+    run_scenario_report_with_outcomes, run_scenario_report_with_outcomes_and_storage_mode,
+    run_scenario_spec, run_vector_fixture_report, run_vector_fixture_report_with_storage_mode,
 };
 use cgka_engine::ManualConvergenceClock;
 use cgka_engine::openmls_projection::{OpenMlsContentKind, project_mls_message};
@@ -1424,28 +1424,43 @@ async fn convergence_e2e_delivery_family_runs_generated_variants() {
         "generated cases should include reordered-delivery variants"
     );
 
+    let mut schedules = Vec::new();
     for (case_index, case) in cases.iter().enumerate() {
         assert_eq!(case.family_name, "convergence-e2e-delivery/v1");
         assert_eq!(case.generator_version, "2");
         assert_eq!(case.seed, 99);
         assert_eq!(case.case_index, case_index as u64);
 
-        let report = run_generated_case_report(case, None)
-            .await
-            .expect("generated convergence variant reports");
-        assert!(report.invariant_failures.is_empty());
-        assert!(
-            report.expectation_failures.is_empty(),
-            "case {case_index} failed generated expectations: {:?}",
-            report.expectation_failures
+        assert_eq!(
+            *case,
+            generate_convergence_e2e_delivery_case(99, case.case_index)
         );
-        assert_real_peeler_convergence_trace(report.observed_trace.as_ref().expect("trace"));
+
+        // Compare the entire input, including selectors and expectations.
+        // Only the replay index and its two labels vary between repeats.
+        let mut schedule = case.clone();
+        schedule.case_index = 0;
+        schedule.scenario.name.clear();
+        let ScenarioStep::CreateGroup { name, .. } = &mut schedule.scenario.steps[0] else {
+            panic!("expected founding group")
+        };
+        name.clear();
+        if schedules.contains(&schedule) {
+            continue;
+        }
+        schedules.push(schedule);
+
+        let report = assert_strict_generated_case(case).await;
+        assert_real_peeler_convergence_trace(
+            &report.observed_trace.as_ref().expect("trace").observations,
+        );
         assert!(
             !report.epoch_change_observations.is_empty(),
             "case {case_index} produced no epoch-change observations; steps={:?}",
             report.step_log,
         );
     }
+    assert!(schedules.len() >= 6, "seed 99 lost a delivery schedule");
 }
 
 /// Runs independent generated chaos cases concurrently across the multi-thread
@@ -2328,34 +2343,85 @@ async fn convergence_e2e_from_peeler_ingest_to_group_events() {
 
 #[tokio::test]
 async fn scenario_report_records_convergence_e2e_group_events() {
-    let spec = convergence_e2e_group_events_spec();
-
-    let report = run_scenario_report(&spec, None)
-        .await
-        .expect("scenario reports");
-
-    assert!(report.invariant_failures.is_empty());
-    assert_real_peeler_convergence_trace(report.observed_trace.as_ref().expect("trace"));
-    assert_eq!(report.epoch_change_observations.len(), 2);
-    // Bob's losing branch is still adoptable, so each observer parks his payload
-    // rather than retracting one it never delivered. The report must attribute
-    // no withdrawal at all.
-    assert_eq!(
-        report
-            .app_invalidation_observations
+    // Seed 99, generator 2. Keep the FIFO control and replay the reverse
+    // schedule, where both application witnesses arrive before the commits.
+    for (index, reversed) in [(2, false), (1, true)] {
+        let mut spec = generate_convergence_e2e_delivery_case(99, index).scenario;
+        spec.name = "convergence-e2e-group-events/v1".into();
+        // Stop at the observers. The family tail drains the founders and
+        // adds unrelated events to the flattened report.
+        let checkpoint = spec
+            .steps
             .iter()
-            .map(|invalidation| (invalidation.client.as_str(), invalidation.reason.as_str()))
-            .collect::<Vec<_>>(),
-        Vec::new(),
-        "{:#?}",
-        report.app_invalidation_observations
-    );
-    assert!(
-        report
-            .step_log
-            .iter()
-            .any(|entry| entry.step_type == "clear_events")
-    );
+            .position(|step| matches!(step, ScenarioStep::Observe { .. }))
+            .expect("observer checkpoint");
+        spec.steps.truncate(checkpoint);
+        assert!(matches!(spec.steps.pop(), Some(ScenarioStep::Tick { .. })));
+        assert!(matches!(spec.steps.pop(), Some(ScenarioStep::DeliverAll)));
+        if reversed {
+            let Some(ScenarioStep::ReorderMessages { order }) = spec.steps.last() else {
+                panic!("expected application-first delivery")
+            };
+            assert_eq!(order.len(), 8);
+            assert!(
+                order[..2]
+                    .iter()
+                    .all(|selector| selector.class == Some(ScenarioTransportClass::Application))
+            );
+        } else {
+            assert!(matches!(
+                spec.steps.last(),
+                Some(ScenarioStep::SendAppMessage { .. })
+            ));
+        }
+
+        let observers = &["carol", "frank"];
+        spec.steps.extend([
+            ScenarioStep::DeliverAll,
+            ScenarioStep::AdvanceTime { delta_ms: 0 },
+            tick(observers),
+            observe(observers),
+            ScenarioStep::AdvanceTime { delta_ms: 1_000 },
+            tick(observers),
+            observe(observers),
+        ]);
+        let report = run_scenario_report(&spec, None)
+            .await
+            .expect("scenario reports");
+        assert!(
+            report.invariant_failures.is_empty(),
+            "case {index}: {:?}",
+            report.invariant_failures
+        );
+        let trace = report.observed_trace.as_ref().expect("trace");
+        let (open, settled) = trace.observations.split_at(2);
+        for observer in open {
+            assert_eq!(observer.epoch, 1);
+            assert!(observer.received_payloads.is_empty());
+            assert!(observer.epoch_changes.is_empty());
+            assert!(observer.added_members.is_empty());
+            assert!(observer.removed_members.is_empty());
+            assert!(observer.withdrawn_added_members.is_empty());
+        }
+        assert_eq!(settled.len(), 2);
+        assert_real_peeler_convergence_trace(settled);
+        assert_eq!(
+            report
+                .epoch_change_observations
+                .iter()
+                .map(|event| (event.client.as_str(), event.from, event.to))
+                .collect::<Vec<_>>(),
+            [("carol", 1, 3), ("frank", 1, 3)]
+        );
+        // Bob's payload was parked, never shown, so neither observer can retract it.
+        assert!(report.app_invalidation_observations.is_empty());
+        assert!(
+            report
+                .step_log
+                .iter()
+                .any(|entry| entry.step_type == "clear_events")
+        );
+    }
 }
 
 #[tokio::test]
@@ -2440,45 +2506,6 @@ async fn canonical_vector_fixtures_match_generated_traces() {
             .expect("successful fixture report has an observed trace");
         assert_vector_fixture_matches(fixture_name, &fixture, observed_trace);
     }
-}
-
-fn convergence_e2e_group_events_spec() -> ScenarioSpec {
-    let mut spec = joined_scenario(
-        "convergence-e2e-group-events/v1",
-        "convergence-e2e",
-        &["bob", "carol", "frank"],
-    );
-    spec.clients
-        .extend(["david", "eve", "grace"].map(str::to_owned));
-    spec.steps.extend([
-        ScenarioStep::ClearEvents {
-            clients: vec!["alice".into(), "bob".into(), "carol".into(), "frank".into()],
-        },
-        ScenarioStep::InviteMembers {
-            inviter: "alice".into(),
-            invitees: vec!["david".into()],
-            pending: "alice-invite-david".into(),
-        },
-        ScenarioStep::accept_publication("alice", "alice-invite-david"),
-        ScenarioStep::InviteMembers {
-            inviter: "alice".into(),
-            invitees: vec!["grace".into()],
-            pending: "alice-invite-grace".into(),
-        },
-        ScenarioStep::accept_publication("alice", "alice-invite-grace"),
-        ScenarioStep::InviteMembers {
-            inviter: "bob".into(),
-            invitees: vec!["eve".into()],
-            pending: "bob-invite-eve".into(),
-        },
-        ScenarioStep::accept_publication("bob", "bob-invite-eve"),
-        send("alice", "alice canonical payload"),
-        send("bob", "bob losing payload"),
-        ScenarioStep::DeliverAll,
-        tick(&["carol", "frank"]),
-        observe(&["carol", "frank"]),
-    ]);
-    spec
 }
 
 fn assert_canonical_scenario_input_ledger(
@@ -2643,14 +2670,13 @@ fn assert_canonical_application_event(
 /// Pins the settled branch every legacy observation in the convergence-E2E
 /// shape must report: alice's branch carries two invites to bob's one, so
 /// depth decides it for every observer that has been handed both.
-fn assert_real_peeler_convergence_trace(trace: &ScenarioTrace) {
+fn assert_real_peeler_convergence_trace(observations: &[ClientObservation]) {
     // The settle tail observes the founders with `observe_client_exact` after
     // canonical branch selection; those snapshots must agree with each other,
     // and the family's own `clients_exactly_equivalent` expectation carries
     // the exact claim. The branch-shape checks below apply to the legacy
     // observations only.
-    let mut settled = trace
-        .observations
+    let mut settled = observations
         .iter()
         .filter(|observation| observation.canonical_state.is_some());
     if let Some(first) = settled.next() {
@@ -2659,7 +2685,7 @@ fn assert_real_peeler_convergence_trace(trace: &ScenarioTrace) {
             assert_eq!(observation.member_count, first.member_count);
         }
     }
-    for observation in &trace.observations {
+    for observation in observations {
         if observation.canonical_state.is_some() {
             continue;
         }
