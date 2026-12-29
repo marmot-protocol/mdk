@@ -3,7 +3,7 @@
     reason = "test fixtures create files, directories and sockets under temporary directories"
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
@@ -11,6 +11,7 @@ use marmot_account::{
     AccountHome, AccountHomeError, AccountHomeResult, AccountSecretStore, AccountSetupKind,
     AccountSetupPhase, AccountSetupState, AccountSummary, ExternalSecretMode, KeychainSecretStore,
     LocalFileSecretStore, Nip46Removal, Nip46SessionRecord, PendingCredentialCleanupReport,
+    ReplaceableRecordAnswers,
 };
 use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
@@ -2287,6 +2288,69 @@ fn replaceable_record_floors_only_advance_and_survive_reopen() {
             0o600
         );
     }
+}
+
+/// A floor gives way to an earlier version only after relays refused the one at
+/// it, once per refusal, and never falls behind a version that a relay accepted.
+#[test]
+fn a_refused_replaceable_record_floor_gives_way_once() {
+    use Step::{Accepted, Refused, Save};
+    enum Step {
+        Save(u64),
+        Accepted(u64),
+        Refused(u64),
+    }
+    let root = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(root.path())
+        .create_nostr_account()
+        .unwrap();
+    let account = account.label.as_str();
+
+    // After each step: the floor, the newest accepted and the refused version.
+    let steps = [
+        (Save(20), (20, 0, 0), "first version"),
+        (Refused(19), (20, 0, 0), "an older version was refused"),
+        (Accepted(20), (20, 20, 0), "a relay has it"),
+        (Refused(20), (20, 20, 0), "another relay refused it"),
+        (Save(40), (40, 20, 0), "later version"),
+        (Save(30), (40, 20, 0), "nobody refused 40"),
+        (Refused(40), (40, 20, 40), "refused"),
+        (Accepted(40), (40, 40, 0), "one relay took it after all"),
+        (Save(60), (60, 40, 0), "later version"),
+        (Refused(60), (60, 40, 60), "refused"),
+        (Save(10), (40, 40, 0), "not behind the accepted one"),
+        (Save(41), (41, 40, 0), "later version"),
+        (Refused(41), (41, 40, 41), "refused"),
+        (Save(41), (41, 40, 0), "a new version with the same date"),
+        (Save(15), (41, 40, 0), "nobody refused the new one"),
+    ];
+    for (step, (floor, accepted, refused), what) in steps {
+        // A new handle each time: what counts is what is stored.
+        let home = AccountHome::open(root.path());
+        match step {
+            Save(at) => home.advance_replaceable_record_floor(account, 3, at),
+            Accepted(at) => home.record_replaceable_answers(account, &[(3, at, true)]),
+            Refused(at) => home.record_replaceable_answers(account, &[(3, at, false)]),
+        }
+        .unwrap();
+        let floors = home.replaceable_record_floors(account).unwrap();
+        let answers = home.replaceable_record_answers(account).unwrap();
+        assert_eq!(floors, BTreeMap::from([(3, floor)]), "{what}");
+        assert_eq!(
+            answers.get(&3).copied().unwrap_or_default(),
+            ReplaceableRecordAnswers { accepted, refused },
+            "{what}"
+        );
+    }
+    #[cfg(unix)]
+    assert_eq!(
+        mode(
+            AccountHome::open(root.path())
+                .account_dir(account)
+                .join("replaceable-answers.json")
+        ),
+        0o600
+    );
 }
 
 /// Owed relay-list replication survives a reopen as owner-only bytes and

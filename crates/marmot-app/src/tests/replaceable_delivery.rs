@@ -1,10 +1,11 @@
 //! Replaceable identity records keep reaching relays a one-ack quorum
 //! cancelled (mdk#2216). Saves still return on the first acknowledgement.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cgka_traits::TransportEndpoint;
+use cgka_traits::{TransportEndpoint, TransportEndpointRejectionCategory};
 use marmot_account::AccountHome;
 use transport_nostr::DirectoryRelayEventRecord;
 use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
@@ -12,8 +13,8 @@ use transport_nostr_peeler::NostrTransportEvent;
 
 use super::{MemberResolutionDirectoryFetcher, ScriptedPushRelayClient};
 use crate::{
-    AccountRelayListBootstrap, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA, MarmotApp,
-    MarmotAppConfig, MarmotRelayPlane, UserProfileMetadata,
+    AccountRelayListBootstrap, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA, ManualSessionClock,
+    MarmotApp, MarmotAppConfig, MarmotRelayPlane, UserProfileMetadata,
 };
 
 const FAST: &str = "wss://fast.example";
@@ -667,6 +668,248 @@ async fn a_version_beyond_the_future_limit_neither_dates_nor_undoes_a_profile_sa
         serde_json::json!({"name": "Here", "about": "Here", "lud16": "new@pay.example"})
     );
     runtime.shutdown().await;
+}
+
+const MINUTE: u64 = 60;
+const DAY: u64 = 24 * 60 * MINUTE;
+const RECORD_KINDS: [u64; 4] = [
+    KIND_NOSTR_METADATA,
+    KIND_NOSTR_CONTACT_LIST,
+    KIND_NIP65_RELAY_LIST,
+    KIND_MARMOT_INBOX_RELAY_LIST,
+];
+
+/// [`quorum_app`] under a clock the test moves, and the second it starts at.
+fn clocked_quorum_app() -> (
+    tempfile::TempDir,
+    MarmotApp,
+    Arc<ScriptedPushRelayClient>,
+    String,
+    ManualSessionClock,
+    u64,
+) {
+    let (directory, app, relay, label) = quorum_app();
+    let clock = ManualSessionClock::from_system_now();
+    let now = clock.wall_secs();
+    let app = app.with_session_clock_for_test(clock.clone());
+    (directory, app, relay, label, clock, now)
+}
+
+fn reopened(
+    directory: &tempfile::TempDir,
+    relay: &Arc<ScriptedPushRelayClient>,
+    clock: &ManualSessionClock,
+) -> MarmotApp {
+    MarmotApp::with_relay(directory.path(), FAST)
+        .with_test_relay_client(relay.clone())
+        .with_session_clock_for_test(clock.clone())
+}
+
+/// Every relay refuses these records, as relays do with a date too far ahead.
+fn refuse_records(relay: &ScriptedPushRelayClient, kinds: &[u64]) {
+    for kind in kinds {
+        for url in [FAST, SLOW] {
+            relay.refuse_publishes_of_kind_at(
+                *kind,
+                url,
+                TransportEndpointRejectionCategory::Invalid,
+            );
+        }
+    }
+}
+
+/// Save each of [`RECORD_KINDS`] once, whatever the relays answer.
+async fn save_every_record(app: &MarmotApp, label: &str) {
+    let _ = app
+        .publish_account_relay_lists(label, two_relay_bootstrap())
+        .await;
+    let _ = app
+        .publish_user_profile(label, named_profile("Saved"), two_relay_bootstrap())
+        .await;
+    let _ = app
+        .publish_account_follow_list(label, &[], two_relay_bootstrap())
+        .await;
+}
+
+/// The dates of the versions of `kind` sent so far.
+fn authored_dates(relay: &ScriptedPushRelayClient, kind: u64) -> BTreeSet<u64> {
+    let sent = relay.attempted_events().into_iter();
+    sent.filter(|event| event.kind == kind)
+        .map(|event| event.created_at)
+        .collect()
+}
+
+/// While this device's clock was a day ahead, relays refused what it saved.
+/// With the clock right again, the dates left behind must not date the next
+/// saves, or relays refuse them too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_save_from_beyond_the_future_limit_does_not_date_later_ones() {
+    let (_directory, app, relay, label, clock, now) = clocked_quorum_app();
+    clock.advance_secs(DAY);
+    // Generated setup keeps its profile here before a relay has it.
+    let kept = UserProfileMetadata {
+        created_at: clock.wall_secs() - 1,
+        ..named_profile("Kept")
+    };
+    app.directory()
+        .remember_directory_profile(&label, &kept)
+        .unwrap();
+    refuse_records(&relay, &RECORD_KINDS);
+    save_every_record(&app, &label).await;
+
+    clock.set_wall_ms(now * 1000);
+    relay.stop_refusing_publishes();
+    // A setup that starts again publishes the same four records.
+    app.publish_generated_account_bootstrap(&label, two_relay_bootstrap(), &kept)
+        .await
+        .unwrap();
+    save_every_record(&app, &label).await;
+
+    for kind in RECORD_KINDS {
+        assert_eq!(
+            authored_dates(&relay, kind),
+            BTreeSet::from([now, now + 1, now + DAY]),
+            "kind {kind}: the refused save and the two after it"
+        );
+    }
+}
+
+/// Relays took the saves made ten minutes ahead, and refused those a day
+/// ahead. They keep the first over any dated earlier, so the next saves
+/// follow those and not the refused ones, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_refused_save_the_accepted_one_before_it_dates_later_ones() {
+    let (directory, app, relay, label, clock, now) = clocked_quorum_app();
+    let accepted = now + 10 * MINUTE;
+    clock.set_wall_ms(accepted * 1000);
+    save_every_record(&app, &label).await;
+    clock.set_wall_ms((now + DAY) * 1000);
+    refuse_records(&relay, &RECORD_KINDS);
+    save_every_record(&app, &label).await;
+    drop(app);
+
+    clock.set_wall_ms(now * 1000);
+    relay.stop_refusing_publishes();
+    save_every_record(&reopened(&directory, &relay, &clock), &label).await;
+
+    for kind in RECORD_KINDS {
+        assert_eq!(
+            authored_dates(&relay, kind),
+            BTreeSet::from([accepted, accepted + 1, now + DAY]),
+            "kind {kind}: the accepted save, the refused one and the one after them"
+        );
+    }
+}
+
+/// The save that takes the place of a refused one counts itself: without an
+/// answer it dates the next ones, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_save_after_a_refused_one_dates_later_ones() {
+    let (directory, app, relay, label, clock, now) = clocked_quorum_app();
+    let accepted = now + 10 * MINUTE;
+    clock.set_wall_ms(accepted * 1000);
+    save_every_record(&app, &label).await;
+    clock.set_wall_ms((now + DAY) * 1000);
+    refuse_records(&relay, &RECORD_KINDS);
+    save_every_record(&app, &label).await;
+
+    clock.set_wall_ms(now * 1000);
+    relay.stop_refusing_publishes();
+    relay.fail_publishes_as_possibly_exposed();
+    save_every_record(&app, &label).await;
+    save_every_record(&app, &label).await;
+    drop(app);
+    save_every_record(&reopened(&directory, &relay, &clock), &label).await;
+
+    let after_the_accepted_one = (accepted..=accepted + 3).chain([now + DAY]);
+    let expected = after_the_accepted_one.collect::<BTreeSet<_>>();
+    for kind in RECORD_KINDS {
+        assert_eq!(authored_dates(&relay, kind), expected, "kind {kind}");
+    }
+}
+
+/// A save whose answer never came may be on a relay, and this device's clock
+/// may have fallen behind since. So the next saves are dated after it, also
+/// after a restart, until relays refuse a date that far ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_save_dates_later_ones_until_relays_refuse() {
+    let (directory, app, relay, label, clock, now) = clocked_quorum_app();
+    clock.advance_secs(DAY);
+    relay.fail_publishes_as_possibly_exposed();
+    save_every_record(&app, &label).await;
+    drop(app);
+
+    clock.set_wall_ms(now * 1000);
+    relay.allow_publishes();
+    refuse_records(&relay, &RECORD_KINDS);
+    let app = reopened(&directory, &relay, &clock);
+    save_every_record(&app, &label).await;
+    let unanswered_and_refused = BTreeSet::from([now + DAY, now + DAY + 1]);
+    for kind in RECORD_KINDS {
+        assert_eq!(authored_dates(&relay, kind), unanswered_and_refused);
+    }
+
+    relay.stop_refusing_publishes();
+    save_every_record(&app, &label).await;
+    for kind in RECORD_KINDS {
+        assert!(authored_dates(&relay, kind).contains(&now), "kind {kind}");
+    }
+}
+
+/// A relay can take one list of a save and refuse the other. The save fails,
+/// but the list it took still dates the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_accepted_in_part_dates_later_ones_record_by_record() {
+    let (_directory, app, relay, label, clock, now) = clocked_quorum_app();
+    clock.advance_secs(DAY);
+    refuse_records(&relay, &[KIND_MARMOT_INBOX_RELAY_LIST]);
+    app.publish_account_relay_lists(&label, two_relay_bootstrap())
+        .await
+        .expect_err("the inbox list is refused");
+
+    clock.set_wall_ms(now * 1000);
+    relay.stop_refusing_publishes();
+    app.publish_account_relay_lists(&label, two_relay_bootstrap())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        authored_dates(&relay, KIND_NIP65_RELAY_LIST),
+        BTreeSet::from([now + DAY, now + DAY + 1])
+    );
+    assert_eq!(
+        authored_dates(&relay, KIND_MARMOT_INBOX_RELAY_LIST),
+        BTreeSet::from([now, now + DAY])
+    );
+}
+
+/// A relay that answers `duplicate` holds the version, as after a lost answer.
+/// It dates the next saves, although another relay refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_that_a_relay_holds_already_dates_later_ones() {
+    let (_directory, app, relay, label, clock, now) = clocked_quorum_app();
+    clock.advance_secs(DAY);
+    for kind in RECORD_KINDS {
+        for (url, answer) in [
+            (FAST, TransportEndpointRejectionCategory::Duplicate),
+            (SLOW, TransportEndpointRejectionCategory::Invalid),
+        ] {
+            relay.refuse_publishes_of_kind_at(kind, url, answer);
+        }
+    }
+    save_every_record(&app, &label).await;
+
+    clock.set_wall_ms(now * 1000);
+    relay.stop_refusing_publishes();
+    save_every_record(&app, &label).await;
+
+    for kind in RECORD_KINDS {
+        assert_eq!(
+            authored_dates(&relay, kind),
+            BTreeSet::from([now + DAY, now + DAY + 1]),
+            "kind {kind}"
+        );
+    }
 }
 
 fn newest_authored(relay: &ScriptedPushRelayClient, kind: u64) -> u64 {

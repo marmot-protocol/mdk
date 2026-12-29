@@ -2416,6 +2416,7 @@ impl MarmotApp {
         // storage so a transient local storage read/write error never discards
         // externally confirmed publications.
         let results = self.complete_published_batch(
+            label,
             QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone()),
             &requests,
             outcomes,

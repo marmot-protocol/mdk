@@ -87,12 +87,12 @@ impl MarmotApp {
                 .unwrap_or_default();
             let seen = current.created_at;
             let mut profile = edit(current);
-            let event = NostrTransportEvent::new_unsigned(
+            let event = NostrTransportEvent::new_unsigned_at(
                 account.account_id_hex.clone(),
                 KIND_NOSTR_METADATA,
                 Vec::new(),
                 serde_json::to_string(&profile_content_json(&profile))?,
-                &cgka_traits::SystemWallClock,
+                self.wall_now_seconds(),
             );
             let created_at =
                 self.reserve_replaceable_identity_created_at_after(label, &event, seen)?;
@@ -102,12 +102,7 @@ impl MarmotApp {
                 crate::sign_replaceable_identity_event_at(nostr_signer.clone(), &event, created_at)
                     .await?;
             let outcome = self
-                .publish_replaceable_event(
-                    &account.account_id_hex,
-                    nostr_signer.clone(),
-                    &endpoints,
-                    &event,
-                )
+                .publish_replaceable_event(&account, nostr_signer.clone(), &endpoints, &event)
                 .await?;
             if outcome.accepted.is_empty() {
                 return Err(AppError::Publish(
@@ -278,12 +273,12 @@ impl MarmotApp {
             .sign_replaceable_identity_event(
                 label,
                 nostr_signer.clone(),
-                &NostrTransportEvent::new_unsigned(
+                &NostrTransportEvent::new_unsigned_at(
                     account.account_id_hex.clone(),
                     KIND_NOSTR_CONTACT_LIST,
                     tags,
                     content,
-                    &cgka_traits::SystemWallClock,
+                    self.wall_now_seconds(),
                 ),
             )
             .await?;
@@ -291,7 +286,7 @@ impl MarmotApp {
         if let Some(edited_at) = edited_at {
             self.require_current_follow_list(&account.account_id_hex, edited_at)?;
         }
-        self.publish_replaceable_event(&account.account_id_hex, nostr_signer, &endpoints, &event)
+        self.publish_replaceable_event(&account, nostr_signer, &endpoints, &event)
             .await?;
         // Publishing a local kind-3 list must make its own cached edge set
         // immediately available to the bindings, without admitting every

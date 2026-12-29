@@ -50,7 +50,8 @@
 //! the relay recovers or is removed from the account's relay list. Likewise,
 //! `replaceable_record_floors` is keyed by `(pubkey, kind)`, so a far-future
 //! floor authored under an earlier recovery key pauses replacement pointers
-//! even after recovery-word rotation until wall time catches up.
+//! even after recovery-word rotation until wall time catches up, unless
+//! relays refused the pointer that set it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -1124,7 +1125,7 @@ impl AppClient {
             .await?;
         let outcome = self
             .app
-            .publish_replaceable_event(&summary.account_id_hex, signer, &endpoints, &event)
+            .publish_replaceable_event(&summary, signer, &endpoints, &event)
             .await
             // No host sees a pass: a size refusal by every relay is logged as
             // one and retried like any refused pointer (mdk#2334).

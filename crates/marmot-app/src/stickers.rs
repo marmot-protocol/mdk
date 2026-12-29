@@ -1139,7 +1139,7 @@ async fn publish_account_event(
     let signer = app.account_signer_for_summary(&account)?;
     let outcome = app
         .publish_replaceable_event(
-            &context.account_id_hex,
+            &account,
             signer.as_nostr_signer(),
             &context.endpoints,
             &transport_event,

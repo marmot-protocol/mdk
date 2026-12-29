@@ -15,7 +15,11 @@
 //!   it, and a newer list a read finds is adopted the same way: every relay
 //!   owes the newer list instead, and a newer NIP-65 list decides which
 //!   relays count as advertised. Newer means a later `created_at`, or the
-//!   lower id at the same one, as relays decide. Nothing here signs a list.
+//!   lower id at the same one, as relays decide. A recorded list from beyond
+//!   the directory's future limit also gives way to one this account signs
+//!   later with the same or an earlier date. It gets such a date only once
+//!   relays refused the recorded one. Resent, that would undo the new list as
+//!   soon as relays accept its date. Nothing here signs a list.
 //!   Resending an exact signed list is always safe: a relay holding a newer
 //!   one keeps it.
 //! - **One lock.** Every read-modify-write of the record and its backoff
@@ -364,6 +368,14 @@ impl MarmotApp {
             return Ok(());
         };
         for event in list_events {
+            // A list from beyond the limit that is dated after the floor, or like
+            // this one, is one that relays refused. This one takes its place.
+            let floor = self.replaceable_identity_floor(label, &event.pubkey, event.kind)?;
+            replication.events.retain(|recorded| {
+                recorded.kind != event.kind
+                    || !self.beyond_future_limit(recorded.created_at)
+                    || (recorded.created_at <= floor && recorded.created_at != event.created_at)
+            });
             replication.adopt(event.clone());
         }
         self.store_relay_list_replication(label, Some(&replication))
@@ -518,6 +530,8 @@ impl MarmotApp {
         let outcomes = relay_client
             .publish_events_for_account(&account_id, resends)
             .await;
+        let events = resends.iter().map(|resend| &resend.event);
+        self.record_replaceable_answers(&account.label, events.zip(&outcomes));
         tracing::debug!(
             target: "marmot_app",
             method = "resend_relay_lists",

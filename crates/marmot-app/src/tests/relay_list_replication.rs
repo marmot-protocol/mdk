@@ -6,20 +6,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cgka_traits::TransportEndpoint;
+use cgka_traits::{TransportEndpoint, TransportEndpointRejectionCategory};
 use marmot_account::AccountHome;
 use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+use transport_nostr_peeler::NostrTransportEvent;
 
 use super::ScriptedPushRelayClient;
 use crate::relay_list_replication::RelayListAvailability;
 use crate::{
-    AccountRelayListBootstrap, AccountSetupReadiness, AccountSetupRequest, MarmotApp,
-    MarmotAppRuntime, UserProfileMetadata,
+    AccountRelayListBootstrap, AccountSetupReadiness, AccountSetupRequest, ManualSessionClock,
+    MarmotApp, MarmotAppRuntime, UserProfileMetadata,
 };
 
 const ADVERTISED: &str = "wss://advertised.example";
 const SECONDARY: &str = "wss://secondary.example";
 const LISTS: [u64; 2] = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST];
+const DAY: u64 = 24 * 60 * 60;
 
 fn endpoint(url: &str) -> TransportEndpoint {
     TransportEndpoint(url.to_owned())
@@ -321,6 +323,168 @@ async fn a_newer_list_replaces_the_owed_one() {
         1,
         "the still-current inbox list is"
     );
+}
+
+/// Every relay refuses the lists, as relays do with a date too far ahead.
+fn refuse_lists(relay: &ScriptedPushRelayClient) {
+    for kind in LISTS {
+        for url in [ADVERTISED, SECONDARY] {
+            relay.refuse_publishes_of_kind_at(
+                kind,
+                url,
+                TransportEndpointRejectionCategory::Invalid,
+            );
+        }
+    }
+}
+
+/// An account whose setup, with a clock a day ahead, signed two lists that
+/// every relay refused. They would take the lists now; the clock is still ahead.
+async fn setup_refused_a_day_ahead() -> (
+    tempfile::TempDir,
+    MarmotApp,
+    Arc<ScriptedPushRelayClient>,
+    String,
+    ManualSessionClock,
+) {
+    let (directory, app, relay, label) = bootstrap_app();
+    let clock = ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
+    clock.advance_secs(DAY);
+    refuse_lists(&relay);
+    app.publish_generated_account_bootstrap(
+        &label,
+        two_advertised(),
+        &UserProfileMetadata::default(),
+    )
+    .await
+    .err()
+    .expect("no relay takes the lists");
+    relay.stop_refusing_publishes();
+    (directory, app, relay, label, clock)
+}
+
+/// With the clock right again, the lists saved then replace the owed ones:
+/// resent, those would undo that save as soon as relays accept their date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_signed_later_replaces_an_owed_one_from_beyond_the_future_limit() {
+    let (_directory, app, relay, label, clock) = setup_refused_a_day_ahead().await;
+    clock.set_wall_ms(clock.wall_ms() - DAY * 1000);
+
+    app.publish_account_relay_lists(&label, two_advertised())
+        .await
+        .unwrap();
+    let saved = list_ids(&relay, ADVERTISED);
+    assert!(saved.iter().all(|ids| ids.len() == 1));
+
+    assert_eq!(
+        app.replicate_relay_lists(&label).await.unwrap(),
+        RelayListAvailability::Served
+    );
+    for url in [ADVERTISED, SECONDARY] {
+        assert_eq!(list_ids(&relay, url), saved, "{url} serves the saved lists");
+    }
+}
+
+/// Relays took the lists of a setup ten minutes ahead, and refused those of a
+/// day ahead. The lists saved then follow the accepted ones, so their date is
+/// beyond the limit as well. The refused ones are not owed any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_follows_an_accepted_one_replaces_the_refused_one() {
+    let (_directory, app, relay, label) = bootstrap_app();
+    let clock = ManualSessionClock::from_system_now();
+    let app = app.with_session_clock_for_test(clock.clone());
+    let now = clock.wall_secs();
+    let accepted = now + 10 * 60;
+    clock.set_wall_ms(accepted * 1000);
+    app.publish_generated_account_bootstrap(
+        &label,
+        two_advertised(),
+        &UserProfileMetadata::default(),
+    )
+    .await
+    .unwrap();
+    clock.set_wall_ms((now + DAY) * 1000);
+    refuse_lists(&relay);
+    app.publish_account_relay_lists(&label, two_advertised())
+        .await
+        .unwrap_err();
+    relay.stop_refusing_publishes();
+    clock.set_wall_ms(now * 1000);
+
+    app.publish_account_relay_lists(&label, two_advertised())
+        .await
+        .unwrap();
+    app.replicate_relay_lists(&label).await.unwrap();
+
+    for url in [ADVERTISED, SECONDARY] {
+        for kind in LISTS {
+            let newest = relay
+                .served_by(url, kind)
+                .into_iter()
+                .map(|list| list.created_at)
+                .max();
+            assert_eq!(newest, Some(accepted + 1), "{url} kind {kind}");
+        }
+    }
+}
+
+/// A refused list and the one signed next can have the same date, if both
+/// follow the same accepted list. The refused one gives way even if relays
+/// would keep it over the other for its lower id.
+#[test]
+fn a_refused_list_gives_way_to_the_next_one_of_the_same_date() {
+    let (_directory, app, _relay, label) = bootstrap_app();
+    let home = app.account_home();
+    let author = home.account(&label).unwrap().account_id_hex;
+    let date = crate::unix_now_seconds() + DAY;
+    let lists = |id: &str| {
+        let list = |kind| NostrTransportEvent {
+            id: id.repeat(64),
+            ..NostrTransportEvent::new_unsigned_at(author.clone(), kind, vec![], "".into(), date)
+        };
+        LISTS.map(list).to_vec()
+    };
+    app.begin_relay_list_replication(&label, lists("0"), &[endpoint(ADVERTISED)], &[])
+        .unwrap();
+    for kind in LISTS {
+        let reserve = || home.advance_replaceable_record_floor(&label, kind, date);
+        reserve().unwrap();
+        home.record_replaceable_answers(&label, &[(kind, date, false)])
+            .unwrap();
+        reserve().unwrap();
+    }
+
+    app.adopt_relay_list_replication_events(&label, &lists("1"))
+        .unwrap();
+
+    assert_eq!(app.recorded_relay_lists(&label).unwrap(), Some(lists("1")));
+}
+
+/// A relay takes the owed lists when they are resent. From then on it keeps
+/// them over any dated earlier, so the lists saved next are dated after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resent_list_from_beyond_the_future_limit_dates_later_ones() {
+    let (_directory, app, relay, label, clock) = setup_refused_a_day_ahead().await;
+    let ahead = clock.wall_secs();
+    assert_eq!(
+        app.replicate_relay_lists(&label).await.unwrap(),
+        RelayListAvailability::Served
+    );
+    clock.set_wall_ms(clock.wall_ms() - DAY * 1000);
+
+    app.publish_account_relay_lists(&label, two_advertised())
+        .await
+        .unwrap();
+
+    for kind in LISTS {
+        let served = relay.served_by(ADVERTISED, kind).into_iter();
+        assert_eq!(
+            served.map(|list| list.created_at).collect::<Vec<_>>(),
+            [ahead, ahead + 1],
+            "kind {kind}: the resent list and the one saved next"
+        );
+    }
 }
 
 /// Lists count as served only on a relay the current NIP-65 list advertises.

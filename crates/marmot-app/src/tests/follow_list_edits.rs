@@ -230,10 +230,11 @@ async fn an_edit_never_starts_from_an_older_list_than_the_one_seen() {
     }
     assert_eq!(fixture.published().await, (older, String::new()));
 
+    let account = fixture.app.account_home().account(&fixture.label).unwrap();
     fixture
         .app
         .publish_replaceable_event(
-            &fixture.account_id_hex,
+            &account,
             Arc::new(keys),
             std::slice::from_ref(&fixture.endpoint),
             &newer,
