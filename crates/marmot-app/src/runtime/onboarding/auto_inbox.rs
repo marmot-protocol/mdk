@@ -108,9 +108,9 @@ impl AccountSetup<'_> {
         c: &OnboardingCheckpoint,
         recommended: Option<&str>,
     ) -> (Vec<String>, Vec<String>) {
-        let indexers = self.onboarding_indexers(c);
+        let (discovery, indexers) = self.onboarding_discovery(c);
         let mut non_indexers = self
-            .onboarding_sources_with(c, OnboardingStep::InboxRelays, &[])
+            .onboarding_sources_with(c, OnboardingStep::InboxRelays, discovery, &[])
             .await;
         if let Some(relay) = recommended
             && !non_indexers

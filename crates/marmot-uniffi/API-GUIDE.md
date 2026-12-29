@@ -2185,7 +2185,7 @@ Observe onboarding snapshots for one account.
 
 **Current.**
 
-Change discovery sources for the workflow without modifying existing published account relay lists. When `OnboardingOptionsFfi.create_missing_inbox_list` is enabled, a complete lookup that confirms no kind-10050 inbox list exists can trigger automatic creation of the recommended inbox list.
+Change discovery sources for the workflow without modifying existing published account relay lists. These relays count as explicit choices even if the account is [restricted to selected relays](README.md#keeping-an-account-off-public-indexers). A restricted account always requires approval to create a missing inbox list. Otherwise, when `OnboardingOptionsFfi.create_missing_inbox_list` is enabled, a complete lookup that confirms no kind-10050 inbox list exists can trigger automatic creation of the recommended inbox list.
 
 ### `Marmot::run_onboarding`
 

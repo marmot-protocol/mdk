@@ -1061,6 +1061,13 @@ when the call that made it fails. Removing the account, or a failed setup
 that rolls a new account back, removes the choice too, so pass it again on the
 next attempt.
 
+On each interactive onboarding lookup or repair, MDK leaves the deployment's
+public indexers out of a restricted account's saved `discovery_relays`. If
+none remain, MDK uses the saved `default_relays`. Relays named by the account
+or explicitly chosen with `set_onboarding_discovery_relays` stay in use even
+when they also serve as public indexers. Changing the restriction preserves
+completed steps and pending repairs.
+
 A restricted lookup asks fewer places, so it never replaces a list it did not
 find. A signing `login` and the signer logins fail when the named relays do not
 serve the lists: with `DirectoryLookupIncomplete` when a relay did not finish
