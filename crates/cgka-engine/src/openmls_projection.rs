@@ -764,10 +764,14 @@ pub(crate) fn project_protocol_message(
 ///   - Retires `MessageState::Processed` commits and proposals **only** when
 ///     `source_epoch >= replacement_epoch`, which proves they belong to a taller
 ///     discarded fork rather than shared pre-fork history (every shared ancestor
-///     commit has `source_epoch < replacement_epoch`). Leaving pre-fork
-///     `Processed` commits untouched avoids spuriously re-issuing pre-fork
-///     `OwnCommitIntent`s, dropping owed pre-fork invite Welcomes, or condemning
-///     canonical pre-fork external ratchet-tree blobs.
+///     commit has `source_epoch < replacement_epoch`). Leaving `Processed`
+///     commits below `replacement_epoch` untouched avoids spuriously re-issuing
+///     pre-fork `OwnCommitIntent`s, dropping owed pre-fork invite Welcomes, or
+///     condemning canonical pre-fork external ratchet-tree blobs; to ensure
+///     fork-local own commits below `replacement_epoch` are never silently
+///     dropped either, `join_sibling_recovery_welcome` refuses auto-install and
+///     returns `AwaitingConfirmation` whenever the usable copy holds a retained
+///     `OwnCommitIntent` or owed outbound invite Welcome.
 ///
 /// `replacement_epoch` MUST come from the processed Welcome's own
 /// `MlsGroup::epoch()` — authenticated material this device derived locally —

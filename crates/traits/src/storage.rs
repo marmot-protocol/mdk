@@ -1481,7 +1481,14 @@ pub enum PrivateKeyPackageKind {
     /// Single-use private KeyPackage reserved exclusively for a `kind 479`
     /// sibling recovery grant targeting `group_id` (`mdk#5252`). Isolated from
     /// ordinary `kind 460` hand-off stock and `kind 461` joins.
-    SiblingRecovery { group_id: GroupId },
+    SiblingRecovery {
+        group_id: GroupId,
+        /// Expiry timestamp of the signed recovery grant using this KeyPackage,
+        /// once signed. Lets retention pruning reclaim expired grants without
+        /// waiting for the 30-day MLS KeyPackage lifetime.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_expires_at: Option<u64>,
+    },
     ReInitOffer {
         old_group_id: GroupId,
         old_leaf_index: u32,

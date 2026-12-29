@@ -1068,6 +1068,7 @@ impl<S: StorageProvider> Engine<S> {
                 || (matches!(
                     record.kind,
                     cgka_traits::storage::PrivateKeyPackageKind::Sibling
+                        | cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery { .. }
                 ) && recipient == Some(&record.recipient_slot))
         };
         if !private_storage(self.storage.as_ref())?

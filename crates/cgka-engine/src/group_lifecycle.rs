@@ -2108,7 +2108,7 @@ impl<S: StorageProvider> Engine<S> {
                     continue;
                 };
                 if offer.group_id != candidate.group_id
-                    || self.wall_clock.now().0 > offer.expires_at
+                    || self.wall_clock.now().0 >= offer.expires_at
                     || live_token.as_slice() != offer.local_state_token.as_slice()
                 {
                     continue;
@@ -2214,13 +2214,48 @@ impl<S: StorageProvider> Engine<S> {
         Ok(Some(welcome))
     }
 
+    fn cleanup_retired_sibling_recovery_offer_kp(
+        storage: &S,
+        candidate: Option<PendingWelcome>,
+    ) -> Result<(), EngineError> {
+        let Some(candidate) = candidate else {
+            return Ok(());
+        };
+        let Ok(welcome) = serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
+        else {
+            return Ok(());
+        };
+        if welcome.source.0 != SIBLING_RECOVERY_WELCOME_SOURCE {
+            return Ok(());
+        }
+        let Ok(offer) =
+            crate::sibling_recovery::StoredSiblingRecoveryOffer::decode(&welcome.payload)
+        else {
+            return Ok(());
+        };
+        if let Some(record) =
+            crate::private_key_packages::issued_record(storage, &offer.key_package_ref)?
+            && matches!(
+                record.kind,
+                PrivateKeyPackageKind::SiblingRecovery { ref group_id, .. }
+                    if group_id == &offer.group_id
+            )
+        {
+            crate::private_key_packages::delete_issued(storage, &record)?;
+        }
+        Ok(())
+    }
+
     fn finish_failed_rejoin(
         &self,
         welcome_id: &MessageId,
         error: &EngineError,
     ) -> Result<(), EngineError> {
         if terminal_welcome_error(error) {
-            self.storage.take_welcome(welcome_id)?;
+            self.storage.with_transaction(|storage| {
+                let taken = storage.take_welcome(welcome_id)?;
+                Self::cleanup_retired_sibling_recovery_offer_kp(storage, Some(taken))
+            })?;
         } else {
             tracing::debug!(target: "cgka_engine::group_lifecycle",
                 method = "rejoin_retry", "rejoin remains pending");
@@ -2262,7 +2297,7 @@ impl<S: StorageProvider> Engine<S> {
                 crate::sibling_recovery::StoredSiblingRecoveryOffer::decode(&welcome.payload)
                     .map_err(|_| EngineError::InvalidWelcome)?;
             if offer.group_id != candidate.group_id
-                || self.wall_clock.now().0 > offer.expires_at
+                || self.wall_clock.now().0 >= offer.expires_at
                 || offer.local_state_token.as_slice() != local_state_token
             {
                 return Err(EngineError::GroupRecoverySourceMismatch {
@@ -2352,7 +2387,7 @@ impl<S: StorageProvider> Engine<S> {
                 crate::sibling_recovery::StoredSiblingRecoveryOffer::decode(&welcome.payload)
                     .map_err(|_| EngineError::InvalidWelcome)?;
             if offer.group_id != candidate.group_id
-                || self.wall_clock.now().0 > offer.expires_at
+                || self.wall_clock.now().0 >= offer.expires_at
                 || offer.local_state_token.as_slice() != local_state_token
             {
                 return Err(EngineError::GroupRecoverySourceMismatch {
@@ -2366,7 +2401,12 @@ impl<S: StorageProvider> Engine<S> {
     /// Reject only the selected offer. Redelivery cannot re-open it.
     pub fn decline_group_rejoin(&mut self, welcome_id: &MessageId) -> Result<(), EngineError> {
         self.storage.with_transaction(|storage| {
-            crate::welcome_content::decline_rejoin_offer(storage, welcome_id)
+            let candidate = storage
+                .list_welcomes()?
+                .into_iter()
+                .find(|offer| &offer.message_id == welcome_id);
+            crate::welcome_content::decline_rejoin_offer(storage, welcome_id)?;
+            Self::cleanup_retired_sibling_recovery_offer_kp(storage, candidate)
         })
     }
 
@@ -2376,8 +2416,10 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         welcome_id: &MessageId,
     ) -> Result<(), EngineError> {
-        self.storage.take_welcome(welcome_id)?;
-        Ok(())
+        self.storage.with_transaction(|storage| {
+            let taken = storage.take_welcome(welcome_id)?;
+            Self::cleanup_retired_sibling_recovery_offer_kp(storage, Some(taken))
+        })
     }
 
     /// Permanently reject ONLY the delivery wrapper of a stored external-tree
@@ -2387,9 +2429,9 @@ impl<S: StorageProvider> Engine<S> {
         welcome_id: &MessageId,
     ) -> Result<(), EngineError> {
         self.storage.with_transaction(|storage| {
-            storage.take_welcome(welcome_id)?;
+            let taken = storage.take_welcome(welcome_id)?;
             storage.put_ingress_dedup_marker(welcome_id)?;
-            Ok(())
+            Self::cleanup_retired_sibling_recovery_offer_kp(storage, Some(taken))
         })
     }
 
@@ -2553,7 +2595,7 @@ impl<S: StorageProvider> Engine<S> {
                     ));
                 }
             };
-            if offer.group_id != group_id || self.wall_clock.now().0 > offer.expires_at {
+            if offer.group_id != group_id || self.wall_clock.now().0 >= offer.expires_at {
                 return Ok(RatchetTreeFetchInspection::Rejected(
                     EngineError::GroupRecoverySourceMismatch { group_id },
                 ));
@@ -2898,7 +2940,7 @@ impl<S: StorageProvider> Engine<S> {
                 Some(record),
             ) if matches!(
                 record.kind,
-                PrivateKeyPackageKind::SiblingRecovery { ref group_id }
+                PrivateKeyPackageKind::SiblingRecovery { ref group_id, .. }
                     if group_id == expected_group_id
             ) && &record.recipient_slot == from
                 && key_package_ref == &consumed_key_package_ref =>
@@ -3828,9 +3870,7 @@ impl<S: StorageProvider> Engine<S> {
                                 ..
                             } = &route
                             {
-                                if expires_at
-                                    .is_some_and(|exp| self.wall_clock.now().0 > exp)
-                                {
+                                if expires_at.is_some_and(|exp| self.wall_clock.now().0 >= exp) {
                                     return Err(EngineError::GroupRecoverySourceMismatch {
                                         group_id: group_id.clone(),
                                     });
@@ -5300,7 +5340,8 @@ impl<S: StorageProvider> PreparedRejoin<'_, S> {
                     .find(|candidate| candidate.message_id == self.message_id)
                     .map(|candidate| candidate.group_id)
                     .ok_or(EngineError::InvalidWelcome)?;
-                if offer.group_id != group_id || self.engine.wall_clock.now().0 > offer.expires_at {
+                if offer.group_id != group_id || self.engine.wall_clock.now().0 >= offer.expires_at
+                {
                     return Err(EngineError::GroupRecoverySourceMismatch { group_id });
                 }
                 let sibling_welcome =
