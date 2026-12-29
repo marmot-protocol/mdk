@@ -364,6 +364,19 @@ pub(crate) fn in_placeholders(len: usize) -> String {
     out
 }
 
+/// Bind a batch of text keys as one `rarray(?N)` parameter so every batch size
+/// reuses a single cached statement without dynamic SQL or bind-parameter chunking.
+pub(crate) fn text_array<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::vtab::array::Array {
+    std::rc::Rc::new(
+        values
+            .into_iter()
+            .map(|value| rusqlite::types::Value::Text(value.to_owned()))
+            .collect(),
+    )
+}
+
 /// Current wall-clock seconds since the Unix epoch, saturating at `i64::MAX`.
 pub(crate) fn unix_now_seconds_i64() -> i64 {
     i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX)

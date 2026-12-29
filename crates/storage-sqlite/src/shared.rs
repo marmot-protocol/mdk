@@ -29,25 +29,13 @@ use std::time::Duration;
 
 use crate::base::connection::{CloseableConnection, ConnectionGuard};
 use crate::{
-    base::connection::retry_on_busy, bool_i64, optional_u64_to_i64, u64_to_i64, unix_now_ms,
-    usize_to_i64,
+    base::connection::retry_on_busy, bool_i64, optional_u64_to_i64, text_array, u64_to_i64,
+    unix_now_ms, usize_to_i64,
 };
 use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const DIRECTORY_PROFILES_BY_IDS_SQL: &str = "SELECT account_id_hex, npub, profile_json FROM directory_users WHERE account_id_hex IN rarray(?1)";
-
-// Bind a batch of text keys as one parameter so every batch size reuses the same cached statement.
-pub(super) fn text_array<'a>(
-    values: impl IntoIterator<Item = &'a str>,
-) -> rusqlite::vtab::array::Array {
-    std::rc::Rc::new(
-        values
-            .into_iter()
-            .map(|value| rusqlite::types::Value::Text(value.to_owned()))
-            .collect(),
-    )
-}
 
 const SHARED_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Shared-cache WAL autocheckpoint threshold (`32 + 250 * 4120 = ~0.98 MiB` at

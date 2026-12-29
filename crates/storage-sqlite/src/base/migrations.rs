@@ -2949,6 +2949,7 @@ mod tests {
     #[test]
     fn message_timeline_reply_lookup_index_is_migrated() {
         let assert_reply_lookup_plan = |label: &str, conn: &Connection| {
+            rusqlite::vtab::array::load_module(conn).unwrap();
             assert!(
                 connection_has_index(
                     conn,
@@ -2966,25 +2967,30 @@ mod tests {
                     &["m1", "m2"][..],
                 ),
             ] {
+                let single_group = groups.len() == 1;
                 let sql = format!(
                     "EXPLAIN QUERY PLAN {}",
-                    crate::app::timeline::reply_message_ids_for_targets_sql(
-                        groups.len(),
-                        targets.len(),
-                    )
+                    crate::app::timeline::reply_message_ids_for_targets_sql(single_group)
                 );
-                let plan = conn
-                    .prepare(&sql)
-                    .unwrap()
-                    .query_map(
-                        rusqlite::params_from_iter(groups.iter().chain(targets)),
-                        |row| row.get::<_, String>(3),
-                    )
+                let mut stmt = conn.prepare(&sql).unwrap();
+                let target_array = crate::text_array(targets.iter().copied());
+                let rows = if single_group {
+                    stmt.query_map(rusqlite::params![groups[0], target_array], |row| {
+                        row.get::<_, String>(3)
+                    })
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap()
-                    .join("\n")
-                    .to_ascii_lowercase();
+                } else {
+                    let group_array = crate::text_array(groups.iter().copied());
+                    stmt.query_map(rusqlite::params![group_array, target_array], |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                };
+                let plan = rows.join("\n").to_ascii_lowercase();
                 assert!(
                     plan.contains("using covering index idx_message_timeline_reply_lookup"),
                     "{label} ({case}) must seek covering index idx_message_timeline_reply_lookup: {plan}"

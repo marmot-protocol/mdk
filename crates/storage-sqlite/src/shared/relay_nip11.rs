@@ -217,7 +217,7 @@ impl SqliteSharedStorage {
         }
         let mut stmt = conn.prepare_cached(SELECT_MANY_SQL).storage()?;
         let rows = stmt
-            .query_map([super::text_array(unique)], decode_row)
+            .query_map([crate::text_array(unique)], decode_row)
             .storage()?;
         let mut results = Vec::new();
         for row in rows {
