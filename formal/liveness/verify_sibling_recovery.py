@@ -164,10 +164,57 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "UserConfirm ==\n"
                     "    /\\ Live\n"
                     "    /\\ epPhase = \"pending_confirm\"\n"
+                    "    /\\ ~pendingOfferExpired\n"
                     "    /\\ pendingOfferToken = localStateToken",
                     "UserConfirm ==\n"
                     "    /\\ Live\n"
-                    "    /\\ epPhase = \"pending_confirm\"",
+                    "    /\\ epPhase = \"pending_confirm\"\n"
+                    "    /\\ ~pendingOfferExpired",
+                )
+            ],
+            "UsableReplaceRequiresMatchingGrant",
+        ),
+        (
+            "confirm-expired-offer",
+            [
+                (
+                    "UserConfirm ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"pending_confirm\"\n"
+                    "    /\\ ~pendingOfferExpired\n"
+                    "    /\\ pendingOfferToken = localStateToken",
+                    "UserConfirm ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"pending_confirm\"\n"
+                    "    /\\ pendingOfferToken = localStateToken",
+                )
+            ],
+            "UsableReplaceRequiresMatchingGrant",
+        ),
+        (
+            "restart-resets-offer-expiry",
+            [
+                (
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ sawExpiredOfferRestarted' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
+                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
+                    "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ pendingOfferExpired' = FALSE\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ sawExpiredOfferRestarted' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
+                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
+                    "    /\\ UNCHANGED <<reqVars, grantState, grantGroup, grantReqId, grantToken, grantKpRef,\n"
+                    "                   pendingOfferValid, pendingOfferSlot, pendingOfferToken, netSibVars,",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
@@ -181,6 +228,9 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ crashed' = FALSE\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ sawExpiredOfferRestarted' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
+                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
                     "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
                     "Restart ==\n"
                     "    /\\ crashed\n"
@@ -188,6 +238,9 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ localStateToken' = 1\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ sawExpiredOfferRestarted' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
+                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
                     "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, forkStatus, episode, attemptsUsed, epPhase, grantVars, netSibVars,",
                 )
             ],
@@ -200,15 +253,35 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "IssueGrant(s) ==\n"
                     "    /\\ Live\n"
                     "    /\\ epPhase = \"probing\"\n"
-                    "    /\\ AllReplied\n"
+                    "    /\\ settleClosed\n"
                     "    /\\ BestCandidate(s)\n"
                     "    /\\ ~(\\E other \\in Siblings : grantState[other] = \"live\")",
                     "IssueGrant(s) ==\n"
                     "    /\\ Live\n"
                     "    /\\ epPhase \\in {\"probing\", \"granted\"}\n"
-                    "    /\\ AllReplied\n"
+                    "    /\\ settleClosed\n"
                     "    /\\ s \\in EligibleResponders\n"
                     "    /\\ grantState[s] # \"live\"",
+                )
+            ],
+            "AtMostOneLiveGrant",
+        ),
+        (
+            "duplicate-commit-same-coord",
+            [
+                (
+                    "CoordinatorCommit(ep, s, tok) ==\n"
+                    "    /\\ SibOnline(s)\n"
+                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
+                    "    /\\ <<ep, s>> \\notin committedRecovers\n"
+                    "    /\\ ~SibConvergedWithProbe(s)\n"
+                    "    /\\ sibHasLeaf[s]",
+                    "CoordinatorCommit(ep, s, tok) ==\n"
+                    "    /\\ SibOnline(s)\n"
+                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
+                    "    /\\ commitsInEp[ep] < 2\n"
+                    "    /\\ ~SibConvergedWithProbe(s)\n"
+                    "    /\\ sibHasLeaf[s]",
                 )
             ],
             "AtMostOneLiveGrant",
@@ -225,11 +298,13 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                 ),
                 (
                     "CoordinatorCommit(ep, s, tok) ==\n"
+                    "    /\\ SibOnline(s)\n"
                     "    /\\ <<ep, s, tok>> \\in wireGrants\n"
                     "    /\\ <<ep, s>> \\notin committedRecovers\n"
                     "    /\\ ~SibConvergedWithProbe(s)\n"
                     "    /\\ sibHasLeaf[s]",
                     "CoordinatorCommit(ep, s, tok) ==\n"
+                    "    /\\ SibOnline(s)\n"
                     "    /\\ <<ep, s, tok>> \\in wireGrants\n"
                     "    /\\ <<ep, s>> \\notin committedRecovers\n"
                     "    /\\ sibHasLeaf[s]",
@@ -282,11 +357,13 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             [
                 (
                     "CoordinatorCommit(ep, s, tok) ==\n"
+                    "    /\\ SibOnline(s)\n"
                     "    /\\ <<ep, s, tok>> \\in wireGrants\n"
                     "    /\\ <<ep, s>> \\notin committedRecovers\n"
                     "    /\\ ~SibConvergedWithProbe(s)\n"
                     "    /\\ sibHasLeaf[s]",
                     "CoordinatorCommit(ep, s, tok) ==\n"
+                    "    /\\ SibOnline(s)\n"
                     "    /\\ <<ep, s, tok>> \\in wireGrants\n"
                     "    /\\ <<ep, s>> \\notin committedRecovers\n"
                     "    /\\ ~SibConvergedWithProbe(s)",
@@ -303,6 +380,9 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ crashed' = FALSE\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ sawExpiredOfferRestarted' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
+                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
                     "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
                     "Restart ==\n"
                     "    /\\ crashed\n"
@@ -311,6 +391,9 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ epPhase' = IF epPhase = \"exhausted\" THEN \"idle\" ELSE epPhase\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ sawExpiredOfferRestarted' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
+                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
                     "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus, episode, grantVars, netSibVars,",
                 )
             ],
@@ -327,6 +410,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ crashed' = TRUE\n"
                     "    /\\ crashUsed' = TRUE\n"
                     "    /\\ sibProbeReply' = [s \\in Siblings |-> \"none\"]\n"
+                    "    /\\ settleClosed' = FALSE\n"
                     "    /\\ sawCrashedInGranted' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"granted\" THEN TRUE ELSE sawCrashedInGranted\n"
                     "    /\\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, wireGrants,",
@@ -339,11 +423,13 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ epPhase' = IF epPhase = \"granted\" THEN \"probing\" ELSE epPhase\n"
                     "    /\\ grantState' = IF epPhase = \"granted\" THEN [s \\in Siblings |-> \"none\"] ELSE grantState\n"
                     "    /\\ sibProbeReply' = [s \\in Siblings |-> \"none\"]\n"
+                    "    /\\ settleClosed' = FALSE\n"
                     "    /\\ sawCrashedInGranted' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"granted\" THEN TRUE ELSE sawCrashedInGranted\n"
                     "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus, episode, attemptsUsed,\n"
                     "                   grantGroup, grantReqId, grantToken, grantKpRef,\n"
                     "                   pendingOfferValid, pendingOfferSlot, pendingOfferToken,\n"
+                    "                   pendingOfferExpired,\n"
                     "                   sibKind, sibHasLeaf, wireGrants,",
                 )
             ],
@@ -382,6 +468,16 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                 )
             ],
             "EventuallyHealsOrAwaitsConfirm",
+        ),
+        (
+            "drop-stale-offer-retire-fairness",
+            [
+                (
+                    "    /\\ WF_vars(RetireStalePendingOffer)\n",
+                    "",
+                )
+            ],
+            "StalePendingOfferEventuallyRetires",
         ),
         (
             "ignore-corroboration-ranking",
@@ -428,6 +524,8 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ("toctou-leaf-removal-blocks-commit", "NoToctouLeafRefuse"),
         ("crash-during-granted-heals", "NoCrashGrantedHeal"),
         ("exhausted-survives-restart", "NoExhaustedRestart"),
+        ("expired-offer-survives-restart", "NoExpiredOfferRetiredAfterRestart"),
+        ("offline-sibling-still-heals", "NoOfflineSibStillHeals"),
     ]
     for name, prop in witnesses:
         config = (
@@ -453,6 +551,7 @@ if __name__ == "__main__":
             "unfair",
             "mutant-drop-commit-fairness",
             "mutant-drop-stale-grant-retire-fairness",
+            "mutant-drop-stale-offer-retire-fairness",
             "mutant-ignore-corroboration-ranking",
         },
     )

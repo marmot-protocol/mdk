@@ -4,17 +4,20 @@
 
    Models one requester device and two sibling devices (Siblings = {1, 2}) in
    the account's trusted device group across finite epochs/branches, up to
-   MaxEpisodes = 2 recovery episodes, process crash/restart, unsolicited
-   kind 461 (SiblingWelcome) arrivals, already-converged spam/false-stall
-   probes, fork-local own messages (missing, truncated, or outside sibling
-   history coverage), static and mid-episode (TOCTOU) requester leaf removal,
-   local branch advancement, and grant expiry.
+   MaxEpisodes = 2 recovery episodes, silent/offline siblings and partial-reply
+   settle-window closing, process crash/restart, unsolicited kind 461
+   (SiblingWelcome) arrivals, already-converged spam/false-stall probes,
+   fork-local own messages (missing, truncated, or outside sibling history
+   coverage), static and mid-episode (TOCTOU) requester leaf removal, local
+   branch advancement, grant expiry, and pending confirmation offer expiry.
 
    Safety properties checked (SiblingRecovery.fair.cfg):
    - NoUnsolicitedUsableReplace (D72 structural isolation for kind 461)
    - UsableReplaceRequiresMatchingGrant (durable single-use self-signed Grant
-     bound to (group, request_id, local_state_token, coordinator_slot, kp_ref))
-   - AtMostOneLiveGrant (single-winner selection across 2 healthy siblings)
+     bound to (group, request_id, local_state_token, coordinator_slot, kp_ref),
+     plus non-expired and branch-current confirmation on pending_confirm)
+   - AtMostOneLiveGrant (single-winner selection across 2 healthy siblings,
+     at most one wire grant and one RecoverMembers commit per episode)
    - NoCommitWhenConverged (AlreadyConverged spam guard, zero RecoverMembers)
    - AutoInstallRequiresCorroboratedAndCleanFork (canonicality & hybrid consent)
    - NoResurrectRemovedLeaf (exact active leaf required at commit time)
@@ -23,7 +26,14 @@
 
    Conditional liveness properties checked under FairRun = TRUE:
    - EventuallyHealsOrAwaitsConfirm (genuinely diverged requester with a
-     persistent healthy corroborated sibling reaches healed or pending_confirm)
+     persistent healthy corroborated sibling reaches healed or pending_confirm,
+     even when the other sibling is offline or a corroborated reply misses a
+     partial settle window)
+   - CleanCorroboratedEventuallyHeals (when the fork is also clean and a
+     corroborated reply arrives before the settle window closes, corroboration-
+     first ranking reaches healed automatically)
+   - StalePendingOfferEventuallyRetires (a pending_confirm offer invalidated by
+     local branch movement or offer expiry eventually retires)
    - CrashEventuallyRecovers
 
    Crypto verification of device tags, Ed25519/MLS signatures, Blossom ratchet
@@ -41,7 +51,7 @@ ProbeEpoch == 1
 ProbeBranch == "fork"
 
 CopyStates == {"usable", "unrecoverable", "removed"}
-SibKinds == {"converged", "ahead_corrob", "ahead_uncorrob", "removed_leaf"}
+SibKinds == {"converged", "ahead_corrob", "ahead_uncorrob", "removed_leaf", "offline"}
 ForkStatuses == {"clean", "missing_own", "truncated", "history_gap"}
 EpPhases == {"idle", "probing", "granted", "pending_confirm", "healed", "exhausted"}
 GrantStates == {"none", "live", "consumed", "expired"}
@@ -54,15 +64,16 @@ VARIABLES
     episode, attemptsUsed, epPhase,
     \* Durable per-sibling self-signed Grant ledger and pending confirmation offer.
     grantState, grantGroup, grantReqId, grantToken, grantKpRef,
-    pendingOfferValid, pendingOfferSlot, pendingOfferToken,
-    \* Sibling state and device-group wire messages (survive requester crash).
-    sibKind, sibHasLeaf, sibProbeReply,
+    pendingOfferValid, pendingOfferSlot, pendingOfferToken, pendingOfferExpired,
+    \* Sibling state, volatile probe settle buffer, and durable device-group wire state.
+    sibKind, sibHasLeaf, sibProbeReply, settleClosed,
     wireGrants, committedRecovers, emittedWelcomes, receivedWelcomes, consumedGrants,
     \* Bounded faults and specification monitors (never read by enabling guards).
     crashed, crashUsed, epDisruptionUsed, replayChecked,
     replacedUsableVia461, usableReplacedWithoutValidGrant,
-    grantsIssuedInEp, committedWhileConverged, badAutoInstall,
+    grantsIssuedInEp, commitsInEp, committedWhileConverged, badAutoInstall,
     committedWithoutLeaf, maxAttemptsSeen, wasExhausted, maxLocalTokenSeen,
+    pendingOfferExpiredLatch, corrobMissedWindow,
     \* Reachability monitors (latched only when TrackWitnesses = TRUE).
     sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
     sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
@@ -70,32 +81,39 @@ VARIABLES
     sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
     sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
     sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-    sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart
+    sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart,
+    sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+    sawOfflineSibStillHeals
 
 reqVars == <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus,
              episode, attemptsUsed, epPhase>>
 grantVars == <<grantState, grantGroup, grantReqId, grantToken, grantKpRef,
-               pendingOfferValid, pendingOfferSlot, pendingOfferToken>>
-netSibVars == <<sibKind, sibHasLeaf, sibProbeReply,
+               pendingOfferValid, pendingOfferSlot, pendingOfferToken,
+               pendingOfferExpired>>
+netSibVars == <<sibKind, sibHasLeaf, sibProbeReply, settleClosed,
                 wireGrants, committedRecovers, emittedWelcomes,
                 receivedWelcomes, consumedGrants>>
 monitorVars == <<crashed, crashUsed, epDisruptionUsed, replayChecked,
                  replacedUsableVia461, usableReplacedWithoutValidGrant,
-                 grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                 committedWithoutLeaf, maxAttemptsSeen, wasExhausted,
-                 maxLocalTokenSeen>>
+                 grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                 badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                 wasExhausted, maxLocalTokenSeen, pendingOfferExpiredLatch,
+                 corrobMissedWindow>>
 witnessVars == <<sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                  sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
                  saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
                  sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
                  sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
                  sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-                 sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart>>
+                 sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart,
+                 sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                 sawOfflineSibStillHeals>>
 
 vars == <<reqVars, grantVars, netSibVars, monitorVars, witnessVars>>
 
 Live == ~crashed
 
+SibOnline(s) == sibKind[s] # "offline"
 SibEpoch(s) == IF sibKind[s] = "converged" THEN 1 ELSE 2
 SibBranch(s) == IF sibKind[s] = "converged" THEN "fork" ELSE "canon"
 SibCorroborated(s) == sibKind[s] = "ahead_corrob"
@@ -110,7 +128,7 @@ CanAutoInstallUsable(s) == SibCorroborated(s) /\ CleanFork
 HealthyCorroboratedSib(s) == sibKind[s] = "ahead_corrob" /\ sibHasLeaf[s]
 HasHealthyCorroboratedSibling == \E s \in Siblings : HealthyCorroboratedSib(s)
 
-AllReplied == \A s \in Siblings : sibProbeReply[s] # "none"
+AllOnlineReplied == \A s \in Siblings : SibOnline(s) => sibProbeReply[s] # "none"
 EligibleResponders == {s \in Siblings : sibProbeReply[s] = "eligible"}
 CorrobResponders == {s \in EligibleResponders : SibCorroborated(s)}
 
@@ -158,7 +176,7 @@ Init ==
                  /\ sibKind \in [Siblings -> SibKinds]
             ELSE /\ forkStatus = "clean"
                  /\ sibKind = [s \in Siblings |-> "ahead_corrob"]
-    /\ sibHasLeaf = [s \in Siblings |-> sibKind[s] # "removed_leaf"]
+    /\ sibHasLeaf = [s \in Siblings |-> sibKind[s] \notin {"removed_leaf", "offline"}]
     /\ episode = 0
     /\ attemptsUsed = 0
     /\ epPhase = "idle"
@@ -170,7 +188,9 @@ Init ==
     /\ pendingOfferValid = FALSE
     /\ pendingOfferSlot = 0
     /\ pendingOfferToken = 0
+    /\ pendingOfferExpired = FALSE
     /\ sibProbeReply = [s \in Siblings |-> "none"]
+    /\ settleClosed = FALSE
     /\ wireGrants = {}
     /\ committedRecovers = {}
     /\ emittedWelcomes = {}
@@ -183,12 +203,15 @@ Init ==
     /\ replacedUsableVia461 = FALSE
     /\ usableReplacedWithoutValidGrant = FALSE
     /\ grantsIssuedInEp = [ep \in 1..MaxEpisodes |-> 0]
+    /\ commitsInEp = [ep \in 1..MaxEpisodes |-> 0]
     /\ committedWhileConverged = FALSE
     /\ badAutoInstall = FALSE
     /\ committedWithoutLeaf = FALSE
     /\ maxAttemptsSeen = 0
     /\ wasExhausted = FALSE
     /\ maxLocalTokenSeen = 1
+    /\ pendingOfferExpiredLatch = FALSE
+    /\ corrobMissedWindow = FALSE
     /\ sawUsableAutoHeal = FALSE
     /\ sawTwoSibRaceHeal = FALSE
     /\ sawCorrobBeatUncorrob = FALSE
@@ -207,8 +230,11 @@ Init ==
     /\ sawCrashedInGranted = FALSE
     /\ sawCrashGrantedHeal = FALSE
     /\ sawExhaustedRestart = FALSE
+    /\ sawExpiredOfferRestarted = FALSE
+    /\ sawExpiredOfferRetiredAfterRestart = FALSE
+    /\ sawOfflineSibStillHeals = FALSE
 
-(* ---------------- Episode Lifecycle: Probe -> Grant -> Commit -> Welcome ---------------- *)
+(* ---------------- Episode Lifecycle: Probe -> Settle -> Grant -> Commit -> Welcome ---------------- *)
 
 (* Start a new sibling-recovery episode within the finite A21 budget. *)
 StartEpisode ==
@@ -222,21 +248,26 @@ StartEpisode ==
                           THEN attemptsUsed + 1 ELSE maxAttemptsSeen
     /\ epPhase' = "probing"
     /\ sibProbeReply' = [s \in Siblings |-> "none"]
+    /\ settleClosed' = FALSE
     /\ UNCHANGED <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus,
                    grantVars, sibKind, sibHasLeaf, wireGrants, committedRecovers,
                    emittedWelcomes, receivedWelcomes, consumedGrants,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, wasExhausted, maxLocalTokenSeen, witnessVars>>
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, wasExhausted,
+                   maxLocalTokenSeen, pendingOfferExpiredLatch, corrobMissedWindow,
+                   witnessVars>>
 
-(* Each sibling answers the active Probe:
+(* Each online sibling answers the active Probe before the settle window closes:
    - AlreadyConverged if its settled (epoch, branch) matches the Probe;
    - Ineligible if requester's active leaf is absent / removed;
    - Eligible otherwise. *)
 RespondToProbe(s) ==
     /\ Live
     /\ epPhase = "probing"
+    /\ ~settleClosed
+    /\ SibOnline(s)
     /\ sibProbeReply[s] = "none"
     /\ LET reply ==
             IF SibConvergedWithProbe(s) THEN "already_converged"
@@ -246,8 +277,8 @@ RespondToProbe(s) ==
           /\ sawAlreadyConvergedSpam' =
                 IF TrackWitnesses /\ reply = "already_converged"
                 THEN TRUE ELSE sawAlreadyConvergedSpam
-    /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, wireGrants,
-                   committedRecovers, emittedWelcomes, receivedWelcomes,
+    /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, settleClosed,
+                   wireGrants, committedRecovers, emittedWelcomes, receivedWelcomes,
                    consumedGrants, monitorVars,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawUncorrobConfirm, sawForkLocalConfirm,
@@ -255,14 +286,38 @@ RespondToProbe(s) ==
                    sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
                    sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
                    sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-                   sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart>>
+                   sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart,
+                   sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                   sawOfflineSibStillHeals>>
 
-(* When all siblings answered non-eligible (e.g., all AlreadyConverged or
-   removed_leaf), close the probe episode with zero grants and zero commits. *)
+(* Close the probe settle window once all online siblings have replied or after
+   at least one eligible response arrives (modeling both offline siblings and
+   partial-reply / late-corroborated window closes). *)
+CloseSettleWindow ==
+    /\ Live
+    /\ epPhase = "probing"
+    /\ ~settleClosed
+    /\ (AllOnlineReplied \/ EligibleResponders # {})
+    /\ settleClosed' = TRUE
+    /\ corrobMissedWindow' =
+          (corrobMissedWindow \/ (HasHealthyCorroboratedSibling /\ CorrobResponders = {}))
+    /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, sibProbeReply,
+                   wireGrants, committedRecovers, emittedWelcomes, receivedWelcomes,
+                   consumedGrants,
+                   crashed, crashUsed, epDisruptionUsed, replayChecked,
+                   replacedUsableVia461, usableReplacedWithoutValidGrant,
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   wasExhausted, maxLocalTokenSeen, pendingOfferExpiredLatch,
+                   witnessVars>>
+
+(* When the settle window closes with no eligible responder (e.g., all online
+   siblings answered AlreadyConverged/ineligible, or all siblings are offline),
+   close the probe episode with zero grants and zero commits. *)
 FinishProbeNoEligible ==
     /\ Live
     /\ epPhase = "probing"
-    /\ AllReplied
+    /\ settleClosed
     /\ EligibleResponders = {}
     /\ epPhase' = IF attemptsUsed = MaxEpisodes THEN "exhausted" ELSE "idle"
     /\ wasExhausted' = (wasExhausted \/ (attemptsUsed = MaxEpisodes))
@@ -270,16 +325,18 @@ FinishProbeNoEligible ==
                    episode, attemptsUsed, grantVars, netSibVars,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, maxLocalTokenSeen, witnessVars>>
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   maxLocalTokenSeen, pendingOfferExpiredLatch, corrobMissedWindow,
+                   witnessVars>>
 
-(* Single-winner selection after settle window: issue at most ONE durable
+(* Single-winner selection after settle window closes: issue at most ONE durable
    self-signed Grant per episode, ranked by (corroborated > uncorroborated,
    lowest DeviceSlotId). *)
 IssueGrant(s) ==
     /\ Live
     /\ epPhase = "probing"
-    /\ AllReplied
+    /\ settleClosed
     /\ BestCandidate(s)
     /\ ~(\E other \in Siblings : grantState[other] = "live")
     /\ epPhase' = "granted"
@@ -293,33 +350,39 @@ IssueGrant(s) ==
     /\ UNCHANGED <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus,
                    episode, attemptsUsed,
                    pendingOfferValid, pendingOfferSlot, pendingOfferToken,
-                   sibKind, sibHasLeaf, sibProbeReply, committedRecovers,
-                   emittedWelcomes, receivedWelcomes, consumedGrants,
+                   pendingOfferExpired,
+                   sibKind, sibHasLeaf, sibProbeReply, settleClosed,
+                   committedRecovers, emittedWelcomes, receivedWelcomes, consumedGrants,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   committedWhileConverged, badAutoInstall, committedWithoutLeaf,
-                   maxAttemptsSeen, wasExhausted, maxLocalTokenSeen, witnessVars>>
+                   commitsInEp, committedWhileConverged, badAutoInstall,
+                   committedWithoutLeaf, maxAttemptsSeen, wasExhausted,
+                   maxLocalTokenSeen, pendingOfferExpiredLatch, corrobMissedWindow,
+                   witnessVars>>
 
 (* Coordinator validates the received Grant against its settled tree:
    - Never commits RecoverMembers if already converged with Probe (spam guard).
-   - Never commits RecoverMembers if requester's active leaf is absent (D/no-resurrection).
+   - Never commits RecoverMembers if requester's active leaf is absent (no resurrection).
    - Commits atomic RecoverMembers once per (episode, coordinator) and emits
      RecoveryWelcome (kind 479). *)
 CoordinatorCommit(ep, s, tok) ==
+    /\ SibOnline(s)
     /\ <<ep, s, tok>> \in wireGrants
     /\ <<ep, s>> \notin committedRecovers
     /\ ~SibConvergedWithProbe(s)
     /\ sibHasLeaf[s]
     /\ committedRecovers' = committedRecovers \cup {<<ep, s>>}
+    /\ commitsInEp' = [commitsInEp EXCEPT ![ep] = @ + 1]
     /\ emittedWelcomes' = emittedWelcomes \cup {<<ep, s, tok>>}
     /\ committedWhileConverged' = (committedWhileConverged \/ SibConvergedWithProbe(s))
     /\ committedWithoutLeaf' = (committedWithoutLeaf \/ ~sibHasLeaf[s])
-    /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, sibProbeReply,
+    /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, sibProbeReply, settleClosed,
                    wireGrants, receivedWelcomes, consumedGrants,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
                    grantsIssuedInEp, badAutoInstall,
-                   maxAttemptsSeen, wasExhausted, maxLocalTokenSeen, witnessVars>>
+                   maxAttemptsSeen, wasExhausted, maxLocalTokenSeen,
+                   pendingOfferExpiredLatch, corrobMissedWindow, witnessVars>>
 
 (* If requester's leaf was removed on coordinator s after Grant issuance (TOCTOU),
    coordinator refuses to commit RecoverMembers and the active grant fails closed. *)
@@ -338,21 +401,25 @@ CoordinatorRefuseRemovedLeaf(s) ==
                    episode, attemptsUsed,
                    grantGroup, grantReqId, grantToken, grantKpRef,
                    pendingOfferValid, pendingOfferSlot, pendingOfferToken,
+                   pendingOfferExpired,
                    netSibVars,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, maxLocalTokenSeen,
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   maxLocalTokenSeen, pendingOfferExpiredLatch, corrobMissedWindow,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
                    saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
                    sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
                    sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
                    sawExpireRefuseThenHeal, sawCrashedInGranted,
-                   sawCrashGrantedHeal, sawExhaustedRestart>>
+                   sawCrashGrantedHeal, sawExhaustedRestart,
+                   sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                   sawOfflineSibStillHeals>>
 
-(* Shared kind 479 RecoveryWelcome admission logic (used by both legitimate
-   emitted welcomes, replayed welcomes, and single-field mismatched welcomes). *)
+(* Shared kind 479 RecoveryWelcome admission logic (used by legitimate emitted
+   welcomes, replayed welcomes, and single-field mismatched welcomes). *)
 AdmitRecoveryWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef, newReceived, newReplayChecked) ==
     IF GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef)
     THEN LET validGrant == TrueGrantValid(grantSlot, grp, reqId, tok, coordSlot, kpRef)
@@ -369,6 +436,8 @@ AdmitRecoveryWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef, newReceived, 
                     /\ pendingOfferValid' = FALSE
                     /\ pendingOfferSlot' = 0
                     /\ pendingOfferToken' = 0
+                    /\ pendingOfferExpired' = FALSE
+                    /\ pendingOfferExpiredLatch' = FALSE
                     /\ usableReplacedWithoutValidGrant' =
                           (usableReplacedWithoutValidGrant \/ (copyState = "usable" /\ ~validGrant))
                     /\ badAutoInstall' =
@@ -384,52 +453,79 @@ AdmitRecoveryWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef, newReceived, 
                     /\ sawUnrecoverable479FastPath' =
                           IF TrackWitnesses /\ copyState = "unrecoverable" THEN TRUE ELSE sawUnrecoverable479FastPath
                     /\ sawBranchMoveRefuseThenHeal' =
-                          IF TrackWitnesses /\ sawStaleRefusedForBranchMove THEN TRUE ELSE sawBranchMoveRefuseThenHeal
+                          IF TrackWitnesses /\ sawStaleRefusedForBranchMove /\ episode = 2 /\ localStateToken = 2
+                          THEN TRUE ELSE sawBranchMoveRefuseThenHeal
                     /\ sawExpireRefuseThenHeal' =
-                          IF TrackWitnesses /\ sawStaleRefusedForExpire THEN TRUE ELSE sawExpireRefuseThenHeal
+                          IF TrackWitnesses /\ sawStaleRefusedForExpire /\ episode = 2
+                          THEN TRUE ELSE sawExpireRefuseThenHeal
                     /\ sawCrashGrantedHeal' =
                           IF TrackWitnesses /\ sawCrashedInGranted /\ copyState = "usable" THEN TRUE ELSE sawCrashGrantedHeal
+                    /\ sawOfflineSibStillHeals' =
+                          IF TrackWitnesses /\ copyState = "usable" /\ (\E off \in Siblings : sibKind[off] = "offline")
+                          THEN TRUE ELSE sawOfflineSibStillHeals
                ELSE /\ epPhase' = "pending_confirm"
                     /\ pendingOfferValid' = validGrant
                     /\ pendingOfferSlot' = grantSlot
                     /\ pendingOfferToken' = localStateToken
+                    /\ pendingOfferExpired' = FALSE
+                    /\ pendingOfferExpiredLatch' = FALSE
                     /\ UNCHANGED <<copyState, reqEpoch, reqBranch,
                                    usableReplacedWithoutValidGrant, badAutoInstall,
                                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                                    sawUnrecoverable479FastPath, sawBranchMoveRefuseThenHeal,
-                                   sawExpireRefuseThenHeal, sawCrashGrantedHeal>>
+                                   sawExpireRefuseThenHeal, sawCrashGrantedHeal,
+                                   sawOfflineSibStillHeals>>
             /\ UNCHANGED <<localStateToken, forkStatus, episode, attemptsUsed,
                            grantGroup, grantReqId, grantToken, grantKpRef,
-                           sibKind, sibHasLeaf, sibProbeReply, wireGrants,
-                           committedRecovers, emittedWelcomes,
+                           sibKind, sibHasLeaf, sibProbeReply, settleClosed,
+                           wireGrants, committedRecovers, emittedWelcomes,
                            crashed, crashUsed, epDisruptionUsed,
-                           replacedUsableVia461, grantsIssuedInEp,
+                           replacedUsableVia461, grantsIssuedInEp, commitsInEp,
                            committedWhileConverged, committedWithoutLeaf,
                            maxAttemptsSeen, wasExhausted, maxLocalTokenSeen,
+                           corrobMissedWindow,
                            sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
                            saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
                            sawStaleRefusedForBranchMove, sawStaleRefusedForExpire,
-                           sawToctouLeafRefuse, sawCrashedInGranted, sawExhaustedRestart>>
+                           sawToctouLeafRefuse, sawCrashedInGranted, sawExhaustedRestart,
+                           sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart>>
     ELSE /\ receivedWelcomes' = newReceived
          /\ replayChecked' = newReplayChecked
          /\ sawStaleRefusedForBranchMove' =
-               IF TrackWitnesses /\ grantState[grantSlot] = "live" /\ tok # localStateToken
+               IF TrackWitnesses
+                  /\ grantState[grantSlot] = "live"
+                  /\ grp = grantGroup[grantSlot]
+                  /\ reqId = grantReqId[grantSlot]
+                  /\ coordSlot = grantSlot
+                  /\ kpRef = grantKpRef[grantSlot]
+                  /\ tok = grantToken[grantSlot]
+                  /\ tok # localStateToken
                THEN TRUE ELSE sawStaleRefusedForBranchMove
          /\ sawStaleRefusedForExpire' =
-               IF TrackWitnesses /\ grantState[grantSlot] = "expired" /\ reqId = grantReqId[grantSlot]
+               IF TrackWitnesses
+                  /\ grantState[grantSlot] = "expired"
+                  /\ grp = grantGroup[grantSlot]
+                  /\ reqId = grantReqId[grantSlot]
+                  /\ coordSlot = grantSlot
+                  /\ kpRef = grantKpRef[grantSlot]
+                  /\ tok = grantToken[grantSlot]
                THEN TRUE ELSE sawStaleRefusedForExpire
-         /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, sibProbeReply,
+         /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, sibProbeReply, settleClosed,
                         wireGrants, committedRecovers, emittedWelcomes, consumedGrants,
                         crashed, crashUsed, epDisruptionUsed,
                         replacedUsableVia461, usableReplacedWithoutValidGrant,
-                        grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                        committedWithoutLeaf, maxAttemptsSeen, wasExhausted, maxLocalTokenSeen,
+                        grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                        badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                        wasExhausted, maxLocalTokenSeen, pendingOfferExpiredLatch,
+                        corrobMissedWindow,
                         sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                         sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
                         saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
                         sawUnrecoverable479FastPath, sawBranchMoveRefuseThenHeal,
                         sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-                        sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart>>
+                        sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart,
+                        sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                        sawOfflineSibStillHeals>>
 
 (* Deliver a genuinely emitted kind 479 RecoveryWelcome (first arrival). *)
 ReceiveEmittedWelcome(ep, s, tok) ==
@@ -476,11 +572,12 @@ ReceiveMismatched479(s, badField) ==
               receivedWelcomes, replayChecked)
 
 (* Explicit user confirmation of a pending_confirm RecoveryWelcome offer.
-   Verifies local_state_token still matches the current local branch
+   Verifies both offer non-expiry and current local_state_token match
    (matching Engine::confirm_group_rejoin). *)
 UserConfirm ==
     /\ Live
     /\ epPhase = "pending_confirm"
+    /\ ~pendingOfferExpired
     /\ pendingOfferToken = localStateToken
     /\ copyState' = "usable"
     /\ reqEpoch' = 2
@@ -489,8 +586,10 @@ UserConfirm ==
     /\ pendingOfferValid' = FALSE
     /\ pendingOfferSlot' = 0
     /\ pendingOfferToken' = 0
+    /\ pendingOfferExpired' = FALSE
+    /\ pendingOfferExpiredLatch' = FALSE
     /\ usableReplacedWithoutValidGrant' =
-          (usableReplacedWithoutValidGrant \/ (copyState = "usable" /\ ~(pendingOfferValid /\ pendingOfferToken = localStateToken /\ pendingOfferToken = maxLocalTokenSeen)))
+          (usableReplacedWithoutValidGrant \/ (copyState = "usable" /\ ~(pendingOfferValid /\ ~pendingOfferExpired /\ ~pendingOfferExpiredLatch /\ pendingOfferToken = localStateToken /\ pendingOfferToken = maxLocalTokenSeen)))
     /\ sawUncorrobConfirm' =
           IF TrackWitnesses /\ pendingOfferSlot \in Siblings /\ ~SibCorroborated(pendingOfferSlot)
           THEN TRUE ELSE sawUncorrobConfirm
@@ -501,36 +600,72 @@ UserConfirm ==
                    grantState, grantGroup, grantReqId, grantToken, grantKpRef,
                    netSibVars,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
-                   replacedUsableVia461, grantsIssuedInEp,
+                   replacedUsableVia461, grantsIssuedInEp, commitsInEp,
                    committedWhileConverged, badAutoInstall, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalTokenSeen,
+                   corrobMissedWindow,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawAlreadyConvergedSpam, saw461HeldUsable,
                    saw461InstalledUnrecoverable, saw461InstalledRemoved,
                    sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
                    sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
                    sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-                   sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart>>
+                   sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart,
+                   sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                   sawOfflineSibStillHeals>>
 
-(* If the local branch moved while a pending_confirm offer waited, retire the
-   stale offer without installing. *)
+(* A waiting pending_confirm offer can expire before the user confirms it;
+   expiry is durable across Crash/Restart so old offers cannot be confirmed. *)
+ExpirePendingOffer ==
+    /\ Live
+    /\ epPhase = "pending_confirm"
+    /\ ~pendingOfferExpired
+    /\ pendingOfferExpired' = TRUE
+    /\ pendingOfferExpiredLatch' = TRUE
+    /\ UNCHANGED <<reqVars,
+                   grantState, grantGroup, grantReqId, grantToken, grantKpRef,
+                   pendingOfferValid, pendingOfferSlot, pendingOfferToken,
+                   netSibVars,
+                   crashed, crashUsed, epDisruptionUsed, replayChecked,
+                   replacedUsableVia461, usableReplacedWithoutValidGrant,
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   wasExhausted, maxLocalTokenSeen, corrobMissedWindow,
+                   witnessVars>>
+
+(* If the local branch moved or the offer expired while a pending_confirm offer
+   waited, retire the stale/expired offer without installing. *)
 RetireStalePendingOffer ==
     /\ Live
     /\ epPhase = "pending_confirm"
-    /\ pendingOfferToken # localStateToken
+    /\ (pendingOfferToken # localStateToken \/ pendingOfferExpired)
     /\ epPhase' = IF attemptsUsed = MaxEpisodes THEN "exhausted" ELSE "idle"
     /\ wasExhausted' = (wasExhausted \/ (attemptsUsed = MaxEpisodes))
     /\ pendingOfferValid' = FALSE
     /\ pendingOfferSlot' = 0
     /\ pendingOfferToken' = 0
+    /\ pendingOfferExpired' = FALSE
+    /\ pendingOfferExpiredLatch' = FALSE
+    /\ sawExpiredOfferRetiredAfterRestart' =
+          IF TrackWitnesses /\ sawExpiredOfferRestarted /\ pendingOfferExpired
+          THEN TRUE ELSE sawExpiredOfferRetiredAfterRestart
     /\ UNCHANGED <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus,
                    episode, attemptsUsed,
                    grantState, grantGroup, grantReqId, grantToken, grantKpRef,
                    netSibVars,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, maxLocalTokenSeen, witnessVars>>
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   maxLocalTokenSeen, corrobMissedWindow,
+                   sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
+                   sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
+                   saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
+                   sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
+                   sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
+                   sawExpireRefuseThenHeal, sawToctouLeafRefuse,
+                   sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart,
+                   sawExpiredOfferRestarted, sawOfflineSibStillHeals>>
 
 (* ---------------- D72 Structural Isolation: Unsolicited kind 461 ---------------- *)
 
@@ -549,6 +684,8 @@ ReceiveUnsolicited461 ==
             /\ pendingOfferValid' = FALSE
             /\ pendingOfferSlot' = 0
             /\ pendingOfferToken' = 0
+            /\ pendingOfferExpired' = FALSE
+            /\ pendingOfferExpiredLatch' = FALSE
             /\ replacedUsableVia461' = (replacedUsableVia461 \/ (copyState = "usable"))
             /\ saw461InstalledUnrecoverable' =
                   IF TrackWitnesses /\ copyState = "unrecoverable"
@@ -560,16 +697,19 @@ ReceiveUnsolicited461 ==
                            grantGroup, grantReqId, grantToken, grantKpRef,
                            netSibVars,
                            crashed, crashUsed, epDisruptionUsed, replayChecked,
-                           usableReplacedWithoutValidGrant, grantsIssuedInEp,
+                           usableReplacedWithoutValidGrant, grantsIssuedInEp, commitsInEp,
                            committedWhileConverged, badAutoInstall, committedWithoutLeaf,
                            maxAttemptsSeen, wasExhausted, maxLocalTokenSeen,
+                           corrobMissedWindow,
                            sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                            sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
                            saw461HeldUsable, sawUnrecoverable479FastPath,
                            sawStaleRefusedForBranchMove, sawBranchMoveRefuseThenHeal,
                            sawStaleRefusedForExpire, sawExpireRefuseThenHeal,
                            sawToctouLeafRefuse, sawCrashedInGranted,
-                           sawCrashGrantedHeal, sawExhaustedRestart>>
+                           sawCrashGrantedHeal, sawExhaustedRestart,
+                           sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                           sawOfflineSibStillHeals>>
        ELSE /\ saw461HeldUsable' = IF TrackWitnesses THEN TRUE ELSE saw461HeldUsable
             /\ UNCHANGED <<reqVars, grantVars, netSibVars, monitorVars,
                            sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
@@ -578,7 +718,9 @@ ReceiveUnsolicited461 ==
                            sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
                            sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
                            sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-                           sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart>>
+                           sawCrashedInGranted, sawCrashGrantedHeal, sawExhaustedRestart,
+                           sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                           sawOfflineSibStillHeals>>
 
 (* ---------------- Bounded Disruptions, Leaf Removal, Crash/Restart ---------------- *)
 
@@ -599,8 +741,10 @@ AdvanceLocalBranch ==
                    epPhase, grantVars, netSibVars,
                    crashed, crashUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, wasExhausted, witnessVars>>
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   wasExhausted, pendingOfferExpiredLatch, corrobMissedWindow,
+                   witnessVars>>
 
 (* Retire a live grant whose bound local_state_token no longer matches the
    moved local branch, freeing the requester to start a fresh episode. *)
@@ -616,11 +760,14 @@ RetireStaleGrant(s) ==
                    episode, attemptsUsed,
                    grantGroup, grantReqId, grantToken, grantKpRef,
                    pendingOfferValid, pendingOfferSlot, pendingOfferToken,
+                   pendingOfferExpired,
                    netSibVars,
                    crashed, crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, maxLocalTokenSeen, witnessVars>>
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   maxLocalTokenSeen, pendingOfferExpiredLatch, corrobMissedWindow,
+                   witnessVars>>
 
 (* Grant expires before welcome admission (bounded by epDisruptionUsed). *)
 ExpireGrant(s) ==
@@ -636,11 +783,14 @@ ExpireGrant(s) ==
                    episode, attemptsUsed,
                    grantGroup, grantReqId, grantToken, grantKpRef,
                    pendingOfferValid, pendingOfferSlot, pendingOfferToken,
+                   pendingOfferExpired,
                    netSibVars,
                    crashed, crashUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, maxLocalTokenSeen, witnessVars>>
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   maxLocalTokenSeen, pendingOfferExpiredLatch, corrobMissedWindow,
+                   witnessVars>>
 
 (* Mid-episode (TOCTOU) removal of requester's active leaf on sibling s after
    Grant issuance and before CoordinatorCommit. *)
@@ -652,18 +802,19 @@ RemoveRequesterLeaf(s) ==
     /\ ~epDisruptionUsed
     /\ sibHasLeaf' = [sibHasLeaf EXCEPT ![s] = FALSE]
     /\ epDisruptionUsed' = TRUE
-    /\ UNCHANGED <<reqVars, grantVars, sibKind, sibProbeReply, wireGrants,
-                   committedRecovers, emittedWelcomes, receivedWelcomes,
+    /\ UNCHANGED <<reqVars, grantVars, sibKind, sibProbeReply, settleClosed,
+                   wireGrants, committedRecovers, emittedWelcomes, receivedWelcomes,
                    consumedGrants,
                    crashed, crashUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, wasExhausted,
-                   maxLocalTokenSeen, witnessVars>>
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   wasExhausted, maxLocalTokenSeen, pendingOfferExpiredLatch,
+                   corrobMissedWindow, witnessVars>>
 
-(* Process crash drops only volatile in-memory probe replies (sibProbeReply);
-   durable SQLite state (attemptsUsed, epPhase, localStateToken, Grant ledger,
-   consumedGrants, pendingOffer fields) and wire state survive intact. *)
+(* Process crash drops only volatile in-memory probe settle state (sibProbeReply,
+   settleClosed); durable SQLite state (attemptsUsed, epPhase, localStateToken,
+   Grant ledger, consumedGrants, pendingOffer fields) and wire state survive intact. *)
 Crash ==
     /\ Live
     /\ ~crashUsed
@@ -671,43 +822,52 @@ Crash ==
     /\ crashed' = TRUE
     /\ crashUsed' = TRUE
     /\ sibProbeReply' = [s \in Siblings |-> "none"]
+    /\ settleClosed' = FALSE
     /\ sawCrashedInGranted' =
           IF TrackWitnesses /\ epPhase = "granted" THEN TRUE ELSE sawCrashedInGranted
     /\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, wireGrants,
                    committedRecovers, emittedWelcomes, receivedWelcomes,
                    consumedGrants, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, wasExhausted,
-                   maxLocalTokenSeen,
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   wasExhausted, maxLocalTokenSeen, pendingOfferExpiredLatch,
+                   corrobMissedWindow,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
                    saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
                    sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
                    sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
                    sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-                   sawCrashGrantedHeal, sawExhaustedRestart>>
+                   sawCrashGrantedHeal, sawExhaustedRestart,
+                   sawExpiredOfferRestarted, sawExpiredOfferRetiredAfterRestart,
+                   sawOfflineSibStillHeals>>
 
 (* Restart rehydrates durable state without rearming budget, losing grants,
-   or rewinding localStateToken. *)
+   clearing offer expiry, or rewinding localStateToken. *)
 Restart ==
     /\ crashed
     /\ crashed' = FALSE
     /\ sawExhaustedRestart' =
           IF TrackWitnesses /\ epPhase = "exhausted" THEN TRUE ELSE sawExhaustedRestart
+    /\ sawExpiredOfferRestarted' =
+          IF TrackWitnesses /\ epPhase = "pending_confirm" /\ pendingOfferExpired
+          THEN TRUE ELSE sawExpiredOfferRestarted
     /\ UNCHANGED <<reqVars, grantVars, netSibVars,
                    crashUsed, epDisruptionUsed, replayChecked,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   grantsIssuedInEp, committedWhileConverged, badAutoInstall,
-                   committedWithoutLeaf, maxAttemptsSeen, wasExhausted,
-                   maxLocalTokenSeen,
+                   grantsIssuedInEp, commitsInEp, committedWhileConverged,
+                   badAutoInstall, committedWithoutLeaf, maxAttemptsSeen,
+                   wasExhausted, maxLocalTokenSeen, pendingOfferExpiredLatch,
+                   corrobMissedWindow,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawUncorrobConfirm, sawForkLocalConfirm, sawAlreadyConvergedSpam,
                    saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
                    sawUnrecoverable479FastPath, sawStaleRefusedForBranchMove,
                    sawBranchMoveRefuseThenHeal, sawStaleRefusedForExpire,
                    sawExpireRefuseThenHeal, sawToctouLeafRefuse,
-                   sawCrashedInGranted, sawCrashGrantedHeal>>
+                   sawCrashedInGranted, sawCrashGrantedHeal,
+                   sawExpiredOfferRetiredAfterRestart, sawOfflineSibStillHeals>>
 
 AnyRespondToProbe == \E s \in Siblings : RespondToProbe(s)
 AnyIssueGrant == \E s \in Siblings : IssueGrant(s)
@@ -723,6 +883,7 @@ AnyReceiveEmittedWelcome ==
 Next ==
     \/ StartEpisode
     \/ AnyRespondToProbe
+    \/ CloseSettleWindow
     \/ FinishProbeNoEligible
     \/ AnyIssueGrant
     \/ AnyCoordinatorCommit
@@ -733,6 +894,7 @@ Next ==
     \/ (\E s \in Siblings, badField \in MismatchFields :
             ReceiveMismatched479(s, badField))
     \/ UserConfirm
+    \/ ExpirePendingOffer
     \/ RetireStalePendingOffer
     \/ ReceiveUnsolicited461
     \/ AdvanceLocalBranch
@@ -746,11 +908,13 @@ Fairness ==
     /\ WF_vars(Restart)
     /\ WF_vars(StartEpisode)
     /\ WF_vars(AnyRespondToProbe)
+    /\ WF_vars(CloseSettleWindow)
     /\ WF_vars(FinishProbeNoEligible)
     /\ WF_vars(AnyIssueGrant)
     /\ WF_vars(AnyCoordinatorCommit)
     /\ WF_vars(AnyCoordinatorRefuseRemovedLeaf)
     /\ WF_vars(AnyRetireStaleGrant)
+    /\ WF_vars(RetireStalePendingOffer)
     /\ WF_vars(AnyReceiveEmittedWelcome)
 
 Spec == Init /\ [][Next]_vars /\ (FairRun => Fairness)
@@ -774,9 +938,11 @@ TypeOK ==
     /\ pendingOfferValid \in BOOLEAN
     /\ pendingOfferSlot \in 0..2
     /\ pendingOfferToken \in 0..2
+    /\ pendingOfferExpired \in BOOLEAN
     /\ sibKind \in [Siblings -> SibKinds]
     /\ sibHasLeaf \in [Siblings -> BOOLEAN]
     /\ sibProbeReply \in [Siblings -> ProbeReplies]
+    /\ settleClosed \in BOOLEAN
     /\ wireGrants \subseteq (1..MaxEpisodes) \X Siblings \X {1, 2}
     /\ committedRecovers \subseteq (1..MaxEpisodes) \X Siblings
     /\ emittedWelcomes \subseteq (1..MaxEpisodes) \X Siblings \X {1, 2}
@@ -789,29 +955,35 @@ TypeOK ==
     /\ replacedUsableVia461 \in BOOLEAN
     /\ usableReplacedWithoutValidGrant \in BOOLEAN
     /\ grantsIssuedInEp \in [1..MaxEpisodes -> 0..3]
+    /\ commitsInEp \in [1..MaxEpisodes -> 0..3]
     /\ committedWhileConverged \in BOOLEAN
     /\ badAutoInstall \in BOOLEAN
     /\ committedWithoutLeaf \in BOOLEAN
     /\ maxAttemptsSeen \in 0..MaxEpisodes
     /\ wasExhausted \in BOOLEAN
     /\ maxLocalTokenSeen \in {1, 2}
+    /\ pendingOfferExpiredLatch \in BOOLEAN
+    /\ corrobMissedWindow \in BOOLEAN
 
 (* 1. D72 Structural Isolation: unsolicited kind 461 never replaces a usable copy. *)
 NoUnsolicitedUsableReplace == ~replacedUsableVia461
 
 (* 2. Self-Signed Grant Binding: replacing a usable copy via kind 479 requires
       an unexpired, single-use, durable Grant matching all 5 fields and current
-      local_state_token (including across crash/restart). *)
+      local_state_token (including across crash/restart and pending_confirm
+      expiry/branch rechecks). *)
 UsableReplaceRequiresMatchingGrant == ~usableReplacedWithoutValidGrant
 
-(* 3. Single-Winner Selection: at most one live grant at any moment, and at most
-      one wire grant / RecoverMembers commit per episode. *)
+(* 3. Single-Winner Selection: at most one live grant at any moment, at most
+      one wire grant per episode, and at most one RecoverMembers commit per
+      episode (catching both multi-sibling races and same-coordinator replays). *)
 AtMostOneLiveGrant ==
     /\ Cardinality({s \in Siblings : grantState[s] = "live"}) <= 1
     /\ \A ep \in 1..MaxEpisodes :
           Cardinality({g \in wireGrants : g[1] = ep}) <= 1
     /\ \A ep \in 1..MaxEpisodes :
           Cardinality({c \in committedRecovers : c[1] = ep}) <= 1
+    /\ \A ep \in 1..MaxEpisodes : commitsInEp[ep] <= 1
 
 (* 4. Already-Converged Spam Guard: a coordinator whose settled (epoch, branch)
       matches the Probe returns AlreadyConverged and never stages RecoverMembers. *)
@@ -839,16 +1011,26 @@ NoDuplicateGrantAfterCrash ==
 
 (* ---------------- Conditional Liveness Properties ---------------- *)
 
-(* 8. Under fairness, a genuinely diverged requester (usable or unrecoverable)
-      with a persistent healthy corroborated sibling eventually reaches healed
-      or pending_confirm (awaiting_confirm when fork-local messages exist). *)
+(* 8a. Under fairness, a genuinely diverged requester (usable or unrecoverable)
+       with a persistent healthy corroborated sibling eventually reaches healed
+       or pending_confirm — even when the other sibling is offline or a slow
+       corroborated reply misses a partial settle window. *)
 EventuallyHealsOrAwaitsConfirm ==
     ([](copyState \in {"usable", "unrecoverable"} /\ HasHealthyCorroboratedSibling))
     => <>(epPhase \in {"healed", "pending_confirm"})
 
+(* 8b. When the fork is also clean and a corroborated reply arrives before the
+       settle window closes (~corrobMissedWindow), corroboration-first ranking
+       ensures automatic healing rather than stalling in pending_confirm. *)
 CleanCorroboratedEventuallyHeals ==
-    ([](copyState \in {"usable", "unrecoverable"} /\ HasHealthyCorroboratedSibling /\ CleanFork))
+    ([](copyState \in {"usable", "unrecoverable"} /\ HasHealthyCorroboratedSibling /\ CleanFork /\ ~corrobMissedWindow))
     => <>(epPhase = "healed")
+
+(* 8c. A pending_confirm offer invalidated by branch movement or offer expiry
+       eventually retires instead of wedging the requester. *)
+StalePendingOfferEventuallyRetires ==
+    []((epPhase = "pending_confirm" /\ (pendingOfferToken # localStateToken \/ pendingOfferExpired))
+       => <>(epPhase # "pending_confirm"))
 
 CrashEventuallyRecovers ==
     [](crashed => <>~crashed)
@@ -870,4 +1052,6 @@ NoExpireRefuseThenHeal == ~sawExpireRefuseThenHeal
 NoToctouLeafRefuse == ~sawToctouLeafRefuse
 NoCrashGrantedHeal == ~sawCrashGrantedHeal
 NoExhaustedRestart == ~sawExhaustedRestart
+NoExpiredOfferRetiredAfterRestart == ~sawExpiredOfferRetiredAfterRestart
+NoOfflineSibStillHeals == ~sawOfflineSibStillHeals
 =============================================================================
