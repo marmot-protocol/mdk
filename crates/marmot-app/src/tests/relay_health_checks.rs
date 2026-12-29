@@ -157,10 +157,12 @@ async fn scripted_relay(script: Script) -> Scripted {
     }
 }
 
-/// A port nothing listens on.
+/// A unique unreachable loopback relay URL that no unprivileged parallel test
+/// can bind (unlike a bind-and-drop ephemeral port).
 fn closed_port() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("ws://{}", listener.local_addr().unwrap())
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("ws://127.0.0.1:9/closed-{id}")
 }
 
 fn retired_relay() -> String {
@@ -1243,6 +1245,7 @@ async fn periodic_reachability_check_accumulates_failures_without_prompting_exte
     let mut events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();
 
+    let mut last_health = None;
     let periodic_health = timeout(Duration::from_secs(20), async {
         loop {
             let health = runtime.account_relay_health(&account.label).await.unwrap();
@@ -1258,11 +1261,28 @@ async fn periodic_reachability_check_accumulates_failures_without_prompting_exte
             if dead_warned && nip65_healthy {
                 return health;
             }
-            next_health_change(&mut events, &account.account_id_hex).await;
+            last_health = Some(health);
+            loop {
+                match events.recv().await {
+                    Ok(MarmotAppEvent::RelayHealthChanged { account_id_hex, .. })
+                        if account_id_hex == account.account_id_hex =>
+                    {
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Ok(_) => continue,
+                    Err(error) => panic!("runtime event stream closed: {error}"),
+                }
+            }
         }
     })
     .await
-    .expect("periodic reachability check runs and accumulates hysteresis failures");
+    .unwrap_or_else(|elapsed| {
+        panic!(
+            "periodic reachability check runs and accumulates hysteresis failures: {elapsed:?}; \
+             last observed health: {last_health:?}"
+        )
+    });
 
     // External signer was NEVER prompted with a kind-1059 inbox check, and
     // `auth_relay` was NOT promoted to `Healthy` or `Failing` by the
