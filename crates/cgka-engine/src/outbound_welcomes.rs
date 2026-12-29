@@ -445,6 +445,8 @@ impl<S: StorageProvider> Engine<S> {
             | StoredMessagePayload::OwnCommitWire { .. }
             | StoredMessagePayload::StagedSiblingWelcome { .. }
             | StoredMessagePayload::OutboundSiblingWelcome { .. }
+            | StoredMessagePayload::StagedSiblingRecoveryWelcome { .. }
+            | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
             | StoredMessagePayload::UnsealedWelcome { .. } => None,
         }
         .ok_or_else(|| {
@@ -1100,7 +1102,9 @@ impl<S: StorageProvider> Engine<S> {
             | StoredMessagePayload::SignedOpenMlsWire { .. }
             | StoredMessagePayload::OwnCommitWire { .. }
             | StoredMessagePayload::StagedSiblingWelcome { .. }
-            | StoredMessagePayload::OutboundSiblingWelcome { .. } => false,
+            | StoredMessagePayload::OutboundSiblingWelcome { .. }
+            | StoredMessagePayload::StagedSiblingRecoveryWelcome { .. }
+            | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. } => false,
         };
         if !is_welcome {
             return Err(EngineError::Backend(
@@ -1426,6 +1430,8 @@ impl<S: StorageProvider> Engine<S> {
             | StoredMessagePayload::OwnCommitWire { .. }
             | StoredMessagePayload::StagedSiblingWelcome { .. }
             | StoredMessagePayload::OutboundSiblingWelcome { .. }
+            | StoredMessagePayload::StagedSiblingRecoveryWelcome { .. }
+            | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
             | StoredMessagePayload::UnsealedWelcome { .. } => false,
         }
     }

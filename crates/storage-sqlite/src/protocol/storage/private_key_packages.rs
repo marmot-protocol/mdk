@@ -83,10 +83,16 @@ pub(crate) fn delete_reinit_offers_for_group_tx(
         let Ok(record) = deserialize::<IssuedPrivateKeyPackage>(&record_bytes) else {
             continue;
         };
-        if let cgka_traits::storage::PrivateKeyPackageKind::ReInitOffer { old_group_id, .. } =
-            record.kind
-            && &old_group_id == group_id
-        {
+        let matches_group = match &record.kind {
+            cgka_traits::storage::PrivateKeyPackageKind::ReInitOffer { old_group_id, .. } => {
+                old_group_id == group_id
+            }
+            cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery {
+                group_id: target_group,
+            } => target_group == group_id,
+            cgka_traits::storage::PrivateKeyPackageKind::Sibling => false,
+        };
+        if matches_group {
             refs_to_delete.insert(kp_ref);
         }
     }

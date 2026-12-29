@@ -4233,7 +4233,23 @@ impl<S: StorageProvider> Engine<S> {
             let welcomes = self
                 .unsealed_welcomes_for_evolution(group_id, source_epoch, &message_id)
                 .map_err(|_| PendingCommitRecoveryFailed)?;
-            if welcomes.len() != request_ids.len() {
+            let staged_sibling_recovery = self
+                .storage
+                .list_messages_in_states(group_id, &[MessageState::Sent], source_epoch)
+                .map_err(|_| PendingCommitRecoveryFailed)?
+                .into_iter()
+                .filter(|row| {
+                    row.epoch == source_epoch
+                        && matches!(
+                            StoredMessagePayload::decode(&row.payload),
+                            Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                                ref origin_commit_id,
+                                ..
+                            }) if origin_commit_id == &message_id
+                        )
+                })
+                .count();
+            if welcomes.len() + staged_sibling_recovery != request_ids.len() {
                 return Err(PendingCommitRecoveryFailed);
             }
             welcomes

@@ -145,7 +145,8 @@ pub use ratchet_tree_blob::{
 };
 pub use reinit::ReInitAccountProofTransition;
 pub use sibling_recovery::{
-    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_RETAINED_SIBLING_RECOVERY_KPS,
+    MAX_RETAINED_SIBLING_RECOVERY_KPS_PER_GROUP_SLOT, MAX_SIBLING_RECOVERY_BODY_BYTES,
     MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SiblingRecoveryGrant,
     SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryMessage,
     SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeResponse,

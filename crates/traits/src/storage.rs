@@ -1478,6 +1478,10 @@ pub trait KeyPackageBundleStorage {
 pub enum PrivateKeyPackageKind {
     #[default]
     Sibling,
+    /// Single-use private KeyPackage reserved exclusively for a `kind 479`
+    /// sibling recovery grant targeting `group_id` (`mdk#5252`). Isolated from
+    /// ordinary `kind 460` hand-off stock and `kind 461` joins.
+    SiblingRecovery { group_id: GroupId },
     ReInitOffer {
         old_group_id: GroupId,
         old_leaf_index: u32,

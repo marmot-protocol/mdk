@@ -700,6 +700,8 @@ pub(crate) fn stamp_processed_own_commit_record<S: StorageProvider>(
         | StoredMessagePayload::StagedInviteWelcome { .. }
         | StoredMessagePayload::StagedSiblingWelcome { .. }
         | StoredMessagePayload::OutboundSiblingWelcome { .. }
+        | StoredMessagePayload::StagedSiblingRecoveryWelcome { .. }
+        | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
         | StoredMessagePayload::UnsealedWelcome { .. }) => other,
     };
     record.state = MessageState::Processed;
@@ -744,25 +746,32 @@ pub(crate) fn project_protocol_message(
     Ok((projection, Some(protocol)))
 }
 
-/// Retire unresolved commits that a verified replacement Welcome superseded.
+/// Retire commits and proposals that a verified replacement Welcome superseded.
 ///
 /// A replacement Welcome discards this device's live OpenMLS copy
 /// (`clear_live_openmls_group_on_storage`) and installs a new one whose history
-/// begins at `replacement_epoch`. Every unresolved commit retained below that
-/// epoch was retained against the discarded copy: applying it needs a rewind to
-/// its own source epoch, and the state that rewind would land on no longer
-/// exists locally and was superseded on the fleet's branch by the very commits
-/// that removed and re-added this device. Left unresolved they are not merely
-/// dead — `historical_replay_start_epoch` takes the `min` source epoch over
-/// unresolved rows to pick a pass's rewind target, so an anchor-less one drags
-/// every later pass into `MissingRetainedAnchor` and re-halts the group the
-/// Welcome just repaired.
+/// begins at `replacement_epoch`.
+///
+/// - When `full_branch_replacement` is `false` (ordinary replacement after
+///   removal or `Unrecoverable` halt): retires unresolved (`Sent` /
+///   `unresolved_commit_state`) commits and proposals with
+///   `source_epoch < replacement_epoch`, matching the historical horizon rule.
+/// - When `full_branch_replacement` is `true` (explicitly confirmed rejoin or
+///   `kind 479` sibling recovery replacing a potentially forked local branch):
+///   - Retires every unresolved (`Sent` / `unresolved_commit_state`) commit and
+///     proposal at any epoch (none of which can be shared pre-fork canonical
+///     commits, because those are `Processed`).
+///   - Retires `MessageState::Processed` commits and proposals **only** when
+///     `source_epoch >= replacement_epoch`, which proves they belong to a taller
+///     discarded fork rather than shared pre-fork history (every shared ancestor
+///     commit has `source_epoch < replacement_epoch`). Leaving pre-fork
+///     `Processed` commits untouched avoids spuriously re-issuing pre-fork
+///     `OwnCommitIntent`s, dropping owed pre-fork invite Welcomes, or condemning
+///     canonical pre-fork external ratchet-tree blobs.
 ///
 /// `replacement_epoch` MUST come from the processed Welcome's own
 /// `MlsGroup::epoch()` — authenticated material this device derived locally —
-/// never from an inbound message's claimed epoch. A row's own claimed source
-/// epoch decides only its own fate here, and only in the safe direction: a
-/// forged high claim leaves the row exactly as unresolved as it already was.
+/// never from an inbound message's claimed epoch.
 ///
 /// Commits and proposals only. Application messages from the prior membership
 /// interval stay untouched: they may still be decryptable from retained epoch
@@ -775,15 +784,15 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
     storage: &S,
     group_id: &GroupId,
     replacement_epoch: u64,
-    retire_processed: bool,
+    full_branch_replacement: bool,
     now: u64,
 ) -> Result<Vec<(MessageId, EpochId)>, cgka_traits::error::EngineError> {
     let mut retired = Vec::new();
     for record in storage.list_messages(group_id, EpochId(0))? {
-        let retireable = record.state == MessageState::Sent
-            || unresolved_commit_state(record.state)
-            || (retire_processed && record.state == MessageState::Processed);
-        if !retireable {
+        let is_unresolved =
+            record.state == MessageState::Sent || unresolved_commit_state(record.state);
+        let is_processed = record.state == MessageState::Processed;
+        if !is_unresolved && !(full_branch_replacement && is_processed) {
             continue;
         }
         // Fail open on unreadable rows, exactly as the stale-deferred sweep
@@ -792,7 +801,16 @@ pub(crate) fn retire_commits_superseded_by_replacement_welcome<S: StorageProvide
         let Some((kind, source_epoch)) = stored_commit_or_proposal_epoch(&record.payload) else {
             continue;
         };
-        if source_epoch >= replacement_epoch {
+        let should_retire = if is_processed {
+            // Only a taller discarded fork can have Processed commits/proposals
+            // at or above the replacement Welcome's authenticated epoch.
+            source_epoch >= replacement_epoch
+        } else if full_branch_replacement {
+            true
+        } else {
+            source_epoch < replacement_epoch
+        };
+        if !should_retire {
             continue;
         }
         storage.update_message_state(&record.id, MessageState::EpochInvalidated)?;
