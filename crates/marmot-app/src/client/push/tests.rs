@@ -153,7 +153,9 @@ async fn push_batch_case(tokens: usize, mode: PushRelay, repeats: usize) {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(deadline),
-            client.publish_notification_trigger_tokens(stored_tokens.clone()),
+            client
+                .trigger_publisher()
+                .publish_notification_trigger_tokens(stored_tokens.clone()),
         )
         .await
         .expect("notification publication exceeded its deadline");
@@ -331,34 +333,11 @@ async fn push_trigger_wakes_each_sibling_device_once() {
         .group_push_tokens("alice", &hex::encode(group.as_slice()))
         .unwrap();
     client
+        .trigger_publisher()
         .publish_notification_trigger_tokens(stored_tokens)
         .await
         .unwrap();
-    let reader = crate::network_proxy::nostr_builder().build();
-    reader.add_relay(&url).await.unwrap();
-    reader.connect().await;
-    let events = reader
-        .fetch_events(nostr_sdk::prelude::ReqTarget::single(
-            &url,
-            [Filter::new()
-                .kind(Kind::GiftWrap)
-                .pubkey(server.public_key())],
-        ))
-        .timeout(Duration::from_secs(5))
-        .await
-        .unwrap();
-    let mut sent = Vec::new();
-    for event in events {
-        let gift = nostr::nips::nip59::extract_rumor(&server, &event).unwrap();
-        let content = BASE64_STANDARD.decode(&gift.rumor.content).unwrap();
-        sent.extend(
-            content
-                .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
-                .0
-                .iter()
-                .map(|chunk| chunk.to_vec()),
-        );
-    }
+    let sent = woken_tokens(&url, &server).await;
     for token in &expected {
         let copies = sent.iter().filter(|chunk| *chunk == token).count();
         assert_eq!(copies, 1, "each distinct sibling device is woken once");
@@ -367,7 +346,95 @@ async fn push_trigger_wakes_each_sibling_device_once() {
         !sent.iter().any(|chunk| excluded.contains(chunk)),
         "a superseded same-token leaf and the sender's own leaves are not woken"
     );
+    client.relay_plane.shutdown().await;
+}
+
+/// The device tokens of every trigger `server` got through the relay at `url`.
+async fn woken_tokens(url: &str, server: &Keys) -> Vec<Vec<u8>> {
+    let reader = crate::network_proxy::nostr_builder().build();
+    reader.add_relay(url).await.unwrap();
+    reader.connect().await;
+    let events = reader
+        .fetch_events(nostr_sdk::prelude::ReqTarget::single(
+            url,
+            [Filter::new()
+                .kind(Kind::GiftWrap)
+                .pubkey(server.public_key())],
+        ))
+        .timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
     reader.shutdown().await;
+    let mut woken = Vec::new();
+    for event in events {
+        let gift = nostr::nips::nip59::extract_rumor(server, &event).unwrap();
+        let content = BASE64_STANDARD.decode(&gift.rumor.content).unwrap();
+        woken.extend(
+            content
+                .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
+                .0
+                .iter()
+                .map(|chunk| chunk.to_vec()),
+        );
+    }
+    woken
+}
+
+/// mdk#4827: a wake that has not started takes the devices of the next one of
+/// its group, so a worker keeps one waiting wake per group and still wakes
+/// every device, each with its newest token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_wake_takes_the_devices_of_the_next_one_of_its_group() {
+    let relay = crate::tests::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let (_home, _app, mut client, group, _) = push_group(&url, "merged wakes").await;
+    let server = Keys::generate();
+    let device = |member: &str, token: u8| GroupPushTokenRecord {
+        group_id_hex: hex::encode(group.as_slice()),
+        member_id_hex: member.to_owned(),
+        leaf_index: 1,
+        platform: PushPlatform::Apns,
+        token_fingerprint: format!("device-{token}"),
+        server_pubkey_hex: server.public_key().to_hex(),
+        relay_hint: Some(url.clone()),
+        encrypted_token: vec![token; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+        owner_ts: 1,
+        owner_sig: String::new(),
+        updated_at_ms: 1,
+    };
+    let (bob, carol) = ("bb".repeat(32), "cc".repeat(32));
+    wait_for_push_relay(&client).await;
+
+    client.detach_push_triggers();
+    for v1_tokens in [
+        vec![device(&bob, 1), device(&carol, 2)],
+        vec![device(&carol, 3)],
+    ] {
+        client
+            .publish_notification_trigger_snapshot_best_effort(
+                &group,
+                super::GroupPushTriggerSnapshot {
+                    v2_tokens: Vec::new(),
+                    v1_tokens,
+                },
+                Vec::new(),
+                false,
+            )
+            .await;
+    }
+    let unsent = |client: &AppClient| client.app.inner.unsent_push_wakes.receiver_count();
+    let mut waiting = client.take_pending_push_wakes();
+    assert_eq!((waiting.len(), unsent(&client)), (1, 1));
+    let wake = waiting.pop_front().unwrap();
+    drop(wake.run(tokio_util::sync::CancellationToken::new()).await);
+    assert_eq!(unsent(&client), 0);
+
+    let woken = woken_tokens(&url, &server).await;
+    let copies = [1, 2, 3].map(|token| {
+        let token = vec![token; notifications::PUSH_ENCRYPTED_TOKEN_LEN];
+        woken.iter().filter(|chunk| **chunk == token).count()
+    });
+    assert_eq!(copies, [1, 0, 1]);
     client.relay_plane.shutdown().await;
 }
 
@@ -588,7 +655,9 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     }];
     let v1_err = tokio::time::timeout(
         Duration::from_secs(10),
-        client.publish_notification_trigger_tokens(v1_auth_only.clone()),
+        client
+            .trigger_publisher()
+            .publish_notification_trigger_tokens(v1_auth_only.clone()),
     )
     .await
     .expect("v1 push trigger must finish within deadline")
@@ -630,7 +699,9 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     }];
     let v2_err = tokio::time::timeout(
         Duration::from_secs(10),
-        client.publish_notification_trigger_v2_tokens(v2_auth_only.clone()),
+        client
+            .trigger_publisher()
+            .publish_notification_trigger_v2_tokens(v2_auth_only.clone()),
     )
     .await
     .expect("v2 push trigger must finish within deadline")
@@ -650,7 +721,9 @@ async fn push_triggers_never_authenticate_on_auth_required_relay() {
     });
     tokio::time::timeout(
         Duration::from_secs(10),
-        client.publish_notification_trigger_tokens(mixed_v1),
+        client
+            .trigger_publisher()
+            .publish_notification_trigger_tokens(mixed_v1),
     )
     .await
     .expect("mixed push trigger must finish")
@@ -770,7 +843,9 @@ async fn push_trigger_fans_out_to_server_10050_when_hint_fails() {
     }];
     tokio::time::timeout(
         Duration::from_secs(5),
-        client.publish_notification_trigger_tokens(v1_tokens),
+        client
+            .trigger_publisher()
+            .publish_notification_trigger_tokens(v1_tokens),
     )
     .await
     .expect("v1 fanout trigger must complete promptly")
@@ -798,7 +873,9 @@ async fn push_trigger_fans_out_to_server_10050_when_hint_fails() {
     }];
     tokio::time::timeout(
         Duration::from_secs(5),
-        client.publish_notification_trigger_v2_tokens(v2_tokens),
+        client
+            .trigger_publisher()
+            .publish_notification_trigger_v2_tokens(v2_tokens),
     )
     .await
     .expect("v2 fanout trigger must complete promptly")
@@ -861,7 +938,12 @@ async fn push_trigger_retries_transient_failure_and_recovers() {
 
     tokio::time::timeout(
         Duration::from_secs(15),
-        client.publish_notification_trigger_snapshot_best_effort(snapshot),
+        client.publish_notification_trigger_snapshot_best_effort(
+            &group,
+            snapshot,
+            Vec::new(),
+            false,
+        ),
     )
     .await
     .expect("bounded retry must finish within deadline");
@@ -1026,7 +1108,12 @@ async fn push_trigger_retry_never_retries_permanent_or_unlinked_failures() {
     };
 
     client
-        .publish_notification_trigger_snapshot_best_effort(make_snapshot(blocked_url))
+        .publish_notification_trigger_snapshot_best_effort(
+            &group,
+            make_snapshot(blocked_url),
+            Vec::new(),
+            false,
+        )
         .await;
     assert_eq!(
         blocked_attempts.load(std::sync::atomic::Ordering::SeqCst),
@@ -1035,7 +1122,12 @@ async fn push_trigger_retry_never_retries_permanent_or_unlinked_failures() {
     );
 
     client
-        .publish_notification_trigger_snapshot_best_effort(make_snapshot(auth_url))
+        .publish_notification_trigger_snapshot_best_effort(
+            &group,
+            make_snapshot(auth_url),
+            Vec::new(),
+            false,
+        )
         .await;
     assert_eq!(
         auth_events.lock().await.len(),
@@ -1047,7 +1139,7 @@ async fn push_trigger_retry_never_retries_permanent_or_unlinked_failures() {
     // aborts without publishing a single frame.
     let (flaky_url, flaky_attempts, _flaky_events, flaky_server) =
         spawn_flaky_push_relay(0, "rate-limited: transient").await;
-    let retry = client.prepare_trigger_retry(
+    let retry = client.trigger_publisher().prepare_trigger_retry(
         &alice_id,
         &server.public_key().to_hex(),
         Arc::from([flaky_url]),
@@ -1213,7 +1305,7 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
         content: String::new(),
         sig: Some("cc".repeat(64)),
     };
-    let retry = client.prepare_trigger_retry(
+    let retry = client.trigger_publisher().prepare_trigger_retry(
         &alice.account_id_hex,
         &server_hex,
         Arc::from(["wss://hint.example".to_owned()]),
@@ -1237,7 +1329,7 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
     tokio::time::advance(Duration::from_secs(55)).await;
     // Remaining freshness is 5s: +1s (56s) and +3s (59s) run; +7s (66s >= 60s)
     // must expire immediately without sleeping past the 60s freshness deadline.
-    let retry_expiring = client.prepare_trigger_retry(
+    let retry_expiring = client.trigger_publisher().prepare_trigger_retry(
         &alice.account_id_hex,
         &server_hex,
         Arc::from(["wss://hint.example".to_owned()]),
@@ -1342,7 +1434,7 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
     });
     let client2 = app2.client("alice").await.unwrap();
     relay2.calls.lock().unwrap().clear();
-    let retry2 = client2.prepare_trigger_retry(
+    let retry2 = client2.trigger_publisher().prepare_trigger_retry(
         &alice2.account_id_hex,
         &server2_hex,
         Arc::from([
@@ -1364,7 +1456,7 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
     // advancing virtual time well past the 60s freshness TTL.
     relay.calls.lock().unwrap().clear();
     let cancel_token = tokio_util::sync::CancellationToken::new();
-    let cancelled_retry = client.prepare_trigger_retry(
+    let cancelled_retry = client.trigger_publisher().prepare_trigger_retry(
         &alice.account_id_hex,
         &server_hex,
         Arc::from(["wss://hint.example".to_owned()]),
@@ -1391,8 +1483,8 @@ async fn push_trigger_retry_respects_production_backoff_and_freshness_ttl() {
 }
 
 /// Helper: create a live 2-member group (Bob founds and invites Alice, so Bob's
-/// leaf immediately carries `0x8013` for canonical `marmot-push-v2` triggers) on
-/// `group_url` with Bob's v2 push token stored on Alice's account, then release
+/// leaf immediately carries `0x8013` for canonical `marmot-push-v2` triggers), both
+/// of them admins, on `group_url` with Bob's v2 push token stored on Alice's account, then release
 /// the direct client so a managed `MarmotAppRuntime` can take over Alice's worker.
 fn two_member_runtime_push_fixture<'a>(
     group_url: &'a str,
@@ -1438,7 +1530,14 @@ fn two_member_runtime_push_fixture<'a>(
 
         let mut bob_client = bob_app.client("bob").await.unwrap();
         let group = bob_client
-            .create_group("worker push fixture", &[alice.account_id_hex.as_str()])
+            .create_group_with_options(
+                "worker push fixture",
+                &[alice.account_id_hex.as_str()],
+                AppCreateGroupOptions {
+                    initial_admins: vec![alice.account_id_hex.clone()],
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
             .operation
@@ -1538,6 +1637,7 @@ async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown()
         "send took too long: {:?}",
         send_started.elapsed()
     );
+    runtime.drain_push_wakes().await;
     let (first_id, initial_len) = {
         let frames = events.borrow();
         let (kind, id, accepted) = frames.first().expect("first send must reach the relay");
@@ -1559,6 +1659,7 @@ async fn push_trigger_retry_does_not_block_worker_send_and_cancels_on_shutdown()
     .await
     .expect("serialized worker lane must stay responsive while trigger retry sleeps")
     .unwrap();
+    runtime.drain_push_wakes().await;
     assert!(
         events
             .borrow()
@@ -2004,6 +2105,7 @@ async fn push_trigger_confirms_server_10050_when_stale_hint_acks_first() {
     let routes_before = relay.attempted_routes().len();
     let events_before = relay.attempted_events().len();
     client
+        .trigger_publisher()
         .publish_notification_trigger_tokens(make_token("wss://stale-hint.example"))
         .await
         .unwrap();
@@ -2040,6 +2142,7 @@ async fn push_trigger_confirms_server_10050_when_stale_hint_acks_first() {
     for equivalent_hint in ["wss://server-inbox.example", "wss://server-inbox.example/"] {
         let routes_before = relay.attempted_routes().len();
         client
+            .trigger_publisher()
             .publish_notification_trigger_tokens(make_token(equivalent_hint))
             .await
             .unwrap();
@@ -2077,6 +2180,7 @@ async fn push_trigger_confirms_server_10050_when_stale_hint_acks_first() {
         let routes_before = relay.attempted_routes().len();
         let events_before = relay.attempted_events().len();
         client
+            .trigger_publisher()
             .publish_notification_trigger_tokens(vec![GroupPushTokenRecord {
                 group_id_hex: "aa".repeat(16),
                 member_id_hex: "bb".repeat(32),
@@ -2140,6 +2244,7 @@ async fn push_trigger_confirms_server_10050_when_stale_hint_acks_first() {
         .unwrap();
 
     ws_client
+        .trigger_publisher()
         .publish_notification_trigger_tokens(vec![GroupPushTokenRecord {
             group_id_hex: hex::encode(group.as_slice()),
             member_id_hex: "cc".repeat(32),
@@ -2354,6 +2459,7 @@ async fn push_trigger_retry_cancelled_before_welcome_shutdown_grace_period() {
         )
         .await
         .unwrap();
+    runtime.drain_push_wakes().await;
     assert_eq!(
         flaky_attempts(),
         1,
@@ -2450,6 +2556,9 @@ async fn push_trigger_worker_confirms_server_10050_off_lane_without_blocking_sen
         "send 2 took too long: {:?}",
         send_2_started.elapsed()
     );
+    tokio::time::timeout(Duration::from_secs(3), runtime.drain_push_wakes())
+        .await
+        .expect("attempt 1 must not wait for the held server inbox");
 
     assert!(
         held_inbox_events.lock().await.is_empty(),
@@ -2492,4 +2601,265 @@ async fn push_trigger_worker_confirms_server_10050_off_lane_without_blocking_sen
     runtime.shutdown_and_close().await.unwrap();
     fast_hint_server.abort();
     held_inbox_server.abort();
+}
+
+/// Alice's managed worker in a group with Bob, whose push relay takes a
+/// connection and never answers until it is released.
+struct StalledPush {
+    alice_home: tempfile::TempDir,
+    bob_home: tempfile::TempDir,
+    app: MarmotApp,
+    runtime: crate::MarmotAppRuntime,
+    group: GroupId,
+    group_url: String,
+    release: tokio::sync::watch::Sender<bool>,
+    answered: tokio::sync::watch::Receiver<bool>,
+    triggers: Arc<tokio::sync::Mutex<Vec<(u64, String)>>>,
+    _group_relay: nostr_sdk::local_relay::LocalRelay,
+    push_relay: tokio::task::JoinHandle<()>,
+}
+
+impl StalledPush {
+    fn start() -> impl Future<Output = Self> {
+        crate::client::boxed(|| async {
+            let group_relay = crate::tests::limited_relay::app_relay().await;
+            let group_url = group_relay.url().await.to_string();
+            let (release, held) = tokio::sync::watch::channel(false);
+            let (on_answer, answered) = tokio::sync::watch::channel(false);
+            let (push_url, triggers, push_relay) =
+                spawn_gated_accept_push_relay(Some(held), Some(on_answer)).await;
+            let server_hex = Keys::generate().public_key().to_hex();
+            let (alice_home, bob_home, app, group) =
+                two_member_runtime_push_fixture(&group_url, &server_hex, Some(push_url)).await;
+            let runtime = crate::MarmotAppRuntime::new(app.clone());
+            runtime.reconcile_accounts().await.unwrap();
+            runtime.catch_up_accounts().await.unwrap();
+            Self {
+                alice_home,
+                bob_home,
+                app,
+                runtime,
+                group,
+                group_url,
+                release,
+                answered,
+                triggers,
+                _group_relay: group_relay,
+                push_relay,
+            }
+        })
+    }
+
+    fn bob(&self) -> String {
+        AccountHome::open(self.bob_home.path())
+            .account("bob")
+            .unwrap()
+            .account_id_hex
+    }
+
+    async fn send(&self, text: &str) {
+        self.runtime
+            .send_tagged_text("alice", &self.group, text.to_owned(), Vec::new())
+            .await
+            .unwrap();
+    }
+
+    fn unsent(&self) -> usize {
+        self.app.inner.unsent_push_wakes.receiver_count()
+    }
+
+    /// The runtime that stopped owed one wake. The next one sends it, and the
+    /// one after that owes nothing.
+    async fn assert_restarts_send_one_wake(&self) {
+        self.release.send_replace(true);
+        for _ in 0..2 {
+            let app = MarmotApp::with_relays_and_config(
+                self.alice_home.path(),
+                vec![self.group_url.clone()],
+                MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+            );
+            let runtime = crate::MarmotAppRuntime::new(app);
+            runtime.reconcile_accounts().await.unwrap();
+            let mut answered = self.answered.clone();
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                answered.wait_for(|answered| *answered),
+            )
+            .await
+            .expect("a restart must send the owed wake")
+            .unwrap();
+            runtime.catch_up_accounts().await.unwrap();
+            runtime.shutdown_and_close().await.unwrap();
+        }
+        assert_eq!(self.triggers.lock().await.len(), 1);
+    }
+
+    /// The change that just returned left its wake's first attempt out. Once
+    /// the push relay answers, the wake reaches it.
+    async fn assert_wake_followed_the_answer(mut self) {
+        assert_eq!(self.unsent(), 1, "the call waited for its push wake");
+        assert!(self.triggers.lock().await.is_empty());
+        self.release.send_replace(true);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.answered.wait_for(|answered| *answered),
+        )
+        .await
+        .expect("the wake must still reach the device's push relay")
+        .unwrap();
+        assert_eq!(self.triggers.lock().await[0].0, 1059);
+        self.runtime.shutdown_and_close().await.unwrap();
+        self.push_relay.abort();
+    }
+}
+
+/// mdk#4827: a send answers while its push relay does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_answers_before_its_push_wake() {
+    let stalled = StalledPush::start().await;
+    stalled.send("answered").await;
+    stalled.assert_wake_followed_the_answer().await;
+}
+
+/// mdk#4827: an invite answers while the push relay does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invite_answers_before_its_push_wake() {
+    let stalled = StalledPush::start().await;
+    let carol_home = tempfile::tempdir().unwrap();
+    let carol = AccountHome::open(carol_home.path())
+        .create_account("carol")
+        .unwrap();
+    let mut lists = AccountRelayListStatus::empty();
+    lists.nip65.created_at = 1_700_000_000;
+    lists.nip65.relays = vec![stalled.group_url.clone()];
+    lists.inbox = lists.nip65.clone();
+    stalled
+        .app
+        .directory()
+        .remember_directory_relay_lists(&carol.account_id_hex, &lists)
+        .unwrap();
+    crate::client::boxed(|| async {
+        let carol_app = MarmotApp::with_relays_and_config(
+            carol_home.path(),
+            vec![stalled.group_url.clone()],
+            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let mut carol = carol_app.client("carol").await.unwrap();
+        carol.publish_key_package().await.unwrap();
+        carol.relay_plane.shutdown().await;
+    })
+    .await;
+
+    stalled
+        .runtime
+        .invite_members("alice", &stalled.group, &[carol.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .expect("carol must be eligible");
+    stalled.assert_wake_followed_the_answer().await;
+}
+
+/// mdk#4827: a removal answers while the removed member's push relay does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_answers_before_its_push_wake() {
+    let stalled = StalledPush::start().await;
+    stalled
+        .runtime
+        .remove_members("alice", &stalled.group, &[stalled.bob()])
+        .await
+        .unwrap();
+    stalled.assert_wake_followed_the_answer().await;
+}
+
+/// mdk#4827: an admin change answers while the member's push relay does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admin_change_answers_before_its_push_wake() {
+    let stalled = StalledPush::start().await;
+    stalled
+        .runtime
+        .demote_admin("alice", &stalled.group, &stalled.bob())
+        .await
+        .unwrap();
+    stalled.assert_wake_followed_the_answer().await;
+}
+
+/// mdk#4827: the account runs its next command while a first attempt is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_command_runs_while_a_first_push_attempt_is_out() {
+    let stalled = StalledPush::start().await;
+    stalled.send("first").await;
+    stalled.send("second").await;
+    assert_eq!(
+        stalled.unsent(),
+        2,
+        "the second send waited for the first one's push wake"
+    );
+    stalled.runtime.shutdown_and_close().await.unwrap();
+    stalled.push_relay.abort();
+}
+
+/// mdk#4827: no later start sends the wake of an account that is wiped right
+/// after a send, so the wipe lets it reach a push relay that answers.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wipe_right_after_a_send_lets_its_push_wake_go_out() {
+    let stalled = StalledPush::start().await;
+    let alice = AccountHome::open(stalled.alice_home.path())
+        .account("alice")
+        .unwrap()
+        .account_id_hex;
+    // Nobody commits Alice's leave. Waiting for that would outlast the attempt.
+    stalled.app.set_sign_out_leaving_wait(Duration::ZERO);
+    stalled.send("last words").await;
+    let wiped = tokio::spawn({
+        let runtime = stalled.runtime.clone();
+        async move { runtime.sign_out_and_wipe("alice").await }
+    });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while crate::runtime::tests::has_worker(&stalled.runtime, &alice).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the wipe stops the worker");
+    assert!(stalled.triggers.lock().await.is_empty());
+    stalled.release.send_replace(true);
+
+    wiped.await.unwrap().unwrap();
+    assert!(!stalled.triggers.lock().await.is_empty());
+    stalled.runtime.shutdown_and_close().await.unwrap();
+    stalled.push_relay.abort();
+}
+
+/// mdk#4827: shutdown and sign-out each end a first attempt that stays out, and
+/// a host that is about to shut down can wait for it. After a restart the
+/// wake goes out, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_a_first_push_attempt_that_is_out() {
+    for sign_out in [false, true] {
+        let stalled = StalledPush::start().await;
+        stalled.send("stopped").await;
+        let mut drained = std::pin::pin!(stalled.runtime.drain_push_wakes());
+        assert!(futures::poll!(&mut drained).is_pending());
+        if sign_out {
+            stalled
+                .runtime
+                .sign_out("alice", SignOutOptions::default())
+                .await
+                .unwrap();
+        } else {
+            stalled.runtime.shutdown().await;
+        }
+        // Nothing released the relay, so the attempt ran out of time and was
+        // cancelled: no wake is left to reach it.
+        assert_eq!(stalled.unsent(), 0, "sign_out={sign_out}");
+        drained.await;
+        assert!(stalled.triggers.lock().await.is_empty());
+        stalled.runtime.shutdown_and_close().await.unwrap();
+        if !sign_out {
+            stalled.assert_restarts_send_one_wake().await;
+        }
+        stalled.push_relay.abort();
+    }
 }

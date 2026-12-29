@@ -3,11 +3,12 @@
 //! notification triggers (#4668).
 //!
 //! Managed account workers turn on detached mode
-//! ([`AppClient::detach_push_triggers`]): Attempt 1 runs inline with all
-//! currently known endpoints (`[token relay_hints..., cached server 10050...]`),
-//! while transient failures and opportunistic server `kind 10050` refreshes run
-//! beside the worker under `runtime::account_worker::push_triggers` so backoff
-//! sleeps never stall sends or hold the serialized account worker lane.
+//! ([`AppClient::detach_push_triggers`]): the worker chooses the recipients
+//! and tokens, then attempt 1 (with all currently known endpoints,
+//! `[token relay_hints..., cached server 10050...]`), its retries and
+//! opportunistic server `kind 10050` refreshes run beside the worker under
+//! `runtime::account_worker::push_triggers`, so no push relay stalls a caller
+//! or holds the serialized account worker lane.
 //!
 //! Every background task holds only T1/T2-compliant handles (`MarmotApp`,
 //! `MarmotRelayPlaneAccountAdapter`, `MarmotRelayPlane`) and no borrow of
@@ -15,18 +16,20 @@
 //! immediately on acceptance, freshness expiry, retry-budget exhaustion,
 //! permanent failure (`AuthRequired`, `TooLarge`, `Blocked`, `Invalid`,
 //! `AccountUnlinked`), or cancellation (shutdown, sign-out, unlink, client
-//! replacement). Direct `AppClient` callers run retries inline without spawning
-//! detached tasks.
+//! replacement). Direct `AppClient` callers run every attempt inline without
+//! spawning detached tasks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cgka_traits::{
-    TransportAdapterError, TransportEndpoint, TransportEndpointFailure,
+    GroupId, TransportAdapterError, TransportEndpoint, TransportEndpointFailure,
     TransportEndpointFailureKind, TransportEndpointRejectionCategory,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::watch;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use transport_nostr::{MarmotRelayPlane, MarmotRelayPlaneAccountAdapter};
@@ -35,7 +38,9 @@ use transport_nostr_peeler::NostrTransportEvent;
 use crate::notifications::{self, MAX_NOTIFICATION_TRIGGER_RELAYS};
 use crate::{AppError, CursorPersistence, MarmotApp};
 
-use super::{PUSH_PUBLISH_CONCURRENCY, push_warning, same_trigger_endpoint};
+use super::{
+    GroupPushTriggerSnapshot, PUSH_PUBLISH_CONCURRENCY, push_warning, same_trigger_endpoint,
+};
 
 /// Production retry backoff delays after Attempt 1 fails transiently.
 /// Three retries (four total attempts) span ~11 seconds of backoff so brief
@@ -820,16 +825,164 @@ fn push_bounded_lookup(queue: &mut VecDeque<PushServerRelayLookup>, lookup: Push
     queue.push_back(lookup);
 }
 
-/// Per-`AppClient` buffer of detached trigger retries and server `kind 10050`
-/// lookups waiting for the managed account worker to adopt them.
+/// One group's wake, chosen by the account worker and waiting for attempt 1
+/// beside it.
+pub(crate) struct PendingWake {
+    group_id: GroupId,
+    publisher: TriggerPublisher,
+    snapshot: GroupPushTriggerSnapshot,
+    /// The app event ids of the accepted sends it announces, whose fanouts
+    /// stay until [`Self::end`]. A committed group change names none.
+    sends: Vec<String>,
+    /// What the client that [`Self::unbind`] left knew acknowledged of `sends`.
+    acknowledged: Vec<marmot_session::PublishedApplicationMessage>,
+    /// Its place among all wakes chosen, or that of the first one it took the
+    /// devices of.
+    pub(crate) chosen: u64,
+    /// Holds `MarmotAppInner::unsent_push_wakes` open until attempt 1 has
+    /// ended or was cancelled. `None` for a resumed send's wake, which no
+    /// command of this run answered for.
+    unsent: Option<watch::Receiver<()>>,
+}
+
+impl PendingWake {
+    pub(super) fn new(
+        group_id: GroupId,
+        publisher: TriggerPublisher,
+        snapshot: GroupPushTriggerSnapshot,
+        sends: Vec<String>,
+    ) -> Self {
+        static CHOSEN: AtomicU64 = AtomicU64::new(0);
+        Self {
+            unsent: Some(publisher.app.inner.unsent_push_wakes.subscribe()),
+            group_id,
+            publisher,
+            snapshot,
+            sends,
+            acknowledged: Vec::new(),
+            chosen: CHOSEN.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// The wake of a send whose fanout was resumed: [`Self::unsent`] ignores it.
+    pub(super) fn resumed(self) -> Self {
+        Self {
+            unsent: None,
+            ..self
+        }
+    }
+
+    /// Make attempt 1. A cancelled one leaves no follow-up work.
+    pub(crate) async fn run(self, cancel: CancellationToken) -> (Self, Option<TriggerFollowUp>) {
+        let follow_up = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            follow_up = self.publisher.publish_best_effort(self.snapshot.clone()) => Some(follow_up),
+        };
+        (self, follow_up)
+    }
+
+    /// Attempt 1 has ended, so no restart needs to make it any more.
+    pub(crate) fn end(self, client: &mut super::AppClient) {
+        client.release_message_wakes(&self.group_id, &self.sends);
+    }
+
+    /// Take along what `client`, about to be replaced, knows of the sends.
+    pub(crate) fn unbind(&mut self, client: &super::AppClient) {
+        self.acknowledged = client
+            .runtime
+            .held_acknowledgements(&self.group_id, &self.sends);
+    }
+
+    /// Continue on the client that replaced the one [`Self::unbind`] left.
+    pub(crate) fn rebind(&mut self, client: &mut super::AppClient) {
+        // Kept: a client that fails to open is dropped, and the next one needs
+        // them too.
+        client.adopt_message_wake(&self.group_id, &self.sends, &self.acknowledged);
+        self.publisher = client.trigger_publisher();
+    }
+}
+
+#[cfg(test)]
+impl PendingWake {
+    /// The wake of a change in `group` for `devices`, each a member and a token.
+    pub(crate) fn for_devices(
+        client: &super::AppClient,
+        group: &GroupId,
+        devices: &[(&str, u8)],
+    ) -> Self {
+        let v1_tokens = devices
+            .iter()
+            .map(|(member, token)| notifications::GroupPushTokenRecord {
+                group_id_hex: hex::encode(group.as_slice()),
+                member_id_hex: (*member).to_owned(),
+                leaf_index: 1,
+                platform: notifications::PushPlatform::Apns,
+                token_fingerprint: format!("device-{token}"),
+                server_pubkey_hex:
+                    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
+                relay_hint: Some("wss://push.example".to_owned()),
+                encrypted_token: vec![*token; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+                owner_ts: 1,
+                owner_sig: String::new(),
+                updated_at_ms: 1,
+            })
+            .collect();
+        let snapshot = GroupPushTriggerSnapshot {
+            v2_tokens: Vec::new(),
+            v1_tokens,
+        };
+        Self::new(
+            group.clone(),
+            client.trigger_publisher(),
+            snapshot,
+            Vec::new(),
+        )
+    }
+
+    /// Each member it wakes and the token it uses, sorted.
+    pub(crate) fn devices(&self) -> Vec<(&str, u8)> {
+        let tokens = self.snapshot.v1_tokens.iter();
+        let mut devices: Vec<_> = tokens
+            .map(|token| (token.member_id_hex.as_str(), token.encrypted_token[0]))
+            .collect();
+        devices.sort_unstable();
+        devices
+    }
+}
+
+/// Queue `wake`, which the worker chose after every wake in `queue`. One of the
+/// same group that has not started takes its devices instead, so a stalled push
+/// relay leaves at most one waiting wake per group, and no device loses its own.
+pub(crate) fn queue_wake(queue: &mut VecDeque<PendingWake>, wake: PendingWake) {
+    match queue
+        .iter_mut()
+        .find(|waiting| waiting.group_id == wake.group_id)
+    {
+        Some(waiting) => {
+            waiting.snapshot.merge(wake.snapshot);
+            waiting.sends.extend(wake.sends);
+            waiting.unsent = waiting.unsent.take().or(wake.unsent);
+        }
+        None => queue.push_back(wake),
+    }
+}
+
+/// Per-`AppClient` buffer of detached wakes, trigger retries and server
+/// `kind 10050` lookups waiting for the managed account worker to adopt them.
 #[derive(Default)]
 pub(crate) struct PushTriggerState {
     pub(crate) detached: bool,
+    pending_wakes: VecDeque<PendingWake>,
     pending_retries: VecDeque<PreparedTriggerRetry>,
     pending_lookups: VecDeque<PushServerRelayLookup>,
 }
 
 impl PushTriggerState {
+    pub(crate) fn queue_wake(&mut self, wake: PendingWake) {
+        queue_wake(&mut self.pending_wakes, wake);
+    }
+
     pub(crate) fn queue_retry(&mut self, retry: PreparedTriggerRetry) {
         push_bounded_retry(&mut self.pending_retries, retry);
     }
@@ -869,22 +1022,19 @@ impl TriggerFollowUp {
     }
 }
 
-impl super::AppClient {
-    /// Have best-effort `kind 446` trigger retries and opportunistic server
-    /// `kind 10050` lookups hand off to the managed account worker rather than
-    /// sleeping inline on the serialized command lane.
-    pub(crate) fn detach_push_triggers(&mut self) {
-        self.push_triggers.detached = true;
-    }
+/// What publishing `kind 446` triggers needs from an `AppClient`. It borrows
+/// no client, so attempt 1 can run beside the account worker (T1/T2).
+pub(crate) struct TriggerPublisher {
+    pub(super) app: MarmotApp,
+    pub(super) adapter: MarmotRelayPlaneAccountAdapter,
+    pub(super) relay_plane: MarmotRelayPlane,
+    pub(super) account_label: String,
+    pub(super) device_unlinked: bool,
+    /// Whether follow-up work goes to the account worker's `PushTriggerRuns`.
+    pub(super) detached: bool,
+}
 
-    pub(crate) fn take_pending_push_trigger_retries(&mut self) -> Vec<PreparedTriggerRetry> {
-        self.push_triggers.take_pending_retries()
-    }
-
-    pub(crate) fn take_pending_push_server_lookups(&mut self) -> Vec<PushServerRelayLookup> {
-        self.push_triggers.take_pending_lookups()
-    }
-
+impl TriggerPublisher {
     pub(crate) fn try_claim_push_server_relay_lookup(
         &self,
         account_id_hex: &str,
@@ -964,6 +1114,27 @@ impl super::AppClient {
             schedule,
             deadline: started_at + TRIGGER_RETRY_FRESHNESS_TTL,
         }
+    }
+}
+
+impl super::AppClient {
+    /// Have best-effort `kind 446` triggers, their retries and opportunistic
+    /// server `kind 10050` lookups hand off to the managed account worker
+    /// rather than run inline on the serialized command lane.
+    pub(crate) fn detach_push_triggers(&mut self) {
+        self.push_triggers.detached = true;
+    }
+
+    pub(crate) fn take_pending_push_wakes(&mut self) -> VecDeque<PendingWake> {
+        std::mem::take(&mut self.push_triggers.pending_wakes)
+    }
+
+    pub(crate) fn take_pending_push_trigger_retries(&mut self) -> Vec<PreparedTriggerRetry> {
+        self.push_triggers.take_pending_retries()
+    }
+
+    pub(crate) fn take_pending_push_server_lookups(&mut self) -> Vec<PushServerRelayLookup> {
+        self.push_triggers.take_pending_lookups()
     }
 
     /// Hand off or run inline the follow-up work collected by Attempt 1.

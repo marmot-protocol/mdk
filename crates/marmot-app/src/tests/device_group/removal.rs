@@ -748,6 +748,9 @@ async fn a_client_kept_after_its_unlink_publishes_nothing() {
         ..
     } = devices;
     drive_pairing_now(&mut laptop).await;
+    // What a managed worker's waiting wake publishes through (mdk#4827).
+    laptop.detach_push_triggers();
+    let waiting_wake = laptop.trigger_publisher();
     commit_removal_decided_elsewhere(&mut phone, &group, slot_of(&laptop)).await;
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.device_unlinked());
@@ -787,14 +790,16 @@ async fn a_client_kept_after_its_unlink_publishes_nothing() {
         owner_sig: String::new(),
         updated_at_ms: 1,
     };
-    assert!(matches!(
-        laptop
-            .publish_notification_trigger_tokens(vec![token])
-            .await,
-        Err(AppError::AccountHome(
-            marmot_account::AccountHomeError::AccountUnlinked(_)
-        ))
-    ));
+    for publisher in [laptop.trigger_publisher(), waiting_wake] {
+        assert!(matches!(
+            publisher
+                .publish_notification_trigger_tokens(vec![token.clone()])
+                .await,
+            Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::AccountUnlinked(_)
+            ))
+        ));
+    }
     assert_eq!(published_count(&relay), published);
 }
 

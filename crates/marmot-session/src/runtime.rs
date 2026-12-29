@@ -379,6 +379,11 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// Secondary outbound-fanout tails detached after quorum and waiting for
     /// the host to take them (`take_prepared_outbound_fanout_tails`).
     prepared_outbound_fanout_tails: Vec<PreparedOutboundFanoutTail>,
+    /// Accepted application messages whose fanouts stay until the host
+    /// releases them (`hold_published_app_message`), each with the
+    /// acknowledgement that waits for the release.
+    held_published_app_messages:
+        std::sync::Mutex<HashMap<(GroupId, String), Option<PublishedApplicationMessage>>>,
     /// Outbound Welcomes, staged or owed, that no attempt record holds yet,
     /// in the order this runtime met them. Maintenance publishes each once it
     /// is owed (see `welcome_delivery`).
@@ -534,6 +539,7 @@ where
             detached_fanout_tails_adapter: None,
             detached_outbound_fanout_tails: HashMap::new(),
             prepared_outbound_fanout_tails: Vec::new(),
+            held_published_app_messages: std::sync::Mutex::new(HashMap::new()),
             watched_welcomes: Vec::new(),
             v5_prepared_welcomes: HashSet::new(),
             v5_withdrawn_welcomes: std::sync::Mutex::new(HashSet::new()),
@@ -771,6 +777,8 @@ where
         });
         self.detached_outbound_fanout_tails
             .retain(|id, _| !fanout_ids.contains(id));
+        self.held_published_app_messages()
+            .retain(|(group_id, _), _| !all_hops.contains(group_id));
         self.watched_welcomes.retain(|id| !welcome_ids.contains(id));
         self.v5_prepared_welcomes
             .retain(|id| !welcome_ids.contains(id));

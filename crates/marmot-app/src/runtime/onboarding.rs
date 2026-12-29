@@ -154,7 +154,7 @@ impl SetupState {
             .remove(account_id);
     }
 
-    /// Shutdown's first phase, before the invite catch-up drain and the worker
+    /// Shutdown's first phase, before the post-mutation catch-up drain and the worker
     /// transaction: clears the update channels, stops accepting cancellations,
     /// joins the cancellation tasks, then aborts and joins generated setup.
     pub(super) async fn shutdown_first_phase(&self) {

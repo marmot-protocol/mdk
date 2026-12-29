@@ -4639,6 +4639,98 @@ async fn invite_members_detaches_post_mutation_catch_up_body() {
     runtime.shutdown().await;
 }
 
+/// mdk#4826: leaving, declining and disbanding each answer from the committed
+/// changes alone. No catch-up of an earlier change ends before they do: the
+/// group's creation, or the step-down of an admin that then leaves.
+#[cfg(feature = "test-policy-overrides")]
+#[test]
+fn departures_answer_while_earlier_catch_ups_are_held() {
+    run_composed_app_runtime_test("departures-under-held-catch-up", held_departures_body);
+}
+
+#[cfg(feature = "test-policy-overrides")]
+async fn held_departures_body() {
+    use cgka_traits::storage::LeaveRequestStorage as _;
+    const HANG: std::time::Duration = std::time::Duration::from_secs(30);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, bob, relay, _) = alice_and_bob(&dir);
+    // Without device groups an admin has to step down itself before it leaves.
+    let app = app_without_device_groups(dir.path()).with_test_relay_client(relay);
+    assert!(!app.admin_leave_steps_down());
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+
+    let held = Arc::new(tokio::sync::Notify::new());
+    runtime
+        .shared_services()
+        .set_post_mutation_catch_up_barrier(Some(held.clone()));
+    let create = async |name: &str, initial_admins: Vec<String>| {
+        runtime
+            .create_group_with_options(
+                "alice",
+                name,
+                std::slice::from_ref(&bob.account_id_hex),
+                AppCreateGroupOptions {
+                    initial_admins,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    };
+    let left = create("left", vec![bob.account_id_hex.clone()]).await;
+    let declined = create("declined", Vec::new()).await;
+    let disbanded = create("disbanded", Vec::new()).await;
+    // Bob joins; this pass is not one of the held ones.
+    runtime.catch_up_accounts().await.unwrap();
+
+    tokio::time::timeout(HANG, async {
+        runtime.self_demote_admin("alice", &left).await.unwrap();
+        runtime.leave_group("alice", &left).await.unwrap();
+        runtime
+            .decline_group_invite("bob", &declined)
+            .await
+            .unwrap();
+        runtime.disband_group("alice", &disbanded).await.unwrap();
+    })
+    .await
+    .expect("each departure must answer while the catch-ups are held");
+
+    let mut caught_up = std::pin::pin!(runtime.drain_catch_ups());
+    assert!(futures::poll!(&mut caught_up).is_pending());
+    for (account, group) in [("alice", &left), ("bob", &declined)] {
+        assert!(
+            app.account_storage(account)
+                .unwrap()
+                .leave_request(group)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            app.group(account, &hex::encode(group.as_slice()))
+                .unwrap()
+                .unwrap()
+                .self_membership,
+            SelfMembership::Left
+        );
+    }
+    assert!(
+        app.group("alice", &hex::encode(disbanded.as_slice()))
+            .unwrap()
+            .unwrap()
+            .disbanding
+    );
+
+    held.notify_waiters();
+    tokio::time::timeout(HANG, caught_up)
+        .await
+        .expect("the held catch-ups finish once released");
+    runtime.shutdown().await;
+}
+
 #[test]
 fn founding_create_leaves_reconstructable_welcome_index_off_response_path() {
     run_composed_app_runtime_test("create-derived-welcome-index", || async {
@@ -4829,8 +4921,50 @@ fn joined_group_is_visible_before_subscription_rebuild_and_accept_is_prompt_duri
             .expect("catch-up task should not panic")
             .expect("catch-up should succeed");
 
-        let accepted = runtime.accept_group_invite("bob", &group_id).await.unwrap();
-        assert!(!accepted.pending_confirmation);
+        // The catch-up behind a committed change is not one the host asked for.
+        // The same decisions wait for it instead of failing.
+        runtime
+            .shared_services()
+            .set_next_catch_up_barrier(&bob.account_id_hex, pin.clone());
+        let bobs_own = runtime
+            .create_group("bob", "committed change", &[], None)
+            .await
+            .unwrap()
+            .operation
+            .expect("a group of one");
+        tokio::time::timeout(Duration::from_secs(5), pin.wait())
+            .await
+            .expect("the change's catch-up should reach its hold");
+        let unknown_offer = cgka_traits::MessageId::new(vec![0x75; 32]);
+        let mut decisions = std::pin::pin!(async {
+            tokio::join!(
+                runtime.accept_group_invite("bob", &group_id),
+                runtime.confirm_group_rejoin("bob", &unknown_offer, &[0; 32]),
+                runtime.decline_group_rejoin("bob", &unknown_offer),
+            )
+        });
+        for _ in 0..2 {
+            assert!(futures::poll!(decisions.as_mut()).is_pending());
+            crate::runtime::tests::worker_takes_earlier_commands(&runtime, "bob", &bobs_own).await;
+        }
+        assert!(
+            futures::poll!(decisions.as_mut()).is_pending(),
+            "the decisions wait behind the held catch-up"
+        );
+        tokio::time::timeout(Duration::from_secs(5), pin.wait())
+            .await
+            .expect("the held catch-up should accept its release");
+        let (accepted, confirmed, declined) =
+            tokio::time::timeout(Duration::from_secs(5), decisions)
+                .await
+                .expect("the decisions run after the catch-up");
+        assert!(!accepted.unwrap().pending_confirmation);
+        for unknown in [confirmed.err(), declined.err()] {
+            assert!(!matches!(
+                unknown.expect("no such offer"),
+                AppError::AccountWorkerBusy
+            ));
+        }
         runtime.shutdown().await;
     });
 }

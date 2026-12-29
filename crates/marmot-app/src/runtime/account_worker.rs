@@ -78,7 +78,7 @@ use crate::{
     AppClient, AppError, AppPreparedGroupImageUpload, AppProjectionUpdate, CanonicalCreatedGroup,
     ChatListUpdateTrigger, ClassifiedSyncFailure, ConvergenceScheduleState,
     EpochBackfillRunOutcome, MarmotApp, MarmotRelayPlane, MediaDownloadResult, MediaUploadResult,
-    SendSummary, SyncSummary,
+    SendSummary, SyncSummary, WELCOME_WAVE_SHUTDOWN_WAIT,
 };
 #[cfg(test)]
 use crate::{AppCreateGroupOptions, AppGroupMlsState, AppGroupRecord, MediaAttachmentReference};
@@ -431,26 +431,30 @@ enum DeferredStartupCommand {
     /// A non-read command to run against the live session after catch-up.
     Command(QueuedCommand),
     /// A `CatchUp` coalesced onto the initial catch-up, fulfilled with its
-    /// result at this position in the sequence.
-    CatchUp(oneshot::Sender<AccountCatchUpOutcome>),
+    /// result at this position in the sequence, and whether it is a background
+    /// one.
+    CatchUp(oneshot::Sender<AccountCatchUpOutcome>, bool),
 }
 
 /// While sync owns the live client, these mutations have not started. The
 /// caller can retry them after sync without risking a second application.
+/// Behind a `background` catch-up they wait their turn like any other command.
 fn defer_during_sync(
     command: AccountWorkerCommand,
+    background: bool,
     published: Option<&watch::Receiver<Arc<crate::client::read_state::ReadState>>>,
 ) -> Option<AccountWorkerCommand> {
     match command {
         AccountWorkerCommand::Group(cmd)
-            if matches!(
-                cmd.as_ref(),
-                GroupCommand::ConfirmGroupRejoin { .. }
-                    | GroupCommand::DeclineGroupRejoin { .. }
-                    | GroupCommand::AcceptExternalTreeInvite { .. }
-                    | GroupCommand::DeclineExternalTreeInvite { .. }
-                    | GroupCommand::AcceptGroupInvite { .. }
-            ) =>
+            if !background
+                && matches!(
+                    cmd.as_ref(),
+                    GroupCommand::ConfirmGroupRejoin { .. }
+                        | GroupCommand::DeclineGroupRejoin { .. }
+                        | GroupCommand::AcceptExternalTreeInvite { .. }
+                        | GroupCommand::DeclineExternalTreeInvite { .. }
+                        | GroupCommand::AcceptGroupInvite { .. }
+                ) =>
         {
             match *cmd {
                 GroupCommand::ConfirmGroupRejoin { respond, .. } => {
@@ -489,12 +493,12 @@ fn handle_startup_sync_command(
     setup_key_package_result: &mut Option<Result<usize, AppError>>,
 ) {
     let Some(queued) = queued.serve_or_keep(|command| {
-        let command = defer_during_sync(command, published)?;
+        let command = defer_during_sync(command, false, published)?;
         let command = match command.try_into_catch_up() {
-            Ok(respond) => {
+            Ok((respond, background)) => {
                 // Join the initial catch-up at this FIFO position; do not start a
                 // second acquisition while the startup grant is still owned.
-                deferred.push(DeferredStartupCommand::CatchUp(respond));
+                deferred.push(DeferredStartupCommand::CatchUp(respond, background));
                 return None;
             }
             Err(command) => command,
@@ -633,9 +637,39 @@ enum WorkerStop<'a> {
     Alone(Result<(), oneshot::error::RecvError>),
 }
 
-/// Stop what runs beside the worker's writer. Push triggers are cancelled
-/// first, so none fires while the rest is waited for. What the Welcome waves
-/// and fanout tails settle is recorded before the audit closes.
+impl WorkerStop<'_> {
+    /// Until when a wake whose command has answered may finish attempt 1.
+    fn wakes_until(&self) -> Option<TokioInstant> {
+        match self {
+            Self::Shutdown { deadline, .. } => *deadline,
+            Self::Alone(Ok(())) => Some(TokioInstant::now() + WELCOME_WAVE_SHUTDOWN_WAIT),
+            Self::Unlinked(_) | Self::Alone(Err(_)) => None,
+        }
+    }
+}
+
+/// Wait until the runtime shuts down or this worker is stopped. A stop that
+/// finds the worker reconnecting has no client for [`stop_worker`], so there the
+/// push triggers are stopped alone.
+async fn worker_stop<'a>(
+    lifecycle_shutdown: &mut watch::Receiver<bool>,
+    shutdown: &mut oneshot::Receiver<()>,
+    shared: &'a RuntimeSharedServices,
+) -> WorkerStop<'a> {
+    tokio::select! {
+        biased;
+        _ = wait_for_runtime_shutdown(lifecycle_shutdown) => WorkerStop::Shutdown {
+            deadline: shared.lifecycle().welcome_wave_deadline(),
+            shared,
+        },
+        stop = shutdown => WorkerStop::Alone(stop),
+    }
+}
+
+/// Stop what runs beside the worker's writer. Push retries are cancelled
+/// first, so none fires while the rest is waited for. A wake whose command has
+/// answered may finish attempt 1, except after an unlink. What the Welcome
+/// waves and fanout tails settle is recorded before the audit closes.
 async fn stop_worker(
     stop: WorkerStop<'_>,
     client: &mut AppClient,
@@ -645,25 +679,33 @@ async fn stop_worker(
     fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
     recovery_runner: &mut Option<SpawnedRunner>,
 ) {
-    push_trigger_runs.cancel();
-    match &stop {
-        WorkerStop::Unlinked(_) => {
-            stop_recovery_runner(recovery_runner, client).await;
-            welcome_runs.stop(client).await;
-        }
-        WorkerStop::Shutdown { deadline, shared } => {
-            if let Some(deadline) = *deadline {
-                welcome_runs.settle_until(client, shared, deadline).await;
-                fanout_tail_runs.settle_until(client, deadline).await;
-            }
-            welcome_runs.cancel_and_join(Some(client), false).await;
-        }
-        WorkerStop::Alone(Ok(())) => welcome_runs.stop(client).await,
-        WorkerStop::Alone(Err(_)) => {
-            return stop_recovery_runner(recovery_runner, client).await;
-        }
+    push_trigger_runs.stop(stop.wakes_until());
+    push_trigger_runs.adopt(client);
+    if let WorkerStop::Alone(Err(_)) = &stop {
+        return stop_recovery_runner(recovery_runner, client).await;
     }
-    fanout_tail_runs.cancel_and_join(Some(client)).await;
+    // Queued wakes start as others end, so a held Welcome wave must not keep
+    // them waiting.
+    let wakes = push_trigger_runs.finish_wakes();
+    let deliveries = async {
+        match &stop {
+            WorkerStop::Unlinked(_) => {
+                stop_recovery_runner(recovery_runner, client).await;
+                welcome_runs.stop(client).await;
+            }
+            WorkerStop::Shutdown { deadline, shared } => {
+                if let Some(deadline) = *deadline {
+                    welcome_runs.settle_until(client, shared, deadline).await;
+                    fanout_tail_runs.settle_until(client, deadline).await;
+                }
+                welcome_runs.cancel_and_join(Some(client), false).await;
+            }
+            WorkerStop::Alone(_) => welcome_runs.stop(client).await,
+        }
+        fanout_tail_runs.cancel_and_join(Some(client)).await;
+    };
+    tokio::join!(wakes, deliveries);
+    push_trigger_runs.settle(client);
     // Leaving the loop, announce what the stop settled.
     publish.welcome_deliveries(client);
     if let WorkerStop::Unlinked(unlinked) = stop {
@@ -908,6 +950,9 @@ async fn run_app_runtime_account_worker(
     let mut pending = VecDeque::new();
     let mut attachment_admission = attachments::Admission::with_tasks(worker_tasks);
     let mut fanout_tail_runs = fanout_tails::FanoutTailRuns::default();
+    // A send served during hydration answers before its wake is sent too.
+    client.detach_push_triggers();
+    let mut push_trigger_runs = push_triggers::PushTriggerRuns::default();
     match crate::client::boxed(|| {
         run_startup_hydration_pipeline(
             &mut client,
@@ -927,6 +972,7 @@ async fn run_app_runtime_account_worker(
             &mut media_http_rx,
             &mut attachment_admission,
             &mut fanout_tail_runs,
+            &mut push_trigger_runs,
             &mut startup_activation,
             &mut setup_key_package_result,
             &mut shutdown,
@@ -937,15 +983,24 @@ async fn run_app_runtime_account_worker(
     {
         StartupHydrationOutcome::Completed => {}
         StartupHydrationOutcome::DeviceUnlinked => {
-            stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+            stop_startup_work(
+                &mut client,
+                &mut push_trigger_runs,
+                &mut fanout_tail_runs,
+                None,
+                None,
+            )
+            .await;
             stop_unlinked_worker(&mut client, unlinked).await;
             return;
         }
         StartupHydrationOutcome::Shutdown { explicit } => {
-            stop_startup_fanout_tails(
+            stop_startup_work(
                 &mut client,
+                &mut push_trigger_runs,
                 &mut fanout_tail_runs,
                 lifecycle.welcome_wave_deadline(),
+                startup_wakes_until(&lifecycle, explicit),
             )
             .await;
             if explicit {
@@ -955,10 +1010,19 @@ async fn run_app_runtime_account_worker(
         }
     }
     attachment_admission.release_transfer_wait();
+    // The initial sync does not hold the last sends' wakes.
+    push_trigger_runs.adopt(&mut client);
     // A hydration drain may have confirmed a removal.
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
-        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+        stop_startup_work(
+            &mut client,
+            &mut push_trigger_runs,
+            &mut fanout_tail_runs,
+            None,
+            None,
+        )
+        .await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1077,10 +1141,12 @@ async fn run_app_runtime_account_worker(
         }
     };
     let Some(startup_sync_result) = startup_sync_result else {
-        stop_startup_fanout_tails(
+        stop_startup_work(
             &mut client,
+            &mut push_trigger_runs,
             &mut fanout_tail_runs,
             lifecycle.welcome_wave_deadline(),
+            startup_wakes_until(&lifecycle, startup_explicit_shutdown),
         )
         .await;
         if startup_explicit_shutdown {
@@ -1092,7 +1158,14 @@ async fn run_app_runtime_account_worker(
     // A removal the catch-up applied stops the account before anything
     // else goes out (mdk#2628 D67).
     if client.device_unlinked() {
-        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+        stop_startup_work(
+            &mut client,
+            &mut push_trigger_runs,
+            &mut fanout_tail_runs,
+            None,
+            None,
+        )
+        .await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1139,7 +1212,14 @@ async fn run_app_runtime_account_worker(
     // Follow a stored removal even if transport preparation failed (mdk#2628 D67).
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
-        stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+        stop_startup_work(
+            &mut client,
+            &mut push_trigger_runs,
+            &mut fanout_tail_runs,
+            None,
+            None,
+        )
+        .await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1193,10 +1273,10 @@ async fn run_app_runtime_account_worker(
     );
     let startup_catch_up_coalesced = deferred
         .iter()
-        .any(|deferred_command| matches!(deferred_command, DeferredStartupCommand::CatchUp(_)));
+        .any(|deferred_command| matches!(deferred_command, DeferredStartupCommand::CatchUp(..)));
     pending.extend(deferred.into_iter().map(|deferred_command| {
         match deferred_command {
-            DeferredStartupCommand::CatchUp(respond) => {
+            DeferredStartupCommand::CatchUp(respond, background) => {
                 QueuedCommand::unobserved(match &catch_up_result {
                     Some(result) => LifecycleCommand::StartupCatchUpResult {
                         outcome: AccountCatchUpOutcome {
@@ -1206,7 +1286,11 @@ async fn run_app_runtime_account_worker(
                         respond,
                     }
                     .into(),
-                    None => LifecycleCommand::CatchUp { respond }.into(),
+                    None => LifecycleCommand::CatchUp {
+                        respond,
+                        background,
+                    }
+                    .into(),
                 })
             }
             DeferredStartupCommand::Command(command) => command,
@@ -1265,16 +1349,13 @@ async fn run_app_runtime_account_worker(
     let mut avatar_resumed = false;
     let mut avatar_identities = super::avatar::IdentityAvatarMaintenance::default();
 
-    // Detach Welcome waves and push-trigger retries before serving the
-    // ordinary command queue. Start the background retry only once initial
-    // catch-up has finished.
+    // Detach Welcome waves before serving the ordinary command queue. Start
+    // the background retry only once initial catch-up has finished.
     client.detach_welcome_waves();
-    client.detach_push_triggers();
     if active_catch_up.is_none() && app.cursor_persistence() != crate::CursorPersistence::Frozen {
         client.start_startup_welcome_retry();
     }
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
-    let mut push_trigger_runs = push_triggers::PushTriggerRuns::default();
     // Lookups of invited recipients' inbox lists, beside the writer too
     // (mdk#2261).
     let mut welcome_route_lookups = welcome_route_lookups::WelcomeRouteLookups::default();
@@ -1355,7 +1436,7 @@ async fn run_app_runtime_account_worker(
             tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
         }
         // And run beside the writer the Welcome waves, secondary fanout tails,
-        // and bounded push-trigger retries/lookups it started.
+        // and push triggers it started.
         welcome_runs.adopt(&mut client);
         fanout_tail_runs.adopt(&mut client);
         push_trigger_runs.adopt(&mut client);
@@ -1861,15 +1942,8 @@ async fn run_app_runtime_account_worker(
         );
         tokio::select! {
             biased;
-            _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                stopped = Some(WorkerStop::Shutdown {
-                    deadline: lifecycle.welcome_wave_deadline(),
-                    shared: &shared,
-                });
-                continue 'worker;
-            }
-            stop = &mut shutdown => {
-                stopped = Some(WorkerStop::Alone(stop));
+            stop = worker_stop(&mut lifecycle_shutdown, &mut shutdown, &shared) => {
+                stopped = Some(stop);
                 continue 'worker;
             }
             // Give due scheduled jobs a fair turn after a bounded burst of
@@ -2134,7 +2208,7 @@ async fn run_app_runtime_account_worker(
                     schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                 }
             }
-            // Reap finished off-lane push-trigger retries and server kind-10050 lookups.
+            // Reap finished off-lane push triggers and server kind-10050 lookups.
             () = push_trigger_runs.drive_next(), if push_trigger_runs.is_running() => {}
             // Consume completed blobs before admitting more commands.
             done = media_http_rx.recv() => {
@@ -2387,10 +2461,10 @@ async fn run_app_runtime_account_worker(
                             command => command,
                         };
                         match command.try_into_catch_up() {
-                            Ok(respond) => {
+                            Ok((respond, background)) => {
                                 wait.take_up();
                                 if let Some(active) = active_catch_up.as_mut() {
-                                    active.coalesce(respond, shared.observer.performance());
+                                    active.coalesce(respond, background, shared.observer.performance());
                                 } else {
                                     let reuse = match frozen_startup_drain.take() {
                                         Some(startup_state) => {
@@ -2424,6 +2498,7 @@ async fn run_app_runtime_account_worker(
                                         FrozenStartupCatchUpReuse::DrainWithoutReactivation => Some(
                                             ActiveCatchUp::start_reusing_activation(
                                                 respond,
+                                                background,
                                                 shared.observer.performance(),
                                                 startup_start_seq,
                                             ),
@@ -2431,6 +2506,7 @@ async fn run_app_runtime_account_worker(
                                         FrozenStartupCatchUpReuse::FullCatchUp => Some(
                                             ActiveCatchUp::start(
                                                 respond,
+                                                background,
                                                 shared.observer.performance(),
                                                 shared.catch_up_sequence.begin_pass(),
                                             ),
@@ -3143,7 +3219,7 @@ async fn run_app_runtime_account_worker(
                         // So does each inbox lookup; the new client's
                         // session owes its own.
                         welcome_route_lookups.replace();
-                        push_trigger_runs.replace();
+                        push_trigger_runs.replace(&mut client).await;
                         scheduled_push_retry.disarm();
                         // Cancel any in-flight check when replacing the client;
                         // persisted observations stay in `app-cache.sqlite3` and
@@ -3166,8 +3242,10 @@ async fn run_app_runtime_account_worker(
                                 std::pin::pin!(sleep(reconnect_backoff.next_delay()));
                             loop {
                                 tokio::select! {
-                                    _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => break 'worker,
-                                    _ = &mut shutdown => break 'worker,
+                                    stop = worker_stop(&mut lifecycle_shutdown, &mut shutdown, &shared) => {
+                                        push_trigger_runs.stop(stop.wakes_until());
+                                        break 'worker;
+                                    }
                                     _ = &mut retry_delay => break,
                                     command = commands.recv() => {
                                         match command.map(QueuedCommand::into_parts) {
@@ -3265,8 +3343,10 @@ async fn run_app_runtime_account_worker(
                             reconnect_wait.finish(TelemetryOutcome::Success);
                             let reopen = shared.observer.performance().observe(RuntimeOp::WorkerReopen);
                             let reopened_result = tokio::select! {
-                                _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => break 'worker,
-                                _ = &mut shutdown => break 'worker,
+                                stop = worker_stop(&mut lifecycle_shutdown, &mut shutdown, &shared) => {
+                                    push_trigger_runs.stop(stop.wakes_until());
+                                    break 'worker;
+                                }
                                 result = crate::client::boxed(|| async {
                                     // The reopened session registers a new signer,
                                     // so retire the previous session's SDK context.
@@ -3284,6 +3364,7 @@ async fn run_app_runtime_account_worker(
                             reopen.finish_app(&reopened_result);
                             match reopened_result {
                                 Ok(mut reopened) => {
+                                    push_trigger_runs.attach(&mut reopened);
                                     if was_maintenance_paused {
                                         reopened.pause_maintenance();
                                     }
@@ -3313,14 +3394,11 @@ async fn run_app_runtime_account_worker(
                                     } else {
                                         tokio::select! {
                                             biased;
-                                            _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                                                reopened.finish_audit_recording();
-                                                break 'worker;
-                                            }
-                                            stop = &mut shutdown => {
-                                                if stop.is_ok() {
+                                            stop = worker_stop(&mut lifecycle_shutdown, &mut shutdown, &shared) => {
+                                                if !matches!(stop, WorkerStop::Alone(Err(_))) {
                                                     reopened.finish_audit_recording();
                                                 }
+                                                push_trigger_runs.stop(stop.wakes_until());
                                                 break 'worker;
                                             }
                                             result = crate::client::boxed(|| drain_deferred_hydration(&mut reopened)) => result,
@@ -3346,14 +3424,11 @@ async fn run_app_runtime_account_worker(
                                     // required.
                                     let telemetry = shared.observer.performance().clone();
                                     let prepare_transport = tokio::select! {
-                                        _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                                            reopened.finish_audit_recording();
-                                            break 'worker;
-                                        }
-                                        stop = &mut shutdown => {
-                                            if stop.is_ok() {
+                                        stop = worker_stop(&mut lifecycle_shutdown, &mut shutdown, &shared) => {
+                                            if !matches!(stop, WorkerStop::Alone(Err(_))) {
                                                 reopened.finish_audit_recording();
                                             }
+                                            push_trigger_runs.stop(stop.wakes_until());
                                             break 'worker;
                                         }
                                         result = crate::client::boxed(|| {
@@ -3400,7 +3475,6 @@ async fn run_app_runtime_account_worker(
                                     // An interrupted wave's Welcomes stay owed;
                                     // maintenance's fanout retry sends them.
                                     reopened.detach_welcome_waves();
-                                    reopened.detach_push_triggers();
                                     break reopened;
                                 }
                                 Err(setup_err) => {
@@ -4165,16 +4239,17 @@ async fn run_app_runtime_account_worker(
             tokio::task::yield_now().await;
         }
     }
-    // Cancel any remaining push-trigger work immediately on any exit path
-    // before joining Welcome waves and fanout tails.
-    push_trigger_runs.cancel();
+    // End any remaining push-trigger work on any exit path before joining
+    // Welcome waves and fanout tails. The wakes that a reconnect kept get the
+    // time that `stop_worker` gives the others.
+    push_trigger_runs.finish_wakes().await;
     // No Welcome wave or secondary fanout tail outlives the worker.
     welcome_runs.end().await;
     fanout_tail_runs.cancel_and_join(None).await;
     // A waiting host check gets the error a queued command gets; no read
     // outlives the worker.
     sign_in_reads.end().await;
-    // No inbox lookup or push-trigger retry outlives the worker either.
+    // No inbox lookup or push trigger outlives the worker either.
     welcome_route_lookups.end().await;
     push_trigger_runs.end().await;
     // No inbox check outlives the worker either.
@@ -5251,11 +5326,14 @@ struct ActiveCatchUp {
     activated: bool,
     first_wait: bool,
     startup: bool,
+    /// No host waits for it: it only follows committed changes.
+    background: bool,
 }
 
 impl ActiveCatchUp {
     fn start(
         respond: oneshot::Sender<AccountCatchUpOutcome>,
+        background: bool,
         telemetry: &marmot_observability::PerformanceRecorder,
         start_seq: u64,
     ) -> Self {
@@ -5267,17 +5345,19 @@ impl ActiveCatchUp {
             activated: false,
             first_wait: true,
             startup: false,
+            background,
         }
     }
 
     fn start_reusing_activation(
         respond: oneshot::Sender<AccountCatchUpOutcome>,
+        background: bool,
         telemetry: &marmot_observability::PerformanceRecorder,
         start_seq: u64,
     ) -> Self {
         Self {
             activated: true,
-            ..Self::start(respond, telemetry, start_seq)
+            ..Self::start(respond, background, telemetry, start_seq)
         }
     }
 
@@ -5290,12 +5370,14 @@ impl ActiveCatchUp {
             activated: true,
             first_wait: true,
             startup: true,
+            background: false,
         }
     }
 
     fn coalesce(
         &mut self,
         respond: oneshot::Sender<AccountCatchUpOutcome>,
+        background: bool,
         telemetry: &marmot_observability::PerformanceRecorder,
     ) {
         telemetry.record_runtime(
@@ -5304,6 +5386,7 @@ impl ActiveCatchUp {
             TelemetryOutcome::Success,
         );
         self.responders.push(respond);
+        self.background &= background;
     }
 }
 
@@ -5436,10 +5519,10 @@ async fn run_account_worker_catch_up_slice(
     let yield_signal = Arc::new(crate::client::DrainYieldSignal::default());
     let mut lifecycle_shutdown = context.lifecycle.subscribe_shutdown();
     let mut shutdown_triggered = *lifecycle_shutdown.borrow();
-    // After a stop the sync can still wait for relays. The push triggers are
-    // cancelled wherever the stop is found, so none fires until it ends.
+    // After a stop the sync can still wait for relays. The push triggers hear
+    // of it wherever it is found, so none runs past its time.
     if shutdown_triggered {
-        push_trigger_runs.cancel();
+        push_trigger_runs.stop(context.lifecycle.welcome_wave_deadline());
         yield_signal.trigger_immediate();
     }
     let mut worker_stopped = None;
@@ -5512,7 +5595,7 @@ async fn run_account_worker_catch_up_slice(
                     result = &mut sync => break result,
                     _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown), if !shutdown_triggered => {
                         shutdown_triggered = true;
-                        push_trigger_runs.cancel();
+                        push_trigger_runs.stop(context.lifecycle.welcome_wave_deadline());
                         yield_signal.trigger_immediate();
                         None
                     }
@@ -5522,11 +5605,13 @@ async fn run_account_worker_catch_up_slice(
                             None => std::future::pending().await,
                         }
                     }, if shutdown.is_some() && worker_stopped.is_none() => {
+                        push_trigger_runs.stop(WorkerStop::Alone(stop.clone()).wakes_until());
                         worker_stopped = Some(stop);
-                        push_trigger_runs.cancel();
                         yield_signal.trigger_immediate();
                         None
                     }
+                    // A wake that failed gets its retries while the sync waits.
+                    () = push_trigger_runs.drive_next(), if push_trigger_runs.is_running() => None,
                     () = &mut local_submission_wait, if !context.local_submission_service_owed && !local_submission_woke && !shutdown_triggered => {
                         if !*lifecycle_shutdown.borrow() {
                             local_submission_woke = true;
@@ -5551,11 +5636,11 @@ async fn run_account_worker_catch_up_slice(
                 continue;
             };
             let Some(command) = command.serve_or_keep(|command| {
-                let command = defer_during_sync(command, published.as_ref())?;
+                let command = defer_during_sync(command, active.background, published.as_ref())?;
                 if deferred.is_empty() {
                     match command.try_into_catch_up() {
-                        Ok(respond) => {
-                            active.coalesce(respond, telemetry);
+                        Ok((respond, background)) => {
+                            active.coalesce(respond, background, telemetry);
                             return None;
                         }
                         Err(command) => return defer_or_rearm_subscriptions(command),
@@ -5656,7 +5741,7 @@ async fn run_account_worker_catch_up_slice(
         pending.extend(deferred.into_iter().filter_map(|queued| {
             queued.serve_or_keep(|command| {
                 Some(match command.try_into_catch_up() {
-                    Ok(respond) => LifecycleCommand::StartupCatchUpResult {
+                    Ok((respond, _)) => LifecycleCommand::StartupCatchUpResult {
                         outcome: outcome.clone(),
                         respond,
                     }
@@ -5867,19 +5952,36 @@ fn run_legacy_message_promotion_batch_with(
     TelemetryOutcome::Success
 }
 
-async fn stop_startup_fanout_tails(
+/// [`WorkerStop::wakes_until`] for a stop during startup.
+fn startup_wakes_until(lifecycle: &RuntimeLifecycle, explicit: bool) -> Option<TokioInstant> {
+    lifecycle
+        .welcome_wave_deadline()
+        .or_else(|| explicit.then(|| TokioInstant::now() + WELCOME_WAVE_SHUTDOWN_WAIT))
+}
+
+async fn stop_startup_work(
     client: &mut AppClient,
+    push_trigger_runs: &mut push_triggers::PushTriggerRuns,
     tails: &mut fanout_tails::FanoutTailRuns,
     deadline: Option<TokioInstant>,
+    wakes_until: Option<TokioInstant>,
 ) {
+    push_trigger_runs.stop(wakes_until);
+    push_trigger_runs.adopt(client);
     tails.adopt(client);
-    if tails.is_running() {
-        client.open_read_state_unit();
-        if let Some(deadline) = deadline {
-            tails.settle_until(client, deadline).await;
+    let wakes = push_trigger_runs.finish_wakes();
+    let deliveries = async {
+        if tails.is_running() {
+            client.open_read_state_unit();
+            if let Some(deadline) = deadline {
+                tails.settle_until(client, deadline).await;
+            }
+            tails.cancel_and_join(Some(client)).await;
         }
-        tails.cancel_and_join(Some(client)).await;
-    }
+    };
+    tokio::join!(wakes, deliveries);
+    push_trigger_runs.settle(client);
+    push_trigger_runs.end().await;
 }
 
 async fn activate_startup_transport(
@@ -5922,6 +6024,7 @@ async fn run_startup_hydration_pipeline(
     media_http_rx: &mut mpsc::UnboundedReceiver<MediaHttpDone>,
     attachment_admission: &mut attachments::Admission,
     fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
+    push_trigger_runs: &mut push_triggers::PushTriggerRuns,
     activation: &mut Option<Result<u64, ClassifiedSyncFailure>>,
     setup_key_package_result: &mut Option<Result<usize, AppError>>,
     shutdown: &mut oneshot::Receiver<()>,
@@ -6013,6 +6116,7 @@ async fn run_startup_hydration_pipeline(
             }
         }
         fanout_tail_runs.adopt(client);
+        push_trigger_runs.adopt(client);
         let now = TokioInstant::now();
         let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
         let can_activate = activation.as_ref().is_none_or(Result::is_ok);
@@ -6084,6 +6188,9 @@ async fn run_startup_hydration_pipeline(
                 publish_cadence.force_immediate();
                 client.open_read_state_unit();
                 fanout_tail_runs.settle(client, ended);
+                continue;
+            }
+            () = push_trigger_runs.drive_next(), if !force_batch && push_trigger_runs.is_running() => {
                 continue;
             }
             Some(done) = media_http_rx.recv(), if !force_batch => {
@@ -6641,10 +6748,14 @@ async fn handle_startup_hydration_command(
         AccountWorkerCommand::Lifecycle(cmd)
             if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. }) =>
         {
-            let LifecycleCommand::CatchUp { respond } = *cmd else {
+            let LifecycleCommand::CatchUp {
+                respond,
+                background,
+            } = *cmd
+            else {
                 unreachable!("checked above");
             };
-            deferred.push(DeferredStartupCommand::CatchUp(respond));
+            deferred.push(DeferredStartupCommand::CatchUp(respond, background));
         }
         #[cfg(test)]
         AccountWorkerCommand::Lifecycle(cmd)
@@ -11363,7 +11474,11 @@ mod tests {
         ));
         let (respond, mut catch_up) = oneshot::channel();
         pending.push_back(QueuedCommand::unobserved(
-            LifecycleCommand::CatchUp { respond }.into(),
+            LifecycleCommand::CatchUp {
+                respond,
+                background: false,
+            }
+            .into(),
         ));
         let (respond, mut after) = oneshot::channel();
         commands

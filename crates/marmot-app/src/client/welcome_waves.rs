@@ -277,19 +277,27 @@ impl AppClient {
                     self.pending_convergence_groups
                         .insert(pending_group.clone());
                 }
-                if !effects.published_app_messages.is_empty()
-                    && let Err(error) =
-                        self.finalize_published_app_message_source_retention_with_status(&effects)
-                {
-                    if let Some(group_id) = group_id {
-                        self.pending_convergence_groups.insert(group_id);
+                if effects.published_app_messages.is_empty() {
+                    return;
+                }
+                self.own_message_wakes_of_tail(&effects);
+                match self.finalize_published_app_message_source_retention_with_status(&effects) {
+                    Ok((_, finalized)) => {
+                        if finalized {
+                            self.ready_message_wakes(&effects);
+                        }
                     }
-                    tracing::warn!(
-                        target: "marmot_app::client",
-                        method = "settle_outbound_fanout_tail",
-                        error_kind = error.privacy_safe_kind(),
-                        "detached outbound fanout tail projection cleanup deferred"
-                    );
+                    Err(error) => {
+                        if let Some(group_id) = group_id {
+                            self.pending_convergence_groups.insert(group_id);
+                        }
+                        tracing::warn!(
+                            target: "marmot_app::client",
+                            method = "settle_outbound_fanout_tail",
+                            error_kind = error.privacy_safe_kind(),
+                            "detached outbound fanout tail projection cleanup deferred"
+                        );
+                    }
                 }
             }
             Err(error) => {

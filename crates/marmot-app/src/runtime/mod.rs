@@ -278,7 +278,9 @@ pub struct AccountManager {
     setup: onboarding::SetupState,
     #[cfg(test)]
     reconcile_invocations: Arc<std::sync::atomic::AtomicU64>,
-    invite_catch_up_tasks: Arc<StdMutex<TrackedRuntimeTasks>>,
+    post_mutation_catch_ups: Arc<StdMutex<TrackedRuntimeTasks>>,
+    /// Closed while no post-mutation catch-up runs. Each one holds a receiver.
+    post_mutation_catch_up_running: watch::Sender<()>,
     conversation_window_acquire_tasks: Arc<StdMutex<TrackedRuntimeTasks>>,
     unlink_tasks: Arc<StdMutex<TrackedRuntimeTasks>>,
     nip46_adoption_owner: Arc<()>,
@@ -777,7 +779,7 @@ pub struct RuntimeSharedServices {
     /// integration tests can observe the caller boundary without depending on
     /// scheduler timing. Consulted only with the `test-policy-overrides`
     /// feature; always `None` in production.
-    create_group_catch_up_barrier: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
+    post_mutation_catch_up_barrier: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
     #[cfg(any(test, feature = "test-policy-overrides"))]
     next_startup_sync_barrier: Arc<StdMutex<Option<Arc<tokio::sync::Barrier>>>>,
     #[cfg(any(test, feature = "test-policy-overrides"))]
@@ -903,7 +905,7 @@ impl Default for RuntimeSharedServices {
             service_endpoints: MarmotServiceEndpoints::default(),
             audit_log_tracker_uploader: None,
             audit_retention: None,
-            create_group_catch_up_barrier: Arc::new(StdMutex::new(None)),
+            post_mutation_catch_up_barrier: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-policy-overrides"))]
             next_startup_sync_barrier: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-policy-overrides"))]
@@ -1028,7 +1030,7 @@ impl RuntimeSharedServices {
             service_endpoints: app.service_endpoints().clone(),
             audit_log_tracker_uploader: Some(audit_log_tracker_uploader),
             audit_retention: Some(audit_retention),
-            create_group_catch_up_barrier: Arc::new(StdMutex::new(None)),
+            post_mutation_catch_up_barrier: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-policy-overrides"))]
             next_startup_sync_barrier: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-policy-overrides"))]
@@ -1085,17 +1087,17 @@ impl RuntimeSharedServices {
         AppPerformanceTelemetry::clone(self.observer.performance())
     }
 
-    /// Test-only hook: install the barrier the detached post-create-group
-    /// catch-up waits on before touching account workers. Honored only with
+    /// Test-only hook: install the barrier each detached catch-up of a
+    /// committed change waits on before touching account workers. Honored only with
     /// the `test-policy-overrides` feature. Not a production entry point;
     /// hidden from the public API docs.
     #[doc(hidden)]
-    pub fn set_create_group_catch_up_barrier(&self, barrier: Option<Arc<tokio::sync::Notify>>) {
-        *self.create_group_catch_up_barrier.lock().unwrap() = barrier;
+    pub fn set_post_mutation_catch_up_barrier(&self, barrier: Option<Arc<tokio::sync::Notify>>) {
+        *self.post_mutation_catch_up_barrier.lock().unwrap() = barrier;
     }
 
-    fn create_group_catch_up_barrier(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.create_group_catch_up_barrier.lock().unwrap().clone()
+    fn post_mutation_catch_up_barrier(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.post_mutation_catch_up_barrier.lock().unwrap().clone()
     }
 
     /// Test-only hook: rendezvous once when the next worker reaches initial
@@ -7643,6 +7645,23 @@ impl MarmotAppRuntime {
         self.accounts.drain_in_flight_work().await
     }
 
+    /// Wait until the catch-ups behind this runtime's answered group changes
+    /// have ended. For a host that shuts the runtime down right after a
+    /// change: shutdown cancels them, and a requested disband may publish its
+    /// commit there.
+    pub async fn drain_catch_ups(&self) {
+        self.accounts.drain_catch_ups().await;
+    }
+
+    /// Wait until the push wakes of this app's answered commands have each
+    /// had their first attempt, or were cancelled. For a host that shuts the
+    /// runtime down right after a command: shutdown and sign-out cancel a wake
+    /// that is still out after two seconds. A wake that a start makes again
+    /// for an earlier send belongs to no command here and is not waited for.
+    pub async fn drain_push_wakes(&self) {
+        self.accounts.app.inner.unsent_push_wakes.closed().await;
+    }
+
     #[cfg(test)]
     pub(crate) fn stall_shutdown_for_test(&self, phase: ShutdownTestPhase) -> ShutdownTestStall {
         let entered = Arc::new(Semaphore::new(0));
@@ -7951,6 +7970,7 @@ fn is_transient_account_catch_up_error(error: &AppError) -> bool {
 
 async fn run_account_catch_up_pass(
     commands: Vec<WorkerCommands>,
+    background: bool,
     response_wait: Duration,
     earliest_start_seq: &mut Option<u64>,
 ) -> Vec<(WorkerCommands, Result<(), AppError>)> {
@@ -7959,7 +7979,13 @@ async fn run_account_catch_up_pass(
     for command in commands {
         let (respond, response) = oneshot::channel();
         if command
-            .send(LifecycleCommand::CatchUp { respond }.into())
+            .send(
+                LifecycleCommand::CatchUp {
+                    respond,
+                    background,
+                }
+                .into(),
+            )
             .await
             .is_err()
         {
@@ -7995,6 +8021,7 @@ async fn run_account_catch_up_pass(
 
 async fn catch_up_account_commands_with_retry(
     commands: Vec<WorkerCommands>,
+    background: bool,
     response_wait: Duration,
     retry_delays: &[Duration],
 ) -> Result<Option<u64>, AppError> {
@@ -8004,9 +8031,13 @@ async fn catch_up_account_commands_with_retry(
     let mut first_terminal_error = None;
 
     loop {
-        let outcomes =
-            run_account_catch_up_pass(pending_commands, response_wait, &mut earliest_start_seq)
-                .await;
+        let outcomes = run_account_catch_up_pass(
+            pending_commands,
+            background,
+            response_wait,
+            &mut earliest_start_seq,
+        )
+        .await;
         let mut retry_commands = Vec::new();
         let mut first_retryable_error = None;
         for (command, outcome) in outcomes {
@@ -8124,7 +8155,8 @@ impl AccountManager {
             setup,
             #[cfg(test)]
             reconcile_invocations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            invite_catch_up_tasks: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
+            post_mutation_catch_ups: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
+            post_mutation_catch_up_running: watch::Sender::new(()),
             conversation_window_acquire_tasks: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
             unlink_tasks: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
             nip46_adoption_owner: Arc::new(()),
@@ -8528,6 +8560,7 @@ impl AccountManager {
                 .attachment_permissions
                 .forget_account(&account.account_id_hex);
             self.shared.attachment_cancellations.send_modify(|_| {});
+            self.app.close_account_windows(&account.label);
             self.remove_and_reap_worker_locked(&account.account_id_hex)
                 .await?;
             self.ensure_account_opens_drained(&account.account_id_hex)
@@ -8776,6 +8809,7 @@ impl AccountManager {
             home.set_account_signed_out(&account.label, true)?;
         }
         let _teardown = AccountTeardownGuard::new(self, account.account_id_hex.clone());
+        self.app.close_account_windows(&account.label);
         let worker = workers.remove(&account.account_id_hex);
         drop(workers);
         if let Some(worker) = worker {
@@ -9355,7 +9389,7 @@ impl AccountManager {
             let reconcile_result = self.reconcile().await;
             let commands = self.running_account_commands().await;
             let accounts_considered = commands.len();
-            let worker_start_seq = self.catch_up_account_commands(commands).await?;
+            let worker_start_seq = self.catch_up_account_commands(commands, false).await?;
             reconcile_result?;
             let earliest_start_seq = pass_start_seq.min(worker_start_seq.unwrap_or(pass_start_seq));
             let catch_up_id = self.publish_catch_up_completed_for(earliest_start_seq);
@@ -9416,13 +9450,17 @@ impl AccountManager {
             .collect()
     }
 
+    /// `background` marks one behind a committed change, which no host asked
+    /// for (`LifecycleCommand::CatchUp`).
     async fn catch_up_account_commands(
         &self,
         commands: Vec<WorkerCommands>,
+        background: bool,
     ) -> Result<Option<u64>, AppError> {
         self.shared.lifecycle().ensure_running()?;
         catch_up_account_commands_with_retry(
             commands,
+            background,
             APP_RUNTIME_ACCOUNT_READY_WAIT,
             &ACCOUNT_CATCH_UP_TRANSIENT_RETRY_DELAYS,
         )
@@ -11115,7 +11153,7 @@ impl AccountManager {
         // no replacement can escape shutdown. This must run *before* taking
         // `worker_transactions`: those tasks call `reconcile`, which acquires
         // that lock, so awaiting them while holding it would deadlock.
-        for task in TrackedRuntimeTasks::close_and_take(&self.invite_catch_up_tasks) {
+        for task in TrackedRuntimeTasks::close_and_take(&self.post_mutation_catch_ups) {
             let _ = task.await;
         }
         for task in TrackedRuntimeTasks::close_and_take(&self.conversation_window_acquire_tasks) {

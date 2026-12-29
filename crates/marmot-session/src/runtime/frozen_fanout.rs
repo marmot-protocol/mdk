@@ -1,6 +1,8 @@
 //! Frozen `OutboundFanout` staging, publication, echo/read-back confirmation,
 //! secondary relay retry scheduling, and pending/undelivered commit queries.
 
+use std::sync::MutexGuard;
+
 use super::*;
 
 pub(super) struct PendingFanoutContinuation {
@@ -462,7 +464,9 @@ where
                 has_unreserved_outstanding
                     || matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
                     || !fanout.pending_post_confirmation_welcomes().is_empty()
-                    || (outcome.accepted_targets > 0 && fanout.application_message().is_some())
+                    || (outcome.accepted_targets > 0
+                        && fanout.application_message().is_some()
+                        && !self.awaits_release(fanout))
             }))
     }
 
@@ -541,6 +545,7 @@ where
             if outcome.accepted_targets > 0
                 && outcome.fanout_complete
                 && fanout.application_message().is_some()
+                && !self.awaits_release(&fanout)
             {
                 // Local projection acknowledgement cleanup should not wait
                 // behind an unrelated transport backoff in the same group.
@@ -663,6 +668,9 @@ where
     /// its database commit and this call leaves a harmless replay instead of a
     /// permanently pending message. A fanout whose queued intent has not
     /// retired stays too, for the pass that retires it (mdk#2332).
+    ///
+    /// The fanout of a held message ([`Self::hold_published_app_message`])
+    /// stays until its release.
     pub fn acknowledge_published_app_messages(
         &self,
         published_messages: &[PublishedApplicationMessage],
@@ -673,6 +681,13 @@ where
         let mut groups = Vec::new();
         let mut publications: HashMap<_, HashSet<_>> = HashMap::new();
         for published in published_messages {
+            if let Some(acknowledged) = self
+                .held_published_app_messages()
+                .get_mut(&(published.group_id.clone(), published.app_event_id.clone()))
+            {
+                *acknowledged = Some(published.clone());
+                continue;
+            }
             if !publications.contains_key(&published.group_id) {
                 groups.push(&published.group_id);
             }
@@ -696,6 +711,69 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Keep the fanout of an accepted application message past its
+    /// acknowledgement, until [`Self::release_published_app_messages`]. The host
+    /// still owes a step that only this record lets a restart resume. Once
+    /// acknowledged, the fanout is no pending work here: no pass reports it
+    /// again and it arms no retry. The hold itself is not stored.
+    pub fn hold_published_app_message(&self, group_id: &GroupId, app_event_id: &str) {
+        self.held_published_app_messages()
+            .entry((group_id.clone(), app_event_id.to_owned()))
+            .or_default();
+    }
+
+    /// What was acknowledged of a group's held messages so far. A runtime that
+    /// replaces this one holds them too, then acknowledges these.
+    pub fn held_acknowledgements(
+        &self,
+        group_id: &GroupId,
+        app_event_ids: &[String],
+    ) -> Vec<PublishedApplicationMessage> {
+        let held = self.held_published_app_messages();
+        app_event_ids
+            .iter()
+            .filter_map(|id| held.get(&(group_id.clone(), id.clone()))?.clone())
+            .collect()
+    }
+
+    /// End the holds of a group's messages, and with them the fanouts that were
+    /// acknowledged meanwhile, reading the group's fanouts once.
+    pub fn release_published_app_messages(
+        &self,
+        group_id: &GroupId,
+        app_event_ids: &[String],
+    ) -> AccountResult<()> {
+        let acknowledged = {
+            let mut held = self.held_published_app_messages();
+            app_event_ids
+                .iter()
+                .filter_map(|id| held.remove(&(group_id.clone(), id.clone())).flatten())
+                .collect::<Vec<_>>()
+        };
+        self.acknowledge_published_app_messages(&acknowledged)
+    }
+
+    pub(super) fn held_published_app_messages(
+        &self,
+    ) -> MutexGuard<'_, HashMap<(GroupId, String), Option<PublishedApplicationMessage>>> {
+        self.held_published_app_messages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether `fanout` owes nothing but the host's release of its message.
+    fn awaits_release(&self, fanout: &OutboundFanout) -> bool {
+        fanout.outcome().fanout_complete
+            && fanout
+                .group_id()
+                .zip(fanout.application_message())
+                .is_some_and(|(group_id, message)| {
+                    self.held_published_app_messages()
+                        .get(&(group_id.clone(), message.app_event_id.clone()))
+                        .is_some_and(Option::is_some)
+                })
     }
 
     /// The signal by which the owner of the current pass asks it to yield to
@@ -898,8 +976,10 @@ where
                 // A crash after the accepting result was saved, before its
                 // intent was retired (mdk#2332).
                 self.retire_drained_queued_intent(&fanout);
-                self.record_published_application_fanout(&fanout, &mut output);
-                output.fanout.push(outcome);
+                if !self.awaits_release(&fanout) {
+                    self.record_published_application_fanout(&fanout, &mut output);
+                    output.fanout.push(outcome);
+                }
             } else if !self.retire_drained_queued_intent(&fanout) {
                 // Kept, still naming its intent, for the next pass.
                 output.fanout.push(outcome);

@@ -142,6 +142,8 @@ impl AccountManager {
         commands.request(APP_WAIT, command).await
     }
 
+    /// Run a mutation and answer once it is committed. The account's catch-up
+    /// follows in the background, on the worker that ran the mutation.
     async fn mutate_and_catch_up<T>(
         &self,
         account_ref: &str,
@@ -150,7 +152,21 @@ impl AccountManager {
     ) -> Result<T, AppError> {
         let commands = self.worker_commands(account_ref).await?;
         let outcome = commands.request(APP_WAIT, command).await?;
-        self.catch_up_committed(commands, method).await;
+        self.spawn_catch_up_committed(commands, method);
+        Ok(outcome)
+    }
+
+    /// Like [`Self::mutate_and_catch_up`], but answer after the catch-up, for
+    /// a caller that asked for the refresh itself.
+    async fn mutate_then_catch_up<T>(
+        &self,
+        account_ref: &str,
+        method: &'static str,
+        command: impl FnOnce(oneshot::Sender<Result<T, AppError>>) -> AccountWorkerCommand,
+    ) -> Result<T, AppError> {
+        let commands = self.worker_commands(account_ref).await?;
+        let outcome = commands.request(APP_WAIT, command).await?;
+        self.catch_up_committed(commands, false, method).await;
         Ok(outcome)
     }
 
@@ -469,11 +485,52 @@ impl AccountManager {
         }
     }
 
+    /// Run `catch_up` behind a committed mutation. Shutdown ends it and waits
+    /// for it, and none starts once shutdown stopped accepting them.
+    ///
+    /// A test can hold it before it reaches the account workers
+    /// (`set_post_mutation_catch_up_barrier`), so the caller's answer cannot
+    /// race it.
+    fn spawn_post_mutation_catch_up(&self, catch_up: impl Future<Output = ()> + Send + 'static) {
+        let mut stopping = self.shared.lifecycle().subscribe_shutdown();
+        let running = self.post_mutation_catch_up_running.subscribe();
+        let held = cfg!(feature = "test-policy-overrides")
+            .then(|| self.shared.post_mutation_catch_up_barrier())
+            .flatten()
+            .map(|barrier| barrier.notified_owned());
+        let catch_up = async move {
+            if let Some(held) = held {
+                held.await;
+            }
+            catch_up.await;
+        };
+        super::TrackedRuntimeTasks::spawn(&self.post_mutation_catch_ups, async move {
+            let _running = running;
+            tokio::select! {
+                biased;
+                _ = super::wait_for_runtime_shutdown(&mut stopping) => {}
+                () = catch_up => {}
+            }
+        });
+    }
+
+    /// Wait until no post-mutation catch-up runs.
+    pub(super) async fn drain_catch_ups(&self) {
+        self.post_mutation_catch_up_running.closed().await;
+    }
+
+    fn spawn_catch_up_committed(&self, command: WorkerCommands, method: &'static str) {
+        let manager = self.clone();
+        self.spawn_post_mutation_catch_up(async move {
+            manager.catch_up_committed(command, true, method).await;
+        });
+    }
+
     pub(super) fn spawn_invite_catch_up(&self, command: WorkerCommands) {
         let post_mutation = self.clone();
-        super::TrackedRuntimeTasks::spawn(&self.invite_catch_up_tasks, async move {
+        self.spawn_post_mutation_catch_up(async move {
             let catch_up_started_at = PerformanceTimer::start();
-            let catch_up = post_mutation.catch_up_account_commands(vec![command]).await;
+            let catch_up = post_mutation.catch_up_account_commands(vec![command], true).await;
             post_mutation.shared.observer.performance().record(
                 AppPerformanceOperation::GroupInvitePostMutationCatchUp,
                 catch_up_started_at.elapsed(),
@@ -495,13 +552,20 @@ impl AccountManager {
     /// a publish, a read-side catch-up fault cannot roll it back; surfacing
     /// that fault would tell the host to retry work already visible to peers.
     /// Both leave audit rows, so an audit upload is asked for last.
-    async fn catch_up_committed(&self, command: WorkerCommands, method: &'static str) {
+    async fn catch_up_committed(
+        &self,
+        command: WorkerCommands,
+        background: bool,
+        method: &'static str,
+    ) {
         let observation = self
             .shared
             .observer
             .performance()
             .observe(RuntimeOp::CatchUpAfterMutation);
-        let result = self.catch_up_account_commands(vec![command]).await;
+        let result = self
+            .catch_up_account_commands(vec![command], background)
+            .await;
         observation.finish_app(&result);
         if let Err(error) = result {
             tracing::warn!(
@@ -516,26 +580,9 @@ impl AccountManager {
 
     pub(super) fn spawn_create_catch_up(&self, command: WorkerCommands) {
         let manager = self.clone();
-        super::TrackedRuntimeTasks::spawn(&self.invite_catch_up_tasks, async move {
-            let mut stopping = manager.shared.lifecycle().subscribe_shutdown();
-            // Test-only barrier (`test-policy-overrides`): lets integration
-            // tests prove the caller returned while this catch-up was still
-            // blocked, instead of depending on scheduler timing.
-            if cfg!(feature = "test-policy-overrides")
-                && let Some(barrier) = manager.shared.create_group_catch_up_barrier()
-            {
-                tokio::select! {
-                    biased;
-                    _ = super::wait_for_runtime_shutdown(&mut stopping) => return,
-                    _ = barrier.notified() => {}
-                }
-            }
+        self.spawn_post_mutation_catch_up(async move {
             let started_at = Instant::now();
-            let result = tokio::select! {
-                biased;
-                _ = super::wait_for_runtime_shutdown(&mut stopping) => return,
-                result = manager.catch_up_account_commands(vec![command]) => result,
-            };
+            let result = manager.catch_up_account_commands(vec![command], true).await;
             manager
                 .shared
                 .observer
@@ -2358,7 +2405,7 @@ impl AccountManager {
                 .into()
             })
             .await?;
-        self.catch_up_committed(command, "update_group_image").await;
+        self.spawn_catch_up_committed(command, "update_group_image");
         Ok(summary)
     }
 
@@ -3146,7 +3193,7 @@ impl AccountManager {
         account_ref: &str,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
-        self.mutate_and_catch_up(account_ref, "retry_group_convergence", |respond| {
+        self.mutate_then_catch_up(account_ref, "retry_group_convergence", |respond| {
             GroupCommand::RetryGroupConvergence {
                 group_id: group_id.clone(),
                 respond,
@@ -3565,7 +3612,7 @@ impl AccountManager {
         &self,
         account_ref: &str,
     ) -> Result<MaintenanceRunSummary, AppError> {
-        self.mutate_and_catch_up(account_ref, "run_due_maintenance", |respond| {
+        self.mutate_then_catch_up(account_ref, "run_due_maintenance", |respond| {
             MaintenanceCommand::RunDueMaintenance { respond }.into()
         })
         .await
@@ -3654,12 +3701,12 @@ mod tests {
         ));
         let manager = runtime.accounts();
         let (command, mut received) = crate::runtime::test_worker_channel(1);
-        let catch_up = manager.catch_up_committed(command, "test");
+        let catch_up = manager.catch_up_committed(command, true, "test");
         let worker = async {
             let Some(AccountWorkerCommand::Lifecycle(cmd)) = received.recv().await else {
                 panic!("catch-up must reach the mutation's worker");
             };
-            let LifecycleCommand::CatchUp { respond } = *cmd else {
+            let LifecycleCommand::CatchUp { respond, .. } = *cmd else {
                 panic!("catch-up must reach the mutation's worker");
             };
             respond
@@ -3676,6 +3723,233 @@ mod tests {
         .await
         .unwrap();
         assert!(manager.workers.lock().await.is_empty(), "no reconciliation");
+    }
+
+    type HeldCatchUp = oneshot::Sender<crate::runtime::account_worker::AccountCatchUpOutcome>;
+
+    /// Runs `alice` on a worker that answers every mutation as committed and
+    /// gives each catch-up to the test, which holds or ends it.
+    async fn committed_worker() -> (
+        tempfile::TempDir,
+        super::super::MarmotAppRuntime,
+        mpsc::UnboundedReceiver<HeldCatchUp>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let account = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let runtime = super::super::MarmotAppRuntime::new(crate::MarmotApp::with_relay(
+            dir.path(),
+            "wss://relay.example",
+        ));
+        let (commands, mut received) = crate::runtime::test_worker_channel(4);
+        let (held, catch_ups) = mpsc::unbounded_channel();
+        let (shutdown, mut stopped) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            loop {
+                let command = tokio::select! {
+                    _ = &mut stopped => return,
+                    command = received.recv() => command.expect("the worker outlives its senders"),
+                };
+                match command {
+                    AccountWorkerCommand::Lifecycle(command) => match *command {
+                        LifecycleCommand::CatchUp { respond, .. } => held.send(respond).unwrap(),
+                        _ => panic!("unexpected lifecycle command"),
+                    },
+                    AccountWorkerCommand::Group(command) => commit(*command),
+                    AccountWorkerCommand::Media(command) => match *command {
+                        MediaCommand::ReplaceEncryptedMediaBlobEndpoints { respond, .. } => {
+                            respond.send(Ok(committed_summary())).unwrap();
+                        }
+                        _ => panic!("unexpected media command"),
+                    },
+                    AccountWorkerCommand::Maintenance(command) => match *command {
+                        MaintenanceCommand::RunDueMaintenance { respond } => {
+                            respond.send(Ok(Default::default())).unwrap();
+                        }
+                        _ => panic!("unexpected maintenance command"),
+                    },
+                    _ => panic!("unexpected command"),
+                }
+            }
+        });
+        runtime.accounts().workers.lock().await.insert(
+            account.account_id_hex,
+            super::super::ManagedAccountWorker {
+                ready: true,
+                media_admission: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                    super::super::MEDIA_COMMAND_QUEUE_LIMIT,
+                )),
+                handle,
+                commands,
+                shutdown,
+                unit: Default::default(),
+                read_state: Default::default(),
+                relay_checks: tokio::sync::watch::channel(Default::default()).1,
+                tasks: Default::default(),
+            },
+        );
+        (dir, runtime, catch_ups)
+    }
+
+    fn committed_summary() -> SendSummary {
+        SendSummary {
+            published: 1,
+            message_ids: vec!["committed".to_owned()],
+            accept_disposition: cgka_traits::SendAcceptDisposition::Published,
+            maintenance_disposition: Default::default(),
+        }
+    }
+
+    fn commit(command: GroupCommand) {
+        use crate::client::sign_out::SignOutLeave;
+        match command {
+            GroupCommand::DisbandGroup { respond, .. } => respond
+                .send(Ok(AppDisbandRequest::Pending { requested_at_ms: 1 }))
+                .unwrap(),
+            GroupCommand::LeaveGroupForSignOut { respond, .. } => {
+                assert!(respond.send(Ok(SignOutLeave::Left)).is_ok());
+            }
+            GroupCommand::DeclineGroupInvite { respond, .. } => respond
+                .send(Ok(GroupInviteDeclineResult {
+                    group: crate::runtime::tests::co_member_eligibility::group(),
+                    summary: committed_summary(),
+                }))
+                .unwrap(),
+            GroupCommand::RemoveMembers { respond, .. }
+            | GroupCommand::LeaveGroup { respond, .. }
+            | GroupCommand::PromoteAdmin { respond, .. }
+            | GroupCommand::DemoteAdmin { respond, .. }
+            | GroupCommand::SelfDemoteAdmin { respond, .. }
+            | GroupCommand::UpdateGroupProfile { respond, .. }
+            | GroupCommand::UpdateGroupImage { respond, .. }
+            | GroupCommand::UpdateGroupAvatarUrl { respond, .. }
+            | GroupCommand::UpdateMessageRetention { respond, .. }
+            | GroupCommand::UpdateAppComponent { respond, .. }
+            | GroupCommand::EnableGroupDisbanding { respond, .. }
+            | GroupCommand::EnableAccountDevices { respond, .. }
+            | GroupCommand::RetryGroupConvergence { respond, .. } => {
+                respond.send(Ok(committed_summary())).unwrap();
+            }
+            _ => panic!("unexpected group command"),
+        }
+    }
+
+    /// mdk#4826: a committed group change answers while its catch-up is held,
+    /// and asks the worker that ran it for exactly one. Paused time makes a
+    /// call that waits hit its limit at once.
+    #[tokio::test(start_paused = true)]
+    async fn committed_group_changes_answer_while_their_catch_up_is_held() {
+        let (_dir, runtime, mut catch_ups) = committed_worker().await;
+        let manager = runtime.accounts();
+        let group = &GroupId::new(vec![1; 16]);
+        let member = "aa".repeat(32);
+        let members = std::slice::from_ref(&member);
+        let mut held = Vec::new();
+        macro_rules! answers_while_held {
+            ($($call:ident($($argument:expr),*);)*) => {$(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    manager.$call("alice", group $(, $argument)*),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{} waited for its catch-up", stringify!($call)))
+                .unwrap();
+                held.push(
+                    catch_ups
+                        .recv()
+                        .await
+                        .unwrap_or_else(|| panic!("{} asked for no catch-up", stringify!($call))),
+                );
+            )*};
+        }
+        answers_while_held! {
+            remove_members(members);
+            leave_group();
+            leave_group_for_sign_out();
+            decline_group_invite();
+            disband_group();
+            promote_admin(&member);
+            demote_admin(&member);
+            self_demote_admin();
+            update_group_profile(Some("name".to_owned()), None);
+            update_group_image(vec![1], "image/png".to_owned());
+            update_group_avatar_url(None, None, None);
+            update_message_retention(60);
+            update_app_component(0x8001, Vec::new());
+            replace_encrypted_media_blob_endpoints(Vec::new());
+            enable_group_disbanding();
+            enable_account_devices();
+        }
+        assert!(held.iter().all(|catch_up| !catch_up.is_closed()));
+        runtime.shutdown().await;
+        assert!(catch_ups.recv().await.is_none(), "one catch-up per change");
+    }
+
+    /// mdk#4826: the two calls a host makes for the refresh itself still wait
+    /// for it, and a refresh that fails changes neither committed result.
+    #[tokio::test(start_paused = true)]
+    async fn convergence_retry_and_due_maintenance_wait_for_their_catch_up() {
+        let (_dir, runtime, mut catch_ups) = committed_worker().await;
+        let manager = runtime.accounts();
+        let group = GroupId::new(vec![1; 16]);
+        let failed = || crate::runtime::account_worker::AccountCatchUpOutcome {
+            start_seq: 1,
+            result: Err(crate::AccountCatchUpFailure::new(
+                "scripted".into(),
+                crate::SyncFailureClassification::new(
+                    crate::SyncFailureStage::RelayReceive,
+                    crate::SyncErrorClass::Storage,
+                ),
+            )),
+        };
+
+        let mut retry = std::pin::pin!(manager.retry_group_convergence("alice", &group));
+        let catch_up = tokio::select! {
+            biased;
+            _ = &mut retry => panic!("the convergence retry answered before its catch-up"),
+            catch_up = catch_ups.recv() => catch_up.unwrap(),
+        };
+        assert!(futures::poll!(&mut retry).is_pending());
+        catch_up.send(failed()).unwrap();
+        assert_eq!(retry.await.unwrap(), committed_summary());
+
+        let mut maintenance = std::pin::pin!(manager.run_due_maintenance("alice"));
+        let catch_up = tokio::select! {
+            biased;
+            _ = &mut maintenance => panic!("due maintenance answered before its catch-up"),
+            catch_up = catch_ups.recv() => catch_up.unwrap(),
+        };
+        assert!(futures::poll!(&mut maintenance).is_pending());
+        catch_up.send(failed()).unwrap();
+        assert_eq!(maintenance.await.unwrap(), Default::default());
+        runtime.shutdown().await;
+    }
+
+    /// mdk#4826: shutdown ends a catch-up that a worker still holds, and a
+    /// change that commits after it starts none.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_the_catch_up_of_a_committed_change() {
+        let (_dir, runtime, mut catch_ups) = committed_worker().await;
+        let manager = runtime.accounts();
+        let group = GroupId::new(vec![1; 16]);
+        manager.leave_group("alice", &group).await.unwrap();
+        let held = catch_ups.recv().await.unwrap();
+        assert!(!held.is_closed());
+        let mut drained = std::pin::pin!(runtime.drain_catch_ups());
+        assert!(futures::poll!(&mut drained).is_pending());
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(runtime.shutdown(), drained)
+        })
+        .await
+        .expect("shutdown and a drain beside it must not wait for a held catch-up");
+        assert!(held.is_closed(), "the catch-up outlived shutdown");
+
+        let (command, _received) = crate::runtime::test_worker_channel(1);
+        manager.spawn_catch_up_committed(command, "test");
+        let tasks = manager.post_mutation_catch_ups.lock().unwrap();
+        assert!(tasks.handles.is_empty(), "a catch-up started");
     }
 
     #[tokio::test(start_paused = true)]

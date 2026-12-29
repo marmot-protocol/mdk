@@ -839,7 +839,13 @@ async fn assert_reconnect_durable_send_does_not_wait_for_push_gossip(
     let catch_up_reply = if interrupt_with_catch_up {
         let (respond, rx) = oneshot::channel();
         commands
-            .try_send(LifecycleCommand::CatchUp { respond }.into())
+            .try_send(
+                LifecycleCommand::CatchUp {
+                    respond,
+                    background: false,
+                }
+                .into(),
+            )
             .unwrap();
         Some(rx)
     } else {

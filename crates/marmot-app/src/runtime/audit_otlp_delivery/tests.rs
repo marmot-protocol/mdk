@@ -336,7 +336,7 @@ async fn a_group_image_change_delivers_v5_rows() {
                     }));
                 }
                 AccountWorkerCommand::Lifecycle(command) => {
-                    let LifecycleCommand::CatchUp { respond } = *command else {
+                    let LifecycleCommand::CatchUp { respond, .. } = *command else {
                         panic!("expected the catch-up after it");
                     };
                     let _ = respond.send(AccountCatchUpOutcome {

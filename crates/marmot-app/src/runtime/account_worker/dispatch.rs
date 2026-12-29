@@ -235,7 +235,7 @@ fn handle_lifecycle_command<'a>(
                 true
             })
         }
-        LifecycleCommand::CatchUp { respond } => crate::client::boxed(move || async move {
+        LifecycleCommand::CatchUp { respond, .. } => crate::client::boxed(move || async move {
             let start_seq = shared.catch_up_sequence.begin_pass();
             let sync_started_at = Instant::now();
             let result = match client.sync_automatically_with_partial_progress().await {

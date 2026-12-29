@@ -1,24 +1,30 @@
-//! The account worker's detached `kind 446` push-trigger retries and
-//! opportunistic push-server `kind 10050` relay-list lookups (#4668).
+//! The account worker's detached `kind 446` push triggers (wakes), their
+//! retries and opportunistic push-server `kind 10050` relay-list lookups
+//! (#4668, #4827).
 //!
-//! Retries and lookups run beside the writer under strict concurrency and
-//! queue bounds so transient relay hiccups never block sends or hold the
-//! serialized account worker lane, and bursts cannot spawn unbounded tasks.
-//! Every task holds only T1/T2-compliant handles (`client::push::triggers`)
-//! and is cancelled and joined cleanly on client replacement (L1) and on
-//! worker shutdown, sign-out, or unlink (L2).
+//! They run beside the writer under strict concurrency and queue bounds so
+//! no push relay blocks sends or holds the serialized account worker lane,
+//! and bursts cannot spawn unbounded tasks. Every task holds only
+//! T1/T2-compliant handles (`client::push::triggers`). Worker shutdown,
+//! sign-out and unlink cancel and join them all (L2); shutdown and sign-out
+//! first let running and queued wakes finish attempt 1 for a short time. A
+//! client replacement cancels them too (L1), but no wake is lost to it:
+//! unfinished ones move to the new client.
 
 use std::collections::VecDeque;
 
-use tokio::task::JoinSet;
-use tokio::time::Instant as TokioInstant;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{Instant as TokioInstant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use crate::AppClient;
 use crate::client::push::triggers::{
-    MAX_PENDING_SERVER_LOOKUPS, MAX_PENDING_TRIGGER_RETRIES, PreparedTriggerRetry,
-    PushServerRelayLookup,
+    MAX_PENDING_SERVER_LOOKUPS, MAX_PENDING_TRIGGER_RETRIES, PendingWake, PreparedTriggerRetry,
+    PushServerRelayLookup, TriggerFollowUp, queue_wake,
 };
+
+/// Maximum concurrent wakes per account worker, each running attempt 1.
+pub(super) const MAX_IN_FLIGHT_WAKES: usize = 8;
 
 /// Maximum concurrent `kind 446` trigger retry tasks per account worker.
 pub(super) const MAX_IN_FLIGHT_TRIGGER_RETRIES: usize = 8;
@@ -29,34 +35,76 @@ pub(super) const MAX_IN_FLIGHT_SERVER_LOOKUPS: usize = 2;
 #[derive(Default)]
 pub(super) struct PushTriggerRuns {
     cancel: CancellationToken,
+    wakes: JoinSet<(PendingWake, Option<TriggerFollowUp>)>,
+    pending_wakes: VecDeque<PendingWake>,
+    /// Wakes whose attempt 1 has ended, until [`Self::settle`] tells the client.
+    ended_wakes: Vec<PendingWake>,
     retries: JoinSet<()>,
     pending_retries: VecDeque<PreparedTriggerRetry>,
     lookups: JoinSet<()>,
     pending_lookups: VecDeque<PushServerRelayLookup>,
+    /// The worker stops: take no retry or lookup any more.
+    stopping: bool,
+    /// Ends the wakes once their time after a stop is over, whatever the worker
+    /// waits for then.
+    wakes_end: JoinSet<()>,
     /// Cancelled task sets from replaced clients, drained opportunistically
     /// and joined when the worker exits.
     retired: Vec<JoinSet<()>>,
 }
 
 impl PushTriggerRuns {
-    /// Adopt any pending server lookups and trigger retries queued by `client`
-    /// since the last turn, keeping concurrency and queues strictly bounded.
+    /// Adopt any pending wakes, server lookups and trigger retries queued by
+    /// `client` since the last turn, keeping concurrency and queues strictly
+    /// bounded.
     pub(super) fn adopt(&mut self, client: &mut AppClient) {
-        self.reap_finished();
+        self.settle(client);
+        // Wakes that the client owed after they were cancelled end here. The
+        // fanouts of accepted sends stay for the next start.
+        for wake in client.take_pending_push_wakes() {
+            if !self.cancel.is_cancelled() {
+                queue_wake(&mut self.pending_wakes, wake);
+            }
+        }
         for lookup in client.take_pending_push_server_lookups() {
             self.enqueue_lookup(lookup);
         }
         for retry in client.take_pending_push_trigger_retries() {
             self.enqueue_retry(retry);
         }
+        self.promote_wakes();
         self.promote_lookups();
         self.promote_retries();
+    }
+
+    /// Retire on `client` what its ended wakes held.
+    pub(super) fn settle(&mut self, client: &mut AppClient) {
+        self.reap_finished();
+        for wake in self.ended_wakes.drain(..) {
+            wake.end(client);
+        }
+    }
+
+    fn finish_wake(&mut self, ended: Result<(PendingWake, Option<TriggerFollowUp>), JoinError>) {
+        if let Ok((wake, Some(follow_up))) = ended {
+            self.enqueue_follow_up(follow_up);
+            self.ended_wakes.push(wake);
+        }
+    }
+
+    fn enqueue_follow_up(&mut self, follow_up: TriggerFollowUp) {
+        for lookup in follow_up.lookups {
+            self.enqueue_lookup(lookup);
+        }
+        for retry in follow_up.retries {
+            self.enqueue_retry(retry);
+        }
     }
 
     fn enqueue_retry(&mut self, retry: PreparedTriggerRetry) {
         let now = TokioInstant::now();
         self.pending_retries.retain(|item| !item.is_expired(now));
-        if retry.is_expired(now) {
+        if self.stopping || retry.is_expired(now) {
             return;
         }
         while self.pending_retries.len() >= MAX_PENDING_TRIGGER_RETRIES {
@@ -66,10 +114,22 @@ impl PushTriggerRuns {
     }
 
     fn enqueue_lookup(&mut self, lookup: PushServerRelayLookup) {
+        if self.stopping {
+            return;
+        }
         while self.pending_lookups.len() >= MAX_PENDING_SERVER_LOOKUPS {
             self.pending_lookups.pop_front();
         }
         self.pending_lookups.push_back(lookup);
+    }
+
+    fn promote_wakes(&mut self) {
+        while self.wakes.len() < MAX_IN_FLIGHT_WAKES {
+            let Some(wake) = self.pending_wakes.pop_front() else {
+                break;
+            };
+            self.wakes.spawn(wake.run(self.cancel.clone()));
+        }
     }
 
     fn promote_retries(&mut self) {
@@ -99,6 +159,9 @@ impl PushTriggerRuns {
     }
 
     fn reap_finished(&mut self) {
+        while let Some(ended) = self.wakes.try_join_next() {
+            self.finish_wake(ended);
+        }
         while self.retries.try_join_next().is_some() {}
         while self.lookups.try_join_next().is_some() {}
         self.retired.retain_mut(|set| {
@@ -108,13 +171,20 @@ impl PushTriggerRuns {
     }
 
     pub(super) fn is_running(&self) -> bool {
-        !self.retries.is_empty() || !self.lookups.is_empty()
+        !self.wakes.is_empty() || !self.retries.is_empty() || !self.lookups.is_empty()
     }
 
-    /// Await completion of one running trigger retry or server lookup and
-    /// promote any queued work. Cancel-safe for use in the worker `select!`.
+    /// Await completion of one running wake, trigger retry or server lookup
+    /// and promote any queued work. Cancel-safe for use in the worker
+    /// `select!`.
     pub(super) async fn drive_next(&mut self) {
         tokio::select! {
+            Some(ended) = self.wakes.join_next(), if !self.wakes.is_empty() => {
+                self.finish_wake(ended);
+                self.promote_wakes();
+                self.promote_lookups();
+                self.promote_retries();
+            }
             Some(_) = self.retries.join_next(), if !self.retries.is_empty() => {
                 self.promote_retries();
             }
@@ -125,21 +195,82 @@ impl PushTriggerRuns {
         }
     }
 
+    /// The worker stops: end the retries and lookups and take no new ones.
+    /// Running and queued wakes may finish attempt 1 until `wakes_until`; no
+    /// later start makes a group change's wake, nor any wake of an account being
+    /// removed. Without a time they end now. The first stop sets the time.
+    pub(super) fn stop(&mut self, wakes_until: Option<TokioInstant>) {
+        self.stopping = true;
+        self.cancel_retries_and_lookups();
+        let Some(deadline) = wakes_until else {
+            return self.cancel();
+        };
+        if self.wakes_end.is_empty() {
+            let cancel = self.cancel.clone();
+            self.wakes_end.spawn(async move {
+                sleep_until(deadline).await;
+                cancel.cancel();
+            });
+        }
+    }
+
+    /// Wait until every running and queued wake has finished attempt 1 or has
+    /// run out of the time that [`Self::stop`] gave it. A worker that ends
+    /// without a stop gives none.
+    pub(super) async fn finish_wakes(&mut self) {
+        if !self.stopping {
+            self.stop(None);
+        }
+        self.promote_wakes();
+        while !self.wakes.is_empty() {
+            self.drive_next().await;
+        }
+    }
+
     /// Immediately cancel pending and in-flight work (e.g. on unlink before
     /// final worker teardown).
     pub(super) fn cancel(&mut self) {
+        self.pending_wakes.clear();
+        self.wakes.abort_all();
+        self.cancel_follow_up();
+    }
+
+    fn cancel_follow_up(&mut self) {
         self.cancel.cancel();
+        self.cancel_retries_and_lookups();
+    }
+
+    fn cancel_retries_and_lookups(&mut self) {
         self.pending_retries.clear();
         self.pending_lookups.clear();
         self.retries.abort_all();
         self.lookups.abort_all();
     }
 
-    /// Before the worker replaces its client: cancel this generation's tasks
-    /// and arm a fresh cancellation token for the replacement client.
-    pub(super) fn replace(&mut self) {
-        self.reap_finished();
-        self.cancel();
+    /// Before the worker replaces `client`: cancel this generation's work, end
+    /// its wakes, and arm a fresh cancellation token for the replacement
+    /// client. Unfinished wakes wait for [`Self::attach`].
+    pub(super) async fn replace(&mut self, client: &mut AppClient) {
+        self.cancel.cancel();
+        let mut cancelled = Vec::new();
+        while let Some(ended) = self.wakes.join_next().await {
+            match ended {
+                Ok((wake, None)) => cancelled.push(wake),
+                ended => self.finish_wake(ended),
+            }
+        }
+        // Oldest first, so that every device keeps its newest token.
+        cancelled.sort_by_key(|wake| wake.chosen);
+        let waiting = std::mem::take(&mut self.pending_wakes);
+        let newest = client.take_pending_push_wakes();
+        for wake in cancelled.into_iter().chain(waiting).chain(newest) {
+            queue_wake(&mut self.pending_wakes, wake);
+        }
+        for wake in &mut self.pending_wakes {
+            wake.unbind(client);
+        }
+        self.settle(client);
+        self.cancel_follow_up();
         let retries = std::mem::take(&mut self.retries);
         if !retries.is_empty() {
             self.retired.push(retries);
@@ -151,12 +282,23 @@ impl PushTriggerRuns {
         self.cancel = CancellationToken::new();
     }
 
+    /// Before the first pass of a reopened `client`: hand its triggers off here
+    /// and continue on it the wakes that [`Self::replace`] kept.
+    pub(super) fn attach(&mut self, client: &mut AppClient) {
+        client.detach_push_triggers();
+        for wake in &mut self.pending_wakes {
+            wake.rebind(client);
+        }
+    }
+
     /// When the worker exits: cancel, abort, and join every spawned task so
     /// nothing outlives the worker.
     pub(super) async fn end(&mut self) {
         self.cancel();
+        while self.wakes.join_next().await.is_some() {}
         while self.retries.join_next().await.is_some() {}
         while self.lookups.join_next().await.is_some() {}
+        self.wakes_end.shutdown().await;
         for mut set in self.retired.drain(..) {
             set.abort_all();
             while set.join_next().await.is_some() {}
@@ -185,6 +327,7 @@ mod tests {
     use crate::client::welcome_waves::{
         StartedWelcomeWave, WelcomeWaveResults, WelcomeWaveRun, WelcomeWaveTail,
     };
+    use crate::runtime::WELCOME_WAVE_SHUTDOWN_WAIT;
     use async_trait::async_trait;
     use cgka_traits::{
         TransportAdapterError, TransportEndpoint, TransportEndpointFailure,
@@ -215,8 +358,8 @@ mod tests {
 
     /// Contract: `TriggerFollowUp` and `PushTriggerRuns` enforce strict
     /// insertion, concurrency, and queue caps under bursts (dropping oldest
-    /// entries past capacity and releasing evicted lookup claims) and cleanly
-    /// cancel/join all running tasks on `replace()` and `end()`.
+    /// entries past capacity and releasing evicted lookup claims), and cleanly
+    /// cancel/join their tasks on `replace()` and `end()`.
     #[tokio::test(start_paused = true)]
     async fn push_trigger_runs_bounds_concurrency_and_cancels_cleanly() {
         let dir = tempfile::tempdir().unwrap();
@@ -237,7 +380,7 @@ mod tests {
         // lookup claims release their in-flight registry entries immediately.
         let mut follow_up = TriggerFollowUp::default();
         for index in 0..40 {
-            let retry = client.prepare_trigger_retry(
+            let retry = client.trigger_publisher().prepare_trigger_retry(
                 &alice.account_id_hex,
                 &"cc".repeat(32),
                 Arc::clone(&shared_hints),
@@ -260,6 +403,7 @@ mod tests {
             .collect::<Vec<_>>();
         for server_hex in &server_hexes {
             let lookup = client
+                .trigger_publisher()
                 .try_claim_push_server_relay_lookup(&alice.account_id_hex, server_hex, Vec::new())
                 .expect("fresh server claim must succeed");
             follow_up.push_lookup(lookup);
@@ -284,7 +428,7 @@ mod tests {
 
         // Queue far more retries than MAX_IN_FLIGHT_TRIGGER_RETRIES + MAX_PENDING_TRIGGER_RETRIES.
         for index in 0..40 {
-            let retry = client.prepare_trigger_retry(
+            let retry = client.trigger_publisher().prepare_trigger_retry(
                 &alice.account_id_hex,
                 &"cc".repeat(32),
                 Arc::clone(&shared_hints),
@@ -306,7 +450,7 @@ mod tests {
         let mut runs = PushTriggerRuns::default();
         for batch in 0..3 {
             for index in 0..12 {
-                let retry = client.prepare_trigger_retry(
+                let retry = client.trigger_publisher().prepare_trigger_retry(
                     &alice.account_id_hex,
                     &"cc".repeat(32),
                     Arc::clone(&shared_hints),
@@ -329,7 +473,7 @@ mod tests {
         assert!(runs.is_running());
 
         // Also ensure an expired retry is dropped rather than spawned.
-        let expired = client.prepare_trigger_retry(
+        let expired = client.trigger_publisher().prepare_trigger_retry(
             &alice.account_id_hex,
             &"cc".repeat(32),
             Arc::clone(&shared_hints),
@@ -349,21 +493,22 @@ mod tests {
             "expired work evicted a live retry"
         );
 
-        // Replace cancels and moves running tasks to retired; end joins promptly.
+        // Replace joins the wakes and moves cancelled retries to retired; end
+        // joins those promptly.
         struct OnDrop(Arc<AtomicUsize>);
         impl Drop for OnDrop {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let retired_completed = Arc::new(AtomicUsize::new(0));
-        let guard = OnDrop(retired_completed.clone());
+        let ended = Arc::new(AtomicUsize::new(0));
+        let guard = OnDrop(ended.clone());
         runs.retries.spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await;
         });
-        runs.replace();
-        assert!(!runs.is_running());
+        runs.replace(&mut client).await;
+        assert!(runs.retries.is_empty());
         assert!(runs.pending_retries.is_empty());
 
         tokio::time::resume();
@@ -371,10 +516,108 @@ mod tests {
             .await
             .expect("end() must cancel and join all running and retired tasks promptly");
         assert_eq!(
-            retired_completed.load(Ordering::SeqCst),
+            ended.load(Ordering::SeqCst),
             1,
-            "retired task must be aborted and joined by end()"
+            "the retired retry must be aborted and joined by end()"
         );
+    }
+
+    /// A client replacement merges the wakes it cancels with those that wait,
+    /// and a member that renewed its token meanwhile is woken at the new one.
+    #[tokio::test(start_paused = true)]
+    async fn wakes_kept_for_a_new_client_use_the_newest_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://renewed.example")
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        client.detach_push_triggers();
+        let group = cgka_traits::GroupId::new(vec![7; 32]);
+        let mut wakes = Vec::new();
+        for devices in [
+            [("bob", 1), ("carol", 1), ("dave", 1), ("erin", 1)].as_slice(),
+            &[("carol", 2), ("dave", 2), ("erin", 2)],
+            &[("dave", 3), ("erin", 3)],
+            &[("erin", 4)],
+        ] {
+            // Paused time: all are chosen at the same instant.
+            wakes.push(PendingWake::for_devices(&client, &group, devices));
+        }
+
+        let mut runs = PushTriggerRuns::default();
+        client.push_triggers.queue_wake(wakes.pop().unwrap());
+        runs.pending_wakes.push_back(wakes.pop().unwrap());
+        // The attempts that are out can end in any order.
+        for wake in wakes.into_iter().rev() {
+            runs.wakes.spawn(wake.run(runs.cancel.clone()));
+        }
+        runs.replace(&mut client).await;
+
+        let kept: Vec<_> = runs
+            .pending_wakes
+            .iter()
+            .map(PendingWake::devices)
+            .collect();
+        assert_eq!(kept, [[("bob", 1), ("carol", 2), ("dave", 3), ("erin", 4)]]);
+    }
+
+    /// Rule L1: a send's wake can end on the new client before any pass over the
+    /// group there, hydrated yet or not, also when an earlier replacement failed
+    /// to open. Not even a restart owes a second one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_moved_wake_ends_its_send_before_any_pass_of_the_new_client() {
+        for deferred in [false, true] {
+            let crate::client::PushedGroup {
+                _dir,
+                relay,
+                app,
+                mut client,
+                group,
+                ..
+            } = crate::client::PushedGroup::open().await;
+            client.detach_push_triggers();
+            client.send(&group, b"answered").await.unwrap();
+            client
+                .advance_convergence_after_runtime_sync(&group)
+                .await
+                .unwrap();
+            let accepted = relay.published_event_ids().len();
+            let mut runs = PushTriggerRuns::default();
+            runs.replace(&mut client).await;
+            drop(client);
+
+            let plane = app.inner.relay_plane.clone();
+            let reopen = || {
+                app.local_client_with_relay_plane_and_hydration_scoped(
+                    "alice", &plane, None, deferred, None, None,
+                )
+            };
+            let mut failed = reopen().await.unwrap();
+            runs.attach(&mut failed);
+            drop(failed);
+            let mut next = reopen().await.unwrap();
+            assert_eq!(next.runtime.unhydrated_group_ids().is_empty(), !deferred);
+            runs.attach(&mut next);
+            runs.adopt(&mut next);
+            while !runs.wakes.is_empty() {
+                runs.drive_next().await;
+            }
+            runs.settle(&mut next);
+            assert_eq!(relay.published_event_ids().len(), accepted + 1);
+            drop(next);
+
+            let restarted = app.client("alice").await.unwrap();
+            let fanouts = restarted.runtime.outbound_fanouts_for_group(&group);
+            assert!(
+                fanouts
+                    .unwrap()
+                    .iter()
+                    .all(|fanout| fanout.application_message().is_none()),
+                "deferred={deferred}: the restart would wake again"
+            );
+        }
     }
 
     /// Alice's client, a trigger whose retry waits for its first delay, and the
@@ -400,7 +643,7 @@ mod tests {
                 .with_test_relay_client(relay.clone());
             let mut client = app.client("alice").await.unwrap();
             let trigger = dummy_gift_wrap(0);
-            let retry = client.prepare_trigger_retry(
+            let retry = client.trigger_publisher().prepare_trigger_retry(
                 &account_id_hex,
                 &"cc".repeat(32),
                 vec!["wss://push.example".to_owned()].into(),
@@ -428,6 +671,42 @@ mod tests {
         }
     }
 
+    /// Start a Welcome wave that ends once the returned sender sends. Its task
+    /// runs on a thread of its own, where an abort does not end it.
+    fn hold_welcome_wave(client: &mut AppClient) -> std::sync::mpsc::Sender<()> {
+        let (started, wave_started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        client.started_welcome_waves.push(StartedWelcomeWave {
+            run: WelcomeWaveRun(tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = held.recv();
+                WelcomeWaveResults {
+                    completed: Vec::new(),
+                    remaining: None,
+                }
+            })),
+            message_ids: Vec::new(),
+            tail: WelcomeWaveTail::Released,
+        });
+        wave_started.recv().unwrap();
+        release
+    }
+
+    /// A worker that an unlink stopped starts no wake that its client still owed.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_run_starts_no_wake() {
+        let mut waiting = WaitingRetry::new().await;
+        let client = &mut waiting.client;
+        client.detach_push_triggers();
+        waiting.runs.stop(None);
+        let group = cgka_traits::GroupId::new(vec![7; 32]);
+        let wake = PendingWake::for_devices(client, &group, &[("bob", 1)]);
+        client.push_triggers.queue_wake(wake);
+        waiting.runs.adopt(client);
+        assert!(waiting.runs.wakes.is_empty() && waiting.runs.pending_wakes.is_empty());
+        assert!(client.take_pending_push_wakes().is_empty());
+    }
+
     async fn pass_all_retry_times() {
         for delay in TRIGGER_RETRY_BACKOFFS {
             tokio::time::advance(delay).await;
@@ -450,25 +729,7 @@ mod tests {
         ] {
             let kind = std::mem::discriminant(&stop);
             let mut waiting = WaitingRetry::new().await;
-            // Its task runs on a thread of its own, where an abort does not end it.
-            let (started, wave_started) = std::sync::mpsc::channel();
-            let (release, held) = std::sync::mpsc::channel::<()>();
-            waiting
-                .client
-                .started_welcome_waves
-                .push(StartedWelcomeWave {
-                    run: WelcomeWaveRun(tokio::task::spawn_blocking(move || {
-                        started.send(()).unwrap();
-                        let _ = held.recv();
-                        WelcomeWaveResults {
-                            completed: Vec::new(),
-                            remaining: None,
-                        }
-                    })),
-                    message_ids: Vec::new(),
-                    tail: WelcomeWaveTail::Released,
-                });
-            wave_started.recv().unwrap();
+            let release = hold_welcome_wave(&mut waiting.client);
 
             let (events, _) = RuntimeEventSender::channel(1);
             let mut welcome_runs = Default::default();
@@ -494,12 +755,140 @@ mod tests {
         }
     }
 
+    /// L2: a wake whose command has answered may finish attempt 1 when its
+    /// account signs out or the runtime shuts down, even one that no task runs
+    /// yet. After an unlink it sends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_lets_a_first_attempt_finish_except_after_an_unlink() {
+        let shared = RuntimeSharedServices::default();
+        for (stop, finishes) in [
+            (WorkerStop::Alone(Ok(())), true),
+            (
+                WorkerStop::Shutdown {
+                    deadline: Some(TokioInstant::now() + Duration::from_secs(3600)),
+                    shared: &shared,
+                },
+                true,
+            ),
+            (WorkerStop::Unlinked(oneshot::channel().0), false),
+        ] {
+            let kind = std::mem::discriminant(&stop);
+            let mut waiting = WaitingRetry::new().await;
+            let client = &mut waiting.client;
+            client.detach_push_triggers();
+            let group = cgka_traits::GroupId::new(vec![7; 32]);
+            let wake = PendingWake::for_devices(client, &group, &[("bob", 1)]);
+            client.push_triggers.queue_wake(wake);
+            let before = waiting.relay.published_event_ids().len();
+            let (entered, release) = waiting
+                .relay
+                .hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+
+            let (events, _) = RuntimeEventSender::channel(1);
+            let mut welcome_runs = Default::default();
+            let mut fanout_tail_runs = Default::default();
+            let mut recovery_runner = None;
+            {
+                let mut stop = std::pin::pin!(stop_worker(
+                    stop,
+                    &mut waiting.client,
+                    WorkerEvents::new(&events, &waiting.account_id_hex, "alice"),
+                    &mut waiting.runs,
+                    &mut welcome_runs,
+                    &mut fanout_tail_runs,
+                    &mut recovery_runner,
+                ));
+                tokio::select! {
+                    () = stop.as_mut() => assert!(!finishes, "{kind:?}"),
+                    () = entered.notified() => {
+                        assert!(finishes, "{kind:?}");
+                        release.notify_one();
+                        stop.await;
+                    }
+                }
+            }
+
+            let sent = waiting.relay.published_event_ids().len() - before;
+            assert_eq!(sent, usize::from(finishes), "{kind:?}");
+            assert!(!waiting.was_sent(), "{kind:?}");
+        }
+    }
+
+    /// L2: a stop that waits for a held Welcome wave still starts each queued
+    /// wake once another one ends, and still ends the last one on time.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_starts_queued_wakes_while_a_welcome_wave_is_held() {
+        let shared = RuntimeSharedServices::default();
+        let mut waiting = WaitingRetry::new().await;
+        let client = &mut waiting.client;
+        client.detach_push_triggers();
+        let wakes = MAX_IN_FLIGHT_WAKES + 1;
+        for group in 0..wakes {
+            let group = cgka_traits::GroupId::new(vec![group as u8; 32]);
+            let wake = PendingWake::for_devices(client, &group, &[("bob", 1)]);
+            client.push_triggers.queue_wake(wake);
+        }
+        let before = waiting.relay.published_event_ids().len();
+        let (_, late) = waiting
+            .relay
+            .hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+        let release = hold_welcome_wave(client);
+
+        let (events, _) = RuntimeEventSender::channel(1);
+        let mut welcome_runs = Default::default();
+        let mut fanout_tail_runs = Default::default();
+        let mut recovery_runner = None;
+        let mut stop = std::pin::pin!(stop_worker(
+            WorkerStop::Shutdown {
+                deadline: Some(TokioInstant::now() + WELCOME_WAVE_SHUTDOWN_WAIT),
+                shared: &shared,
+            },
+            &mut waiting.client,
+            WorkerEvents::new(&events, &waiting.account_id_hex, "alice"),
+            &mut waiting.runs,
+            &mut welcome_runs,
+            &mut fanout_tail_runs,
+            &mut recovery_runner,
+        ));
+        for out_of_time in [false, true] {
+            if out_of_time {
+                tokio::time::advance(WELCOME_WAVE_SHUTDOWN_WAIT).await;
+            }
+            for _ in 0..1_000 {
+                assert!(futures::poll!(stop.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+            if out_of_time {
+                late.notify_one();
+                pass_all_retry_times().await;
+            }
+            let sent = waiting.relay.published_event_ids().len() - before;
+            assert_eq!(sent, wakes - 1, "out of time: {out_of_time}");
+        }
+        release.send(()).unwrap();
+        stop.await;
+    }
+
     /// L2: a stop can find the worker in a catch-up whose sync still waits for
-    /// relays. A retry that falls due before that sync ends sends nothing.
+    /// relays. A retry that falls due before that sync ends sends nothing, and
+    /// a wake keeps its first attempt for a short time only.
     #[tokio::test(start_paused = true)]
     async fn a_stop_cancels_retries_before_a_catch_up_ends() {
-        for whole_runtime in [false, true] {
+        for (whole_runtime, in_time) in [(false, false), (false, true), (true, false), (true, true)]
+        {
             let mut waiting = WaitingRetry::new().await;
+            // Beside the retry, a wake whose first attempt the relay holds.
+            let client = &mut waiting.client;
+            client.detach_push_triggers();
+            let group = cgka_traits::GroupId::new(vec![7; 32]);
+            let wake = PendingWake::for_devices(client, &group, &[("bob", 1)]);
+            client.push_triggers.queue_wake(wake);
+            let before = waiting.relay.published_event_ids().len();
+            let (entered, release) = waiting
+                .relay
+                .hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+            waiting.runs.adopt(&mut waiting.client);
+            entered.notified().await;
             let app = waiting.client.app.clone();
             let shared = RuntimeSharedServices::default();
             let sync = Arc::new(tokio::sync::Barrier::new(2));
@@ -515,7 +904,12 @@ mod tests {
             {
                 let mut catch_up = std::pin::pin!(run_account_worker_catch_up_slice(
                     &mut waiting.client,
-                    ActiveCatchUp::start(oneshot::channel().0, shared.observer.performance(), 0),
+                    ActiveCatchUp::start(
+                        oneshot::channel().0,
+                        false,
+                        shared.observer.performance(),
+                        0
+                    ),
                     &mut commands,
                     &mut pending,
                     &mut waiting.runs,
@@ -541,12 +935,23 @@ mod tests {
                     stop.send(()).unwrap();
                 }
                 assert!(futures::poll!(catch_up.as_mut()).is_pending());
+                if in_time {
+                    release.notify_one();
+                    for _ in 0..100 {
+                        tokio::task::yield_now().await;
+                    }
+                }
                 pass_all_retry_times().await;
+                release.notify_one();
                 sync.wait().await;
                 catch_up.await;
             }
+            waiting.runs.finish_wakes().await;
 
-            assert!(!waiting.was_sent(), "whole runtime: {whole_runtime}");
+            let sent = waiting.relay.published_event_ids().len() - before;
+            let case = format!("whole runtime: {whole_runtime}, in time: {in_time}");
+            assert_eq!(sent, usize::from(in_time), "{case}");
+            assert!(!waiting.was_sent(), "{case}");
         }
     }
 
@@ -768,11 +1173,12 @@ mod tests {
         let start = TokioInstant::now();
         for server_hex in [&s1_hex, &s2_hex, &s3_hex] {
             let lookup = client
+                .trigger_publisher()
                 .try_claim_push_server_relay_lookup(&alice.account_id_hex, server_hex, Vec::new())
                 .expect("fresh lookup claim must succeed");
             client.push_triggers.queue_lookup(lookup);
         }
-        let hintless_retry = client.prepare_trigger_retry(
+        let hintless_retry = client.trigger_publisher().prepare_trigger_retry(
             &alice.account_id_hex,
             &s3_hex,
             Arc::from([]),
@@ -780,7 +1186,7 @@ mod tests {
             TriggerRetryMode::AwaitingServerDiscovery,
             start,
         );
-        let hinted_retry = client.prepare_trigger_retry(
+        let hinted_retry = client.trigger_publisher().prepare_trigger_retry(
             &alice.account_id_hex,
             &s3_hex,
             Arc::from(["wss://flaky-hint.example".to_owned()]),
