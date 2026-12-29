@@ -3083,16 +3083,24 @@ pub(crate) mod oracle {
         }
         // Co-members: this version's saved-row standings and members against
         // the saved group listing, judged as `group_co_members` judged it
-        // before it answered from A, and the live engine reads.
+        // before it answered from A, and the live engine reads. When the
+        // mirror holds no groups, `ReadState::co_members` loops zero times
+        // and answers `Ok([])` from memory while live `co_member_groups()`
+        // still opens account storage (returning `Storage(Closed)` once
+        // closed); production callers never observe that `Ok([])` because
+        // `ReadStateReader::version` fails closed first.
         if let Ok(local) = client.app.account_home().account(&client.state.label) {
-            same(
-                window,
-                "co members",
-                &state.co_members(&local.account_id_hex),
-                &client
-                    .co_member_groups()
-                    .and_then(|groups| client.co_members(&groups)),
-            );
+            let published = state.co_members(&local.account_id_hex);
+            let live = client
+                .co_member_groups()
+                .and_then(|groups| client.co_members(&groups));
+            let empty_after_close = state.groups.is_empty()
+                && published.as_ref().is_ok_and(Vec::is_empty)
+                && window.storage_closed.load(Ordering::Acquire)
+                && live.as_ref().err().is_some_and(closed);
+            if !empty_after_close {
+                same(window, "co members", &published, &live);
+            }
             if let Ok(live) = client.co_member_groups()
                 && state.groups.values().all(|group| group.standing.is_ok())
             {
@@ -3964,5 +3972,47 @@ mod tests {
         oracle::check(&client, &parked, None, true);
         let recovery_answer = client.read_state.as_ref().unwrap().lock().unwrap();
         oracle::recovery(&client, &parked, recovery_answer.recovery.as_ref(), true);
+    }
+
+    /// Publishing read state after `close_storage()` completes on a 0-group
+    /// account (both as an initial publish and as a subsequent publish) and on
+    /// a 1-group account satisfies the oracle: on a 0-group account
+    /// `ReadState::co_members` answers `Ok([])` from memory while live
+    /// `co_member_groups()` hits closed account storage, and production
+    /// readers fail closed in `ReadStateReader::version` before reaching it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_after_close_storage_satisfies_oracle_with_and_without_groups() {
+        // 0-group account: initial publish while open, then publish after close.
+        let (_dir, app, mut client) = read_fixture().await;
+        let (sender, reader) = read_state_channel();
+        client.start_read_state(sender, UploadsInFlight::default());
+        app.close_storage().unwrap();
+        client.publish_read_state();
+        assert!(matches!(
+            reader.version(&app.inner.storage_closed),
+            Err(AppError::Storage(StorageError::Closed(_)))
+        ));
+
+        // 0-group account: first publish happens after storage is already closed.
+        let (_dir, app, mut client) = read_fixture().await;
+        app.close_storage().unwrap();
+        let (sender, reader) = read_state_channel();
+        client.start_read_state(sender, UploadsInFlight::default());
+        assert!(matches!(
+            reader.version(&app.inner.storage_closed),
+            Err(AppError::Storage(StorageError::Closed(_)))
+        ));
+
+        // 1-group account: publish after close also satisfies every per-group check.
+        let (_dir, app, mut client) = read_fixture().await;
+        let _group = create_group(&mut client, "closed").await;
+        let (sender, reader) = read_state_channel();
+        client.start_read_state(sender, UploadsInFlight::default());
+        app.close_storage().unwrap();
+        client.publish_read_state();
+        assert!(matches!(
+            reader.version(&app.inner.storage_closed),
+            Err(AppError::Storage(StorageError::Closed(_)))
+        ));
     }
 }
