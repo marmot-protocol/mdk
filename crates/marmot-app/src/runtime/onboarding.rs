@@ -5111,12 +5111,8 @@ impl AccountSetup<'_> {
             .await_while_onboarding_live(
                 &c.snapshot.account_id_hex,
                 c.attempt(),
-                self.app().publish_replaceable_event(
-                    &account.account_id_hex,
-                    signer,
-                    endpoints,
-                    event,
-                ),
+                self.app()
+                    .publish_replaceable_event(account, signer, endpoints, event),
             )
             .await;
         let Ok(outcome) = outcome else {

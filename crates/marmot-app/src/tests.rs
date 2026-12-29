@@ -1988,6 +1988,43 @@ impl ScriptedPushRelayClient {
             .push((kind, endpoint.to_owned(), category));
     }
 
+    /// End what [`Self::refuse_publishes_of_kind_at`] started.
+    pub(crate) fn stop_refusing_publishes(&self) {
+        self.endpoint_refusals.lock().unwrap().clear();
+    }
+
+    /// The scripted refusal of `event` by the relay at `endpoint`, if any.
+    fn refusal(
+        &self,
+        endpoint: &TransportEndpoint,
+        event: &NostrTransportEvent,
+    ) -> Option<cgka_traits::TransportEndpointFailure> {
+        let of_kind = self.endpoint_refusals.lock().unwrap();
+        let of_event = self.event_refusals.lock().unwrap();
+        let category = of_kind
+            .iter()
+            .find(|(kind, refusing, _)| *kind == event.kind && *refusing == endpoint.0)
+            .map(|(_, _, category)| *category)
+            .or_else(|| {
+                of_event
+                    .iter()
+                    .find(|(id, refusing, _)| *id == event.id && *refusing == endpoint.0)
+                    .map(|(_, _, category)| *category)
+            })?;
+        let too_large = category == cgka_traits::TransportEndpointRejectionCategory::TooLarge;
+        Some(cgka_traits::TransportEndpointFailure {
+            pre_send: false,
+            size_class: too_large.then(|| {
+                cgka_traits::EventSizeClass::of_bytes(serde_json::to_vec(event).unwrap().len())
+            }),
+            required_pow_difficulty: None,
+            reason: format!("relay rejected event ({})", category.as_str()),
+            endpoint: endpoint.clone(),
+            kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
+            rejection_category: Some(category),
+        })
+    }
+
     /// The relay at `endpoint` refuses the event `event_id` for good with a
     /// final answer of `category`; its other events answer as usual.
     pub(crate) fn refuse_event_at(
@@ -2018,8 +2055,8 @@ impl ScriptedPushRelayClient {
     }
 
     /// Model each relay on its own: a relay serves only what it accepted.
-    /// Every publish reports each down relay as failed and stores the event
-    /// on every other one that is not forgetful.
+    /// Every publish reports each relay that is down or refuses the event as
+    /// failed, and stores the event on every other one that is not forgetful.
     pub(crate) fn serve_per_relay(&self) {
         *self.relay_stores.lock().unwrap() = Some(Default::default());
     }
@@ -2066,10 +2103,24 @@ impl ScriptedPushRelayClient {
         let stores = stores.as_mut()?;
         let down = self.down_relays.lock().unwrap().clone();
         let forgetful = self.forgetful_relays.lock().unwrap().clone();
-        let (failed, accepted): (Vec<_>, Vec<_>) = endpoints
-            .iter()
-            .cloned()
-            .partition(|endpoint| down.contains(&endpoint.0));
+        let (mut failed, mut accepted) = (Vec::new(), Vec::new());
+        for endpoint in endpoints.iter().cloned() {
+            if down.contains(&endpoint.0) {
+                failed.push(cgka_traits::TransportEndpointFailure {
+                    pre_send: true,
+                    size_class: None,
+                    required_pow_difficulty: None,
+                    endpoint,
+                    reason: "relay unavailable".into(),
+                    kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
+                    rejection_category: None,
+                });
+            } else if let Some(refusal) = self.refusal(&endpoint, event) {
+                failed.push(refusal);
+            } else {
+                accepted.push(endpoint);
+            }
+        }
         for endpoint in &accepted {
             if !forgetful.contains(&endpoint.0) {
                 stores
@@ -2084,18 +2135,7 @@ impl ScriptedPushRelayClient {
             .unwrap()
             .push((event.kind, accepted.clone()));
         Some(NostrPublishOutcome {
-            failed: failed
-                .into_iter()
-                .map(|endpoint| cgka_traits::TransportEndpointFailure {
-                    pre_send: true,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint,
-                    reason: "relay unavailable".into(),
-                    kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
-                    rejection_category: None,
-                })
-                .collect(),
+            failed,
             ..NostrPublishOutcome::accepted(accepted)
         })
     }
@@ -2510,46 +2550,13 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                 ),
             ));
         }
-        let refusals = self.endpoint_refusals.lock().unwrap().clone();
-        let event_refusals = self.event_refusals.lock().unwrap().clone();
-        let refusal_of = |endpoint: &TransportEndpoint| {
-            refusals
-                .iter()
-                .find(|(kind, refusing, _)| *kind == event.kind && *refusing == endpoint.0)
-                .map(|(_, _, category)| *category)
-                .or_else(|| {
-                    event_refusals
-                        .iter()
-                        .find(|(id, refusing, _)| *id == event.id && *refusing == endpoint.0)
-                        .map(|(_, _, category)| *category)
-                })
-        };
-        if !endpoints.is_empty()
-            && endpoints
-                .iter()
-                .all(|endpoint| refusal_of(endpoint).is_some())
-        {
-            let class =
-                cgka_traits::EventSizeClass::of_bytes(serde_json::to_vec(event).unwrap().len());
+        let refusals = endpoints
+            .iter()
+            .map(|endpoint| self.refusal(endpoint, event))
+            .collect::<Option<Vec<_>>>();
+        if let Some(failed) = refusals.filter(|failed| !failed.is_empty()) {
             return Ok(NostrPublishOutcome {
-                failed: endpoints
-                    .iter()
-                    .cloned()
-                    .map(|endpoint| {
-                        let category = refusal_of(&endpoint).unwrap();
-                        cgka_traits::TransportEndpointFailure {
-                            pre_send: false,
-                            size_class: (category
-                                == cgka_traits::TransportEndpointRejectionCategory::TooLarge)
-                                .then_some(class),
-                            required_pow_difficulty: None,
-                            reason: format!("relay rejected event ({})", category.as_str()),
-                            endpoint,
-                            kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
-                            rejection_category: Some(category),
-                        }
-                    })
-                    .collect(),
+                failed,
                 ..Default::default()
             });
         }

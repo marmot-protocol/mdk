@@ -3637,6 +3637,7 @@ impl MarmotApp {
             .unwrap_or_default();
         let default_profile_duration = batch.request_durations[3];
         self.complete_published_batch(
+            label,
             QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone()),
             &requests,
             outcomes,
@@ -4265,6 +4266,7 @@ impl MarmotApp {
             ));
         }
         self.complete_published_batch(
+            label,
             QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone()),
             &requests,
             outcomes,
@@ -4311,6 +4313,7 @@ impl MarmotApp {
     /// order. An acknowledged record is completed even when another one fails.
     fn complete_published_batch(
         &self,
+        label: &str,
         mut completion: QuorumCancelledDelivery,
         requests: &[NostrEventPublishRequest],
         outcomes: Vec<
@@ -4321,6 +4324,8 @@ impl MarmotApp {
         >,
         no_ack: impl Fn(usize) -> String,
     ) -> Vec<Result<(), AppError>> {
+        let events = requests.iter().map(|request| &request.event);
+        self.record_replaceable_answers(label, events.zip(&outcomes));
         let results = outcomes
             .into_iter()
             .zip(requests)
@@ -4555,20 +4560,85 @@ impl MarmotApp {
         Ok(signed)
     }
 
+    /// The date the next version of a record must follow: that of the newest
+    /// one this device dated, its floor. A floor beyond the directory's future
+    /// limit does not count once relays refused that version: the clock was
+    /// ahead, and they would refuse the next one as well. The newest version
+    /// that a relay accepted counts then. Without a refusal the floor counts:
+    /// a relay may hold that version, and this device's clock may have fallen
+    /// behind since.
     fn read_replaceable_identity_floor_locked(
         &self,
         latest: &std::collections::HashMap<(String, u64), u64>,
         account_ref: &str,
         key: &(String, u64),
     ) -> Result<u64, AppError> {
-        match latest.get(key) {
-            Some(floor) => Ok(*floor),
-            None => Ok(self
-                .account_home()
+        let home = self.account_home();
+        let floor = match latest.get(key) {
+            Some(floor) => *floor,
+            None => home
                 .replaceable_record_floors(account_ref)?
                 .get(&key.1)
                 .copied()
-                .unwrap_or(0)),
+                .unwrap_or(0),
+        };
+        if !self.beyond_future_limit(floor) {
+            return Ok(floor);
+        }
+        let answers = home.replaceable_record_answers(account_ref)?;
+        Ok(match answers.get(&key.1) {
+            Some(answers) if answers.refused == floor => answers.accepted,
+            _ => floor,
+        })
+    }
+
+    /// Remember what relays answered to replaceable records that this device
+    /// signed for the account, for the date of the next version. A save stands
+    /// or fails whether or not this can be stored.
+    pub(crate) fn record_replaceable_answers<'a>(
+        &self,
+        label: &str,
+        published: impl Iterator<
+            Item = (
+                &'a NostrTransportEvent,
+                &'a Result<
+                    transport_nostr_adapter::NostrPublishOutcome,
+                    cgka_traits::TransportAdapterError,
+                >,
+            ),
+        >,
+    ) {
+        let versions = published
+            .filter_map(|(event, outcome)| {
+                let (accepted, failures) = match outcome {
+                    Ok(outcome) => (!outcome.accepted.is_empty(), outcome.failed.as_slice()),
+                    Err(error) => (false, error.publish_endpoint_failures()),
+                };
+                // A relay that answers `duplicate` holds this version already.
+                let held = failures.iter().any(|failure| {
+                    failure.rejection_category
+                        == Some(cgka_traits::TransportEndpointRejectionCategory::Duplicate)
+                });
+                let refused = failures.iter().any(|failure| {
+                    failure.kind == cgka_traits::TransportEndpointFailureKind::TerminalRejected
+                });
+                let accepted = accepted || held;
+                (accepted || refused).then_some((event.kind, event.created_at, accepted))
+            })
+            .collect::<Vec<_>>();
+        if versions.is_empty() {
+            return;
+        }
+        if let Err(error) = self
+            .account_home()
+            .record_replaceable_answers(label, &versions)
+        {
+            tracing::warn!(
+                target: "marmot_app",
+                method = "record_replaceable_answers",
+                error_kind = AppError::from(error).privacy_safe_kind(),
+                "could not store what relays answered to own records"
+            );
         }
     }
 
@@ -4599,10 +4669,16 @@ impl MarmotApp {
     /// `created_at` of a version the directory holds, or 0 if it is dated
     /// beyond the directory's future limit.
     fn bounded_seen_version(&self, created_at: u64) -> u64 {
-        let limit = self
-            .wall_now_seconds()
-            .saturating_add(self.inner.config.directory_max_future_skew.as_secs());
-        if created_at > limit { 0 } else { created_at }
+        if self.beyond_future_limit(created_at) {
+            0
+        } else {
+            created_at
+        }
+    }
+
+    pub(crate) fn beyond_future_limit(&self, created_at: u64) -> bool {
+        let skew = self.inner.config.directory_max_future_skew.as_secs();
+        created_at > self.wall_now_seconds().saturating_add(skew)
     }
 
     /// Reserve a `created_at` for `event`, which edits the version dated
@@ -4669,17 +4745,19 @@ impl MarmotApp {
     /// the background.
     pub(crate) async fn publish_replaceable_event(
         &self,
-        account_id_hex: &str,
+        account: &AccountSummary,
         signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
         endpoints: &[TransportEndpoint],
         event: &NostrTransportEvent,
     ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
     {
-        let account_id = MemberId::new(hex::decode(account_id_hex).map_err(|_| {
+        let account_id = MemberId::new(hex::decode(&account.account_id_hex).map_err(|_| {
             cgka_traits::TransportAdapterError::Other("invalid account identity".to_owned())
         })?);
-        let relay_client = self.relay_client_for_account_id(account_id_hex, signer);
-        let outcome = relay_client.publish_event(endpoints, event, 1).await?;
+        let relay_client = self.relay_client_for_account_id(&account.account_id_hex, signer);
+        let outcome = relay_client.publish_event(endpoints, event, 1).await;
+        self.record_replaceable_answers(&account.label, std::iter::once((event, &outcome)));
+        let outcome = outcome?;
         // A caller reports a record no relay accepted as unsaved.
         if !outcome.accepted.is_empty() {
             let mut completion = QuorumCancelledDelivery::new(relay_client, account_id);

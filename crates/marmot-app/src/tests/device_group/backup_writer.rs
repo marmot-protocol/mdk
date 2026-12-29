@@ -1110,6 +1110,16 @@ async fn far_future_floor_blocks_rotated_recovery_key_without_upload_sign_or_adv
         floor_after_sign, floor_before,
         "bounded signer refusal must not advance replaceable_record_floors"
     );
+
+    // Once relays refused the pointer that set the floor, backups go on.
+    devices
+        .phone_app
+        .account_home()
+        .record_replaceable_answers("alice", &[(KIND_BACKUP_POINTER, floor_before, false)])
+        .unwrap();
+    due_now(&phone);
+    assert_eq!(phone.drive_backup_pass().await, None);
+    assert!(pointer_event(&relay, &rotated.public).is_some());
 }
 
 /// An unauthenticated BackupIndex (encrypted under another recovery key or

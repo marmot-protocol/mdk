@@ -177,6 +177,17 @@ pub struct AccountHome {
     accounts_disk_scans: Arc<AtomicUsize>,
 }
 
+/// What relays answered to the versions of one replaceable record that this
+/// device signed, as their timestamps. 0 stands for none.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplaceableRecordAnswers {
+    /// The newest version that a relay accepted, or held already.
+    pub accepted: u64,
+    /// The version at the record's floor, if a relay refused it for good and
+    /// none accepted it.
+    pub refused: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountSummary {
     pub label: String,
@@ -1106,8 +1117,11 @@ impl AccountHome {
         .unwrap_or_default())
     }
 
-    /// Raise one kind's floor to `created_at`; a lower value leaves it unchanged.
-    /// The owner-only file is atomically replaced.
+    /// Raise one kind's floor to `created_at`. A lower value leaves it unchanged,
+    /// unless relays refused the version at the floor: then the new version
+    /// takes its place, though never behind one that a relay accepted. A
+    /// refusal is forgotten with the floor it was about. The owner-only files
+    /// are atomically replaced.
     pub fn advance_replaceable_record_floor(
         &self,
         account_ref: &str,
@@ -1117,12 +1131,81 @@ impl AccountHome {
         let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         let mut floors = self.replaceable_record_floors(&account.label)?;
+        let mut answers = self.replaceable_record_answers(&account.label)?;
         let floor = floors.entry(kind).or_insert(0);
-        if *floor >= created_at {
+        let known = answers.entry(kind).or_default();
+        let next = if known.refused == *floor && *floor > known.accepted {
+            created_at.max(known.accepted)
+        } else if *floor < created_at {
+            created_at
+        } else {
+            return Ok(());
+        };
+        // First the refusal: if only that is stored, the old floor still counts.
+        if known.refused != 0 {
+            known.refused = 0;
+            write_private_json(
+                self.replaceable_record_answers_path(&account.label),
+                &answers,
+            )?;
+        }
+        if *floor == next {
             return Ok(());
         }
-        *floor = created_at;
+        *floor = next;
         write_private_json(self.replaceable_record_floors_path(&account.label), &floors)
+    }
+
+    /// What relays are known to have answered, per replaceable record kind.
+    /// A kind is missing while no answer to it is known.
+    pub fn replaceable_record_answers(
+        &self,
+        account_ref: &str,
+    ) -> AccountHomeResult<BTreeMap<u64, ReplaceableRecordAnswers>> {
+        let account = self.account(account_ref)?;
+        Ok(optional(read_json(
+            self.replaceable_record_answers_path(&account.label),
+        ))?
+        .unwrap_or_default())
+    }
+
+    /// Record the answer to each version, as `(kind, created_at, accepted)`. A
+    /// refusal counts only for the version at the floor, and only while no relay
+    /// accepted that one. The owner-only file is atomically replaced.
+    pub fn record_replaceable_answers(
+        &self,
+        account_ref: &str,
+        versions: &[(u64, u64, bool)],
+    ) -> AccountHomeResult<()> {
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.lock_mutations();
+        let account = self.account(account_ref)?;
+        let floors = self.replaceable_record_floors(&account.label)?;
+        let known = self.replaceable_record_answers(&account.label)?;
+        let mut answers = known.clone();
+        for (kind, created_at, accepted) in versions {
+            let mut answer = answers.get(kind).copied().unwrap_or_default();
+            if *accepted {
+                answer.accepted = answer.accepted.max(*created_at);
+                if answer.refused <= answer.accepted {
+                    answer.refused = 0;
+                }
+            } else if floors.get(kind) == Some(created_at) && *created_at > answer.accepted {
+                answer.refused = *created_at;
+            } else {
+                continue;
+            }
+            answers.insert(*kind, answer);
+        }
+        if answers == known {
+            return Ok(());
+        }
+        write_private_json(
+            self.replaceable_record_answers_path(&account.label),
+            &answers,
+        )
     }
 
     /// App-owned relay-list replication still owed: published records some
@@ -2874,6 +2957,10 @@ impl AccountHome {
 
     fn replaceable_record_floors_path(&self, label: &str) -> PathBuf {
         self.account_dir(label).join("replaceable-floors.json")
+    }
+
+    fn replaceable_record_answers_path(&self, label: &str) -> PathBuf {
+        self.account_dir(label).join("replaceable-answers.json")
     }
 
     fn relay_list_replication_path(&self, label: &str) -> PathBuf {

@@ -506,7 +506,7 @@ impl MarmotApp {
             self.block_list_endpoints(&account.account_id_hex),
         );
         let result = self
-            .publish_replaceable_event(&account.account_id_hex, signer, &endpoints, &event)
+            .publish_replaceable_event(&account, signer, &endpoints, &event)
             .await;
         match result {
             Ok(outcome) if !outcome.accepted.is_empty() => {
