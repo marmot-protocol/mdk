@@ -452,6 +452,57 @@ mod tests {
         ));
         runtime.shutdown().await;
     }
+    /// A failed read neither ends the stream nor loses the change it was for.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_list_stream_outlives_a_failed_read() {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relays(dir.path(), vec![]);
+        app.account_home().create_account("alice").unwrap();
+        let keys = app.account_home().load_signing_keys("alice").unwrap();
+        let target = nostr::prelude::Keys::generate().public_key().to_hex();
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_blocked_users("alice").unwrap();
+        let event = EventBuilder::new(Kind::MuteList, "")
+            .tags([Tag::parse(["p", target.as_str()]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        app.ingest_block_list_event(NostrTransportEvent::from_nostr_event(&event).unwrap())
+            .await
+            .unwrap();
+
+        // A table of the same name hides the stored list.
+        let storage = app.account_storage("alice").unwrap();
+        storage
+            .execute_batch_for_test("CREATE TEMP TABLE user_block_list (hidden)")
+            .unwrap();
+        // The first caller gives up. The second is still waiting when the list
+        // can be read again.
+        assert!(
+            tokio::time::timeout(WAIT, subscription.recv())
+                .await
+                .is_err(),
+            "the stream stays open"
+        );
+        {
+            let mut next = std::pin::pin!(subscription.recv());
+            assert!(tokio::time::timeout(WAIT, &mut next).await.is_err());
+            storage
+                .execute_batch_for_test("DROP TABLE temp.user_block_list")
+                .unwrap();
+            let update = tokio::time::timeout(WAIT, next).await.unwrap().unwrap();
+            assert_eq!(update.users[0].public_key, target);
+        }
+
+        runtime.accounts().remove_account("alice").await.unwrap();
+        app.account_home().create_account("alice").unwrap();
+        app.inner.block_list_updates.send_modify(|_| {});
+        let ended = tokio::time::timeout(WAIT, subscription.recv()).await;
+        assert!(
+            ended.unwrap().is_none(),
+            "a removed account ends it, whoever has its label now"
+        );
+    }
     #[tokio::test(start_paused = true)]
     async fn user_blocks_private_legacy_interop_and_unreadable_event_preserves_state() {
         let dir = tempfile::tempdir().unwrap();
