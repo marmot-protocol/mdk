@@ -39,8 +39,8 @@ windows-native-keyring-store = "1"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
 zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
-# Enforce the >=6.9 floor for RUSTSEC-2026-0724: the store accepts any zbus 6.
-zbus = { version = "6.9", default-features = false }
+# Enforce the >=6.10 floor for RUSTSEC-2026-0740: the store accepts any zbus 6.
+zbus = { version = "6.10", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # android-native-keyring-store 1.0.0 discards SharedPreferences commit()
