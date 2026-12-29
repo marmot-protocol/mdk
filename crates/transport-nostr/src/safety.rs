@@ -11,8 +11,11 @@ use nostr_sdk::prelude::RelayUrl;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-/// Most relays one read, subscription or publish addresses.
+/// Most relays an ordinary read, subscription or publish addresses.
 pub const MAX_RELAY_ENDPOINTS_PER_ROUTE: usize = 16;
+/// Most relays in one listed-relay directory read (two ordinary routes sharing
+/// one settling deadline).
+pub const MAX_LISTED_DIRECTORY_READ_ENDPOINTS: usize = 2 * MAX_RELAY_ENDPOINTS_PER_ROUTE;
 const RETIRED_RELAY_HOSTS: &[&str] = &["relay.nostr.band"];
 
 /// The policy decision for one caller-supplied Nostr relay endpoint.
@@ -452,10 +455,23 @@ impl RelaySafetyPolicy {
             .map(|relay_url| TransportEndpoint(relay_url.to_string()))
     }
 
+    pub(crate) fn listed_route_limit(&self) -> usize {
+        self.max_endpoints_per_route.saturating_mul(2)
+    }
+
     pub fn sanitize_endpoints(
         &self,
         endpoints: Vec<TransportEndpoint>,
         context: &str,
+    ) -> Result<Vec<TransportEndpoint>, String> {
+        self.sanitize_endpoints_with_limit(endpoints, context, self.max_endpoints_per_route)
+    }
+
+    pub(crate) fn sanitize_endpoints_with_limit(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        context: &str,
+        max_endpoints: usize,
     ) -> Result<Vec<TransportEndpoint>, String> {
         let mut sanitized = Vec::with_capacity(endpoints.len());
         for endpoint in endpoints {
@@ -472,11 +488,11 @@ impl RelaySafetyPolicy {
                 sanitized.push(endpoint);
             }
         }
-        if sanitized.len() > self.max_endpoints_per_route {
+        if sanitized.len() > max_endpoints {
             return Err(format!(
                 "{context}: relay endpoint count {} exceeds limit {}",
                 sanitized.len(),
-                self.max_endpoints_per_route
+                max_endpoints
             ));
         }
         Ok(sanitized)

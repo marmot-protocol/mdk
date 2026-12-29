@@ -206,11 +206,23 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.safe_discovered_relays(&first_hop.nip65.relays, "account inbox outbox discovery");
         let mut complete = first.complete;
         if !outbox_relays.is_empty() {
+            // A caller can cancel during the outbox read (for example the
+            // 15 s push relay lookup timeout). Persist a newly observed
+            // usable inbox before awaiting outboxes so retries keep the route.
+            if first_hop.inbox != cached.inbox
+                && first_hop.inbox.created_at > 0
+                && !self
+                    .safe_discovered_relays(&first_hop.inbox.relays, "account inbox discovery")
+                    .is_empty()
+            {
+                self.persist_relay_lists(&account_id_hex, first_hop).await?;
+            }
             match self
                 .fetch_listed_relays(
                     ListedRelayRead::Complete,
                     outbox_relays,
                     relay_list_queries(account_id_hex.clone()),
+                    None,
                 )
                 .await
             {
@@ -524,6 +536,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 ListedRelayRead::Complete,
                 source_relays.clone(),
                 key_package_queries(vec![account_id_hex.to_owned()]),
+                None,
             )
             .await
             .map_err(|error| {

@@ -35,7 +35,10 @@ use crate::published_records::{
     select_fenced_key_packages,
 };
 use crate::{AccountRelayListStatus, FetchedKeyPackage};
-use transport_nostr::{DirectoryEventQuery, DirectoryFetchOutcome, MAX_RELAY_ENDPOINTS_PER_ROUTE};
+use transport_nostr::{
+    DirectoryEventQuery, DirectoryFetchOutcome, DirectoryReadWait,
+    MAX_LISTED_DIRECTORY_READ_ENDPOINTS,
+};
 
 /// Maximum authors placed in one Nostr directory filter.
 pub(crate) const MEMBER_RESOLUTION_AUTHORS_PER_QUERY: usize = 32;
@@ -66,9 +69,9 @@ const PARTIAL_OUTBOX_HOP_CUT_OFF: Duration =
 const PARTIAL_FIRST_HOP_CUT_OFF: Duration =
     PARTIAL_OUTBOX_HOP_CUT_OFF.saturating_sub(MEMBER_RESOLUTION_READ_WORST.saturating_mul(2));
 const RELAY_LIST_EVENTS_PER_AUTHOR: usize = 4;
-/// Most relays one read asks of an account's published list: two full routes
-/// (mdk#3907).
-const LISTED_RELAY_LIMIT: usize = 2 * MAX_RELAY_ENDPOINTS_PER_ROUTE;
+/// Most relays one read asks of an account's published list: two ordinary
+/// routes sharing one settling deadline (mdk#3907).
+const LISTED_RELAY_LIMIT: usize = MAX_LISTED_DIRECTORY_READ_ENDPOINTS;
 const MEMBER_PREWARM_CACHE_LIMIT: usize = 256;
 pub const MEMBER_PREWARM_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -581,6 +584,7 @@ mod tests {
                 ListedRelayRead::Settling,
             )],
             None,
+            &HashSet::new(),
             {
                 let calls = calls_case1.clone();
                 let healthy = healthy.clone();
@@ -636,6 +640,7 @@ mod tests {
                 ListedRelayRead::Settling,
             )],
             None,
+            &HashSet::new(),
             {
                 let calls = calls_case2.clone();
                 let healthy = healthy.clone();
@@ -737,6 +742,7 @@ mod tests {
                 ListedRelayRead::Complete,
             )],
             None,
+            &HashSet::new(),
             {
                 let calls = calls.clone();
                 let healthy = healthy.clone();
@@ -794,6 +800,67 @@ mod tests {
                 .iter()
                 .any(|r| r == "wss://bob-inbox.example")
         );
+    }
+
+    #[tokio::test]
+    async fn relay_list_batch_retries_stay_within_the_original_read_prefix() {
+        use std::sync::Mutex;
+
+        let endpoints = (0..40)
+            .map(|index| TransportEndpoint(format!("wss://outbox-{index}.example")))
+            .collect::<Vec<_>>();
+        for (stalled, closed) in [(None, None), (Some(0), None), (Some(0), Some(1))] {
+            let calls = Mutex::new(Vec::new());
+            let mut targets = vec![empty_target("alice".into()), empty_target("bob".into())];
+            let progress = resolve_relay_list_hop_with(
+                || crate::published_records::DirectoryFreshness::at(u64::MAX, Duration::ZERO),
+                &mut targets,
+                vec![(endpoints.clone(), vec![0, 1], ListedRelayRead::Settling)],
+                None,
+                &HashSet::new(),
+                |_, asked, queries| {
+                    let batch = queries[0].authors.len() == 2;
+                    let outcome = if batch {
+                        DirectoryFetchOutcome {
+                            complete_endpoints: asked[..32]
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| {
+                                    Some(*index) != stalled && Some(*index) != closed
+                                })
+                                .map(|(_, endpoint)| endpoint.clone())
+                                .collect(),
+                            stalled_endpoints: stalled
+                                .map(|index| asked[index].clone())
+                                .into_iter()
+                                .collect(),
+                            ..Default::default()
+                        }
+                    } else {
+                        DirectoryFetchOutcome {
+                            complete: true,
+                            complete_endpoints: asked.clone(),
+                            ..Default::default()
+                        }
+                    };
+                    calls.lock().unwrap().push(asked);
+                    future::ready(Ok(outcome))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(progress.cleared.len(), 2);
+            assert!(progress.completed.is_empty());
+            let calls = calls.into_inner().unwrap();
+            if closed.is_some() {
+                assert_eq!(calls.len(), 3);
+                for retry in &calls[1..] {
+                    assert_eq!(retry, &endpoints[1..32]);
+                }
+            } else {
+                assert_eq!(calls.len(), 1);
+            }
+        }
     }
 }
 
@@ -1076,6 +1143,16 @@ pub(crate) enum ListedRelayRead {
     /// Wait for every relay. Discovery indexers do not copy each other, so
     /// one indexer's NIP-65 list says nothing about another's inbox list.
     Complete,
+}
+
+impl From<ListedRelayRead> for DirectoryReadWait {
+    fn from(read: ListedRelayRead) -> Self {
+        match read {
+            ListedRelayRead::Settling => Self::AfterRecords,
+            ListedRelayRead::Brief => Self::Brief,
+            ListedRelayRead::Complete => Self::Complete,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1859,59 +1936,26 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         result
     }
 
-    /// Read `endpoints`, which a published list may name more of than one
-    /// route admits. Full routes are read at the same time, up to
-    /// [`LISTED_RELAY_LIMIT`]. The read is complete only when every relay in
-    /// `endpoints` was asked and completed.
+    /// Read `endpoints` in one bounded directory request of up to
+    /// [`LISTED_RELAY_LIMIT`] relays so every asked relay shares one settling
+    /// deadline and optional `cut_off`. The read is complete only when every
+    /// relay in `endpoints` was asked and completed.
     pub(crate) async fn fetch_listed_relays(
         &self,
         read: ListedRelayRead,
         endpoints: Vec<TransportEndpoint>,
         queries: Vec<DirectoryEventQuery>,
+        cut_off: Option<tokio::time::Instant>,
     ) -> Result<DirectoryFetchOutcome, String> {
-        if endpoints.len() <= MAX_RELAY_ENDPOINTS_PER_ROUTE {
-            return self.fetch_listed_route(read, endpoints, queries).await;
-        }
         let asked = listed_relays_to_read(&endpoints);
-        let routes = asked
-            .chunks(MAX_RELAY_ENDPOINTS_PER_ROUTE)
-            .map(|route| self.fetch_listed_route(read, route.to_vec(), queries.clone()));
-        let mut merged = DirectoryFetchOutcome {
-            complete: asked.len() == endpoints.len(),
-            ..Default::default()
-        };
-        for outcome in future::try_join_all(routes).await? {
-            merged.complete &= outcome.complete;
-            merged.records.extend(outcome.records);
-            merged.complete_endpoints.extend(outcome.complete_endpoints);
-            merged.stalled_endpoints.extend(outcome.stalled_endpoints);
+        let mut outcome = self
+            .relay_plane
+            .fetch_listed_directory_events(asked.to_vec(), queries, read.into(), cut_off)
+            .await?;
+        if asked.len() < endpoints.len() {
+            outcome.complete = false;
         }
-        Ok(merged)
-    }
-
-    async fn fetch_listed_route(
-        &self,
-        read: ListedRelayRead,
-        endpoints: Vec<TransportEndpoint>,
-        queries: Vec<DirectoryEventQuery>,
-    ) -> Result<DirectoryFetchOutcome, String> {
-        match read {
-            ListedRelayRead::Settling => {
-                self.relay_plane
-                    .fetch_directory_events_settling(endpoints, queries)
-                    .await
-            }
-            ListedRelayRead::Brief => {
-                self.relay_plane
-                    .fetch_directory_events_briefly(endpoints, queries)
-                    .await
-            }
-            ListedRelayRead::Complete => {
-                self.relay_plane
-                    .fetch_directory_events_with_completion(endpoints, queries)
-                    .await
-            }
-        }
+        Ok(outcome)
     }
 
     /// Run one metadata hop with identical batching, partial-record retention,
@@ -1924,6 +1968,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         targets: &mut [MemberTarget],
         groups: Vec<(Vec<TransportEndpoint>, Vec<usize>, ListedRelayRead)>,
         cut_off: Option<tokio::time::Instant>,
+        write_only: &HashSet<usize>,
     ) -> Result<HopProgress, DirectoryError> {
         let directory = self.clone();
         resolve_relay_list_hop_with(
@@ -1931,11 +1976,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             targets,
             groups,
             cut_off,
+            write_only,
             move |read, endpoints, queries| {
                 let directory = directory.clone();
                 async move {
                     directory
-                        .fetch_listed_relays(read, endpoints, queries)
+                        .fetch_listed_relays(read, endpoints, queries, cut_off)
                         .await
                 }
             },
@@ -1986,11 +2032,20 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 (lists.nip65.clone(), lists.inbox.clone())
             })
             .collect::<Vec<_>>();
+        // Members who already have a usable inbox only need NIP-65 write
+        // relays from the indexers: a partial or stalled indexer read must
+        // never replace a known-safe inbox list (mdk#4921).
+        let write_only = members
+            .iter()
+            .copied()
+            .filter(|&index| self.has_safe_inbox(&targets[index], "member invite inbox discovery"))
+            .collect::<HashSet<_>>();
         let read = self
             .resolve_relay_list_hop(
                 targets,
                 vec![(indexers, members.clone(), ListedRelayRead::Complete)],
                 cut_off,
+                &write_only,
             )
             .await;
         if read.is_err() {
@@ -2029,6 +2084,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     ListedRelayRead::Settling,
                 )],
                 cut_offs.map(|cut_offs| cut_offs.first_hop),
+                &HashSet::new(),
             )
             .await?;
         let completed_discovery = first_hop.completed;
@@ -2131,6 +2187,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 targets,
                 outbox_groups,
                 cut_offs.map(|cut_offs| cut_offs.outbox_hop),
+                &HashSet::new(),
             )
             .await?;
         unfinished.extend(
@@ -2297,7 +2354,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 started_before(batch_cut_off, async move {
                     let asked = endpoints.clone();
                     let result = directory
-                        .fetch_listed_relays(ListedRelayRead::Settling, endpoints.clone(), queries)
+                        .fetch_listed_relays(
+                            ListedRelayRead::Settling,
+                            endpoints.clone(),
+                            queries,
+                            batch_cut_off,
+                        )
                         .await
                         .map(|outcome| {
                             let coverage = MemberKeyPackageReadCoverage::of_read(
@@ -2434,6 +2496,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                     ListedRelayRead::Settling,
                                     endpoints.clone(),
                                     queries,
+                                    None,
                                 )
                                 .await
                                 .map_err(DirectoryError::RelayDirectory)?;
@@ -2805,11 +2868,30 @@ fn relay_identities(relays: &[String]) -> BTreeSet<RelayUrl> {
         .collect()
 }
 
+fn relay_list_hop_queries(
+    members: &[(usize, String)],
+    write_only: &HashSet<usize>,
+) -> Vec<DirectoryEventQuery> {
+    [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
+        .into_iter()
+        .filter_map(|kind| {
+            let authors = members
+                .iter()
+                .filter(|(index, _)| kind == KIND_NIP65_RELAY_LIST || !write_only.contains(index))
+                .map(|(_, account_id)| account_id.clone())
+                .collect::<Vec<_>>();
+            let limit = authors.len() * RELAY_LIST_EVENTS_PER_AUTHOR;
+            (limit > 0).then(|| DirectoryEventQuery::new(kind, authors, limit))
+        })
+        .collect()
+}
+
 async fn resolve_relay_list_hop_with<F, Fut>(
     freshness: impl Fn() -> crate::published_records::DirectoryFreshness,
     targets: &mut [MemberTarget],
     groups: Vec<(Vec<TransportEndpoint>, Vec<usize>, ListedRelayRead)>,
     cut_off: Option<tokio::time::Instant>,
+    write_only: &HashSet<usize>,
     fetch: F,
 ) -> Result<HopProgress, DirectoryError>
 where
@@ -2834,23 +2916,15 @@ where
     // One item per reply: a batch that answered, or one member's
     // single-author retry. A read that would start after the cut-off does
     // not start, and its members are left uncleared.
+    let work_write_only = std::sync::Arc::new(write_only.clone());
     let work = specs.into_iter().map(move |(endpoints, members, read)| {
         let fetch = fetch.clone();
+        let write_only = std::sync::Arc::clone(&work_write_only);
         Box::pin(
             stream::once(started_before(cut_off, {
                 let fetch = fetch.clone();
+                let queries = relay_list_hop_queries(&members, &write_only);
                 async move {
-                    let authors = members.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
-                    let queries = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
-                        .into_iter()
-                        .map(|kind| {
-                            DirectoryEventQuery::new(
-                                kind,
-                                authors.clone(),
-                                authors.len() * RELAY_LIST_EVENTS_PER_AUTHOR,
-                            )
-                        })
-                        .collect();
                     // An incomplete batch is read again member by member;
                     // a truncated batch never establishes a member's coverage.
                     let outcome = fetch(read, endpoints.clone(), queries)
@@ -2861,6 +2935,7 @@ where
             }))
             .filter_map(future::ready)
             .flat_map(move |(endpoints, members, outcome)| {
+                let write_only = std::sync::Arc::clone(&write_only);
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
                     Err(error) => return stream::iter(vec![Err(error)]).left_stream(),
@@ -2882,18 +2957,20 @@ where
                     .iter()
                     .map(|endpoint| transport_nostr::canonical_relay(endpoint.as_str()))
                     .collect();
-                let fallback_endpoints: Vec<TransportEndpoint> = endpoints
+                let asked = listed_relays_to_read(&endpoints);
+                let unread_tail = asked.len() < endpoints.len();
+                let fallback_endpoints: Vec<TransportEndpoint> = asked
                     .iter()
                     .filter(|endpoint| {
                         !stalled.contains(&transport_nostr::canonical_relay(endpoint.as_str()))
                     })
                     .cloned()
                     .collect();
-                let skipped_stalled = fallback_endpoints.len() < endpoints.len();
+                let skipped_stalled = fallback_endpoints.len() < asked.len();
                 let has_non_stalled_incomplete = fallback_endpoints.iter().any(|endpoint| {
                     !complete.contains(&transport_nostr::canonical_relay(endpoint.as_str()))
                 });
-                if skipped_stalled && !has_non_stalled_incomplete {
+                if (skipped_stalled || unread_tail) && !has_non_stalled_incomplete {
                     let reply = members
                         .into_iter()
                         .map(|(index, _)| (index, endpoints.clone(), outcome.clone(), Vec::new()))
@@ -2916,21 +2993,12 @@ where
                         .filter(|record| record.event.pubkey == account_id)
                         .cloned()
                         .collect::<Vec<_>>();
+                    let queries = relay_list_hop_queries(&[(index, account_id)], &write_only);
                     started_before(cut_off, async move {
-                        let queries = [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
-                            .into_iter()
-                            .map(|kind| {
-                                DirectoryEventQuery::new(
-                                    kind,
-                                    vec![account_id.clone()],
-                                    RELAY_LIST_EVENTS_PER_AUTHOR,
-                                )
-                            })
-                            .collect();
                         let mut retry = fetch(read, fallback_endpoints, queries)
                             .await
                             .map_err(DirectoryError::RelayDirectory)?;
-                        if skipped_stalled {
+                        if skipped_stalled || unread_tail {
                             retry.complete = false;
                         }
                         Ok::<_, DirectoryError>(vec![(index, endpoints, retry, hints)])
@@ -2953,11 +3021,17 @@ where
     let mut progress = HopProgress::default();
     for (index, endpoints, outcome, hints) in received {
         let target = &mut targets[index];
+        let keep_record = |record: &transport_nostr::DirectoryRelayEventRecord| {
+            record.event.pubkey == target.account_id_hex
+                && !(write_only.contains(&index)
+                    && record.event.kind == KIND_MARMOT_INBOX_RELAY_LIST)
+        };
         let records = outcome
             .records
             .into_iter()
-            .filter(|record| record.event.pubkey == target.account_id_hex)
+            .filter(keep_record)
             .collect::<Vec<_>>();
+        let hints = hints.into_iter().filter(keep_record);
         if outcome.complete {
             target
                 .completed_relay_records

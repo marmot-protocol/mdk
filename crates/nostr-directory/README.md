@@ -39,20 +39,23 @@ accounts with ordered per-account `member_outcomes`, including typed failures fo
 set is a report, not permission to create a group without its requested members. `Atomic` returns the first recipient
 failure instead. Invalid references, storage failures and fetch-resource errors remain global errors under both
 policies. Incomplete relay reads can fall back per account; an error from the completion fetch aborts the lookup.
-A member can list more relays than one request may carry. Each read asks up to 32 of them, in parallel requests of at
-most 16. Relays past 32 stay unread, so that member's lookup is incomplete and never reports a missing KeyPackage.
+A member can list more relays than an ordinary 16-relay route admits. Each listed-relay read asks up to 32 of them in
+one request sharing a single settling deadline and stage cut-off. Relays past 32 stay unread, so that member's lookup is
+incomplete and never reports a missing KeyPackage.
 Incomplete member routes remain account-local and do not renew prewarm readiness.
 Composition prewarm retains its atomic readiness contract.
 The outbox hop skips every relay discovery already asked, whether it answered or stalled.
-Members still missing a safe inbox list or a safe NIP-65 write relay are then looked up on the discovery indexers, which
-only add routes.
+Members still missing a safe inbox list or a safe NIP-65 write relay are then looked up on the discovery indexers. For
+members that already have a usable inbox, the indexers are asked only for the NIP-65 list so a stalled or incomplete
+indexer read cannot replace that inbox.
 A partial discovery remains incomplete, and commits read fresh KeyPackages after route selection.
 Within one member lookup, later reads can reuse a relay connection that completed an earlier read.
 Each read still sends fresh queries and checks its own coverage.
-Member relay-list batches and KeyPackage reads stop waiting one second after a relay answers with records. Incomplete
-relay-list batches still retry member by member. When discovery already served every member's inbox list for an
-outbox read, that read gets one second to check for newer lists. Reads cut short prove no absence, and recovery reads
-still wait for every relay.
+Settling reads for member relay lists and KeyPackages stop waiting one second after the first relay finishes with
+records, sharing that grace across up to 32 listed relays. Incomplete relay-list batches still retry member by member
+within the original asked prefix. When discovery already served every member's inbox list for an outbox read, that read
+gets one second to check for newer lists. Reads cut short prove no absence, and indexer and recovery reads still wait
+for each relay's reply or timeout.
 
 `refresh_follow_availability` checks at most 100 direct follows, four at a time, with a 10-second target deadline and
 a five-minute overall deadline. Each target uses at most two relay fetch calls: relay-list discovery when no safe

@@ -10240,14 +10240,27 @@ async fn account_outboxes_past_one_route_are_read_in_full_routes() {
         ),
     ];
 
-    let status = app
-        .directory()
-        .resolve_account_relay_list_status_for_account_id(
-            &account_id,
-            vec![TransportEndpoint("wss://directory.example".into())],
-        )
-        .await
-        .expect("an outbox list longer than one route must resolve");
+    let (outbox_entered, release_outbox) = fetcher.hold_fetches_matching(|request| {
+        request
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.0 == "wss://outbox-0.example")
+    });
+    let directory = app.directory();
+    let resolve = directory.resolve_account_relay_list_status_for_account_id(
+        &account_id,
+        vec![TransportEndpoint("wss://directory.example".into())],
+    );
+    let (status, ()) = tokio::join!(resolve, async {
+        outbox_entered.notified().await;
+        let cached = directory
+            .directory_entry_for_account_id(&account_id)
+            .unwrap()
+            .expect("the first-hop inbox must be persisted before the outbox read finishes");
+        assert_eq!(cached.relay_lists.inbox.relays, [inbox]);
+        release_outbox.notify_one();
+    });
+    let status = status.expect("an outbox list longer than one route must resolve");
 
     assert_eq!(status.nip65.relays, outboxes);
     assert_eq!(status.inbox.relays, vec![inbox]);
@@ -10265,7 +10278,7 @@ async fn account_outboxes_past_one_route_are_read_in_full_routes() {
         .map(|request| request.endpoints.len())
         .collect::<Vec<_>>();
     routes.sort();
-    assert_eq!(routes, vec![1, 1, 16]);
+    assert_eq!(routes, vec![1, 17]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10436,7 +10449,14 @@ async fn account_outboxes_past_the_read_limit_without_inbox_remain_unknown() {
         .unwrap();
     assert_eq!(cached.relay_lists.nip65.relays.len(), 33);
     assert!(cached.relay_lists.inbox.relays.is_empty());
-    assert_eq!(fetcher.requests.lock().unwrap().len(), 3);
+    let routes = fetcher
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.endpoints.len())
+        .collect::<Vec<_>>();
+    assert_eq!(routes, vec![1, 32]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
