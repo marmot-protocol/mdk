@@ -1704,16 +1704,21 @@ impl<S: StorageProvider> Engine<S> {
     ///   `expected_grant.group_id`, returns [`SiblingRecoveryJoinOutcome::Installed`]
     ///   idempotently even though the local branch token moved on install.
     /// - If the local copy is `Unrecoverable`, OR if
-    ///   `expected_grant.corroborated_by_other_account && expected_grant.allow_auto_install`:
-    ///   atomically installs the replacement Welcome (consuming the private KP,
-    ///   retiring superseded commits/proposals, preserving stored application
-    ///   history, setting `join_epoch = 0` and `local_copy_install_epoch`) and
-    ///   returns [`SiblingRecoveryJoinOutcome::Installed`].
-    /// - Otherwise (usable copy AND either uncorroborated OR fork-local own
-    ///   messages exist/uncertain): validates the Welcome without consuming the
-    ///   active copy or private KP, persists a `PendingWelcome` with `rejoin`
-    ///   metadata (preserving the original `local_state_token` and `expires_at`),
-    ///   and returns [`SiblingRecoveryJoinOutcome::AwaitingConfirmation`] so the
+    ///   `expected_grant.corroborated_by_other_account && expected_grant.allow_auto_install`
+    ///   AND `group_authored_mutation == Some(false)` AND no owed outbound
+    ///   invite Welcome or retained non-reinvite `OwnCommitIntent` exists for
+    ///   the group: atomically installs the replacement Welcome (consuming the
+    ///   private KP, retiring superseded commits/proposals, preserving stored
+    ///   application history, setting `join_epoch = 0` and
+    ///   `local_copy_install_epoch`) and returns
+    ///   [`SiblingRecoveryJoinOutcome::Installed`].
+    /// - Otherwise (usable copy that is uncorroborated, has missing/uncertain
+    ///   fork-local own messages, has `group_authored_mutation != Some(false)`,
+    ///   or holds an owed outbound invite Welcome or retained non-reinvite
+    ///   `OwnCommitIntent`): validates the Welcome without consuming the active
+    ///   copy or private KP, persists a `PendingWelcome` with `rejoin` metadata
+    ///   (preserving the original `local_state_token` and `expires_at`), and
+    ///   returns [`SiblingRecoveryJoinOutcome::AwaitingConfirmation`] so the
     ///   user confirms via [`Engine::confirm_group_rejoin`].
     pub fn join_sibling_recovery_welcome(
         &mut self,
@@ -1792,8 +1797,9 @@ impl<S: StorageProvider> Engine<S> {
                 // `do_join_welcome` validates the Welcome and persists (or
                 // deduplicates) a `PendingWelcome` rejoin offer whenever
                 // confirmation is required (including when `allow_auto_install`
-                // was downgraded because a confirmed local mutation did not
-                // survive in the replacement state). Propagate any other
+                // was downgraded because `group_authored_mutation != Some(false)`
+                // or an owed outbound invite Welcome / retained non-reinvite
+                // `OwnCommitIntent` exists). Propagate any other
                 // `InvalidTransition` (such as an in-flight local publish).
                 if let Some(stored_id) = self
                     .storage

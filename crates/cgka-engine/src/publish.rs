@@ -273,10 +273,6 @@ impl<S: StorageProvider> Engine<S> {
                 )
             });
         let mut indexed_route = None;
-        let is_terminal_pending_kind = matches!(
-            kind,
-            crate::epoch_manager::PendingKind::Disband | crate::epoch_manager::PendingKind::ReInit
-        );
         self.storage
             .with_transaction(|storage| -> Result<(), EngineError> {
                 let mut own_commit_stamp = None;
@@ -296,10 +292,10 @@ impl<S: StorageProvider> Engine<S> {
                         leaf_snapshot_before = Some(crate::reinit::snapshot_leaf_keys(&mls_group));
                         removed_leaf_indices = crate::reinit::staged_removed_leaf_indices(staged);
                         let self_removed = staged.self_removed();
-                        if kind != crate::epoch_manager::PendingKind::CreateGroup
-                            && !is_terminal_pending_kind
-                            && !self_removed
-                        {
+                        // Record every confirmed non-`SelfUpdate` own commit
+                        // (including `ReInit`/`Disband`, which may lose
+                        // convergence and leave the original group usable).
+                        if kind != crate::epoch_manager::PendingKind::CreateGroup && !self_removed {
                             let class = crate::commit_class::classify_staged_commit(
                                 &mls_group,
                                 staged,
