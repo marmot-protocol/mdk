@@ -5,6 +5,9 @@
 
 use super::*;
 use crate::RuntimePerformanceOperation as RuntimeOp;
+use crate::tests::sign_ins::commit_roster;
+use cgka_traits::app_components::AccountEntryV1;
+use storage_sqlite::DeviceRenameRecord;
 
 /// How long each test watches an idle account.
 const IDLE_MINUTES: u64 = 10;
@@ -212,6 +215,64 @@ async fn a_linked_accounts_heartbeat_goes_out_when_it_is_due() {
         "the heartbeat due at {due} goes out then, not {} s later at a retry",
         sent - due
     );
+}
+
+/// A paused maintenance run commits nothing to the device group, whatever
+/// this device owes it: taking over the backups from a writer that is gone,
+/// unlinking a device that moved to another group, and making a lost rename
+/// again all wait for the runs after `resume_maintenance`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_run_commits_nothing_to_the_device_group() {
+    let (devices, group) = boxed(settled_linked_devices).await;
+    let Devices {
+        _dirs,
+        phone_app,
+        mut phone,
+        laptop,
+        ..
+    } = devices;
+    let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
+    let entries = roster(&phone, &group).devices;
+    let moved = DeviceEntryV1 {
+        status: DeviceStatusV1::Moved,
+        ..entries[&laptop_slot].clone()
+    };
+    commit_roster(
+        &mut phone,
+        &group,
+        vec![
+            DeviceRosterOperationV1::SetDevice(laptop_slot, moved),
+            DeviceRosterOperationV1::SetAccount(AccountEntryV1 {
+                backup_writer: Some(laptop_slot),
+                recovery_public_key: Some(vec![7; 32]),
+            }),
+        ],
+    )
+    .await;
+    alice_storage(&phone_app)
+        .put_device_rename(&DeviceRenameRecord {
+            slot_id_hex: hex::encode(phone_slot),
+            label: "Phone".into(),
+            settings: None,
+            written: vec![[7; 16]],
+            replaced: vec![entries[&phone_slot].rename_id],
+        })
+        .unwrap();
+    let epoch = |phone: &AppClient| phone.runtime.group_record(&group).unwrap().epoch;
+    let settled = epoch(&phone);
+
+    phone.pause_maintenance();
+    phone.run_due_maintenance().await.unwrap();
+    assert_eq!(epoch(&phone), settled);
+
+    phone.resume_maintenance();
+    for _ in 0..3 {
+        phone.run_due_maintenance().await.unwrap();
+    }
+    let after = roster(&phone, &group);
+    assert_eq!(after.account.backup_writer, Some(phone_slot));
+    assert!(!after.devices.contains_key(&laptop_slot));
+    assert_eq!(after.devices[&phone_slot].label, "Phone");
 }
 
 /// With device groups enabled, a paused worker reconnect with an unannounced
