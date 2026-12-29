@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use storage_sqlite::{
@@ -60,6 +60,88 @@ pub struct DirectoryCache {
     #[cfg(any(test, feature = "test-support"))]
     put_count: Arc<AtomicUsize>,
 }
+
+const PUBLIC_SEARCH_ALL_SQL: &str = "WITH candidates AS (
+         SELECT account_id_hex, npub, profile_json
+         FROM directory_users AS promoted
+         WHERE NOT EXISTS (
+             SELECT 1 FROM directory_search_graph_users AS graph
+             WHERE graph.account_id_hex = promoted.account_id_hex
+               AND graph.profile_json IS NOT NULL
+               AND (graph.metadata_expires_at IS NULL OR graph.metadata_expires_at > ?1)
+               AND COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
+                 > CASE WHEN promoted.profile_json IS NULL THEN -1
+                   ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
+         )
+         UNION ALL
+         SELECT account_id_hex, npub, profile_json
+         FROM directory_search_graph_users AS graph
+         WHERE profile_json IS NOT NULL
+           AND (metadata_expires_at IS NULL OR metadata_expires_at > ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM directory_users AS promoted
+               WHERE promoted.account_id_hex = graph.account_id_hex
+                 AND CASE WHEN promoted.profile_json IS NULL THEN -1
+                     ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
+                   >= COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
+           )
+     ), ranked AS (
+         SELECT account_id_hex, npub, profile_json,
+             CASE WHEN profile_json IS NULL THEN NULL
+                 ELSE COALESCE(profile_json -> '$.created_at', '0') END AS created_at,
+             min(
+                 marmot_search_rank(json_extract(profile_json, '$.name'), ?2) * 6,
+                 marmot_search_rank(json_extract(profile_json, '$.nip05'), ?2) * 6 + 1,
+                 marmot_search_rank(json_extract(profile_json, '$.display_name'), ?2) * 6 + 2,
+                 marmot_search_rank(json_extract(profile_json, '$.about'), ?2) * 6 + 3,
+                 marmot_search_rank(npub, ?2) * 6 + 4,
+                 marmot_search_rank(account_id_hex, ?2) * 6 + 5
+             ) AS search_rank
+         FROM candidates
+     )
+     SELECT account_id_hex, npub, profile_json, created_at, search_rank
+     FROM ranked WHERE search_rank < 18 ORDER BY account_id_hex LIMIT 10000";
+
+const PUBLIC_SEARCH_BY_IDS_SQL: &str = "WITH candidates AS (
+         SELECT account_id_hex, npub, profile_json
+         FROM directory_users AS promoted
+         WHERE NOT EXISTS (
+             SELECT 1 FROM directory_search_graph_users AS graph
+             WHERE graph.account_id_hex = promoted.account_id_hex
+               AND graph.profile_json IS NOT NULL
+               AND (graph.metadata_expires_at IS NULL OR graph.metadata_expires_at > ?1)
+               AND COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
+                 > CASE WHEN promoted.profile_json IS NULL THEN -1
+                   ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
+         ) AND account_id_hex IN (SELECT value FROM json_each(?3))
+         UNION ALL
+         SELECT account_id_hex, npub, profile_json
+         FROM directory_search_graph_users AS graph
+         WHERE profile_json IS NOT NULL
+           AND (metadata_expires_at IS NULL OR metadata_expires_at > ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM directory_users AS promoted
+               WHERE promoted.account_id_hex = graph.account_id_hex
+                 AND CASE WHEN promoted.profile_json IS NULL THEN -1
+                     ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
+                   >= COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
+           ) AND account_id_hex IN (SELECT value FROM json_each(?3))
+     ), ranked AS (
+         SELECT account_id_hex, npub, profile_json,
+             CASE WHEN profile_json IS NULL THEN NULL
+                 ELSE COALESCE(profile_json -> '$.created_at', '0') END AS created_at,
+             min(
+                 marmot_search_rank(json_extract(profile_json, '$.name'), ?2) * 6,
+                 marmot_search_rank(json_extract(profile_json, '$.nip05'), ?2) * 6 + 1,
+                 marmot_search_rank(json_extract(profile_json, '$.display_name'), ?2) * 6 + 2,
+                 marmot_search_rank(json_extract(profile_json, '$.about'), ?2) * 6 + 3,
+                 marmot_search_rank(npub, ?2) * 6 + 4,
+                 marmot_search_rank(account_id_hex, ?2) * 6 + 5
+             ) AS search_rank
+         FROM candidates
+     )
+     SELECT account_id_hex, npub, profile_json, created_at, search_rank
+     FROM ranked ORDER BY account_id_hex";
 
 impl DirectoryCache {
     pub fn open(path: PathBuf, key: &SqlCipherKey) -> Result<Self, DirectoryError> {
@@ -301,107 +383,45 @@ impl DirectoryCache {
         query: &str,
         account_ids: &[String],
     ) -> Result<Vec<SearchProfile>, DirectoryError> {
+        let decode_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SearchProfile> {
+            Ok((
+                storage_sqlite::PublicDirectoryProfileRecord {
+                    account_id_hex: row.get(0)?,
+                    npub: row.get(1)?,
+                    profile_json: row.get(2)?,
+                },
+                row.get::<_, Option<String>>(3)?
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                3,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })
+                    })
+                    .transpose()?,
+                row.get(4)?,
+            ))
+        };
         let conn = self.lock()?;
         let mut records = Vec::new();
-        let mut read_batch = |ids: &[String]| -> Result<(), DirectoryError> {
-            let id_filter = if ids.is_empty() {
-                String::new()
-            } else {
-                let placeholders = (3..ids.len() + 3)
-                    .map(|index| format!("?{index}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("AND account_id_hex IN ({placeholders})")
-            };
-            let scan_filter = if ids.is_empty() {
-                "WHERE search_rank < 18 ORDER BY account_id_hex LIMIT 10000"
-            } else {
-                "ORDER BY account_id_hex"
-            };
+        if account_ids.is_empty() {
             // Select the current winner before testing its text. A newer,
             // nonmatching profile must suppress an older matching tier.
-            let mut statement = conn.prepare_cached(&format!(
-                "WITH candidates AS (
-                     SELECT account_id_hex, npub, profile_json
-                     FROM directory_users AS promoted
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM directory_search_graph_users AS graph
-                         WHERE graph.account_id_hex = promoted.account_id_hex
-                           AND graph.profile_json IS NOT NULL
-                           AND (graph.metadata_expires_at IS NULL OR graph.metadata_expires_at > ?1)
-                           AND COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
-                             > CASE WHEN promoted.profile_json IS NULL THEN -1
-                               ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
-                     ) {id_filter}
-                     UNION ALL
-                     SELECT account_id_hex, npub, profile_json
-                     FROM directory_search_graph_users AS graph
-                     WHERE profile_json IS NOT NULL
-                       AND (metadata_expires_at IS NULL OR metadata_expires_at > ?1)
-                       AND NOT EXISTS (
-                           SELECT 1 FROM directory_users AS promoted
-                           WHERE promoted.account_id_hex = graph.account_id_hex
-                             AND CASE WHEN promoted.profile_json IS NULL THEN -1
-                                 ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
-                               >= COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
-                       ) {id_filter}
-                 ), ranked AS (
-                     SELECT account_id_hex, npub, profile_json,
-                         CASE WHEN profile_json IS NULL THEN NULL
-                             ELSE COALESCE(profile_json -> '$.created_at', '0') END AS created_at,
-                         min(
-                             marmot_search_rank(json_extract(profile_json, '$.name'), ?2) * 6,
-                             marmot_search_rank(json_extract(profile_json, '$.nip05'), ?2) * 6 + 1,
-                             marmot_search_rank(json_extract(profile_json, '$.display_name'), ?2) * 6 + 2,
-                             marmot_search_rank(json_extract(profile_json, '$.about'), ?2) * 6 + 3,
-                             marmot_search_rank(npub, ?2) * 6 + 4,
-                             marmot_search_rank(account_id_hex, ?2) * 6 + 5
-                         ) AS search_rank
-                     FROM candidates
-                 )
-                 SELECT account_id_hex, npub, profile_json, created_at, search_rank
-                 FROM ranked {scan_filter}"
-            ))?;
-            let parameters = [ValueRef::Integer(now), ValueRef::Text(query.as_bytes())];
-            let rows = statement.query_map(
-                params_from_iter(
-                    parameters
-                        .into_iter()
-                        .chain(ids.iter().map(|id| ValueRef::Text(id.as_bytes())))
-                        .map(rusqlite::types::ToSqlOutput::Borrowed),
-                ),
-                |row| {
-                    Ok((
-                        storage_sqlite::PublicDirectoryProfileRecord {
-                            account_id_hex: row.get(0)?,
-                            npub: row.get(1)?,
-                            profile_json: row.get(2)?,
-                        },
-                        row.get::<_, Option<String>>(3)?
-                            .map(|value| {
-                                value.parse::<u64>().map_err(|error| {
-                                    rusqlite::Error::FromSqlConversionFailure(
-                                        3,
-                                        rusqlite::types::Type::Text,
-                                        Box::new(error),
-                                    )
-                                })
-                            })
-                            .transpose()?,
-                        row.get(4)?,
-                    ))
-                },
-            )?;
+            let mut statement = conn.prepare_cached(PUBLIC_SEARCH_ALL_SQL)?;
+            let rows = statement.query_map(params![now, query], decode_row)?;
             for row in rows {
                 records.push(row?);
             }
-            Ok(())
-        };
-        if account_ids.is_empty() {
-            read_batch(account_ids)?;
         } else {
+            let mut statement = conn.prepare_cached(PUBLIC_SEARCH_BY_IDS_SQL)?;
             for ids in account_ids.chunks(PROFILE_QUERY_BATCH_SIZE) {
-                read_batch(ids)?;
+                let ids_json = serde_json::to_string(ids)?;
+                let rows = statement.query_map(params![now, query, &ids_json], decode_row)?;
+                for row in rows {
+                    records.push(row?);
+                }
             }
         }
         Ok(records)
@@ -2724,5 +2744,87 @@ mod tests {
         assert_eq!(synchronous, 1);
         assert_eq!(autocheckpoint, CACHE_WAL_AUTOCHECKPOINT_PAGES);
         assert_eq!(journal_size_limit, CACHE_WAL_JOURNAL_SIZE_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn public_search_by_ids_reuses_single_cached_statement_and_seeks_primary_keys() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+
+        thread_local! {
+            static SEARCH_SQLS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        }
+        fn trace(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(statement, _) = event {
+                let sql = statement.sql();
+                if sql.contains("FROM directory_users AS promoted") {
+                    SEARCH_SQLS.with(|set| {
+                        set.borrow_mut().insert(sql.into_owned());
+                    });
+                }
+            }
+        }
+
+        let (_dir, cache) = test_cache();
+        for idx in 1..=5 {
+            cache
+                .put(&directory_record(account_id(idx), vec![]))
+                .unwrap();
+        }
+        let ids: Vec<String> = (1..=5).map(account_id).collect();
+        SEARCH_SQLS.with(|set| set.borrow_mut().clear());
+        {
+            let mut conn = cache.lock().unwrap();
+            conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+                .unwrap();
+        }
+        for size in [1usize, 2, 5] {
+            let rows = cache
+                .public_search_records(0, "alice", &ids[..size])
+                .unwrap();
+            assert_eq!(rows.len(), size);
+        }
+        {
+            let mut conn = cache.lock().unwrap();
+            conn.trace_v2(
+                TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
+
+            let ids_json = serde_json::to_string(&ids).unwrap();
+            let explain = format!("EXPLAIN QUERY PLAN {PUBLIC_SEARCH_BY_IDS_SQL}");
+            let plan = conn
+                .prepare(&explain)
+                .unwrap()
+                .query_map(params![0i64, "alice", &ids_json], |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n")
+                .to_ascii_lowercase();
+            assert!(
+                !plan.contains("scan promoted")
+                    && !plan.contains("scan graph")
+                    && !plan.contains("scan directory_users")
+                    && !plan.contains("scan directory_search_graph_users"),
+                "PUBLIC_SEARCH_BY_IDS_SQL must seek primary keys instead of scanning tables: {plan}"
+            );
+            assert!(
+                plan.contains("search promoted using index sqlite_autoindex_directory_users_1")
+                    && plan.contains(
+                        "search graph using index sqlite_autoindex_directory_search_graph_users_1"
+                    ),
+                "PUBLIC_SEARCH_BY_IDS_SQL must seek both tier primary-key indexes: {plan}"
+            );
+        }
+        assert_eq!(
+            SEARCH_SQLS.with(|set| set.borrow().len()),
+            1,
+            "public_search_records must reuse one SQL statement text across varying batch sizes"
+        );
     }
 }

@@ -159,7 +159,7 @@ impl AvailabilityWrite {
 impl DirectoryCache {
     fn direct_follows(&self, account_id_hex: &str) -> Result<Vec<String>, DirectoryError> {
         let conn = self.lock()?;
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT follows.follow_account_id_hex FROM directory_user_follows AS follows
              LEFT JOIN follow_availability AS availability
                ON availability.follow_account_id_hex = follows.follow_account_id_hex
@@ -173,15 +173,16 @@ impl DirectoryCache {
     }
 
     fn prune_follow_availability(&self, account_id_hex: &str) -> Result<(), DirectoryError> {
-        self.lock()?.execute(
-            "DELETE FROM follow_availability
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM directory_user_follows AS follows
-                 WHERE follows.account_id_hex = ?1
-                   AND follows.follow_account_id_hex = follow_availability.follow_account_id_hex
-             )",
-            [account_id_hex],
-        )?;
+        self.lock()?
+            .prepare_cached(
+                "DELETE FROM follow_availability
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM directory_user_follows AS follows
+                     WHERE follows.account_id_hex = ?1
+                       AND follows.follow_account_id_hex = follow_availability.follow_account_id_hex
+                 )",
+            )?
+            .execute([account_id_hex])?;
         Ok(())
     }
 
@@ -191,29 +192,32 @@ impl DirectoryCache {
         follow_account_id_hex: &str,
         value: &AvailabilityWrite,
     ) -> Result<bool, DirectoryError> {
-        let changed = self.lock()?.execute(
-            "INSERT INTO follow_availability (
-                 follow_account_id_hex, state, checked_at, fresh_until,
-                 key_package_event_id, key_package_id, key_package_created_at,
-                 key_package_ciphersuite, source, evidence_revision, updated_at
-             )
-             SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?4
-             WHERE EXISTS (
-                 SELECT 1 FROM directory_user_follows
-                 WHERE account_id_hex = ?1 AND follow_account_id_hex = ?2
-             )
-             ON CONFLICT(follow_account_id_hex) DO UPDATE SET
-                 state = excluded.state,
-                 checked_at = excluded.checked_at,
-                 fresh_until = excluded.fresh_until,
-                 key_package_event_id = excluded.key_package_event_id,
-                 key_package_id = excluded.key_package_id,
-                 key_package_created_at = excluded.key_package_created_at,
-                 key_package_ciphersuite = excluded.key_package_ciphersuite,
-                 source = excluded.source,
-                 evidence_revision = excluded.evidence_revision,
-                 updated_at = excluded.updated_at",
-            params![
+        let changed = self
+            .lock()?
+            .prepare_cached(
+                "INSERT INTO follow_availability (
+                     follow_account_id_hex, state, checked_at, fresh_until,
+                     key_package_event_id, key_package_id, key_package_created_at,
+                     key_package_ciphersuite, source, evidence_revision, updated_at
+                 )
+                 SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?4
+                 WHERE EXISTS (
+                     SELECT 1 FROM directory_user_follows
+                     WHERE account_id_hex = ?1 AND follow_account_id_hex = ?2
+                 )
+                 ON CONFLICT(follow_account_id_hex) DO UPDATE SET
+                     state = excluded.state,
+                     checked_at = excluded.checked_at,
+                     fresh_until = excluded.fresh_until,
+                     key_package_event_id = excluded.key_package_event_id,
+                     key_package_id = excluded.key_package_id,
+                     key_package_created_at = excluded.key_package_created_at,
+                     key_package_ciphersuite = excluded.key_package_ciphersuite,
+                     source = excluded.source,
+                     evidence_revision = excluded.evidence_revision,
+                     updated_at = excluded.updated_at",
+            )?
+            .execute(params![
                 account_id_hex,
                 follow_account_id_hex,
                 availability_state_token(value.state),
@@ -227,8 +231,7 @@ impl DirectoryCache {
                 value.key_package_ciphersuite.map(i64::from),
                 availability_source_token(value.source),
                 value.evidence_revision,
-            ],
-        )?;
+            ])?;
         Ok(changed != 0)
     }
     #[cfg(test)]
@@ -253,7 +256,7 @@ impl DirectoryCache {
     ) -> Result<FollowAvailabilityPage, DirectoryError> {
         let limit = limit.clamp(1, MAX_FOLLOW_AVAILABILITY_PAGE_SIZE);
         let conn = self.lock()?;
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT follows.follow_account_id_hex,
                     availability.state, availability.checked_at,
                     availability.fresh_until, availability.key_package_event_id,
