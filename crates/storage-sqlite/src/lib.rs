@@ -257,7 +257,7 @@ pub use shared::{
     DirectoryPresentationChanges, LearnedRelayLimits, LearnedRelayMaxEventBytes,
     LearnedRelayMinPowDifficulty, NetworkPolicyKeyRef, NetworkPolicySealing, NetworkPolicySnapshot,
     PublicDirectoryProfileRecord, PublicDirectoryUserRecord, PublicKeyPackageBarrierKind,
-    PublicKeyPackageBarrierRecord, PublicKeyPackageEvidenceSnapshot,
+    PublicKeyPackageBarrierRecord, PublicKeyPackageEvidenceBatch, PublicKeyPackageEvidenceSnapshot,
     PublicKeyPackageReplacementRecord, RELAY_NIP11_CACHE_MAX_ENTRIES, RELAY_NIP11_MAX_NAME_BYTES,
     RELAY_NIP11_MAX_SOFTWARE_BYTES, RELAY_NIP11_MAX_SUPPORTED_NIPS, RELAY_NIP11_MAX_URL_BYTES,
     RELAY_NIP11_MAX_VERSION_BYTES, RelayNip11Status, SealedNetworkPolicyCredential,

@@ -21,7 +21,7 @@ use error::SharedSqliteResultExt;
 use crate::base::codec::unix_now_seconds_i64;
 use crate::base::connection::CachedSql;
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -36,6 +36,11 @@ use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const DIRECTORY_PROFILES_BY_IDS_SQL: &str = "SELECT account_id_hex, npub, profile_json FROM directory_users WHERE account_id_hex IN rarray(?1)";
+const KEY_PACKAGE_REPLACEMENTS_BY_IDS_SQL: &str = "SELECT account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at FROM directory_key_package_replacements WHERE account_id_hex IN rarray(?1) ORDER BY account_id_hex, key_package_id";
+const KEY_PACKAGE_BARRIERS_BY_IDS_SQL: &str = "SELECT account_id_hex, key_package_id, event_id_hex, deleted_event_id, event_created_at, observed_at, kind FROM public_key_package_barriers WHERE account_id_hex IN rarray(?1) ORDER BY account_id_hex, key_package_id, deleted_event_id";
+const KEY_PACKAGE_WATERMARKS_BY_IDS_SQL: &str = "SELECT account_id_hex, key_package_id, event_id_hex, deleted_event_id, event_created_at, evicted_at, kind FROM public_key_package_eviction_watermarks WHERE account_id_hex IN rarray(?1)";
+const KEY_PACKAGE_REVISIONS_BY_IDS_SQL: &str = "SELECT account_id_hex, revision FROM public_key_package_evidence_revisions WHERE account_id_hex IN rarray(?1)";
+const DIRECTORY_KEY_PACKAGES_BY_IDS_SQL: &str = "SELECT account_id_hex, key_package_json FROM directory_users WHERE account_id_hex IN rarray(?1) AND key_package_json IS NOT NULL";
 
 const SHARED_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Shared-cache WAL autocheckpoint threshold (`32 + 250 * 4120 = ~0.98 MiB` at
@@ -145,6 +150,46 @@ pub struct PublicKeyPackageEvidenceSnapshot {
     pub barriers: Vec<PublicKeyPackageBarrierRecord>,
     pub watermark: Option<PublicKeyPackageBarrierRecord>,
     pub revision: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KeyPackageAccountEvidence {
+    replacements: Vec<PublicKeyPackageReplacementRecord>,
+    barriers: Vec<PublicKeyPackageBarrierRecord>,
+    watermark: Option<PublicKeyPackageBarrierRecord>,
+    revision: i64,
+    key_package_json: Option<String>,
+}
+
+/// Batched KeyPackage evidence snapshots and cached `key_package_json` blobs
+/// read under one [`SqliteSharedStorage`] transaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublicKeyPackageEvidenceBatch {
+    global_eviction: Option<PublicKeyPackageBarrierRecord>,
+    accounts: HashMap<String, KeyPackageAccountEvidence>,
+}
+
+impl PublicKeyPackageEvidenceBatch {
+    /// Remove and return the [`PublicKeyPackageEvidenceSnapshot`] and cached
+    /// `key_package_json` (if any) for a requested `account_id_hex`, applying
+    /// the batch's shared `global_eviction` even when the account has no
+    /// per-account rows.
+    pub fn take_account(
+        &mut self,
+        account_id_hex: &str,
+    ) -> (PublicKeyPackageEvidenceSnapshot, Option<String>) {
+        let entry = self.accounts.remove(account_id_hex).unwrap_or_default();
+        (
+            PublicKeyPackageEvidenceSnapshot {
+                replacements: entry.replacements,
+                global_eviction: self.global_eviction.clone(),
+                barriers: entry.barriers,
+                watermark: entry.watermark,
+                revision: entry.revision,
+            },
+            entry.key_package_json,
+        )
+    }
 }
 
 const KEY_PACKAGE_REPLACEMENT_GLOBAL_CAP: i64 = 1_000;
@@ -554,6 +599,104 @@ impl SqliteSharedStorage {
             barriers: Self::read_key_package_barriers(&tx, account_id_hex)?,
             watermark: Self::read_key_package_eviction_watermark(&tx, account_id_hex)?,
             revision: Self::read_key_package_evidence_revision(&tx, account_id_hex)?,
+        })
+    }
+
+    /// Read KeyPackage evidence snapshots and cached `key_package_json` blobs
+    /// for a batch of accounts under one connection lock and read transaction.
+    pub fn key_package_evidence_batch(
+        &self,
+        account_ids: &[&str],
+    ) -> StorageResult<PublicKeyPackageEvidenceBatch> {
+        let mut conn = self.lock()?;
+        if account_ids.is_empty() {
+            return Ok(PublicKeyPackageEvidenceBatch::default());
+        }
+        let ids = text_array(account_ids.iter().copied());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .storage()?;
+        let global_eviction = Self::read_key_package_global_eviction(&tx)?;
+        let mut accounts: HashMap<String, KeyPackageAccountEvidence> = HashMap::new();
+
+        {
+            let mut stmt = tx
+                .prepare_cached(KEY_PACKAGE_REPLACEMENTS_BY_IDS_SQL)
+                .storage()?;
+            for row in stmt
+                .query_map([ids.clone()], replacement_from_row)
+                .storage()?
+            {
+                let record = row.storage()?;
+                accounts
+                    .entry(record.account_id_hex.clone())
+                    .or_default()
+                    .replacements
+                    .push(record);
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare_cached(KEY_PACKAGE_BARRIERS_BY_IDS_SQL)
+                .storage()?;
+            for row in stmt
+                .query_map([ids.clone()], key_package_barrier_from_row)
+                .storage()?
+            {
+                let record = row.storage()?;
+                accounts
+                    .entry(record.account_id_hex.clone())
+                    .or_default()
+                    .barriers
+                    .push(record);
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare_cached(KEY_PACKAGE_WATERMARKS_BY_IDS_SQL)
+                .storage()?;
+            for row in stmt
+                .query_map([ids.clone()], key_package_barrier_from_row)
+                .storage()?
+            {
+                let record = row.storage()?;
+                let account_id_hex = record.account_id_hex.clone();
+                accounts.entry(account_id_hex).or_default().watermark = Some(record);
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare_cached(KEY_PACKAGE_REVISIONS_BY_IDS_SQL)
+                .storage()?;
+            for row in stmt
+                .query_map([ids.clone()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .storage()?
+            {
+                let (account_id_hex, revision) = row.storage()?;
+                accounts.entry(account_id_hex).or_default().revision = revision;
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare_cached(DIRECTORY_KEY_PACKAGES_BY_IDS_SQL)
+                .storage()?;
+            for row in stmt
+                .query_map([ids], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .storage()?
+            {
+                let (account_id_hex, key_package_json) = row.storage()?;
+                accounts.entry(account_id_hex).or_default().key_package_json =
+                    Some(key_package_json);
+            }
+        }
+
+        Ok(PublicKeyPackageEvidenceBatch {
+            global_eviction,
+            accounts,
         })
     }
 
@@ -3537,6 +3680,234 @@ mod tests {
                 relay_nip11::SELECT_MANY_SQL,
             ]
         );
+    }
+
+    #[test]
+    fn key_package_evidence_batch_matches_single_row_reads_and_uses_indexed_rarray_plans() {
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let account_full = "aa".repeat(32);
+        let account_null_kp = "bb".repeat(32);
+        let account_empty = "cc".repeat(32);
+        let account_unrequested = "dd".repeat(32);
+        let now = fresh_timestamp(100);
+
+        // Populate replacements (out of slot order to verify ordering parity),
+        // barriers (slot + exact deletion + replacement), watermark, fallback,
+        // revisions, and directory_users (with Some, None, and missing key_package_json).
+        for (slot, ev) in [("slot-b", "11"), ("slot-a", "22")] {
+            storage
+                .put_public_key_package_replacement(&replacement(
+                    &account_full,
+                    slot,
+                    ev,
+                    now + 10,
+                    now + 20,
+                ))
+                .unwrap();
+        }
+        storage
+            .put_public_key_package_replacement(&replacement(
+                &account_unrequested,
+                "slot-z",
+                "99",
+                now + 10,
+                now + 20,
+            ))
+            .unwrap();
+        for barrier in [
+            PublicKeyPackageBarrierRecord {
+                account_id_hex: account_full.clone(),
+                key_package_id: "slot-b".into(),
+                event_id_hex: "33".repeat(32),
+                deleted_event_id: Some("44".repeat(32)),
+                event_created_at: now + 15,
+                observed_at: now + 25,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            },
+            PublicKeyPackageBarrierRecord {
+                account_id_hex: account_full.clone(),
+                key_package_id: "slot-a".into(),
+                event_id_hex: "55".repeat(32),
+                deleted_event_id: None,
+                event_created_at: now + 12,
+                observed_at: now + 22,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            },
+            PublicKeyPackageBarrierRecord {
+                account_id_hex: account_null_kp.clone(),
+                key_package_id: "slot-c".into(),
+                event_id_hex: "66".repeat(32),
+                deleted_event_id: None,
+                event_created_at: now + 11,
+                observed_at: now + 21,
+                kind: PublicKeyPackageBarrierKind::Replacement,
+            },
+        ] {
+            storage.put_public_key_package_barrier(&barrier).unwrap();
+        }
+        // Seed a per-account watermark and global eviction fallback directly.
+        {
+            let conn = storage.lock().unwrap();
+            conn.execute(
+                "INSERT INTO public_key_package_eviction_watermarks (
+                     account_id_hex, key_package_id, event_id_hex, deleted_event_id,
+                     event_created_at, evicted_at, kind
+                 ) VALUES (?1, 'slot-w', ?2, NULL, ?3, ?4, 'deletion')",
+                params![
+                    &account_full,
+                    "77".repeat(32),
+                    now as i64,
+                    (now + 30) as i64
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO public_key_package_eviction_fallback (
+                     id, event_id_hex, event_created_at, evicted_at, kind
+                 ) VALUES (1, ?1, ?2, ?3, 'exact_deletion')",
+                params!["88".repeat(32), (now + 5) as i64, (now + 35) as i64],
+            )
+            .unwrap();
+        }
+        let kp_json = r#"{"key_package_id":"slot-a","key_package_ref_hex":"aa","key_package_event_id":"bb","key_package_hex":"00","created_at":123,"source_relays":[]}"#.to_owned();
+        storage
+            .put_public_directory_user(&PublicDirectoryUserRecord {
+                account_id_hex: account_full.clone(),
+                npub: "npub1full".into(),
+                profile_json: None,
+                relay_lists_json: "{}".into(),
+                key_package_json: Some(kp_json),
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: vec![account_null_kp.clone()],
+                follows_created_at: 0,
+            })
+            .unwrap();
+        storage
+            .put_public_directory_user(&PublicDirectoryUserRecord {
+                account_id_hex: account_null_kp.clone(),
+                npub: "npub1null".into(),
+                profile_json: None,
+                relay_lists_json: "{}".into(),
+                key_package_json: None,
+                event_id_hex: None,
+                event_kind: None,
+                event_created_at: None,
+                follows: Vec::new(),
+                follows_created_at: 0,
+            })
+            .unwrap();
+
+        // Every rarray batch query must use an index seek and avoid TEMP B-TREE sorts.
+        {
+            let conn = storage.lock().unwrap();
+            for (label, sql) in [
+                ("replacements_by_ids", KEY_PACKAGE_REPLACEMENTS_BY_IDS_SQL),
+                ("barriers_by_ids", KEY_PACKAGE_BARRIERS_BY_IDS_SQL),
+                ("watermarks_by_ids", KEY_PACKAGE_WATERMARKS_BY_IDS_SQL),
+                ("revisions_by_ids", KEY_PACKAGE_REVISIONS_BY_IDS_SQL),
+                (
+                    "directory_key_packages_by_ids",
+                    DIRECTORY_KEY_PACKAGES_BY_IDS_SQL,
+                ),
+            ] {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .expect(label);
+                let details: Vec<String> = stmt
+                    .query_map([text_array([account_full.as_str()])], |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(
+                    details
+                        .iter()
+                        .any(|detail| detail.contains("SEARCH ") && detail.contains("USING INDEX")),
+                    "{label}: expected indexed SEARCH plan, got {details:?}"
+                );
+                assert!(
+                    !details.iter().any(|detail| detail.contains("TEMP B-TREE")),
+                    "{label}: unexpected TEMP B-TREE in plan: {details:?}"
+                );
+            }
+        }
+
+        // Empty batch runs zero SQL queries.
+        trace_stmts(&storage);
+        let empty_batch = storage.key_package_evidence_batch(&[]).unwrap();
+        let empty_traced = take_traced(&storage);
+        assert!(
+            empty_traced.is_empty(),
+            "empty batch should issue no SQL: {empty_traced:?}"
+        );
+        assert_eq!(empty_batch, PublicKeyPackageEvidenceBatch::default());
+
+        // Batch exceeding SQLITE_BIND_PARAMETER_CHUNK with duplicate IDs runs
+        // in one transaction with the exact 6 cached statements and matches
+        // single-row reads byte-for-byte.
+        let mut large_ids: Vec<String> = (0..crate::SQLITE_BIND_PARAMETER_CHUNK + 20)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        large_ids[0] = account_full.clone();
+        large_ids[1] = account_null_kp.clone();
+        large_ids[2] = account_empty.clone();
+        large_ids.push(account_full.clone());
+        large_ids.push(account_null_kp.clone());
+        let id_refs: Vec<&str> = large_ids.iter().map(String::as_str).collect();
+
+        trace_stmts(&storage);
+        let mut batch = storage.key_package_evidence_batch(&id_refs).unwrap();
+        let traced = take_traced(&storage);
+
+        let begin_count = traced
+            .iter()
+            .filter(|sql| sql.trim_start().starts_with("BEGIN"))
+            .count();
+        let selects: Vec<&str> = traced
+            .iter()
+            .map(String::as_str)
+            .filter(|sql| sql.trim_start().starts_with("SELECT"))
+            .collect();
+        assert_eq!(begin_count, 1, "expected one transaction: {traced:?}");
+        assert_eq!(
+            selects.len(),
+            6,
+            "expected 6 batched SELECTs regardless of batch size: {selects:?}"
+        );
+        assert_eq!(selects[1], KEY_PACKAGE_REPLACEMENTS_BY_IDS_SQL);
+        assert_eq!(selects[2], KEY_PACKAGE_BARRIERS_BY_IDS_SQL);
+        assert_eq!(selects[3], KEY_PACKAGE_WATERMARKS_BY_IDS_SQL);
+        assert_eq!(selects[4], KEY_PACKAGE_REVISIONS_BY_IDS_SQL);
+        assert_eq!(selects[5], DIRECTORY_KEY_PACKAGES_BY_IDS_SQL);
+
+        for account in [&account_full, &account_null_kp, &account_empty] {
+            let expected_snapshot = storage.key_package_evidence_snapshot(account).unwrap();
+            let expected_kp = storage
+                .public_directory_user(account)
+                .unwrap()
+                .and_then(|user| user.key_package_json);
+            let (actual_snapshot, actual_kp) = batch.take_account(account);
+            assert_eq!(
+                actual_snapshot, expected_snapshot,
+                "snapshot mismatch for {account}"
+            );
+            assert_eq!(
+                actual_kp, expected_kp,
+                "key_package_json mismatch for {account}"
+            );
+        }
+        // Unrequested account was not loaded into the batch, though global_eviction still applies.
+        assert!(!batch.accounts.contains_key(&account_unrequested));
+
+        // Closed store must fail closed even on an empty batch.
+        storage.close().unwrap();
+        assert!(matches!(
+            storage.key_package_evidence_batch(&[]),
+            Err(StorageError::Closed(_))
+        ));
     }
 
     thread_local! {
