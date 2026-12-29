@@ -17,15 +17,13 @@ pub(super) struct Snapshot {
     pub(super) messages: Option<Vec<OrderedMessage>>,
     /// Same contract as `messages`, for `cgka_queued_outbound`.
     pub(super) queued_outbound: Option<Vec<OrderedQueuedOutbound>>,
-    pub(super) convergence_policy: Option<Vec<u8>>,
     pub(super) validated_tree_marker: Option<Vec<u8>>,
     pub(super) openmls_values: Vec<OpenMlsValueSnapshot>,
 }
 
 /// Branch-addressed canonical state.  Unlike `Snapshot`, this deliberately
-/// excludes the mutable message ledger, outbound queue, convergence policy,
-/// and pass scheduler so selecting a historical branch cannot rewind current
-/// operational work.
+/// excludes the mutable message ledger, outbound queue and pass scheduler so
+/// selecting a historical branch cannot rewind current operational work.
 #[derive(Serialize, Deserialize)]
 pub(super) struct GroupStateCheckpoint {
     pub(super) group: Group,

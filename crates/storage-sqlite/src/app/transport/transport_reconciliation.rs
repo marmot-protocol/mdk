@@ -452,7 +452,7 @@ mod tests {
             EpochId,
             storage::{GroupStorage, MessageStorage},
         };
-        for path in 0..5 {
+        for path in 0..4 {
             let store = SqliteAccountStorage::in_memory().unwrap();
             let app = store.app_storage();
             let group = sample_group(gid(1), 1, 1);
@@ -478,8 +478,7 @@ mod tests {
             let retire = || match path {
                 0 => store.release_message_for_replay(&message),
                 1 => store.delete_group(&group.id),
-                2 => store.delete_transport_group_route(&[4; 32]),
-                3 => store.delete_transport_group_routes_below_epoch(&group.id, EpochId(2)),
+                2 => store.delete_transport_group_routes_below_epoch(&group.id, EpochId(2)),
                 _ => store.delete_transport_group_routes_for_group(&group.id),
             };
             store.lock().unwrap().execute_batch("CREATE TRIGGER reject_inventory_delete BEFORE DELETE ON transport_reconciliation_items BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
@@ -720,9 +719,9 @@ mod tests {
         let app = store.app_storage();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         let (standing, deleted) = ([0x44; 32], [0x45; 32]);
-        for route in [standing, deleted] {
+        for (route, epoch) in [(standing, 1), (deleted, 0)] {
             store
-                .put_transport_group_route(&route, &gid(1), cgka_traits::EpochId(0))
+                .put_transport_group_route(&route, &gid(1), cgka_traits::EpochId(epoch))
                 .unwrap();
         }
         let now = unix_now_secs().unwrap();
@@ -750,7 +749,9 @@ mod tests {
                 params![[2u8; 32].as_slice(), gid(1).as_slice()],
             )
             .unwrap();
-        store.delete_transport_group_route(&deleted).unwrap();
+        store
+            .delete_transport_group_routes_below_epoch(&gid(1), cgka_traits::EpochId(1))
+            .unwrap();
         let standing = TransportReconciliationRoute::Group(standing);
         let deleted = TransportReconciliationRoute::Group(deleted);
         let inbox = TransportReconciliationRoute::Inbox;

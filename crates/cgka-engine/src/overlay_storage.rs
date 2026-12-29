@@ -1,11 +1,11 @@
 //! The in-memory copy on which the engine tries things out.
 //!
-//! Branch replay, retained-anchor verification, peel-context derivation,
-//! ReInit/Welcome sizing and moderation source checks all have to put a group
-//! back onto a retained snapshot or checkpoint, or step its OpenMLS state
-//! forward, without changing what is stored. [`OverlayStorage::run_read_only`]
-//! is the only way to do that: it holds the backing store in
-//! [`StorageProvider::with_read_snapshot`] (`BEGIN DEFERRED` +
+//! Branch replay, retained-anchor verification, ReInit/Welcome sizing,
+//! moderation source checks and the check of a stored SelfRemove all have to put
+//! a group back onto a retained snapshot or checkpoint, or step its OpenMLS
+//! state forward, without changing what is stored.
+//! [`OverlayStorage::run_read_only`] is the only way to do that: it holds the
+//! backing store in [`StorageProvider::with_read_snapshot`] (`BEGIN DEFERRED` +
 //! `PRAGMA query_only = ON` on SQLite) and hands out a [`StorageProvider`]
 //! whose writes stay in memory.
 //!
@@ -16,7 +16,6 @@
 //! tries something out within such a copy and takes it back.
 
 use cgka_traits::app_event::PendingAppMessageAuthority;
-use cgka_traits::capabilities::{CapabilityRequirement, Feature};
 use cgka_traits::convergence_pass::DurableConvergencePass;
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::group::{DisbandTombstone, Group, GroupReInitLineageEdge, InvitationAdmission};
@@ -32,19 +31,18 @@ use cgka_traits::ratchet_tree_reference::{
 };
 use cgka_traits::storage::{
     AccountDeviceHistoryKey, AccountDeviceHistoryKeyStorage, AccountDeviceSignerBinding,
-    AccountDeviceSignerStorage, CapabilityStorage, ChangeNotDelivered, CommittedMembers,
-    CommittedRoster, CommittedRosterStorage, CommittedRosterWrite, ConvergencePassStorage,
-    ConvergencePolicyStorage, DeferredPeelGeneration, DeferredPeelGenerationStorage,
-    DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage, DisbandCandidate,
-    DisbandCandidateStorage, DisbandRequest, DisbandRequestStorage, DisbandTombstoneStorage,
-    GroupCheckpointImage, GroupStateCheckpointRef, GroupStateImage, GroupStorage,
-    GroupWriteGeneration, HydrationMessages, IssuedPrivateKeyPackage, KeyPackageBundleStorage,
-    LeaveRequest, LeaveRequestStorage, MaintenanceStorage, MemberValidationCacheStorage,
-    MessageStorage, MlsStorageError, OpenMlsContentFilter, OutboundFanoutStorage,
-    OutboundIntentStorage, OwnCommitIntent, PrivateKeyPackageStorage, QueuedOutboundIntent,
-    RatchetTreeCustodyStorage, RosterRevision, RosterTagKey, RosterTagKeyStorage, SiblingAdd,
-    SiblingAddStorage, StorageError, StorageProvider, StorageResult, StoredKeyPackageBundle,
-    TransportGroupRoute, WelcomeStorage,
+    AccountDeviceSignerStorage, ChangeNotDelivered, CommittedMembers, CommittedRoster,
+    CommittedRosterStorage, CommittedRosterWrite, ConvergencePassStorage, DeferredPeelGeneration,
+    DeferredPeelGenerationStorage, DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage,
+    DisbandCandidate, DisbandCandidateStorage, DisbandRequest, DisbandRequestStorage,
+    DisbandTombstoneStorage, GroupCheckpointImage, GroupStateCheckpointRef, GroupStateImage,
+    GroupStorage, GroupWriteGeneration, HydrationMessages, IssuedPrivateKeyPackage,
+    KeyPackageBundleStorage, LeaveRequest, LeaveRequestStorage, MaintenanceStorage,
+    MemberValidationCacheStorage, MessageStorage, MlsStorageError, OpenMlsContentFilter,
+    OutboundFanoutStorage, OutboundIntentStorage, OwnCommitIntent, PrivateKeyPackageStorage,
+    QueuedOutboundIntent, RatchetTreeCustodyStorage, RosterRevision, RosterTagKey,
+    RosterTagKeyStorage, SiblingAdd, SiblingAddStorage, StorageError, StorageProvider,
+    StorageResult, StoredKeyPackageBundle, TransportGroupRoute, WelcomeStorage,
 };
 use cgka_traits::transport::Timestamp;
 use cgka_traits::transport_adapter::OutboundFanout;
@@ -1741,7 +1739,6 @@ impl<S: StorageProvider> SiblingAddStorage for OverlaySiblingAdd<'_, S> {
 #[derive(Clone)]
 struct OverlaySnapshot<Store> {
     group: Group,
-    convergence_policy: Option<Vec<u8>>,
     validated_tree_marker: Option<Vec<u8>>,
     mls_slice: OverlayMlsGroupSlice<Store>,
 }
@@ -1785,8 +1782,6 @@ struct MarmotState<Snapshots, Checkpoints> {
     cleared_disband_candidates: HashSet<GroupId>,
     disband_tombstones: HashMap<GroupId, DisbandTombstone>,
     welcomes: OrderedOverlay<MessageId, PendingWelcome>,
-    features: HashMap<Feature, CapabilityRequirement>,
-    convergence_policies: HashMap<GroupId, Option<Vec<u8>>>,
     validated_tree_markers: HashMap<GroupId, Option<Vec<u8>>>,
     convergence_passes: HashMap<GroupId, Option<DurableConvergencePass>>,
     deferred_peel_generations: HashMap<GroupId, Option<DeferredPeelGeneration>>,
@@ -1988,9 +1983,6 @@ impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
             let mut marmot = self.lock_marmot();
             marmot.groups.insert(group_id.clone(), Some(image.group));
             marmot
-                .convergence_policies
-                .insert(group_id.clone(), image.convergence_policy);
-            marmot
                 .validated_tree_markers
                 .insert(group_id.clone(), image.validated_tree_marker);
         }
@@ -2121,7 +2113,6 @@ impl<S: StorageProvider> GroupStorage for OverlayStorage<'_, S> {
             marmot.groups.insert(id.clone(), None);
             marmot.invitation_admissions.insert(id.clone(), None);
             marmot.committed_rosters.insert(id.clone(), None);
-            marmot.convergence_policies.insert(id.clone(), None);
             marmot.validated_tree_markers.insert(id.clone(), None);
             marmot.convergence_passes.insert(id.clone(), None);
             marmot.deferred_peel_generations.insert(id.clone(), None);
@@ -2251,13 +2242,6 @@ impl<S: StorageProvider> GroupStorage for OverlayStorage<'_, S> {
             }
         }
         Ok(out)
-    }
-
-    fn delete_transport_group_route(&self, transport_group_id: &[u8]) -> StorageResult<()> {
-        self.lock_marmot()
-            .transport_routes
-            .insert(transport_group_id.to_vec(), None);
-        Ok(())
     }
 
     fn delete_transport_group_routes_below_epoch(
@@ -2577,14 +2561,6 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         self.base.pending_application_authority_batch(after, limit)
     }
 
-    fn delete_pending_application_events(&self, ids: &[MessageId]) -> StorageResult<()> {
-        let mut marmot = self.lock_marmot();
-        for id in ids {
-            marmot.pending_app_events.entries.insert(id.clone(), None);
-        }
-        Ok(())
-    }
-
     fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()> {
         self.lock_marmot().ingress_dedup_markers.insert(id.clone());
         Ok(())
@@ -2625,7 +2601,6 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
 
     fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         let group = self.read_group_raw(group_id)?;
-        let convergence_policy = self.convergence_policy(group_id)?;
         let validated_tree_marker = self.validated_tree_marker(group_id)?;
         let gk = Self::mls_group_key_from_marmot(group_id)?;
         let mls_slice = self.mls.lock_state().capture_group_slice(&gk);
@@ -2633,7 +2608,6 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
             (group_id.clone(), name.to_string()),
             Some(OverlaySnapshot {
                 group,
-                convergence_policy,
                 validated_tree_marker,
                 mls_slice,
             }),
@@ -2700,9 +2674,6 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
             {
                 let mut marmot = self.lock_marmot();
                 marmot.groups.insert(group_id.clone(), Some(snap.group));
-                marmot
-                    .convergence_policies
-                    .insert(group_id.clone(), snap.convergence_policy);
                 marmot
                     .validated_tree_markers
                     .insert(group_id.clone(), snap.validated_tree_marker);
@@ -3025,25 +2996,6 @@ impl<S: StorageProvider> DisbandCandidateStorage for OverlayStorage<'_, S> {
         Ok(())
     }
 
-    fn disband_candidate(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<DisbandCandidate>> {
-        let marmot = self.lock_marmot();
-        if let Some(entry) = marmot
-            .disband_candidates
-            .get(&(group_id.clone(), commit_id.clone()))
-        {
-            return Ok(entry.clone());
-        }
-        if marmot.cleared_disband_candidates.contains(group_id) {
-            return Ok(None);
-        }
-        drop(marmot);
-        self.base.disband_candidate(group_id, commit_id)
-    }
-
     fn list_disband_candidates(&self, group_id: &GroupId) -> StorageResult<Vec<DisbandCandidate>> {
         let (overlay, cleared) = {
             let marmot = self.lock_marmot();
@@ -3185,39 +3137,6 @@ impl<S: StorageProvider> WelcomeStorage for OverlayStorage<'_, S> {
     }
 }
 
-impl<S: StorageProvider> CapabilityStorage for OverlayStorage<'_, S> {
-    fn register_feature(&self, feature: Feature, req: CapabilityRequirement) -> StorageResult<()> {
-        self.lock_marmot().features.insert(feature, req);
-        Ok(())
-    }
-
-    fn feature_requirement(
-        &self,
-        feature: &Feature,
-    ) -> StorageResult<Option<CapabilityRequirement>> {
-        if let Some(req) = self.lock_marmot().features.get(feature) {
-            return Ok(Some(req.clone()));
-        }
-        self.base.feature_requirement(feature)
-    }
-}
-
-impl<S: StorageProvider> ConvergencePolicyStorage for OverlayStorage<'_, S> {
-    fn put_convergence_policy(&self, group_id: &GroupId, policy: &[u8]) -> StorageResult<()> {
-        self.lock_marmot()
-            .convergence_policies
-            .insert(group_id.clone(), Some(policy.to_vec()));
-        Ok(())
-    }
-
-    fn convergence_policy(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>> {
-        if let Some(entry) = self.lock_marmot().convergence_policies.get(group_id) {
-            return Ok(entry.clone());
-        }
-        self.base.convergence_policy(group_id)
-    }
-}
-
 impl<S: StorageProvider> ConvergencePassStorage for OverlayStorage<'_, S> {
     fn convergence_pass(
         &self,
@@ -3234,16 +3153,6 @@ impl<S: StorageProvider> ConvergencePassStorage for OverlayStorage<'_, S> {
             .convergence_passes
             .insert(pass.group_id.clone(), Some(pass.clone()));
         Ok(())
-    }
-
-    fn list_convergence_passes(&self) -> StorageResult<Vec<DurableConvergencePass>> {
-        let overlay = self.lock_marmot().convergence_passes.clone();
-        Ok(merge_records(
-            self.base.list_convergence_passes()?,
-            overlay,
-            |record| record.group_id.clone(),
-            |_| true,
-        ))
     }
 
     fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()> {
@@ -3820,29 +3729,6 @@ impl<S: StorageProvider> RatchetTreeCustodyStorage for OverlayStorage<'_, S> {
         rec.state = RatchetTreeInviteCustodyState::Dismissed;
         rec.observed_at = observed_at;
         self.put_ratchet_tree_invite_custody(&[rec])
-    }
-
-    fn condemn_group_ratchet_tree_blobs(
-        &self,
-        group_id: &GroupId,
-        reason: &str,
-        now: u64,
-    ) -> StorageResult<()> {
-        for blob in self.list_outbound_ratchet_tree_blobs(Some(group_id), None)? {
-            if matches!(
-                blob.state,
-                OutboundRatchetTreeBlobState::PendingUpload
-                    | OutboundRatchetTreeBlobState::Uploaded
-            ) {
-                self.condemn_ratchet_tree_blob(&blob.blob_sha256, reason, false, now)?;
-            }
-        }
-        for rec in self.list_ratchet_tree_invite_custody(Some(group_id), None)? {
-            self.lock_marmot()
-                .ratchet_tree_custody
-                .insert(rec.custody_id, None);
-        }
-        Ok(())
     }
 }
 

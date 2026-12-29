@@ -13,6 +13,7 @@
 
 use crate::fault_storage::open_observer;
 use cgka_engine::Engine;
+use cgka_engine::convergence::V1_MAX_REWIND_COMMITS;
 use cgka_traits::app_components::{
     AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
     encode_nostr_routing_v1,
@@ -25,12 +26,15 @@ use cgka_traits::engine::{
 use cgka_traits::error::EngineError;
 use cgka_traits::group::Group;
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
-use cgka_traits::storage::{GroupStorage, MessageStorage, StorageError, StorageProvider};
+use cgka_traits::storage::{
+    GroupStorage, MessageStorage, OutboundIntentStorage, StorageError, StorageProvider,
+};
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use storage_sqlite::SqliteAccountStorage;
 
 use crate::support;
+use std::collections::BTreeSet;
 use support::committed_roster::checked_committed_roster;
 use support::{MockPeeler, pad32, selfremove_registry};
 
@@ -338,6 +342,42 @@ fn cheap_pass_is_idempotent_and_never_demotes_a_live_group() {
         .expect("second cheap pass");
     assert!(reopened.unhydrated_group_ids().is_empty());
     assert!(reopened.members(&group_id).is_ok());
+}
+
+/// Hydration may still undo an interrupted apply of an older version, which
+/// lowers the stored epoch. So until then no own commit counts as too old to be
+/// rolled back, and the sweep keeps its intent.
+#[test]
+fn an_unhydrated_group_keeps_the_intents_of_its_own_commits() {
+    let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
+    let mut initial = build_engine(storage.clone());
+    let group_id = create_confirmed_group(&mut initial, false);
+    // One commit more than can be rolled back, so the first one's intent is due.
+    for index in 0..=V1_MAX_REWIND_COMMITS {
+        rename_group(&mut initial, &group_id, &format!("name {index}"));
+    }
+    drop(initial);
+    let source_epochs = || {
+        let intents = storage.list_own_commit_intents(Some(&group_id)).unwrap();
+        let epochs = intents.iter().map(|intent| intent.source_epoch.0);
+        epochs.collect::<BTreeSet<_>>()
+    };
+
+    let mut reopened = build_engine(storage.clone());
+    reopened
+        .hydrate_stable_groups_from_storage()
+        .expect("cheap pass");
+    assert_eq!(reopened.unhydrated_group_ids(), vec![group_id.clone()]);
+    reopened
+        .reissue_superseded_own_commits_from_state()
+        .expect("sweep before hydration");
+    assert_eq!(source_epochs(), (0..=V1_MAX_REWIND_COMMITS).collect());
+
+    reopened.ensure_hydrated(&group_id).expect("hydrate");
+    reopened
+        .reissue_superseded_own_commits_from_state()
+        .expect("sweep after hydration");
+    assert_eq!(source_epochs(), (1..=V1_MAX_REWIND_COMMITS).collect());
 }
 
 #[test]
@@ -903,7 +943,18 @@ fn stale_route_stamp_triggers_backfill_repair_after_restart() {
     // Simulate a crash between the rotation commit apply and the post-commit
     // route refresh: the current route's row is missing, and the surviving
     // prior row's epoch stamp lags the record epoch.
-    storage.delete_transport_group_route(&ROTATED).unwrap();
+    let prior = storage
+        .list_transport_group_routes()
+        .unwrap()
+        .into_iter()
+        .find(|route| route.transport_group_id != ROTATED)
+        .expect("the rotation keeps the prior route");
+    storage
+        .delete_transport_group_routes_for_group(&group_id)
+        .unwrap();
+    storage
+        .put_transport_group_route(&prior.transport_group_id, &group_id, prior.source_epoch)
+        .unwrap();
 
     let mut reopened = build_routed_engine(storage.clone());
     reopened

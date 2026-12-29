@@ -9,7 +9,6 @@
 //! executor can schedule the engine operation on a blocking worker.
 
 use crate::app_components::AppComponentData;
-use crate::capabilities::CapabilityRequirement;
 use crate::convergence_pass::DurableConvergencePass;
 use crate::engine::{GroupEvent, SendIntent};
 use crate::group::Group;
@@ -242,13 +241,6 @@ pub trait GroupStorage {
 
     fn list_transport_group_routes(&self) -> StorageResult<Vec<TransportGroupRoute>> {
         Ok(Vec::new())
-    }
-
-    /// Retire one route (routing-v1: a prior address stops being accepted
-    /// once no epoch using it remains in either retained-history window).
-    fn delete_transport_group_route(&self, transport_group_id: &[u8]) -> StorageResult<()> {
-        let _ = transport_group_id;
-        Ok(())
     }
 
     /// Retire every route of `group_id` whose `source_epoch` is below
@@ -489,25 +481,6 @@ pub trait MessageStorage {
         self.delete_message(&record.id)
     }
 
-    /// [`Self::release_message_for_replay`] for a row whose release the engine
-    /// judged not to be evidence that this device is missing history it could
-    /// open — today, traffic that may predate this copy's Welcome
-    /// (`Group::transport_message_predates_local_copy`).
-    ///
-    /// The release itself is identical: the same receipt obsolescence, and the
-    /// id stays eligible for exact-id redelivery. A backend that turns its
-    /// release evidence into a recovery demand (an epoch-gap backfill) must not
-    /// raise one from this release as stall evidence. It may still raise one
-    /// when that demand is the only thing that re-owes the released message.
-    /// The default delegates, so a backend that does not distinguish keeps the
-    /// conservative behavior.
-    fn release_message_for_replay_without_stall_evidence(
-        &self,
-        record: &MessageRecord,
-    ) -> StorageResult<()> {
-        self.release_message_for_replay(record)
-    }
-
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()>;
     fn list_messages(
         &self,
@@ -651,10 +624,6 @@ pub trait MessageStorage {
         after: Option<&MessageId>,
         limit: usize,
     ) -> StorageResult<Vec<crate::app_event::PendingAppMessageAuthority>>;
-
-    /// Acknowledge app-visible outputs only after their app projection has
-    /// committed. Unknown ids are harmless so replay remains idempotent.
-    fn delete_pending_application_events(&self, ids: &[MessageId]) -> StorageResult<()>;
 
     /// Persist a bounded terminal duplicate-detection marker for inbound
     /// protocol material that cannot be associated with a durable group
@@ -1035,11 +1004,6 @@ pub struct DisbandCandidate {
 
 pub trait DisbandCandidateStorage {
     fn put_disband_candidate(&self, candidate: &DisbandCandidate) -> StorageResult<()>;
-    fn disband_candidate(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<DisbandCandidate>>;
     fn list_disband_candidates(&self, group_id: &GroupId) -> StorageResult<Vec<DisbandCandidate>>;
     fn clear_disband_candidates(&self, group_id: &GroupId) -> StorageResult<()>;
 }
@@ -1096,38 +1060,6 @@ pub trait WelcomeStorage {
     fn put_welcome(&self, welcome: &PendingWelcome) -> StorageResult<()>;
     fn take_welcome(&self, id: &MessageId) -> StorageResult<PendingWelcome>;
     fn list_welcomes(&self) -> StorageResult<Vec<PendingWelcome>>;
-}
-
-// ── CapabilityStorage ───────────────────────────────────────────────────────
-
-/// Feature registry.
-///
-/// Members' capabilities are not stored: the engine reads them from each
-/// current leaf of the MLS tree, so every device of an account counts on its
-/// own.
-pub trait CapabilityStorage {
-    fn register_feature(
-        &self,
-        feature: crate::capabilities::Feature,
-        req: CapabilityRequirement,
-    ) -> StorageResult<()>;
-
-    fn feature_requirement(
-        &self,
-        feature: &crate::capabilities::Feature,
-    ) -> StorageResult<Option<CapabilityRequirement>>;
-}
-
-// ── ConvergencePolicyStorage ────────────────────────────────────────────────
-
-/// Durable per-group convergence policy.
-///
-/// The storage layer keeps opaque bytes so `cgka_traits` does not need to own
-/// the engine's policy schema. Engines are responsible for versioned
-/// serialization and validation.
-pub trait ConvergencePolicyStorage {
-    fn put_convergence_policy(&self, group_id: &GroupId, policy: &[u8]) -> StorageResult<()>;
-    fn convergence_policy(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>>;
 }
 
 // ── MemberValidationCacheStorage ────────────────────────────────────────────
@@ -1837,7 +1769,6 @@ pub trait ConvergencePassStorage {
     fn convergence_pass(&self, group_id: &GroupId)
     -> StorageResult<Option<DurableConvergencePass>>;
     fn put_convergence_pass(&self, pass: &DurableConvergencePass) -> StorageResult<()>;
-    fn list_convergence_passes(&self) -> StorageResult<Vec<DurableConvergencePass>>;
     fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()>;
 }
 
@@ -2012,16 +1943,6 @@ pub trait RatchetTreeCustodyStorage {
         custody_id: &str,
         observed_at: u64,
     ) -> StorageResult<()>;
-
-    /// Condemn unreleased outbound blobs for `group_id` (clearing `ciphertext`
-    /// while preserving deletion keys and verified/attempted locators) and clear
-    /// local custody rows, while keeping `Released` blobs intact until `available_until`.
-    fn condemn_group_ratchet_tree_blobs(
-        &self,
-        group_id: &GroupId,
-        reason: &str,
-        now: u64,
-    ) -> StorageResult<()>;
 }
 
 // ── StorageProvider aggregate ───────────────────────────────────────────────
@@ -2048,7 +1969,6 @@ pub struct GroupWriteGeneration {
 /// isolated in-memory OpenMLS store for speculative copy-on-write probes.
 pub struct GroupStateImage<M> {
     pub group: Group,
-    pub convergence_policy: Option<Vec<u8>>,
     pub validated_tree_marker: Option<Vec<u8>>,
     pub openmls: M,
 }
@@ -2077,8 +1997,6 @@ pub trait StorageProvider:
     + DisbandCandidateStorage
     + DisbandTombstoneStorage
     + WelcomeStorage
-    + CapabilityStorage
-    + ConvergencePolicyStorage
     + ConvergencePassStorage
     + DeferredPeelGenerationStorage
     + MemberValidationCacheStorage

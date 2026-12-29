@@ -24,21 +24,12 @@ pub const V1_SETTLEMENT_QUIESCENCE_MS: u64 = 1_000;
 /// Adopted v1 absolute convergence-pass cap, in milliseconds.
 pub const V1_MAX_CONVERGENCE_PASS_MS: u64 = 5_000;
 
-const fn v1_max_convergence_pass_ms() -> u64 {
-    V1_MAX_CONVERGENCE_PASS_MS
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalizationPolicy {
     pub convergence: ConvergencePolicy,
     pub app_message_past_epoch_limit: u64,
     pub settlement_quiescence_ms: u64,
     /// Immutable upper bound from pass admission to the frozen selection set.
-    ///
-    /// The serde default is only for records written before this field existed;
-    /// policy validation still requires exact equality with the adopted v1
-    /// policy.
-    #[serde(default = "v1_max_convergence_pass_ms")]
     pub max_convergence_pass_ms: u64,
 }
 
@@ -148,7 +139,6 @@ pub enum ConvergenceStatus {
 pub struct CanonicalizationInput {
     pub state: CanonicalizationState,
     pub pending_messages: Vec<PeeledMessage>,
-    pub outbound_intents: Vec<OutboundIntent>,
     pub candidate_branches: Vec<BranchCandidate>,
     pub policy: CanonicalizationPolicy,
     pub now_ms: u64,
@@ -209,13 +199,6 @@ impl PeeledMessage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum OutboundIntent {
-    SendAppMessage { payload: String },
-    CreateCommit { change: String },
-    PublishProposal { proposal: String },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MessageKind {
     Commit,
@@ -245,8 +228,6 @@ pub struct CanonicalizationResult {
     pub invalidated_app_messages: Vec<InvalidatedAppMessage>,
     pub dropped_messages: Vec<DroppedMessage>,
     pub already_seen: Vec<AlreadySeen>,
-    pub queued_outbound_intents: Vec<OutboundIntent>,
-    pub publishable_outbound_messages: Vec<OutboundIntent>,
     pub errors: Vec<CanonicalizationError>,
     /// OpenMLS candidate replay probes consumed by this stored pass. Pure
     /// symbolic canonicalization reports zero.
@@ -316,13 +297,9 @@ pub enum DeferredMessageReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CanonicalizationError {
-    UnsupportedPolicy,
     MissingRetainedAnchor,
     MissingOwnCommitCheckpoint,
     CandidateStateUnavailable,
-    MlsValidationFailed,
-    OutboundIntentStale,
-    StorageUnavailable,
 }
 
 pub fn canonicalize(input: CanonicalizationInput) -> CanonicalizationResult {
@@ -450,8 +427,6 @@ fn canonicalize_internal(
         invalidated_app_messages: Vec::new(),
         dropped_messages: Vec::new(),
         already_seen,
-        queued_outbound_intents: Vec::new(),
-        publishable_outbound_messages: Vec::new(),
         errors: Vec::new(),
         #[cfg(feature = "test-conformance-snapshot")]
         replay_probe_count: 0,
@@ -564,12 +539,6 @@ fn canonicalize_internal(
     //   disposition AND no blocking error remains.
     result.convergence_status =
         convergence_status_for_result(&input, &input.pending_messages, &result);
-
-    if result.convergence_status == ConvergenceStatus::Settled {
-        result.publishable_outbound_messages = input.outbound_intents;
-    } else {
-        result.queued_outbound_intents = input.outbound_intents;
-    }
 
     result.sort();
     result
@@ -1238,8 +1207,6 @@ impl CanonicalizationResult {
         self.invalidated_app_messages.sort();
         self.dropped_messages.sort();
         self.already_seen.sort();
-        self.queued_outbound_intents.sort();
-        self.publishable_outbound_messages.sort();
         self.errors.sort();
     }
 }
@@ -1262,22 +1229,6 @@ mod witness_window_tests {
             max_convergence_pass_ms: 5_000,
         };
         assert_eq!(CanonicalizationPolicy::default(), pinned);
-        // Policies saved before the absolute pass cap existed inherit the
-        // adopted value, rather than silently disabling that bound.
-        let older: CanonicalizationPolicy = serde_json::from_str(
-            r#"{
-                "convergence": {
-                    "max_rewind_commits": 5,
-                    "witness_quorum_senders_per_epoch": 2,
-                    "witness_quorum_epochs": 1,
-                    "max_witness_override_depth": 1
-                },
-                "app_message_past_epoch_limit": 5,
-                "settlement_quiescence_ms": 1000
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(older, pinned);
         assert!(CanonicalizationPolicy::default().ensure_pinned_v1().is_ok());
         assert_eq!(
             CanonicalizationPolicy {

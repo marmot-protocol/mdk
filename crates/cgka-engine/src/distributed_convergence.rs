@@ -350,7 +350,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(None);
         }
         let tip = self.convergence_tip_epoch(group_id)?;
-        let policy = self.convergence_policy_for_group(group_id)?;
+        let policy = self.convergence_policy.clone();
         let now = self.convergence_now();
         let (pass, opened) = self.load_or_open_convergence_pass(group_id, tip, &policy, now)?;
         if opened {
@@ -469,7 +469,8 @@ impl<S: StorageProvider> Engine<S> {
         Ok(true)
     }
 
-    /// Install the process-wide convergence policy.
+    /// Install the engine's convergence policy. It holds for every group: the
+    /// protocol pins it, and no group negotiates one.
     ///
     /// Normal builds accept only the pinned v1 baseline. Test harnesses built
     /// with `test-policy-overrides` may override it for instant settlement and
@@ -485,49 +486,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
-    /// Persist a per-group convergence policy.
-    ///
-    /// Same acceptance rules as [`Self::set_convergence_policy`]. Under v1 the
-    /// policy is not group-negotiated; normal builds reject any non-baseline
-    /// value so a stored override cannot fork honest clients.
-    pub fn set_group_convergence_policy(
-        &mut self,
-        group_id: &GroupId,
-        policy: CanonicalizationPolicy,
-    ) -> Result<(), OpenMlsProjectionError> {
-        // Promote a seeded-but-unhydrated group first (mdk#1161) so the audit
-        // context snapshot below reads validated state; a hydration failure
-        // quarantines and the write proceeds as it does for quarantined
-        // groups today (the policy is durable config, not group state).
-        let _ = self.ensure_hydrated(group_id);
-        // Unlike the other reasons, a failed rewind restore (mdk#3272) kept a
-        // snapshot that carries the policy row, and the next open restores it,
-        // so a write now would be silently undone.
-        if self.quarantined_reason(group_id)
-            == Some(cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed)
-        {
-            return Err(OpenMlsProjectionError::MissingGroup);
-        }
-        self.accept_convergence_policy(&policy)?;
-        self.storage
-            .put_convergence_policy(group_id, &encode_convergence_policy(&policy)?)
-            .map_err(storage_projection_error)?;
-        self.invalidate_deferred_peel_candidate_cache(group_id);
-        let mut context = self
-            .audit_group_context_snapshot(group_id)
-            .unwrap_or_default();
-        context.convergence_max_rewind_commits = Some(policy.convergence.max_rewind_commits);
-        self.audit_group(
-            group_id,
-            marmot_forensics::AuditEventKind::GroupContext {
-                reason: "set_group_convergence_policy".to_string(),
-                context,
-            },
-        );
-        Ok(())
-    }
-
-    /// Fail closed before a policy can drive branch selection or be persisted.
+    /// Fail closed before a policy can drive branch selection.
     fn accept_convergence_policy(
         &self,
         policy: &CanonicalizationPolicy,
@@ -559,73 +518,19 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
-    /// Load and accept the group's convergence policy without the live-group
-    /// gate. Used by hydration while a group is still quarantined (it must
-    /// inspect pending convergence work before clearing quarantine).
-    pub(crate) fn convergence_policy_for_group_ungated(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<CanonicalizationPolicy, OpenMlsProjectionError> {
-        self.convergence_policy_for_group_on_storage(&self.storage, group_id)
-    }
-
-    pub(crate) fn convergence_policy_for_group_on_storage(
-        &self,
-        storage: &S,
-        group_id: &GroupId,
-    ) -> Result<CanonicalizationPolicy, OpenMlsProjectionError> {
-        let Some(policy_bytes) = storage
-            .convergence_policy(group_id)
-            .map_err(storage_projection_error)?
-        else {
-            // Validate the in-memory default too, so a bad policy set via
-            // `set_convergence_policy` fails closed at read rather than driving
-            // branch selection.
-            let policy = self.convergence_policy.clone();
-            self.accept_convergence_policy(&policy)?;
-            return Ok(policy);
-        };
-        let policy = decode_convergence_policy(&policy_bytes)?;
-        self.accept_convergence_policy(&policy)?;
-        Ok(policy)
-    }
-
     pub(crate) fn retain_current_epoch_snapshot_on_storage(
         &self,
         storage: &S,
         group_id: &GroupId,
         epoch: EpochId,
     ) -> Result<(), cgka_traits::error::EngineError> {
-        let policy = self
-            .convergence_policy_for_group_on_storage(storage, group_id)
-            .map_err(|error| {
-                cgka_traits::error::EngineError::Backend(format!(
-                    "load convergence policy: {error}"
-                ))
-            })?;
         retain_current_group_epoch_snapshot(
             storage,
             group_id,
             epoch.0,
-            policy.convergence.max_rewind_commits,
+            self.convergence_policy.convergence.max_rewind_commits,
         )
         .map_err(cgka_traits::error::EngineError::Storage)
-    }
-
-    pub(crate) fn convergence_policy_for_group(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<CanonicalizationPolicy, OpenMlsProjectionError> {
-        // Quarantined groups are hidden from every live surface (mdk#364): do
-        // not read or return a default/stored policy that could drive rewind
-        // retention or branch selection.
-        self.ensure_group_live(group_id).map_err(|e| match e {
-            cgka_traits::error::EngineError::UnknownGroup(_) => {
-                OpenMlsProjectionError::MissingGroup
-            }
-            other => OpenMlsProjectionError::Storage(format!("{other}")),
-        })?;
-        self.convergence_policy_for_group_ungated(group_id)
     }
 
     #[doc(hidden)]
@@ -655,8 +560,8 @@ impl<S: StorageProvider> Engine<S> {
         message: TransportMessage,
     ) -> Result<(), OpenMlsProjectionError> {
         // Promote a seeded-but-unhydrated group before persisting convergence
-        // input against it (mdk#1161): the group's interrupted probe/apply
-        // recovery must run before any of its stored state is extended.
+        // input against it (mdk#1161): an interrupted apply must be undone
+        // before any of the group's stored state is extended.
         self.ensure_hydrated_for_convergence(group_id)?;
         self.buffer_openmls_convergence_message_with_time(
             group_id,
@@ -813,7 +718,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok((ConvergenceAdmissionOutcome::Retained, false));
         }
         let tip = self.convergence_tip_epoch(group_id)?;
-        let policy = self.convergence_policy_for_group(group_id)?;
+        let policy = self.convergence_policy.clone();
         let (pass, opened) = self.load_or_open_convergence_pass(group_id, tip, &policy, now)?;
         let Some(mut pass) = pass else {
             return Ok((ConvergenceAdmissionOutcome::Retained, opened));
@@ -1836,7 +1741,7 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         let previous_tip = self.convergence_tip_epoch(group_id)?;
-        let policy = self.convergence_policy_for_group(group_id)?;
+        let policy = self.convergence_policy.clone();
         let (pass, opened) =
             self.load_or_open_convergence_pass(group_id, previous_tip, &policy, now)?;
         if opened {
@@ -2200,7 +2105,6 @@ impl<S: StorageProvider> Engine<S> {
             self.storage.as_ref(),
             group_id,
             state,
-            vec![],
             policy,
             now_ms,
             options,
@@ -3135,8 +3039,6 @@ fn waiting_result(current_tip: u64) -> CanonicalizationResult {
         invalidated_app_messages: Vec::new(),
         dropped_messages: Vec::new(),
         already_seen: Vec::new(),
-        queued_outbound_intents: Vec::new(),
-        publishable_outbound_messages: Vec::new(),
         errors: Vec::new(),
         #[cfg(feature = "test-conformance-snapshot")]
         replay_probe_count: 0,
@@ -3182,33 +3084,10 @@ fn app_invalidation_reason(reason: InvalidatedAppMessageReason) -> AppMessageInv
 
 fn canonicalization_error_tag(error: CanonicalizationError) -> &'static str {
     match error {
-        CanonicalizationError::UnsupportedPolicy => "unsupported_policy",
         CanonicalizationError::MissingRetainedAnchor => "missing_retained_anchor",
         CanonicalizationError::MissingOwnCommitCheckpoint => "missing_own_commit_checkpoint",
         CanonicalizationError::CandidateStateUnavailable => "candidate_state_unavailable",
-        CanonicalizationError::MlsValidationFailed => "mls_validation_failed",
-        CanonicalizationError::OutboundIntentStale => "outbound_intent_stale",
-        CanonicalizationError::StorageUnavailable => "storage_unavailable",
     }
-}
-
-fn encode_convergence_policy(
-    policy: &CanonicalizationPolicy,
-) -> Result<Vec<u8>, OpenMlsProjectionError> {
-    serde_json::to_vec(policy).map_err(|e| OpenMlsProjectionError::Serialize(format!("{e:?}")))
-}
-
-fn decode_convergence_policy(
-    bytes: &[u8],
-) -> Result<CanonicalizationPolicy, OpenMlsProjectionError> {
-    let policy: CanonicalizationPolicy = serde_json::from_slice(bytes)
-        .map_err(|e| OpenMlsProjectionError::Serialize(format!("{e:?}")))?;
-    // A stored policy that violates the witness-override bound must not drive branch
-    // selection; reject it at read time.
-    policy
-        .validate()
-        .map_err(|e| OpenMlsProjectionError::InvalidPolicy(e.to_string()))?;
-    Ok(policy)
 }
 
 #[cfg(test)]

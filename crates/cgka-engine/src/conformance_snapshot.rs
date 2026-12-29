@@ -697,21 +697,17 @@ pub(crate) fn capture_structural_progress_snapshot<S: StorageProvider>(
     // load of it (mdk#2684), so it is runnable work, not a wait.
     let mut failed_pass_reopens = false;
     if let Some(active) = pass.as_mut().filter(|pass| pass.is_active()) {
-        let policy = engine
-            .convergence_policy_for_group(group_id)
-            .map_err(|error| {
-                EngineError::Backend(format!("load convergence policy for snapshot: {error}"))
-            })?;
+        let policy = &engine.convergence_policy;
         crate::distributed_convergence::normalize_convergence_pass_for_runtime(
             active,
-            &policy,
+            policy,
             now,
             engine.convergence_clock_instance_id,
         );
         failed_pass_reopens = active.retry.is_some()
             && matches!(epoch_state, EpochState::Stable { .. })
             && engine
-                .failed_convergence_pass_new_input(active, &policy)
+                .failed_convergence_pass_new_input(active, policy)
                 .map_err(|error| {
                     EngineError::Backend(format!("read failed pass input for snapshot: {error}"))
                 })?;

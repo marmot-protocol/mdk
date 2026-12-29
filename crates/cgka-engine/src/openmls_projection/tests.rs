@@ -226,8 +226,6 @@ fn replay_messages_non_openmls_payload_error_omits_message_id() {
         invalidated_app_messages: Vec::new(),
         dropped_messages: Vec::new(),
         already_seen: Vec::new(),
-        queued_outbound_intents: Vec::new(),
-        publishable_outbound_messages: Vec::new(),
         errors: Vec::new(),
         #[cfg(feature = "test-conformance-snapshot")]
         replay_probe_count: 0,

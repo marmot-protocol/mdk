@@ -86,8 +86,8 @@ fn replay_fingerprint_on_connection(
 /// What a snapshot captures — and therefore what its rollback later rewrites.
 #[derive(Clone, Copy)]
 pub(super) enum SnapshotScope {
-    /// Everything: group record, message ledger, outbound queue, member
-    /// capabilities, convergence policy, validation marker, OpenMLS values.
+    /// Everything: group record, message ledger, outbound queue, validation
+    /// marker, OpenMLS values.
     Full,
     /// Canonical group state only. The message ledger and outbound queue are
     /// not captured, and rolling back to such a snapshot leaves the live
@@ -159,7 +159,6 @@ fn capture_snapshot(
         ),
         SnapshotScope::GroupState => (None, None),
     };
-    let convergence_policy = convergence_policy(conn, group_id)?;
     let validated_tree_marker = validated_tree_marker(conn, group_id)?;
     let openmls_values = openmls_values(conn, &mls_group_key)?;
 
@@ -167,7 +166,6 @@ fn capture_snapshot(
         group,
         messages,
         queued_outbound,
-        convergence_policy,
         validated_tree_marker,
         openmls_values,
     })
@@ -252,19 +250,6 @@ fn queued_outbound(
         });
     }
     Ok(queued)
-}
-
-fn convergence_policy(
-    tx: &rusqlite::Connection,
-    group_id: &GroupId,
-) -> StorageResult<Option<Vec<u8>>> {
-    tx.query_row_cached(
-        "SELECT policy FROM cgka_convergence_policies WHERE group_id = ?1",
-        params![group_id.as_slice()],
-        |row| row.get(0),
-    )
-    .optional()
-    .storage()
 }
 
 fn validated_tree_marker(

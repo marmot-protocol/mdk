@@ -1674,7 +1674,6 @@ fn fuzz_openmls_replay_and_canonicalization(
         candidate_paths: paths,
         pending_messages: messages[split..].to_vec(),
         already_delivered_app_ids: BTreeSet::new(),
-        outbound_intents: Vec::new(),
         policy: CanonicalizationPolicy::default(),
         now_ms: 2_000,
     };
@@ -1683,7 +1682,6 @@ fn fuzz_openmls_replay_and_canonicalization(
         &storage,
         &tpl.group_a,
         state,
-        Vec::new(),
         CanonicalizationPolicy::default(),
         2_000,
     );

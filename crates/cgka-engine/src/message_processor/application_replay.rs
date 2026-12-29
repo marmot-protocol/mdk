@@ -216,9 +216,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(AdvanceConvergenceStatus::Settled);
         }
         let tip = self.live_group_record(group_id)?.epoch.0;
-        let policy = self
-            .convergence_policy_for_group(group_id)
-            .map_err(replay_error)?;
+        let policy = self.convergence_policy.clone();
         let profile = ReplayProfilePolicy {
             reject_legacy_group_additions: self.new_protocol_profile
                 == cgka_traits::group::ProtocolProfile::Current,

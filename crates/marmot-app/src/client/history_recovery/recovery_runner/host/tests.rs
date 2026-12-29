@@ -5594,7 +5594,7 @@ async fn paused_released_receipt_appears_in_account_recovery_status_without_rela
         )))
         .unwrap();
     storage
-        .release_message_for_replay_without_stall_evidence(&cgka_traits::MessageRecord {
+        .release_message_for_replay(&cgka_traits::MessageRecord {
             id: cgka_traits::types::MessageId::new(released_event_id.to_vec()),
             group_id: group,
             epoch: cgka_traits::EpochId(1),
@@ -5632,6 +5632,10 @@ async fn paused_released_receipt_appears_in_account_recovery_status_without_rela
             .catching_up_group_ids_hex
             .contains(&group_hex),
         "chat that gained debt via a released receipt while paused must appear in account_recovery_status"
+    );
+    assert!(
+        ledger.pending_epoch_backfill_intents().unwrap().is_empty(),
+        "the status must come from the coverage, not from an armed epoch gap"
     );
 }
 

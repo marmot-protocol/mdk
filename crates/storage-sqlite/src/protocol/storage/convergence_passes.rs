@@ -31,17 +31,6 @@ impl ConvergencePassStorage for SqliteAccountStorage {
         Ok(())
     }
 
-    fn list_convergence_passes(&self) -> StorageResult<Vec<DurableConvergencePass>> {
-        let connection = self.lock()?;
-        let mut statement = connection
-            .prepare_cached("SELECT record FROM cgka_convergence_passes ORDER BY group_id")
-            .storage()?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?;
-        rows.map(|row| deserialize(&row.storage()?)).collect()
-    }
-
     fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()> {
         self.lock()?
             .execute_cached(
@@ -102,7 +91,6 @@ mod tests {
             store.convergence_pass(&group.id).unwrap(),
             Some(pass.clone())
         );
-        assert_eq!(store.list_convergence_passes().unwrap(), vec![pass.clone()]);
 
         // A failed batch's retry state rides in the same row (mdk#2684).
         pass.phase = ConvergencePassPhase::Resolving;

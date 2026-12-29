@@ -1447,11 +1447,8 @@ impl<S: StorageProvider> Engine<S> {
             } else if msg_epoch >= current_epoch {
                 true
             } else {
-                let policy = self
-                    .convergence_policy_for_group(&group_id)
-                    .map_err(|e| EngineError::Backend(format!("load convergence policy: {e}")))?;
                 let within_rewind_horizon = current_epoch.0.saturating_sub(msg_epoch.0)
-                    <= policy.convergence.max_rewind_commits;
+                    <= self.convergence_policy.convergence.max_rewind_commits;
                 if !within_rewind_horizon {
                     false
                 } else {
@@ -3383,8 +3380,6 @@ mod tests {
             invalidated_app_messages: vec![],
             dropped_messages: vec![],
             already_seen: vec![],
-            queued_outbound_intents: vec![],
-            publishable_outbound_messages: vec![],
             errors: vec![],
             #[cfg(feature = "test-conformance-snapshot")]
             replay_probe_count: 0,

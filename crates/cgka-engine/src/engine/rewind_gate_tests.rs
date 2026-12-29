@@ -7,7 +7,6 @@
 use super::test_support::{
     PassthroughPeeler, SeedProofSigner, carried as shared_carried, signing_key,
 };
-use crate::canonicalization::CanonicalizationPolicy;
 use crate::openmls_projection::OpenMlsProjectionError;
 use crate::{Engine, EngineBuilder};
 use cgka_traits::engine::{
@@ -160,10 +159,6 @@ fn a_group_that_no_open_could_restore_is_refused_for_the_session() {
             "{gate} must refuse the group, got {result:?}"
         );
     };
-    missing(
-        alice.set_group_convergence_policy(&group, CanonicalizationPolicy::default()),
-        "set_group_convergence_policy",
-    );
     missing(
         alice.buffer_openmls_convergence_message(&group, msg),
         "buffer_openmls_convergence_message",

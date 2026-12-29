@@ -774,7 +774,6 @@ fn run_child_case(database: &Path) {
             &carol_storage,
             &group_id,
             state,
-            vec![],
             policy.clone(),
             3_000_000,
         )

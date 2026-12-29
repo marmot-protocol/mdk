@@ -192,10 +192,6 @@ impl GroupStorage for SqliteAccountStorage {
         super::transport_routes::list(self)
     }
 
-    fn delete_transport_group_route(&self, transport_group_id: &[u8]) -> StorageResult<()> {
-        super::transport_routes::delete_route(self, transport_group_id)
-    }
-
     fn delete_transport_group_routes_below_epoch(
         &self,
         group_id: &GroupId,
@@ -299,8 +295,8 @@ mod tests {
     use cgka_traits::capabilities::Capability;
     use cgka_traits::group::{DisbandTombstone, ProtocolProfile};
     use cgka_traits::storage::{
-        ConvergencePolicyStorage, GroupStorage, MessageStorage, OutboundIntentStorage,
-        StorageError, StorageProvider, TransportGroupRoute,
+        GroupStorage, MessageStorage, OutboundIntentStorage, StorageError, StorageProvider,
+        TransportGroupRoute,
     };
     use cgka_traits::transport::Timestamp;
     use cgka_traits::types::{EpochId, MemberId};
@@ -477,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_group_route_retirement_is_per_route_and_per_epoch_window() {
+    fn transport_group_route_retirement_is_per_group_and_per_epoch_window() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 1);
         store.put_group(&group).unwrap();
@@ -492,8 +488,8 @@ mod tests {
             record_reconciliation_item(&store, route_id, route_id);
         }
 
-        // Bulk retirement below the retention cutoff touches only the named
-        // group; the bystander's old route survives.
+        // Retirement below the retention cutoff touches only the named group;
+        // the bystander's old route survives.
         store
             .delete_transport_group_routes_below_epoch(&group.id, EpochId(7))
             .unwrap();
@@ -506,19 +502,9 @@ mod tests {
             ]
         );
         assert_eq!(reconciliation_row_counts(&store, [0x01; 32]), (0, 0));
-        assert_eq!(reconciliation_row_counts(&store, [0x04; 32]), (1, 1));
-
-        // Single-route retirement.
-        store.delete_transport_group_route(&[0x02; 32]).unwrap();
-        assert_eq!(
-            sorted_routes(&store),
-            vec![
-                route([0x03; 32], &group.id, 12),
-                route([0x04; 32], &bystander.id, 1),
-            ]
-        );
-        assert_eq!(reconciliation_row_counts(&store, [0x02; 32]), (0, 0));
-        assert_eq!(reconciliation_row_counts(&store, [0x03; 32]), (1, 1));
+        for kept in [[0x02; 32], [0x03; 32], [0x04; 32]] {
+            assert_eq!(reconciliation_row_counts(&store, kept), (1, 1));
+        }
     }
 
     #[test]
@@ -530,7 +516,7 @@ mod tests {
         record_reconciliation_item(&store, [0xAA; 32], [0xBB; 32]);
 
         let result: Result<(), StorageError> = store.with_transaction(|storage| {
-            storage.delete_transport_group_route(&[0xAA; 32])?;
+            storage.delete_transport_group_routes_for_group(&group.id)?;
             Err(StorageError::Backend("force rollback".to_string()))
         });
 
@@ -630,7 +616,6 @@ mod tests {
         store
             .put_queued_outbound_intent(&sample_queued_intent(mid(2), group.id.clone()))
             .unwrap();
-        store.put_convergence_policy(&group.id, b"policy").unwrap();
         (store, group)
     }
 
@@ -646,7 +631,6 @@ mod tests {
             store.list_queued_outbound_intents(&group.id).unwrap().len(),
             1
         );
-        assert!(store.convergence_policy(&group.id).unwrap().is_some());
         assert_eq!(
             store.list_group_snapshots(&group.id).unwrap(),
             vec!["anchor".to_owned()]
@@ -666,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn group_delete_cascades_messages_queued_policy_and_openmls_group_state() {
+    fn group_delete_cascades_messages_queue_and_openmls_group_state() {
         let (store, group) = group_with_dependents();
         let mls_group_id = write_epoch_zero_state(&store, &group);
         put_route(&store, 0xCC, &group.id, 1);
@@ -687,7 +671,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(store.convergence_policy(&group.id).unwrap().is_none());
         let state: Option<TestGroupState> = store.mls_storage().group_state(&mls_group_id).unwrap();
         assert!(state.is_none());
         assert!(store.list_transport_group_routes().unwrap().is_empty());

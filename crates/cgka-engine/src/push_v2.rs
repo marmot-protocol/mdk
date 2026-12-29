@@ -352,22 +352,14 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Read `is_pq_ciphersuite`, canonical ratchet-tree leaves, `0x8011`
     /// requirement, and convergence rollback horizon for `group_id`.
-    /// Reads the active ratchet tree cleanly after loading group policy.
     pub fn group_push_v2_context(
         &self,
         group_id: &GroupId,
     ) -> Result<GroupPushV2Context, EngineError> {
         self.ensure_group_live(group_id)?;
-        let policy = self
-            .convergence_policy_for_group(group_id)
-            .map_err(|e| match e {
-                crate::openmls_projection::OpenMlsProjectionError::MissingGroup => {
-                    EngineError::UnknownGroup(group_id.clone())
-                }
-                other => EngineError::Backend(format!("load convergence policy: {other}")),
-            })?;
+        let max_rewind_commits = self.convergence_policy.convergence.max_rewind_commits;
         self.with_mls_group(group_id, |mls_group| {
-            group_push_v2_context_from_mls_group(mls_group, policy.convergence.max_rewind_commits)
+            group_push_v2_context_from_mls_group(mls_group, max_rewind_commits)
         })
     }
 }

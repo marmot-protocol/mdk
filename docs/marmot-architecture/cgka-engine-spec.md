@@ -564,12 +564,9 @@ selected and applied.
 
 Required canonicalization errors:
 
-- `UnsupportedPolicy`
 - `MissingRetainedAnchor`
+- `MissingOwnCommitCheckpoint`
 - `CandidateStateUnavailable`
-- `MlsValidationFailed`
-- `OutboundIntentStale`
-- `StorageUnavailable`
 
 Dropped messages use explicit reasons:
 

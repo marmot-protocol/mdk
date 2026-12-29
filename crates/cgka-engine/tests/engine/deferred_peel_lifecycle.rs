@@ -933,35 +933,6 @@ fn unchanged_192_row_contested_backlog_enumerates_candidates_once() {
 }
 
 #[test]
-fn group_policy_change_invalidates_cached_candidate_enumeration() {
-    let (mut incumbent, _storage, group_id, _same_branch_peer) = contested_rival_app_backlog(192);
-
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
-    let before_change = incumbent.engine_metrics();
-    assert_eq!(before_change.deferred_peel_candidate_enumerations, 1);
-    assert_eq!(before_change.deferred_peel_candidate_cache_misses, 1);
-
-    let mut policy = CanonicalizationPolicy {
-        settlement_quiescence_ms: 0,
-        ..CanonicalizationPolicy::default()
-    };
-    policy.convergence.max_rewind_commits = 1;
-    incumbent
-        .set_group_convergence_policy(&group_id, policy)
-        .expect("test policy override accepted");
-
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
-    let after_change = incumbent.engine_metrics();
-    assert_eq!(
-        after_change.deferred_peel_candidate_enumerations, 2,
-        "a changed replay horizon must not reuse the prior enumeration"
-    );
-    assert_eq!(after_change.deferred_peel_candidate_cache_misses, 2);
-    assert_eq!(after_change.deferred_peel_candidate_cache_hits, 0);
-    assert_eq!(after_change.deferred_peel_candidate_cache_invalidations, 1);
-}
-
-#[test]
 fn changed_fingerprint_enumerates_exactly_one_new_candidate_generation() {
     let (mut incumbent, storage, group_id, mut same_branch_peer) = contested_rival_app_backlog(256);
 
@@ -5505,8 +5476,8 @@ fn deferred_peel_unattempted_row_at_same_epoch_tries_peel_before_residence_evict
 /// capacity under unchanged group state, redelivering an already-refused event
 /// returns `ResourceRefused` with `last_ingest_left_object_unpersisted() == true`
 /// without calling the peeler again. Unseen events (such as the missing
-/// unlocking commit) still peel normally, and recovery-context/policy
-/// invalidation or epoch advance re-enables peeling for the refused id.
+/// unlocking commit) still peel normally, and a changed recovery context or an
+/// epoch advance re-enables peeling for the refused id.
 #[test]
 fn capacity_refused_redelivery_skips_peeler_until_epoch_or_recovery_context_changes() {
     let (mut alice, mut carol, carol_storage, carol_peeler, group_id, commit2, commit3) =
@@ -5536,31 +5507,6 @@ fn capacity_refused_redelivery_skips_peeler_until_epoch_or_recovery_context_chan
         carol_peeler.attempts_for(&overflow.id),
         1,
         "10 deliveries under unchanged state must peel the refused event only once"
-    );
-
-    // Invalidating recovery/candidate contexts without advancing the epoch must
-    // clear the refusal cache so the next delivery peels again.
-    carol
-        .set_group_convergence_policy(
-            &group_id,
-            CanonicalizationPolicy {
-                settlement_quiescence_ms: 0,
-                ..CanonicalizationPolicy::default()
-            },
-        )
-        .unwrap();
-    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
-    assert!(carol.last_ingest_left_object_unpersisted());
-    assert_eq!(
-        carol_peeler.attempts_for(&overflow.id),
-        2,
-        "invalidating recovery contexts must re-enable peeling for the refused id"
-    );
-    assert!(capacity_refused(carol.ingest(overflow.clone()).unwrap()));
-    assert_eq!(
-        carol_peeler.attempts_for(&overflow.id),
-        2,
-        "re-refusal under the new unchanged state must re-cache the id"
     );
 
     // Adding and pruning a retained anchor without touching

@@ -36,7 +36,7 @@ use crate::canonicalization::{
     CanonicalizationError, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationResult,
     CanonicalizationState, ConvergenceStatus, DeferredMessage, DeferredMessageReason,
     DroppedMessage, DroppedMessageReason, InvalidatedAppMessageReason, MaterializedCandidate,
-    MessageKind, OutboundIntent, PeeledMessage, PeeledMessageKind,
+    MessageKind, PeeledMessage, PeeledMessageKind,
 };
 use crate::capability_manager::required_capabilities_from_group;
 use crate::commit_class::{
@@ -151,7 +151,6 @@ pub struct OpenMlsCanonicalizationBatch {
     /// pass (stored `Processed`), re-admitted for witness scoring only — never
     /// re-delivered. Empty for callers that pass only fresh messages.
     pub already_delivered_app_ids: BTreeSet<String>,
-    pub outbound_intents: Vec<OutboundIntent>,
     pub policy: CanonicalizationPolicy,
     pub now_ms: u64,
 }
@@ -1297,7 +1296,6 @@ fn canonicalize_openmls_batch_with_materialized(
     let input = CanonicalizationInput {
         state: batch.state,
         pending_messages,
-        outbound_intents: batch.outbound_intents,
         candidate_branches: vec![],
         policy: batch.policy,
         now_ms: batch.now_ms,
@@ -1319,7 +1317,6 @@ pub fn canonicalize_stored_openmls_messages<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
     state: CanonicalizationState,
-    outbound_intents: Vec<OutboundIntent>,
     policy: CanonicalizationPolicy,
     now_ms: u64,
 ) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
@@ -1327,7 +1324,6 @@ pub fn canonicalize_stored_openmls_messages<S: StorageProvider>(
         storage,
         group_id,
         state,
-        outbound_intents,
         policy,
         now_ms,
         StoredCanonicalizationOptions::default(),
@@ -2097,13 +2093,11 @@ fn historical_replay_start_epoch(
 
 fn missing_retained_anchor_result(
     state: CanonicalizationState,
-    outbound_intents: Vec<OutboundIntent>,
     policy: CanonicalizationPolicy,
     now_ms: u64,
 ) -> CanonicalizationResult {
     missing_required_state_result(
         state,
-        outbound_intents,
         policy,
         now_ms,
         CanonicalizationError::MissingRetainedAnchor,
@@ -2112,7 +2106,6 @@ fn missing_retained_anchor_result(
 
 fn missing_required_state_result(
     state: CanonicalizationState,
-    outbound_intents: Vec<OutboundIntent>,
     policy: CanonicalizationPolicy,
     now_ms: u64,
     error: CanonicalizationError,
@@ -2138,8 +2131,6 @@ fn missing_required_state_result(
         invalidated_app_messages: Vec::new(),
         dropped_messages: Vec::new(),
         already_seen: Vec::new(),
-        queued_outbound_intents: outbound_intents,
-        publishable_outbound_messages: Vec::new(),
         errors: vec![error],
         #[cfg(feature = "test-conformance-snapshot")]
         replay_probe_count: 0,

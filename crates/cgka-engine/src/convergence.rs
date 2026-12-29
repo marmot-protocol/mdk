@@ -42,7 +42,7 @@ impl Default for ConvergencePolicy {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConvergencePolicyError {
     /// `max_witness_override_depth` exceeds `max_rewind_commits`. The witness-quorum
-    /// boost is capped by group policy; if it could exceed the rollback horizon, app
+    /// boost is capped by the policy; if it could exceed the rollback horizon, app
     /// payload traffic could push a branch past an arbitrarily longer valid commit
     /// branch — the invariant at `spec/protocol-core/convergence.md` lines 119-120.
     #[error(
@@ -57,9 +57,9 @@ pub enum ConvergencePolicyError {
 
 impl ConvergencePolicy {
     /// Enforce the witness-override invariant as a hard policy bound: a witness-quorum
-    /// boost must never be able to push a branch past the rollback horizon. This is
-    /// checked when a stored policy is decoded and when a group policy is set, so an
-    /// out-of-bound policy can never drive branch selection.
+    /// boost must never be able to push a branch past the rollback horizon. The engine
+    /// checks this before it takes a policy, so an out-of-bound policy can never drive
+    /// branch selection.
     pub fn validate(&self) -> Result<(), ConvergencePolicyError> {
         if self.max_witness_override_depth > self.max_rewind_commits {
             return Err(ConvergencePolicyError::WitnessOverrideExceedsRewind {

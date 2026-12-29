@@ -330,12 +330,11 @@ Emitted when engine/session settings enter the engine, including session open an
 
 ### `group_context`
 
-Emitted when group-scoped settings/state should be explicit in the timeline, including group creation and
-`set_group_convergence_policy()`.
+Emitted when group-scoped settings/state should be explicit in the timeline, such as at group creation.
 
 | Field | Meaning |
 | --- | --- |
-| `reason` | Stable reason such as `create_group` or `set_group_convergence_policy`. |
+| `reason` | Stable reason such as `create_group`. |
 | `context` | `AuditGroupContext` snapshot. |
 
 ### `recorder_health`
@@ -896,12 +895,9 @@ Emitted when `select_canonical_branch` / canonicalization evaluates stored candi
 
 `error_kinds` values:
 
-- `unsupported_policy`
 - `missing_retained_anchor`
+- `missing_own_commit_checkpoint`
 - `candidate_state_unavailable`
-- `mls_validation_failed`
-- `outbound_intent_stale`
-- `storage_unavailable`
 
 Metadata notes:
 
@@ -1596,7 +1592,7 @@ metadata keys for indexing.
 | `epoch_state.reason` (historical) | `auto_commit_stage_failed`, `update_group_data_stage_failed` |
 | `group_state.change_kind` | `member_added`, `member_removed`, `member_left`, `admin_added`, `admin_removed`, `group_renamed`, `group_avatar_changed`, `message_retention_changed` |
 | `group_state.fields` | `members`, `membership`, `admins`, `name`, `avatar`, `message_retention` |
-| `convergence error_kinds` | `unsupported_policy`, `missing_retained_anchor`, `missing_own_commit_checkpoint`, `candidate_state_unavailable`, `mls_validation_failed`, `outbound_intent_stale`, `storage_unavailable` |
+| `convergence error_kinds` | `missing_retained_anchor`, `missing_own_commit_checkpoint`, `candidate_state_unavailable` |
 | `proposal_kind` | `add`, `update`, `remove`, `pre_shared_key`, `re_init`, `external_init`, `group_context_extensions`, `self_remove`, `app_ephemeral`, `app_data_update`, `custom` |
 | `new_state` | `sent`, `created`, `processed`, `failed`, `retryable`, `peel_deferred`, `epoch_invalidated` |
 | `ForkWinner` | `candidate`, `incumbent`, `missing_snapshot` |

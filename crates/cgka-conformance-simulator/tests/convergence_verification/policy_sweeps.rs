@@ -15,7 +15,6 @@ fn fixed_input() -> CanonicalizationInput {
             seen_message_ids: BTreeSet::new(),
         },
         pending_messages: vec![],
-        outbound_intents: vec![],
         candidate_branches: vec![BranchCandidate {
             id: "depth-boundary".into(),
             fork_epoch: 5,

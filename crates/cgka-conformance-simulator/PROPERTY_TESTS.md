@@ -65,11 +65,10 @@ model/production conversion helpers.
 
 ### `prop_quiescence_gate_controls_settlement`
 
-- Generates: a selected commit, an outbound app intent, a generated settlement window, and an early timestamp inside that
-  window.
-- Checks: before the window closes, convergence status stays `Syncing` and outbound work stays queued. At the window boundary,
-  the same input becomes `Settled` and releases outbound work.
-- Why: the engine should wait for branch races to settle before publishing queued local work.
+- Generates: a selected commit, a generated settlement window, and an early timestamp inside that window.
+- Checks: before the window closes, convergence status stays `Syncing`. At the window boundary, the same input becomes
+  `Settled`.
+- Why: the engine waits for branch races to settle before it publishes queued local work.
 
 ### `prop_capability_negotiation_matches_matrix`
 
