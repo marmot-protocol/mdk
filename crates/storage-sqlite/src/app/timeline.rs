@@ -45,7 +45,8 @@ use crate::{
         replace_encrypted_media_secret_references_tx,
         retire_unreferenced_encrypted_media_secret_epochs_tx,
     },
-    i64_to_u64, in_placeholders, optional_u64_to_i64, tags_from_json, u64_to_i64, unix_now_seconds,
+    i64_to_u64, in_placeholders, optional_u64_to_i64, tags_from_json, text_array, u64_to_i64,
+    unix_now_seconds,
 };
 use cgka_traits::app_event::{
     AppMessageRetentionDecision, EVENT_REF_TAG, MARMOT_APP_EVENT_KIND_AGENT_ITEM,
@@ -2278,39 +2279,45 @@ fn deleted_reaction_ids_for_target_chain_tx(
     if reactions.is_empty() || chain.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut delete_pairs = Vec::<(String, String)>::new();
     let delete_kind = u64_to_i64(MARMOT_APP_EVENT_KIND_DELETE)?;
-    let group_clause =
-        crate::app::reinit_lineage::group_in_clause("edges.group_id_hex", chain.len());
-    let chunk_limit = SQLITE_BIND_PARAMETER_CHUNK
-        .saturating_sub(chain.len())
-        .max(1);
-    for chunk in reactions.chunks(chunk_limit) {
-        let placeholders = in_placeholders(chunk.len());
-        let sql = format!(
-            "SELECT edges.target_message_id_hex, app_events.sender
-             FROM message_modifier_edges AS edges
-             JOIN app_events
-               ON app_events.group_id_hex = edges.group_id_hex
-              AND app_events.message_id_hex = edges.modifier_message_id_hex
-             WHERE {group_clause}
-               AND edges.kind = {delete_kind}
-               AND app_events.invalidated = 0
-               AND edges.target_message_id_hex IN ({placeholders})"
-        );
-        let values = chain
+    let target_ids = text_array(
+        reactions
             .iter()
-            .chain(chunk.iter().map(|reaction| &reaction.message_id_hex));
-        let mut stmt = tx.prepare_cached(&sql).storage()?;
-        let chunk_pairs = stmt
-            .query_map(params_from_iter(values), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        delete_pairs.extend(chunk_pairs);
-    }
+            .map(|reaction| reaction.message_id_hex.as_str()),
+    );
+    let (group_clause, single_group) = if chain.len() == 1 {
+        ("edges.group_id_hex = ?1", true)
+    } else {
+        ("edges.group_id_hex IN rarray(?1)", false)
+    };
+    let sql = format!(
+        "SELECT edges.target_message_id_hex, app_events.sender
+         FROM message_modifier_edges AS edges
+         JOIN app_events
+           ON app_events.group_id_hex = edges.group_id_hex
+          AND app_events.message_id_hex = edges.modifier_message_id_hex
+         WHERE {group_clause}
+           AND edges.kind = {delete_kind}
+           AND app_events.invalidated = 0
+           AND edges.target_message_id_hex IN rarray(?2)"
+    );
+    let mut stmt = tx.prepare_cached(&sql).storage()?;
+    let delete_pairs = if single_group {
+        stmt.query_map(params![&chain[0], target_ids], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?
+    } else {
+        stmt.query_map(
+            params![text_array(chain.iter().map(String::as_str)), target_ids],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?
+    };
     let reaction_senders: HashMap<&str, &str> = reactions
         .iter()
         .map(|reaction| (reaction.message_id_hex.as_str(), reaction.sender.as_str()))
@@ -3869,20 +3876,15 @@ fn modify_message_rows_tx(
     ids: &[String],
     operation: &str,
 ) -> StorageResult<usize> {
-    let mut affected = 0usize;
-    for chunk in ids.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
-        let placeholders = in_placeholders(chunk.len());
-        let values = std::iter::once(group).chain(chunk.iter().map(String::as_str));
-        let changed = tx
-            .execute_cached(
-                &format!(
-                    "{operation} WHERE group_id_hex = ? AND message_id_hex IN ({placeholders})"
-                ),
-                params_from_iter(values),
-            )
-            .storage()?;
-        affected = affected.saturating_add(changed);
+    if ids.is_empty() {
+        return Ok(0);
     }
+    let affected = tx
+        .execute_cached(
+            &format!("{operation} WHERE group_id_hex = ?1 AND message_id_hex IN rarray(?2)"),
+            params![group, text_array(ids.iter().map(String::as_str))],
+        )
+        .storage()?;
     if affected > 0 && operation.contains("message_timeline") {
         crate::app::chat_list::invalidate_unprojected_hop_head_unread_readiness_tx(tx, group)?;
     }
@@ -3901,39 +3903,41 @@ fn scrub_retained_edit_bodies_tx(
     if chain.is_empty() || message_ids.is_empty() {
         return Ok(());
     }
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let chunk_limit = SQLITE_BIND_PARAMETER_CHUNK
-        .saturating_sub(chain.len())
-        .max(1);
-    let message_ids = message_ids.iter().collect::<Vec<_>>();
-    for chunk in message_ids.chunks(chunk_limit) {
-        let placeholders = in_placeholders(chunk.len());
-        let updated_timeline = tx
-            .execute_cached(
-                &format!(
-                    "UPDATE message_timeline
-                     SET plaintext = zeroblob(octet_length(plaintext)), edit_json = NULL
-                     WHERE {group_clause} AND message_id_hex IN ({placeholders})
-                       AND edit_json IS NOT NULL"
-                ),
-                params_from_iter(chain.iter().chain(chunk.iter().copied())),
-            )
-            .storage()?;
-        if updated_timeline > 0 {
-            crate::app::chat_list::invalidate_chain_head_unread_readiness_if_unprojected_tx(
-                tx, chain, head_hex,
-            )?;
-        }
+    let id_array = text_array(message_ids.iter().map(String::as_str));
+    let updated_timeline = if chain.len() == 1 {
         tx.execute_cached(
-            &format!(
-                "UPDATE chat_list_rows
-                 SET last_message_preview = zeroblob(octet_length(last_message_preview))
-                 WHERE group_id_hex = ? AND last_message_id_hex IN ({placeholders})"
-            ),
-            params_from_iter(std::iter::once(head_hex).chain(chunk.iter().map(|id| id.as_str()))),
+            "UPDATE message_timeline
+             SET plaintext = zeroblob(octet_length(plaintext)), edit_json = NULL
+             WHERE group_id_hex = ?1 AND message_id_hex IN rarray(?2)
+               AND edit_json IS NOT NULL",
+            params![&chain[0], id_array.clone()],
         )
-        .storage()?;
+        .storage()?
+    } else {
+        tx.execute_cached(
+            "UPDATE message_timeline
+             SET plaintext = zeroblob(octet_length(plaintext)), edit_json = NULL
+             WHERE group_id_hex IN rarray(?1) AND message_id_hex IN rarray(?2)
+               AND edit_json IS NOT NULL",
+            params![
+                text_array(chain.iter().map(String::as_str)),
+                id_array.clone()
+            ],
+        )
+        .storage()?
+    };
+    if updated_timeline > 0 {
+        crate::app::chat_list::invalidate_chain_head_unread_readiness_if_unprojected_tx(
+            tx, chain, head_hex,
+        )?;
     }
+    tx.execute_cached(
+        "UPDATE chat_list_rows
+         SET last_message_preview = zeroblob(octet_length(last_message_preview))
+         WHERE group_id_hex = ?1 AND last_message_id_hex IN rarray(?2)",
+        params![head_hex, id_array],
+    )
+    .storage()?;
     Ok(())
 }
 
@@ -4517,15 +4521,18 @@ fn timeline_trigger_for_event_row(
     }
 }
 
-pub(crate) fn reply_message_ids_for_targets_sql(group_count: usize, target_count: usize) -> String {
-    let group_predicate = crate::app::reinit_lineage::group_in_clause("group_id_hex", group_count);
-    let placeholders = in_placeholders(target_count);
-    format!(
+pub(crate) fn reply_message_ids_for_targets_sql(single_group: bool) -> &'static str {
+    if single_group {
         "SELECT message_id_hex
          FROM message_timeline
-         WHERE {group_predicate}
-           AND reply_to_message_id_hex IN ({placeholders})"
-    )
+         WHERE group_id_hex = ?1
+           AND reply_to_message_id_hex IN rarray(?2)"
+    } else {
+        "SELECT message_id_hex
+         FROM message_timeline
+         WHERE group_id_hex IN rarray(?1)
+           AND reply_to_message_id_hex IN rarray(?2)"
+    }
 }
 
 fn reply_message_ids_for_targets_tx(
@@ -4537,23 +4544,29 @@ fn reply_message_ids_for_targets_tx(
         return Ok(BTreeSet::new());
     }
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
-    let chunk_limit = SQLITE_BIND_PARAMETER_CHUNK
-        .saturating_sub(chain.len())
-        .max(1);
-    let mut message_ids = BTreeSet::new();
-    for chunk in target_message_ids.chunks(chunk_limit) {
-        let sql = reply_message_ids_for_targets_sql(chain.len(), chunk.len());
-        let mut stmt = tx.prepare_cached(&sql).storage()?;
-        let chunk_ids = stmt
-            .query_map(params_from_iter(chain.iter().chain(chunk)), |row| {
-                row.get(0)
-            })
-            .storage()?
-            .collect::<Result<Vec<String>, _>>()
-            .storage()?;
-        message_ids.extend(chunk_ids);
+    if chain.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    Ok(message_ids)
+    let single_group = chain.len() == 1;
+    let target_ids = text_array(target_message_ids.iter().map(String::as_str));
+    let mut stmt = tx
+        .prepare_cached(reply_message_ids_for_targets_sql(single_group))
+        .storage()?;
+    let rows = if single_group {
+        stmt.query_map(params![&chain[0], target_ids], |row| row.get(0))
+            .storage()?
+            .collect::<Result<BTreeSet<String>, _>>()
+            .storage()?
+    } else {
+        stmt.query_map(
+            params![text_array(chain.iter().map(String::as_str)), target_ids],
+            |row| row.get(0),
+        )
+        .storage()?
+        .collect::<Result<BTreeSet<String>, _>>()
+        .storage()?
+    };
+    Ok(rows)
 }
 
 /// The kind of a reaction, edit or poll response and the message it targets.
@@ -4626,30 +4639,35 @@ fn timeline_records_by_ids_tx(
         return Ok(Vec::new());
     }
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
-    let group_predicate =
-        crate::app::reinit_lineage::group_in_clause("timeline.group_id_hex", chain.len());
-    let chunk_limit = SQLITE_BIND_PARAMETER_CHUNK
-        .saturating_sub(chain.len())
-        .max(1);
-    let message_ids = message_ids.into_iter().collect::<Vec<_>>();
-    let mut messages = Vec::new();
-    for chunk in message_ids.chunks(chunk_limit) {
-        let placeholders = in_placeholders(chunk.len());
-        let sql = timeline_record_sql(
-            false,
-            format_args!("WHERE {group_predicate} AND timeline.message_id_hex IN ({placeholders})"),
-        );
-        let mut stmt = tx.prepare_cached(&sql).storage()?;
-        let chunk_messages = stmt
-            .query_map(
-                params_from_iter(chain.iter().chain(chunk)),
-                timeline_record_from_row,
-            )
+    if chain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let single_group = chain.len() == 1;
+    let id_array = text_array(message_ids.iter().map(String::as_str));
+    let group_predicate = if single_group {
+        "timeline.group_id_hex = ?1"
+    } else {
+        "timeline.group_id_hex IN rarray(?1)"
+    };
+    let sql = timeline_record_sql(
+        false,
+        format_args!("WHERE {group_predicate} AND timeline.message_id_hex IN rarray(?2)"),
+    );
+    let mut stmt = tx.prepare_cached(&sql).storage()?;
+    let mut messages = if single_group {
+        stmt.query_map(params![&chain[0], id_array], timeline_record_from_row)
             .storage()?
             .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        messages.extend(chunk_messages);
-    }
+            .storage()?
+    } else {
+        stmt.query_map(
+            params![text_array(chain.iter().map(String::as_str)), id_array],
+            timeline_record_from_row,
+        )
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?
+    };
     if chain.len() > 1 {
         let hop_index_of = |g: &str| {
             u32::try_from(chain.iter().position(|c| c == g).unwrap_or(0)).unwrap_or(u32::MAX)
@@ -6121,94 +6139,120 @@ fn effective_poll_votes(
     let response_kind = u64_to_i64(MARMOT_APP_EVENT_KIND_POLL_RESPONSE)?;
     let delete_kind = u64_to_i64(MARMOT_APP_EVENT_KIND_DELETE)?;
     let voter_filter = if voter.is_some() {
-        "AND app_events.sender = ?"
+        "AND app_events.sender = ?5"
     } else {
         ""
     };
+    let max_responses = MAX_POLL_RESPONSES_PER_AUTHOR as i64;
     for (_head_hex, (chain, mut poll_ids)) in chain_polls {
+        if chain.is_empty() || poll_ids.is_empty() {
+            continue;
+        }
         poll_ids.sort();
         poll_ids.dedup();
-        let (group_clause, delete_clause) = if chain.len() <= 1 {
+        let single_group = chain.len() == 1;
+        let (group_clause, delete_clause) = if single_group {
             (
-                "edges.group_id_hex = ?".to_owned(),
-                "delete_edges.group_id_hex = app_events.group_id_hex".to_owned(),
+                "edges.group_id_hex = ?2",
+                "delete_edges.group_id_hex = app_events.group_id_hex",
             )
         } else {
-            let group_placeholders = in_placeholders(chain.len());
             (
-                format!("edges.group_id_hex IN ({group_placeholders})"),
-                format!("delete_edges.group_id_hex IN ({group_placeholders})"),
+                "edges.group_id_hex IN rarray(?2)",
+                "delete_edges.group_id_hex IN rarray(?2)",
             )
         };
-        let extra_group_params = if chain.len() <= 1 { 1 } else { chain.len() * 2 };
-        let chunk_limit = SQLITE_BIND_PARAMETER_CHUNK
-            .saturating_sub(extra_group_params + 3)
-            .max(1);
-        for chunk in poll_ids.chunks(chunk_limit) {
-            let placeholders = in_placeholders(chunk.len());
-            let sql = format!(
-                "SELECT group_id_hex, message_id_hex, sender, tags_json, recorded_at, plaintext
-                 FROM (
-                    SELECT app_events.*,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY edges.target_message_id_hex, app_events.sender
-                               ORDER BY app_events.recorded_at DESC, {POLL_REVISION_SQL} DESC,
-                                        app_events.message_id_hex DESC
-                           ) AS voter_rank
-                    FROM message_modifier_edges AS edges
-                    JOIN app_events
-                      ON app_events.group_id_hex = edges.group_id_hex
-                     AND app_events.message_id_hex = edges.modifier_message_id_hex
-                    WHERE {group_clause}
-                      AND edges.kind = {response_kind}
-                      AND app_events.invalidated = 0
-                      {voter_filter}
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM message_modifier_edges AS delete_edges
-                          JOIN app_events AS delete_events
-                            ON delete_events.group_id_hex = delete_edges.group_id_hex
-                           AND delete_events.message_id_hex = delete_edges.modifier_message_id_hex
-                          WHERE {delete_clause}
-                            AND delete_edges.kind = {delete_kind}
-                            AND delete_edges.target_message_id_hex = app_events.message_id_hex
-                            AND delete_events.invalidated = 0
-                            AND (
-                                delete_events.sender = app_events.sender
-                                OR delete_events.moderation_grant = 1
-                            )
-                      )
-                      AND edges.target_message_id_hex IN ({placeholders})
-                 )
-                 WHERE voter_rank <= ?
-                 ORDER BY voter_rank"
-            );
-            let mut values = Vec::<rusqlite::types::Value>::with_capacity(
-                chunk.len() + extra_group_params + 2 + usize::from(voter.is_some()),
-            );
-            values.push(rusqlite::types::Value::Text(POLL_REVISION_TAG.to_owned()));
-            values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-            if let Some(voter) = voter {
-                values.push(rusqlite::types::Value::Text(voter.to_owned()));
-            }
-            if chain.len() > 1 {
-                values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-            }
-            values.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
-            values.push(rusqlite::types::Value::Integer(
-                MAX_POLL_RESPONSES_PER_AUTHOR as i64,
-            ));
-            let mut stmt = conn.prepare_cached(&sql).storage()?;
-            responses.extend(
-                stmt.query_map(
-                    params_from_iter(values.iter()),
+        let sql = format!(
+            "SELECT group_id_hex, message_id_hex, sender, tags_json, recorded_at, plaintext
+             FROM (
+                SELECT app_events.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY edges.target_message_id_hex, app_events.sender
+                           ORDER BY app_events.recorded_at DESC, {POLL_REVISION_SQL} DESC,
+                                    app_events.message_id_hex DESC
+                       ) AS voter_rank
+                FROM message_modifier_edges AS edges
+                JOIN app_events
+                  ON app_events.group_id_hex = edges.group_id_hex
+                 AND app_events.message_id_hex = edges.modifier_message_id_hex
+                WHERE {group_clause}
+                  AND edges.kind = {response_kind}
+                  AND app_events.invalidated = 0
+                  {voter_filter}
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM message_modifier_edges AS delete_edges
+                      JOIN app_events AS delete_events
+                        ON delete_events.group_id_hex = delete_edges.group_id_hex
+                       AND delete_events.message_id_hex = delete_edges.modifier_message_id_hex
+                      WHERE {delete_clause}
+                        AND delete_edges.kind = {delete_kind}
+                        AND delete_edges.target_message_id_hex = app_events.message_id_hex
+                        AND delete_events.invalidated = 0
+                        AND (
+                            delete_events.sender = app_events.sender
+                            OR delete_events.moderation_grant = 1
+                        )
+                  )
+                  AND edges.target_message_id_hex IN rarray(?3)
+             )
+             WHERE voter_rank <= ?4
+             ORDER BY voter_rank"
+        );
+        let poll_id_array = text_array(poll_ids.iter().map(String::as_str));
+        let mut stmt = conn.prepare_cached(&sql).storage()?;
+        let batch = match (single_group, voter) {
+            (true, Some(voter)) => stmt
+                .query_map(
+                    params![
+                        POLL_REVISION_TAG,
+                        &chain[0],
+                        poll_id_array,
+                        max_responses,
+                        voter,
+                    ],
                     poll_response_candidate_from_row,
                 )
                 .storage()?
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?,
-            );
-        }
+            (true, None) => stmt
+                .query_map(
+                    params![POLL_REVISION_TAG, &chain[0], poll_id_array, max_responses],
+                    poll_response_candidate_from_row,
+                )
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?,
+            (false, Some(voter)) => stmt
+                .query_map(
+                    params![
+                        POLL_REVISION_TAG,
+                        text_array(chain.iter().map(String::as_str)),
+                        poll_id_array,
+                        max_responses,
+                        voter,
+                    ],
+                    poll_response_candidate_from_row,
+                )
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?,
+            (false, None) => stmt
+                .query_map(
+                    params![
+                        POLL_REVISION_TAG,
+                        text_array(chain.iter().map(String::as_str)),
+                        poll_id_array,
+                        max_responses,
+                    ],
+                    poll_response_candidate_from_row,
+                )
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?,
+        };
+        responses.extend(batch);
     }
 
     let mut effective = HashMap::new();
@@ -6517,67 +6561,86 @@ fn load_reply_previews(
     let mut previews = HashMap::<String, HashMap<String, TimelineReplyPreview>>::new();
     for (group_id_hex, mut message_ids) in targets_by_group {
         let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, &group_id_hex)?;
-        let group_predicate =
-            crate::app::reinit_lineage::group_in_clause("timeline.group_id_hex", chain.len());
-        let chunk_limit = SQLITE_BIND_PARAMETER_CHUNK
-            .saturating_sub(chain.len())
-            .max(1);
+        if chain.is_empty() || message_ids.is_empty() {
+            continue;
+        }
         let group_previews = previews.entry(group_id_hex.clone()).or_default();
         message_ids.sort();
         message_ids.dedup();
-        for chunk in message_ids.chunks(chunk_limit) {
-            let placeholders = in_placeholders(chunk.len());
-            let sql = format!(
-                "SELECT timeline.message_id_hex, timeline.sender, timeline.plaintext, timeline.kind,
-                        timeline.tags_json, timeline.media_json, timeline.deleted, timeline.source_epoch,
-                        timeline.invalidation_status, timeline.deletion_source, timeline.reply_to_message_id_hex,
-                        source.retention_seconds, source.retention_expires_at, source.message_id_hex IS NULL,
-                        timeline.group_id_hex
-                 FROM visible_message_timeline AS timeline
-                 LEFT JOIN app_events AS source
-                   ON source.group_id_hex = timeline.group_id_hex
-                  AND source.message_id_hex = timeline.message_id_hex
-                 WHERE {group_predicate} AND timeline.message_id_hex IN ({placeholders})"
-            );
-            let mut params =
-                Vec::<rusqlite::types::Value>::with_capacity(chain.len() + chunk.len());
-            params.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
-            params.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
-            let mut stmt = conn.prepare_cached(&sql).storage()?;
-            let rows = stmt
-                .query_map(params_from_iter(params.iter()), |row| {
+        let single_group = chain.len() == 1;
+        let sql = if single_group {
+            "SELECT timeline.message_id_hex, timeline.sender, timeline.plaintext, timeline.kind,
+                    timeline.tags_json, timeline.media_json, timeline.deleted, timeline.source_epoch,
+                    timeline.invalidation_status, timeline.deletion_source, timeline.reply_to_message_id_hex,
+                    source.retention_seconds, source.retention_expires_at, source.message_id_hex IS NULL,
+                    timeline.group_id_hex
+             FROM visible_message_timeline AS timeline
+             LEFT JOIN app_events AS source
+               ON source.group_id_hex = timeline.group_id_hex
+              AND source.message_id_hex = timeline.message_id_hex
+             WHERE timeline.group_id_hex = ?1 AND timeline.message_id_hex IN rarray(?2)"
+        } else {
+            "SELECT timeline.message_id_hex, timeline.sender, timeline.plaintext, timeline.kind,
+                    timeline.tags_json, timeline.media_json, timeline.deleted, timeline.source_epoch,
+                    timeline.invalidation_status, timeline.deletion_source, timeline.reply_to_message_id_hex,
+                    source.retention_seconds, source.retention_expires_at, source.message_id_hex IS NULL,
+                    timeline.group_id_hex
+             FROM visible_message_timeline AS timeline
+             LEFT JOIN app_events AS source
+               ON source.group_id_hex = timeline.group_id_hex
+              AND source.message_id_hex = timeline.message_id_hex
+             WHERE timeline.group_id_hex IN rarray(?1) AND timeline.message_id_hex IN rarray(?2)"
+        };
+        let id_array = text_array(message_ids.iter().map(String::as_str));
+        let mut stmt = conn.prepare_cached(sql).storage()?;
+        let rows = if single_group {
+            stmt.query_map(params![&chain[0], id_array], |row| {
+                Ok((
+                    reply_preview_from_row(row)?,
+                    row.get::<_, bool>(13)?,
+                    row.get::<_, String>(14)?,
+                ))
+            })
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?
+        } else {
+            stmt.query_map(
+                params![text_array(chain.iter().map(String::as_str)), id_array],
+                |row| {
                     Ok((
                         reply_preview_from_row(row)?,
                         row.get::<_, bool>(13)?,
                         row.get::<_, String>(14)?,
                     ))
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?;
-            for (mut preview, source_missing, origin_group_id_hex) in rows {
-                if source_missing
-                    && preview.kind == MARMOT_APP_EVENT_KIND_AGENT_ITEM
-                    && let Some(source) =
-                        held_agent_item_source(conn, &origin_group_id_hex, &preview.message_id_hex)?
-                {
-                    preview.retention_seconds = source.retention_seconds;
-                    preview.retention_expires_at = source.retention_expires_at;
-                }
-                preview.thread = threads::thread_ref(
-                    conn,
-                    &threads::ReadRow {
-                        group_id_hex: &origin_group_id_hex,
-                        message_id_hex: &preview.message_id_hex,
-                        kind: preview.kind,
-                        tags: &preview.tags,
-                        reply_to_message_id_hex: preview.reply_to_message_id_hex.as_deref(),
-                        deleted: preview.deleted,
-                    },
-                    legacy_roots,
-                )?;
-                group_previews.insert(preview.message_id_hex.clone(), preview);
+                },
+            )
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?
+        };
+        for (mut preview, source_missing, origin_group_id_hex) in rows {
+            if source_missing
+                && preview.kind == MARMOT_APP_EVENT_KIND_AGENT_ITEM
+                && let Some(source) =
+                    held_agent_item_source(conn, &origin_group_id_hex, &preview.message_id_hex)?
+            {
+                preview.retention_seconds = source.retention_seconds;
+                preview.retention_expires_at = source.retention_expires_at;
             }
+            preview.thread = threads::thread_ref(
+                conn,
+                &threads::ReadRow {
+                    group_id_hex: &origin_group_id_hex,
+                    message_id_hex: &preview.message_id_hex,
+                    kind: preview.kind,
+                    tags: &preview.tags,
+                    reply_to_message_id_hex: preview.reply_to_message_id_hex.as_deref(),
+                    deleted: preview.deleted,
+                },
+                legacy_roots,
+            )?;
+            group_previews.insert(preview.message_id_hex.clone(), preview);
         }
     }
     Ok(previews)

@@ -6917,3 +6917,140 @@ fn reinit_64_hop_fast_path_and_65_hop_case_fallback_paginate_consistently() {
         assert_eq!(walked_fwd, expected, "forward walk chain_len={chain_len}");
     }
 }
+
+#[test]
+fn timeline_rarray_batch_reads_reuse_single_cached_statement_and_exceed_bind_chunk() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashSet};
+
+    thread_local! {
+        static RECORD_SQLS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        static PREVIEW_SQLS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        static RECORD_COUNT: RefCell<usize> = const { RefCell::new(0) };
+        static PREVIEW_COUNT: RefCell<usize> = const { RefCell::new(0) };
+    }
+    fn trace(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(statement, _) = event {
+            let sql = statement.sql();
+            if sql.contains("FROM visible_message_timeline AS timeline")
+                && sql.contains("timeline.message_id_hex IN rarray")
+            {
+                PREVIEW_SQLS.with(|set| {
+                    set.borrow_mut().insert(sql.into_owned());
+                });
+                PREVIEW_COUNT.with(|count| *count.borrow_mut() += 1);
+            } else if sql.contains("FROM message_timeline AS timeline")
+                && sql.contains("timeline.message_id_hex IN rarray")
+            {
+                RECORD_SQLS.with(|set| {
+                    set.borrow_mut().insert(sql.into_owned());
+                });
+                RECORD_COUNT.with(|count| *count.borrow_mut() += 1);
+            }
+        }
+    }
+
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let group = "a1".repeat(16);
+    let total = crate::SQLITE_BIND_PARAMETER_CHUNK + 5;
+    let mut ids = Vec::with_capacity(total);
+    let empty_reactions = serde_json::to_string(&TimelineReactionSummary::default()).unwrap();
+    // Insert rows directly in one transaction so the 505-row fixture stays fast.
+    {
+        let mut conn = account.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        for idx in 0..total {
+            let id = format!("{idx:064x}");
+            tx.execute(
+                "INSERT INTO app_events
+                    (group_id_hex, message_id_hex, source_epoch, direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+                 VALUES (?1, ?2, 1, 'received', 'alice', ?3, 9, '[]', ?4, ?4)",
+                params![&group, &id, format!("msg-{idx}"), (1000 + idx) as i64],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO message_timeline
+                    (group_id_hex, message_id_hex, source_epoch, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json)
+                 VALUES (?1, ?2, 1, 'received', 'alice', ?3, 9, '[]', ?4, ?4, ?5)",
+                params![&group, &id, format!("msg-{idx}"), (1000 + idx) as i64, &empty_reactions],
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        tx.commit().unwrap();
+    }
+
+    RECORD_SQLS.with(|set| set.borrow_mut().clear());
+    PREVIEW_SQLS.with(|set| set.borrow_mut().clear());
+    RECORD_COUNT.with(|count| *count.borrow_mut() = 0);
+    PREVIEW_COUNT.with(|count| *count.borrow_mut() = 0);
+    {
+        let mut conn = account.lock().unwrap();
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
+        for size in [1usize, 3, total] {
+            let id_set: BTreeSet<String> = ids[..size].iter().cloned().collect();
+            let records = timeline_records_by_ids_tx(&conn, &group, id_set).unwrap();
+            assert_eq!(records.len(), size);
+
+            let targets: HashSet<(String, String)> = ids[..size]
+                .iter()
+                .map(|id| (group.clone(), id.clone()))
+                .collect();
+            let mut roots = threads::ThreadRootCache::new();
+            let previews = load_reply_previews(&conn, targets, &mut roots).unwrap();
+            assert_eq!(previews.get(&group).map(HashMap::len), Some(size));
+        }
+        conn.trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
+
+        // Confirm EXPLAIN QUERY PLAN seeks primary key index on message_timeline.
+        for sql in RECORD_SQLS
+            .with(|set| set.borrow().iter().cloned().collect::<Vec<_>>())
+            .into_iter()
+            .chain(PREVIEW_SQLS.with(|set| set.borrow().iter().cloned().collect::<Vec<_>>()))
+        {
+            let explain = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut stmt = conn.prepare(&explain).unwrap();
+            let plan = stmt
+                .query_map(
+                    params![&group, crate::text_array([ids[0].as_str()])],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n")
+                .to_ascii_lowercase();
+            assert!(
+                !plan.contains("scan message_timeline") && !plan.contains("scan timeline"),
+                "rarray timeline lookup must use PK index, got: {plan}"
+            );
+        }
+    }
+
+    assert_eq!(
+        RECORD_SQLS.with(|set| set.borrow().len()),
+        1,
+        "timeline_records_by_ids_tx must reuse one cached statement across all batch sizes"
+    );
+    assert_eq!(
+        RECORD_COUNT.with(|count| *count.borrow()),
+        3,
+        "timeline_records_by_ids_tx must run one query per call even above SQLITE_BIND_PARAMETER_CHUNK"
+    );
+    assert_eq!(
+        PREVIEW_SQLS.with(|set| set.borrow().len()),
+        1,
+        "load_reply_previews must reuse one cached statement across all batch sizes"
+    );
+    assert_eq!(
+        PREVIEW_COUNT.with(|count| *count.borrow()),
+        3,
+        "load_reply_previews must run one query per call even above SQLITE_BIND_PARAMETER_CHUNK"
+    );
+}

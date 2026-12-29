@@ -127,85 +127,142 @@ fn refresh_in_chain(conn: &Connection, chain: &[String], target: &str) -> Storag
     Ok(())
 }
 
+const HYDRATE_SINGLE_GROUP_REPORTS_SQL: &str = "SELECT j.value ->> 0,
+            EXISTS (
+                SELECT 1 FROM content_reports c
+                WHERE c.group_id_hex = ?1
+                  AND c.message_id_hex = j.value ->> 1
+                  AND c.message_author = j.value ->> 2
+            )
+     FROM json_each(?2) AS j";
+
+const HYDRATE_MULTI_GROUP_REPORTS_SQL: &str = "SELECT j.value ->> 0,
+            EXISTS (
+                SELECT 1 FROM content_reports c
+                WHERE c.group_id_hex IN rarray(?1)
+                  AND c.message_id_hex = j.value ->> 1
+                  AND c.message_author = j.value ->> 2
+            )
+     FROM json_each(?2) AS j";
+
 pub(super) fn hydrate(
     conn: &Connection,
     messages: &mut [TimelineMessageRecord],
 ) -> StorageResult<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
     let mut chains = HashMap::<String, Vec<String>>::new();
+    let mut all_hops = BTreeSet::<String>::new();
     for m in messages.iter() {
         let canonical = canonical_group_id_hex(&m.group_id_hex).into_owned();
         if let std::collections::hash_map::Entry::Vacant(entry) = chains.entry(canonical) {
             let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, entry.key())?;
+            all_hops.extend(chain.iter().cloned());
             entry.insert(chain);
         }
     }
-    let has_multihop = chains.values().any(|chain| chain.len() > 1);
-    if !has_multihop {
-        // Batch indexed probes, scoped to the exact group, message and author.
-        // EXISTS stops at the first report, even when a target has many reports.
-        for chunk in messages.chunks_mut(SQLITE_BIND_PARAMETER_CHUNK / 4) {
-            let values = vec!["(?, ?, ?, ?)"; chunk.len()].join(",");
-            let sql = format!(
-                "WITH report_targets(row_index, group_id_hex, message_id_hex, message_author) AS (VALUES {values})
-                 SELECT t.row_index, EXISTS (SELECT 1 FROM content_reports c
-                   WHERE c.group_id_hex=t.group_id_hex AND c.message_id_hex=t.message_id_hex
-                     AND c.message_author=t.message_author) FROM report_targets t"
-            );
-            let mut statement = conn.prepare_cached(&sql).storage()?;
-            let rows = statement
-                .query_map(
-                    params_from_iter(chunk.iter().enumerate().flat_map(|(index, m)| {
-                        use rusqlite::types::{ToSqlOutput, Value};
-                        let group_id = match canonical_group_id_hex(&m.group_id_hex) {
-                            std::borrow::Cow::Borrowed(value) => ToSqlOutput::from(value),
-                            std::borrow::Cow::Owned(value) => {
-                                ToSqlOutput::Owned(Value::Text(value))
-                            }
-                        };
-                        [
-                            ToSqlOutput::from(index as i64),
-                            group_id,
-                            ToSqlOutput::from(m.message_id_hex.as_str()),
-                            ToSqlOutput::from(m.sender.as_str()),
-                        ]
-                    })),
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
-                )
-                .storage()?;
-            for row in rows {
-                let (index, has_reports) = row.storage()?;
-                chunk[index as usize].has_reports = has_reports;
-            }
-        }
-        return Ok(());
-    }
-
-    for message in messages.iter_mut() {
-        let canonical = canonical_group_id_hex(&message.group_id_hex);
-        let chain = chains
-            .get(canonical.as_ref())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let group_clause =
-            crate::app::reinit_lineage::group_in_clause("c.group_id_hex", chain.len());
-        let fallback;
-        let groups = if chain.is_empty() {
-            fallback = canonical.into_owned();
-            std::slice::from_ref(&fallback)
-        } else {
-            chain
-        };
-        message.has_reports = conn
-            .prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM content_reports c
-                 WHERE {group_clause} AND c.message_id_hex=? AND c.message_author=?)"
-            ))
-            .storage()?
-            .query_row(
-                chain_params(groups, params![message.message_id_hex, message.sender]),
-                |r| r.get(0),
+    // Fast path: an O(log N) index seek on `content_reports_target` skips per-row
+    // hydration completely for chats that hold no reports at all.
+    let reported_hops: HashSet<String> = if all_hops.len() == 1 {
+        let only_hop = all_hops.into_iter().next().expect("single hop");
+        let has_any: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM content_reports WHERE group_id_hex = ?1)",
+                params![&only_hop],
+                |row| row.get(0),
             )
             .storage()?;
+        if !has_any {
+            for message in messages.iter_mut() {
+                message.has_reports = false;
+            }
+            return Ok(());
+        }
+        HashSet::from([only_hop])
+    } else {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT g.value
+                 FROM rarray(?1) AS g
+                 WHERE EXISTS (SELECT 1 FROM content_reports c WHERE c.group_id_hex = g.value)",
+            )
+            .storage()?;
+        let found = stmt
+            .query_map(
+                [crate::text_array(all_hops.iter().map(String::as_str))],
+                |r| r.get::<_, String>(0),
+            )
+            .storage()?
+            .collect::<Result<HashSet<_>, _>>()
+            .storage()?;
+        if found.is_empty() {
+            for message in messages.iter_mut() {
+                message.has_reports = false;
+            }
+            return Ok(());
+        }
+        found
+    };
+
+    // Group rows that touch at least one reported hop by their active hop set so
+    // both single-hop and multi-hop lineages reuse one cached statement regardless
+    // of page size and never fall back to per-message N+1 probes.
+    let mut active_by_hops = BTreeMap::<Vec<String>, Vec<(usize, String, String)>>::new();
+    for (index, message) in messages.iter_mut().enumerate() {
+        let canonical = canonical_group_id_hex(&message.group_id_hex);
+        let active_hops: Vec<String> = chains
+            .get(canonical.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|hop| reported_hops.contains(hop.as_str()))
+            .cloned()
+            .collect();
+        if active_hops.is_empty() {
+            message.has_reports = false;
+            continue;
+        }
+        active_by_hops.entry(active_hops).or_default().push((
+            index,
+            message.message_id_hex.clone(),
+            message.sender.clone(),
+        ));
+    }
+
+    for (hops, entries) in active_by_hops {
+        let targets_json = serde_json::to_string(&entries)
+            .map_err(|error| StorageError::Serialization(error.to_string()))?;
+        let mut statement = conn
+            .prepare_cached(if hops.len() == 1 {
+                HYDRATE_SINGLE_GROUP_REPORTS_SQL
+            } else {
+                HYDRATE_MULTI_GROUP_REPORTS_SQL
+            })
+            .storage()?;
+        let rows = if hops.len() == 1 {
+            statement
+                .query_map(params![&hops[0], &targets_json], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+                })
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?
+        } else {
+            statement
+                .query_map(
+                    params![
+                        crate::text_array(hops.iter().map(String::as_str)),
+                        &targets_json
+                    ],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?
+        };
+        for (index, has_reports) in rows {
+            messages[index as usize].has_reports = has_reports;
+        }
     }
     Ok(())
 }
@@ -1163,7 +1220,7 @@ mod tests {
         thread_local! { static QUERIES: Cell<usize> = const { Cell::new(0) }; }
         fn trace(event: TraceEvent<'_>) {
             if let TraceEvent::Stmt(statement, _) = event
-                && statement.sql().starts_with("WITH report_targets")
+                && statement.sql().contains("content_reports")
             {
                 QUERIES.with(|count| count.set(count.get() + 1));
             }
@@ -1192,12 +1249,62 @@ mod tests {
         conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
             .unwrap();
         hydrate(&conn, &mut messages).unwrap();
-        assert_eq!(QUERIES.with(Cell::get), 3);
+        // 1 rarray existence check across both groups + 1 batched json_each probe
+        // for the reported group (no chunking even past SQLITE_BIND_PARAMETER_CHUNK / 4).
+        assert_eq!(QUERIES.with(Cell::get), 2);
         for (n, m) in messages.iter().enumerate() {
             assert_eq!(m.has_reports, n % 4 == 0);
         }
+        // Unreported group clears any stale true flag in 1 O(log N) existence seek.
+        let mut unreported = vec![template.clone(); 5];
+        for m in &mut unreported {
+            m.group_id_hex = id(98);
+            m.has_reports = true;
+        }
+        hydrate(&conn, &mut unreported).unwrap();
+        assert_eq!(QUERIES.with(Cell::get), 3);
+        assert!(unreported.iter().all(|m| !m.has_reports));
+
         hydrate(&conn, &mut []).unwrap();
         assert_eq!(QUERIES.with(Cell::get), 3, "empty pages need no query");
+
+        // Verify EXPLAIN QUERY PLAN seeks `content_reports_target` for both shapes.
+        let sample_targets = serde_json::to_string(&[(0usize, &id(1), &id(10))]).unwrap();
+        for (label, sql, single) in [
+            ("single-hop", HYDRATE_SINGLE_GROUP_REPORTS_SQL, true),
+            ("multi-hop", HYDRATE_MULTI_GROUP_REPORTS_SQL, false),
+        ] {
+            let explain = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut stmt = conn.prepare(&explain).unwrap();
+            let plan = if single {
+                stmt.query_map(params![&id(99), &sample_targets], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            } else {
+                let hops = [id(99), id(98)];
+                stmt.query_map(
+                    params![
+                        crate::text_array(hops.iter().map(String::as_str)),
+                        &sample_targets
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            }
+            .join("\n")
+            .to_ascii_lowercase();
+            assert!(
+                plan.contains("using index content_reports_target"),
+                "{label} report hydration must seek content_reports_target: {plan}"
+            );
+            assert!(
+                !plan.contains("scan content_reports"),
+                "{label} report hydration must not scan content_reports: {plan}"
+            );
+        }
         conn.trace_v2(
             TraceEventCodes::empty(),
             None::<fn(rusqlite::trace::TraceEvent<'_>)>,
@@ -1992,5 +2099,110 @@ mod tests {
             epoch_after_edit > epoch_after_del,
             "existing-edge edit backfill must advance foreign_app_write_epoch: before={epoch_after_del}, after={epoch_after_edit}"
         );
+    }
+
+    #[test]
+    fn multihop_report_hydration_runs_in_constant_queries_across_lineage() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+        thread_local! { static QUERIES: Cell<usize> = const { Cell::new(0) }; }
+        fn trace(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(statement, _) = event
+                && statement.sql().contains("content_reports")
+            {
+                QUERIES.with(|count| count.set(count.get() + 1));
+            }
+        }
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let g1 = id(90);
+        let g2 = id(91);
+        {
+            let conn = store.lock().unwrap();
+            for (group, at) in [(&g1, 100i64), (&g2, 200i64)] {
+                conn.execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at)
+                     VALUES (?1, 'wss://relay.example', '', ?2)",
+                    params![group, at],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO app_group_reinit_continuity
+                    (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+                 VALUES (?1, ?2, 2, 32, 150)",
+                params![&g1, &g2],
+            )
+            .unwrap();
+        }
+        let mut g1_target = event(1, 10, 9, Vec::new(), "hop1 target");
+        g1_target.group_id_hex = g1.clone();
+        record(&app, &g1_target);
+        let mut g1_report = event(
+            2,
+            11,
+            1984,
+            vec![
+                vec!["e".into(), id(1), "spam".into()],
+                vec!["p".into(), id(10)],
+            ],
+            "reported on hop1",
+        );
+        g1_report.group_id_hex = g1.clone();
+        record(&app, &g1_report);
+
+        let mut g2_target = event(3, 10, 9, Vec::new(), "hop2 target");
+        g2_target.group_id_hex = g2.clone();
+        record(&app, &g2_target);
+        let mut g2_report = event(
+            4,
+            11,
+            1984,
+            vec![
+                vec!["e".into(), id(3), "spam".into()],
+                vec!["p".into(), id(10)],
+            ],
+            "reported on hop2",
+        );
+        g2_report.group_id_hex = g2.clone();
+        record(&app, &g2_report);
+
+        let template_g1 = app.timeline_message(&g2, &id(1)).unwrap().unwrap();
+        let template_g2 = app.timeline_message(&g2, &id(3)).unwrap().unwrap();
+        let mut messages = Vec::with_capacity(30);
+        for n in 0..30usize {
+            let mut m = if n % 2 == 0 {
+                template_g1.clone()
+            } else {
+                template_g2.clone()
+            };
+            m.has_reports = false;
+            if n % 3 == 1 {
+                m.message_id_hex = id(99);
+            } else if n % 3 == 2 {
+                m.sender = id(12);
+            }
+            messages.push(m);
+        }
+
+        let mut conn = store.lock().unwrap();
+        QUERIES.with(|count| count.set(0));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
+        hydrate(&conn, &mut messages).unwrap();
+        conn.trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
+
+        assert_eq!(
+            QUERIES.with(Cell::get),
+            2,
+            "multi-hop hydration must execute O(1) content_reports queries (not per-message N+1)"
+        );
+        for (n, m) in messages.iter().enumerate() {
+            assert_eq!(m.has_reports, n % 3 == 0, "index {n}");
+        }
     }
 }
