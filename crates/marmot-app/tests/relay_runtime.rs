@@ -16661,6 +16661,20 @@ async fn convergence_settles_across_generations_with_mid_window_queued_sends() {
             )
         })
         .await;
+        // Fence through Bob's worker so its published read state catches up
+        // with the settled rename before the next round reads `group_mls_state`.
+        marmot_app::worker_fences::worker_round_trip(&runtime, &bob_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .group_mls_state(&bob_id, &group_id)
+                .await
+                .unwrap()
+                .epoch,
+            before + 1,
+            "bob's published read state advances to the rename's epoch"
+        );
     }
 
     runtime.shutdown().await;
