@@ -546,6 +546,26 @@ mod tests {
     }
 
     #[test]
+    fn transport_group_route_skips_only_identical_writes() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let group = sample_group(gid(1), 1, 1);
+        let other = sample_group(gid(2), 1, 1);
+        store.put_group(&group).unwrap();
+        store.put_group(&other).unwrap();
+
+        put_route(&store, 0xAA, &group.id, 3);
+        let before = store.total_changes_for_test().unwrap();
+        put_route(&store, 0xAA, &group.id, 3);
+        assert_eq!(store.total_changes_for_test().unwrap(), before);
+
+        // Repair either field independently, including a stale epoch ahead of the group.
+        for (id, epoch) in [(&group.id, 4), (&group.id, 3), (&other.id, 3)] {
+            put_route(&store, 0xAA, id, epoch);
+            assert_eq!(sorted_routes(&store), vec![route([0xAA; 32], id, epoch)]);
+        }
+    }
+
+    #[test]
     fn transport_group_route_retirement_is_per_group_and_per_epoch_window() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 1);

@@ -25,7 +25,8 @@ pub(super) fn put(
              VALUES (?1, ?2, ?3)
              ON CONFLICT(transport_group_id) DO UPDATE SET
                 group_id = excluded.group_id,
-                source_epoch = excluded.source_epoch",
+                source_epoch = excluded.source_epoch
+             WHERE group_id <> excluded.group_id OR source_epoch <> excluded.source_epoch",
             params![
                 transport_group_id,
                 group_id.as_slice(),
