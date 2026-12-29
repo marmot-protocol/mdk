@@ -57,7 +57,7 @@ fn sum_ms(stage: &AppPerformanceOperationSnapshot) -> u64 {
 }
 
 async fn run_case(case: &str, existing_chats: usize) {
-    let relay = crate::limited_relay::app_relay().await;
+    let relay = crate::startup_scaling::unlimited_relay().await;
     let url = relay.url().await.to_string();
 
     // Donor store: one peer for the existing chats, one per timed DM.
@@ -92,6 +92,9 @@ async fn run_case(case: &str, existing_chats: usize) {
     let runtime = MarmotAppRuntime::new(app.clone());
     let ready_started = Instant::now();
     runtime.start().await.unwrap();
+    // Keep hydration inside the readiness measurement but outside the
+    // worker read's reply budget, as in startup_scaling.
+    runtime.drain_in_flight_work().await.unwrap();
     marmot_app::worker_fences::worker_round_trip(&runtime, BENCH_ACCOUNT)
         .await
         .unwrap();
