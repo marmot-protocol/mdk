@@ -422,10 +422,9 @@ impl<S: StorageProvider> Engine<S> {
         // `required_member_roles` mask demands (#177,
         // agent-text-stream-quic-v1.md): a client MUST NOT invite a member whose
         // KeyPackage does not advertise every required role capability.
-        let mut required = existing.required_capabilities.clone();
-        crate::capability_manager::merge_capabilities(
-            &mut required,
-            &crate::capability_manager::required_role_capabilities_from_group(mls_group),
+        let required = crate::capability_manager::effective_required_capabilities(
+            &existing.required_capabilities,
+            mls_group,
         );
         // A device already in the group is skipped rather than added again:
         // its new leaf would repeat a signature key, and OpenMLS refuses the
@@ -454,19 +453,10 @@ impl<S: StorageProvider> Engine<S> {
                     kp.protocol_profile, existing.protocol_profile
                 )));
             }
-            let had = crate::capabilities::capabilities_of_key_package(&parsed);
-            let missing = required.missing_from(&had);
-            if !missing.is_empty() {
-                return Err(EngineError::MissingRequiredCapabilities {
-                    required: Box::new(required),
-                    had: Box::new(had),
-                });
-            }
-            crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+            crate::capability_manager::check_key_package_capabilities_and_proofs(
                 mls_group,
-                parsed.leaf_node(),
-                parsed.ciphersuite(),
-                crate::account_identity_proof::ProofScope::Local,
+                &required,
+                &parsed,
                 "invite KeyPackage",
             )?;
             source_kps.push(kp);

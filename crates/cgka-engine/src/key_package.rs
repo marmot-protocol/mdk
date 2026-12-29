@@ -685,10 +685,9 @@ impl<S: StorageProvider> Engine<S> {
         self.ensure_group_live(group_id)?;
         let record = self.live_group_record(group_id)?;
         self.with_mls_group(group_id, |group| {
-            let mut required = record.required_capabilities.clone();
-            crate::capability_manager::merge_capabilities(
-                &mut required,
-                &crate::capability_manager::required_role_capabilities_from_group(group),
+            let required = crate::capability_manager::effective_required_capabilities(
+                &record.required_capabilities,
+                group,
             );
             Ok(KeyPackageRequirements {
                 profile: record.protocol_profile,
