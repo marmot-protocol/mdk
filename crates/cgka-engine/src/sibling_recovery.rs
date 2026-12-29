@@ -41,12 +41,15 @@ use cgka_traits::storage::{
     StorageProvider,
 };
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
-use cgka_traits::types::{EpochId, GroupId, MessageId};
-use openmls::group::MlsGroup;
-use openmls::prelude::{ContentType, MlsMessageBodyIn, MlsMessageIn, Sender};
+use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+use openmls::group::{MlsGroup, StagedCommit};
+use openmls::prelude::{
+    BasicCredential, ContentType, LeafNode, MlsMessageBodyIn, MlsMessageIn, Sender,
+};
 use openmls_traits::signatures::Signer as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use tls_codec::{Deserialize as _, Serialize as _};
 
 /// Maximum unexpired `kind 479` sibling recovery KeyPackages retained per
@@ -1768,16 +1771,14 @@ impl<S: StorageProvider> Engine<S> {
 
         let (record, current_token) =
             self.validate_recovery_welcome_expectation(rw, expected_grant)?;
-        // Fail-closed protection for fork-local own group mutations: a usable
-        // copy carrying a retained `OwnCommitIntent` (e.g., fork-local
-        // `RemoveMembers`/`UpdateGroupData`/`Invite`) or an owed outbound
-        // invite Welcome cannot prove from epoch numbers alone whether those
-        // mutations were pre-fork or fork-local, so never auto-install silently
-        // — require explicit user confirmation via `AwaitingConfirmation`.
+        // For usable copies with `allow_auto_install == true`, `do_join_welcome`
+        // additionally verifies that every confirmed local non-`SelfUpdate`
+        // mutation still active on the local branch survives in the
+        // authenticated replacement `MlsGroup` (and that no owed outbound
+        // invite Welcomes or unconfirmed intents remain), downgrading to
+        // `AwaitingConfirmation` otherwise without consuming the copy or KP.
         let auto_install = record.unrecoverable
-            || (expected_grant.corroborated_by_other_account
-                && expected_grant.allow_auto_install
-                && !self.has_unconfirmed_local_group_mutations(&expected_grant.group_id)?);
+            || (expected_grant.corroborated_by_other_account && expected_grant.allow_auto_install);
         let route = WelcomeRoute::SiblingRecovery {
             from: rw.welcome.from,
             key_package_ref: rw.welcome.key_package_ref.clone(),
@@ -1791,10 +1792,14 @@ impl<S: StorageProvider> Engine<S> {
 
         match self.do_join_welcome(msg, (&peeled, content_id.clone()), route, ratchet_tree) {
             Ok(group_id) => Ok(SiblingRecoveryJoinOutcome::Installed { group_id }),
-            Err(EngineError::InvalidTransition(_)) if !auto_install => {
-                // `join_peeled_welcome_with_consent` validated the Welcome and
-                // persisted (or deduplicated) the `PendingWelcome` rejoin offer.
-                let stored_id = self
+            Err(error @ EngineError::InvalidTransition(_)) => {
+                // `do_join_welcome` validates the Welcome and persists (or
+                // deduplicates) a `PendingWelcome` rejoin offer whenever
+                // confirmation is required (including when `allow_auto_install`
+                // was downgraded because a confirmed local mutation did not
+                // survive in the replacement state). Propagate any other
+                // `InvalidTransition` (such as an in-flight local publish).
+                if let Some(stored_id) = self
                     .storage
                     .list_welcomes()?
                     .into_iter()
@@ -1806,12 +1811,15 @@ impl<S: StorageProvider> Engine<S> {
                                 .is_some_and(|rejoin| content_id.offered_by(rejoin))
                     })
                     .map(|offer| offer.message_id)
-                    .unwrap_or(welcome_id);
-                Ok(SiblingRecoveryJoinOutcome::AwaitingConfirmation {
-                    group_id: expected_grant.group_id.clone(),
-                    welcome_id: stored_id,
-                    local_state_token: current_token,
-                })
+                {
+                    Ok(SiblingRecoveryJoinOutcome::AwaitingConfirmation {
+                        group_id: expected_grant.group_id.clone(),
+                        welcome_id: stored_id,
+                        local_state_token: current_token,
+                    })
+                } else {
+                    Err(error)
+                }
             }
             Err(error) => Err(error),
         }
@@ -1865,57 +1873,33 @@ impl<S: StorageProvider> Engine<S> {
         }
         // Fallback for redelivery under a different carrier id (for example
         // after `sibling_recovery_welcome_send_failed` re-sent the same
-        // Welcome): match any `Processed` sibling-recovery Welcome row in
-        // `group_id` carrying the exact same MLS Welcome bytes.
-        for rec in self.storage.list_messages_in_states(
+        // Welcome): visit `Processed` rows streaming and stop on the first
+        // sibling-recovery Welcome carrying the exact same MLS Welcome bytes.
+        let mut matched = false;
+        self.storage.visit_messages_in_states(
             group_id,
             &[MessageState::Processed],
             EpochId(0),
-        )? {
-            let Ok(StoredMessagePayload::RawTransport(transport)) =
-                StoredMessagePayload::decode(&rec.payload)
-            else {
-                continue;
-            };
-            if transport.source.0 != SIBLING_RECOVERY_WELCOME_SOURCE {
-                continue;
-            }
-            if let Ok(offer) = StoredSiblingRecoveryOffer::decode(&transport.payload)
-                && let Ok(sw) = SiblingWelcome::decode(&offer.welcome)
-                && sw.welcome.as_slice() == mls_welcome_bytes
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn has_unconfirmed_local_group_mutations(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<bool, EngineError> {
-        if self
-            .storage
-            .list_own_commit_intents(Some(group_id))?
-            .iter()
-            .any(|intent| intent.reinvite.is_none())
-        {
-            return Ok(true);
-        }
-        for row in
-            self.storage
-                .list_messages_in_states(group_id, &[MessageState::Sent], EpochId(0))?
-        {
-            if matches!(
-                StoredMessagePayload::decode(&row.payload),
-                Ok(StoredMessagePayload::OutboundWelcome { .. }
-                    | StoredMessagePayload::StagedInviteWelcome { .. }
-                    | StoredMessagePayload::UnsealedWelcome { .. })
-            ) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+            &mut |rec| {
+                let Ok(StoredMessagePayload::RawTransport(transport)) =
+                    StoredMessagePayload::decode(&rec.payload)
+                else {
+                    return true;
+                };
+                if transport.source.0 != SIBLING_RECOVERY_WELCOME_SOURCE {
+                    return true;
+                }
+                if let Ok(offer) = StoredSiblingRecoveryOffer::decode(&transport.payload)
+                    && let Ok(sw) = SiblingWelcome::decode(&offer.welcome)
+                    && sw.welcome.as_slice() == mls_welcome_bytes
+                {
+                    matched = true;
+                    return false;
+                }
+                true
+            },
+        )?;
+        Ok(matched)
     }
 
     fn encode_stored_offer(
@@ -2051,6 +2035,593 @@ impl<S: StorageProvider> Engine<S> {
         };
         (msg, peeled)
     }
+}
+
+/// Durable, versioned summary of confirmed non-`SelfUpdate` local group
+/// mutations authored by this device on its current copy of a group.
+///
+/// Persisted in `cgka_group_local_mutations` independently of
+/// `cgka_own_commit_intents` (which prunes past `max_rewind_commits` and
+/// excludes same-account device changes and capability toggles). Peer activity
+/// never clears this record; only a replacement Welcome install clears it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalConfirmedMutations {
+    version: u8,
+    #[serde(default)]
+    added_members: Vec<MemberId>,
+    #[serde(default)]
+    removed_members: Vec<MemberId>,
+    #[serde(default)]
+    added_leaves: Vec<TrackedMutationLeaf>,
+    #[serde(default)]
+    removed_leaves: Vec<TrackedMutationLeaf>,
+    #[serde(default)]
+    app_components: BTreeMap<u16, Option<Vec<u8>>>,
+    #[serde(default)]
+    required_proposals: BTreeSet<u16>,
+    #[serde(default)]
+    required_extensions: BTreeSet<u16>,
+    #[serde(default)]
+    required_app_components: BTreeSet<u16>,
+    #[serde(default)]
+    opaque_mutation: bool,
+}
+
+impl LocalConfirmedMutations {
+    const VERSION: u8 = 1;
+
+    fn empty() -> Self {
+        Self {
+            version: Self::VERSION,
+            ..Self::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.opaque_mutation
+            && self.added_members.is_empty()
+            && self.removed_members.is_empty()
+            && self.added_leaves.is_empty()
+            && self.removed_leaves.is_empty()
+            && self.app_components.is_empty()
+            && self.required_proposals.is_empty()
+            && self.required_extensions.is_empty()
+            && self.required_app_components.is_empty()
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, EngineError> {
+        serde_json::to_vec(self)
+            .map_err(|_| EngineError::Serialize("local confirmed mutations encode failed".into()))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
+        let decoded: Self = serde_json::from_slice(bytes)
+            .map_err(|_| EngineError::Serialize("invalid local confirmed mutations".into()))?;
+        if decoded.version != Self::VERSION {
+            return Err(EngineError::Serialize(
+                "unsupported local confirmed mutations version".into(),
+            ));
+        }
+        Ok(decoded)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrackedMutationLeaf {
+    member_id: MemberId,
+    signature_key: Vec<u8>,
+    #[serde(default)]
+    device_slot: Option<DeviceSlotId>,
+}
+
+impl TrackedMutationLeaf {
+    fn same_identity(&self, other: &Self) -> bool {
+        self.member_id == other.member_id
+            && (self.signature_key == other.signature_key
+                || (self.device_slot.is_some() && self.device_slot == other.device_slot))
+    }
+}
+
+/// Pre-merge snapshot captured while a confirmed own commit's `StagedCommit`
+/// is still attached, so `record_confirmed_own_mutation_in` can diff the exact
+/// membership, leaf, AppDataDictionary, and RequiredCapabilities changes.
+pub(crate) struct PreMergeOwnCommitSnapshot {
+    before_members: BTreeSet<Vec<u8>>,
+    added_leaves: Vec<TrackedMutationLeaf>,
+    removed_leaves: Vec<TrackedMutationLeaf>,
+    before_app_components: BTreeMap<u16, Vec<u8>>,
+    before_required_caps: cgka_traits::capabilities::GroupCapabilities,
+}
+
+/// Active local mutations captured from `old` before clearing its OpenMLS
+/// state during a usable-copy sibling recovery auto-install, then checked
+/// against the authenticated replacement `MlsGroup`.
+pub(crate) struct ActiveLocalMutationCheck {
+    force_confirmation: bool,
+    active_mutations: LocalConfirmedMutations,
+}
+
+fn leaf_member_id(leaf: &LeafNode) -> Option<MemberId> {
+    BasicCredential::try_from(leaf.credential().clone())
+        .ok()
+        .map(|cred| MemberId::new(cred.identity().to_vec()))
+}
+
+fn resolve_own_leaf_slot(
+    leaf: &LeafNode,
+    member_id: &MemberId,
+    own_account: &MemberId,
+    own_device_tag: Option<&crate::device_tag::OwnDeviceTag>,
+) -> Option<DeviceSlotId> {
+    if member_id != own_account {
+        return None;
+    }
+    let own = own_device_tag?;
+    let sig_key = leaf.signature_key().as_slice();
+    if let Some((slot, _)) = own
+        .roster()
+        .devices
+        .iter()
+        .find(|(_, entry)| entry.tag_signature_key.as_deref() == Some(sig_key))
+    {
+        return Some(*slot);
+    }
+    match crate::device_tag::device_tag_claim_for_ciphersuite(
+        leaf,
+        own.roster(),
+        own.tag_ciphersuite(),
+    ) {
+        DeviceTagClaim::Device(slot) => Some(slot),
+        _ => None,
+    }
+}
+
+fn tracked_leaf_from_node(
+    leaf: &LeafNode,
+    own_account: &MemberId,
+    own_device_tag: Option<&crate::device_tag::OwnDeviceTag>,
+) -> Option<TrackedMutationLeaf> {
+    let member_id = leaf_member_id(leaf)?;
+    let device_slot = resolve_own_leaf_slot(leaf, &member_id, own_account, own_device_tag);
+    Some(TrackedMutationLeaf {
+        member_id,
+        signature_key: leaf.signature_key().as_slice().to_vec(),
+        device_slot,
+    })
+}
+
+fn group_member_ids(mls_group: &MlsGroup) -> BTreeSet<Vec<u8>> {
+    mls_group
+        .members()
+        .filter_map(|member| {
+            BasicCredential::try_from(member.credential)
+                .ok()
+                .map(|cred| cred.identity().to_vec())
+        })
+        .collect()
+}
+
+fn group_tracked_leaves(
+    mls_group: &MlsGroup,
+    own_account: &MemberId,
+    own_device_tag: Option<&crate::device_tag::OwnDeviceTag>,
+) -> Vec<TrackedMutationLeaf> {
+    mls_group
+        .members()
+        .filter_map(|member| {
+            let leaf = mls_group.public_group().leaf(member.index)?;
+            tracked_leaf_from_node(leaf, own_account, own_device_tag)
+        })
+        .collect()
+}
+
+fn group_app_components(mls_group: &MlsGroup) -> BTreeMap<u16, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    if let Some(dict) = mls_group.extensions().app_data_dictionary() {
+        for entry in dict.dictionary().entries() {
+            out.insert(entry.id(), entry.data().to_vec());
+        }
+    }
+    out
+}
+
+fn push_unique_member(list: &mut Vec<MemberId>, member: MemberId) {
+    if !list.contains(&member) {
+        list.push(member);
+    }
+}
+
+fn push_unique_leaf(list: &mut Vec<TrackedMutationLeaf>, leaf: TrackedMutationLeaf) {
+    if let Some(existing) = list.iter_mut().find(|item| item.same_identity(&leaf)) {
+        *existing = leaf;
+    } else {
+        list.push(leaf);
+    }
+}
+
+fn group_contains_tracked_leaf(
+    leaves: &[TrackedMutationLeaf],
+    target: &TrackedMutationLeaf,
+) -> bool {
+    leaves.iter().any(|leaf| leaf.same_identity(target))
+}
+
+pub(crate) fn capture_pre_merge_own_commit_snapshot(
+    mls_group: &MlsGroup,
+    staged: &StagedCommit,
+    own_account: &MemberId,
+    own_device_tag: Option<&crate::device_tag::OwnDeviceTag>,
+) -> Result<Option<PreMergeOwnCommitSnapshot>, EngineError> {
+    let class = crate::commit_class::classify_staged_commit(
+        mls_group,
+        staged,
+        Some(mls_group.own_leaf_index()),
+    )?;
+    if class == crate::commit_class::CommitClass::SelfUpdate {
+        return Ok(None);
+    }
+    let before_members = group_member_ids(mls_group);
+    let mut added_leaves = Vec::new();
+    for add in staged.add_proposals() {
+        if let Some(leaf) = tracked_leaf_from_node(
+            add.add_proposal().key_package().leaf_node(),
+            own_account,
+            own_device_tag,
+        ) {
+            push_unique_leaf(&mut added_leaves, leaf);
+        }
+    }
+    let mut removed_leaves = Vec::new();
+    for remove in staged.remove_proposals() {
+        if let Some(leaf) = mls_group
+            .public_group()
+            .leaf(remove.remove_proposal().removed())
+            && let Some(tracked) = tracked_leaf_from_node(leaf, own_account, own_device_tag)
+        {
+            push_unique_leaf(&mut removed_leaves, tracked);
+        }
+    }
+    Ok(Some(PreMergeOwnCommitSnapshot {
+        before_members,
+        added_leaves,
+        removed_leaves,
+        before_app_components: group_app_components(mls_group),
+        before_required_caps: crate::capability_manager::required_capabilities_from_group(
+            mls_group,
+        ),
+    }))
+}
+
+pub(crate) fn record_confirmed_own_mutation_in<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    pre: PreMergeOwnCommitSnapshot,
+    post_group: &MlsGroup,
+    own_account: &MemberId,
+    own_device_tag: Option<&crate::device_tag::OwnDeviceTag>,
+) -> Result<(), EngineError> {
+    let mut mutations = match storage.group_local_confirmed_mutations(group_id)? {
+        Some(bytes) => LocalConfirmedMutations::decode(&bytes).unwrap_or_else(|_| {
+            let mut fail_closed = LocalConfirmedMutations::empty();
+            fail_closed.opaque_mutation = true;
+            fail_closed
+        }),
+        None => LocalConfirmedMutations::empty(),
+    };
+
+    let after_members = group_member_ids(post_group);
+    let after_app_components = group_app_components(post_group);
+    let after_required_caps =
+        crate::capability_manager::required_capabilities_from_group(post_group);
+    let _ = (own_account, own_device_tag);
+    let mut recorded_any = false;
+
+    // 1. Whole-member additions and removals.
+    for member_bytes in after_members.difference(&pre.before_members) {
+        let member = MemberId::new(member_bytes.clone());
+        mutations.removed_members.retain(|m| m != &member);
+        mutations.removed_leaves.retain(|l| l.member_id != member);
+        push_unique_member(&mut mutations.added_members, member);
+        recorded_any = true;
+    }
+    for member_bytes in pre.before_members.difference(&after_members) {
+        let member = MemberId::new(member_bytes.clone());
+        mutations.added_members.retain(|m| m != &member);
+        mutations.added_leaves.retain(|l| l.member_id != member);
+        mutations.removed_leaves.retain(|l| l.member_id != member);
+        push_unique_member(&mut mutations.removed_members, member);
+        recorded_any = true;
+    }
+
+    // 2. Partial-account leaf additions and removals (e.g. AddOwnAccountDevices,
+    // RemoveOwnAccountDevices, RecoverMembers). If the same device slot is both
+    // removed and re-added in one commit (leaf replacement / recovery), treat it
+    // as an addition rather than a removal.
+    for leaf in &pre.added_leaves {
+        if pre.before_members.contains(leaf.member_id.as_slice()) {
+            mutations.removed_leaves.retain(|l| !l.same_identity(leaf));
+            push_unique_leaf(&mut mutations.added_leaves, leaf.clone());
+            recorded_any = true;
+        }
+    }
+    for leaf in &pre.removed_leaves {
+        let replaced_in_same_commit = pre.added_leaves.iter().any(|added| {
+            added.member_id == leaf.member_id
+                && leaf.device_slot.is_some()
+                && added.device_slot == leaf.device_slot
+        });
+        if after_members.contains(leaf.member_id.as_slice()) && !replaced_in_same_commit {
+            mutations.added_leaves.retain(|l| !l.same_identity(leaf));
+            push_unique_leaf(&mut mutations.removed_leaves, leaf.clone());
+            recorded_any = true;
+        }
+    }
+
+    // 3. AppDataDictionary changes (GroupProfile, admins, account-devices,
+    // disbanding, and custom AppComponents).
+    let all_component_ids: BTreeSet<u16> = pre
+        .before_app_components
+        .keys()
+        .chain(after_app_components.keys())
+        .copied()
+        .collect();
+    for id in all_component_ids {
+        let before = pre.before_app_components.get(&id);
+        let after = after_app_components.get(&id);
+        if before != after {
+            mutations.app_components.insert(id, after.cloned());
+            recorded_any = true;
+        }
+    }
+
+    // 4. RequiredCapabilities additions (e.g. EnableAccountDevices / EnableDisbanding).
+    for id in after_required_caps
+        .proposals
+        .difference(&pre.before_required_caps.proposals)
+    {
+        mutations.required_proposals.insert(*id);
+        recorded_any = true;
+    }
+    for id in after_required_caps
+        .extensions
+        .difference(&pre.before_required_caps.extensions)
+    {
+        mutations.required_extensions.insert(*id);
+        recorded_any = true;
+    }
+    for id in after_required_caps
+        .app_components
+        .ids
+        .difference(&pre.before_required_caps.app_components.ids)
+    {
+        mutations.required_app_components.insert(*id);
+        recorded_any = true;
+    }
+
+    // Fail-closed safety net for any non-SelfUpdate commit whose effect was not
+    // captured above (for example legacy extensions or future proposal types).
+    if !recorded_any {
+        mutations.opaque_mutation = true;
+    }
+
+    let encoded = mutations.encode()?;
+    storage.put_group_local_confirmed_mutations(group_id, Some(&encoded))?;
+    Ok(())
+}
+
+pub(crate) fn capture_active_local_mutations_for_replacement<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    old_group: &MlsGroup,
+    own_account: &MemberId,
+    own_device_tag: Option<&crate::device_tag::OwnDeviceTag>,
+) -> Result<ActiveLocalMutationCheck, EngineError> {
+    // 1. Any owed outbound invite Welcome means this copy still holds an
+    // undelivered invitation obligation; require explicit confirmation.
+    let mut has_owed_invite = false;
+    storage.visit_messages_in_states(group_id, &[MessageState::Sent], EpochId(0), &mut |row| {
+        if matches!(
+            StoredMessagePayload::decode(&row.payload),
+            Ok(StoredMessagePayload::OutboundWelcome { .. }
+                | StoredMessagePayload::StagedInviteWelcome { .. }
+                | StoredMessagePayload::UnsealedWelcome { .. })
+        ) {
+            has_owed_invite = true;
+            return false;
+        }
+        true
+    })?;
+    if has_owed_invite {
+        return Ok(ActiveLocalMutationCheck {
+            force_confirmation: true,
+            active_mutations: LocalConfirmedMutations::empty(),
+        });
+    }
+
+    // 2. Any non-reinvite OwnCommitIntent whose commit is NOT yet Processed
+    // (still unconfirmed/re-queued) requires confirmation. Processed commits
+    // are verified by effect preservation below so shared pre-fork changes
+    // within `max_rewind_commits` still auto-install when preserved.
+    for intent in storage.list_own_commit_intents(Some(group_id))? {
+        if intent.reinvite.is_some() {
+            continue;
+        }
+        let is_processed = storage
+            .get_message(&intent.commit_id)
+            .ok()
+            .is_some_and(|rec| rec.state == MessageState::Processed);
+        if !is_processed {
+            return Ok(ActiveLocalMutationCheck {
+                force_confirmation: true,
+                active_mutations: LocalConfirmedMutations::empty(),
+            });
+        }
+    }
+
+    // 3. Filter durable confirmed local mutations down to those whose effects
+    // still hold in the current local `old_group`.
+    let Some(raw) = storage.group_local_confirmed_mutations(group_id)? else {
+        return Ok(ActiveLocalMutationCheck {
+            force_confirmation: false,
+            active_mutations: LocalConfirmedMutations::empty(),
+        });
+    };
+    let Ok(mutations) = LocalConfirmedMutations::decode(&raw) else {
+        return Ok(ActiveLocalMutationCheck {
+            force_confirmation: true,
+            active_mutations: LocalConfirmedMutations::empty(),
+        });
+    };
+    if mutations.opaque_mutation {
+        return Ok(ActiveLocalMutationCheck {
+            force_confirmation: true,
+            active_mutations: LocalConfirmedMutations::empty(),
+        });
+    }
+
+    let old_members = group_member_ids(old_group);
+    let old_leaves = group_tracked_leaves(old_group, own_account, own_device_tag);
+    let old_components = group_app_components(old_group);
+    let old_caps = crate::capability_manager::required_capabilities_from_group(old_group);
+
+    let mut active = LocalConfirmedMutations::empty();
+    for member in mutations.added_members {
+        if old_members.contains(member.as_slice()) {
+            active.added_members.push(member);
+        }
+    }
+    for member in mutations.removed_members {
+        if !old_members.contains(member.as_slice()) {
+            active.removed_members.push(member);
+        }
+    }
+    for leaf in mutations.added_leaves {
+        if group_contains_tracked_leaf(&old_leaves, &leaf) {
+            active.added_leaves.push(leaf);
+        }
+    }
+    for leaf in mutations.removed_leaves {
+        if !group_contains_tracked_leaf(&old_leaves, &leaf) {
+            active.removed_leaves.push(leaf);
+        }
+    }
+    for (id, expected) in mutations.app_components {
+        if old_components.get(&id).cloned() == expected {
+            active.app_components.insert(id, expected);
+        }
+    }
+    for id in mutations.required_proposals {
+        if old_caps.proposals.contains(&id) {
+            active.required_proposals.insert(id);
+        }
+    }
+    for id in mutations.required_extensions {
+        if old_caps.extensions.contains(&id) {
+            active.required_extensions.insert(id);
+        }
+    }
+    for id in mutations.required_app_components {
+        if old_caps.app_components.ids.contains(&id) {
+            active.required_app_components.insert(id);
+        }
+    }
+
+    Ok(ActiveLocalMutationCheck {
+        force_confirmation: false,
+        active_mutations: active,
+    })
+}
+
+pub(crate) fn active_local_mutations_survive_replacement(
+    check: &ActiveLocalMutationCheck,
+    replacement_group: &MlsGroup,
+    own_account: &MemberId,
+    own_device_tag: Option<&crate::device_tag::OwnDeviceTag>,
+) -> bool {
+    if check.force_confirmation {
+        return false;
+    }
+    let active = &check.active_mutations;
+    if active.is_empty() {
+        return true;
+    }
+
+    let rep_members = group_member_ids(replacement_group);
+    if active
+        .added_members
+        .iter()
+        .any(|member| !rep_members.contains(member.as_slice()))
+    {
+        return false;
+    }
+    if active
+        .removed_members
+        .iter()
+        .any(|member| rep_members.contains(member.as_slice()))
+    {
+        return false;
+    }
+
+    if !active.added_leaves.is_empty() || !active.removed_leaves.is_empty() {
+        // If any active leaf mutation relies on a device slot (e.g. a
+        // `RemoveOwnAccountDevices` that must still be detected across leaf
+        // key rotation) and the device-group tag context is unavailable, fail
+        // closed to `AwaitingConfirmation` rather than silently skipping slot
+        // verification.
+        if own_device_tag.is_none()
+            && (active.added_leaves.iter().any(|l| l.device_slot.is_some())
+                || active
+                    .removed_leaves
+                    .iter()
+                    .any(|l| l.device_slot.is_some()))
+        {
+            return false;
+        }
+        let rep_leaves = group_tracked_leaves(replacement_group, own_account, own_device_tag);
+        if active
+            .added_leaves
+            .iter()
+            .any(|leaf| !group_contains_tracked_leaf(&rep_leaves, leaf))
+        {
+            return false;
+        }
+        if active
+            .removed_leaves
+            .iter()
+            .any(|leaf| group_contains_tracked_leaf(&rep_leaves, leaf))
+        {
+            return false;
+        }
+    }
+
+    if !active.app_components.is_empty() {
+        let rep_components = group_app_components(replacement_group);
+        for (id, expected) in &active.app_components {
+            if rep_components.get(id) != expected.as_ref() {
+                return false;
+            }
+        }
+    }
+
+    if !active.required_proposals.is_empty()
+        || !active.required_extensions.is_empty()
+        || !active.required_app_components.is_empty()
+    {
+        let rep_caps =
+            crate::capability_manager::required_capabilities_from_group(replacement_group);
+        if !active.required_proposals.is_subset(&rep_caps.proposals)
+            || !active.required_extensions.is_subset(&rep_caps.extensions)
+            || !active
+                .required_app_components
+                .is_subset(&rep_caps.app_components.ids)
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 #[cfg(test)]

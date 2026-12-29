@@ -4235,32 +4235,45 @@ impl<S: StorageProvider> Engine<S> {
             let welcomes = self
                 .unsealed_welcomes_for_evolution(group_id, source_epoch, &message_id)
                 .map_err(|_| PendingCommitRecoveryFailed)?;
-            let staged_sibling_recovery = self
+            let mut active_staged_sibling_recovery = 0usize;
+            let mut retired_staged_sibling_recovery = 0usize;
+            for row in self
                 .storage
-                .list_messages_in_states(group_id, &[MessageState::Sent], source_epoch)
+                .list_messages_in_states(
+                    group_id,
+                    &[MessageState::Sent, MessageState::Failed],
+                    source_epoch,
+                )
                 .map_err(|_| PendingCommitRecoveryFailed)?
-                .into_iter()
-                .filter(|row| {
-                    row.epoch == source_epoch
-                        && matches!(
-                            StoredMessagePayload::decode(&row.payload),
-                            Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
-                                ref origin_commit_id,
-                                ..
-                            }) if origin_commit_id == &message_id
-                        )
-                })
-                .count();
-            if welcomes.len() + staged_sibling_recovery != request_ids.len() {
+            {
+                if row.epoch == source_epoch
+                    && matches!(
+                        StoredMessagePayload::decode(&row.payload),
+                        Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                            ref origin_commit_id,
+                            ..
+                        }) if origin_commit_id == &message_id
+                    )
+                {
+                    if row.state == MessageState::Sent {
+                        active_staged_sibling_recovery += 1;
+                    } else {
+                        retired_staged_sibling_recovery += 1;
+                    }
+                }
+            }
+            if welcomes.len() + active_staged_sibling_recovery + retired_staged_sibling_recovery
+                != request_ids.len()
+            {
                 return Err(PendingCommitRecoveryFailed);
             }
-            // If an ExternalReference sibling recovery Commit crashed BEFORE
-            // its ratchet-tree blob received upload locators (or its blob was
-            // condemned), do NOT push it into AutoPublish — doing so would
-            // publish a tree-less Commit whose Welcome cannot be joined. Roll
-            // back the unpublished staged Commit cleanly so the group returns
-            // to Stable and a fresh recovery attempt can proceed.
-            if staged_sibling_recovery > 0 {
+            // If an active ExternalReference sibling recovery Commit crashed
+            // BEFORE its ratchet-tree blob received upload locators (or its
+            // blob was condemned), do NOT push it into AutoPublish — doing so
+            // would publish a tree-less Commit whose Welcome cannot be joined.
+            // Roll back the unpublished staged Commit cleanly so the group
+            // returns to Stable and a fresh recovery attempt can proceed.
+            if active_staged_sibling_recovery > 0 {
                 let unuploaded_blob = self
                     .storage
                     .find_outbound_ratchet_tree_blob_by_commit(group_id, &message_id)
@@ -4320,6 +4333,12 @@ impl<S: StorageProvider> Engine<S> {
                             Ok::<_, EngineError>(())
                         })
                         .map_err(|_| PendingCommitRecoveryFailed)?;
+                    self.audit_group(
+                        group_id,
+                        AuditEventKind::PendingCommitRecoveredOnOpen {
+                            recovered_epoch: group.epoch.0,
+                        },
+                    );
                     self.events_buf.push_back(
                         cgka_traits::engine::GroupEvent::PendingCommitRecovered {
                             group_id: group_id.clone(),

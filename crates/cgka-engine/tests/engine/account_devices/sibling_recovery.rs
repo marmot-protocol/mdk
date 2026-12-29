@@ -47,8 +47,8 @@ use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlobState, OutboundRatchetTreeMode, RatchetTreeLocator,
 };
 use cgka_traits::storage::{
-    GroupStorage, PrivateKeyPackageKind, PrivateKeyPackageStorage, RatchetTreeCustodyStorage,
-    WelcomeStorage,
+    GroupStorage, OutboundIntentStorage, PrivateKeyPackageKind, PrivateKeyPackageStorage,
+    RatchetTreeCustodyStorage, WelcomeStorage,
 };
 use cgka_traits::transport::Timestamp;
 use cgka_traits::types::EpochId;
@@ -3712,4 +3712,1115 @@ fn fork_local_remove_members_blocks_auto_install_and_owed_welcome_retires_on_con
         bob1.storage.get_message(&owed_row.id).unwrap().state,
         cgka_traits::MessageState::Failed
     );
+
+    // Also exercise the lost/invalidated origin commit arm: stage & confirm an
+    // inline recovery Welcome, then mark its origin Commit `EpochInvalidated`
+    // and confirm `owed_sibling_recovery_welcomes` retires the Welcome row.
+    let (kp2, _) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot)
+        .unwrap();
+    let SiblingRecoveryProbeEvaluation::Eligible {
+        source: source2, ..
+    } = bob1
+        .engine
+        .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+        .unwrap()
+    else {
+        panic!("expected eligible");
+    };
+    let SiblingRecoveryMessage::Grant(grant2) = bob2
+        .engine
+        .sign_sibling_recovery_grant(
+            &gid,
+            coord_slot,
+            [0x6c; 32],
+            exp,
+            &local_token,
+            &source2,
+            &kp2,
+        )
+        .unwrap()
+    else {
+        panic!("expected grant2");
+    };
+    let SiblingRecoveryStageOutcome::Staged(staged2) = bob1
+        .engine
+        .stage_sibling_recovery_grant(
+            &gid,
+            &roster,
+            req_slot,
+            probe.epoch,
+            probe.epoch_authenticator_hash,
+            &grant2,
+            OutboundRatchetTreeMode::Inline,
+        )
+        .unwrap()
+    else {
+        panic!("expected staged2");
+    };
+    let SendResult::GroupEvolution {
+        msg: recover_commit2,
+        pending: pending2,
+        ..
+    } = *staged2
+    else {
+        panic!("expected evolution2");
+    };
+    bob1.engine.confirm_published(pending2).unwrap();
+    let (owed2, _) = take_owed_recovery_welcome(&bob1, &gid);
+    let mut commit_rec = bob1.storage.get_message(&recover_commit2.id).unwrap();
+    commit_rec.state = cgka_traits::MessageState::EpochInvalidated;
+    bob1.storage.put_message(&commit_rec).unwrap();
+    assert!(
+        bob1.engine
+            .owed_sibling_recovery_welcomes(Timestamp(now_secs()))
+            .unwrap()
+            .is_empty(),
+        "owed kind 479 Welcome must retire when its origin Commit is EpochInvalidated"
+    );
+    assert_eq!(
+        bob1.storage.get_message(&owed2.id).unwrap().state,
+        cgka_traits::MessageState::Failed
+    );
+}
+
+#[test]
+fn trust_cut_retires_staged_recovery_welcome_across_direct_confirm_and_restart() {
+    use cgka_traits::ratchet_tree_reference::{
+        RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_FEATURE,
+    };
+
+    let build_v4_with_storage = |account: &[u8], storage: SqliteAccountStorage| {
+        let mut reg = selfremove_registry();
+        reg.register(
+            RATCHET_TREE_REFERENCE_FEATURE,
+            CapabilityRequirement {
+                requires: RATCHET_TREE_REFERENCE_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "external ratchet tree reference",
+            },
+        );
+        let mut supported = default_group_components();
+        supported.extend([
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+            cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+        ]);
+        let engine = EngineBuilder::new(storage.clone())
+            .identity(pad32(account))
+            .account_identity_proof_signer(support::proof_signer(account))
+            .supported_app_components(supported)
+            .feature_registry(reg)
+            .peeler(Box::new(PEELER))
+            .build()
+            .unwrap();
+        Device { engine, storage }
+    };
+
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+    let exp = future_expiry();
+
+    // Subcase A: direct confirmation after trust cut between staging and confirm
+    // must NOT promote the retired `StagedSiblingRecoveryWelcome`.
+    {
+        let (mut alice, mut bob1, mut bob2, gid, device_gid) = two_sibling_chat(true, false);
+        let roster = current_roster(&bob1, &device_gid);
+        let c = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &c, &gid);
+
+        let req_id = [0x70; 32];
+        let (SiblingRecoveryMessage::Probe(probe), local_token) = bob2
+            .engine
+            .build_sibling_recovery_probe(&gid, req_id, exp, vec![], false)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible { source, .. } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, _) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(&gid, &coord_slot)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(&gid, coord_slot, req_id, exp, &local_token, &source, &kp)
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                &gid,
+                &roster,
+                req_slot,
+                probe.epoch,
+                probe.epoch_authenticator_hash,
+                &grant,
+                OutboundRatchetTreeMode::Inline,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution { pending, .. } = *staged else {
+            panic!("expected evolution");
+        };
+
+        // Cut device-group trust while recovery Commit is staged (pre-confirm).
+        bob1.engine.retire_sibling_welcome_deliveries().unwrap();
+        bob1.engine.confirm_published(pending).unwrap();
+        assert!(bob1.engine.epoch_state(&gid).is_some_and(|s| s.is_stable()));
+        assert!(
+            bob1.engine
+                .owed_sibling_recovery_welcomes(Timestamp(now_secs()))
+                .unwrap()
+                .is_empty(),
+            "direct confirm after trust cut must produce zero owed recovery Welcomes"
+        );
+    }
+
+    // Subcase B: restart between trust cut and Commit confirmation must hydrate
+    // cleanly without quarantining the chat and settle with zero owed Welcomes.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let bob1_path = dir.path().join("bob1-trust-cut-restart.sqlite");
+        let key = SqlCipherKey::raw([0x92; 32]);
+        let bob1_storage = SqliteAccountStorage::open_encrypted(&bob1_path, &key).unwrap();
+
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            build_v4_with_storage(b"bob", bob1_storage.clone()),
+            v4_capable_device(b"bob"),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_capable_device(b"alice");
+        let gid = found_routed_group(&mut alice, &mut [&mut bob1, &mut bob2]);
+        let roster = current_roster(&bob1, &device_gid);
+
+        let c = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &c, &gid);
+
+        let req_id = [0x71; 32];
+        let (SiblingRecoveryMessage::Probe(probe), local_token) = bob2
+            .engine
+            .build_sibling_recovery_probe(&gid, req_id, exp, vec![], false)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible { source, .. } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, _) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(&gid, &coord_slot)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(&gid, coord_slot, req_id, exp, &local_token, &source, &kp)
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                &gid,
+                &roster,
+                req_slot,
+                probe.epoch,
+                probe.epoch_authenticator_hash,
+                &grant,
+                OutboundRatchetTreeMode::Inline,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution {
+            msg: staged_commit, ..
+        } = *staged
+        else {
+            panic!("expected evolution");
+        };
+
+        // Cut trust before restart and before confirmation!
+        bob1.engine.retire_sibling_welcome_deliveries().unwrap();
+        drop(bob1);
+        bob1_storage.close().unwrap();
+
+        let reopened_storage = SqliteAccountStorage::open_encrypted(&bob1_path, &key).unwrap();
+        let mut bob1 = build_v4_with_storage(b"bob", reopened_storage.clone());
+        bob1.engine.hydrate_all_stored_groups().unwrap();
+
+        assert!(
+            bob1.engine.quarantined_groups().is_empty(),
+            "deliberately retired StagedSiblingRecoveryWelcome must NOT quarantine the chat on restart"
+        );
+        let auto_pub = bob1.engine.drain_auto_publish();
+        assert_eq!(auto_pub.len(), 1);
+        assert_eq!(auto_pub[0].msg.id, staged_commit.id);
+        bob1.engine.confirm_published(auto_pub[0].pending).unwrap();
+        assert!(bob1.engine.epoch_state(&gid).is_some_and(|s| s.is_stable()));
+        assert!(
+            bob1.engine
+                .owed_sibling_recovery_welcomes(Timestamp(now_secs()))
+                .unwrap()
+                .is_empty(),
+            "post-restart confirm after trust cut must produce zero owed recovery Welcomes"
+        );
+        drop(bob1);
+        reopened_storage.close().unwrap();
+    }
+
+    // Subcase C: direct confirmation of an ExternalReference staged recovery
+    // Welcome whose blob has NO locators attached must refuse promotion (Failed).
+    {
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_capable_device(b"bob"),
+            v4_capable_device(b"bob"),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_capable_device(b"alice");
+        let gid = found_routed_group(&mut alice, &mut [&mut bob1, &mut bob2]);
+        let roster = current_roster(&bob1, &device_gid);
+
+        let c = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &c, &gid);
+
+        let req_id = [0x72; 32];
+        let (SiblingRecoveryMessage::Probe(probe), local_token) = bob2
+            .engine
+            .build_sibling_recovery_probe(&gid, req_id, exp, vec![], false)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible { source, .. } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, _) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(&gid, &coord_slot)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(&gid, coord_slot, req_id, exp, &local_token, &source, &kp)
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                &gid,
+                &roster,
+                req_slot,
+                probe.epoch,
+                probe.epoch_authenticator_hash,
+                &grant,
+                OutboundRatchetTreeMode::ExternalReference,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution { pending, .. } = *staged else {
+            panic!("expected evolution");
+        };
+        // Confirm WITHOUT attaching any blob locators: `transition_staged_welcomes`
+        // must fail-closed to `Failed` rather than promoting an unjoinable Welcome.
+        bob1.engine.confirm_published(pending).unwrap();
+        assert!(
+            bob1.engine
+                .owed_sibling_recovery_welcomes(Timestamp(now_secs()))
+                .unwrap()
+                .is_empty(),
+            "ExternalReference staged recovery Welcome without locators must never be promoted"
+        );
+    }
+}
+
+#[test]
+fn delivery_only_rejection_and_wrapper_error_preserve_recovery_key_for_retry_carrier() {
+    let clock_val = Arc::new(AtomicU64::new(now_secs()));
+    let build_v4_clocked = |account: &[u8]| {
+        use cgka_traits::ratchet_tree_reference::{
+            RATCHET_TREE_REFERENCE_CAPABILITY, RATCHET_TREE_REFERENCE_FEATURE,
+        };
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut reg = selfremove_registry();
+        reg.register(
+            RATCHET_TREE_REFERENCE_FEATURE,
+            CapabilityRequirement {
+                requires: RATCHET_TREE_REFERENCE_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "external ratchet tree reference",
+            },
+        );
+        let mut supported = default_group_components();
+        supported.extend([
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+            cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+        ]);
+        let engine = EngineBuilder::new(storage.clone())
+            .identity(pad32(account))
+            .account_identity_proof_signer(support::proof_signer(account))
+            .supported_app_components(supported)
+            .feature_registry(reg)
+            .maintenance_sources(
+                Arc::new(AtomicWallClock(clock_val.clone())),
+                Arc::new(cgka_engine::OsEntropy),
+            )
+            .peeler(Box::new(PEELER))
+            .build()
+            .unwrap();
+        Device { engine, storage }
+    };
+
+    let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+        build_v4_clocked(b"bob"),
+        build_v4_clocked(b"bob"),
+    ]);
+    let mut bob2 = rest.pop().unwrap();
+    let mut alice = build_v4_clocked(b"alice");
+    let gid = found_routed_group(&mut alice, &mut [&mut bob1, &mut bob2]);
+    let roster = current_roster(&bob1, &device_gid);
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+
+    // Advance bob1 without peer corroboration so offers land in AwaitingConfirmation.
+    let s1 = send_commit(&mut bob1, self_update(&gid), &gid);
+    assert_accepted(&mut alice, &s1, &gid);
+
+    let stage_v4_recovery = |bob1: &mut Device,
+                             bob2: &mut Device,
+                             alice: &mut Device,
+                             req_id: [u8; 32],
+                             exp: u64| {
+        let (SiblingRecoveryMessage::Probe(probe), local_token) = bob2
+            .engine
+            .build_sibling_recovery_probe(&gid, req_id, exp, vec![], false)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible { source, .. } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, kp_ref) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(&gid, &coord_slot)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(&gid, coord_slot, req_id, exp, &local_token, &source, &kp)
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                &gid,
+                &roster,
+                req_slot,
+                probe.epoch,
+                probe.epoch_authenticator_hash,
+                &grant,
+                OutboundRatchetTreeMode::ExternalReference,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution {
+            msg: recover_commit,
+            pending,
+            ..
+        } = *staged
+        else {
+            panic!("expected evolution");
+        };
+        let blob = bob1
+            .storage
+            .find_outbound_ratchet_tree_blob_by_commit(&gid, &recover_commit.id)
+            .unwrap()
+            .expect("blob");
+        bob1.storage
+            .attach_ratchet_tree_blob_locators(
+                &blob.blob_sha256,
+                std::slice::from_ref(&RatchetTreeLocator {
+                    kind: "blossom-v1".into(),
+                    value: "https://blossom.example/retry-tree".into(),
+                }),
+                clock_val.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        bob1.engine.confirm_published(pending).unwrap();
+        assert_accepted(alice, &recover_commit, &gid);
+        let (owed_row, rw_msg) = take_owed_recovery_welcome(bob1, &gid);
+        assert!(
+            bob1.engine
+                .carry_sibling_recovery_welcome(&owed_row.id, &req_id)
+                .unwrap()
+        );
+        assert!(
+            bob1.engine
+                .sibling_recovery_welcome_delivered(&owed_row.id, &req_id)
+                .unwrap()
+        );
+        let SiblingRecoveryMessage::RecoveryWelcome(ref rw) = rw_msg else {
+            panic!("expected RecoveryWelcome");
+        };
+        let rt_ref = rw.welcome.ratchet_tree.clone().expect("V4 ref");
+        let expected_grant = ExpectedSiblingRecoveryGrant {
+            group_id: gid.clone(),
+            request_id: req_id,
+            local_state_token: local_token,
+            coordinator_slot: coord_slot,
+            key_package_ref: kp_ref,
+            expires_at: exp,
+            corroborated_by_other_account: false,
+            allow_auto_install: false,
+        };
+        let RatchetTreeFetchInspection::Ready { tree_key, .. } = bob2
+            .engine
+            .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
+                &sha256_id(&req_id),
+                &rw_msg,
+                &expected_grant,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+        let tree_bytes =
+            decrypt_and_verify_ratchet_tree_blob(&blob.ciphertext, &rt_ref, &tree_key).unwrap();
+        (rw_msg, expected_grant, tree_bytes)
+    };
+
+    // Part A: Rule R4 `reject_rejoin_offer_delivery_only` preserves the
+    // reserved KP AND records the wrapper dedup marker; a second valid carrier
+    // of the same MLS Welcome before grant expiry still joins cleanly!
+    let exp1 = clock_val.load(Ordering::SeqCst) + 300;
+    let (rw1, expected1, tree1) =
+        stage_v4_recovery(&mut bob1, &mut bob2, &mut alice, [0x73; 32], exp1);
+    let carrier1 = sha256_id(b"bad-delivery-carrier-1");
+    let SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id: w1, .. } = bob2
+        .engine
+        .join_sibling_recovery_welcome(&carrier1, &rw1, &expected1, Some(&tree1), None)
+        .unwrap()
+    else {
+        panic!("expected AwaitingConfirmation");
+    };
+
+    // Reject ONLY carrier 1's delivery wrapper.
+    bob2.engine.reject_rejoin_offer_delivery_only(&w1).unwrap();
+    assert!(bob2.storage.list_welcomes().unwrap().is_empty());
+    assert!(
+        bob2.storage
+            .list_issued_private_key_packages()
+            .unwrap()
+            .iter()
+            .any(|r| r.key_package_ref == expected1.key_package_ref),
+        "reject_rejoin_offer_delivery_only must preserve the reserved recovery KP"
+    );
+    // Re-delivering the exact rejected carrier1 wrapper is blocked by ingress dedup!
+    assert!(matches!(
+        bob2.engine
+            .join_sibling_recovery_welcome(&carrier1, &rw1, &expected1, Some(&tree1), None),
+        Err(EngineError::WelcomeAlreadyProcessed)
+    ));
+
+    // Part B: Wrapper-only error (`PeelerError::DecryptFailed`) passing through
+    // `PreparedRejoin::apply` / `finish_failed_rejoin` also preserves the KP!
+    let carrier2 = sha256_id(b"wrapper-error-carrier-2");
+    let SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id: w2, .. } = bob2
+        .engine
+        .join_sibling_recovery_welcome(&carrier2, &rw1, &expected1, Some(&tree1), None)
+        .unwrap()
+    else {
+        panic!("expected AwaitingConfirmation on carrier2");
+    };
+    // Simulate a wrapper-only decrypt failure on carrier2 via a synthetic
+    // rejoin attempt (using the internal offer on a fresh carrier before
+    // testing valid admission on carrier3).
+    let stored_w2 = bob2
+        .engine
+        .stored_welcome(&w2, &expected1.local_state_token)
+        .unwrap();
+    // Calling `confirm_group_rejoin_with_ratchet_tree` with corrupted external
+    // ratchet tree bytes fails with `InvalidWelcome` without consuming the KP
+    // or offer, and `reject_rejoin_offer_delivery_only` clears carrier2 cleanly.
+    let peeled_w2 = bob2
+        .engine
+        .peel_stored_sibling_recovery_welcome(&stored_w2)
+        .unwrap()
+        .expect("peeled");
+    assert!(matches!(
+        bob2.engine.confirm_group_rejoin_with_ratchet_tree(
+            &w2,
+            &expected1.local_state_token,
+            peeled_w2,
+            Some(b"not-a-valid-tls-ratchet-tree"),
+        ),
+        Err(EngineError::InvalidWelcome)
+    ));
+    bob2.engine.reject_rejoin_offer_delivery_only(&w2).unwrap();
+    assert!(
+        bob2.storage
+            .list_issued_private_key_packages()
+            .unwrap()
+            .iter()
+            .any(|r| r.key_package_ref == expected1.key_package_ref),
+        "wrapper/tree rejection must preserve the reserved recovery KP"
+    );
+
+    // Now deliver the exact same MLS Welcome under carrier 3 before grant expiry
+    // and confirm -> succeeds using the preserved reserved KP!
+    let carrier3 = sha256_id(b"valid-retry-carrier-3");
+    let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
+        welcome_id: w3,
+        local_state_token: tok3,
+        ..
+    } = bob2
+        .engine
+        .join_sibling_recovery_welcome(&carrier3, &rw1, &expected1, Some(&tree1), None)
+        .unwrap()
+    else {
+        panic!("expected AwaitingConfirmation on carrier3");
+    };
+    let stored_w3 = bob2.engine.stored_welcome(&w3, &tok3).unwrap();
+    let peeled_w3 = bob2
+        .engine
+        .peel_stored_sibling_recovery_welcome(&stored_w3)
+        .unwrap()
+        .expect("peeled");
+    assert_eq!(
+        bob2.engine
+            .confirm_group_rejoin_with_ratchet_tree(&w3, &tok3, peeled_w3, Some(&tree1))
+            .unwrap(),
+        gid
+    );
+    assert_eq!(
+        bob2.engine.epoch(&gid).unwrap(),
+        bob1.engine.epoch(&gid).unwrap()
+    );
+
+    // Part C: `retire_expired_rejoin_offer` DOES delete the reserved KP for an
+    // expired offer!
+    let s2 = send_commit(&mut bob1, self_update(&gid), &gid);
+    assert_accepted(&mut alice, &s2, &gid);
+    let exp2 = clock_val.load(Ordering::SeqCst) + 60;
+    let (rw2, expected2, tree2) =
+        stage_v4_recovery(&mut bob1, &mut bob2, &mut alice, [0x74; 32], exp2);
+    let SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id: w4, .. } = bob2
+        .engine
+        .join_sibling_recovery_welcome(
+            &sha256_id(b"expiring-offer-carrier"),
+            &rw2,
+            &expected2,
+            Some(&tree2),
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("expected AwaitingConfirmation");
+    };
+    clock_val.store(exp2, Ordering::SeqCst);
+    bob2.engine.retire_expired_rejoin_offer(&w4).unwrap();
+    assert!(
+        !bob2
+            .storage
+            .list_issued_private_key_packages()
+            .unwrap()
+            .iter()
+            .any(|r| r.key_package_ref == expected2.key_package_ref),
+        "retire_expired_rejoin_offer must reclaim the expired grant's reserved KP"
+    );
+}
+
+#[test]
+fn durable_local_mutations_block_aged_removal_device_removal_three_way_partition_and_allow_preserved_prefork()
+ {
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+    let exp = future_expiry();
+
+    let run_corroborated_heal = |bob1: &mut Device,
+                                 bob2: &mut Device,
+                                 alice: &mut Device,
+                                 gid: &GroupId,
+                                 roster: &DeviceRosterV1,
+                                 req_id: [u8; 32]|
+     -> SiblingRecoveryJoinOutcome {
+        let (SiblingRecoveryMessage::Probe(probe), local_token) = bob2
+            .engine
+            .build_sibling_recovery_probe(gid, req_id, exp, vec![], false)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible {
+            source,
+            already_converged,
+            corroborated_by_other_account,
+        } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(gid, roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        assert!(!already_converged);
+        assert!(corroborated_by_other_account);
+        let (kp, kp_ref) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(gid, &coord_slot)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(gid, coord_slot, req_id, exp, &local_token, &source, &kp)
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                gid,
+                roster,
+                req_slot,
+                probe.epoch,
+                probe.epoch_authenticator_hash,
+                &grant,
+                OutboundRatchetTreeMode::Inline,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution {
+            msg: recover_commit,
+            pending,
+            ..
+        } = *staged
+        else {
+            panic!("expected evolution");
+        };
+        bob1.engine.confirm_published(pending).unwrap();
+        assert_accepted(alice, &recover_commit, gid);
+        let (_, rw) = take_owed_recovery_welcome(bob1, gid);
+        bob2.engine
+            .join_sibling_recovery_welcome(
+                &sha256_id(&req_id),
+                &rw,
+                &ExpectedSiblingRecoveryGrant {
+                    group_id: gid.clone(),
+                    request_id: req_id,
+                    local_state_token: local_token,
+                    coordinator_slot: coord_slot,
+                    key_package_ref: kp_ref,
+                    expires_at: exp,
+                    corroborated_by_other_account: true,
+                    allow_auto_install: true,
+                },
+                None,
+                None,
+            )
+            .unwrap()
+    };
+
+    // Case A: Aged-out fork-local RemoveMembers (>5 fork epochs + maintenance
+    // sweep deletes OwnCommitIntent + SQLite reopen) still blocks auto-install!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let bob2_path = dir.path().join("bob2-aged-removal.sqlite");
+        let key = SqlCipherKey::raw([0x93; 32]);
+        let build_with_storage = |account: &[u8], storage: SqliteAccountStorage| {
+            let mut supported = default_group_components();
+            supported.extend([
+                ACCOUNT_DEVICES_COMPONENT_ID,
+                DEVICE_ROSTER_COMPONENT_ID,
+                cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+            ]);
+            let engine = EngineBuilder::new(storage.clone())
+                .identity(pad32(account))
+                .account_identity_proof_signer(support::proof_signer(account))
+                .supported_app_components(supported)
+                .feature_registry(selfremove_registry())
+                .peeler(Box::new(PEELER))
+                .build()
+                .unwrap();
+            Device { engine, storage }
+        };
+        let bob2_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &key).unwrap();
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_capable_device(b"bob"),
+            build_with_storage(b"bob", bob2_storage.clone()),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_capable_device(b"alice");
+        let mut mallory = v4_capable_device(b"mallory");
+        let kps = vec![
+            bob1.engine.fresh_key_package().unwrap(),
+            bob2.engine.fresh_key_package().unwrap(),
+            mallory.engine.fresh_key_package().unwrap(),
+        ];
+        let gid = found_group_with_admins(
+            &mut alice,
+            kps,
+            true,
+            vec![bob1.engine.self_id()],
+            &mut [&mut bob1, &mut bob2, &mut mallory],
+        );
+        let roster = current_roster(&bob1, &device_gid);
+
+        // Fork: bob2 removes mallory, then runs 6 fork-local SelfUpdates and
+        // maintenance so OwnCommitIntent ages out past max_rewind_commits (5).
+        let _fork_rm = send_commit(
+            &mut bob2,
+            SendIntent::RemoveMembers {
+                group_id: gid.clone(),
+                members: vec![mallory.engine.self_id()],
+            },
+            &gid,
+        );
+        for _ in 0..6 {
+            let _ = send_commit(&mut bob2, self_update(&gid), &gid);
+        }
+        bob2.engine
+            .reissue_superseded_own_commits_from_state()
+            .unwrap();
+        assert!(
+            bob2.storage
+                .list_own_commit_intents(Some(&gid))
+                .unwrap()
+                .is_empty(),
+            "OwnCommitIntent must have aged out before healing"
+        );
+
+        // Restart bob2 to prove durable mutation tracking survives restart.
+        drop(bob2);
+        bob2_storage.close().unwrap();
+        let reopened_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &key).unwrap();
+        let mut bob2 = build_with_storage(b"bob", reopened_storage.clone());
+        bob2.engine.hydrate_all_stored_groups().unwrap();
+
+        // Canonical branch advances past bob2's epoch with mallory still present.
+        for _ in 0..8 {
+            let c = send_commit(&mut alice, self_update(&gid), &gid);
+            assert_accepted(&mut bob1, &c, &gid);
+        }
+
+        let outcome =
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x81; 32]);
+        assert!(
+            matches!(
+                outcome,
+                SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
+            ),
+            "aged-out fork-local RemoveMembers must still block silent auto-install"
+        );
+        drop(bob2);
+        reopened_storage.close().unwrap();
+    }
+
+    // Case B: Fork-local RemoveOwnAccountDevices (which never creates an
+    // OwnCommitIntent) blocks auto-install even when the removed sibling
+    // rotates its leaf key on the canonical branch!
+    {
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_capable_device(b"bob"),
+            v4_capable_device(b"bob"),
+            v4_capable_device(b"bob"),
+        ]);
+        let mut bob3 = rest.pop().unwrap();
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_capable_device(b"alice");
+        let gid = found_routed_group(&mut alice, &mut [&mut bob1, &mut bob2, &mut bob3]);
+        let roster = current_roster(&bob1, &device_gid);
+
+        let bob3_sig_key = load_group(&bob3, &gid)
+            .own_leaf_node()
+            .unwrap()
+            .signature_key()
+            .as_slice()
+            .to_vec();
+        let _fork_rm_dev = send_commit(
+            &mut bob2,
+            SendIntent::RemoveOwnAccountDevices {
+                group_id: gid.clone(),
+                leaf_signature_keys: vec![bob3_sig_key],
+            },
+            &gid,
+        );
+        assert!(
+            bob2.storage
+                .list_own_commit_intents(Some(&gid))
+                .unwrap()
+                .is_empty(),
+            "RemoveOwnAccountDevices creates no OwnCommitIntent"
+        );
+
+        // On canonical branch, bob3 rotates its leaf key AND alice advances!
+        let r = send_commit(&mut bob3, self_update(&gid), &gid);
+        assert_accepted(&mut alice, &r, &gid);
+        assert_accepted(&mut bob1, &r, &gid);
+        let a1 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &a1, &gid);
+        let a2 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &a2, &gid);
+
+        let outcome =
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x82; 32]);
+        assert!(
+            matches!(
+                outcome,
+                SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
+            ),
+            "fork-local RemoveOwnAccountDevices must block auto-install even after bob3 rotates its key"
+        );
+    }
+
+    // Case C: Three-way partition where another account (charlie) speaks AND
+    // commits on bob2's losing fork after bob2 removes mallory — peer activity
+    // on the losing fork MUST NEVER clear protection!
+    {
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_capable_device(b"bob"),
+            v4_capable_device(b"bob"),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_capable_device(b"alice");
+        let mut charlie = v4_capable_device(b"charlie");
+        let mut mallory = v4_capable_device(b"mallory");
+        let kps = vec![
+            bob1.engine.fresh_key_package().unwrap(),
+            bob2.engine.fresh_key_package().unwrap(),
+            charlie.engine.fresh_key_package().unwrap(),
+            mallory.engine.fresh_key_package().unwrap(),
+        ];
+        let gid = found_group_with_admins(
+            &mut alice,
+            kps,
+            true,
+            vec![bob1.engine.self_id()],
+            &mut [&mut bob1, &mut bob2, &mut charlie, &mut mallory],
+        );
+        let roster = current_roster(&bob1, &device_gid);
+
+        // Losing fork B (bob2 + charlie): bob2 removes mallory, charlie accepts
+        // it, then charlie sends a chat message AND commits on fork B!
+        let rm_mallory = send_commit(
+            &mut bob2,
+            SendIntent::RemoveMembers {
+                group_id: gid.clone(),
+                members: vec![mallory.engine.self_id()],
+            },
+            &gid,
+        );
+        assert_accepted(&mut charlie, &rm_mallory, &gid);
+        let charlie_msg = send_app_msg(&mut charlie, &gid, "charlie on losing fork B");
+        assert_eq!(
+            bob2.engine.ingest(charlie_msg).unwrap(),
+            IngestOutcome::Processed
+        );
+        let charlie_commit = send_commit(&mut charlie, self_update(&gid), &gid);
+        assert_accepted(&mut bob2, &charlie_commit, &gid);
+        assert!(
+            bob2.storage
+                .other_account_activity_epoch(&gid)
+                .unwrap()
+                .is_some_and(|e| e >= bob2.engine.epoch(&gid).unwrap()),
+            "charlie advanced other_account_activity_epoch on losing fork B"
+        );
+
+        // Canonical fork A (alice + bob1 + mallory): alice advances past fork B.
+        for _ in 0..3 {
+            let a = send_commit(&mut alice, self_update(&gid), &gid);
+            assert_accepted(&mut bob1, &a, &gid);
+        }
+
+        let outcome =
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x83; 32]);
+        assert!(
+            matches!(
+                outcome,
+                SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
+            ),
+            "peer activity on losing fork B in a 3-way partition must never clear removal protection"
+        );
+    }
+
+    // Case D: Shared pre-fork RemoveMembers whose effect demonstrably survives
+    // replacement (even while OwnCommitIntent is still within 5 epochs!) MUST
+    // auto-install cleanly and clear `group_local_confirmed_mutations`.
+    {
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_capable_device(b"bob"),
+            v4_capable_device(b"bob"),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_capable_device(b"alice");
+        let mut mallory = v4_capable_device(b"mallory");
+        let kps = vec![
+            bob1.engine.fresh_key_package().unwrap(),
+            bob2.engine.fresh_key_package().unwrap(),
+            mallory.engine.fresh_key_package().unwrap(),
+        ];
+        let gid = found_group_with_admins(
+            &mut alice,
+            kps,
+            true,
+            vec![bob1.engine.self_id()],
+            &mut [&mut bob1, &mut bob2, &mut mallory],
+        );
+        let roster = current_roster(&bob1, &device_gid);
+
+        // Shared pre-fork removal by bob2 accepted by alice and bob1!
+        let rm_mallory = send_commit(
+            &mut bob2,
+            SendIntent::RemoveMembers {
+                group_id: gid.clone(),
+                members: vec![mallory.engine.self_id()],
+            },
+            &gid,
+        );
+        assert_accepted(&mut alice, &rm_mallory, &gid);
+        assert_accepted(&mut bob1, &rm_mallory, &gid);
+        assert!(
+            bob2.storage
+                .group_local_confirmed_mutations(&gid)
+                .unwrap()
+                .is_some()
+        );
+
+        // Now bob2 forks (misses alice's commits) without unpreserved mutations.
+        let a1 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &a1, &gid);
+        let a2 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &a2, &gid);
+
+        let outcome =
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x84; 32]);
+        assert_eq!(
+            outcome,
+            SiblingRecoveryJoinOutcome::Installed {
+                group_id: gid.clone()
+            },
+            "shared pre-fork RemoveMembers surviving in replacement must auto-install cleanly"
+        );
+        assert_eq!(
+            bob2.storage.group_local_confirmed_mutations(&gid).unwrap(),
+            None,
+            "replacement install must clear old copy's local_confirmed_mutations"
+        );
+    }
+
+    // Case E: Isolated owed outbound invite Welcome (with NO RemoveMembers
+    // intent and even when the invited member is present in the replacement!)
+    // must still require confirmation.
+    {
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_capable_device(b"bob"),
+            v4_capable_device(b"bob"),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_capable_device(b"alice");
+        let mut dave = v4_capable_device(b"dave");
+        let kps = vec![
+            bob1.engine.fresh_key_package().unwrap(),
+            bob2.engine.fresh_key_package().unwrap(),
+        ];
+        let gid = found_group_with_admins(
+            &mut alice,
+            kps,
+            true,
+            vec![bob1.engine.self_id()],
+            &mut [&mut bob1, &mut bob2],
+        );
+        let roster = current_roster(&bob1, &device_gid);
+
+        // bob2 invites dave and binds dave's sealed outbound invite Welcome
+        // before confirming so it promotes to an owed `OutboundWelcome` in
+        // `MessageState::Sent` on bob2 (while alice and bob1 accept the Add!).
+        let dave_kp = dave.engine.fresh_key_package().unwrap();
+        let SendResult::GroupEvolution {
+            msg: add_dave,
+            pending,
+            welcomes,
+            ..
+        } = bob2
+            .engine
+            .send(SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![dave_kp],
+                initial_admins: vec![],
+            })
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution");
+        };
+        assert_eq!(welcomes.len(), 1);
+        let sealed_dave = cgka_traits::engine::SealedWelcome {
+            local_id: welcomes[0].local_id.clone(),
+            message: TransportMessage {
+                id: sha256_id(b"sealed-dave-invite-welcome"),
+                source: cgka_traits::transport::TransportSource("test".into()),
+                timestamp: Timestamp(now_secs()),
+                envelope: cgka_traits::transport::TransportEnvelope::Welcome {
+                    recipient: dave.engine.self_id(),
+                },
+                payload: welcomes[0].payload.ciphertext.clone(),
+                causal_deps: vec![],
+            },
+            rewrap_material: None,
+        };
+        bob2.engine
+            .bind_sealed_welcomes(&[sealed_dave], None)
+            .unwrap();
+        bob2.engine.confirm_published(pending).unwrap();
+        assert_accepted(&mut alice, &add_dave, &gid);
+        assert_accepted(&mut bob1, &add_dave, &gid);
+
+        // Now bob2 forks (misses alice's commits) while still owing dave's Welcome.
+        let a1 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &a1, &gid);
+        let a2 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &a2, &gid);
+
+        let outcome =
+            run_corroborated_heal(&mut bob1, &mut bob2, &mut alice, &gid, &roster, [0x85; 32]);
+        assert!(
+            matches!(
+                outcome,
+                SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
+            ),
+            "owed outbound invite Welcome alone must block silent auto-install"
+        );
+    }
 }

@@ -867,7 +867,8 @@ impl<S: StorageProvider> Engine<S> {
                         if matches!(
                             StoredMessagePayload::decode(&record.payload),
                             Ok(StoredMessagePayload::OutboundSiblingWelcome { .. }
-                                | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. })
+                                | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
+                                | StoredMessagePayload::StagedSiblingRecoveryWelcome { .. })
                         ) {
                             pending.push(record.id);
                         }

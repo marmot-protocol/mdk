@@ -273,6 +273,10 @@ impl<S: StorageProvider> Engine<S> {
                 )
             });
         let mut indexed_route = None;
+        let is_terminal_pending_kind = matches!(
+            kind,
+            crate::epoch_manager::PendingKind::Disband | crate::epoch_manager::PendingKind::ReInit
+        );
         self.storage
             .with_transaction(|storage| -> Result<(), EngineError> {
                 let mut own_commit_stamp = None;
@@ -280,6 +284,17 @@ impl<S: StorageProvider> Engine<S> {
                 let mut leaf_snapshot_before = None;
                 let mut roster_before = None;
                 let mut removed_leaf_indices = std::collections::BTreeSet::new();
+                let mut pre_merge_mutation_snapshot = None;
+                let own_device_tag = if has_pending_commit
+                    && kind != crate::epoch_manager::PendingKind::CreateGroup
+                    && !is_terminal_pending_kind
+                {
+                    // Unavailable device-group attribution must never block an
+                    // ordinary chat Commit; fall back to leaf signature keys.
+                    self.own_device_tag(storage).ok().flatten()
+                } else {
+                    None
+                };
                 if has_pending_commit {
                     let mut pre_record = self.live_group_record_in(storage, &group_id)?;
                     // `staged` borrows `mls_group`; scope it so the subsequent
@@ -291,6 +306,18 @@ impl<S: StorageProvider> Engine<S> {
                         leaf_snapshot_before = Some(crate::reinit::snapshot_leaf_keys(&mls_group));
                         removed_leaf_indices = crate::reinit::staged_removed_leaf_indices(staged);
                         let self_removed = staged.self_removed();
+                        if kind != crate::epoch_manager::PendingKind::CreateGroup
+                            && !is_terminal_pending_kind
+                            && !self_removed
+                        {
+                            pre_merge_mutation_snapshot =
+                                crate::sibling_recovery::capture_pre_merge_own_commit_snapshot(
+                                    &mls_group,
+                                    staged,
+                                    self.identity.self_id(),
+                                    own_device_tag.as_ref(),
+                                )?;
+                        }
                         crate::capability_manager::check_added_leaf_profiles(
                             pre_record.protocol_profile,
                             staged,
@@ -410,6 +437,16 @@ impl<S: StorageProvider> Engine<S> {
                                 &mls_group,
                             ),
                         );
+                    }
+                    if let Some(pre_snapshot) = pre_merge_mutation_snapshot.take() {
+                        crate::sibling_recovery::record_confirmed_own_mutation_in(
+                            storage,
+                            &group_id,
+                            pre_snapshot,
+                            &mls_group,
+                            self.identity.self_id(),
+                            own_device_tag.as_ref(),
+                        )?;
                     }
                 }
 

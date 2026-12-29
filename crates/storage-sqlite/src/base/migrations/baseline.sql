@@ -1981,6 +1981,10 @@ CREATE TABLE cgka_group_other_account_activity (
             group_id BLOB PRIMARY KEY NOT NULL REFERENCES cgka_groups(id) ON DELETE CASCADE,
             activity_epoch INTEGER NOT NULL CHECK(activity_epoch >= 0)
         ) WITHOUT ROWID;
+CREATE TABLE cgka_group_local_mutations (
+            group_id BLOB PRIMARY KEY NOT NULL REFERENCES cgka_groups(id) ON DELETE CASCADE,
+            mutations BLOB NOT NULL
+        ) WITHOUT ROWID;
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message

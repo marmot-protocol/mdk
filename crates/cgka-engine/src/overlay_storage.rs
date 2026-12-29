@@ -1765,6 +1765,7 @@ struct MarmotState<Snapshots, Checkpoints> {
     cleared_transport_routes_for_group: HashSet<GroupId>,
     reinit_lineage: HashMap<GroupId, GroupReInitLineageEdge>,
     other_account_activity_epochs: HashMap<GroupId, Option<EpochId>>,
+    local_confirmed_mutations: HashMap<GroupId, Option<Vec<u8>>>,
     committed_rosters: HashMap<GroupId, Option<CommittedRoster>>,
     last_roster_revision: u64,
     messages: OrderedOverlay<MessageId, MessageRecord>,
@@ -2115,6 +2116,7 @@ impl<S: StorageProvider> GroupStorage for OverlayStorage<'_, S> {
             marmot
                 .other_account_activity_epochs
                 .insert(id.clone(), None);
+            marmot.local_confirmed_mutations.insert(id.clone(), None);
             marmot.invitation_admissions.insert(id.clone(), None);
             marmot.committed_rosters.insert(id.clone(), None);
             marmot.validated_tree_markers.insert(id.clone(), None);
@@ -2337,6 +2339,27 @@ impl<S: StorageProvider> GroupStorage for OverlayStorage<'_, S> {
         self.lock_marmot()
             .other_account_activity_epochs
             .insert(group_id.clone(), epoch);
+        Ok(())
+    }
+
+    fn group_local_confirmed_mutations(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        if let Some(entry) = self.lock_marmot().local_confirmed_mutations.get(group_id) {
+            return Ok(entry.clone());
+        }
+        self.base.group_local_confirmed_mutations(group_id)
+    }
+
+    fn put_group_local_confirmed_mutations(
+        &self,
+        group_id: &GroupId,
+        mutations: Option<&[u8]>,
+    ) -> StorageResult<()> {
+        self.lock_marmot()
+            .local_confirmed_mutations
+            .insert(group_id.clone(), mutations.map(|bytes| bytes.to_vec()));
         Ok(())
     }
 }

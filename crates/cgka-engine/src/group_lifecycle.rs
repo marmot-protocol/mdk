@@ -271,6 +271,31 @@ pub(crate) fn terminal_welcome_error(error: &EngineError) -> bool {
     )
 }
 
+/// Whether a terminal rejoin failure genuinely retires the underlying sibling
+/// recovery grant (so its reserved `PrivateKeyPackageKind::SiblingRecovery`
+/// key package should be reclaimed immediately). Wrapper-only / delivery-specific
+/// failures (`Peeler`, `Serialize`, `WelcomeAuthorBlocked`, `WelcomeAlreadyProcessed`,
+/// `InvalidWelcome` such as a bad external tree or corrupted delivery wrapper)
+/// leave the reserved key package intact so another valid carrier of the same
+/// MLS Welcome can still join before grant expiry.
+fn retires_sibling_recovery_offer_kp(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::GroupRecoverySourceMismatch { .. }
+            | EngineError::MissingWelcomeKeyPackage
+            | EngineError::SiblingWelcomePredatesForget
+            | EngineError::UnexpectedDeviceGroupWelcome
+            | EngineError::InvalidCredentialIdentity(_)
+            | EngineError::InvalidAccountIdentityProof(_)
+            | EngineError::MissingRequiredCapabilities { .. }
+            | EngineError::UnsupportedCiphersuite { .. }
+            | EngineError::NotGroupAdmin { .. }
+            | EngineError::ReInitPredecessorMismatch
+            | EngineError::ReInitLeafMismatch
+            | EngineError::ReInitAuthorizationFailed(_)
+    )
+}
+
 fn classify_openmls_reinit_welcome_error<StorageError: std::fmt::Debug>(
     error: WelcomeError<StorageError>,
 ) -> EngineError {
@@ -2254,7 +2279,10 @@ impl<S: StorageProvider> Engine<S> {
         if terminal_welcome_error(error) {
             self.storage.with_transaction(|storage| {
                 let taken = storage.take_welcome(welcome_id)?;
-                Self::cleanup_retired_sibling_recovery_offer_kp(storage, Some(taken))
+                if retires_sibling_recovery_offer_kp(error) {
+                    Self::cleanup_retired_sibling_recovery_offer_kp(storage, Some(taken))?;
+                }
+                Ok::<_, EngineError>(())
             })?;
         } else {
             tracing::debug!(target: "cgka_engine::group_lifecycle",
@@ -2423,15 +2451,17 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Permanently reject ONLY the delivery wrapper of a stored external-tree
-    /// rejoin offer after reference verification failure (Rule R4).
+    /// rejoin offer after reference verification failure (Rule R4), preserving
+    /// any reserved sibling recovery KeyPackage so a valid second carrier of
+    /// the same MLS Welcome can still join before grant expiry.
     pub fn reject_rejoin_offer_delivery_only(
         &mut self,
         welcome_id: &MessageId,
     ) -> Result<(), EngineError> {
         self.storage.with_transaction(|storage| {
-            let taken = storage.take_welcome(welcome_id)?;
+            storage.take_welcome(welcome_id)?;
             storage.put_ingress_dedup_marker(welcome_id)?;
-            Self::cleanup_retired_sibling_recovery_offer_kp(storage, Some(taken))
+            Ok::<_, EngineError>(())
         })
     }
 
@@ -3615,6 +3645,8 @@ impl<S: StorageProvider> Engine<S> {
                 repaired_unrecoverable: bool,
                 discarded: Option<Group>,
                 confirmation_token: Option<Vec<u8>>,
+                sibling_recovery_mutation_check:
+                    Option<(Vec<u8>, crate::sibling_recovery::ActiveLocalMutationCheck)>,
                 reinit_origin: Option<GroupReInitLineage>,
                 predecessors_to_settle: Vec<GroupId>,
                 is_reinit_epoch1: bool,
@@ -3795,6 +3827,7 @@ impl<S: StorageProvider> Engine<S> {
                         repaired_unrecoverable: false,
                         discarded: None,
                         confirmation_token: None,
+                        sibling_recovery_mutation_check: None,
                         reinit_origin: Some(GroupReInitLineage {
                             old_group_id: psk_old_group_id.clone(),
                             old_group_epoch: tombstone.old_group_epoch,
@@ -3850,6 +3883,7 @@ impl<S: StorageProvider> Engine<S> {
                     )?;
 
                     let mut confirmation_token = None;
+                    let mut sibling_recovery_mutation_check = None;
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "a re-join replaces a copy in any quarantine, so it reads the record the gate refuses"
@@ -3926,6 +3960,16 @@ impl<S: StorageProvider> Engine<S> {
                                         }
                                     } else if !sibling_recovery_auto {
                                         confirmation_token = Some(token);
+                                    } else {
+                                        let own_tag = self.own_device_tag(storage).ok().flatten();
+                                        let check = crate::sibling_recovery::capture_active_local_mutations_for_replacement(
+                                            storage,
+                                            &group_id,
+                                            &old,
+                                            self.identity.self_id(),
+                                            own_tag.as_ref(),
+                                        )?;
+                                        sibling_recovery_mutation_check = Some((token, check));
                                     }
                                 }
                             }
@@ -4101,6 +4145,7 @@ impl<S: StorageProvider> Engine<S> {
                         repaired_unrecoverable,
                         discarded,
                         confirmation_token,
+                        sibling_recovery_mutation_check,
                         reinit_origin,
                         predecessors_to_settle,
                         is_reinit_epoch1: false,
@@ -4120,7 +4165,8 @@ impl<S: StorageProvider> Engine<S> {
                 local_state_is_stale,
                 repaired_unrecoverable,
                 discarded,
-                confirmation_token,
+                mut confirmation_token,
+                sibling_recovery_mutation_check,
                 reinit_origin,
                 predecessors_to_settle,
                 is_reinit_epoch1,
@@ -4216,6 +4262,20 @@ impl<S: StorageProvider> Engine<S> {
                 });
                 if !bound {
                     return Err(EngineError::UnexpectedDeviceGroupWelcome);
+                }
+            }
+
+            if confirmation_token.is_none()
+                && let Some((old_token, active_check)) = sibling_recovery_mutation_check
+            {
+                let own_tag = self.own_device_tag(storage).ok().flatten();
+                if !crate::sibling_recovery::active_local_mutations_survive_replacement(
+                    &active_check,
+                    &mls_group,
+                    self.identity.self_id(),
+                    own_tag.as_ref(),
+                ) {
+                    confirmation_token = Some(old_token);
                 }
             }
 
@@ -4315,6 +4375,7 @@ impl<S: StorageProvider> Engine<S> {
                 &group_id,
                 (welcome_sender_id != own_account).then_some(EpochId(mls_group.epoch().as_u64())),
             )?;
+            storage.put_group_local_confirmed_mutations(&group_id, None)?;
             let mut recorded_reinit_predecessor = None;
             if is_reinit_epoch1
                 && !crate::app_components::group_requires_device_roster_extensions(
@@ -5628,5 +5689,135 @@ mod tests {
             .unwrap();
         assert!(storage.list_welcomes().unwrap().is_empty());
         assert!(!storage.has_ingress_dedup_marker(&content_id).unwrap());
+    }
+
+    #[test]
+    fn finish_failed_rejoin_distinguishes_wrapper_errors_from_retired_sibling_recovery_grants() {
+        use cgka_traits::app_components::DeviceSlotId;
+        use cgka_traits::storage::{
+            IssuedPrivateKeyPackage, PrivateKeyPackageKind, PrivateKeyPackageStorage as _,
+            WelcomeStorage as _,
+        };
+        use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
+        use storage_sqlite::SqliteAccountStorage;
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let key = crate::engine::test_support::signing_key(b"unit-rejoin-sr-kp");
+        let engine = crate::EngineBuilder::new(storage.clone())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+
+        let group_id = GroupId::new(vec![0x44; 16]);
+        let coord_slot: DeviceSlotId = [0x01; 32];
+        let kp_ref = vec![0xab; 32];
+        let seed_kp = || {
+            storage
+                .put_issued_private_key_package(&IssuedPrivateKeyPackage {
+                    key_package_ref: kp_ref.clone(),
+                    recipient_slot: coord_slot,
+                    issued_at: 100,
+                    not_before: 100,
+                    not_after: 9_999_999_999,
+                    request_id: None,
+                    key_package: vec![0x01],
+                    hand_off_queued: false,
+                    counted: true,
+                    kind: PrivateKeyPackageKind::SiblingRecovery {
+                        group_id: group_id.clone(),
+                        grant_expires_at: Some(9_999_999_999),
+                    },
+                })
+                .unwrap();
+        };
+        let seed_offer = |welcome_id: &MessageId| {
+            let stored = crate::sibling_recovery::StoredSiblingRecoveryOffer {
+                version: 1,
+                group_id: group_id.clone(),
+                request_id: [0x55; 32],
+                coordinator_slot: coord_slot,
+                key_package_ref: kp_ref.clone(),
+                local_state_token: [0x66; 32],
+                expires_at: 9_999_999_999,
+                welcome: vec![0x01],
+            }
+            .encode()
+            .unwrap();
+            let transport = TransportMessage {
+                id: welcome_id.clone(),
+                source: cgka_traits::transport::TransportSource(
+                    SIBLING_RECOVERY_WELCOME_SOURCE.into(),
+                ),
+                timestamp: Timestamp(100),
+                envelope: cgka_traits::transport::TransportEnvelope::Welcome {
+                    recipient: engine.identity.self_id().clone(),
+                },
+                payload: stored,
+                causal_deps: vec![],
+            };
+            storage
+                .put_welcome(&PendingWelcome {
+                    message_id: welcome_id.clone(),
+                    group_id: group_id.clone(),
+                    welcome_bytes: serde_json::to_vec(&transport).unwrap(),
+                    rejoin: Some(RejoinWelcome {
+                        epoch: EpochId(5),
+                        content_id: MessageId::new(b"sr-content".to_vec()),
+                        welcomer: MemberId::new(vec![0x77; 32]),
+                        local_state_token: vec![0x66; 32],
+                    }),
+                    reinit_deferred: None,
+                })
+                .unwrap();
+        };
+
+        seed_kp();
+        // Wrapper-only errors (`PeelerError::DecryptFailed`, `InvalidWelcome`)
+        // take the broken offer row while preserving the reserved KP.
+        for (idx, err) in [
+            EngineError::Peeler(cgka_traits::error::PeelerError::DecryptFailed),
+            EngineError::InvalidWelcome,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let wid = MessageId::new(format!("sr-wrapper-err-{idx}").into_bytes());
+            seed_offer(&wid);
+            engine.finish_failed_rejoin(&wid, &err).unwrap();
+            assert!(storage.list_welcomes().unwrap().is_empty());
+            assert!(
+                storage
+                    .list_issued_private_key_packages()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.key_package_ref == kp_ref),
+                "wrapper-only error {err:?} must preserve reserved sibling recovery KP"
+            );
+        }
+
+        // Genuinely retired grant (`GroupRecoverySourceMismatch`) deletes KP.
+        let retired_wid = MessageId::new(b"sr-retired-grant".to_vec());
+        seed_offer(&retired_wid);
+        engine
+            .finish_failed_rejoin(
+                &retired_wid,
+                &EngineError::GroupRecoverySourceMismatch {
+                    group_id: group_id.clone(),
+                },
+            )
+            .unwrap();
+        assert!(storage.list_welcomes().unwrap().is_empty());
+        assert!(
+            storage
+                .list_issued_private_key_packages()
+                .unwrap()
+                .is_empty(),
+            "genuinely retired grant error must delete reserved sibling recovery KP"
+        );
     }
 }

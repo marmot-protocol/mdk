@@ -260,6 +260,44 @@ impl GroupStorage for SqliteAccountStorage {
         }
         Ok(())
     }
+
+    fn group_local_confirmed_mutations(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT mutations FROM cgka_group_local_mutations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .storage()
+    }
+
+    fn put_group_local_confirmed_mutations(
+        &self,
+        group_id: &GroupId,
+        mutations: Option<&[u8]>,
+    ) -> StorageResult<()> {
+        let conn = self.lock()?;
+        if let Some(mutations) = mutations {
+            conn.execute_cached(
+                "INSERT INTO cgka_group_local_mutations (group_id, mutations)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(group_id) DO UPDATE SET mutations = excluded.mutations",
+                params![group_id.as_slice(), mutations],
+            )
+            .storage()?;
+        } else {
+            conn.execute_cached(
+                "DELETE FROM cgka_group_local_mutations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+            )
+            .storage()?;
+        }
+        Ok(())
+    }
 }
 
 impl SqliteAccountStorage {
@@ -920,6 +958,58 @@ mod tests {
         assert_eq!(
             reopened.other_account_activity_epoch(&g2).unwrap(),
             Some(EpochId(2))
+        );
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn group_local_confirmed_mutations_persists_reopens_and_cascades_on_group_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local-mutations.sqlite");
+        let key = crate::SqlCipherKey::raw([0x72; 32]);
+        let g1 = gid(21);
+        let g2 = gid(22);
+
+        let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        store.put_group(&sample_group(g1.clone(), 5, 0)).unwrap();
+        store.put_group(&sample_group(g2.clone(), 3, 0)).unwrap();
+        assert_eq!(store.group_local_confirmed_mutations(&g1).unwrap(), None);
+
+        store
+            .put_group_local_confirmed_mutations(&g1, Some(b"{\"version\":1}"))
+            .unwrap();
+        store
+            .put_group_local_confirmed_mutations(&g2, Some(b"{\"version\":2}"))
+            .unwrap();
+        store.close().unwrap();
+
+        let reopened = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        assert_eq!(
+            reopened.group_local_confirmed_mutations(&g1).unwrap(),
+            Some(b"{\"version\":1}".to_vec())
+        );
+        assert_eq!(
+            reopened.group_local_confirmed_mutations(&g2).unwrap(),
+            Some(b"{\"version\":2}".to_vec())
+        );
+
+        reopened
+            .put_group_local_confirmed_mutations(&g1, None)
+            .unwrap();
+        assert_eq!(reopened.group_local_confirmed_mutations(&g1).unwrap(), None);
+        assert_eq!(
+            reopened.group_local_confirmed_mutations(&g2).unwrap(),
+            Some(b"{\"version\":2}".to_vec())
+        );
+
+        reopened
+            .put_group_local_confirmed_mutations(&g1, Some(b"{\"version\":3}"))
+            .unwrap();
+        reopened.delete_group(&g1).unwrap();
+        assert_eq!(reopened.group_local_confirmed_mutations(&g1).unwrap(), None);
+        assert_eq!(
+            reopened.group_local_confirmed_mutations(&g2).unwrap(),
+            Some(b"{\"version\":2}".to_vec())
         );
         reopened.close().unwrap();
     }

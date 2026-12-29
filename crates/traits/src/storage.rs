@@ -299,6 +299,27 @@ pub trait GroupStorage {
     ) -> StorageResult<()> {
         Ok(())
     }
+
+    /// Opaque durable record of confirmed non-`SelfUpdate` local group
+    /// mutations authored by this device on its current copy of `group_id`.
+    /// Used by sibling recovery to require explicit confirmation whenever
+    /// auto-install cannot establish that those mutations survive replacement.
+    fn group_local_confirmed_mutations(
+        &self,
+        _group_id: &GroupId,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Persist or clear (`None`) the opaque durable record of confirmed local
+    /// group mutations for `group_id` inside the caller's transaction.
+    fn put_group_local_confirmed_mutations(
+        &self,
+        _group_id: &GroupId,
+        _mutations: Option<&[u8]>,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 // ── CommittedRosterStorage ──────────────────────────────────────────────────
