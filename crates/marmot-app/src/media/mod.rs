@@ -33,6 +33,7 @@ pub(crate) mod file_transfer;
 pub(crate) mod handoff;
 pub(crate) mod image_sanitize;
 pub(crate) mod legacy_migration;
+pub(crate) mod mirror;
 pub(crate) mod outgoing;
 pub(crate) mod storage_compaction;
 pub(crate) use crypto::media_hash_from_reference;
@@ -761,14 +762,15 @@ pub(crate) struct MediaOperationPolicy<'a> {
 }
 
 /// Encrypts and uploads an in-memory batch. A send stages each body in the
-/// media store first (mdk#2314); this never keeps a copy of its own.
+/// media store first (mdk#2314); this never keeps a copy of its own. The caller
+/// settles the returned mirror batch.
 pub(crate) async fn upload_encrypted_media(
     request: MediaUploadRequest,
     source_epoch: u64,
     media_secret: &[u8],
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
-) -> Result<MediaUploadResult, AppError> {
+) -> Result<(MediaUploadResult, mirror::MirrorBatch), AppError> {
     if request.attachments.is_empty() {
         return Err(AppError::InvalidEncryptedMedia(
             "media upload requires at least one attachment".into(),
@@ -781,7 +783,8 @@ pub(crate) async fn upload_encrypted_media(
     }
     validate_media_upload_batch(&request.attachments)?;
     let targets = upload_targets(request.blossom_server, policy)?;
-    let mut mirror_budget = BatchMirrorBudget::new();
+    let mut mirrors =
+        mirror::MirrorBatch::new(transport, UploadRules::Bytes, policy.allow_loopback_http);
     let mut attachments = Vec::with_capacity(request.attachments.len());
     for attachment in request.attachments {
         attachments.push(
@@ -790,17 +793,20 @@ pub(crate) async fn upload_encrypted_media(
                 source_epoch,
                 media_secret,
                 &targets,
-                &mut mirror_budget,
+                &mut mirrors,
                 policy,
                 transport,
             )
             .await?,
         );
     }
-    Ok(MediaUploadResult {
-        attachments,
-        sent: None,
-    })
+    Ok((
+        MediaUploadResult {
+            attachments,
+            sent: None,
+        },
+        mirrors,
+    ))
 }
 
 /// Resolved default Blossom upload plan when `blossom_server` is `None` (mdk#4626):
@@ -818,7 +824,7 @@ pub(crate) async fn upload_encrypted_media(
 ///   ahead of remaining deployment servers (in deployment order). When the
 ///   winning `primary` server is not in `mirror_trusted`, MDK best-effort
 ///   mirrors the exact same ciphertext (with the same ephemeral upload key) to
-///   a server in `mirror_trusted` within [`BatchMirrorBudget`], skipping
+///   a server in `mirror_trusted` within [`mirror::BatchMirrorBudget`], skipping
 ///   mirroring entirely if the winning primary server is already in
 ///   `mirror_trusted`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -947,110 +953,6 @@ pub(crate) fn upload_targets(
     Ok(targets)
 }
 
-/// Shared best-effort mirror budget across all attachments in one upload batch.
-///
-/// Keeps total mirror latency strictly bounded on the send's critical path
-/// (under [`blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET`]) and skips any mirror
-/// server that already failed or timed out for an earlier attachment in the
-/// same batch.
-pub(crate) struct BatchMirrorBudget {
-    remaining: std::time::Duration,
-    failed_keys: std::collections::HashSet<String>,
-}
-
-impl BatchMirrorBudget {
-    pub(crate) fn new() -> Self {
-        Self {
-            remaining: blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET,
-            failed_keys: std::collections::HashSet::new(),
-        }
-    }
-
-    pub(crate) fn candidates(
-        &self,
-        winning_server: &str,
-        tried_keys: &std::collections::HashSet<String>,
-        mirror_trusted: &[String],
-        allow_loopback_http: bool,
-    ) -> Vec<(String, String)> {
-        if self.remaining.is_zero() || mirror_trusted.is_empty() {
-            return Vec::new();
-        }
-        let winning_key =
-            blossom::canonical_group_blossom_upload_url(winning_server, allow_loopback_http);
-        let mut seen = std::collections::HashSet::new();
-        let mut candidates = Vec::new();
-        for server in mirror_trusted {
-            let Some(key) = blossom::canonical_deployment_blossom_mirror_upload_url(
-                server,
-                allow_loopback_http,
-            ) else {
-                continue;
-            };
-            if winning_key.as_deref() == Some(key.as_str()) {
-                return Vec::new();
-            }
-            if !tried_keys.contains(&key)
-                && !self.failed_keys.contains(&key)
-                && seen.insert(key.clone())
-            {
-                candidates.push((server.clone(), key));
-            }
-        }
-        candidates
-    }
-
-    pub(crate) fn attempt_deadline(
-        &self,
-        body_len: u64,
-        remaining_candidates: usize,
-    ) -> Option<std::time::Duration> {
-        if self.remaining.is_zero() || remaining_candidates == 0 {
-            return None;
-        }
-        let fair_share = if remaining_candidates > 1 {
-            self.remaining
-                .checked_div(remaining_candidates as u32)
-                .unwrap_or(self.remaining)
-        } else {
-            self.remaining
-        };
-        let deadline = blossom::best_effort_mirror_attempt_timeout(body_len).min(fair_share);
-        (!deadline.is_zero()).then_some(deadline)
-    }
-
-    pub(crate) fn consume(&mut self, elapsed: std::time::Duration) {
-        self.remaining = self.remaining.saturating_sub(elapsed);
-    }
-
-    pub(crate) fn mark_failed(&mut self, canonical_key: String) {
-        self.failed_keys.insert(canonical_key);
-    }
-}
-
-/// Untried deployment trusted servers to mirror to after `winning_server`
-/// succeeded. Returns empty when `winning_server` is already in
-/// `mirror_trusted` (zero double-upload) or when every trusted server was
-/// already tried during primary failover.
-#[cfg(test)]
-pub(crate) fn mirror_candidates_for_winning_server(
-    winning_server: &str,
-    tried_keys: &std::collections::HashSet<String>,
-    mirror_trusted: &[String],
-    allow_loopback_http: bool,
-) -> Vec<String> {
-    BatchMirrorBudget::new()
-        .candidates(
-            winning_server,
-            tried_keys,
-            mirror_trusted,
-            allow_loopback_http,
-        )
-        .into_iter()
-        .map(|(server, _)| server)
-        .collect()
-}
-
 /// Validate the existing aggregate upload bound independently of optional retention.
 pub(crate) fn validate_media_upload_batch(
     attachments: &[MediaUploadAttachmentRequest],
@@ -1133,7 +1035,7 @@ async fn upload_encrypted_media_attachment(
     source_epoch: u64,
     media_secret: &[u8],
     targets: &UploadTargets,
-    mirror_budget: &mut BatchMirrorBudget,
+    mirrors: &mut mirror::MirrorBatch,
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
 ) -> Result<MediaUploadAttachmentResult, AppError> {
@@ -1222,48 +1124,18 @@ async fn upload_encrypted_media_attachment(
             return Err(passes.into_error());
         }
     };
-    let mirror_servers = mirror_budget.candidates(
-        winning_server,
-        &tried_keys,
-        &targets.mirror_trusted,
-        policy.allow_loopback_http,
-    );
-    if !mirror_servers.is_empty() {
-        let mut mirrored = false;
-        let mut attempted = 0usize;
-        for (idx, (server, key)) in mirror_servers.iter().enumerate() {
-            let Some(deadline) =
-                mirror_budget.attempt_deadline(encrypted_size_bytes, mirror_servers.len() - idx)
-            else {
-                break;
-            };
-            attempted += 1;
-            let started = tokio::time::Instant::now();
-            let outcome = blossom::upload_blossom_blob_mirror(
-                server,
-                encrypted_bytes.clone(),
-                &ciphertext_sha256,
-                &upload_keys,
-                transport,
-                deadline,
-            )
-            .await;
-            mirror_budget.consume(started.elapsed());
-            if outcome.is_ok() {
-                mirrored = true;
-                break;
-            }
-            mirror_budget.mark_failed(key.clone());
-        }
-        if !mirrored && attempted > 0 {
-            tracing::warn!(
-                target: "marmot_app::media",
-                method = "mirror_encrypted_media_to_trusted_servers",
-                attempted,
-                "best-effort deployment media mirror failed; continuing with primary upload"
-            );
-        }
-    }
+    mirrors
+        .push(
+            winning_server,
+            &tried_keys,
+            &targets.mirror_trusted,
+            upload_keys,
+            std::future::ready(Ok(blossom::FileUploadBody::from_bytes(
+                encrypted_bytes,
+                ciphertext_digest,
+            ))),
+        )
+        .await;
     Ok(MediaUploadAttachmentResult {
         encrypted_size_bytes,
         reference,

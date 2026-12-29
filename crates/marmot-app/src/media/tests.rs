@@ -17,6 +17,7 @@ use super::blossom::{
     read_limited_blossom_body,
 };
 use super::host_safety::validate_blossom_fetch_url;
+use super::mirror::{BatchMirrorBudget, mirror_candidates_for_winning_server};
 
 #[test]
 fn media_plaintext_limit_accounts_for_the_aead_tag_without_allocating_the_boundary() {
@@ -853,13 +854,33 @@ pub(super) fn blossom_endpoint(base_url: String) -> crate::AppBlobEndpoint {
     }
 }
 
+/// Uploads `request` and settles its copies, as the client does.
+async fn upload_and_mirror(
+    request: MediaUploadRequest,
+    epoch: u64,
+    secret: &[u8],
+    policy: MediaOperationPolicy<'_>,
+    transport: &BlossomHttpTransport,
+) -> Result<MediaUploadResult, AppError> {
+    let (result, mirrors) =
+        upload_encrypted_media(request, epoch, secret, policy, transport).await?;
+    let copying = mirrors
+        .settle(
+            Arc::default(),
+            &crate::runtime::account_worker::WorkerTaskScope::new(),
+        )
+        .await?;
+    assert!(copying.is_none(), "a payload of bytes waits for its copy");
+    Ok(result)
+}
+
 async fn upload_v1(
     transport: &BlossomHttpTransport,
     endpoints: &[crate::AppBlobEndpoint],
     server: Option<String>,
     allowed: &[String],
 ) -> Result<MediaUploadResult, AppError> {
-    upload_encrypted_media(
+    upload_and_mirror(
         media_upload_request(server),
         42,
         &media_secret(),
@@ -881,7 +902,7 @@ pub(super) async fn upload_v2(
     endpoints: &[crate::AppBlobEndpoint],
     allowed: &[String],
 ) -> Result<MediaUploadResult, AppError> {
-    upload_encrypted_media(
+    upload_and_mirror(
         request,
         epoch,
         &media_secret(),
@@ -2585,7 +2606,7 @@ async fn upload_encrypted_media_mirrors_exact_ciphertext_and_key_to_first_truste
         true,
     );
 
-    let result = upload_encrypted_media(
+    let result = upload_and_mirror(
         media_upload_request(None),
         42,
         &media_secret(),
@@ -2755,7 +2776,7 @@ async fn stalled_mirror_server_is_bounded_and_skipped_for_remaining_attachments_
     let secret = media_secret();
     let transport = BlossomHttpTransport::new(true);
     let started = tokio::time::Instant::now();
-    let upload = upload_encrypted_media(
+    let upload = upload_and_mirror(
         request,
         42,
         &secret,
@@ -2950,7 +2971,7 @@ async fn stalled_mirrors_hit_fair_share_deadline_and_exhaust_30s_batch_budget() 
         let secret = media_secret();
         let transport = BlossomHttpTransport::new(true);
         let started = tokio::time::Instant::now();
-        let upload = upload_encrypted_media(
+        let upload = upload_and_mirror(
             request,
             42,
             &secret,
@@ -3000,7 +3021,11 @@ async fn stalled_mirrors_hit_fair_share_deadline_and_exhaust_30s_batch_budget() 
         assert_eq!(started.elapsed(), Duration::from_secs(15));
         tokio::time::advance(Duration::from_secs(14)).await;
         assert!(futures::poll!(&mut upload).is_pending());
-        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first_hits.load(Ordering::SeqCst),
+            2,
+            "every attachment is uploaded before the first is mirrored"
+        );
         if finish_at == 29 {
             second.write_all(&http_status_response(413, "Content Too Large")).await.unwrap();
         } else {

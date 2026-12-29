@@ -531,7 +531,7 @@ impl SqliteAppStorage {
                 return Ok(());
             }
             conn.execute(
-                "UPDATE attachment_acquisition SET state=?3,due=?4
+                "UPDATE attachment_acquisition SET state=?3,due=?4,untrusted_host_blocked=0
                 WHERE token=?1 AND due<=?2 AND state IN (0,2)",
                 params![
                     reference.token,
@@ -579,7 +579,8 @@ impl SqliteAppStorage {
                 .map(u64_to_i64)
                 .transpose()?;
             conn.execute(
-                "UPDATE attachment_acquisition SET state=?3,due=?4,preparation_deferrals=?5
+                "UPDATE attachment_acquisition SET state=?3,due=?4,preparation_deferrals=?5,
+                 untrusted_host_blocked=0
                  WHERE token=?1 AND due<=?2 AND state IN (0,2)",
                 params![
                     reference.token,
@@ -644,7 +645,7 @@ impl SqliteAppStorage {
                 [&reference.token],
             ).storage()?;
             conn.execute(
-                "UPDATE attachment_acquisition SET state=1,due=?2,attempt=randomblob(16),progress_phase=0,body_completed=CASE WHEN automatic_history=0 THEN 0 ELSE body_completed END,
+                "UPDATE attachment_acquisition SET state=1,due=?2,attempt=randomblob(16),progress_phase=0,untrusted_host_blocked=0,body_completed=CASE WHEN automatic_history=0 THEN 0 ELSE body_completed END,
                     progress_epoch=progress_epoch+1,progress_received=0,progress_total=NULL,
                     attempts=min(attempts+1,2147483647),acquisition_attempts=min(acquisition_attempts+automatic_history,2147483647),preparation_deferrals=0 WHERE token=?1",
                 params![reference.token, deadline],

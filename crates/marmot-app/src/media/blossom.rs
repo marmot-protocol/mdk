@@ -56,9 +56,12 @@ pub(super) fn file_upload_timeout(body_len: u64) -> Duration {
 }
 
 /// Aggregate time budget for all best-effort deployment media mirrors across
-/// one upload batch so stalled deployment mirror servers cannot stall a group
-/// send or push byte uploads past `APP_RUNTIME_WORKER_RESPONSE_WAIT`.
+/// one upload batch, so stalled deployment mirror servers cannot stall a group
+/// send that waits for them or push byte uploads past
+/// `APP_RUNTIME_WORKER_RESPONSE_WAIT`, nor keep a background copy running.
 pub(super) const BEST_EFFORT_MIRROR_BATCH_BUDGET: Duration = Duration::from_secs(30);
+/// How many batches one transport copies in the background at a time.
+const BACKGROUND_MIRROR_BATCHES: usize = 2;
 const BEST_EFFORT_MIRROR_ATTEMPT_FLOOR: Duration = Duration::from_secs(10);
 
 /// Per-attempt cap for a best-effort deployment media mirror PUT, before
@@ -380,6 +383,7 @@ struct BlossomHttpTransportInner {
     /// profile-image fetches so evicted avatar pins never fall back onto the
     /// Blossom DNS pool (`mdk#4148`).
     profile_clients: SharedMediaClients,
+    background_mirrors: Arc<tokio::sync::Semaphore>,
 }
 
 /// Per-account HTTP setup shared by compatible Blossom transfers.
@@ -418,6 +422,16 @@ impl BlossomHttpTransport {
         self
     }
 
+    /// A slot for one batch to be copied in the background; `None` while all
+    /// are taken.
+    pub(super) fn background_mirror_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.inner
+            .background_mirrors
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+
     pub(super) fn with_file_download_timeout(mut self, timeout: Duration) -> Self {
         self.transfer_timeout = self.transfer_timeout.min(timeout);
         self
@@ -452,6 +466,9 @@ impl BlossomHttpTransport {
                 clients: SharedMediaClients::new(resolver.clone(), MediaPooling::Transport),
                 profile_clients: SharedMediaClients::new(profile_resolver, MediaPooling::Transport),
                 resolver,
+                background_mirrors: Arc::new(tokio::sync::Semaphore::new(
+                    BACKGROUND_MIRROR_BATCHES,
+                )),
             }),
             allow_loopback_http,
             address_lease,
@@ -881,24 +898,9 @@ pub(super) async fn upload_blossom_attachment(
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
 ) -> Result<String, UploadFailure> {
-    use futures::StreamExt;
-    let body = FileUploadBody {
-        len: blob.len() as u64,
-        digest,
-        open: Box::new(move || {
-            let mut rest = blob.clone();
-            let chunks = std::iter::from_fn(move || {
-                let len = rest
-                    .len()
-                    .min(super::file_transfer::FILE_TRANSFER_BUFFER_BYTES);
-                (len > 0).then(|| Ok(rest.split_to(len).to_vec()))
-            });
-            Ok(futures::stream::iter(chunks).boxed())
-        }),
-    };
     upload_blossom_file(
         server,
-        &body,
+        &FileUploadBody::from_bytes(blob, digest),
         signer,
         transport,
         std::sync::Arc::default(),
@@ -924,41 +926,6 @@ pub(crate) async fn upload_blossom_blob(
         None,
     )
     .await
-}
-
-/// Best-effort bounded mirror PUT of already-uploaded ciphertext bytes to a
-/// deployment trusted Blossom server, bounding DNS, connect, and transfer
-/// together under `deadline`.
-pub(crate) async fn upload_blossom_blob_mirror(
-    server: &str,
-    blob: Bytes,
-    blob_hash_hex: &str,
-    signer: &dyn MarmotNostrSigner,
-    transport: &BlossomHttpTransport,
-    deadline: Duration,
-) -> Result<String, AppError> {
-    let len = blob.len() as u64;
-    match tokio::time::timeout(
-        deadline,
-        upload_blossom_body(
-            server,
-            reqwest::Body::from(blob),
-            len,
-            blob_hash_hex,
-            signer,
-            transport,
-            BLOSSOM_UPLOAD_CONTENT_TYPE,
-            None,
-            false,
-            deadline,
-            ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
-        ),
-    )
-    .await
-    {
-        Ok(result) => result.map_err(AppError::from),
-        Err(_) => Err(AppError::MediaUploadTimedOut),
-    }
 }
 
 pub(crate) async fn upload_blossom_blob_with_content_type(
@@ -997,6 +964,27 @@ pub(crate) struct FileUploadBody {
     pub(crate) len: u64,
     pub(crate) digest: [u8; 32],
     pub(crate) open: Box<dyn Fn() -> Result<FileUploadStream, AppError> + Send + Sync>,
+}
+
+impl FileUploadBody {
+    /// An in-memory body, streamed in chunks.
+    pub(super) fn from_bytes(blob: Bytes, digest: [u8; 32]) -> Self {
+        use futures::StreamExt;
+        Self {
+            len: blob.len() as u64,
+            digest,
+            open: Box::new(move || {
+                let mut rest = blob.clone();
+                let chunks = std::iter::from_fn(move || {
+                    let len = rest
+                        .len()
+                        .min(super::file_transfer::FILE_TRANSFER_BUFFER_BYTES);
+                    (len > 0).then(|| Ok(rest.split_to(len).to_vec()))
+                });
+                Ok(futures::stream::iter(chunks).boxed())
+            }),
+        }
+    }
 }
 
 /// Streams one file-backed body to `server`. Reports progress as twice the

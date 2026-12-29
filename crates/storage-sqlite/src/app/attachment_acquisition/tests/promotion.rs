@@ -13,6 +13,183 @@ fn budget(store: &SqliteAccountStorage, asset: &AttachmentAssetRef) -> Budget {
     ).unwrap()
 }
 
+/// Settles `job` as not found on a trusted server, with a message whose time is
+/// too far from now for its sender to still be copying the file there.
+fn block_untrusted_host_at_last_look(
+    store: &SqliteAccountStorage,
+    app: &SqliteAppStorage,
+    job: &AttachmentAcquisition,
+    now: u64,
+) {
+    execute(
+        store,
+        "UPDATE app_events SET recorded_at=100000 WHERE message_id_hex=
+         (SELECT message_id_hex FROM attachment_acquisition WHERE token=?1)",
+        [&job.reference.token],
+    );
+    app.block_attachment_untrusted_host(job, now).unwrap();
+}
+
+/// State, due, untrusted-host mark, attempts, charged acquisitions.
+fn host_row(
+    store: &SqliteAccountStorage,
+    asset: &AttachmentAssetRef,
+) -> (i64, Option<i64>, i64, i64, i64) {
+    store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,attempts,acquisition_attempts
+             FROM attachment_acquisition WHERE token=?1",
+            [&asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+}
+
+/// mdk#5255: the sender of a new message may still be copying its file to a
+/// trusted server, so a miss there looks again, ever later and counting as no
+/// attempt, and only then parks. It shows as parked throughout.
+#[test]
+fn new_message_looks_again_for_a_trusted_copy_before_parking() {
+    for host_managed in [false, true] {
+        let (store, app, asset) = requested("copying");
+        if host_managed {
+            app.enable_attachment_automatic_history(&asset).unwrap();
+        }
+        let mut now = 12;
+        for delay in [15, 17, 34, 68, 120, 120] {
+            let job = claim(&app, &asset, now, now + 60);
+            assert_eq!(host_row(&store, &asset).2, 0, "a claim clears the mark");
+            app.block_attachment_untrusted_host(&job, now).unwrap();
+            let due = now + delay;
+            assert_eq!(host_row(&store, &asset), (2, Some(due as i64), 1, 0, 0));
+            let status = transfer(&app, "copying", true);
+            assert_eq!(status.state, AttachmentTransferState::PolicyBlocked);
+            assert_eq!(
+                status.policy_block_reason,
+                Some(crate::PolicyBlockReason::UntrustedHost)
+            );
+            assert_eq!(status.retry_at, None);
+            assert!(candidates(&app, due - 1, true).is_empty());
+            assert_eq!(candidates(&app, due, true), vec![asset.clone()]);
+            now = due;
+        }
+        let job = claim(&app, &asset, now, now + 60);
+        app.block_attachment_untrusted_host(&job, now).unwrap();
+        assert_eq!(
+            host_row(&store, &asset),
+            (4, None, 1, 1, i64::from(host_managed))
+        );
+    }
+}
+
+/// A message older than any copy still running parks at once, and so does one
+/// whose sender's clock is that far ahead.
+#[test]
+fn old_message_does_not_wait_for_a_trusted_copy() {
+    for (now, sent_at, state) in [(309, 10, 2), (310, 10, 4), (12, 311, 2), (12, 312, 4)] {
+        let (store, app, asset) = requested("old");
+        execute(&store, "UPDATE app_events SET recorded_at=?1", [sent_at]);
+        let job = claim(&app, &asset, now, now + 60);
+        app.block_attachment_untrusted_host(&job, now).unwrap();
+        assert_eq!(host_row(&store, &asset).0, state, "{now} {sent_at}");
+    }
+}
+
+/// A spent network budget is not waited on: the row is exhausted, as before.
+#[test]
+fn spent_network_budget_does_not_wait_for_a_trusted_copy() {
+    let (store, app, asset) = requested("spent");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    let job = claim(&app, &asset, 12, 100);
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET network_attempts=64 WHERE token=?1",
+        [&asset.token],
+    );
+    app.block_attachment_untrusted_host(&job, 13).unwrap();
+    assert_eq!(host_row(&store, &asset).0, 4);
+    assert_eq!(
+        transfer(&app, "spent", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+}
+
+/// A tap or a switch to the sender's servers does not wait for the next look,
+/// not even after a pause.
+#[test]
+fn tap_or_host_policy_switch_ends_the_wait_for_a_trusted_copy() {
+    let waiting = || {
+        let (store, app, asset) = requested("waiting");
+        let job = claim(&app, &asset, 12, 100);
+        app.block_attachment_untrusted_host(&job, 13).unwrap();
+        assert_eq!(host_row(&store, &asset).1, Some(28));
+        (store, app, asset)
+    };
+
+    for paused in [false, true] {
+        let (store, app, asset) = waiting();
+        if paused {
+            app.pause_automatic_attachments(14).unwrap();
+            assert_eq!(host_row(&store, &asset), (2, Some(28), 1, 0, 0));
+            assert_eq!(
+                transfer(&app, "waiting", true).state,
+                AttachmentTransferState::PolicyBlocked
+            );
+        }
+        assert!(app.promote_attachment_demand(&asset, 15).unwrap());
+        assert_eq!(host_row(&store, &asset), (0, Some(15), 0, 0, 0));
+    }
+
+    let (store, app, asset) = waiting();
+    let policy = crate::AutomaticFetchPolicy {
+        host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+        ..Default::default()
+    };
+    app.set_automatic_fetch_policy(&policy, 14).unwrap();
+    assert_eq!(host_row(&store, &asset), (0, Some(14), 0, 0, 0));
+}
+
+/// Parked without permission, a waiting row still starts at once on a tap.
+#[test]
+fn wait_for_a_trusted_copy_pauses_without_permission() {
+    let (store, app, asset) = requested("denied");
+    let job = claim(&app, &asset, 12, 100);
+    app.block_attachment_untrusted_host(&job, 13).unwrap();
+    app.park_attachment_permission(&asset).unwrap();
+    assert_eq!(
+        transfer(&app, "denied", true).state,
+        AttachmentTransferState::Paused
+    );
+    assert!(app.promote_attachment_demand(&asset, 15).unwrap());
+    assert_eq!(host_row(&store, &asset), (0, Some(15), 0, 0, 0));
+}
+
+/// A look that cannot be prepared leaves the wait: it backs off, or fails, as
+/// any other download does.
+#[test]
+fn unprepared_look_for_a_trusted_copy_is_no_longer_a_host_block() {
+    for (case, state, due) in [
+        ("defer", 2, Some(43)),
+        ("retry", 2, Some(60)),
+        ("end", 4, None),
+    ] {
+        let (store, app, asset) = requested("unprepared");
+        let job = claim(&app, &asset, 12, 100);
+        app.block_attachment_untrusted_host(&job, 13).unwrap();
+        if case == "defer" {
+            assert!(!app.defer_attachment_preparation(&asset, 28).unwrap());
+        } else {
+            let retry_at = due.map(|due| due as u64);
+            app.finish_attachment_preparation(&asset, 28, retry_at)
+                .unwrap();
+        }
+        assert_eq!(host_row(&store, &asset), (state, due, 0, 0, 0), "{case}");
+        assert_eq!(transfer(&app, "unprepared", true).policy_block_reason, None);
+    }
+}
+
 /// Ten joins in every live state preserve all budgets, backoff and attempt ownership.
 #[test]
 fn explicit_join_preserves_queued_retry_and_fetching_budgets() {
@@ -1075,7 +1252,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
     seed(&store, "live-host-blocked");
     let live_asset = request(&app, "live-host-blocked");
     let live_job = claim(&app, &live_asset, 12, 100);
-    app.block_attachment_untrusted_host(&live_job, 13).unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &live_job, 13);
 
     seed(&store, "live-high-counters");
     let live_high_asset = request(&app, "live-high-counters");
@@ -1094,8 +1271,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
     );
     let unexhausted_job = claim(&app, &unexhausted_asset, 12, 100);
     // claim incremented acquisition_attempts to 3 (< 4) while network_attempts is 63 (< 64).
-    app.block_attachment_untrusted_host(&unexhausted_job, 13)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &unexhausted_job, 13);
     execute(
         &store,
         "UPDATE attachment_acquisition SET permission_paused=1,retry_not_before=35 WHERE token=?1",
@@ -1111,8 +1287,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
     );
     let exhausted_acq_job = claim(&app, &exhausted_acq_asset, 12, 100);
     // claim incremented acquisition_attempts to 4 (exhausted).
-    app.block_attachment_untrusted_host(&exhausted_acq_job, 13)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &exhausted_acq_job, 13);
 
     seed(&store, "exhausted-net-history");
     let exhausted_net_asset = request(&app, "exhausted-net-history");
@@ -1127,8 +1302,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
         app.begin_attachment_network_attempt(&exhausted_net_job, 12)
             .unwrap()
     );
-    app.block_attachment_untrusted_host(&exhausted_net_job, 13)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &exhausted_net_job, 13);
 
     for label in [
         "live-host-blocked",
@@ -1215,10 +1389,13 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
 
     // retry_attachment_acquisition clears untrusted_host_blocked so a later
     // terminal failure projects Failed rather than stale PolicyBlocked(UntrustedHost).
-    let (_store, app, retried) = requested("retry-clears-host-block");
+    let (store, app, retried) = requested("retry-clears-host-block");
     let first_job = claim(&app, &retried, 12, 100);
-    app.block_attachment_untrusted_host(&first_job, 13).unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &first_job, 13);
+    assert_eq!(host_row(&store, &retried).0, 4);
+    assert_eq!(host_row(&store, &retried).2, 1);
     assert!(app.retry_attachment_acquisition(&retried, 20).unwrap());
+    assert_eq!(host_row(&store, &retried).2, 0);
     let second_job = claim(&app, &retried, 20, 120);
     assert!(app.fail_attachment_acquisition(&second_job, None).unwrap());
     let failed = transfer(&app, "retry-clears-host-block", true);
@@ -1302,8 +1479,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
     seed(&store, "parked-eligible-host");
     let parked_eligible_asset = request(&app, "parked-eligible-host");
     let parked_eligible_job = claim(&app, &parked_eligible_asset, 11, 100);
-    app.block_attachment_untrusted_host(&parked_eligible_job, 12)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &parked_eligible_job, 12);
 
     seed(&store, "parked-exhausted-host");
     let parked_exhausted_asset = request(&app, "parked-exhausted-host");
@@ -1313,8 +1489,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         [&parked_exhausted_asset.token],
     );
     let parked_exhausted_job = claim(&app, &parked_exhausted_asset, 11, 100);
-    app.block_attachment_untrusted_host(&parked_exhausted_job, 12)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &parked_exhausted_job, 12);
 
     app.set_automatic_fetch_policy(&allow_sender_policy, 13)
         .unwrap();
@@ -1343,7 +1518,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         [&unpaused_exhausted_asset.token],
     );
 
-    app.block_attachment_untrusted_host(&live_job, 14).unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &live_job, 14);
     let live_row: (i64, Option<i64>, i64, i64) = store
         .lock()
         .unwrap()
@@ -1359,8 +1534,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         AttachmentTransferState::Queued
     );
 
-    app.block_attachment_untrusted_host(&fourth_job, 14)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &fourth_job, 14);
     let fourth_row: (i64, Option<i64>, i64, i64, i64) = store
         .lock()
         .unwrap()
@@ -1411,7 +1585,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
             1,
         ),
     ] {
-        app.block_attachment_untrusted_host(job, 14).unwrap();
+        block_untrusted_host_at_last_look(&store, &app, job, 14);
         let stored: (i64, Option<i64>, i64, i64, i64) = store
             .lock()
             .unwrap()
@@ -1437,8 +1611,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
     let (store, app, paused_host_asset) = requested("trusted-only-paused-park");
     let paused_host_job = claim(&app, &paused_host_asset, 12, 100);
     app.pause_automatic_attachments(13).unwrap();
-    app.block_attachment_untrusted_host(&paused_host_job, 14)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &paused_host_job, 14);
     let parked_row: (i64, Option<i64>, i64, i64) = store
         .lock()
         .unwrap()
@@ -1464,8 +1637,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
     let promoted_job = claim(&app, &promoted_asset, 12, 100);
     app.pause_automatic_attachments(13).unwrap();
     assert!(app.promote_attachment_demand(&promoted_asset, 14).unwrap());
-    app.block_attachment_untrusted_host(&promoted_job, 15)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &promoted_job, 15);
     let promoted_row: (i64, Option<i64>, i64, i64) = store
         .lock()
         .unwrap()
@@ -1511,7 +1683,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         if complete_body {
             assert!(app.mark_attachment_body_completed(&job, 31).unwrap());
         }
-        app.block_attachment_untrusted_host(&job, 32).unwrap();
+        block_untrusted_host_at_last_look(&store, &app, &job, 32);
         let stored: (i64, Option<i64>, i64, i64) = store
             .lock()
             .unwrap()
@@ -1557,8 +1729,7 @@ fn set_automatic_fetch_policy_is_atomic_with_pause_and_resume() {
     seed(&store, "atomic-parked-host");
     let parked_asset = request(&app, "atomic-parked-host");
     let parked_job = claim(&app, &parked_asset, 11, 100);
-    app.block_attachment_untrusted_host(&parked_job, 12)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &parked_job, 12);
 
     let allow_sender_policy = crate::AutomaticFetchPolicy {
         host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
@@ -1675,8 +1846,7 @@ fn set_automatic_fetch_policy_is_atomic_with_pause_and_resume() {
     );
     assert_eq!(candidates(&app, 13, true), vec![parked_asset]);
 
-    app.block_attachment_untrusted_host(&fourth_job, 14)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &fourth_job, 14);
     let row: (i64, Option<i64>, i64, i64, i64) = store
         .lock()
         .unwrap()

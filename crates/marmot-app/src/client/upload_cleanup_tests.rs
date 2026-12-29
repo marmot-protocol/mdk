@@ -512,6 +512,68 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
     }
 }
 
+/// mdk#5255: a large file taken by the group's own server is sent while the
+/// deployment's server still holds its copy, and shutdown does not wait for
+/// that copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_file_is_sent_before_its_deployment_copy_ends() {
+    let dir = upload_home();
+    let gate = Arc::new(UploadGate::default());
+    let (trusted, copies, trusted_server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+    let (group_url, puts, group_server) = upload_endpoint().await;
+    let app = loopback_app(&dir, &trusted);
+    let (mut client, group) = upload_group(&app, "large file").await;
+    boxed(|| {
+        client.replace_encrypted_media_blob_endpoints(
+            &group,
+            vec![crate::AppBlobEndpoint {
+                locator_kind: "blossom-v1".into(),
+                base_url: group_url.clone(),
+            }],
+        )
+    })
+    .await
+    .unwrap();
+    drop(client);
+    let source_dir = tempfile::tempdir().unwrap();
+    let len = crate::media::mirror::FOREGROUND_MIRROR_MAX_BYTES + 1;
+    let path = source_dir.path().join("large.bin");
+    std::fs::write(&path, vec![7u8; len as usize]).unwrap();
+    let mut request = file_request(&path, len, String::new(), true);
+    request.blossom_server = None;
+    let runtime = crate::MarmotAppRuntime::new(app);
+    // Well before the copy's own 30 s limit would end it.
+    let limit = std::time::Duration::from_secs(20);
+    let sent = tokio::time::timeout(
+        limit,
+        boxed(|| runtime.upload_media_files("alice", &group, request, Arc::default())),
+    )
+    .await
+    .expect("the send does not wait for the copy")
+    .unwrap();
+    assert!(sent.sent.is_some());
+    assert!(
+        sent.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&group_url)
+    );
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The send let its copy go on: it arrives whole and is still unanswered.
+    tokio::time::timeout(limit, gate.entered.notified())
+        .await
+        .expect("the copy goes on after the send");
+    assert_eq!(copies.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The worker itself must stop the copy, not the wait for the worker.
+    runtime.set_shutdown_grace_wait_for_test(limit * 3);
+    tokio::time::timeout(limit, boxed(|| runtime.shutdown_and_close()))
+        .await
+        .expect("shutdown does not wait for the copy")
+        .unwrap();
+    trusted_server.abort();
+    group_server.abort();
+}
+
 /// A cancelled control refuses before any worker or network work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_file_upload_is_refused_without_upload_or_admission() {

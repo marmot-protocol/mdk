@@ -238,6 +238,9 @@ impl SqliteAppStorage {
             )
             .storage()?;
             drop(conn);
+            if policy.host_policy == AutoFetchHostPolicy::AllowSenderLocators {
+                self.park_attachments_awaiting_copy()?;
+            }
             self.pause_automatic_attachments(now)?;
             if policy.host_policy == AutoFetchHostPolicy::AllowSenderLocators {
                 self.resume_untrusted_host_attachments(now)?;

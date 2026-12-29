@@ -122,23 +122,42 @@ const RESUMABLE_UNTRUSTED_HOST: &str = "untrusted_host_blocked=1 AND state=4 AND
     AND storage_blocked_headroom IS NULL AND size_blocked_max IS NULL
     AND (automatic_history=0 OR (acquisition_attempts<4 AND network_attempts<64))";
 
+/// How long after its message an attachment may still reach a trusted server:
+/// a sender copies a large file there after sending (mdk#5255), and a server
+/// may repeat an earlier "not found" for a few minutes.
+const TRUSTED_COPY_WINDOW_SECONDS: u64 = 300;
+/// The shortest and longest wait between two looks for that copy. A wait is as
+/// long as the message is old, so looks thin out without being counted.
+const TRUSTED_COPY_MIN_DELAY_SECONDS: u64 = 15;
+const TRUSTED_COPY_MAX_DELAY_SECONDS: u64 = 120;
+
 struct PolicyBlockSettlement {
     automatic_requeue_allowed: bool,
     explicit_requeue_allowed: bool,
     park_size_blocked_max: Option<i64>,
     park_untrusted_host_blocked: bool,
+    /// Look again shortly, while the message is new, before parking for good.
+    await_trusted_copy: bool,
 }
 
 impl SqliteAppStorage {
     /// Pause automatic network work without invalidating verified publication.
     /// A live claim stays charged until its interrupted owner settles; promotion
-    /// before settlement cannot refund a still-running attempt.
+    /// before settlement cannot refund a still-running attempt. A row waiting for
+    /// a copy on a trusted server is left as it is: pausing it would make a tap
+    /// wait for its next look, which only starts once admission allows it.
     pub fn pause_automatic_attachments(&self, now: u64) -> StorageResult<()> {
-        self.lock()?.execute("UPDATE attachment_acquisition SET
+        self.lock()?
+            .execute(
+                "UPDATE attachment_acquisition SET
             retry_not_before=CASE WHEN state=1 THEN ?1+15 ELSE COALESCE(due,retry_not_before) END,
             due=CASE WHEN state=1 THEN due ELSE NULL END,
             state=CASE WHEN state=1 THEN 1 ELSE 5 END,permission_paused=1
-            WHERE state IN (0,1,2) AND explicit_request=0 AND permission_paused=0 AND body_completed=0", [u64_to_i64(now)?]).storage()?;
+            WHERE state IN (0,1,2) AND NOT (state=2 AND untrusted_host_blocked=1)
+            AND explicit_request=0 AND permission_paused=0 AND body_completed=0",
+                [u64_to_i64(now)?],
+            )
+            .storage()?;
         Ok(())
     }
 
@@ -151,7 +170,9 @@ impl SqliteAppStorage {
         }
         conn.execute(
             "UPDATE attachment_acquisition SET permission_paused=1,
-            retry_not_before=COALESCE(due,retry_not_before),state=5,due=NULL
+            retry_not_before=CASE WHEN state=2 AND untrusted_host_blocked=1
+                THEN retry_not_before ELSE COALESCE(due,retry_not_before) END,
+            state=5,due=NULL
             WHERE token=?1 AND state IN (0,2) AND explicit_request=0",
             [&reference.token],
         )
@@ -608,9 +629,11 @@ impl SqliteAppStorage {
     /// Upgrade live demand without resetting retry budgets, backoff or an active
     /// lease. Permission-paused work, automatic untrusted-host blocks and
     /// automatic size-cap blocks (below `MAX_RETAINED_FILE_ATTACHMENT_BYTES`)
-    /// may be readmitted, at their existing backoff deadline. Hard-ceiling size
-    /// failures, storage blocks, cancellation, removal, completed bodies and
-    /// exhausted budgets require a deliberate recovery action instead.
+    /// may be readmitted, at their existing backoff deadline. An untrusted-host
+    /// block does not wait for its next look at the trusted servers.
+    /// Hard-ceiling size failures, storage blocks, cancellation, removal,
+    /// completed bodies and exhausted budgets require a deliberate recovery
+    /// action instead.
     pub fn promote_attachment_demand(
         &self,
         reference: &AttachmentAssetRef,
@@ -626,8 +649,8 @@ impl SqliteAppStorage {
                     &format!(
                         "UPDATE attachment_acquisition AS q SET
                     explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=0,size_blocked_max=NULL,
-                    state=CASE WHEN state IN (4,5) THEN 0 ELSE state END,
-                    due=CASE WHEN state IN (4,5) THEN max(?2,retry_not_before) ELSE due END
+                    state=CASE WHEN state IN (4,5) OR (state=2 AND untrusted_host_blocked=1) THEN 0 ELSE state END,
+                    due=CASE WHEN state IN (4,5) OR (state=2 AND untrusted_host_blocked=1) THEN max(?2,retry_not_before) ELSE due END
                     WHERE token=?1 AND explicit_request=0 AND cancelled=0
                     AND (
                         (state IN (0,1,2) AND size_blocked_max IS NULL)
@@ -831,10 +854,12 @@ impl SqliteAppStorage {
                 body_completed,
                 acquisition_attempts,
                 network_attempts,
+                sent_at,
             )) = conn
                 .query_row(
-                    "SELECT explicit_request,automatic_history,permission_paused,body_completed,acquisition_attempts,network_attempts
-                     FROM attachment_acquisition WHERE token=?1 AND state=1 AND attempt=?2",
+                    "SELECT explicit_request,automatic_history,permission_paused,body_completed,acquisition_attempts,network_attempts,
+                     (SELECT recorded_at FROM app_events e WHERE e.group_id_hex=q.group_id_hex AND e.message_id_hex=q.message_id_hex)
+                     FROM attachment_acquisition q WHERE token=?1 AND state=1 AND attempt=?2",
                     params![job.reference.token, job.attempt],
                     |r| {
                         Ok((
@@ -844,6 +869,7 @@ impl SqliteAppStorage {
                             r.get::<_, bool>(3)?,
                             nonnegative(r, 4)?,
                             nonnegative(r, 5)?,
+                            nonnegative(r, 6)?,
                         ))
                     },
                 )
@@ -874,7 +900,35 @@ impl SqliteAppStorage {
                 } else {
                     settlement.automatic_requeue_allowed
                 };
-            if requeue {
+            // `sent_at` is the sender's clock, which may also be ahead.
+            let age = now.abs_diff(sent_at);
+            let await_copy = settlement.await_trusted_copy
+                && !body_completed
+                && !(automatic_history && network_attempts >= 64)
+                && age < TRUSTED_COPY_WINDOW_SECONDS;
+            if await_copy {
+                // Finding no copy yet spends no acquisition and is no failure, so
+                // a later failure still gets the first backoff.
+                let delay = age.clamp(TRUSTED_COPY_MIN_DELAY_SECONDS, TRUSTED_COPY_MAX_DELAY_SECONDS);
+                conn.execute(
+                    "UPDATE attachment_acquisition SET
+                    acquisition_attempts=max(0,acquisition_attempts-automatic_history),
+                    attempts=max(0,attempts-1),
+                    state=2,
+                    due=max(?3,retry_not_before),
+                    attempt=NULL,
+                    permission_paused=0,
+                    untrusted_host_blocked=1,
+                    size_blocked_max=NULL
+                    WHERE token=?1 AND state=1 AND attempt=?2",
+                    params![
+                        job.reference.token,
+                        job.attempt,
+                        u64_to_i64(now.saturating_add(delay))?,
+                    ],
+                )
+                .storage()?;
+            } else if requeue {
                 conn.execute(
                     "UPDATE attachment_acquisition SET
                     acquisition_attempts=?3,
@@ -959,6 +1013,7 @@ impl SqliteAppStorage {
                 explicit_requeue_allowed: below_hard_ceiling,
                 park_size_blocked_max,
                 park_untrusted_host_blocked: false,
+                await_trusted_copy: false,
             })
         })
     }
@@ -971,9 +1026,13 @@ impl SqliteAppStorage {
     /// `permission_paused = 1` claim on an automatic mid-flight switch to
     /// `AllowSenderLocators`) and either the row was promoted to an explicit
     /// request mid-flight or the persisted host policy already allows sender
-    /// locators; otherwise parks the row in state 4 (`due = NULL`,
-    /// `permission_paused = 0`), marking `untrusted_host_blocked = 1` only for
-    /// automatic rows under `TrustedServersOnly`. Exhausted automatic-history
+    /// locators. An automatic row of a new message under `TrustedServersOnly`
+    /// looks again a few times (state 2, `untrusted_host_blocked = 1`), since
+    /// the sender may still be copying the file to a trusted server; meanwhile
+    /// it shows and can be tapped as if parked. Otherwise parks the row in
+    /// state 4 (`due = NULL`, `permission_paused = 0`), marking
+    /// `untrusted_host_blocked = 1` only for automatic rows under
+    /// `TrustedServersOnly`. Exhausted automatic-history
     /// rows remain parked as `RetryExhausted` until deliberate explicit retry.
     pub fn block_attachment_untrusted_host(
         &self,
@@ -999,8 +1058,23 @@ impl SqliteAppStorage {
                 explicit_requeue_allowed: true,
                 park_size_blocked_max: None,
                 park_untrusted_host_blocked: !(explicit_request || allow_sender_locators),
+                await_trusted_copy: !(explicit_request || allow_sender_locators),
             })
         })
+    }
+
+    /// Park the rows still looking for a copy on a trusted server, so that
+    /// [`Self::resume_untrusted_host_attachments`] re-admits them at once
+    /// instead of at their next look.
+    pub(crate) fn park_attachments_awaiting_copy(&self) -> StorageResult<()> {
+        self.lock()?
+            .execute(
+                "UPDATE attachment_acquisition SET state=4,due=NULL
+                 WHERE state=2 AND untrusted_host_blocked=1 AND explicit_request=0",
+                [],
+            )
+            .storage()?;
+        Ok(())
     }
 
     /// Re-admit automatic rows parked for `UntrustedHost` after the account
@@ -1423,7 +1497,7 @@ fn transfer_status_with_sender(
                     4 if hard_size_blocked => AttachmentTransferState::Failed,
                     _ if r.get::<_,bool>(14)? && (nonnegative(r,11)? >= 64 || nonnegative(r,13)? >= 4) && stored_state!=1 => AttachmentTransferState::RetryExhausted,
                     4 if automatic_size_blocked => AttachmentTransferState::PolicyBlocked,
-                    4 if !explicit && untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
+                    2 | 4 if !explicit && untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
                     _ if r.get::<_,bool>(15)? && !r.get::<_,bool>(10)? => AttachmentTransferState::Paused,
                     4 => AttachmentTransferState::Failed,
                     _ if !automatic && !explicit => AttachmentTransferState::Paused,

@@ -1,0 +1,295 @@
+//! Copies of an uploaded batch for the sender's deployment servers (mdk#4626).
+//!
+//! When the server that took an attachment is not one the deployment trusts,
+//! same-deployment receivers fetch it automatically only from a copy on one
+//! that is. The copies are best-effort and share one time budget per batch.
+//! A small batch waits for them, so its message never overtakes them. A batch
+//! of larger files is sent at once and copied in the background (mdk#5255); a
+//! receiver that finds no copy yet looks again.
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::blossom::{self, BlossomHttpTransport, FileUploadBody, UploadRules};
+use super::file_transfer::MediaFileTransferControl;
+use crate::AppError;
+use crate::runtime::account_worker::WorkerTaskScope;
+
+/// Ciphertext bytes a batch may still have to copy and wait for it: photos and
+/// voice notes, which a working server takes within seconds.
+pub(crate) const FOREGROUND_MIRROR_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Shared best-effort mirror budget across all attachments in one upload batch.
+///
+/// Keeps total mirror time strictly bounded (under
+/// [`blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET`]) and skips any mirror server
+/// that already failed or timed out for an earlier attachment in the batch.
+pub(crate) struct BatchMirrorBudget {
+    remaining: Duration,
+    failed_keys: HashSet<String>,
+}
+
+impl BatchMirrorBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: blossom::BEST_EFFORT_MIRROR_BATCH_BUDGET,
+            failed_keys: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn attempt_deadline(
+        &self,
+        body_len: u64,
+        remaining_candidates: usize,
+    ) -> Option<Duration> {
+        if self.remaining.is_zero() || remaining_candidates == 0 {
+            return None;
+        }
+        let fair_share = if remaining_candidates > 1 {
+            self.remaining
+                .checked_div(remaining_candidates as u32)
+                .unwrap_or(self.remaining)
+        } else {
+            self.remaining
+        };
+        let deadline = blossom::best_effort_mirror_attempt_timeout(body_len).min(fair_share);
+        (!deadline.is_zero()).then_some(deadline)
+    }
+
+    pub(crate) fn consume(&mut self, elapsed: Duration) {
+        self.remaining = self.remaining.saturating_sub(elapsed);
+    }
+
+    fn mark_failed(&mut self, canonical_key: String) {
+        self.failed_keys.insert(canonical_key);
+    }
+}
+
+/// A server to copy to.
+struct MirrorServer {
+    url: String,
+    canonical_key: String,
+}
+
+/// Untried deployment trusted servers to mirror to after `winning_server`
+/// succeeded. Returns empty when `winning_server` is already in
+/// `mirror_trusted` (zero double-upload) or when every trusted server was
+/// already tried during primary failover.
+fn mirror_servers(
+    winning_server: &str,
+    tried_keys: &HashSet<String>,
+    mirror_trusted: &[String],
+    allow_loopback_http: bool,
+) -> Vec<MirrorServer> {
+    let winning_key =
+        blossom::canonical_group_blossom_upload_url(winning_server, allow_loopback_http);
+    let mut seen = HashSet::new();
+    let mut servers = Vec::new();
+    for url in mirror_trusted {
+        let Some(canonical_key) =
+            blossom::canonical_deployment_blossom_mirror_upload_url(url, allow_loopback_http)
+        else {
+            continue;
+        };
+        if winning_key.as_ref() == Some(&canonical_key) {
+            return Vec::new();
+        }
+        if !tried_keys.contains(&canonical_key) && seen.insert(canonical_key.clone()) {
+            servers.push(MirrorServer {
+                url: url.clone(),
+                canonical_key,
+            });
+        }
+    }
+    servers
+}
+
+#[cfg(test)]
+pub(crate) fn mirror_candidates_for_winning_server(
+    winning_server: &str,
+    tried_keys: &HashSet<String>,
+    mirror_trusted: &[String],
+    allow_loopback_http: bool,
+) -> Vec<String> {
+    mirror_servers(
+        winning_server,
+        tried_keys,
+        mirror_trusted,
+        allow_loopback_http,
+    )
+    .into_iter()
+    .map(|server| server.url)
+    .collect()
+}
+
+/// One uploaded ciphertext to copy, under the key that uploaded it.
+struct MirrorJob {
+    servers: Vec<MirrorServer>,
+    body: FileUploadBody,
+    upload_keys: nostr::prelude::Keys,
+}
+
+/// The copies one uploaded batch still owes.
+pub(crate) struct MirrorBatch {
+    jobs: Vec<MirrorJob>,
+    transport: BlossomHttpTransport,
+    rules: UploadRules,
+    allow_loopback_http: bool,
+}
+
+impl MirrorBatch {
+    pub(crate) fn new(
+        transport: &BlossomHttpTransport,
+        rules: UploadRules,
+        allow_loopback_http: bool,
+    ) -> Self {
+        Self {
+            jobs: Vec::new(),
+            transport: transport.clone(),
+            rules,
+            allow_loopback_http,
+        }
+    }
+
+    /// Adds the ciphertext `winning_server` took, unless it needs no copy.
+    /// `body` is opened only when it does; one that can't be is not copied.
+    pub(crate) async fn push(
+        &mut self,
+        winning_server: &str,
+        tried_keys: &HashSet<String>,
+        mirror_trusted: &[String],
+        upload_keys: nostr::prelude::Keys,
+        body: impl Future<Output = Result<FileUploadBody, AppError>>,
+    ) {
+        let servers = mirror_servers(
+            winning_server,
+            tried_keys,
+            mirror_trusted,
+            self.allow_loopback_http,
+        );
+        if servers.is_empty() {
+            return;
+        }
+        match body.await {
+            Ok(body) => self.jobs.push(MirrorJob {
+                servers,
+                body,
+                upload_keys,
+            }),
+            Err(_) => warn_not_mirrored(0),
+        }
+    }
+
+    /// Copies a small batch before it returns, or leaves a larger one of files
+    /// to a background task on `tasks`, which ends with the account worker.
+    /// While too many batches are being copied, a larger one waits here as
+    /// well. So does a payload handed over as bytes: it would stay in memory,
+    /// and a one-shot command ends right after its send.
+    ///
+    /// The host's cancellation of a copy it waits for fails the upload; a
+    /// failed copy does not. The returned guard stops a background copy
+    /// unless it is let go.
+    pub(crate) async fn settle(
+        self,
+        control: Arc<MediaFileTransferControl>,
+        tasks: &WorkerTaskScope,
+    ) -> Result<Option<BackgroundMirror>, AppError> {
+        let bytes = self
+            .jobs
+            .iter()
+            .fold(0_u64, |sum, job| sum.saturating_add(job.body.len));
+        if self.rules == UploadRules::File
+            && bytes > FOREGROUND_MIRROR_MAX_BYTES
+            && let Some(slot) = self.transport.background_mirror_slot()
+        {
+            let stop = Arc::new(MediaFileTransferControl::default());
+            let (copying, ended) = (stop.clone(), tasks.token());
+            tasks.spawn(async move {
+                let _slot = slot;
+                tokio::select! {
+                    () = ended.cancelled() => {}
+                    () = self.run(&copying) => {}
+                }
+            });
+            return Ok(Some(BackgroundMirror(Some(stop))));
+        }
+        self.run(&control).await;
+        control.check()?;
+        Ok(None)
+    }
+
+    /// Copies each ciphertext to the first of its servers that takes it.
+    async fn run(self, control: &Arc<MediaFileTransferControl>) {
+        let mut budget = BatchMirrorBudget::new();
+        for job in self.jobs {
+            let servers = job
+                .servers
+                .into_iter()
+                .filter(|server| !budget.failed_keys.contains(&server.canonical_key))
+                .collect::<Vec<_>>();
+            let candidates = servers.len();
+            let (mut attempted, mut mirrored) = (0_usize, false);
+            for server in servers {
+                if control.is_cancelled() {
+                    return;
+                }
+                let Some(deadline) = budget.attempt_deadline(job.body.len, candidates - attempted)
+                else {
+                    break;
+                };
+                attempted += 1;
+                let started = tokio::time::Instant::now();
+                let outcome = blossom::upload_blossom_file_mirror(
+                    &server.url,
+                    &job.body,
+                    &job.upload_keys,
+                    &self.transport,
+                    control.clone(),
+                    self.rules,
+                    deadline,
+                )
+                .await;
+                budget.consume(started.elapsed());
+                mirrored = outcome.is_ok();
+                if mirrored {
+                    break;
+                }
+                budget.mark_failed(server.canonical_key);
+            }
+            if !mirrored && attempted > 0 && !control.is_cancelled() {
+                warn_not_mirrored(attempted);
+            }
+        }
+    }
+}
+
+fn warn_not_mirrored(attempted: usize) {
+    tracing::warn!(
+        target: "marmot_app::media",
+        method = "mirror_media_to_trusted_servers",
+        attempted,
+        "best-effort deployment media mirror failed; continuing with primary upload"
+    );
+}
+
+/// A batch being copied in the background. Dropping it stops the copy, as when
+/// the upload it belongs to is cancelled or fails before its references are
+/// handed on, or is made again.
+#[must_use]
+pub(crate) struct BackgroundMirror(Option<Arc<MediaFileTransferControl>>);
+
+impl BackgroundMirror {
+    /// Lets the copy finish on its own: a message carries its references, or
+    /// may.
+    pub(crate) fn let_go(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for BackgroundMirror {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop.cancel();
+        }
+    }
+}
