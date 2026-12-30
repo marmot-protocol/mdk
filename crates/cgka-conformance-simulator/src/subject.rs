@@ -553,6 +553,16 @@ pub trait ConvergenceSubject: Send {
         ))
     }
 
+    /// Pause or resume background account maintenance across online
+    /// participants. Subjects without live background workers keep this as a
+    /// no-op.
+    async fn set_background_maintenance_paused(
+        &mut self,
+        _paused: bool,
+    ) -> Result<(), SubjectError> {
+        Ok(())
+    }
+
     fn observe_exact(
         &mut self,
         _clients: &[String],

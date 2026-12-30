@@ -976,19 +976,15 @@ impl ProcessOrchestrator {
             completed: false,
         };
         let mut observe_maintenance_paused: Option<String> = None;
-        for action in &compiled.actions {
+        for (action, want_paused) in
+            crate::scenario::actions_with_maintenance_pause(&compiled.actions)
+        {
             let action_id = action.schedule.action_id.clone();
-            let is_observe = is_observe_step(&action.step);
             let step_result = async {
-                if is_observe && observe_maintenance_paused.is_none() {
-                    // Pause unrelated background account maintenance (e.g.
-                    // jittered post-Welcome KeyPackage replacements or startup
-                    // own-slot directory reads) across consecutive observations
-                    // so terminal checkpoint telemetry compares protocol/app
-                    // settlement cleanly.
+                if want_paused && observe_maintenance_paused.is_none() {
                     self.set_all_maintenance_paused(&action_id, true).await?;
                     observe_maintenance_paused = Some(action_id.clone());
-                } else if !is_observe
+                } else if !want_paused
                     && let Some(paused_action_id) = observe_maintenance_paused.take()
                 {
                     self.set_all_maintenance_paused(&paused_action_id, false)
@@ -2652,16 +2648,6 @@ fn action_participant(step: &ScenarioStep) -> Option<String> {
         | ScenarioStep::ClearStorageFault { target: client } => Some(client.clone()),
         ScenarioStep::InjectStorageFault { fault } => Some(fault.target.clone()),
         _ => None,
-    }
-}
-
-fn is_observe_step(step: &ScenarioStep) -> bool {
-    match step {
-        ScenarioStep::InGroup { action, .. } => is_observe_step(action),
-        ScenarioStep::Observe { .. }
-        | ScenarioStep::ObserveExact { .. }
-        | ScenarioStep::ObserveAdminPolicy { .. } => true,
-        _ => false,
     }
 }
 

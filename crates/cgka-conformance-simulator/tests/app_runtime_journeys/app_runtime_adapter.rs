@@ -942,3 +942,129 @@ async fn subject_set_client_online_settles_startup_catch_up() {
 
     subject.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_pause_refreshes_stale_mls_cache_and_converges_before_observe() {
+    let clients = vec!["alice".to_owned(), "bob".to_owned()];
+    let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
+    create_pair(&mut subject, "pause-refresh").await;
+    subject
+        .await_invites_accepted(&clients, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let group_id = subject.scenario_group_id("main").unwrap();
+    for client in &clients {
+        assert_eq!(
+            subject
+                .probe(client)
+                .unwrap()
+                .epoch(&group_id)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    // Take Bob offline so Alice's out-of-band commits settle on Alice alone
+    // while Bob stays at epoch 1 and `subject`'s `cached_mls` stays stale at 1
+    // for both participants. Changing the name and restoring `"pause-refresh"`
+    // leaves every non-epoch field of `PublicGroupState` identical so only the
+    // epoch distinguishes the stale cache from live MLS state.
+    subject.set_online("bob", false).await.unwrap();
+    for (name, expected_epoch) in [("pause-refresh-mid", 2_u64), ("pause-refresh", 3_u64)] {
+        subject
+            .probe("alice")
+            .unwrap()
+            .update_group_profile(&group_id, Some(name.to_owned()), None)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if subject
+                .probe("alice")
+                .unwrap()
+                .epoch(&group_id)
+                .await
+                .unwrap()
+                == expected_epoch
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Alice's out-of-band profile update did not settle to epoch {expected_epoch}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    // Confirm `PublicGroupState` would falsely report convergence at stale
+    // epoch 1 before terminal pause refreshes `cached_mls`.
+    let public_state = cgka_conformance_simulator::ScenarioPredicateV2::PublicGroupState {
+        clients: clients.clone(),
+        members: clients.clone(),
+        admins: vec!["alice".into()],
+        name: "pause-refresh".into(),
+        description: String::new(),
+        minimum_epoch: 1,
+    };
+    let stale = subject.evaluate_predicate(&public_state).unwrap();
+    assert!(
+        stale.matched,
+        "PublicGroupState must still see stale epoch 1 before terminal pause: {stale:?}"
+    );
+
+    let alice_epoch = cgka_conformance_simulator::ScenarioPredicateV2::ClientState {
+        client: "alice".into(),
+        epoch: Some(3),
+        member_count: Some(2),
+    };
+    assert!(!subject.evaluate_predicate(&alice_epoch).unwrap().matched);
+    subject.set_online("bob", true).await.unwrap();
+
+    let spec = ScenarioSpec {
+        name: "terminal-pause-stale-cache".into(),
+        spec_version: "3".into(),
+        topology: Default::default(),
+        clients: clients.clone(),
+        steps: vec![
+            // Require the refreshed epoch before any catch-up tick or live
+            // observation, even if Bob recovers independently on reopen.
+            ScenarioStep::Assert {
+                assertion: cgka_conformance_simulator::ScenarioAssertionV2::Exactly {
+                    predicate: alice_epoch,
+                },
+            },
+            ScenarioStep::Assert {
+                assertion: cgka_conformance_simulator::ScenarioAssertionV2::Eventually {
+                    predicate: public_state,
+                    max_iterations: 30,
+                },
+            },
+            ScenarioStep::Observe {
+                clients: clients.clone(),
+            },
+        ],
+    };
+    let expected = vec![TraceExpectation::ClientsConverged {
+        clients: clients.clone(),
+        epoch: Some(3),
+        member_count: Some(2),
+    }];
+    let report = run_scenario_report_with_subject(&spec, None, expected, &mut subject)
+        .await
+        .unwrap();
+    assert_eq!(report.assertion_observations.len(), 2);
+    assert!(
+        report
+            .assertion_observations
+            .iter()
+            .all(|sample| sample.passed)
+    );
+    assert!(
+        report.expectation_failures.is_empty(),
+        "participants must converge at epoch 3 before Observe: {:#?}",
+        report.expectation_failures
+    );
+
+    subject.shutdown().await.unwrap();
+}
