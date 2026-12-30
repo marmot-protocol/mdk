@@ -294,7 +294,18 @@ async fn observations_keep_pending_invites_until_an_explicit_tick() {
     let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
     create_pair(&mut subject, "pending invite").await;
 
-    subject.catch_up(&clients).await.unwrap();
+    // A catch-up can finish before Bob processes the Welcome. Only the tick below may accept it.
+    let group = subject.scenario_group_id("main").unwrap();
+    super::wait_for_pending_invite_only(&mut subject, "bob", &group)
+        .await
+        .unwrap();
+    // The chat row can commit before the worker publishes the group to readers.
+    subject
+        .probe("bob")
+        .unwrap()
+        .worker_round_trip()
+        .await
+        .unwrap();
     let pending = subject.observations(&clients).await.unwrap();
     assert!(
         pending

@@ -148,6 +148,36 @@ fn complete(observations: &[AppRuntimeObservationV1], expected: &Timeline, membe
         })
 }
 
+/// Pace cross-process convergence polling so child `cgka-conformance-node`
+/// workers are not starved by tight RPC spin loops on loaded runners.
+async fn pace_convergence_poll() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+async fn wait_for_pending_invite_only(
+    subject: &mut AppRuntimeHarness,
+    invitee: &str,
+    group: &cgka_traits::GroupId,
+) -> TestResult {
+    let deadline = tokio::time::Instant::now() + SETTLEMENT;
+    let group_hex = hex::encode(group.as_slice());
+    let single = vec![invitee.to_owned()];
+    loop {
+        subject.catch_up(&single).await?;
+        let rows = subject.probe(invitee)?.chat_list().await?;
+        if rows
+            .iter()
+            .any(|row| row.group_id_hex == group_hex && row.pending_confirmation)
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("{invitee} did not see pending invite for {group_hex}").into());
+        }
+        pace_convergence_poll().await;
+    }
+}
+
 async fn create_group(
     subject: &mut AppRuntimeHarness,
     group: &str,
@@ -235,7 +265,7 @@ async fn check_timeline(
                 .unwrap_or_default();
             return Err(format!("public payload/state mismatch at {checkpoint}{context}").into());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        pace_convergence_poll().await;
     }
 }
 

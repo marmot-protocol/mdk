@@ -35,16 +35,11 @@ use marmot_app::{
     AppGroupMlsState, MarmotDeployment, PeerPqKeyAlertSource, PushPlatform, ReInitAutoUpgradeTiers,
 };
 
-use super::{SETTLEMENT, TestResult, labels, states};
+use super::{
+    SETTLEMENT, TestResult, labels, pace_convergence_poll, states, wait_for_pending_invite_only,
+};
 
 const STEP_BUDGET: Duration = Duration::from_secs(120);
-const POLL_PACING: Duration = Duration::from_millis(100);
-
-/// Pace cross-process convergence polling so child `cgka-conformance-node`
-/// workers are not starved by tight RPC spin loops on loaded runners.
-async fn pace_convergence_poll() {
-    tokio::time::sleep(POLL_PACING).await;
-}
 
 fn assert_pq_suite_configured() -> u16 {
     let expected = expected_default_app_ciphersuite_id();
@@ -246,30 +241,6 @@ async fn wait_for_pending_invite_and_accept(
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!("{invitee} did not receive invite for {group_hex}").into());
-        }
-        pace_convergence_poll().await;
-    }
-}
-
-async fn wait_for_pending_invite_only(
-    subject: &mut AppRuntimeHarness,
-    invitee: &str,
-    group: &GroupId,
-) -> TestResult {
-    let deadline = tokio::time::Instant::now() + SETTLEMENT;
-    let group_hex = hex::encode(group.as_slice());
-    let single = vec![invitee.to_owned()];
-    loop {
-        subject.catch_up(&single).await?;
-        let rows = subject.probe(invitee)?.chat_list().await?;
-        if rows
-            .iter()
-            .any(|row| row.group_id_hex == group_hex && row.pending_confirmation)
-        {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("{invitee} did not see pending invite for {group_hex}").into());
         }
         pace_convergence_poll().await;
     }
