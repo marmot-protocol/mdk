@@ -6,7 +6,6 @@
     "detached-tokio-spawn crates/marmot-app/src/runtime/account_worker.rs": 1,
     "detached-tokio-spawn crates/marmot-app/src/runtime/conversation_window.rs": 1,
     "detached-tokio-spawn crates/marmot-app/src/runtime/mod.rs": 1,
-    "detached-tokio-spawn crates/marmot-app/src/runtime/moderation.rs": 1,
-    "detached-tokio-spawn crates/transport-nostr-adapter/src/lib.rs": 2
+    "detached-tokio-spawn crates/marmot-app/src/runtime/moderation.rs": 1
   }
 }

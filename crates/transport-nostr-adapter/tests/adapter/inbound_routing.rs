@@ -5554,10 +5554,36 @@ async fn cancelled_group_sync_closes_the_reqs_it_installed() {
         .await;
 
     adapter
-        .sync_account_groups(sync_request(account_id.clone(), vec![kept], None))
+        .sync_account_groups(sync_request(account_id.clone(), vec![kept.clone()], None))
         .await
         .expect("the next sync proceeds");
-    assert_eq!(*relay.unsubscribed.lock().unwrap(), vec![added_id]);
+    assert_eq!(*relay.unsubscribed.lock().unwrap(), vec![added_id.clone()]);
+
+    // Dropping the last adapter handle before the cancelled subscribe settles
+    // must not abort the tracked rollback guard: the retained relay client
+    // still receives the CLOSE for batch 2.
+    let second_added = sync_fixture_group(0xD4);
+    let second_added_id =
+        batch_subscription_id(&adapter, &account_id, &second_added.endpoints, 2).await;
+    cancel_held_group_sync(relay, &adapter, &account_id, vec![kept, second_added]).await;
+    drop(adapter);
+    relay.release.notify_waiters();
+    relay
+        .wait_until(
+            "dropped adapter's cancelled sync still closes its REQ on the retained client",
+            || {
+                relay
+                    .unsubscribed
+                    .lock()
+                    .unwrap()
+                    .contains(&second_added_id)
+            },
+        )
+        .await;
+    assert_eq!(
+        *relay.unsubscribed.lock().unwrap(),
+        vec![added_id, second_added_id]
+    );
 }
 
 /// A cancelled sync's straggler that outlives the wait must not close a REQ

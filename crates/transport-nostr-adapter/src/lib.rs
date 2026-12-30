@@ -27,8 +27,9 @@ use cgka_traits::{
 use nostr::prelude::RelayUrl;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use transport_nostr_peeler::{
     KIND_MARMOT_GROUP_MESSAGE, KIND_NIP59_GIFT_WRAP, NOSTR_SOURCE, NostrPeelerError,
     NostrTransportEvent,
@@ -1248,6 +1249,13 @@ pub struct NostrTransportAdapter {
     /// after [`SUBSCRIBE_STRAGGLER_WAIT`] is abandoned to a retired lock, so a
     /// relay client whose subscribe never returns cannot wedge the adapter.
     subscribe_tasks: Arc<std::sync::Mutex<Arc<RwLock<()>>>>,
+    /// Handle of the active or most recently cancelled
+    /// [`Self::sync_account_groups_scoped`] rollback guard, serialized by
+    /// [`Self::subscription_lock`]. Joined on normal sync return and reaped in
+    /// [`Self::lock_subscriptions`] after a cancelled sync releases the lock;
+    /// never aborted on drop so an in-flight rollback still closes abandoned
+    /// REQs on a retained relay client.
+    sync_rollback_task: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
     /// Local monotonic origin for delivery telemetry. Never `created_at`.
     monotonic_start: std::time::Instant,
     /// Shared by [`Clone`] and by every account adapter on this relay plane.
@@ -1280,6 +1288,7 @@ impl NostrTransportAdapter {
             delivery_rx: Arc::new(Mutex::new(delivery_rx)),
             subscription_lock: Arc::new(Mutex::new(())),
             subscribe_tasks: Arc::new(std::sync::Mutex::new(Arc::new(RwLock::new(())))),
+            sync_rollback_task: Arc::new(std::sync::Mutex::new(None)),
             monotonic_start: std::time::Instant::now(),
             publish_accounting: publish_accounting::PublishAccounting::new(),
             subscription_refusals: Arc::default(),
@@ -1383,8 +1392,33 @@ impl NostrTransportAdapter {
     /// lock spawn them.
     async fn lock_subscriptions(&self) -> OwnedMutexGuard<()> {
         let guard = self.subscription_lock.clone().lock_owned().await;
+        self.reap_sync_rollback().await;
         settle_subscribe_tasks(&self.subscribe_tasks).await;
         guard
+    }
+
+    fn take_sync_rollback_task(&self) -> Option<JoinHandle<()>> {
+        self.sync_rollback_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    async fn reap_sync_rollback(&self) {
+        if let Some(handle) = self.take_sync_rollback_task() {
+            let _ = handle.await;
+        }
+    }
+
+    async fn finish_sync_rollback(&self, staging_complete: oneshot::Sender<()>) {
+        // Take the handle while `_subscription_guard` is still held by the
+        // rollback task so no later lifecycle operation can replace it before
+        // we signal completion.
+        let handle = self.take_sync_rollback_task();
+        let _ = staging_complete.send(());
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
     }
 
     fn current_subscribe_tasks(&self) -> Arc<RwLock<()>> {
@@ -2166,11 +2200,15 @@ impl NostrTransportAdapter {
                     .saturating_add(u32::try_from(batches.len()).unwrap_or(u32::MAX));
             }
         }
-        // Keep the lifecycle lock in a detached cleanup guard. If this future
+        // Keep the lifecycle lock in an owned cleanup guard. If this future
         // is cancelled at any later await, dropping the sender wakes the guard,
         // which rolls back staged state before another lifecycle call can run.
-        // A cancelled batch's subscribe tasks keep running detached, so the
-        // guard also closes whatever REQs they installed once they settle.
+        // A cancelled batch's subscribe tasks keep running detached; the guard
+        // closes whatever REQs settle within the straggler wait, and later
+        // stragglers close their own. The handle is joined on normal sync
+        // return or reaped on the next `lock_subscriptions` after cancellation,
+        // and intentionally not aborted on adapter drop so a retained relay
+        // client still receives CLOSE for abandoned REQs.
         let (staging_complete, staging_abandoned) = oneshot::channel();
         let cleanup_state = Arc::clone(&self.state);
         let cleanup_client = Arc::clone(&self.relay_client);
@@ -2178,7 +2216,7 @@ impl NostrTransportAdapter {
         let cleanup_batch = batches.clone();
         let cleanup_account = sync.account_id.clone();
 
-        tokio::spawn(async move {
+        let rollback = tokio::spawn(async move {
             let _subscription_guard = subscription_guard;
             if staging_abandoned.await.is_err() {
                 {
@@ -2196,6 +2234,15 @@ impl NostrTransportAdapter {
                 .await;
             }
         });
+        let previous = self
+            .sync_rollback_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(rollback);
+        debug_assert!(
+            previous.is_none(),
+            "lock_subscriptions must have reaped any prior sync rollback guard"
+        );
 
         // The new batches go out before the ones they replace close, so no
         // route is ever without a live REQ.
@@ -2284,7 +2331,7 @@ impl NostrTransportAdapter {
         }
         if let Some(error) = first_error.take_if(|_| families_failed == repacks.len()) {
             // Nothing committed, so nothing was replaced.
-            let _ = staging_complete.send(());
+            self.finish_sync_rollback(staging_complete).await;
             return Err(error);
         }
 
@@ -2317,7 +2364,7 @@ impl NostrTransportAdapter {
                 "deferred relay unsubscribes; will retry on next group sync"
             );
         }
-        let _ = staging_complete.send(());
+        self.finish_sync_rollback(staging_complete).await;
         first_error.map_or(Ok(()), Err)
     }
 
@@ -3086,7 +3133,10 @@ impl TransportAdapter for NostrTransportAdapter {
             state.record_subscription_starts(&issued, now_ms);
             state.record_account_replay_start(&account_id, &issued);
             state.activate(activation, replaced_count, attempt, &routes, &batches);
-            let coverage = &state.account_replay_coverage[&account_id];
+            let coverage = state
+                .account_replay_coverage
+                .get_mut(&account_id)
+                .expect("record_account_replay_start just inserted account_replay_coverage");
             let owner = Arc::new(ReplaySupervisor {
                 state: Arc::downgrade(&self.state),
                 delivery_tx: self.delivery_tx.clone(),
@@ -3094,7 +3144,7 @@ impl TransportAdapter for NostrTransportAdapter {
                 cancellation: coverage.cancellation.clone(),
                 wake: coverage.wake.clone(),
             });
-            tokio::spawn(owner.run());
+            coverage.supervisor = Some(AbortOnDropHandle::new(tokio::spawn(owner.run())));
         }
 
         let report = match self.subscribe_all("activate_account", &issued).await {
@@ -3492,6 +3542,9 @@ struct AccountReplayCoverage {
     /// History copies a replaced coverage dropped because this one's REQs
     /// ask for them again, owed until they come (see `replay_fence`).
     replayed: HashMap<[u8; 32], replay_fence::ReplayedCopy>,
+    /// Owned [`ReplaySupervisor`] task for this coverage generation; aborted
+    /// automatically when this coverage is deactivated, replaced, or dropped.
+    supervisor: Option<AbortOnDropHandle<()>>,
     wall_clock: WallClockSource,
 }
 
@@ -9374,6 +9427,126 @@ mod batch_tests {
                 .account_subscriptions_reusable(&account, false)
                 .await,
             "unrecorded connection must fail reuse even when require_complete is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_supervisor_task_is_owned_and_aborted_on_deactivate_and_drop() {
+        let relay = TransportEndpoint("wss://relay.example".to_owned());
+        let account = MemberId::new(vec![0xA2; 32]);
+        let client = Arc::new(ConnectionRelayClient::default());
+        let adapter = NostrTransportAdapter::new(client);
+
+        let activate = || TransportAccountActivation {
+            account_id: account.clone(),
+            inbox_endpoints: vec![relay.clone()],
+            group_subscriptions: Vec::new(),
+            since: Some(Timestamp(100)),
+        };
+
+        adapter.activate_account(activate()).await.unwrap();
+        let supervisor = {
+            let mut state = adapter.state.write().await;
+            let coverage = state
+                .account_replay_coverage
+                .get_mut(&account)
+                .expect("coverage inserted");
+            // Replace the coverage's token so `Drop` never cancels the
+            // supervisor's clone; only the owned `AbortOnDropHandle` can end it.
+            coverage.cancellation = CancellationToken::new();
+            coverage
+                .supervisor
+                .as_ref()
+                .expect("activate_account must own ReplaySupervisor")
+                .abort_handle()
+        };
+        assert!(!supervisor.is_finished());
+
+        adapter.deactivate_account(&account).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !supervisor.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("deactivating account must abort owned ReplaySupervisor");
+
+        adapter.activate_account(activate()).await.unwrap();
+        let supervisor_on_drop = {
+            let mut state = adapter.state.write().await;
+            let coverage = state
+                .account_replay_coverage
+                .get_mut(&account)
+                .expect("coverage inserted on reactivation");
+            coverage.cancellation = CancellationToken::new();
+            coverage
+                .supervisor
+                .as_ref()
+                .expect("reactivation must own ReplaySupervisor")
+                .abort_handle()
+        };
+        assert!(!supervisor_on_drop.is_finished());
+
+        drop(adapter);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !supervisor_on_drop.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping adapter must abort owned ReplaySupervisor");
+    }
+
+    #[tokio::test]
+    async fn sync_account_groups_joins_and_reaps_rollback_guard_handle() {
+        let relay = TransportEndpoint("wss://relay.example".to_owned());
+        let account = MemberId::new(vec![0xA3; 32]);
+        let client = Arc::new(ConnectionRelayClient::default());
+        let adapter = NostrTransportAdapter::new(client);
+
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: Vec::new(),
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+
+        adapter
+            .sync_account_groups(TransportGroupSync {
+                account_id: account.clone(),
+                group_subscriptions: vec![TransportGroupSubscription {
+                    group_id: GroupId::new(vec![0x11; 16]),
+                    transport_group_id: vec![0x11; 32],
+                    endpoints: vec![relay],
+                    retained_since: None,
+                }],
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            adapter.sync_rollback_task.lock().unwrap().is_none(),
+            "normal sync completion must join and clear the rollback guard handle"
+        );
+
+        // A stale handle left by a cancelled sync is reaped on the next
+        // serialized subscription lifecycle operation.
+        let (tx, rx) = oneshot::channel::<()>();
+        let stale = tokio::spawn(async move {
+            let _ = rx.await;
+        });
+        let stale_abort = stale.abort_handle();
+        adapter.sync_rollback_task.lock().unwrap().replace(stale);
+        let _ = tx.send(());
+        adapter.deactivate_account(&account).await.unwrap();
+        assert!(stale_abort.is_finished());
+        assert!(
+            adapter.sync_rollback_task.lock().unwrap().is_none(),
+            "lock_subscriptions must reap any pending rollback guard handle"
         );
     }
 }
