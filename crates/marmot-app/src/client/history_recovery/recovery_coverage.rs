@@ -723,6 +723,44 @@ struct CurrentRoute {
     goal_until: Option<u64>,
 }
 
+const FIRST_COPY_BATCH_SIZE: usize = 64;
+
+struct FirstCopy<'a> {
+    group_id: &'a [u8],
+    install_epoch: u64,
+    cache: Option<super::SettledRecoveryCopy>,
+}
+
+fn record_first_copies(
+    app: &SqliteAppStorage,
+    pending: &mut Vec<FirstCopy<'_>>,
+    state: &mut super::HistoryRecoveryState,
+) -> StorageResult<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    app.with_transaction(|| -> StorageResult<()> {
+        for copy in pending.iter() {
+            // The upsert clears a prior floor and notice. If a copy appeared
+            // since discovery, retry through normal classification next turn.
+            if app.recovery_copy(copy.group_id)?.is_some() {
+                return Err(StorageError::AlreadyExists);
+            }
+            app.record_recovery_copy(copy.group_id, copy.install_epoch)?;
+        }
+        Ok(())
+    })?;
+    state.recovery_copy_settled = true;
+    for copy in pending.drain(..) {
+        if let Some(cache) = copy.cache {
+            state
+                .settled_recovery_copies
+                .insert(copy.group_id.to_vec(), cache);
+        }
+    }
+    Ok(())
+}
+
 /// Each current route in `routing`, with the group it carries, its endpoints
 /// and a retained prior route's goal end: the inbox first, then each group
 /// route once, by its transport id, in routing order.
@@ -1168,8 +1206,11 @@ impl AppClient {
         // The cache only saves reads. A group with no current route (deleted,
         // or no longer routed) drops its entry and rereads its durable copy if
         // it comes back.
-        let copies = &mut self.history_recovery.state.settled_recovery_copies;
-        copies.retain(|group_id, _| groups.contains_key(group_id.as_slice()));
+        let state = &mut self.history_recovery.state;
+        let mut pending = Vec::new();
+        state
+            .settled_recovery_copies
+            .retain(|group_id, _| groups.contains_key(group_id.as_slice()));
         for (group_id, routes) in groups {
             let carried = routes
                 .iter()
@@ -1185,16 +1226,19 @@ impl AppClient {
                 .group_write_generation(&gid)
                 .map(|generation| generation.committed);
             if let Some(committed_generation) = committed_generation
-                && copies.get(group_id).is_some_and(|settled| {
-                    settled.committed_generation == committed_generation
-                        && settled.carried == carried
-                })
+                && state
+                    .settled_recovery_copies
+                    .get(group_id)
+                    .is_some_and(|settled| {
+                        settled.committed_generation == committed_generation
+                            && settled.carried == carried
+                    })
             {
                 continue;
             }
             // Drop any stale entry before fallible work so a read or write
             // failure retries on the next turn instead of serving stale state.
-            let previous = copies.remove(group_id);
+            let previous = state.settled_recovery_copies.remove(group_id);
             let group = match self.engine_storage.get_group(&gid) {
                 Ok(group) => group,
                 Err(StorageError::NotFound) => continue,
@@ -1208,6 +1252,7 @@ impl AppClient {
             let already_settled = previous.is_some_and(|settled| {
                 settled.install_epoch == install && settled.carried == carried
             });
+            let mut first_copy = false;
             if !already_settled {
                 match app.recovery_copy(group_id)? {
                     Some(RecoveryCopy::Settled(settled)) if settled == install => {
@@ -1231,33 +1276,44 @@ impl AppClient {
                             floor_seconds: floor,
                             now_seconds: now,
                         })? {
-                            self.history_recovery.state.recovery_copy_settled = true;
+                            state.recovery_copy_settled = true;
                             tracing::info!(target: TARGET, method = "settle_recovery_rejoins",
                                 routes = carried.len(),
                                 "rejoined group's history before its new copy retired");
                         }
                     }
-                    _ => {
+                    None => first_copy = true,
+                    Some(_) => {
                         app.record_recovery_copy(group_id, install)?;
-                        self.history_recovery.state.recovery_copy_settled = true;
+                        state.recovery_copy_settled = true;
                     }
                 }
             }
-            if let Some(committed_generation) = committed_generation {
-                copies.insert(
-                    group_id.to_vec(),
-                    super::SettledRecoveryCopy {
-                        install_epoch: install,
-                        local_epoch: group.epoch.0,
-                        committed_generation,
-                        welcome_created_at,
-                        unrecoverable: group.unrecoverable,
-                        carried,
-                    },
-                );
+            let cache =
+                committed_generation.map(|committed_generation| super::SettledRecoveryCopy {
+                    install_epoch: install,
+                    local_epoch: group.epoch.0,
+                    committed_generation,
+                    welcome_created_at,
+                    unrecoverable: group.unrecoverable,
+                    carried,
+                });
+            if first_copy {
+                pending.push(FirstCopy {
+                    group_id,
+                    install_epoch: install,
+                    cache,
+                });
+                if pending.len() == FIRST_COPY_BATCH_SIZE {
+                    record_first_copies(app, &mut pending, state)?;
+                }
+            } else if let Some(cache) = cache {
+                state
+                    .settled_recovery_copies
+                    .insert(group_id.to_vec(), cache);
             }
         }
-        Ok(())
+        record_first_copies(app, &mut pending, state)
     }
 
     /// Whether the ledger proves `group_id`'s history up to `now` on every

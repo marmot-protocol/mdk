@@ -1339,3 +1339,86 @@ async fn settle_recovery_route_changes_and_tracing_audit_cover_edge_branches() {
     );
     assert!(!client.history_recovery.state.recovery_copy_settled);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_recovery_copies_retry_a_failed_batch() {
+    use cgka_traits::storage::{GroupStorage, StorageError};
+    use storage_sqlite::RecoveryCopy;
+
+    let Fixture {
+        _dir,
+        mut client,
+        storage,
+        group,
+        ..
+    } = fixture().await;
+    let ledger = storage.app_storage();
+    let now = unix_now_seconds();
+    let batch = u32::try_from(super::FIRST_COPY_BATCH_SIZE).unwrap();
+    let last = batch + 2;
+    let mut routing = client.routing.snapshot();
+    let mut route = routing.group_routes.remove(0);
+    routing.group_routes.clear();
+    let mut record = storage.get_group(&group).unwrap();
+    for i in 1..=last {
+        record.id = cgka_traits::GroupId::new(i.to_be_bytes().to_vec());
+        storage.put_group(&record).unwrap();
+        route.group_id = record.id.clone();
+        route.transport_group_id = i.to_be_bytes().repeat(8);
+        routing.group_routes.push(route.clone());
+    }
+    client.routing.replace(routing);
+    client.history_recovery.state.recovery_copy_settled = false;
+    ledger
+        .execute_batch_for_test(
+            "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON account_recovery_copies
+             WHEN NEW.group_id = X'00000002'
+             BEGIN SELECT RAISE(ABORT, 'second copy failed'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        client.settle_recovery_rejoins(&ledger, now),
+        Err(StorageError::Backend(message)) if message.contains("second copy failed")
+    ));
+    assert_eq!(ledger.recovery_copy(&1_u32.to_be_bytes()).unwrap(), None);
+    assert!(!client.history_recovery.state.recovery_copy_settled);
+
+    // Make a copy appear after discovery, during the final short batch.
+    // The full batch must stay committed and the contested one must retry.
+    ledger
+        .execute_batch_for_test(&format!(
+            "DROP TRIGGER fail_second;
+             CREATE TEMP TRIGGER competing_copy AFTER INSERT ON account_recovery_copies
+             WHEN NEW.group_id = X'{:08X}'
+             BEGIN INSERT INTO account_recovery_copies (group_id, install_epoch, floor_seconds)
+                   VALUES (X'{last:08X}', 0, 100); END;",
+            batch + 1,
+        ))
+        .unwrap();
+    assert!(matches!(
+        client.settle_recovery_rejoins(&ledger, now),
+        Err(StorageError::AlreadyExists)
+    ));
+    assert_eq!(
+        ledger.recovery_copy(&batch.to_be_bytes()).unwrap(),
+        Some(RecoveryCopy::Settled(0))
+    );
+    assert_eq!(
+        ledger.recovery_copy(&(batch + 1).to_be_bytes()).unwrap(),
+        None
+    );
+    assert!(client.history_recovery.state.recovery_copy_settled);
+
+    ledger
+        .execute_batch_for_test("DROP TRIGGER competing_copy")
+        .unwrap();
+    client.history_recovery.state.recovery_copy_settled = false;
+    client.settle_recovery_rejoins(&ledger, now).unwrap();
+    for i in 1..=last {
+        assert_eq!(
+            ledger.recovery_copy(&i.to_be_bytes()).unwrap(),
+            Some(RecoveryCopy::Settled(0))
+        );
+    }
+    assert!(client.history_recovery.state.recovery_copy_settled);
+}
