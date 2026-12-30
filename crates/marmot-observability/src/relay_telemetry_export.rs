@@ -1494,6 +1494,9 @@ mod otlp {
             let permit = crate::product_analytics::test_permit();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let batch = RelayTelemetryExportBatch::default();
+            let resource = test_resource();
+            let meta = super::super::ExportBatchMeta::new(SystemTime::now());
             for endpoint in [
                 format!(
                     "https://public.example:{}/private?secret=query",
@@ -1503,16 +1506,21 @@ mod otlp {
                 format!("http://user:password@localhost:{}/", addr.port()),
                 format!("http://localhost:{}/#fragment", addr.port()),
             ] {
-                let result = push_with_resolver(
-                    &RelayTelemetryExportBatch::default(),
-                    &endpoint,
-                    &test_resource(),
-                    "bearer-secret",
-                    &super::super::ExportBatchMeta::new(SystemTime::now()),
-                    |_, _| async { Ok(vec![addr.ip()]) },
-                    &permit,
-                )
-                .await;
+                let result = tokio::select! {
+                    result = push_with_resolver(
+                        &batch,
+                        &endpoint,
+                        &resource,
+                        "bearer-secret",
+                        &meta,
+                        |_, _| async { Ok(vec![addr.ip()]) },
+                        &permit,
+                    ) => result,
+                    accepted = listener.accept() => {
+                        accepted.unwrap();
+                        panic!("unsafe or malformed destination received a connection");
+                    }
+                };
                 let error = result.unwrap_err();
                 assert_eq!(format!("{error:?}"), "Request");
                 assert_eq!(
@@ -1520,11 +1528,13 @@ mod otlp {
                     "relay telemetry export request failed to send"
                 );
             }
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err(),
-                "unsafe or malformed destination received a connection"
+            let std_listener = listener.into_std().unwrap();
+            assert_eq!(
+                std_listener
+                    .accept()
+                    .expect_err("unsafe or malformed destination received a connection")
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
             );
         }
 
