@@ -37,7 +37,7 @@ pub(crate) use read_queue::{TestWorkerReceiver, test_worker_channel, test_worker
 
 use crate::RuntimePerformanceOperation as RuntimeOp;
 use marmot_observability::{Observation, Outcome as TelemetryOutcome};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -9124,10 +9124,32 @@ fn scheduled_convergence_held_for_test(_account_id_hex: &str) -> bool {
     false
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct OrderedConvergenceDeadline {
+    deadline: TokioInstant,
+    group_id: GroupId,
+}
+
+impl Ord for OrderedConvergenceDeadline {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.group_id.as_slice().cmp(other.group_id.as_slice()))
+    }
+}
+
+impl PartialOrd for OrderedConvergenceDeadline {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 struct ScheduledConvergence {
     delay: Duration,
     test_delay: Duration,
     deadlines: HashMap<GroupId, TokioInstant>,
+    ordered_deadlines: BTreeSet<OrderedConvergenceDeadline>,
+    armed_deadline: Option<TokioInstant>,
     retry_attempts: HashMap<GroupId, u32>,
     unsettled_rearm_attempts: HashMap<GroupId, u32>,
     ready_noop_attempts: HashMap<GroupId, u32>,
@@ -9145,6 +9167,8 @@ impl ScheduledConvergence {
             delay,
             test_delay,
             deadlines: HashMap::new(),
+            ordered_deadlines: BTreeSet::new(),
+            armed_deadline: None,
             retry_attempts: HashMap::new(),
             unsettled_rearm_attempts: HashMap::new(),
             ready_noop_attempts: HashMap::new(),
@@ -9297,9 +9321,14 @@ impl ScheduledConvergence {
             return;
         }
         let now = TokioInstant::now();
-        self.deadlines
-            .values_mut()
-            .for_each(|deadline| *deadline = now);
+        self.ordered_deadlines.clear();
+        for (group_id, deadline) in &mut self.deadlines {
+            *deadline = now;
+            self.ordered_deadlines.insert(OrderedConvergenceDeadline {
+                deadline: now,
+                group_id: group_id.clone(),
+            });
+        }
         self.retry_attempts.clear();
         self.ready_noop_attempts.clear();
         self.reset_timer_to_earliest();
@@ -9339,31 +9368,27 @@ impl ScheduledConvergence {
         // every overdue group would multiply that wait by the account's size.
         // Earliest-first keeps an unsettled group from jumping ahead when it
         // re-arms; undispatched groups retain their original deadlines.
-        let next = self
-            .deadlines
-            .iter()
-            .min_by(
-                |(left_group, left_deadline), (right_group, right_deadline)| {
-                    left_deadline
-                        .cmp(right_deadline)
-                        .then_with(|| left_group.as_slice().cmp(right_group.as_slice()))
-                },
-            )
-            .map(|(group_id, _)| group_id.clone());
-        let Some(group_id) = next else {
+        let Some(entry) = self.ordered_deadlines.pop_first() else {
             self.reset_timer_to_earliest();
             return None;
         };
-        self.deadlines.remove(&group_id);
+        let removed = self.deadlines.remove(&entry.group_id);
+        debug_assert_eq!(removed, Some(entry.deadline));
         self.reset_timer_to_earliest();
-        Some(group_id)
+        Some(entry.group_id)
     }
 
     fn note_success(&mut self, group_id: &GroupId) {
         self.retry_attempts.remove(group_id);
         self.unsettled_rearm_attempts.remove(group_id);
         self.ready_noop_attempts.remove(group_id);
-        self.deadlines.remove(group_id);
+        if let Some(deadline) = self.deadlines.remove(group_id) {
+            let removed = self.ordered_deadlines.remove(&OrderedConvergenceDeadline {
+                deadline,
+                group_id: group_id.clone(),
+            });
+            debug_assert!(removed);
+        }
         self.reset_timer_to_earliest();
     }
 
@@ -9372,20 +9397,52 @@ impl ScheduledConvergence {
     }
 
     fn arm_no_later(&mut self, group_id: GroupId, deadline: TokioInstant) {
-        self.deadlines
-            .entry(group_id)
-            .and_modify(|current| *current = (*current).min(deadline))
-            .or_insert(deadline);
+        match self.deadlines.entry(group_id) {
+            Entry::Occupied(mut occupied) => {
+                let current = *occupied.get();
+                if deadline < current {
+                    let group_id = occupied.key().clone();
+                    let removed = self.ordered_deadlines.remove(&OrderedConvergenceDeadline {
+                        deadline: current,
+                        group_id: group_id.clone(),
+                    });
+                    debug_assert!(removed);
+                    occupied.insert(deadline);
+                    let inserted = self
+                        .ordered_deadlines
+                        .insert(OrderedConvergenceDeadline { deadline, group_id });
+                    debug_assert!(inserted);
+                }
+            }
+            Entry::Vacant(vacant) => {
+                let group_id = vacant.key().clone();
+                vacant.insert(deadline);
+                let inserted = self
+                    .ordered_deadlines
+                    .insert(OrderedConvergenceDeadline { deadline, group_id });
+                debug_assert!(inserted);
+            }
+        }
     }
 
     fn reset_timer_to_earliest(&mut self) {
-        let deadline = self
-            .deadlines
-            .values()
-            .copied()
-            .min()
-            .unwrap_or_else(|| TokioInstant::now() + IDLE_CONVERGENCE_TIMER_DELAY);
-        self.timer.as_mut().reset(deadline);
+        debug_assert_eq!(self.deadlines.len(), self.ordered_deadlines.len());
+        match self.ordered_deadlines.first().map(|entry| entry.deadline) {
+            Some(deadline) => {
+                if self.armed_deadline != Some(deadline) {
+                    self.timer.as_mut().reset(deadline);
+                    self.armed_deadline = Some(deadline);
+                }
+            }
+            None => {
+                if self.armed_deadline.is_some() || self.timer.is_elapsed() {
+                    self.timer
+                        .as_mut()
+                        .reset(TokioInstant::now() + IDLE_CONVERGENCE_TIMER_DELAY);
+                    self.armed_deadline = None;
+                }
+            }
+        }
     }
 }
 
@@ -13679,13 +13736,10 @@ mod tests {
         let future = test_group_id(26);
         let mut scheduled = ScheduledConvergence::new(Duration::from_millis(1_100));
         let now = TokioInstant::now();
-        scheduled.deadlines.insert(first.clone(), now);
-        scheduled
-            .deadlines
-            .insert(second.clone(), now - Duration::from_millis(1));
-        scheduled
-            .deadlines
-            .insert(future.clone(), now + Duration::from_secs(10));
+        scheduled.arm_no_later(first.clone(), now);
+        scheduled.arm_no_later(second.clone(), now - Duration::from_millis(1));
+        scheduled.arm_no_later(future.clone(), now + Duration::from_secs(10));
+        scheduled.reset_timer_to_earliest();
 
         let ready = scheduled.take_ready();
 
@@ -13818,6 +13872,145 @@ mod tests {
         assert!(!scheduled.ready_noop_attempts.contains_key(&group_id));
         assert!(!scheduled.retry_attempts.contains_key(&group_id));
         assert_eq!(scheduled.deadlines[&group_id], TokioInstant::now());
+    }
+
+    /// Regression test for mdk#5200: ordered deadline bookkeeping must preserve
+    /// equal-deadline GroupId tie order (including consecutive timer awaits),
+    /// earlier-wins updates, Idle removal, retry backoff, reconnect wakeup, and
+    /// sub-quadratic scaling across large group counts.
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_convergence_ordered_deadlines_preserve_semantics_at_scale() {
+        let mut scheduled = ScheduledConvergence::new(Duration::from_millis(1_100));
+
+        // 1. Equal-deadline ties break by GroupId bytes, and awaiting the timer
+        // across consecutive equal-deadline groups wakes cleanly every turn.
+        let g_hi = GroupId::new(vec![0x00, 0x03]);
+        let g_lo = GroupId::new(vec![0x00, 0x01]);
+        let g_mid = GroupId::new(vec![0x00, 0x02]);
+        for group in [&g_hi, &g_lo, &g_mid] {
+            scheduled.schedule_after_pass(group, ConvergenceScheduleState::Ready);
+        }
+        let shared_deadline = scheduled.timer.deadline();
+        tokio::time::advance(MIN_CONVERGENCE_SETTLEMENT_DELAY).await;
+        for expected in [&g_lo, &g_mid, &g_hi] {
+            scheduled.timer.as_mut().await;
+            assert!(scheduled.has_ready());
+            assert_eq!(scheduled.take_ready().as_ref(), Some(expected));
+            if expected != &g_hi {
+                assert_eq!(scheduled.timer.deadline(), shared_deadline);
+            }
+        }
+        assert!(scheduled.deadlines.is_empty());
+        assert!(!scheduled.has_ready());
+        assert!(
+            scheduled.timer.deadline() >= TokioInstant::now() + Duration::from_secs(360 * 86_400),
+            "emptying deadlines must disarm timer to idle delay"
+        );
+
+        // 2. Arming an earlier deadline moves a group ahead and updates timer;
+        // arming a later deadline is rejected. Idle removal of head advances
+        // timer; Idle removal of non-head keeps head deadline intact.
+        scheduled.schedule_after_pass(
+            &g_hi,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: Some(5_000),
+            },
+        );
+        scheduled.schedule_after_pass(
+            &g_mid,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: Some(2_000),
+            },
+        );
+        let mid_deadline = scheduled.deadlines[&g_mid];
+        assert_eq!(scheduled.timer.deadline(), mid_deadline);
+
+        // Later deadline for g_mid must be ignored.
+        scheduled.schedule_after_pass(
+            &g_mid,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: Some(9_000),
+            },
+        );
+        assert_eq!(scheduled.deadlines[&g_mid], mid_deadline);
+
+        // Earlier deadline for g_hi moves it before g_mid and updates timer.
+        scheduled.schedule_after_pass(
+            &g_hi,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: Some(500),
+            },
+        );
+        let hi_deadline = scheduled.deadlines[&g_hi];
+        assert!(hi_deadline < mid_deadline);
+        assert_eq!(scheduled.timer.deadline(), hi_deadline);
+
+        // Idle removal of non-head g_mid leaves head timer untouched.
+        scheduled.schedule_after_pass(&g_mid, ConvergenceScheduleState::Idle);
+        assert_eq!(scheduled.timer.deadline(), hi_deadline);
+
+        // Re-add g_lo later, then Idle-remove head g_hi -> timer advances to g_lo.
+        scheduled.schedule_after_pass(
+            &g_lo,
+            ConvergenceScheduleState::PendingOutbound {
+                retry_after_ms: Some(3_000),
+            },
+        );
+        let lo_deadline = scheduled.deadlines[&g_lo];
+        scheduled.schedule_after_pass(&g_hi, ConvergenceScheduleState::Idle);
+        assert_eq!(scheduled.timer.deadline(), lo_deadline);
+
+        // 3. Reconnect restoration wakes all scheduled groups to now in byte order
+        // and clears retry attempts.
+        scheduled.schedule_retry_groups([g_hi.clone()]);
+        assert_eq!(scheduled.retry_attempts.get(&g_hi), Some(&1));
+        scheduled.wake_after_connectivity_restored();
+        let woken_at = TokioInstant::now();
+        assert_eq!(scheduled.timer.deadline(), woken_at);
+        assert!(scheduled.retry_attempts.is_empty());
+        assert_eq!(scheduled.take_ready(), Some(g_lo.clone()));
+        assert_eq!(scheduled.take_ready(), Some(g_hi.clone()));
+        assert!(scheduled.deadlines.is_empty());
+
+        // 4. An elapsed idle timer resets forward instead of staying elapsed.
+        tokio::time::advance(IDLE_CONVERGENCE_TIMER_DELAY + Duration::from_secs(1)).await;
+        assert!(scheduled.timer.is_elapsed());
+        assert_eq!(scheduled.take_ready(), None);
+        assert!(!scheduled.timer.is_elapsed());
+
+        // 5. Scale batch arm + drain + Idle settle over 2,000 groups with mixed
+        // deadlines and equal-deadline buckets.
+        let count = 2_000_u16;
+        let mut expected: Vec<(TokioInstant, GroupId)> = Vec::with_capacity(usize::from(count));
+        for i in (0..count).rev() {
+            let group = GroupId::new(i.to_be_bytes().to_vec());
+            let bucket_ms = u64::from(i % 10) * 100 + 500;
+            scheduled.schedule_after_pass(
+                &group,
+                ConvergenceScheduleState::PendingOutbound {
+                    retry_after_ms: Some(bucket_ms),
+                },
+            );
+            expected.push((scheduled.deadlines[&group], group));
+        }
+        expected.sort_by(|(dl_a, g_a), (dl_b, g_b)| {
+            dl_a.cmp(dl_b)
+                .then_with(|| g_a.as_slice().cmp(g_b.as_slice()))
+        });
+        assert_eq!(scheduled.deadlines.len(), usize::from(count));
+        assert_eq!(scheduled.ordered_deadlines.len(), usize::from(count));
+        assert_eq!(scheduled.armed_deadline, Some(expected[0].0));
+        assert_eq!(scheduled.timer.deadline(), expected[0].0);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for (_, expected_group) in expected {
+            assert_eq!(scheduled.take_ready(), Some(expected_group.clone()));
+            scheduled.schedule_after_pass(&expected_group, ConvergenceScheduleState::Idle);
+        }
+        assert!(scheduled.deadlines.is_empty());
+        assert!(scheduled.ordered_deadlines.is_empty());
+        assert_eq!(scheduled.armed_deadline, None);
+        assert_eq!(scheduled.take_ready(), None);
     }
 
     // Single-thread runtime is sufficient: exercises command dispatch and the session-owned pause watch directly.
