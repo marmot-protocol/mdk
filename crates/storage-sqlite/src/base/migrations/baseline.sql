@@ -2001,7 +2001,8 @@ CREATE TABLE sibling_recovery_coordinator_state (
              delta_history_queued INTEGER NOT NULL DEFAULT 0,
              pending_grant_json TEXT,
              pending_grant_expires_at INTEGER,
-             updated_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL, commit_rate_cap_reservation_id BLOB
+             CHECK(commit_rate_cap_reservation_id IS NULL OR length(commit_rate_cap_reservation_id) = 32),
              PRIMARY KEY (group_id_hex, requester_slot_hex)
          );
 CREATE TABLE sibling_recovery_welcomes_stashed (
@@ -2050,8 +2051,10 @@ CREATE TABLE sibling_recovery_auto_state (
              group_id_hex TEXT PRIMARY KEY NOT NULL,
              stalled_epoch INTEGER NOT NULL,
              local_state_token BLOB NOT NULL CHECK(length(local_state_token) = 32),
+             gap_revision INTEGER NOT NULL DEFAULT 0,
              attempts_used INTEGER NOT NULL DEFAULT 0,
              next_due_at INTEGER,
+             active_request_id BLOB CHECK(active_request_id IS NULL OR length(active_request_id) = 32),
              parked_reason TEXT CHECK(parked_reason IS NULL OR parked_reason IN (
                  'exhausted', 'already_converged', 'requires_admin_resync'
              )),
@@ -2059,9 +2062,9 @@ CREATE TABLE sibling_recovery_auto_state (
          );
 CREATE TABLE sibling_recovery_group_commits (
              group_id_hex TEXT NOT NULL,
-             request_id BLOB NOT NULL CHECK(length(request_id) = 32),
+             reservation_id BLOB NOT NULL CHECK(length(reservation_id) = 32),
              commit_started_at INTEGER NOT NULL,
-             PRIMARY KEY (group_id_hex, request_id)
+             PRIMARY KEY (group_id_hex, reservation_id)
          );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);

@@ -123,6 +123,14 @@ pub(crate) const COORDINATOR_GROUP_COMMIT_RATE_CAP: usize = 3;
 /// (seconds).
 pub(crate) const COORDINATOR_GROUP_COMMIT_WINDOW_SECS: u64 = 3_600;
 
+/// Prior `sibling_recovery_auto_state` snapshot saved before declining a
+/// sibling-recovery rejoin offer, so `decline_group_rejoin` can compensate if
+/// engine removal fails.
+pub(crate) struct SiblingRecoveryDeclineIntent {
+    group_id_hex: String,
+    prior_auto_state: Option<SiblingRecoveryAutoStateRecord>,
+}
+
 /// Queued outbound `ProbeResponse` built synchronously during
 /// `observe_device_group_event` and transmitted in `drive_sibling_recovery`.
 #[derive(Clone, Debug)]
@@ -612,14 +620,23 @@ impl AppClient {
                     if state.parked_reason.is_some() {
                         continue;
                     }
-                    match state.next_due_at {
-                        Some(due) if due > now.saturating_add(AUTOMATIC_RETRY_BACKOFF_MAX_SECS) => {
-                            // Backward clock jump pushed `due` past the max window:
-                            // wake once to rebase cleanly.
-                            0
+                    if state.gap_revision != gap.ticket.revision {
+                        // Gap was re-armed and re-parked: wake once to update
+                        // `gap_revision` and sample fresh 30–180 s jitter (or
+                        // park if the A21 budget is already exhausted).
+                        0
+                    } else {
+                        match state.next_due_at {
+                            Some(due)
+                                if due > now.saturating_add(AUTOMATIC_RETRY_BACKOFF_MAX_SECS) =>
+                            {
+                                // Backward clock jump pushed `due` past the max window:
+                                // wake once to rebase cleanly.
+                                0
+                            }
+                            Some(due) => due,
+                            None => 0,
                         }
-                        Some(due) => due,
-                        None => 0,
                     }
                 }
                 _ => 0,
@@ -633,6 +650,18 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
         trigger_kind: SiblingRecoveryTriggerKind,
+    ) -> Result<bool, AppError> {
+        let mut request_id = [0u8; 32];
+        OsRng.fill_bytes(&mut request_id);
+        self.start_sibling_recovery_episode_with_request_id(group_id, trigger_kind, request_id)
+            .await
+    }
+
+    async fn start_sibling_recovery_episode_with_request_id(
+        &mut self,
+        group_id: &GroupId,
+        trigger_kind: SiblingRecoveryTriggerKind,
+        request_id: [u8; 32],
     ) -> Result<bool, AppError> {
         self.reconcile_installed_sibling_recovery_episodes()?;
         self.retire_expired_sibling_recovery_offers()?;
@@ -663,9 +692,6 @@ impl AppClient {
         let prev_attempts = storage
             .sibling_recovery_episode(&group_id_hex)?
             .map_or(0, |ep| ep.attempts_used);
-
-        let mut request_id = [0u8; 32];
-        OsRng.fill_bytes(&mut request_id);
 
         // No linked siblings in the roster: surface a clear terminal state.
         if exchange.siblings().is_empty() {
@@ -1028,6 +1054,9 @@ impl AppClient {
             last_probe_min_own_timestamp: coverage.earliest_event.map(|(_, ts)| ts),
             commit_started_at: existing_coord.as_ref().and_then(|c| c.commit_started_at),
             commit_id: existing_coord.as_ref().and_then(|c| c.commit_id.clone()),
+            commit_rate_cap_reservation_id: existing_coord
+                .as_ref()
+                .and_then(|c| c.commit_rate_cap_reservation_id),
             delta_history_queued: existing_coord
                 .as_ref()
                 .is_some_and(|c| c.delta_history_queued),
@@ -1924,6 +1953,7 @@ impl AppClient {
         request_id: Option<[u8; 32]>,
         now: u64,
     ) -> Result<(), AppError> {
+        auto_state.active_request_id = None;
         if auto_state.attempts_used >= MAX_AUTOMATIC_EPISODES {
             auto_state.next_due_at = None;
             auto_state.parked_reason = Some(SiblingRecoveryAutoParkedReason::Exhausted);
@@ -2019,8 +2049,10 @@ impl AppClient {
                         group_id_hex: group_id_hex.clone(),
                         stalled_epoch: pin.epoch.0,
                         local_state_token: pin.identity,
+                        gap_revision: gap.ticket.revision,
                         attempts_used: 0,
                         next_due_at: Some(now.saturating_add(jitter)),
+                        active_request_id: None,
                         parked_reason: None,
                         updated_at: now,
                     };
@@ -2033,9 +2065,15 @@ impl AppClient {
                 continue;
             }
 
-            if let Some(ep) = existing_episode.as_ref()
-                && ep.local_epoch == pin.epoch.0
-                && ep.local_state_token == pin.identity
+            // Only bind `AlreadyConverged` / `RequiresAdminResync` outcomes to
+            // the specific automatic episode that this `auto_state` launched —
+            // never let an earlier manual `AlreadyConverged` at the same
+            // `(epoch, local_state_token)` suppress a later genuine stall.
+            if let Some(active_req_id) = auto_state.active_request_id.take()
+                && let Some(ep) = existing_episode.as_ref().filter(|ep| {
+                    ep.trigger_kind == SiblingRecoveryTriggerKind::Automatic
+                        && ep.request_id == active_req_id
+                })
             {
                 match ep.phase {
                     SiblingRecoveryEpisodePhase::AlreadyConverged => {
@@ -2056,6 +2094,33 @@ impl AppClient {
                     }
                     _ => {}
                 }
+            }
+
+            // If the epoch gap was re-armed (e.g., via `repair_full_history` /
+            // `rearm_all_epoch_gaps_tx`) and later re-parked at the same
+            // `(stalled_epoch, local_state_token)`, preserve `attempts_used`
+            // (never rearm the A21 budget) while enforcing a fresh 30–180 s
+            // jitter delay from the new park time.
+            if auto_state.gap_revision != gap.ticket.revision {
+                auto_state.gap_revision = gap.ticket.revision;
+                if auto_state.attempts_used >= MAX_AUTOMATIC_EPISODES {
+                    self.settle_failed_automatic_launch(
+                        &storage,
+                        &group_id,
+                        &mut auto_state,
+                        existing_episode.as_ref().map(|ep| ep.request_id),
+                        now,
+                    )?;
+                } else {
+                    let jitter = sample_inclusive_secs(
+                        AUTOMATIC_NEEDS_DEEP_REPAIR_JITTER_MIN_SECS,
+                        AUTOMATIC_NEEDS_DEEP_REPAIR_JITTER_MAX_SECS,
+                    );
+                    auto_state.next_due_at = Some(now.saturating_add(jitter));
+                    auto_state.updated_at = now;
+                    storage.put_sibling_recovery_auto_state(&auto_state)?;
+                }
+                continue;
             }
 
             match auto_state.next_due_at {
@@ -2089,44 +2154,41 @@ impl AppClient {
                         )?;
                         continue;
                     }
-                    // Persist attempt consumption BEFORE sending the probe so a
-                    // crash or restart can never rearm the A21 episode budget.
+                    // Persist attempt consumption and `active_request_id` BEFORE
+                    // sending the probe so a crash or restart can never rearm
+                    // the A21 episode budget or misbind the probe outcome.
+                    let mut request_id = [0u8; 32];
+                    OsRng.fill_bytes(&mut request_id);
                     auto_state.attempts_used = auto_state.attempts_used.saturating_add(1);
                     auto_state.next_due_at = None;
+                    auto_state.active_request_id = Some(request_id);
                     auto_state.updated_at = now;
                     storage.put_sibling_recovery_auto_state(&auto_state)?;
 
                     match self
-                        .start_sibling_recovery_episode(
+                        .start_sibling_recovery_episode_with_request_id(
                             &group_id,
                             SiblingRecoveryTriggerKind::Automatic,
+                            request_id,
                         )
                         .await
                     {
                         Ok(true) => {}
                         Ok(false) => {
-                            let req_id = storage
-                                .sibling_recovery_episode(&group_id_hex)?
-                                .map(|ep| ep.request_id);
                             self.settle_failed_automatic_launch(
                                 &storage,
                                 &group_id,
                                 &mut auto_state,
-                                req_id,
+                                Some(request_id),
                                 self.wall_now_seconds(),
                             )?;
                         }
                         Err(error) => {
-                            let req_id = storage
-                                .sibling_recovery_episode(&group_id_hex)
-                                .ok()
-                                .flatten()
-                                .map(|ep| ep.request_id);
                             let _ = self.settle_failed_automatic_launch(
                                 &storage,
                                 &group_id,
                                 &mut auto_state,
-                                req_id,
+                                Some(request_id),
                                 self.wall_now_seconds(),
                             );
                             tracing::warn!(
@@ -2391,6 +2453,17 @@ impl AppClient {
             episode.phase = SiblingRecoveryEpisodePhase::AlreadyConverged;
             episode.updated_at = now;
             storage.put_sibling_recovery_episode(episode)?;
+            if episode.trigger_kind == SiblingRecoveryTriggerKind::Automatic
+                && let Some(mut auto_state) =
+                    storage.sibling_recovery_auto_state(&episode.group_id_hex)?
+                && auto_state.active_request_id == Some(episode.request_id)
+            {
+                auto_state.active_request_id = None;
+                auto_state.next_due_at = None;
+                auto_state.parked_reason = Some(SiblingRecoveryAutoParkedReason::AlreadyConverged);
+                auto_state.updated_at = now;
+                storage.put_sibling_recovery_auto_state(&auto_state)?;
+            }
             self.mark_recovery_status_changed(group_id);
             self.record_sibling_recovery_audit(
                 group_id,
@@ -2453,6 +2526,18 @@ impl AppClient {
         episode.phase = phase;
         episode.updated_at = now;
         storage.put_sibling_recovery_episode(episode)?;
+        if episode.trigger_kind == SiblingRecoveryTriggerKind::Automatic
+            && phase == SiblingRecoveryEpisodePhase::RequiresAdminResync
+            && let Some(mut auto_state) =
+                storage.sibling_recovery_auto_state(&episode.group_id_hex)?
+            && auto_state.active_request_id == Some(episode.request_id)
+        {
+            auto_state.active_request_id = None;
+            auto_state.next_due_at = None;
+            auto_state.parked_reason = Some(SiblingRecoveryAutoParkedReason::RequiresAdminResync);
+            auto_state.updated_at = now;
+            storage.put_sibling_recovery_auto_state(&auto_state)?;
+        }
         self.mark_recovery_status_changed(group_id);
         self.record_sibling_recovery_audit(
             group_id,
@@ -2772,6 +2857,65 @@ impl AppClient {
         Ok(())
     }
 
+    /// Durably park Phase 2 automatic probing BEFORE `runtime.decline_group_rejoin`
+    /// removes a declined sibling-recovery offer (both `Automatic` and `Manual`),
+    /// so a crash between offer removal and episode update can never re-trigger
+    /// automatic probing for that declined `(epoch, local_state_token)`.
+    pub(crate) fn record_sibling_recovery_decline_intent(
+        &self,
+        group_id: &GroupId,
+        welcome_id: &MessageId,
+    ) -> Result<Option<SiblingRecoveryDeclineIntent>, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let Some(episode) = storage.sibling_recovery_episode(&group_id_hex)? else {
+            return Ok(None);
+        };
+        if episode.phase != SiblingRecoveryEpisodePhase::AwaitingConfirmation
+            || episode.trigger_kind == SiblingRecoveryTriggerKind::Unrecoverable
+        {
+            return Ok(None);
+        }
+        let welcome_id_hex = hex::encode(welcome_id.as_slice());
+        if episode.pending_offer_welcome_id_hex.as_deref() != Some(welcome_id_hex.as_str()) {
+            return Ok(None);
+        }
+        let prior_auto_state = storage.park_sibling_recovery_auto_for_decline(
+            &group_id_hex,
+            episode.local_epoch,
+            episode.local_state_token,
+            MAX_AUTOMATIC_EPISODES,
+            self.wall_now_seconds(),
+        )?;
+        Ok(Some(SiblingRecoveryDeclineIntent {
+            group_id_hex,
+            prior_auto_state,
+        }))
+    }
+
+    /// Compensate a recorded decline-park intent if `runtime.decline_group_rejoin`
+    /// returned an error before deleting the offer.
+    pub(crate) fn compensate_sibling_recovery_decline_intent(
+        &self,
+        intent: Option<SiblingRecoveryDeclineIntent>,
+    ) {
+        let Some(intent) = intent else {
+            return;
+        };
+        let Ok(account) = self.app.account_storage(&self.state.label) else {
+            return;
+        };
+        let storage = account.app_storage();
+        match intent.prior_auto_state {
+            Some(prior) => {
+                let _ = storage.put_sibling_recovery_auto_state(&prior);
+            }
+            None => {
+                let _ = storage.delete_sibling_recovery_auto_state(&intent.group_id_hex);
+            }
+        }
+    }
+
     /// Update any `AwaitingConfirmation` sibling-recovery episode when the user
     /// declines its exact rejoin invitation (leaving the episode untouched when
     /// an unrelated ordinary invitation for the same group is declined).
@@ -2804,18 +2948,9 @@ impl AppClient {
         };
         episode.pending_offer_welcome_id_hex = None;
         episode.updated_at = self.wall_now_seconds();
-        storage.put_sibling_recovery_episode(&episode)?;
-        if episode.trigger_kind == SiblingRecoveryTriggerKind::Automatic
-            && let Some(mut auto_state) = storage.sibling_recovery_auto_state(&group_id_hex)?
-            && auto_state.stalled_epoch == episode.local_epoch
-            && auto_state.local_state_token == episode.local_state_token
-        {
-            auto_state.attempts_used = auto_state.attempts_used.max(MAX_AUTOMATIC_EPISODES);
-            auto_state.next_due_at = None;
-            auto_state.parked_reason = Some(SiblingRecoveryAutoParkedReason::Exhausted);
-            auto_state.updated_at = episode.updated_at;
-            storage.put_sibling_recovery_auto_state(&auto_state)?;
-        }
+        let park_auto = (episode.trigger_kind != SiblingRecoveryTriggerKind::Unrecoverable)
+            .then_some(MAX_AUTOMATIC_EPISODES);
+        storage.decline_sibling_recovery_episode_tx(&episode, park_auto)?;
         self.sync_sibling_recovery_nip59_deferrals()?;
         Ok(())
     }
@@ -2948,199 +3083,228 @@ impl AppClient {
                         coord.last_probe_authenticator_hash,
                         SiblingRecoveryMessage::decode(&grant_json),
                     ) {
-                        // Record BOTH per-target cooldown AND per-group Commit
-                        // rate-cap intent BEFORE publishing so a crash during
-                        // publish cannot bypass either guard, and clear any
-                        // previous commit id so a failed second grant cannot
-                        // re-queue delta history for an earlier commit.
+                        // Atomically reserve BOTH per-target cooldown AND a
+                        // coordinator-minted per-group Commit rate-cap slot
+                        // BEFORE publishing so a crash during publish cannot
+                        // bypass either guard and requester-supplied `request_id`
+                        // reuse can never alias or delete an earlier commit's slot.
                         let prev_commit_started_at = coord.commit_started_at;
                         let prev_commit_id = coord.commit_id.clone();
+                        let prev_reservation_id = coord.commit_rate_cap_reservation_id;
                         let prev_delta_queued = coord.delta_history_queued;
+                        let mut reservation_id = [0u8; 32];
+                        OsRng.fill_bytes(&mut reservation_id);
                         coord.commit_started_at = Some(now);
                         coord.commit_id = None;
+                        coord.commit_rate_cap_reservation_id = Some(reservation_id);
                         coord.delta_history_queued = false;
                         coord.updated_at = now;
-                        storage.put_sibling_recovery_coordinator_state(&coord)?;
-                        storage.record_sibling_recovery_group_commit(
-                            &coord.group_id_hex,
-                            &grant.request_id,
+                        if !storage.reserve_sibling_recovery_commit_tx(
+                            &coord,
+                            &reservation_id,
                             now,
                             COORDINATOR_GROUP_COMMIT_WINDOW_SECS,
-                        )?;
-
-                        let outcome = self
-                            .runtime
-                            .stage_and_publish_sibling_recovery_grant(
+                            COORDINATOR_GROUP_COMMIT_RATE_CAP,
+                        )? {
+                            coord.commit_started_at = prev_commit_started_at;
+                            coord.commit_id = prev_commit_id;
+                            coord.commit_rate_cap_reservation_id = prev_reservation_id;
+                            coord.delta_history_queued = prev_delta_queued;
+                            coord.pending_grant_json = None;
+                            coord.pending_grant_expires_at = None;
+                            coord.updated_at = now;
+                            storage.put_sibling_recovery_coordinator_state(&coord)?;
+                            self.record_sibling_recovery_audit(
                                 &group_id,
-                                &exchange.roster,
-                                requester_slot,
-                                EpochId(coord.last_probe_epoch),
-                                probe_auth_hash,
-                                &grant,
-                                Some(&exchange.group_id),
-                            )
-                            .await;
-                        match outcome {
-                            Ok(SiblingRecoveryPublishOutcome::Published { commit_id, effects }) => {
-                                coord.commit_id = Some(commit_id.as_slice().to_vec());
-                                coord.pending_grant_json = None;
-                                coord.pending_grant_expires_at = None;
-                                coord.updated_at = self.wall_now_seconds();
-                                storage.put_sibling_recovery_coordinator_state(&coord)?;
-                                self.record_sibling_recovery_audit(
+                                SiblingRecoveryRole::Coordinator,
+                                SiblingRecoveryStage::Refused,
+                                None,
+                                Some(grant.request_id),
+                                None,
+                                None,
+                                None,
+                                Some(SiblingRecoveryReason::GroupCommitRateCap),
+                            );
+                        } else {
+                            let outcome = self
+                                .runtime
+                                .stage_and_publish_sibling_recovery_grant(
                                     &group_id,
-                                    SiblingRecoveryRole::Coordinator,
-                                    SiblingRecoveryStage::CommitStaged,
-                                    None,
-                                    Some(grant.request_id),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                );
-                                self.observe_drained_session_events(&effects).await?;
-                                self.device_group_work_changed = true;
-                            }
-                            Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed { effects }) => {
-                                coord.commit_started_at = prev_commit_started_at;
-                                coord.commit_id = prev_commit_id;
-                                coord.delta_history_queued = prev_delta_queued;
-                                coord.pending_grant_json = None;
-                                coord.pending_grant_expires_at = None;
-                                coord.updated_at = self.wall_now_seconds();
-                                storage.put_sibling_recovery_coordinator_state(&coord)?;
-                                let _ = storage.delete_sibling_recovery_group_commit(
-                                    &coord.group_id_hex,
-                                    &grant.request_id,
-                                );
-                                self.record_sibling_recovery_audit(
-                                    &group_id,
-                                    SiblingRecoveryRole::Coordinator,
-                                    SiblingRecoveryStage::Failed,
-                                    None,
-                                    Some(grant.request_id),
-                                    None,
-                                    None,
-                                    None,
-                                    Some(SiblingRecoveryReason::PublishFailed),
-                                );
-                                self.observe_drained_session_events(&effects).await?;
-                            }
-                            Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish {
-                                commit_id,
-                                effects,
-                            }) => {
-                                // Retain the newly recorded cooldown and
-                                // per-group commit rate-cap entry, keep
-                                // `delta_history_queued = false`, and persist
-                                // `commit_id` so step 2 reconciles once the
-                                // commit confirms or is withdrawn. Project any
-                                // already-drained effects returned by a
-                                // successful publish so `EpochChanged` and
-                                // sibling events are never discarded.
-                                coord.commit_id = Some(commit_id.as_slice().to_vec());
-                                coord.pending_grant_json = None;
-                                coord.pending_grant_expires_at = None;
-                                coord.updated_at = self.wall_now_seconds();
-                                storage.put_sibling_recovery_coordinator_state(&coord)?;
-                                self.device_group_work_changed = true;
-                                self.record_sibling_recovery_audit(
-                                    &group_id,
-                                    SiblingRecoveryRole::Coordinator,
-                                    SiblingRecoveryStage::Failed,
-                                    None,
-                                    Some(grant.request_id),
-                                    None,
-                                    None,
-                                    None,
-                                    Some(SiblingRecoveryReason::PublishFailed),
-                                );
-                                if let Some(effects) = effects {
-                                    self.observe_drained_session_events(&effects).await?;
-                                }
-                            }
-                            Ok(SiblingRecoveryPublishOutcome::AlreadyConverged) => {
-                                coord.commit_started_at = prev_commit_started_at;
-                                coord.commit_id = prev_commit_id;
-                                coord.delta_history_queued = prev_delta_queued;
-                                coord.pending_grant_json = None;
-                                coord.pending_grant_expires_at = None;
-                                coord.updated_at = self.wall_now_seconds();
-                                storage.put_sibling_recovery_coordinator_state(&coord)?;
-                                let _ = storage.delete_sibling_recovery_group_commit(
-                                    &coord.group_id_hex,
-                                    &grant.request_id,
-                                );
-                                self.record_sibling_recovery_audit(
-                                    &group_id,
-                                    SiblingRecoveryRole::Coordinator,
-                                    SiblingRecoveryStage::AlreadyConverged,
-                                    None,
-                                    Some(grant.request_id),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                );
-                            }
-                            Ok(SiblingRecoveryPublishOutcome::Ineligible(reason)) => {
-                                coord.commit_started_at = prev_commit_started_at;
-                                coord.commit_id = prev_commit_id;
-                                coord.delta_history_queued = prev_delta_queued;
-                                coord.pending_grant_json = None;
-                                coord.pending_grant_expires_at = None;
-                                coord.updated_at = self.wall_now_seconds();
-                                storage.put_sibling_recovery_coordinator_state(&coord)?;
-                                let _ = storage.delete_sibling_recovery_group_commit(
-                                    &coord.group_id_hex,
-                                    &grant.request_id,
-                                );
-                                self.record_sibling_recovery_audit(
-                                    &group_id,
-                                    SiblingRecoveryRole::Coordinator,
-                                    SiblingRecoveryStage::Refused,
-                                    None,
-                                    Some(grant.request_id),
-                                    None,
-                                    None,
-                                    None,
-                                    Some(map_ineligible_reason_to_audit(reason)),
-                                );
-                            }
-                            Err(error) => {
-                                let retryable = matches!(
-                                    error,
-                                    marmot_session::AccountError::RatchetTreeBlobUploadFailed
-                                );
-                                coord.commit_started_at = prev_commit_started_at;
-                                coord.commit_id = prev_commit_id;
-                                coord.delta_history_queued = prev_delta_queued;
-                                if !retryable {
+                                    &exchange.roster,
+                                    requester_slot,
+                                    EpochId(coord.last_probe_epoch),
+                                    probe_auth_hash,
+                                    &grant,
+                                    Some(&exchange.group_id),
+                                )
+                                .await;
+                            match outcome {
+                                Ok(SiblingRecoveryPublishOutcome::Published {
+                                    commit_id,
+                                    effects,
+                                }) => {
+                                    coord.commit_id = Some(commit_id.as_slice().to_vec());
                                     coord.pending_grant_json = None;
                                     coord.pending_grant_expires_at = None;
+                                    coord.updated_at = self.wall_now_seconds();
+                                    storage.put_sibling_recovery_coordinator_state(&coord)?;
+                                    self.record_sibling_recovery_audit(
+                                        &group_id,
+                                        SiblingRecoveryRole::Coordinator,
+                                        SiblingRecoveryStage::CommitStaged,
+                                        None,
+                                        Some(grant.request_id),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    self.observe_drained_session_events(&effects).await?;
+                                    self.device_group_work_changed = true;
                                 }
-                                coord.updated_at = self.wall_now_seconds();
-                                storage.put_sibling_recovery_coordinator_state(&coord)?;
-                                let _ = storage.delete_sibling_recovery_group_commit(
-                                    &coord.group_id_hex,
-                                    &grant.request_id,
-                                );
-                                let reason = if retryable {
-                                    SiblingRecoveryReason::RatchetTreeUploadFailed
-                                } else {
-                                    SiblingRecoveryReason::PublishFailed
-                                };
-                                self.record_sibling_recovery_audit(
-                                    &group_id,
-                                    SiblingRecoveryRole::Coordinator,
-                                    SiblingRecoveryStage::Failed,
-                                    None,
-                                    Some(grant.request_id),
-                                    None,
-                                    None,
-                                    None,
-                                    Some(reason),
-                                );
+                                Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed {
+                                    effects,
+                                }) => {
+                                    coord.commit_started_at = prev_commit_started_at;
+                                    coord.commit_id = prev_commit_id;
+                                    coord.commit_rate_cap_reservation_id = prev_reservation_id;
+                                    coord.delta_history_queued = prev_delta_queued;
+                                    coord.pending_grant_json = None;
+                                    coord.pending_grant_expires_at = None;
+                                    coord.updated_at = self.wall_now_seconds();
+                                    storage.compensate_sibling_recovery_commit_tx(
+                                        &coord,
+                                        Some(&reservation_id),
+                                    )?;
+                                    self.record_sibling_recovery_audit(
+                                        &group_id,
+                                        SiblingRecoveryRole::Coordinator,
+                                        SiblingRecoveryStage::Failed,
+                                        None,
+                                        Some(grant.request_id),
+                                        None,
+                                        None,
+                                        None,
+                                        Some(SiblingRecoveryReason::PublishFailed),
+                                    );
+                                    self.observe_drained_session_events(&effects).await?;
+                                }
+                                Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish {
+                                    commit_id,
+                                    effects,
+                                }) => {
+                                    // Retain the newly recorded cooldown and
+                                    // per-group commit rate-cap reservation, keep
+                                    // `delta_history_queued = false`, and persist
+                                    // `commit_id` so step 2 reconciles once the
+                                    // commit confirms or is withdrawn. Project any
+                                    // already-drained effects returned by a
+                                    // successful publish so `EpochChanged` and
+                                    // sibling events are never discarded.
+                                    coord.commit_id = Some(commit_id.as_slice().to_vec());
+                                    coord.pending_grant_json = None;
+                                    coord.pending_grant_expires_at = None;
+                                    coord.updated_at = self.wall_now_seconds();
+                                    storage.put_sibling_recovery_coordinator_state(&coord)?;
+                                    self.device_group_work_changed = true;
+                                    self.record_sibling_recovery_audit(
+                                        &group_id,
+                                        SiblingRecoveryRole::Coordinator,
+                                        SiblingRecoveryStage::Failed,
+                                        None,
+                                        Some(grant.request_id),
+                                        None,
+                                        None,
+                                        None,
+                                        Some(SiblingRecoveryReason::PublishFailed),
+                                    );
+                                    if let Some(effects) = effects {
+                                        self.observe_drained_session_events(&effects).await?;
+                                    }
+                                }
+                                Ok(SiblingRecoveryPublishOutcome::AlreadyConverged) => {
+                                    coord.commit_started_at = prev_commit_started_at;
+                                    coord.commit_id = prev_commit_id;
+                                    coord.commit_rate_cap_reservation_id = prev_reservation_id;
+                                    coord.delta_history_queued = prev_delta_queued;
+                                    coord.pending_grant_json = None;
+                                    coord.pending_grant_expires_at = None;
+                                    coord.updated_at = self.wall_now_seconds();
+                                    storage.compensate_sibling_recovery_commit_tx(
+                                        &coord,
+                                        Some(&reservation_id),
+                                    )?;
+                                    self.record_sibling_recovery_audit(
+                                        &group_id,
+                                        SiblingRecoveryRole::Coordinator,
+                                        SiblingRecoveryStage::AlreadyConverged,
+                                        None,
+                                        Some(grant.request_id),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                }
+                                Ok(SiblingRecoveryPublishOutcome::Ineligible(reason)) => {
+                                    coord.commit_started_at = prev_commit_started_at;
+                                    coord.commit_id = prev_commit_id;
+                                    coord.commit_rate_cap_reservation_id = prev_reservation_id;
+                                    coord.delta_history_queued = prev_delta_queued;
+                                    coord.pending_grant_json = None;
+                                    coord.pending_grant_expires_at = None;
+                                    coord.updated_at = self.wall_now_seconds();
+                                    storage.compensate_sibling_recovery_commit_tx(
+                                        &coord,
+                                        Some(&reservation_id),
+                                    )?;
+                                    self.record_sibling_recovery_audit(
+                                        &group_id,
+                                        SiblingRecoveryRole::Coordinator,
+                                        SiblingRecoveryStage::Refused,
+                                        None,
+                                        Some(grant.request_id),
+                                        None,
+                                        None,
+                                        None,
+                                        Some(map_ineligible_reason_to_audit(reason)),
+                                    );
+                                }
+                                Err(error) => {
+                                    let retryable = matches!(
+                                        error,
+                                        marmot_session::AccountError::RatchetTreeBlobUploadFailed
+                                    );
+                                    coord.commit_started_at = prev_commit_started_at;
+                                    coord.commit_id = prev_commit_id;
+                                    coord.commit_rate_cap_reservation_id = prev_reservation_id;
+                                    coord.delta_history_queued = prev_delta_queued;
+                                    if !retryable {
+                                        coord.pending_grant_json = None;
+                                        coord.pending_grant_expires_at = None;
+                                    }
+                                    coord.updated_at = self.wall_now_seconds();
+                                    storage.compensate_sibling_recovery_commit_tx(
+                                        &coord,
+                                        Some(&reservation_id),
+                                    )?;
+                                    let reason = if retryable {
+                                        SiblingRecoveryReason::RatchetTreeUploadFailed
+                                    } else {
+                                        SiblingRecoveryReason::PublishFailed
+                                    };
+                                    self.record_sibling_recovery_audit(
+                                        &group_id,
+                                        SiblingRecoveryRole::Coordinator,
+                                        SiblingRecoveryStage::Failed,
+                                        None,
+                                        Some(grant.request_id),
+                                        None,
+                                        None,
+                                        None,
+                                        Some(reason),
+                                    );
+                                }
                             }
                         }
                     } else {
@@ -3170,6 +3334,7 @@ impl AppClient {
                             from_epoch,
                             from_timestamp,
                         )?;
+                        coord.commit_rate_cap_reservation_id = None;
                         coord.delta_history_queued = true;
                         coord.updated_at = self.wall_now_seconds();
                         storage.put_sibling_recovery_coordinator_state(&coord)?;
@@ -3200,18 +3365,19 @@ impl AppClient {
                     }
                     SiblingRecoveryCommitStatus::Pending => {}
                     SiblingRecoveryCommitStatus::RolledBackUnexposed => {
+                        let reservation_id = coord.commit_rate_cap_reservation_id.take();
                         coord.commit_id = None;
                         coord.commit_started_at = None;
                         coord.delta_history_queued = false;
                         coord.updated_at = self.wall_now_seconds();
-                        storage.put_sibling_recovery_coordinator_state(&coord)?;
-                        if let Some(req_id) = coord.last_request_id {
-                            let _ = storage
-                                .delete_sibling_recovery_group_commit(&coord.group_id_hex, &req_id);
-                        }
+                        storage.compensate_sibling_recovery_commit_tx(
+                            &coord,
+                            reservation_id.as_ref(),
+                        )?;
                     }
                     SiblingRecoveryCommitStatus::FailedOrWithdrawn => {
                         coord.commit_id = None;
+                        coord.commit_rate_cap_reservation_id = None;
                         coord.delta_history_queued = false;
                         coord.updated_at = self.wall_now_seconds();
                         storage.put_sibling_recovery_coordinator_state(&coord)?;
@@ -3275,6 +3441,7 @@ impl AppClient {
                     from_epoch,
                     0,
                 )?;
+                coord.commit_rate_cap_reservation_id = None;
                 coord.delta_history_queued = true;
                 coord.updated_at = self.wall_now_seconds();
                 storage.put_sibling_recovery_coordinator_state(&coord)?;

@@ -3206,6 +3206,17 @@ async fn refused_coordinator_commit_clears_pending_tracking_and_restores_cooldow
         !laptop_storage.device_group_work_owed().unwrap(),
         "refused commit must not keep coordinator maintenance due every 15s"
     );
+    assert_eq!(
+        laptop_storage
+            .sibling_recovery_group_commit_count_in_window(
+                &chat_hex,
+                clock.now().0,
+                COORDINATOR_GROUP_COMMIT_WINDOW_SECS,
+            )
+            .unwrap(),
+        0,
+        "refused unexposed commit must compensate its per-group rate-cap reservation"
+    );
 
     // Expire Phone's first Grant and immediately request resync again WITHOUT
     // waiting 600s of coordinator cooldown — Laptop must commit and heal!
@@ -5419,7 +5430,7 @@ async fn phase2_automatic_a21_budget_and_jitter_survive_restart_while_manual_res
 /// Multiple stalled sibling devices (`phone` and `tablet`) hit `NeedsDeepRepair`
 /// concurrently; coordinator (`laptop`) enforces BOTH the durable 600 s
 /// per-`(group, target)` cooldown AND the durable rolling-window per-group
-/// Commit rate cap (`COORDINATOR_GROUP_COMMIT_RATE_CAP = 2` per
+/// Commit rate cap (`COORDINATOR_GROUP_COMMIT_RATE_CAP = 3` per
 /// `COORDINATOR_GROUP_COMMIT_WINDOW_SECS = 3600` s) across a coordinator
 /// restart, bounding total `RecoverMembers` commits and emitting clean v5
 /// `commit_cooldown` and `group_commit_rate_cap` audit rows.
@@ -5611,8 +5622,8 @@ async fn phase2_multi_device_anti_storm_chaos_enforces_cooldown_and_per_group_ra
 
     // Advance to the earlier jitter deadline and heal that stalled device
     // (Commit #1), then advance to the second jitter deadline and heal the
-    // second stalled device (Commit #2), reaching `COORDINATOR_GROUP_COMMIT_RATE_CAP`
-    // (2) within the rolling window while staying well inside the 600s cooldown.
+    // second stalled device (Commit #2), filling 2 of the 3 per-group slots in
+    // the rolling window while staying well inside the 600s cooldown.
     let first_is_phone = phone_due <= tablet_due;
     let (first_due, second_due) = if first_is_phone {
         (phone_due, tablet_due)
@@ -5906,5 +5917,917 @@ async fn phase2_multi_device_anti_storm_chaos_enforces_cooldown_and_per_group_ra
             .unwrap()
             .state,
         SiblingChatRecoveryState::Healed
+    );
+}
+
+/// Phase 2 regression (Round 2 #1): Coordinator per-group Commit rate cap uses
+/// independent coordinator-minted `reservation_id`s (never requester-supplied
+/// `request_id`s), so:
+/// 1. Reusing a `request_id` after the 600 s cooldown neither aliases/overwrites
+///    an earlier commit's slot nor allows a later refusal to delete an earlier
+///    commit's slot.
+/// 2. Two concurrently staged `pending_grant_json` entries arriving when the
+///    rolling count is `COORDINATOR_GROUP_COMMIT_RATE_CAP - 1` allow only one
+///    commit and atomically refuse the second at staging time with
+///    `group_commit_rate_cap`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase2_coordinator_rate_cap_uses_independent_reservations_and_enforces_concurrent_staging_cap()
+ {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg) = tagging_devices_with_clock(Some(clock.clone())).await;
+
+    // Link a 3rd device (`tablet`) so laptop can receive concurrent Grants from
+    // both `phone` and `tablet` in one maintenance pass.
+    let tablet_dir = tempfile::tempdir().unwrap();
+    let secret = devices
+        .laptop_app
+        .account_home()
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let alice_hex = account_id_hex(&devices.laptop_app);
+    AccountHome::open(tablet_dir.path())
+        .import_account("alice", &secret)
+        .unwrap();
+    let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
+        .with_session_clock_for_test(clock.clone());
+    remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
+    let mut bob = setup_peer_bob(
+        &devices.relay,
+        Some(clock.clone()),
+        &[&devices.phone_app, &devices.laptop_app, &tablet_app],
+    )
+    .await;
+    let mut tablet = boxed(|| tablet_app.client("alice")).await.unwrap();
+    let tablet_kp = boxed(|| published_key_package(&mut tablet, &devices.relay)).await;
+    let tablet_meta = marmot_session::key_package_metadata(&tablet_kp).unwrap();
+    let tablet_slot = slot_of(&tablet);
+    let phone_sender_key = devices
+        .phone
+        .runtime
+        .own_signature_key_for_ciphersuite(tablet_meta.ciphersuite)
+        .unwrap();
+    tablet
+        .dev_record_confirmed_device_link(ConfirmedDeviceLink {
+            key_package_event_id_hex: hex::encode(
+                tablet_kp.source.as_ref().unwrap().event_id.as_slice(),
+            ),
+            key_package_ref_hex: tablet_meta.key_package_ref_hex.clone(),
+            device_group_id: dg.clone(),
+            welcome_sender_key: phone_sender_key,
+        })
+        .unwrap();
+    let roster_update = encode_device_roster_update_v1(
+        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+            tablet_slot,
+            DeviceEntryV1 {
+                label: "Tablet".into(),
+                client: String::new(),
+                platform: String::new(),
+                status: DeviceStatusV1::Active,
+                settings: DeviceSettingsV1 {
+                    add_to_all_chats: true,
+                    bring_history: true,
+                    keep_while_inactive: false,
+                },
+                announced_key_package: Some(hex::decode(&tablet_meta.key_package_ref_hex).unwrap()),
+                tag_signature_key: Some(tablet_meta.leaf_signature_key.clone()),
+                history_key: None,
+                linked_by: Some(slot_of(&devices.phone)),
+                linked_at: clock.now().0,
+                rename_id: Some([0x77; 16]),
+            },
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut phone_cursor = published_count(&devices.relay);
+    let mut laptop_cursor = published_count(&devices.relay);
+    let link_effects = boxed(|| {
+        devices.phone.runtime.send(SendIntent::LinkDevice {
+            group_id: dg.clone(),
+            key_package: tablet_kp,
+            roster_update,
+            deliver_until: cgka_traits::Timestamp(u64::MAX),
+        })
+    })
+    .await
+    .unwrap();
+    devices
+        .phone
+        .observe_drained_session_events(&link_effects)
+        .await
+        .unwrap();
+    let mut tablet_cursor = 0;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+    boxed(|| tablet.sync()).await.unwrap();
+    boxed(|| tablet.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    for _ in 0..4 {
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| tablet.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    }
+
+    let chat =
+        create_chat_with_admin_bob(&mut devices.laptop, "res-cap-chat", &bob.account_id_hex).await;
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    for _ in 0..4 {
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| tablet.run_due_maintenance()).await.unwrap();
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    }
+    assert!(devices.phone.state_group_record(&chat).is_some());
+    assert!(tablet.state_group_record(&chat).is_some());
+    devices
+        .laptop_app
+        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    devices.laptop.set_audit_recording(true);
+    let chat_hex = hex::encode(chat.as_slice());
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+    let laptop_store = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage();
+
+    // Part A: Fill 2 commits using the SAME requester-supplied `request_id`
+    // across cooldown + prove a 3rd refused attempt reusing that `request_id`
+    // does NOT overwrite or delete the earlier commit slots!
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("reuse-req-v1"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let reused_req_id = [0x42; 32];
+    let phone_slot_hex = own_slot(&devices.phone);
+    async fn send_custom_probe_and_grant(
+        phone: &mut crate::AppClient,
+        laptop: &mut crate::AppClient,
+        laptop_cursor: &mut usize,
+        chat: &GroupId,
+        dg: &GroupId,
+        relay: &ScriptedPushRelayClient,
+        req_id: [u8; 32],
+    ) {
+        let phone_slot = slot_of(phone);
+        let laptop_slot = slot_of(laptop);
+        let now = phone.wall_now_seconds();
+        let (probe_msg, tok) = phone
+            .runtime
+            .build_sibling_recovery_probe(chat, req_id, now + 60, Vec::new(), false)
+            .unwrap();
+        let probe_ev = phone
+            .device_group_event(KIND_SIBLING_RECOVERY, probe_msg.encode().unwrap())
+            .unwrap();
+        let dg_pin = phone.runtime.epoch_pin(dg).unwrap();
+        phone
+            .send_device_group_event_at(dg, probe_ev, Some(dg_pin))
+            .await
+            .unwrap();
+        deliver_new(laptop, relay, laptop_cursor).await;
+        laptop.run_due_maintenance().await.unwrap();
+        let roster = laptop.device_group_exchange().unwrap().unwrap().roster;
+        let probe = match &probe_msg {
+            marmot_session::SiblingRecoveryMessage::Probe(p) => p,
+            _ => unreachable!(),
+        };
+        let eval = laptop
+            .runtime
+            .evaluate_sibling_recovery_probe(chat, &roster, phone_slot, probe)
+            .unwrap();
+        let source = match eval {
+            marmot_session::SiblingRecoveryProbeEvaluation::Eligible { source, .. } => source,
+            other => panic!("expected eligible probe eval, got {other:?}"),
+        };
+        let (kp, _kp_ref) = phone
+            .runtime
+            .issue_sibling_recovery_key_package(chat, &laptop_slot)
+            .unwrap();
+        let grant = phone
+            .runtime
+            .sign_sibling_recovery_grant(
+                chat,
+                laptop_slot,
+                req_id,
+                now + GRANT_TTL_SECS,
+                &tok,
+                &source,
+                &kp,
+            )
+            .unwrap();
+        let grant_ev = phone
+            .device_group_event(KIND_SIBLING_RECOVERY, grant.encode().unwrap())
+            .unwrap();
+        let dg_pin2 = phone.runtime.epoch_pin(dg).unwrap();
+        phone
+            .send_device_group_event_at(dg, grant_ev, Some(dg_pin2))
+            .await
+            .unwrap();
+        deliver_new(laptop, relay, laptop_cursor).await;
+    }
+
+    // Commit #1 with `reused_req_id` -> succeeds.
+    send_custom_probe_and_grant(
+        &mut devices.phone,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &chat,
+        &dg,
+        &devices.relay,
+        reused_req_id,
+    )
+    .await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert_eq!(
+        laptop_store
+            .sibling_recovery_group_commit_count_in_window(
+                &chat_hex,
+                clock.now().0,
+                COORDINATOR_GROUP_COMMIT_WINDOW_SECS,
+            )
+            .unwrap(),
+        1
+    );
+
+    // Advance past 600 s cooldown; Commit #2 with the EXACT SAME `reused_req_id`
+    // MUST increment the rolling count to 2 (never overwrite commit #1's slot!).
+    clock.advance_secs(COORDINATOR_COMMIT_COOLDOWN_SECS + 10);
+    send_custom_probe_and_grant(
+        &mut devices.phone,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &chat,
+        &dg,
+        &devices.relay,
+        reused_req_id,
+    )
+    .await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert_eq!(
+        laptop_store
+            .sibling_recovery_group_commit_count_in_window(
+                &chat_hex,
+                clock.now().0,
+                COORDINATOR_GROUP_COMMIT_WINDOW_SECS,
+            )
+            .unwrap(),
+        2,
+        "reusing request_id across cooldown must consume a distinct reservation slot"
+    );
+
+    // Advance past 600 s cooldown again and send a refused attempt with the
+    // SAME `reused_req_id`: compensating the refused attempt must leave the 2
+    // earlier commit slots completely intact!
+    clock.advance_secs(COORDINATOR_COMMIT_COOLDOWN_SECS + 10);
+    send_custom_probe_and_grant(
+        &mut devices.phone,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &chat,
+        &dg,
+        &devices.relay,
+        reused_req_id,
+    )
+    .await;
+    devices.relay.refuse_publishes_of_kind_at(
+        transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
+        "wss://relay.example",
+        cgka_traits::TransportEndpointRejectionCategory::Invalid,
+    );
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    devices.relay.stop_refusing_publishes();
+    assert_eq!(
+        laptop_store
+            .sibling_recovery_group_commit_count_in_window(
+                &chat_hex,
+                clock.now().0,
+                COORDINATOR_GROUP_COMMIT_WINDOW_SECS,
+            )
+            .unwrap(),
+        2,
+        "compensating a refused attempt with a reused request_id must NOT delete earlier slots"
+    );
+
+    // Part B: With count == 2 (one below cap == 3), deliver BOTH phone's and
+    // tablet's Grants BEFORE laptop runs `drive_coordinator_sibling_recovery`
+    // so BOTH `pending_grant_json` rows are queued concurrently. A single
+    // coordinator pass must allow ONLY 1 commit (count -> 3) and atomically
+    // refuse the 2nd at staging time with `group_commit_rate_cap`!
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| deliver_excluding_group(&mut tablet, &devices.relay, &mut tablet_cursor, &chat_h))
+        .await;
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    boxed(|| tablet.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    // Deliver both Probes to Laptop and let Laptop send both ProbeResponses.
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    // Deliver ProbeResponses to Phone and Tablet, let settle window elapse, and
+    // let BOTH send their Grants before Laptop runs maintenance.
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| deliver_excluding_group(&mut tablet, &devices.relay, &mut tablet_cursor, &chat_h))
+        .await;
+    clock.advance_ms(SETTLE_WINDOW_MS + 500);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    boxed(|| tablet.run_due_maintenance()).await.unwrap();
+
+    // Deliver BOTH Grants to Laptop at once (before staging either!).
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let tablet_slot_hex = own_slot(&tablet);
+    assert!(
+        laptop_store
+            .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+            .unwrap()
+            .unwrap()
+            .pending_grant_json
+            .is_some()
+    );
+    assert!(
+        laptop_store
+            .sibling_recovery_coordinator_state(&chat_hex, &tablet_slot_hex)
+            .unwrap()
+            .unwrap()
+            .pending_grant_json
+            .is_some()
+    );
+
+    let stage_mark = published_count(&devices.relay);
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert_eq!(
+        count_group_events_since(&devices.relay, stage_mark, &chat_h),
+        1,
+        "at count=2 of cap=3, concurrent Grants must emit at most ONE RecoverMembers commit"
+    );
+    assert_eq!(
+        laptop_store
+            .sibling_recovery_group_commit_count_in_window(
+                &chat_hex,
+                clock.now().0,
+                COORDINATOR_GROUP_COMMIT_WINDOW_SECS,
+            )
+            .unwrap(),
+        COORDINATOR_GROUP_COMMIT_RATE_CAP
+    );
+    let laptop_audit =
+        crate::client::recorded_v5_rows(&devices.laptop_app, "sibling_recovery_changed");
+    assert!(
+        laptop_audit.iter().any(|row| {
+            row["event"]["stage"].as_str() == Some("refused")
+                && row["event"]["outcome_reason"].as_str() == Some("group_commit_rate_cap")
+        }),
+        "second concurrent Grant must be refused at staging time with group_commit_rate_cap: {laptop_audit:?}"
+    );
+}
+
+/// Phase 2 regression (Round 2 #2): A stale manual `AlreadyConverged` episode
+/// at `(epoch, local_state_token)` MUST NOT suppress a later genuine stall at
+/// that same `(epoch, local_state_token)` when `NeedsDeepRepair` parks later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase2_stale_manual_already_converged_does_not_suppress_later_automatic_stall() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_hex = hex::encode(chat.as_slice());
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    // 1. Both devices converged at epoch E: manual resync records `AlreadyConverged`.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        drive_recovery_round_partitioned(
+            &mut devices.phone,
+            &mut phone_cursor,
+            &mut devices.laptop,
+            &mut laptop_cursor,
+            &devices.relay,
+            &chat_h,
+        )
+        .await;
+    }
+    let manual_status = devices.phone.group_recovery_status(&chat).unwrap();
+    assert_eq!(
+        manual_status.sibling_recovery.as_ref().unwrap().trigger,
+        SiblingChatRecoveryTrigger::Manual
+    );
+    assert_eq!(
+        manual_status.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::AlreadyConverged
+    );
+
+    // 2. Later, Bob advances chat while Phone remains partitioned at the EXACT
+    //    same `(E, local_state_token)`, and Phone's epoch gap parks `NeedsDeepRepair`.
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("later-genuine-stall"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let stuck_epoch = devices.phone.runtime.group_record(&chat).unwrap().epoch;
+    park_epoch_gap_needs_deep_repair(
+        &devices.phone_app,
+        chat_h.clone(),
+        &chat,
+        stuck_epoch.0,
+        clock.now().0,
+    );
+
+    // 3. Phase 2 MUST NOT park as AlreadyConverged from the stale manual row:
+    //    it must arm jitter, launch an Automatic probe, and heal Phone!
+    let t0 = clock.now().0;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    let store = devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage();
+    let auto_state = store
+        .sibling_recovery_auto_state(&chat_hex)
+        .unwrap()
+        .expect("fresh auto_state armed despite stale manual AlreadyConverged");
+    assert_eq!(auto_state.parked_reason, None);
+    let due_at = auto_state.next_due_at.expect("jitter scheduled");
+    clock.advance_secs(due_at - t0);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+    for _ in 0..4 {
+        drive_recovery_round_partitioned(
+            &mut devices.phone,
+            &mut phone_cursor,
+            &mut devices.laptop,
+            &mut laptop_cursor,
+            &devices.relay,
+            &chat_h,
+        )
+        .await;
+    }
+    let healed = devices.phone.group_recovery_status(&chat).unwrap();
+    let sr = healed.sibling_recovery.expect("healed status");
+    assert_eq!(sr.trigger, SiblingChatRecoveryTrigger::Automatic);
+    assert_eq!(sr.state, SiblingChatRecoveryState::Healed);
+}
+
+/// Phase 2 regression (Round 2 #3): Declining an `AwaitingConfirmation`
+/// sibling-recovery offer — whether `Automatic` OR `Manual`, and even if a
+/// crash interrupts right after `runtime.decline_group_rejoin` — durably parks
+/// `sibling_recovery_auto_state` so Phase 2 never re-probes or re-offers that
+/// declined `(epoch, local_state_token)`, while explicit manual resync still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase2_declining_automatic_or_manual_offer_parks_auto_state_including_crash_boundary() {
+    // Subcase A: Declining an Automatic AwaitingConfirmation offer parks auto_state.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (mut devices, _dg, _bob, chat, mut phone_cursor, mut laptop_cursor) =
+            setup_linked_chat_with_bob(clock.clone()).await;
+        let chat_hex = hex::encode(chat.as_slice());
+        let chat_h = chat_h_hex(&devices.phone, &chat);
+
+        boxed(|| {
+            devices
+                .laptop
+                .update_group_profile(&chat, Some("decline-auto-v1"), None)
+        })
+        .await
+        .unwrap();
+        let stuck_epoch = devices.phone.runtime.group_record(&chat).unwrap().epoch.0;
+        park_epoch_gap_needs_deep_repair(
+            &devices.phone_app,
+            chat_h.clone(),
+            &chat,
+            stuck_epoch,
+            clock.now().0,
+        );
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        let due_at = devices
+            .phone_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .sibling_recovery_auto_state(&chat_hex)
+            .unwrap()
+            .unwrap()
+            .next_due_at
+            .unwrap();
+        clock.advance_secs(due_at - clock.now().0);
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        for _ in 0..3 {
+            drive_recovery_round_partitioned(
+                &mut devices.phone,
+                &mut phone_cursor,
+                &mut devices.laptop,
+                &mut laptop_cursor,
+                &devices.relay,
+                &chat_h,
+            )
+            .await;
+        }
+        let status = devices.phone.group_recovery_status(&chat).unwrap();
+        assert_eq!(
+            status.sibling_recovery.as_ref().unwrap().state,
+            SiblingChatRecoveryState::AwaitingConfirmation
+        );
+        let offer_id =
+            MessageId::new(hex::decode(&status.rejoin_invitations[0].welcome_id_hex).unwrap());
+        devices.phone.decline_group_rejoin(&offer_id).unwrap();
+
+        let store = devices
+            .phone_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage();
+        let auto_state = store
+            .sibling_recovery_auto_state(&chat_hex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            auto_state.parked_reason,
+            Some(storage_sqlite::SiblingRecoveryAutoParkedReason::Exhausted)
+        );
+        assert_eq!(
+            devices
+                .phone
+                .sibling_recovery_next_due_secs(&store)
+                .unwrap(),
+            None
+        );
+
+        // Survives clock advance + restart with zero automatic re-probes.
+        let mark = published_count(&devices.relay);
+        drop(devices.phone);
+        devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+        clock.advance_secs(AUTOMATIC_RETRY_BACKOFF_MAX_SECS + 600);
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        assert_eq!(published_count(&devices.relay), mark);
+    }
+
+    // Subcase B: Declining a Manual AwaitingConfirmation offer ALSO parks
+    // auto_state so a parked NeedsDeepRepair at the same `(epoch, token)` does
+    // not immediately re-offer it automatically.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (mut devices, _dg, _bob, chat, mut phone_cursor, mut laptop_cursor) =
+            setup_linked_chat_with_bob(clock.clone()).await;
+        let chat_h = chat_h_hex(&devices.phone, &chat);
+
+        boxed(|| {
+            devices
+                .laptop
+                .update_group_profile(&chat, Some("decline-manual-v1"), None)
+        })
+        .await
+        .unwrap();
+        let stuck_epoch = devices.phone.runtime.group_record(&chat).unwrap().epoch.0;
+        boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            drive_recovery_round_partitioned(
+                &mut devices.phone,
+                &mut phone_cursor,
+                &mut devices.laptop,
+                &mut laptop_cursor,
+                &devices.relay,
+                &chat_h,
+            )
+            .await;
+        }
+        let status = devices.phone.group_recovery_status(&chat).unwrap();
+        assert_eq!(
+            status.sibling_recovery.as_ref().unwrap().trigger,
+            SiblingChatRecoveryTrigger::Manual
+        );
+        assert_eq!(
+            status.sibling_recovery.as_ref().unwrap().state,
+            SiblingChatRecoveryState::AwaitingConfirmation
+        );
+        let offer_id =
+            MessageId::new(hex::decode(&status.rejoin_invitations[0].welcome_id_hex).unwrap());
+        devices.phone.decline_group_rejoin(&offer_id).unwrap();
+
+        // Even after NeedsDeepRepair parks for the exact same `(epoch, token)`,
+        // Phase 2 must stay parked and emit zero automatic probes!
+        park_epoch_gap_needs_deep_repair(
+            &devices.phone_app,
+            chat_h,
+            &chat,
+            stuck_epoch,
+            clock.now().0,
+        );
+        let mark = published_count(&devices.relay);
+        clock.advance_secs(AUTOMATIC_NEEDS_DEEP_REPAIR_JITTER_MAX_SECS + 60);
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        assert_eq!(
+            published_count(&devices.relay),
+            mark,
+            "declining a manual offer must prevent Phase 2 from auto-re-offering the same state"
+        );
+    }
+
+    // Subcase C: Crash boundary — crash right after `record_sibling_recovery_decline_intent`
+    // + `runtime.decline_group_rejoin`, BEFORE `decline_sibling_recovery_episode` runs.
+    // On restart, episode reconciles to Failed and auto_state remains durably parked.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (mut devices, _dg, _bob, chat, mut phone_cursor, mut laptop_cursor) =
+            setup_linked_chat_with_bob(clock.clone()).await;
+        let chat_hex = hex::encode(chat.as_slice());
+        let chat_h = chat_h_hex(&devices.phone, &chat);
+
+        boxed(|| {
+            devices
+                .laptop
+                .update_group_profile(&chat, Some("decline-crash-v1"), None)
+        })
+        .await
+        .unwrap();
+        let stuck_epoch = devices.phone.runtime.group_record(&chat).unwrap().epoch.0;
+        park_epoch_gap_needs_deep_repair(
+            &devices.phone_app,
+            chat_h.clone(),
+            &chat,
+            stuck_epoch,
+            clock.now().0,
+        );
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        let due_at = devices
+            .phone_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .sibling_recovery_auto_state(&chat_hex)
+            .unwrap()
+            .unwrap()
+            .next_due_at
+            .unwrap();
+        clock.advance_secs(due_at - clock.now().0);
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        for _ in 0..3 {
+            drive_recovery_round_partitioned(
+                &mut devices.phone,
+                &mut phone_cursor,
+                &mut devices.laptop,
+                &mut laptop_cursor,
+                &devices.relay,
+                &chat_h,
+            )
+            .await;
+        }
+        let status = devices.phone.group_recovery_status(&chat).unwrap();
+        let offer_id =
+            MessageId::new(hex::decode(&status.rejoin_invitations[0].welcome_id_hex).unwrap());
+
+        // Simulate crash between `runtime.decline_group_rejoin` and
+        // `decline_sibling_recovery_episode`.
+        let intent = devices
+            .phone
+            .record_sibling_recovery_decline_intent(&chat, &offer_id)
+            .unwrap();
+        assert!(intent.is_some());
+        devices
+            .phone
+            .runtime
+            .decline_group_rejoin(&offer_id)
+            .unwrap();
+        drop(devices.phone);
+
+        // Reopen client after simulated crash.
+        devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+        let mark = published_count(&devices.relay);
+        clock.advance_secs(AUTOMATIC_RETRY_BACKOFF_MAX_SECS + 600);
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+        let post_crash = devices.phone.group_recovery_status(&chat).unwrap();
+        assert_eq!(
+            post_crash.sibling_recovery.as_ref().unwrap().state,
+            SiblingChatRecoveryState::Failed,
+            "episode must reconcile out of AwaitingConfirmation after crash"
+        );
+        let auto_state = devices
+            .phone_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .sibling_recovery_auto_state(&chat_hex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            auto_state.parked_reason,
+            Some(storage_sqlite::SiblingRecoveryAutoParkedReason::Exhausted)
+        );
+        assert_eq!(
+            published_count(&devices.relay),
+            mark,
+            "crash during decline must never allow Phase 2 to re-probe"
+        );
+    }
+}
+
+/// Phase 2 regression (Round 2 #4): When `rearm_all_recovery_units`
+/// (`rearm_all_epoch_gaps_tx`) unparks a gap and it later re-parks at the same
+/// `(stalled_epoch, local_state_token)` with a higher `gap.ticket.revision`,
+/// Phase 2 MUST preserve `attempts_used` (never rearming the A21 budget) while
+/// enforcing a fresh 30–180 s jitter delay from the new park time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase2_reparked_epoch_gap_preserves_a21_budget_and_enforces_fresh_jitter() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, _phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_hex = hex::encode(chat.as_slice());
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("repark-v1"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    let stuck_epoch = devices.phone.runtime.group_record(&chat).unwrap().epoch.0;
+    park_epoch_gap_needs_deep_repair(
+        &devices.phone_app,
+        chat_h.clone(),
+        &chat,
+        stuck_epoch,
+        clock.now().0,
+    );
+    let store = devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage();
+    let rev1 = store
+        .recovery_epoch_gap(chat.as_slice())
+        .unwrap()
+        .unwrap()
+        .ticket
+        .revision;
+
+    // Arm jitter and exhaust automatic attempt #1 (laptop stays offline).
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    let due_1 = store
+        .sibling_recovery_auto_state(&chat_hex)
+        .unwrap()
+        .unwrap()
+        .next_due_at
+        .unwrap();
+    clock.advance_secs(due_1 - clock.now().0);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    clock.advance_secs(PROBE_MAX_WAIT_SECS + 1);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    let after_attempt_1 = store
+        .sibling_recovery_auto_state(&chat_hex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_attempt_1.attempts_used, 1);
+    assert_eq!(after_attempt_1.gap_revision, rev1);
+    let old_due = after_attempt_1.next_due_at.expect("retry backoff set");
+
+    // Explicit repair rearms the epoch gap; time advances PAST `old_due` while
+    // the gap is open, and then the gap re-parks with a higher revision!
+    store.rearm_all_recovery_units().unwrap();
+    clock.advance_secs(old_due.saturating_sub(clock.now().0) + 60);
+    let t_repark = clock.now().0;
+    park_epoch_gap_needs_deep_repair(
+        &devices.phone_app,
+        chat_h.clone(),
+        &chat,
+        stuck_epoch,
+        t_repark,
+    );
+    let rev2 = store
+        .recovery_epoch_gap(chat.as_slice())
+        .unwrap()
+        .unwrap()
+        .ticket
+        .revision;
+    assert!(rev2 > rev1, "re-parked gap must advance revision");
+
+    // Worker wakes once (`Some(0)`) to observe the new revision, preserves
+    // `attempts_used == 1`, and enforces a FRESH 30–180 s jitter instead of
+    // firing immediately on the stale `old_due`!
+    assert_eq!(
+        devices
+            .phone
+            .sibling_recovery_next_due_secs(&store)
+            .unwrap(),
+        Some(0)
+    );
+    let repark_mark = published_count(&devices.relay);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        published_count(&devices.relay),
+        repark_mark,
+        "re-parked gap must NOT fire immediately without fresh 30-180s jitter"
+    );
+    let after_repark = store
+        .sibling_recovery_auto_state(&chat_hex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_repark.attempts_used, 1,
+        "re-parked gap must preserve attempts_used and never rearm the A21 budget"
+    );
+    assert_eq!(after_repark.gap_revision, rev2);
+    let fresh_due = after_repark
+        .next_due_at
+        .expect("fresh 30-180s jitter sampled");
+    assert!(
+        fresh_due >= t_repark + AUTOMATIC_NEEDS_DEEP_REPAIR_JITTER_MIN_SECS
+            && fresh_due <= t_repark + AUTOMATIC_NEEDS_DEEP_REPAIR_JITTER_MAX_SECS,
+        "fresh jitter {fresh_due} must lie in [{}, {}]",
+        t_repark + AUTOMATIC_NEEDS_DEEP_REPAIR_JITTER_MIN_SECS,
+        t_repark + AUTOMATIC_NEEDS_DEEP_REPAIR_JITTER_MAX_SECS
+    );
+
+    // Exhaust attempt #2 -> Exhausted; another re-park (rev3) must stay
+    // permanently Exhausted with zero wakes and zero probes!
+    clock.advance_secs(fresh_due - clock.now().0);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    clock.advance_secs(PROBE_MAX_WAIT_SECS + 1);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        store
+            .sibling_recovery_auto_state(&chat_hex)
+            .unwrap()
+            .unwrap()
+            .parked_reason,
+        Some(storage_sqlite::SiblingRecoveryAutoParkedReason::Exhausted)
+    );
+
+    store.rearm_all_recovery_units().unwrap();
+    park_epoch_gap_needs_deep_repair(
+        &devices.phone_app,
+        chat_h,
+        &chat,
+        stuck_epoch,
+        clock.now().0,
+    );
+    assert_eq!(
+        devices
+            .phone
+            .sibling_recovery_next_due_secs(&store)
+            .unwrap(),
+        None,
+        "exhausted auto_state must never wake or rearm on another gap re-park"
     );
 }

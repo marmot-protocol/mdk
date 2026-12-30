@@ -98,8 +98,10 @@ pub struct SiblingRecoveryAutoStateRecord {
     pub group_id_hex: String,
     pub stalled_epoch: u64,
     pub local_state_token: [u8; 32],
+    pub gap_revision: u64,
     pub attempts_used: u32,
     pub next_due_at: Option<u64>,
+    pub active_request_id: Option<[u8; 32]>,
     pub parked_reason: Option<SiblingRecoveryAutoParkedReason>,
     pub updated_at: u64,
 }
@@ -203,6 +205,7 @@ pub struct SiblingRecoveryCoordinatorRecord {
     pub last_probe_min_own_timestamp: Option<u64>,
     pub commit_started_at: Option<u64>,
     pub commit_id: Option<Vec<u8>>,
+    pub commit_rate_cap_reservation_id: Option<[u8; 32]>,
     pub delta_history_queued: bool,
     pub pending_grant_json: Option<String>,
     pub pending_grant_expires_at: Option<u64>,
@@ -241,12 +244,12 @@ const EPISODE_COLUMNS: &str = "group_id_hex, request_id, trigger_kind, phase, st
     candidates_json, seen_already_converged, seen_requires_admin, updated_at";
 
 const AUTO_STATE_COLUMNS: &str = "group_id_hex, stalled_epoch, local_state_token, \
-    attempts_used, next_due_at, parked_reason, updated_at";
+    gap_revision, attempts_used, next_due_at, active_request_id, parked_reason, updated_at";
 
 const COORDINATOR_COLUMNS: &str = "group_id_hex, requester_slot_hex, last_request_id, \
     last_probe_epoch, last_probe_authenticator_hash, last_probe_min_own_timestamp, \
-    commit_started_at, commit_id, delta_history_queued, pending_grant_json, \
-    pending_grant_expires_at, updated_at";
+    commit_started_at, commit_id, commit_rate_cap_reservation_id, delta_history_queued, \
+    pending_grant_json, pending_grant_expires_at, updated_at";
 
 const STASHED_COLUMNS: &str = "message_id_hex, group_id_hex, request_id, sender_slot_hex, \
     content_json, created_at, received_at";
@@ -309,9 +312,14 @@ fn decode_episode_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecoveryE
 
 fn decode_auto_state_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecoveryAutoStateRecord> {
     let local_state_token = blob_32(row.get::<_, Vec<u8>>(2).storage()?, "local_state_token")?;
-    let attempts_u64 = i64_to_u64(row.get::<_, i64>(3).storage()?)?;
+    let attempts_u64 = i64_to_u64(row.get::<_, i64>(4).storage()?)?;
+    let active_request_id = row
+        .get::<_, Option<Vec<u8>>>(6)
+        .storage()?
+        .map(|b| blob_32(b, "active_request_id"))
+        .transpose()?;
     let parked_reason = row
-        .get::<_, Option<String>>(5)
+        .get::<_, Option<String>>(7)
         .storage()?
         .as_deref()
         .map(SiblingRecoveryAutoParkedReason::parse)
@@ -320,14 +328,16 @@ fn decode_auto_state_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecove
         group_id_hex: row.get(0).storage()?,
         stalled_epoch: i64_to_u64(row.get::<_, i64>(1).storage()?)?,
         local_state_token,
+        gap_revision: i64_to_u64(row.get::<_, i64>(3).storage()?)?,
         attempts_used: u32::try_from(attempts_u64).unwrap_or(u32::MAX),
         next_due_at: row
-            .get::<_, Option<i64>>(4)
+            .get::<_, Option<i64>>(5)
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
+        active_request_id,
         parked_reason,
-        updated_at: i64_to_u64(row.get::<_, i64>(6).storage()?)?,
+        updated_at: i64_to_u64(row.get::<_, i64>(8).storage()?)?,
     })
 }
 
@@ -343,6 +353,11 @@ fn decode_coordinator_row(
         .get::<_, Option<Vec<u8>>>(4)
         .storage()?
         .map(|b| blob_32(b, "last_probe_authenticator_hash"))
+        .transpose()?;
+    let commit_rate_cap_reservation_id = row
+        .get::<_, Option<Vec<u8>>>(8)
+        .storage()?
+        .map(|b| blob_32(b, "commit_rate_cap_reservation_id"))
         .transpose()?;
     Ok(SiblingRecoveryCoordinatorRecord {
         group_id_hex: row.get(0).storage()?,
@@ -361,14 +376,15 @@ fn decode_coordinator_row(
             .map(i64_to_u64)
             .transpose()?,
         commit_id: row.get(7).storage()?,
-        delta_history_queued: row.get::<_, i64>(8).storage()? != 0,
-        pending_grant_json: row.get(9).storage()?,
+        commit_rate_cap_reservation_id,
+        delta_history_queued: row.get::<_, i64>(9).storage()? != 0,
+        pending_grant_json: row.get(10).storage()?,
         pending_grant_expires_at: row
-            .get::<_, Option<i64>>(10)
+            .get::<_, Option<i64>>(11)
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
-        updated_at: i64_to_u64(row.get::<_, i64>(11).storage()?)?,
+        updated_at: i64_to_u64(row.get::<_, i64>(12).storage()?)?,
     })
 }
 
@@ -383,6 +399,224 @@ fn decode_stashed_row(row: &rusqlite::Row<'_>) -> StorageResult<StashedSiblingRe
         created_at: i64_to_u64(row.get::<_, i64>(5).storage()?)?,
         received_at: i64_to_u64(row.get::<_, i64>(6).storage()?)?,
     })
+}
+
+fn put_sibling_recovery_episode_conn(
+    conn: &rusqlite::Connection,
+    record: &SiblingRecoveryEpisodeRecord,
+) -> StorageResult<()> {
+    let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
+    conn.execute_cached(
+        &format!(
+            "INSERT INTO sibling_recovery_episodes ({EPISODE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                 request_id = excluded.request_id,
+                 trigger_kind = excluded.trigger_kind,
+                 phase = excluded.phase,
+                 started_at = excluded.started_at,
+                 expires_at = excluded.expires_at,
+                 settle_deadline_ms = excluded.settle_deadline_ms,
+                 local_epoch = excluded.local_epoch,
+                 local_state_token = excluded.local_state_token,
+                 recent_own_messages_json = excluded.recent_own_messages_json,
+                 recent_own_truncated = excluded.recent_own_truncated,
+                 unrecoverable = excluded.unrecoverable,
+                 attempts_used = excluded.attempts_used,
+                 grant_coordinator_slot = excluded.grant_coordinator_slot,
+                 grant_kp_ref = excluded.grant_kp_ref,
+                 grant_expires_at = excluded.grant_expires_at,
+                 grant_corroborated = excluded.grant_corroborated,
+                 grant_allow_auto_install = excluded.grant_allow_auto_install,
+                 grant_confirmed_missing_json = excluded.grant_confirmed_missing_json,
+                 grant_delivery_unverified = excluded.grant_delivery_unverified,
+                 grant_sent = excluded.grant_sent,
+                 grant_payload_json = excluded.grant_payload_json,
+                 pending_offer_welcome_id_hex = excluded.pending_offer_welcome_id_hex,
+                 candidates_json = excluded.candidates_json,
+                 seen_already_converged = excluded.seen_already_converged,
+                 seen_requires_admin = excluded.seen_requires_admin,
+                 updated_at = excluded.updated_at"
+        ),
+        params![
+            group_id_hex.as_ref(),
+            record.request_id.as_slice(),
+            record.trigger_kind.as_str(),
+            record.phase.as_str(),
+            u64_to_i64(record.started_at)?,
+            u64_to_i64(record.expires_at)?,
+            record.settle_deadline_ms.map(u64_to_i64).transpose()?,
+            u64_to_i64(record.local_epoch)?,
+            record.local_state_token.as_slice(),
+            record.recent_own_messages_json,
+            i64::from(record.recent_own_truncated),
+            i64::from(record.unrecoverable),
+            i64::from(record.attempts_used),
+            record
+                .grant_coordinator_slot
+                .as_ref()
+                .map(|slot| slot.as_slice()),
+            record.grant_kp_ref.as_deref(),
+            record.grant_expires_at.map(u64_to_i64).transpose()?,
+            i64::from(record.grant_corroborated),
+            i64::from(record.grant_allow_auto_install),
+            record.grant_confirmed_missing_json,
+            i64::from(record.grant_delivery_unverified),
+            i64::from(record.grant_sent),
+            record.grant_payload_json.as_deref(),
+            record.pending_offer_welcome_id_hex.as_deref(),
+            record.candidates_json,
+            i64::from(record.seen_already_converged),
+            i64::from(record.seen_requires_admin),
+            u64_to_i64(record.updated_at)?,
+        ],
+    )
+    .storage()?;
+    Ok(())
+}
+
+fn read_sibling_recovery_auto_state_conn(
+    conn: &rusqlite::Connection,
+    group_id_hex: &str,
+) -> StorageResult<Option<SiblingRecoveryAutoStateRecord>> {
+    let group_id_hex = canonical_group_id_hex(group_id_hex);
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT {AUTO_STATE_COLUMNS} FROM sibling_recovery_auto_state
+             WHERE group_id_hex = ?1"
+        ))
+        .storage()?;
+    let mut rows = stmt.query(params![group_id_hex.as_ref()]).storage()?;
+    match rows.next().storage()? {
+        Some(row) => Ok(Some(decode_auto_state_row(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn put_sibling_recovery_auto_state_conn(
+    conn: &rusqlite::Connection,
+    record: &SiblingRecoveryAutoStateRecord,
+) -> StorageResult<()> {
+    let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
+    conn.execute_cached(
+        &format!(
+            "INSERT INTO sibling_recovery_auto_state ({AUTO_STATE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                 stalled_epoch = excluded.stalled_epoch,
+                 local_state_token = excluded.local_state_token,
+                 gap_revision = excluded.gap_revision,
+                 attempts_used = excluded.attempts_used,
+                 next_due_at = excluded.next_due_at,
+                 active_request_id = excluded.active_request_id,
+                 parked_reason = excluded.parked_reason,
+                 updated_at = excluded.updated_at"
+        ),
+        params![
+            group_id_hex.as_ref(),
+            u64_to_i64(record.stalled_epoch)?,
+            record.local_state_token.as_slice(),
+            u64_to_i64(record.gap_revision)?,
+            i64::from(record.attempts_used),
+            record.next_due_at.map(u64_to_i64).transpose()?,
+            record.active_request_id.as_ref().map(|id| id.as_slice()),
+            record.parked_reason.map(|r| r.as_str()),
+            u64_to_i64(record.updated_at)?,
+        ],
+    )
+    .storage()?;
+    Ok(())
+}
+
+fn put_sibling_recovery_coordinator_state_conn(
+    conn: &rusqlite::Connection,
+    record: &SiblingRecoveryCoordinatorRecord,
+) -> StorageResult<()> {
+    let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
+    conn.execute_cached(
+        &format!(
+            "INSERT INTO sibling_recovery_coordinator_state ({COORDINATOR_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(group_id_hex, requester_slot_hex) DO UPDATE SET
+                 last_request_id = excluded.last_request_id,
+                 last_probe_epoch = excluded.last_probe_epoch,
+                 last_probe_authenticator_hash = excluded.last_probe_authenticator_hash,
+                 last_probe_min_own_timestamp = excluded.last_probe_min_own_timestamp,
+                 commit_started_at = excluded.commit_started_at,
+                 commit_id = excluded.commit_id,
+                 commit_rate_cap_reservation_id = excluded.commit_rate_cap_reservation_id,
+                 delta_history_queued = excluded.delta_history_queued,
+                 pending_grant_json = excluded.pending_grant_json,
+                 pending_grant_expires_at = excluded.pending_grant_expires_at,
+                 updated_at = excluded.updated_at"
+        ),
+        params![
+            group_id_hex.as_ref(),
+            record.requester_slot_hex,
+            record.last_request_id.as_ref().map(|id| id.as_slice()),
+            u64_to_i64(record.last_probe_epoch)?,
+            record
+                .last_probe_authenticator_hash
+                .as_ref()
+                .map(|h| h.as_slice()),
+            record
+                .last_probe_min_own_timestamp
+                .map(u64_to_i64)
+                .transpose()?,
+            record.commit_started_at.map(u64_to_i64).transpose()?,
+            record.commit_id.as_deref(),
+            record
+                .commit_rate_cap_reservation_id
+                .as_ref()
+                .map(|id| id.as_slice()),
+            i64::from(record.delta_history_queued),
+            record.pending_grant_json.as_deref(),
+            record
+                .pending_grant_expires_at
+                .map(u64_to_i64)
+                .transpose()?,
+            u64_to_i64(record.updated_at)?,
+        ],
+    )
+    .storage()?;
+    Ok(())
+}
+
+fn park_sibling_recovery_auto_conn(
+    conn: &rusqlite::Connection,
+    group_id_hex: &str,
+    stalled_epoch: u64,
+    local_state_token: [u8; 32],
+    max_automatic_episodes: u32,
+    now_secs: u64,
+) -> StorageResult<Option<SiblingRecoveryAutoStateRecord>> {
+    let prior = read_sibling_recovery_auto_state_conn(conn, group_id_hex)?;
+    let (gap_revision, attempts_used) = match prior.as_ref() {
+        Some(existing)
+            if existing.stalled_epoch == stalled_epoch
+                && existing.local_state_token == local_state_token =>
+        {
+            (
+                existing.gap_revision,
+                existing.attempts_used.max(max_automatic_episodes),
+            )
+        }
+        _ => (0, max_automatic_episodes),
+    };
+    let parked = SiblingRecoveryAutoStateRecord {
+        group_id_hex: canonical_group_id_hex(group_id_hex).into_owned(),
+        stalled_epoch,
+        local_state_token,
+        gap_revision,
+        attempts_used,
+        next_due_at: None,
+        active_request_id: None,
+        parked_reason: Some(SiblingRecoveryAutoParkedReason::Exhausted),
+        updated_at: now_secs,
+    };
+    put_sibling_recovery_auto_state_conn(conn, &parked)?;
+    Ok(prior)
 }
 
 impl SqliteAppStorage {
@@ -426,76 +660,8 @@ impl SqliteAppStorage {
         &self,
         record: &SiblingRecoveryEpisodeRecord,
     ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
-        self.lock()?
-            .execute_cached(
-                &format!(
-                    "INSERT INTO sibling_recovery_episodes ({EPISODE_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                             ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
-                     ON CONFLICT(group_id_hex) DO UPDATE SET
-                         request_id = excluded.request_id,
-                         trigger_kind = excluded.trigger_kind,
-                         phase = excluded.phase,
-                         started_at = excluded.started_at,
-                         expires_at = excluded.expires_at,
-                         settle_deadline_ms = excluded.settle_deadline_ms,
-                         local_epoch = excluded.local_epoch,
-                         local_state_token = excluded.local_state_token,
-                         recent_own_messages_json = excluded.recent_own_messages_json,
-                         recent_own_truncated = excluded.recent_own_truncated,
-                         unrecoverable = excluded.unrecoverable,
-                         attempts_used = excluded.attempts_used,
-                         grant_coordinator_slot = excluded.grant_coordinator_slot,
-                         grant_kp_ref = excluded.grant_kp_ref,
-                         grant_expires_at = excluded.grant_expires_at,
-                         grant_corroborated = excluded.grant_corroborated,
-                         grant_allow_auto_install = excluded.grant_allow_auto_install,
-                         grant_confirmed_missing_json = excluded.grant_confirmed_missing_json,
-                         grant_delivery_unverified = excluded.grant_delivery_unverified,
-                         grant_sent = excluded.grant_sent,
-                         grant_payload_json = excluded.grant_payload_json,
-                         pending_offer_welcome_id_hex = excluded.pending_offer_welcome_id_hex,
-                         candidates_json = excluded.candidates_json,
-                         seen_already_converged = excluded.seen_already_converged,
-                         seen_requires_admin = excluded.seen_requires_admin,
-                         updated_at = excluded.updated_at"
-                ),
-                params![
-                    group_id_hex.as_ref(),
-                    record.request_id.as_slice(),
-                    record.trigger_kind.as_str(),
-                    record.phase.as_str(),
-                    u64_to_i64(record.started_at)?,
-                    u64_to_i64(record.expires_at)?,
-                    record.settle_deadline_ms.map(u64_to_i64).transpose()?,
-                    u64_to_i64(record.local_epoch)?,
-                    record.local_state_token.as_slice(),
-                    record.recent_own_messages_json,
-                    i64::from(record.recent_own_truncated),
-                    i64::from(record.unrecoverable),
-                    i64::from(record.attempts_used),
-                    record
-                        .grant_coordinator_slot
-                        .as_ref()
-                        .map(|slot| slot.as_slice()),
-                    record.grant_kp_ref.as_deref(),
-                    record.grant_expires_at.map(u64_to_i64).transpose()?,
-                    i64::from(record.grant_corroborated),
-                    i64::from(record.grant_allow_auto_install),
-                    record.grant_confirmed_missing_json,
-                    i64::from(record.grant_delivery_unverified),
-                    i64::from(record.grant_sent),
-                    record.grant_payload_json.as_deref(),
-                    record.pending_offer_welcome_id_hex.as_deref(),
-                    record.candidates_json,
-                    i64::from(record.seen_already_converged),
-                    i64::from(record.seen_requires_admin),
-                    u64_to_i64(record.updated_at)?,
-                ],
-            )
-            .storage()?;
-        Ok(())
+        let conn = self.lock()?;
+        put_sibling_recovery_episode_conn(&conn, record)
     }
 
     pub fn delete_sibling_recovery_episode(&self, group_id_hex: &str) -> StorageResult<()> {
@@ -541,51 +707,16 @@ impl SqliteAppStorage {
         &self,
         group_id_hex: &str,
     ) -> StorageResult<Option<SiblingRecoveryAutoStateRecord>> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(&format!(
-                "SELECT {AUTO_STATE_COLUMNS} FROM sibling_recovery_auto_state
-                 WHERE group_id_hex = ?1"
-            ))
-            .storage()?;
-        let mut rows = stmt.query(params![group_id_hex.as_ref()]).storage()?;
-        match rows.next().storage()? {
-            Some(row) => Ok(Some(decode_auto_state_row(row)?)),
-            None => Ok(None),
-        }
+        read_sibling_recovery_auto_state_conn(&conn, group_id_hex)
     }
 
     pub fn put_sibling_recovery_auto_state(
         &self,
         record: &SiblingRecoveryAutoStateRecord,
     ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
-        self.lock()?
-            .execute_cached(
-                &format!(
-                    "INSERT INTO sibling_recovery_auto_state ({AUTO_STATE_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(group_id_hex) DO UPDATE SET
-                         stalled_epoch = excluded.stalled_epoch,
-                         local_state_token = excluded.local_state_token,
-                         attempts_used = excluded.attempts_used,
-                         next_due_at = excluded.next_due_at,
-                         parked_reason = excluded.parked_reason,
-                         updated_at = excluded.updated_at"
-                ),
-                params![
-                    group_id_hex.as_ref(),
-                    u64_to_i64(record.stalled_epoch)?,
-                    record.local_state_token.as_slice(),
-                    i64::from(record.attempts_used),
-                    record.next_due_at.map(u64_to_i64).transpose()?,
-                    record.parked_reason.map(|r| r.as_str()),
-                    u64_to_i64(record.updated_at)?,
-                ],
-            )
-            .storage()?;
-        Ok(())
+        let conn = self.lock()?;
+        put_sibling_recovery_auto_state_conn(&conn, record)
     }
 
     pub fn delete_sibling_recovery_auto_state(&self, group_id_hex: &str) -> StorageResult<()> {
@@ -597,6 +728,56 @@ impl SqliteAppStorage {
             )
             .storage()?;
         Ok(())
+    }
+
+    /// Durably park Phase 2 automatic probing for `(group_id_hex, stalled_epoch,
+    /// local_state_token)` BEFORE removing a declined rejoin offer, returning
+    /// any prior `sibling_recovery_auto_state` row so callers can compensate
+    /// if the engine decline fails.
+    pub fn park_sibling_recovery_auto_for_decline(
+        &self,
+        group_id_hex: &str,
+        stalled_epoch: u64,
+        local_state_token: [u8; 32],
+        max_automatic_episodes: u32,
+        now_secs: u64,
+    ) -> StorageResult<Option<SiblingRecoveryAutoStateRecord>> {
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            park_sibling_recovery_auto_conn(
+                &conn,
+                group_id_hex,
+                stalled_epoch,
+                local_state_token,
+                max_automatic_episodes,
+                now_secs,
+            )
+        })
+    }
+
+    /// Atomically update a declined `sibling_recovery_episodes` row and
+    /// optionally park `sibling_recovery_auto_state` for the episode's
+    /// `(local_epoch, local_state_token)`.
+    pub fn decline_sibling_recovery_episode_tx(
+        &self,
+        episode: &SiblingRecoveryEpisodeRecord,
+        park_auto_max_episodes: Option<u32>,
+    ) -> StorageResult<()> {
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            put_sibling_recovery_episode_conn(&conn, episode)?;
+            if let Some(max_episodes) = park_auto_max_episodes {
+                park_sibling_recovery_auto_conn(
+                    &conn,
+                    &episode.group_id_hex,
+                    episode.local_epoch,
+                    episode.local_state_token,
+                    max_episodes,
+                    episode.updated_at,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Number of coordinator sibling-recovery `RecoverMembers` commits started
@@ -626,17 +807,20 @@ impl SqliteAppStorage {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// Durably record one coordinator sibling-recovery `RecoverMembers` commit
-    /// attempt for `group_id_hex` BEFORE publishing, pruning entries outside
-    /// the rolling `window_secs` in the same transaction.
-    pub fn record_sibling_recovery_group_commit(
+    /// Atomically enforce the rolling-window per-group Commit rate cap, prune
+    /// expired entries, record a coordinator-minted `reservation_id` in
+    /// `sibling_recovery_group_commits`, and persist `coord` (cooldown +
+    /// reservation handle) BEFORE publishing. Returns `Ok(false)` without
+    /// mutating either table if `max_commits` has already been reached.
+    pub fn reserve_sibling_recovery_commit_tx(
         &self,
-        group_id_hex: &str,
-        request_id: &[u8; 32],
+        coord: &SiblingRecoveryCoordinatorRecord,
+        reservation_id: &[u8; 32],
         now_secs: u64,
         window_secs: u64,
-    ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        max_commits: usize,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(&coord.group_id_hex);
         let now_i64 = u64_to_i64(now_secs)?;
         let cutoff_exclusive: i64 = if now_secs < window_secs {
             -1
@@ -651,34 +835,50 @@ impl SqliteAppStorage {
                 params![group_id_hex.as_ref(), cutoff_exclusive],
             )
             .storage()?;
+            let count: i64 = conn
+                .query_row_cached(
+                    "SELECT COUNT(*) FROM sibling_recovery_group_commits
+                     WHERE group_id_hex = ?1 AND commit_started_at > ?2",
+                    params![group_id_hex.as_ref(), cutoff_exclusive],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if usize::try_from(count).unwrap_or(0) >= max_commits {
+                return Ok(false);
+            }
             conn.execute_cached(
-                "INSERT INTO sibling_recovery_group_commits (group_id_hex, request_id, commit_started_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(group_id_hex, request_id) DO UPDATE SET
-                     commit_started_at = excluded.commit_started_at",
-                params![group_id_hex.as_ref(), request_id.as_slice(), now_i64],
+                "INSERT INTO sibling_recovery_group_commits (group_id_hex, reservation_id, commit_started_at)
+                 VALUES (?1, ?2, ?3)",
+                params![group_id_hex.as_ref(), reservation_id.as_slice(), now_i64],
             )
             .storage()?;
-            Ok(())
+            put_sibling_recovery_coordinator_state_conn(&conn, coord)?;
+            Ok(true)
         })
     }
 
-    /// Compensate a recorded per-group commit entry when staging rolled back
-    /// before relay exposure or was refused prior to publication.
-    pub fn delete_sibling_recovery_group_commit(
+    /// Atomically restore `coord` and remove a specific coordinator-minted
+    /// `reservation_id` when staging rolled back unexposed or was refused prior
+    /// to publication.
+    pub fn compensate_sibling_recovery_commit_tx(
         &self,
-        group_id_hex: &str,
-        request_id: &[u8; 32],
+        coord: &SiblingRecoveryCoordinatorRecord,
+        reservation_id: Option<&[u8; 32]>,
     ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
-        self.lock()?
-            .execute_cached(
-                "DELETE FROM sibling_recovery_group_commits
-                 WHERE group_id_hex = ?1 AND request_id = ?2",
-                params![group_id_hex.as_ref(), request_id.as_slice()],
-            )
-            .storage()?;
-        Ok(())
+        let group_id_hex = canonical_group_id_hex(&coord.group_id_hex);
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            put_sibling_recovery_coordinator_state_conn(&conn, coord)?;
+            if let Some(reservation_id) = reservation_id {
+                conn.execute_cached(
+                    "DELETE FROM sibling_recovery_group_commits
+                     WHERE group_id_hex = ?1 AND reservation_id = ?2",
+                    params![group_id_hex.as_ref(), reservation_id.as_slice()],
+                )
+                .storage()?;
+            }
+            Ok(())
+        })
     }
 
     pub fn sibling_recovery_coordinator_state(
@@ -725,50 +925,8 @@ impl SqliteAppStorage {
         &self,
         record: &SiblingRecoveryCoordinatorRecord,
     ) -> StorageResult<()> {
-        let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
-        self.lock()?
-            .execute_cached(
-                &format!(
-                    "INSERT INTO sibling_recovery_coordinator_state ({COORDINATOR_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                     ON CONFLICT(group_id_hex, requester_slot_hex) DO UPDATE SET
-                         last_request_id = excluded.last_request_id,
-                         last_probe_epoch = excluded.last_probe_epoch,
-                         last_probe_authenticator_hash = excluded.last_probe_authenticator_hash,
-                         last_probe_min_own_timestamp = excluded.last_probe_min_own_timestamp,
-                         commit_started_at = excluded.commit_started_at,
-                         commit_id = excluded.commit_id,
-                         delta_history_queued = excluded.delta_history_queued,
-                         pending_grant_json = excluded.pending_grant_json,
-                         pending_grant_expires_at = excluded.pending_grant_expires_at,
-                         updated_at = excluded.updated_at"
-                ),
-                params![
-                    group_id_hex.as_ref(),
-                    record.requester_slot_hex,
-                    record.last_request_id.as_ref().map(|id| id.as_slice()),
-                    u64_to_i64(record.last_probe_epoch)?,
-                    record
-                        .last_probe_authenticator_hash
-                        .as_ref()
-                        .map(|h| h.as_slice()),
-                    record
-                        .last_probe_min_own_timestamp
-                        .map(u64_to_i64)
-                        .transpose()?,
-                    record.commit_started_at.map(u64_to_i64).transpose()?,
-                    record.commit_id.as_deref(),
-                    i64::from(record.delta_history_queued),
-                    record.pending_grant_json.as_deref(),
-                    record
-                        .pending_grant_expires_at
-                        .map(u64_to_i64)
-                        .transpose()?,
-                    u64_to_i64(record.updated_at)?,
-                ],
-            )
-            .storage()?;
-        Ok(())
+        let conn = self.lock()?;
+        put_sibling_recovery_coordinator_state_conn(&conn, record)
     }
 
     pub fn delete_sibling_recovery_coordinator_state(
@@ -1064,6 +1222,18 @@ mod tests {
             app.sibling_recovery_next_deadline_secs().unwrap(),
             Some(1_700_000_004)
         );
+        let awaiting = SiblingRecoveryEpisodeRecord {
+            phase: SiblingRecoveryEpisodePhase::AwaitingConfirmation,
+            settle_deadline_ms: None,
+            grant_expires_at: Some(1_700_000_600),
+            ..episode.clone()
+        };
+        app.put_sibling_recovery_episode(&awaiting).unwrap();
+        assert_eq!(
+            app.sibling_recovery_next_deadline_secs().unwrap(),
+            Some(1_700_000_600)
+        );
+        app.put_sibling_recovery_episode(&episode).unwrap();
 
         let coord = SiblingRecoveryCoordinatorRecord {
             group_id_hex: "aa".repeat(16),
@@ -1074,6 +1244,7 @@ mod tests {
             last_probe_min_own_timestamp: Some(1_699_999_900),
             commit_started_at: Some(1_700_000_010),
             commit_id: Some(vec![0x55; 32]),
+            commit_rate_cap_reservation_id: Some([0x66; 32]),
             delta_history_queued: false,
             pending_grant_json: None,
             pending_grant_expires_at: None,
@@ -1115,8 +1286,10 @@ mod tests {
             group_id_hex: group.clone(),
             stalled_epoch: 7,
             local_state_token: [0x42; 32],
+            gap_revision: 3,
             attempts_used: 1,
             next_due_at: Some(1_700_000_120),
+            active_request_id: Some([0x99; 32]),
             parked_reason: None,
             updated_at: 1_700_000_000,
         };
@@ -1129,6 +1302,7 @@ mod tests {
         let parked = SiblingRecoveryAutoStateRecord {
             attempts_used: 2,
             next_due_at: None,
+            active_request_id: None,
             parked_reason: Some(SiblingRecoveryAutoParkedReason::Exhausted),
             updated_at: 1_700_000_300,
             ..auto_state
@@ -1141,20 +1315,57 @@ mod tests {
         app.delete_sibling_recovery_auto_state(&group).unwrap();
         assert_eq!(app.sibling_recovery_auto_state(&group).unwrap(), None);
 
-        // Rolling-window per-group commit rate cap and compensation.
-        let req1 = [0x01; 32];
-        let req2 = [0x02; 32];
-        let req3 = [0x03; 32];
-        app.record_sibling_recovery_group_commit(&group, &req1, 1_000, 3_600)
-            .unwrap();
-        app.record_sibling_recovery_group_commit(&group, &req2, 1_500, 3_600)
-            .unwrap();
+        // Rolling-window per-group commit rate cap, atomic reservation, and compensation.
+        let res1 = [0x01; 32];
+        let res2 = [0x02; 32];
+        let res3 = [0x03; 32];
+        let mut coord = SiblingRecoveryCoordinatorRecord {
+            group_id_hex: group.clone(),
+            requester_slot_hex: "bb".repeat(32),
+            last_request_id: Some([0x11; 32]),
+            last_probe_epoch: 7,
+            last_probe_authenticator_hash: Some([0x22; 32]),
+            last_probe_min_own_timestamp: None,
+            commit_started_at: Some(1_000),
+            commit_id: None,
+            commit_rate_cap_reservation_id: Some(res1),
+            delta_history_queued: false,
+            pending_grant_json: None,
+            pending_grant_expires_at: None,
+            updated_at: 1_000,
+        };
+        assert!(
+            app.reserve_sibling_recovery_commit_tx(&coord, &res1, 1_000, 3_600, 2)
+                .unwrap()
+        );
+        coord.commit_started_at = Some(1_500);
+        coord.commit_rate_cap_reservation_id = Some(res2);
+        coord.updated_at = 1_500;
+        assert!(
+            app.reserve_sibling_recovery_commit_tx(&coord, &res2, 1_500, 3_600, 2)
+                .unwrap()
+        );
         assert_eq!(
             app.sibling_recovery_group_commit_count_in_window(&group, 1_500, 3_600)
                 .unwrap(),
             2
         );
-        // Boundary: at t=4_599, req1 (1_000) is still inside 3_600s; at t=4_600, req1 expires.
+        // At cap=2 within window, a 3rd reservation is atomically rejected without mutating coord.
+        let mut blocked = coord.clone();
+        blocked.commit_started_at = Some(1_600);
+        blocked.commit_rate_cap_reservation_id = Some(res3);
+        assert!(
+            !app.reserve_sibling_recovery_commit_tx(&blocked, &res3, 1_600, 3_600, 2)
+                .unwrap()
+        );
+        assert_eq!(
+            app.sibling_recovery_coordinator_state(&group, &coord.requester_slot_hex)
+                .unwrap()
+                .unwrap()
+                .commit_started_at,
+            Some(1_500)
+        );
+        // Boundary: at t=4_599, res1 (1_000) is still inside 3_600s; at t=4_600, res1 expires.
         assert_eq!(
             app.sibling_recovery_group_commit_count_in_window(&group, 4_599, 3_600)
                 .unwrap(),
@@ -1165,16 +1376,23 @@ mod tests {
                 .unwrap(),
             1
         );
-        // Recording a third commit at 4_600 prunes expired req1 and leaves req2 + req3.
-        app.record_sibling_recovery_group_commit(&group, &req3, 4_600, 3_600)
-            .unwrap();
+        // Recording a third commit at 4_600 prunes expired res1 and leaves res2 + res3.
+        coord.commit_started_at = Some(4_600);
+        coord.commit_rate_cap_reservation_id = Some(res3);
+        coord.updated_at = 4_600;
+        assert!(
+            app.reserve_sibling_recovery_commit_tx(&coord, &res3, 4_600, 3_600, 2)
+                .unwrap()
+        );
         assert_eq!(
             app.sibling_recovery_group_commit_count_in_window(&group, 4_600, 3_600)
                 .unwrap(),
             2
         );
-        // Compensation removes rolled-back req3 cleanly.
-        app.delete_sibling_recovery_group_commit(&group, &req3)
+        // Compensation restores coord and removes rolled-back res3 cleanly.
+        coord.commit_started_at = Some(1_500);
+        coord.commit_rate_cap_reservation_id = None;
+        app.compensate_sibling_recovery_commit_tx(&coord, Some(&res3))
             .unwrap();
         assert_eq!(
             app.sibling_recovery_group_commit_count_in_window(&group, 4_600, 3_600)
