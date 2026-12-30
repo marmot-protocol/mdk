@@ -448,7 +448,9 @@ impl LocalAuditDelivery {
         let (mut file, len) = self.open_journal(index).ok()?.ok()?;
         let start = self.state.journals[index].acknowledged;
         file.seek(SeekFrom::Start(start)).ok()?;
-        let (line, _, complete, oversized) = read_line(&mut file, start, len).ok()?;
+        let (line, _, complete, oversized) = BoundedLineReader::new(&mut file, start, len)
+            .read_line()
+            .ok()?;
         if !complete || oversized {
             return None;
         }
@@ -637,7 +639,6 @@ impl LocalAuditDelivery {
             return Ok(None);
         }
         file.seek(SeekFrom::Start(start))?;
-        let mut position = start;
         let mut bodies = Vec::new();
         let mut size = 0;
         let mut hash = Sha256::new();
@@ -646,10 +647,10 @@ impl LocalAuditDelivery {
             .map_or(MAX_RECORDS, |limit| {
                 usize::from(limit).clamp(1, MAX_RECORDS)
             });
-        while position < len && bodies.len() < max_records {
-            let line_start = position;
-            let (line, end, complete, oversized) = read_line(&mut file, position, len)?;
-            position = end;
+        let mut reader = BoundedLineReader::new(&mut file, start, len);
+        while reader.position() < len && bodies.len() < max_records {
+            let line_start = reader.position();
+            let (line, end, complete, oversized) = reader.read_line()?;
             let gap = if !complete {
                 Some(GapReason::TornTail)
             } else if oversized {
@@ -1972,31 +1973,63 @@ fn read_range(file: &mut File, start: u64, end: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_line(file: &mut File, start: u64, limit: u64) -> io::Result<(Vec<u8>, u64, bool, bool)> {
-    let mut bytes = Vec::new();
-    let mut position = start;
-    let mut oversized = false;
-    let mut buffer = [0u8; 4096];
-    while position < limit {
-        let remaining = ((limit - position) as usize).min(buffer.len());
-        let count = file.read(&mut buffer[..remaining])?;
-        if count == 0 {
-            break;
-        }
-        let newline = buffer[..count].iter().position(|b| *b == b'\n');
-        let used = newline.map_or(count, |index| index + 1);
-        if !oversized && bytes.len() + used <= MAX_LINE_BYTES {
-            bytes.extend_from_slice(&buffer[..used]);
-        } else {
-            oversized = true;
-        }
-        position += used as u64;
-        if newline.is_some() {
-            file.seek(SeekFrom::Start(position))?;
-            return Ok((bytes, position, true, oversized));
+/// Sequential, bounded-memory line reader over a pre-positioned journal file
+/// slice `[start, limit)`. Keeps one 4 KiB read-ahead buffer across records in
+/// a batch so short lines do not reread overlapping tails or seek backwards.
+struct BoundedLineReader<R> {
+    reader: R,
+    position: u64,
+    limit: u64,
+    buffer: [u8; 4096],
+    buf_start: usize,
+    buf_end: usize,
+}
+
+impl<R: Read> BoundedLineReader<R> {
+    fn new(reader: R, start: u64, limit: u64) -> Self {
+        Self {
+            reader,
+            position: start,
+            limit,
+            buffer: [0u8; 4096],
+            buf_start: 0,
+            buf_end: 0,
         }
     }
-    Ok((bytes, position, false, oversized))
+
+    fn position(&self) -> u64 {
+        self.position
+    }
+
+    fn read_line(&mut self) -> io::Result<(Vec<u8>, u64, bool, bool)> {
+        let mut bytes = Vec::new();
+        let mut oversized = false;
+        while self.position < self.limit {
+            if self.buf_start == self.buf_end {
+                let remaining = ((self.limit - self.position) as usize).min(self.buffer.len());
+                let count = self.reader.read(&mut self.buffer[..remaining])?;
+                if count == 0 {
+                    break;
+                }
+                self.buf_start = 0;
+                self.buf_end = count;
+            }
+            let available = &self.buffer[self.buf_start..self.buf_end];
+            let newline = available.iter().position(|b| *b == b'\n');
+            let used = newline.map_or(available.len(), |index| index + 1);
+            if !oversized && bytes.len() + used <= MAX_LINE_BYTES {
+                bytes.extend_from_slice(&available[..used]);
+            } else {
+                oversized = true;
+            }
+            self.buf_start += used;
+            self.position += used as u64;
+            if newline.is_some() {
+                return Ok((bytes, self.position, true, oversized));
+            }
+        }
+        Ok((bytes, self.position, false, oversized))
+    }
 }
 
 fn valid_event(line: &[u8]) -> bool {
@@ -4267,5 +4300,160 @@ mod tests {
         assert_eq!(worker.gaps().len(), 1);
         assert_eq!(worker.gaps()[0].reason, GapReason::MissingSource);
         assert_eq!(worker.gaps()[0].segment, worker.state.source);
+    }
+
+    #[test]
+    fn bounded_line_reader_reuses_read_ahead_and_preserves_edge_cases() {
+        struct CountingReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            max_chunk: usize,
+            reads: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let remaining = self.data.len() - self.pos;
+                let n = remaining.min(buf.len()).min(self.max_chunk);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.reads += 1;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        // 1. 96 x 512-byte records consume 12 sequential 4 KiB reads (48 KiB),
+        //    and 96 x 320-byte records consume 8 sequential reads (32 KiB) —
+        //    never 96 reads with backwards seeks (mdk#5214).
+        for (line_len, expected_reads, expected_bytes) in
+            [(512_usize, 12_usize, 96 * 512), (320, 8, 8 * 4096)]
+        {
+            let mut line = vec![b'x'; line_len];
+            line[line_len - 1] = b'\n';
+            let journal: Vec<u8> = std::iter::repeat_n(line.as_slice(), 1024)
+                .flatten()
+                .copied()
+                .collect();
+            let mut reader = BoundedLineReader::new(
+                CountingReader {
+                    data: &journal,
+                    pos: 0,
+                    max_chunk: usize::MAX,
+                    reads: 0,
+                    bytes_read: 0,
+                },
+                0,
+                journal.len() as u64,
+            );
+            for i in 0..MAX_RECORDS {
+                let (got, end, complete, oversized) = reader.read_line().unwrap();
+                assert!(complete && !oversized);
+                assert_eq!(got, line);
+                assert_eq!(end, ((i + 1) * line_len) as u64);
+            }
+            assert_eq!(reader.reader.reads, expected_reads);
+            assert_eq!(reader.reader.bytes_read, expected_bytes);
+        }
+
+        // 2. Oversized line followed by a valid line, plus torn tail stopped at
+        //    the captured limit even when extra bytes follow in the backing slice.
+        let mut mixed = vec![b'a'; MAX_LINE_BYTES + 17];
+        mixed.push(b'\n');
+        mixed.extend_from_slice(b"{\"ok\":true}\n");
+        let valid_end = mixed.len() as u64;
+        mixed.extend_from_slice(b"torn-without-newline");
+        let captured_limit = mixed.len() as u64;
+        mixed.extend_from_slice(b"-past-limit\n");
+
+        let mut reader = BoundedLineReader::new(
+            CountingReader {
+                data: &mixed,
+                pos: 0,
+                max_chunk: 17,
+                reads: 0,
+                bytes_read: 0,
+            },
+            0,
+            captured_limit,
+        );
+        let (over_bytes, over_end, over_complete, oversized) = reader.read_line().unwrap();
+        assert!(over_complete && oversized);
+        assert!(over_bytes.len() <= MAX_LINE_BYTES);
+        assert_eq!(over_end, (MAX_LINE_BYTES + 18) as u64);
+
+        let (ok_bytes, ok_end, ok_complete, ok_oversized) = reader.read_line().unwrap();
+        assert!(ok_complete && !ok_oversized);
+        assert_eq!(ok_bytes, b"{\"ok\":true}\n");
+        assert_eq!(ok_end, valid_end);
+
+        let (torn_bytes, torn_end, torn_complete, torn_oversized) = reader.read_line().unwrap();
+        assert!(!torn_complete && !torn_oversized);
+        assert_eq!(torn_bytes, b"torn-without-newline");
+        assert_eq!(torn_end, captured_limit);
+        assert_eq!(reader.reader.bytes_read, captured_limit as usize);
+
+        // 3. Premature EOF (simulating file shrink below captured limit) stops cleanly.
+        let shrunk = b"{\"a\":1}\npartial";
+        let mut reader = BoundedLineReader::new(
+            CountingReader {
+                data: shrunk,
+                pos: 0,
+                max_chunk: usize::MAX,
+                reads: 0,
+                bytes_read: 0,
+            },
+            0,
+            100,
+        );
+        let (first, end, complete, oversized) = reader.read_line().unwrap();
+        assert!(complete && !oversized && first == b"{\"a\":1}\n" && end == 8);
+        let (tail, end, complete, oversized) = reader.read_line().unwrap();
+        assert!(!complete && !oversized && tail == b"partial" && end == shrunk.len() as u64);
+    }
+
+    #[test]
+    fn prepare_batch_preserves_exact_bytes_digests_caps_and_replay_across_batches() {
+        let (_dir, active, state_dir, recorder) = setup();
+        for seq in 0..(MAX_RECORDS + 24) {
+            record(&recorder, &format!("msg-{seq:03}"));
+        }
+        drop(recorder);
+
+        let raw = fs::read(&active).unwrap();
+        let total_records = raw.iter().filter(|&&b| b == b'\n').count();
+        assert!(total_records > MAX_RECORDS);
+        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
+
+        // First batch hits MAX_RECORDS (96) with exact bytes & SHA-256 digest.
+        let first = prepared_batch(&mut worker);
+        assert_eq!(first.bodies.len(), MAX_RECORDS);
+        let joined_first: Vec<u8> = first.bodies.iter().flatten().copied().collect();
+        assert_eq!(
+            joined_first.as_slice(),
+            &raw[first.token.start as usize..first.token.end as usize]
+        );
+        assert_eq!(first.token.digest, digest(&joined_first));
+
+        // Retry replays the exact same prepared range and digest.
+        let replay = prepared_batch(&mut worker);
+        assert_eq!(replay.token, first.token);
+        assert_eq!(replay.bodies, first.bodies);
+
+        complete(&mut worker, &first, DeliveryStep::Accepted);
+
+        // Second batch picks up seamlessly at `first.token.end` and delivers the remaining rows.
+        let second = prepared_batch(&mut worker);
+        assert_eq!(second.token.start, first.token.end);
+        assert_eq!(second.token.end, raw.len() as u64);
+        assert_eq!(second.bodies.len(), total_records - MAX_RECORDS);
+        let joined_second: Vec<u8> = second.bodies.iter().flatten().copied().collect();
+        assert_eq!(
+            joined_second.as_slice(),
+            &raw[second.token.start as usize..second.token.end as usize]
+        );
+        assert_eq!(second.token.digest, digest(&joined_second));
+        complete(&mut worker, &second, DeliveryStep::Accepted);
+        assert_step(&mut worker, DeliveryStep::Idle);
     }
 }
