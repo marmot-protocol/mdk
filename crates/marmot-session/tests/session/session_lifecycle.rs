@@ -1686,6 +1686,39 @@ fn assert_hydration(
 }
 
 #[tokio::test]
+async fn background_hydration_tracks_reordered_preferences_and_foreground_progress() {
+    let dir = relaxed_storage_dir().unwrap();
+    let path = dir.path().join("hydration-order.sqlite");
+    let key = raw_test_key("session hydration order");
+    let mut session = open_session(&path, &key, b"alice");
+    let mut groups = Vec::new();
+    for _ in 0..6 {
+        groups.push(create_confirmed_group(&mut session, group_request("chat", vec![])).await);
+    }
+    drop(session);
+    let reopen = || {
+        AccountDeviceSession::open(config(&path, &key, b"alice").defer_group_hydration()).unwrap()
+    };
+    let mut session = reopen();
+    let mut order = [groups[0].clone(), groups[1].clone(), groups[2].clone()];
+    assert_hydration(&mut session, &order, 1, 1, 0, 5);
+    // The same slice can name a different first choice on the next turn.
+    order.swap(0, 2);
+    assert_hydration(&mut session, &order, 1, 1, 0, 4);
+    assert!(!session.unhydrated_group_ids().contains(&groups[2]));
+    assert!(session.ensure_group_hydrated(&groups[1]).unwrap());
+    assert_hydration(&mut session, &order, 1, 1, 0, 2);
+    let pending = session.unhydrated_group_ids();
+    assert!(session.ensure_group_hydrated(&pending[0]).unwrap());
+    assert_hydration(&mut session, &order, 4, 1, 0, 0);
+    assert!(session.unhydrated_group_ids().is_empty());
+    drop(session);
+    let mut session = reopen();
+    assert_hydration(&mut session, &order, 1, 1, 0, 5);
+    assert!(!session.unhydrated_group_ids().contains(&groups[2]));
+}
+
+#[tokio::test]
 async fn background_hydration_obeys_order_and_budget_and_continues_after_quarantine() {
     use cgka_traits::storage::GroupStorage;
     use std::collections::HashSet;

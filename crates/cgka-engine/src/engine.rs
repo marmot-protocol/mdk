@@ -4997,6 +4997,11 @@ impl<S: StorageProvider> Engine<S> {
         outcomes
     }
 
+    /// Number of groups still awaiting full hydration, without copying their ids.
+    pub fn unhydrated_group_count(&self) -> usize {
+        self.unhydrated_groups.len()
+    }
+
     /// Group ids still awaiting full hydration, route-backfill-pending groups
     /// first (they also block trust in routing-index misses, so a background
     /// pipeline should clear them earliest).

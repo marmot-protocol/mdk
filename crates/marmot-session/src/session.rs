@@ -451,6 +451,7 @@ pub struct AccountDeviceSession {
     pub(super) sealer: Arc<dyn InboxSealer>,
     founding_welcome_clock: Arc<dyn WallClock>,
     founding_welcomes_unfinished: bool,
+    hydration_cursor: HydrationCursor,
     #[cfg(feature = "test-support")]
     fail_next_founding_welcome_ref_lookup: bool,
     #[cfg(feature = "test-support")]
@@ -511,6 +512,14 @@ impl GroupAuthorityView<'_> {
     {
         self.session.with_group_authority_snapshot(group_id, read)
     }
+}
+
+/// A session seeds only at open. Its pending set can shrink between turns
+/// through foreground hydration, quarantine or forget.
+#[derive(Default)]
+struct HydrationCursor {
+    consumed: Vec<GroupId>,
+    fallback: std::vec::IntoIter<GroupId>,
 }
 
 /// Aggregate progress of one background hydration batch (mdk#1161).
@@ -819,6 +828,7 @@ impl AccountDeviceSession {
             sealer: config.sealer,
             founding_welcome_clock,
             founding_welcomes_unfinished: true,
+            hydration_cursor: HydrationCursor::default(),
             #[cfg(feature = "test-support")]
             fail_next_founding_welcome_ref_lookup: false,
             #[cfg(feature = "test-support")]
@@ -1955,6 +1965,46 @@ impl AccountDeviceSession {
         })
     }
 
+    fn hydration_batch(&mut self, order: &[GroupId], limit: usize) -> Vec<GroupId> {
+        let pending = |id: &GroupId| {
+            matches!(
+                self.engine.check_group_live(id),
+                Err(EngineError::GroupNotHydrated(_))
+            )
+        };
+        let cursor = &mut self.hydration_cursor;
+        // The caller can reorder even the same slice in place. Only skip
+        // choices that are unchanged and were exhausted on earlier turns.
+        if !order.starts_with(&cursor.consumed) {
+            cursor.consumed.clear();
+        }
+        let mut batch = Vec::with_capacity(limit);
+        let mut selected = HashSet::new();
+        for id in &order[cursor.consumed.len()..] {
+            if batch.len() == limit {
+                break;
+            }
+            cursor.consumed.push(id.clone());
+            if pending(id) && selected.insert(id) {
+                batch.push(id.clone());
+            }
+        }
+        // Keep the engine's route-backfill-first order. Foreground work or
+        // changed preferences may already have promoted a queued group.
+        if batch.len() < limit && cursor.fallback.len() == 0 {
+            cursor.fallback = self.engine.unhydrated_group_ids().into_iter();
+        }
+        while batch.len() < limit {
+            let Some(id) = cursor.fallback.next() else {
+                break;
+            };
+            if !selected.contains(&id) && pending(&id) {
+                batch.push(id);
+            }
+        }
+        batch
+    }
+
     /// One bounded background-pipeline step (mdk#1161): fully hydrate up to
     /// `budget` still-unhydrated groups, preferring the caller-supplied order
     /// (the app passes chat-list recency); groups not named in `order` drain
@@ -1965,21 +2015,15 @@ impl AccountDeviceSession {
         order: &[GroupId],
         budget: usize,
     ) -> SessionResult<HydrationProgress> {
-        let unhydrated_ids = self.engine.unhydrated_group_ids();
-        let mut unhydrated: HashSet<GroupId> = unhydrated_ids.iter().cloned().collect();
-        let mut batch = Vec::with_capacity(budget.min(unhydrated.len()));
-        for group_id in order.iter().chain(&unhydrated_ids) {
-            if batch.len() == budget {
-                break;
-            }
-            if unhydrated.remove(group_id) {
-                batch.push(group_id.clone());
-            }
-        }
+        let pending = self.engine.unhydrated_group_count();
+        let batch = self.hydration_batch(order, budget.min(pending));
         let mut progress = HydrationProgress {
-            remaining: unhydrated.len(),
+            remaining: pending - batch.len(),
             ..HydrationProgress::default()
         };
+        if progress.remaining == 0 {
+            self.hydration_cursor = HydrationCursor::default();
+        }
         let retry_deferred_welcomes = budget > 0
             && progress.remaining == 0
             && self.engine.has_pending_deferred_reinit_welcomes();
@@ -1992,7 +2036,10 @@ impl AccountDeviceSession {
                             progress.hydrated += 1;
                         }
                         Err(EngineError::UnknownGroup(_)) => progress.quarantined += 1,
-                        Err(other) => return Err(other.into()),
+                        Err(other) => {
+                            session.hydration_cursor = HydrationCursor::default();
+                            return Err(other.into());
+                        }
                     }
                 }
                 if retry_deferred_welcomes
