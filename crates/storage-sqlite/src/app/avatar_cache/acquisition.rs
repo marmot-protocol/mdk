@@ -453,7 +453,8 @@ pub(super) fn settle_attempt_in(
 ) -> StorageResult<()> {
     conn.execute(
         "UPDATE avatar_acquisition
-         SET state = 0, due = ?1, failures = 0, priority = 0, attempt = NULL, explicit_request = 0
+         SET state = 0, due = ?1, failures = 0, priority = 0, attempt = NULL,
+             explicit_request = 0, restricted_refusal = 0
          WHERE token = ?2 AND attempt = ?3",
         params![refresh_at, token, attempt],
     )
@@ -621,7 +622,10 @@ impl SqliteAppStorage {
         if !filter.acquire_public_avatars || filter.allows_all_unfiltered_public() {
             let sql = if filter.acquire_public_avatars {
                 concat!(
-                    "SELECT (SELECT MIN(due) FROM avatar_acquisition q WHERE due IS NOT NULL AND q.policy_held = 0",
+                    "SELECT (SELECT MIN(CASE WHEN q.state = 4 AND q.restricted_refusal = 1 THEN 0 ELSE q.due END)
+                             FROM avatar_acquisition q
+                             WHERE ((q.due IS NOT NULL AND q.policy_held = 0)
+                                 OR (q.state = 4 AND q.restricted_refusal = 1))",
                     blocked_avatar_owner!(),
                     "), EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
                 )
@@ -650,11 +654,14 @@ impl SqliteAppStorage {
             .storage()?;
         let mut stmt = conn
             .prepare_cached(concat!(
-                "SELECT q.due, q.descriptor, a.owner_key, q.explicit_request, q.user_approved
+                "SELECT CASE WHEN q.state = 4 AND q.restricted_refusal = 1 THEN 0 ELSE q.due END AS eff_due,
+                        q.descriptor, a.owner_key, q.explicit_request, q.user_approved,
+                        q.state, q.restricted_refusal
                  FROM avatar_acquisition q JOIN avatar_assets a USING(token)
-                 WHERE q.due IS NOT NULL AND q.policy_held = 0",
+                 WHERE ((q.due IS NOT NULL AND q.policy_held = 0)
+                     OR (q.state = 4 AND q.restricted_refusal = 1))",
                 blocked_avatar_owner!(),
-                " ORDER BY q.due ASC, q.token ASC"
+                " ORDER BY eff_due ASC, q.token ASC"
             ))
             .storage()?;
         let mut rows = stmt.query([]).storage()?;
@@ -664,28 +671,38 @@ impl SqliteAppStorage {
             let owner_key: String = row.get(2).storage()?;
             let explicit_request: bool = row.get(3).storage()?;
             let user_approved: bool = row.get(4).storage()?;
+            let state: i64 = row.get(5).storage()?;
+            let restricted_refusal: bool = row.get(6).storage()?;
+            let is_restricted_blocked = state == 4 && restricted_refusal;
             let allowed = match serde_json::from_slice::<DescriptorEnvelope>(&bytes) {
                 Ok(env) if env.format == 1 => match env.value {
-                    SelectedAvatar::EncryptedGroupImage { .. } => true,
+                    SelectedAvatar::EncryptedGroupImage { .. } => !is_restricted_blocked,
                     SelectedAvatar::RemoteImage { ref url, .. } => {
                         let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
-                        !matches!(
-                            evaluate_remote_image_policy_conn(
-                                &conn,
-                                Some(&owner_key),
-                                None,
-                                pk.as_deref(),
-                                url,
-                                explicit_request,
-                                user_approved,
-                                filter,
-                            )?,
-                            RemoteImagePolicyVerdict::Disallowed
-                        )
+                        let verdict = evaluate_remote_image_policy_conn(
+                            &conn,
+                            Some(&owner_key),
+                            None,
+                            pk.as_deref(),
+                            url,
+                            explicit_request,
+                            user_approved,
+                            filter,
+                        )?;
+                        if is_restricted_blocked {
+                            matches!(
+                                verdict,
+                                RemoteImagePolicyVerdict::Allowed {
+                                    restrict_redirects_to_trusted_origins: false
+                                }
+                            )
+                        } else {
+                            !matches!(verdict, RemoteImagePolicyVerdict::Disallowed)
+                        }
                     }
                     SelectedAvatar::Placeholder { .. } => false,
                 },
-                _ => true, // let claim quarantine malformed rows
+                _ => !is_restricted_blocked, // let claim quarantine malformed rows
             };
             if allowed {
                 return Ok((Some(u64::try_from(due).unwrap_or(0)), bootstrap));
@@ -880,13 +897,16 @@ impl SqliteAppStorage {
             let conn = self.lock()?;
             let mut to_hold: Vec<Vec<u8>> = Vec::new();
             let mut to_release: Vec<Vec<u8>> = Vec::new();
+            let mut to_requeue: Vec<Vec<u8>> = Vec::new();
             {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT q.token, q.descriptor, a.owner_key, q.policy_held, q.explicit_request, q.user_approved
+                        "SELECT q.token, q.descriptor, a.owner_key, q.policy_held,
+                                q.explicit_request, q.user_approved, q.state, q.restricted_refusal
                          FROM avatar_acquisition q JOIN avatar_assets a USING(token)
                          WHERE (q.policy_held = 0 AND q.state IN (0, 1, 3) AND q.due IS NOT NULL)
-                            OR q.policy_held = 1",
+                            OR q.policy_held = 1
+                            OR (q.state = 4 AND q.restricted_refusal = 1)",
                     )
                     .storage()?;
                 let mut rows = stmt.query([]).storage()?;
@@ -897,6 +917,8 @@ impl SqliteAppStorage {
                     let policy_held: bool = r.get(3).storage()?;
                     let explicit_request: bool = r.get(4).storage()?;
                     let user_approved: bool = r.get(5).storage()?;
+                    let state: i64 = r.get(6).storage()?;
+                    let restricted_refusal: bool = r.get(7).storage()?;
                     let Ok(env) = serde_json::from_slice::<DescriptorEnvelope>(&bytes) else {
                         continue;
                     };
@@ -909,26 +931,37 @@ impl SqliteAppStorage {
                         }
                         continue;
                     };
-                    let allowed = if !filter.acquire_public_avatars {
-                        false
+                    let verdict = if !filter.acquire_public_avatars {
+                        RemoteImagePolicyVerdict::Disallowed
                     } else if explicit_request || filter.allows_all_unfiltered_public() {
-                        true
+                        RemoteImagePolicyVerdict::Allowed {
+                            restrict_redirects_to_trusted_origins: false,
+                        }
                     } else {
                         let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
-                        !matches!(
-                            evaluate_remote_image_policy_conn(
-                                &conn,
-                                Some(&owner_key),
-                                None,
-                                pk.as_deref(),
-                                url,
-                                explicit_request,
-                                user_approved,
-                                filter,
-                            )?,
-                            RemoteImagePolicyVerdict::Disallowed
-                        )
+                        evaluate_remote_image_policy_conn(
+                            &conn,
+                            Some(&owner_key),
+                            None,
+                            pk.as_deref(),
+                            url,
+                            explicit_request,
+                            user_approved,
+                            filter,
+                        )?
                     };
+                    if state == 4 && restricted_refusal {
+                        if matches!(
+                            verdict,
+                            RemoteImagePolicyVerdict::Allowed {
+                                restrict_redirects_to_trusted_origins: false
+                            }
+                        ) {
+                            to_requeue.push(token);
+                        }
+                        continue;
+                    }
+                    let allowed = !matches!(verdict, RemoteImagePolicyVerdict::Disallowed);
                     if !allowed && !policy_held {
                         to_hold.push(token);
                     } else if allowed && policy_held {
@@ -947,6 +980,17 @@ impl SqliteAppStorage {
                         .storage()?
                         > 0;
                 }
+            }
+            for token in to_requeue {
+                changed |= conn
+                    .execute(
+                        "UPDATE avatar_acquisition
+                         SET state = 1, due = 0, failures = 0, policy_held = 0, restricted_refusal = 0
+                         WHERE token = ?1 AND state = 4 AND restricted_refusal = 1",
+                        [token],
+                    )
+                    .storage()?
+                    > 0;
             }
             Ok(changed)
         })
@@ -1084,7 +1128,8 @@ impl SqliteAppStorage {
             // `TrustedOnly`).
             conn.execute(
                 "UPDATE avatar_acquisition
-                 SET state = 2, due = ?2, attempt = randomblob(16), explicit_request = 0
+                 SET state = 2, due = ?2, attempt = randomblob(16),
+                     explicit_request = 0, restricted_refusal = 0
                  WHERE token = ?1",
                 params![token, now.saturating_add(120)],
             )
@@ -1169,13 +1214,40 @@ impl SqliteAppStorage {
         retryable: bool,
     ) -> StorageResult<bool> {
         self.connection.with_transaction(|| {
-            if !self.avatar_attempt_current(job)? { return Ok(false); }
+            if !self.avatar_attempt_current(job)? {
+                return Ok(false);
+            }
             let conn = self.lock()?;
-            let failures: u32 = conn.query_row("SELECT failures FROM avatar_acquisition WHERE token = ?1", [&job.reference.token], |r| r.get(0)).storage()?;
-            let delay = if failures >= 15 { 24 * 60 * 60 } else { (60_u64 << failures.min(6)).min(3600) };
-            let due = retryable.then(|| now.saturating_add(delay)).map(u64_to_i64).transpose()?;
-            conn.execute("UPDATE avatar_acquisition SET state = ?1, due = ?2, failures = min(failures + 1, 16), priority = 0, attempt = NULL WHERE token = ?3",
-                params![if retryable { 3 } else { 4 }, due, job.reference.token]).storage()?;
+            let failures: u32 = conn
+                .query_row(
+                    "SELECT failures FROM avatar_acquisition WHERE token = ?1",
+                    [&job.reference.token],
+                    |r| r.get(0),
+                )
+                .storage()?;
+            let delay = if failures >= 15 {
+                24 * 60 * 60
+            } else {
+                (60_u64 << failures.min(6)).min(3600)
+            };
+            let due = retryable
+                .then(|| now.saturating_add(delay))
+                .map(u64_to_i64)
+                .transpose()?;
+            let restricted_refusal = !retryable && job.restrict_redirects_to_trusted_origins();
+            conn.execute(
+                "UPDATE avatar_acquisition
+                 SET state = ?1, due = ?2, failures = min(failures + 1, 16),
+                     priority = 0, attempt = NULL, restricted_refusal = ?4
+                 WHERE token = ?3",
+                params![
+                    if retryable { 3 } else { 4 },
+                    due,
+                    job.reference.token,
+                    restricted_refusal
+                ],
+            )
+            .storage()?;
             Ok(true)
         })
     }

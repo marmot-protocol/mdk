@@ -620,7 +620,7 @@ CREATE TABLE avatar_acquisition (
             failures INTEGER NOT NULL DEFAULT 0 CHECK(typeof(failures) = 'integer' AND failures BETWEEN 0 AND 16),
             priority INTEGER NOT NULL DEFAULT 0 CHECK(priority IN (0, 1)),
             attempt BLOB CHECK(attempt IS NULL OR (typeof(attempt) = 'blob' AND length(attempt) = 16))
-        , policy_held INTEGER NOT NULL DEFAULT 0 CHECK (policy_held IN (0, 1)), explicit_request INTEGER NOT NULL DEFAULT 0 CHECK (explicit_request IN (0, 1)), user_approved INTEGER NOT NULL DEFAULT 0 CHECK (user_approved IN (0, 1)));
+        , policy_held INTEGER NOT NULL DEFAULT 0 CHECK (policy_held IN (0, 1)), explicit_request INTEGER NOT NULL DEFAULT 0 CHECK (explicit_request IN (0, 1)), user_approved INTEGER NOT NULL DEFAULT 0 CHECK (user_approved IN (0, 1)), restricted_refusal INTEGER NOT NULL DEFAULT 0 CHECK (restricted_refusal IN (0, 1)));
 CREATE TABLE avatar_acquisition_bootstrap (
             group_id_hex TEXT PRIMARY KEY NOT NULL REFERENCES chat_list_rows(group_id_hex) ON DELETE CASCADE
         );
@@ -3530,4 +3530,16 @@ CREATE TRIGGER avatar_approved_owner_blocked
              AFTER INSERT ON user_blocks
          BEGIN
              DELETE FROM approved_avatar_owners WHERE public_key = NEW.public_key;
+             UPDATE avatar_acquisition
+             SET explicit_request = 0, user_approved = 0
+             WHERE token IN (
+                 SELECT a.token FROM avatar_assets a
+                 WHERE a.owner_key GLOB ('identity:*:' || NEW.public_key)
+                    OR a.owner_key IN (
+                        SELECT 'chat:' || lower(hex(r.presentation_row_epoch))
+                        FROM chat_presentation_dependencies d
+                        JOIN chat_list_rows r ON r.group_id_hex = d.group_id_hex
+                        WHERE d.member_id_hex = NEW.public_key AND (d.roles & 2) != 0
+                    )
+             );
          END;

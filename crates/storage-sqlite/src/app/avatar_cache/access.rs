@@ -282,6 +282,15 @@ impl SqliteAppStorage {
                              ELSE explicit_request
                          END,
                          user_approved = CASE WHEN ?2 THEN 1 ELSE user_approved END,
+                         restricted_refusal = CASE
+                             WHEN state IN (1, 3, 4)
+                                 OR (state = 0 AND EXISTS(
+                                     SELECT 1 FROM avatar_assets a
+                                     WHERE a.token = avatar_acquisition.token AND a.digest IS NULL
+                                 ))
+                             THEN 0
+                             ELSE restricted_refusal
+                         END,
                          policy_held = CASE
                              WHEN state IN (1, 3, 4)
                                  OR (state = 0 AND EXISTS(

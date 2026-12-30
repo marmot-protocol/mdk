@@ -205,43 +205,68 @@ impl MarmotAppRuntime {
             let mut changed = false;
             let mut requested = false;
             let mut resolved = Vec::with_capacity(targets.len());
+            let mut batch_err: Option<AppError> = None;
             for target in targets {
-                let Some((group, selected, version)) =
-                    resolve_selected_target(&app, &storage, &account.account_id_hex, &target)?
-                else {
-                    resolved.push((AvatarAssetPresentation::invalidated(target), None));
-                    continue;
-                };
-                let before =
-                    storage.avatar_target_presentation(&group, target.member(), &selected, now)?;
-                let mut after = storage.request_explicit_avatar_target(
-                    &target,
-                    &selected,
-                    version.as_ref(),
-                    now,
-                )?;
-                if matches!(selected, storage_sqlite::SelectedAvatar::RemoteImage { .. })
-                    && !app.inner.config.acquire_public_avatars
-                    && after.acquisition
-                        != Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
-                {
-                    if let Some(reference) = after.reference.as_ref() {
-                        storage.set_avatar_policy_held(reference, true, now)?;
+                let item = (|| -> Result<_, AppError> {
+                    let Some((group, selected, version)) =
+                        resolve_selected_target(&app, &storage, &account.account_id_hex, &target)?
+                    else {
+                        return Ok((AvatarAssetPresentation::invalidated(target), None));
+                    };
+                    let before = storage.avatar_target_presentation(
+                        &group,
+                        target.member(),
+                        &selected,
+                        now,
+                    )?;
+                    let kill_switched_remote =
+                        matches!(selected, storage_sqlite::SelectedAvatar::RemoteImage { .. })
+                            && !app.inner.config.acquire_public_avatars;
+                    let mut after = if kill_switched_remote {
+                        // Never arm `explicit_request`, `user_approved`, or
+                        // `approved_avatar_owners` while the process-wide public
+                        // avatar kill switch is active.
+                        storage.request_avatar_target(&target, &selected, version.as_ref(), now)?
+                    } else {
+                        storage.request_explicit_avatar_target(
+                            &target,
+                            &selected,
+                            version.as_ref(),
+                            now,
+                        )?
+                    };
+                    if kill_switched_remote
+                        && after.acquisition
+                            != Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
+                    {
+                        if let Some(reference) = after.reference.as_ref() {
+                            storage.set_avatar_policy_held(reference, true, now)?;
+                        }
+                        after.acquisition =
+                            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy);
                     }
-                    after.acquisition = Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy);
-                }
-                if after.status.availability != storage_sqlite::AvatarAvailability::Invalidated {
-                    requested = true;
-                    changed |= before.as_ref() != Some(&after);
-                    resolved.push((after, Some((group, target, selected))));
-                } else {
-                    resolved.push((after, None));
+                    if after.status.availability != storage_sqlite::AvatarAvailability::Invalidated
+                    {
+                        requested = true;
+                        changed |= before.as_ref() != Some(&after);
+                        Ok((after, Some((group, target, selected))))
+                    } else {
+                        Ok((after, None))
+                    }
+                })();
+                match item {
+                    Ok(entry) => resolved.push(entry),
+                    Err(err) => {
+                        batch_err = Some(err);
+                        break;
+                    }
                 }
             }
+            // Even a later-item failure must publish already committed demand.
             if requested {
                 let synced = storage.sync_avatar_policy_holds(now, &avatar_filter)?;
                 changed |= synced;
-                if synced {
+                if synced && batch_err.is_none() {
                     for (presentation, meta) in &mut resolved {
                         if presentation.acquisition
                             == Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
@@ -261,6 +286,9 @@ impl MarmotAppRuntime {
             }
             if changed {
                 let _ = app.inner.presentation_signals.avatars.send(account.label);
+            }
+            if let Some(err) = batch_err {
+                return Err(err);
             }
             Ok(resolved
                 .into_iter()

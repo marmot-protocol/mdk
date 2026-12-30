@@ -1598,8 +1598,11 @@ mod tests {
             attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
             ..MarmotAppConfig::white_noise()
         };
-        let app =
-            crate::MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            config.clone(),
+        );
         let runtime = app.runtime();
         let storage = app.account_storage("alice").unwrap();
         let app_storage = storage.app_storage();
@@ -1698,10 +1701,94 @@ mod tests {
             Some(storage_sqlite::AvatarAcquisitionState::Queued),
             "tapping a person's chat avatar must also release their identity avatar"
         );
+        // Consume stranger's legitimate queued fetches so only the kill-switch
+        // peer remains pending in the next phase of this test.
+        let store_id_init = app_storage.attachment_store_identity().unwrap();
+        let filter_init = runtime.shared.attachment_permissions.avatar_work_filter(
+            &store_id_init,
+            &alice.account_id_hex,
+            &app,
+            AutomaticFetchPolicy::default(),
+        );
+        while let Some(job) = app_storage
+            .claim_avatar_acquisition_filtered(now, &filter_init)
+            .unwrap()
+        {
+            let image = storage_sqlite::AvatarImage::new(
+                vec![1; 8],
+                storage_sqlite::AvatarImageFormat::Png,
+                1,
+                1,
+            )
+            .unwrap();
+            app_storage
+                .complete_avatar_acquisition(&job, &image, Some(now + 86_400))
+                .unwrap();
+        }
+        // Process-wide `disable_public_avatar_acquisition` (`acquire_public_avatars = false`)
+        // still holds even explicit taps, claims nothing, and must NOT arm
+        // `explicit_request`, `user_approved`, or `approved_avatar_owners` for a
+        // later restart with public avatars re-enabled.
+        let killswitch_group = "71".repeat(16);
+        let killswitch_stranger = "72".repeat(32);
+        seed_peer_picture(
+            &app,
+            &killswitch_stranger,
+            "https://stranger.example/killswitch.png",
+        );
+        let app_storage_ks = app.account_storage("alice").unwrap().app_storage();
+        app_storage_ks
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![
+                        seed_dm_group(&pending_group, &alice.account_id_hex, &stranger, true),
+                        seed_dm_group(
+                            &killswitch_group,
+                            &alice.account_id_hex,
+                            &killswitch_stranger,
+                            true,
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                100,
+                140,
+            )
+            .unwrap();
+        app_storage_ks
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &app.account_storage("alice").unwrap(),
+            &app.shared_storage().unwrap(),
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+        let ks_input = app_storage_ks
+            .chat_presentation_input(&killswitch_group)
+            .unwrap()
+            .unwrap();
+        let (ks_selected, _) = super::super::avatar::selected_identity(
+            &app,
+            &ks_input,
+            &alice.account_id_hex,
+            &killswitch_stranger,
+        )
+        .unwrap();
+        let ks_target = app_storage_ks
+            .avatar_target_presentation(
+                &killswitch_group,
+                Some(&killswitch_stranger),
+                &ks_selected,
+                now,
+            )
+            .unwrap()
+            .unwrap()
+            .target;
         runtime.shutdown_and_close().await.unwrap();
 
-        // Process-wide `disable_public_avatar_acquisition` (`acquire_public_avatars = false`)
-        // still holds even explicit taps and claims nothing.
         let disabled_config = MarmotAppConfig {
             attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
             acquire_public_avatars: false,
@@ -1724,11 +1811,15 @@ mod tests {
                 .unwrap()
         );
         let still_held = disabled_runtime
-            .request_explicit_avatar_assets("alice", vec![identity_target])
+            .request_explicit_avatar_assets("alice", vec![identity_target, ks_target])
             .await
             .unwrap();
         assert_eq!(
             still_held[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        assert_eq!(
+            still_held[1].acquisition,
             Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
         );
         let disabled_storage = disabled_app.account_storage("alice").unwrap();
@@ -1749,7 +1840,82 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            !disabled_app_storage
+                .approved_avatar_owners()
+                .unwrap()
+                .contains(&killswitch_stranger),
+            "tap refused by acquire_public_avatars=false must not record owner approval"
+        );
         disabled_runtime.shutdown_and_close().await.unwrap();
+
+        // Re-enabling acquire_public_avatars later must NOT fetch the previously
+        // refused kill-switch tap under Restricted or AllMembers.
+        let reenabled_app =
+            crate::MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+        let reenabled_runtime = reenabled_app.runtime();
+        let gen3 = reenabled_runtime
+            .begin_network_class_update("alice")
+            .await
+            .unwrap();
+        assert!(
+            reenabled_runtime
+                .set_runtime_network_class("alice", gen3, RuntimeNetworkClass::Restricted)
+                .await
+                .unwrap()
+        );
+        let reenabled_storage = reenabled_app.account_storage("alice").unwrap();
+        let reenabled_app_storage = reenabled_storage.app_storage();
+        let reenabled_store_id = reenabled_app_storage.attachment_store_identity().unwrap();
+        let restricted_after = reenabled_runtime
+            .shared
+            .attachment_permissions
+            .avatar_work_filter(
+                &reenabled_store_id,
+                &alice.account_id_hex,
+                &reenabled_app,
+                AutomaticFetchPolicy::default(),
+            );
+        reenabled_app_storage
+            .sync_avatar_policy_holds(now, &restricted_after)
+            .unwrap();
+        assert!(
+            reenabled_app_storage
+                .claim_avatar_acquisition_filtered(now, &restricted_after)
+                .unwrap()
+                .is_none(),
+            "refused kill-switch tap must not wake up and bypass Restricted on restart"
+        );
+        let gen4 = reenabled_runtime
+            .begin_network_class_update("alice")
+            .await
+            .unwrap();
+        assert!(
+            reenabled_runtime
+                .set_runtime_network_class("alice", gen4, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+        let unmetered_after = reenabled_runtime
+            .shared
+            .attachment_permissions
+            .avatar_work_filter(
+                &reenabled_store_id,
+                &alice.account_id_hex,
+                &reenabled_app,
+                AutomaticFetchPolicy::default(),
+            );
+        reenabled_app_storage
+            .sync_avatar_policy_holds(now, &unmetered_after)
+            .unwrap();
+        assert!(
+            reenabled_app_storage
+                .claim_avatar_acquisition_filtered(now, &unmetered_after)
+                .unwrap()
+                .is_none(),
+            "refused kill-switch tap must not arm user_approved/approved_avatar_owners for Unmetered restart"
+        );
+        reenabled_runtime.shutdown_and_close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

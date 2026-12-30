@@ -599,7 +599,7 @@ Local-only read, up to 16 references and a 1-byte..16-MiB aggregate byte budget.
 
 **Current.**
 
-Clear durable avatar bytes and demand; later visible requests can acquire again.
+Clear durable avatar bytes and acquisition rows; later visible requests can acquire again. Explicit owner approvals (`approved_avatar_owners`) survive a cache clear and are revoked automatically if the account blocks that pubkey.
 
 </details>
 

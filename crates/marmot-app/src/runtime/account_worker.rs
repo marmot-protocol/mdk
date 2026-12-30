@@ -7038,6 +7038,17 @@ enum MediaHttpCompletion {
     },
 }
 
+/// Returns the allowed redirect-origin list when a `RemoteImage` avatar fetch
+/// was admitted solely because its initial URL matched a deployment-trusted
+/// origin, or `None` when arbitrary HTTPS redirects (still subject to dial
+/// safety) are permitted.
+fn remote_avatar_trusted_redirect_origins(
+    restrict_redirects: bool,
+    trusted_origins: &[String],
+) -> Option<Vec<String>> {
+    restrict_redirects.then(|| trusted_origins.to_vec())
+}
+
 fn schedule_avatar_acquisition(
     client: &AppClient,
     shared: &RuntimeSharedServices,
@@ -7092,7 +7103,10 @@ fn schedule_avatar_acquisition(
                     // When TrustedServersOnly admitted this avatar solely because
                     // its initial URL was on a deployment-trusted origin, enforce
                     // that every redirect hop stays within those origins too.
-                    let redirect_origins = restrict_redirects.then_some(trusted_origins);
+                    let redirect_origins = remote_avatar_trusted_redirect_origins(
+                        restrict_redirects,
+                        &trusted_origins,
+                    );
                     if explicit_request {
                         // Explicit user tap bypasses automatic fetch policy leases
                         // (process-wide `acquire_public_avatars` and `user_blocks`
@@ -12219,6 +12233,22 @@ mod tests {
             "explicit tap under Restricted mode must bypass the automatic lease and reach dial-safety fetch, got: {result:?}"
         );
         runtime.shutdown_and_close().await.unwrap();
+    }
+
+    #[test]
+    fn remote_avatar_trusted_redirect_origins_enforces_origins_only_when_restricted() {
+        let origins = vec![
+            "https://blossom.primal.net".to_owned(),
+            "https://blossom.ditto.pub".to_owned(),
+        ];
+        assert_eq!(
+            remote_avatar_trusted_redirect_origins(true, &origins),
+            Some(origins.clone())
+        );
+        assert_eq!(
+            remote_avatar_trusted_redirect_origins(false, &origins),
+            None
+        );
     }
 
     #[test]
