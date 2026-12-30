@@ -27740,7 +27740,7 @@ async fn group_changes_refuse_while_epoch_gap_recovery_holds_the_group() {
         .maintenance_obligation(&obligation.id)
         .unwrap()
         .unwrap();
-    assert_eq!(held.last_failure_code.as_deref(), Some("epoch_gap_hold"));
+    assert_eq!(held.last_failure_code.as_deref(), Some("caller_hold"));
 
     assert_eq!(client.runtime.group_record(&group_id).unwrap().epoch, epoch);
     assert_eq!(relay.published_event_ids().len(), publishes);

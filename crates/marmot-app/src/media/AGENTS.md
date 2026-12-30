@@ -114,7 +114,10 @@ reconciliation see [`../../AGENTS.md`](../../AGENTS.md). Module paths below are 
   `rebind_attachment_uploads`, which moves `group_id_hex`, `slot_json` and `source_epoch` together: the promotion and
   staged-upload joins match on all three, and checks that match on the slot alone follow it, since the slot moves too.
   The epoch is the lineage head's (`resolve_group_id`), so an upload a ReInit overtook moves to the successor
-  (mdk#4194).
+  (mdk#4194). This device must not overtake its own uploads: `client/upload_holds.rs` holds a chat's session maintenance
+  commits while one runs, and 60 s longer when the host sends the references itself, for at most an hour per chat
+  however many uploads follow each other (mdk#4161). The run and the due read must take their held groups from the same
+  `upload_held_groups`. Never hold a user's own request or a device removal there.
 - Downloaded attachment bodies are retained in the account's encrypted media store (`media-store` crate,
   `MarmotApp::account_media_store`, one per account; mdk#2314). Callers pass the database handle they already hold, so
   creating a store never opens a database; creation is admitted under the storage lifecycle guard like an open. Every media store call (publish, reuse check, reads,

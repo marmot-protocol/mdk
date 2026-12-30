@@ -131,6 +131,7 @@ mod small_state;
 mod sync;
 #[cfg(test)]
 pub(crate) mod upload_cleanup_tests;
+pub(crate) mod upload_holds;
 pub(crate) mod welcome_route_lookups;
 pub(crate) mod welcome_waves;
 pub(crate) mod worker_due;
@@ -668,6 +669,9 @@ pub(crate) struct EncryptedMediaUploadFinish {
     /// The server rules of the payload the host handed over, which a
     /// re-upload keeps so a server that took the first upload takes it too.
     rules: crate::media::UploadRules,
+    /// Keeps this device from overtaking the upload with its own maintenance
+    /// commits (mdk#4161).
+    hold: upload_holds::UploadHold,
 }
 
 /// How many times an upload whose group moved to a new epoch while it was on
@@ -1273,6 +1277,12 @@ pub struct AppClient {
     pub(crate) relay_plane: MarmotRelayPlane,
     pub(crate) transport_signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
     pub(crate) blossom_http_transport: BlossomHttpTransport,
+    /// The chats whose maintenance commits wait for an upload (mdk#4161).
+    pub(crate) upload_holds: upload_holds::UploadHolds,
+    /// Each chat's latest key rotation its user asked for, which waits for no
+    /// upload. It may be one that was open already and kept its own trigger;
+    /// only such a one waits for uploads again after a restart.
+    pub(crate) requested_rotations: HashMap<GroupId, MessageId>,
     pub(crate) state: AccountState,
     /// O(1) membership index over `state.seen_events`, kept in lockstep by
     /// `remember_seen_event` (which removes pruned ring entries from it).
@@ -2380,11 +2390,10 @@ impl AppClient {
 
     pub fn schedule_manual_self_update(&mut self, group_id: &GroupId) -> Result<String, AppError> {
         let group_id = &self.resolve_existing_group(group_id)?;
-        Ok(hex::encode(
-            self.runtime
-                .schedule_manual_self_update(group_id)?
-                .as_slice(),
-        ))
+        let id = self.runtime.schedule_manual_self_update(group_id)?;
+        self.requested_rotations
+            .insert(group_id.clone(), id.clone());
+        Ok(hex::encode(id.as_slice()))
     }
 
     pub fn periodic_maintenance_policy(
@@ -2559,7 +2568,7 @@ impl AppClient {
         });
         // An early return would drop the span and the sweep observation,
         // recording them as cancelled rather than failed.
-        let held = match prepared {
+        let mut held = match prepared {
             Ok(held) => held,
             Err(error) => {
                 // The device-group passes after this did not run: what they
@@ -2600,6 +2609,11 @@ impl AppClient {
             self.maintenance_step(crate::RuntimePerformanceOperation::WorkerMaintenanceSession);
         let pq_hold = self.post_quantum_push_hold();
         self.runtime.set_post_quantum_upgrade_hold(pq_hold);
+        held.extend(
+            self.upload_held_groups()
+                .into_iter()
+                .map(|(group, _)| group),
+        );
         let effects = boxed(|| self.runtime.run_due_maintenance_holding(&held)).await;
         finish_maintenance_step(
             session,
@@ -7885,6 +7899,11 @@ impl AppClient {
                 server,
                 reuploads: 0,
                 rules,
+                hold: upload_holds::UploadHold::new(
+                    self.upload_holds.clone(),
+                    self.app.clone(),
+                    group_id.clone(),
+                ),
             },
         ))
     }
@@ -8024,6 +8043,7 @@ impl AppClient {
         let storage = self.account_storage()?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
         finish.group_id = group_id.clone();
+        finish.hold.move_to(&group_id);
         finish.source_epoch = source_epoch;
         finish.media_secret = media_secret.clone();
         finish.reuploads += 1;
@@ -8060,7 +8080,7 @@ impl AppClient {
     /// the descriptors disarms it once the caller has them.
     pub(crate) async fn finish_encrypted_media_upload(
         &mut self,
-        finish: EncryptedMediaUploadFinish,
+        mut finish: EncryptedMediaUploadFinish,
         mut result: MediaUploadResult,
         mut uploads: crate::media::outgoing::OutgoingUploads,
     ) -> Result<
@@ -8079,6 +8099,7 @@ impl AppClient {
             }
             // Upload only: the host sends the references later, and admission
             // then protects the bound uploads; unsent ones expire.
+            finish.hold.hand_over();
             return Ok((result, Some(uploads)));
         }
         uploads.detach_mirror_host_cancel();

@@ -6955,10 +6955,7 @@ async fn held_group_defers_a_due_self_update_until_the_hold_lifts() {
     }
     let obligation = stored_obligation(&runtime, &obligation_id);
     assert_eq!(obligation.phase, cgka_traits::MaintenancePhase::Retry);
-    assert_eq!(
-        obligation.last_failure_code.as_deref(),
-        Some("epoch_gap_hold")
-    );
+    assert_eq!(obligation.last_failure_code.as_deref(), Some("caller_hold"));
     assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
     // mdk#3265: held, the rotation is due exactly when its hold ends, a
     // minute from now and before anything else here, not every 15 s;
@@ -7741,7 +7738,7 @@ async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_i
         .session()
         .put_maintenance_obligation(&cgka_traits::MaintenanceObligation {
             attempt_count: 1,
-            last_failure_code: Some("epoch_gap_hold".into()),
+            last_failure_code: Some("caller_hold".into()),
             ..post_join_obligation(
                 runtime.session(),
                 &group_id,
