@@ -71,6 +71,10 @@ mod sqlite_delegates {
     }
 
     impl MemberValidationCacheStorage for FaultStorage {
+        fn try_put_validated_tree_markers(&self, markers: &[(GroupId, u64, Vec<u8>)]) {
+            self.inner.try_put_validated_tree_markers(markers);
+        }
+
         forward_sqlite! {
             fn put_validated_tree_marker(
                 &self,

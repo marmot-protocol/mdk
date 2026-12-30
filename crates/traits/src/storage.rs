@@ -1117,6 +1117,13 @@ pub trait WelcomeStorage {
 pub trait MemberValidationCacheStorage {
     fn put_validated_tree_marker(&self, group_id: &GroupId, marker: &[u8]) -> StorageResult<()>;
     fn validated_tree_marker(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>>;
+
+    /// Best-effort cache of up to four (group, pre-load MLS write generation,
+    /// validated marker) entries. Skip if busy or inside another transaction.
+    /// Recheck [`StorageProvider::mls_group_write_generation`] under the writer
+    /// lock and persist only unchanged entries in one independent transaction.
+    /// Providers without this support leave the cache untouched.
+    fn try_put_validated_tree_markers(&self, _markers: &[(GroupId, u64, Vec<u8>)]) {}
 }
 
 // ── AccountDeviceSignerStorage ─────────────────────────────────────────────

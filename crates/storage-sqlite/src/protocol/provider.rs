@@ -32,13 +32,8 @@ impl StorageProvider for SqliteAccountStorage {
     }
 
     fn mls_group_write_generation(&self, group_id: &cgka_traits::types::GroupId) -> Option<u64> {
-        // Packed like `mls_write_generation`, with this connection's half
-        // counting only the group's own OpenMLS writes and the writes that
-        // move every group (rollbacks, restores, wipes).
-        let group_key = crate::protocol::openmls_storage::mls_group_key(group_id).ok()?;
-        let data_version = self.openmls_data_version().ok()?;
-        let own = self.connection.openmls_group_write_generation(&group_key) & 0xffff_ffff;
-        Some((data_version << 32) | own)
+        let conn = self.lock().ok()?;
+        self.mls_group_write_generation_on(&conn, group_id)
     }
 
     fn group_write_generation(
@@ -53,7 +48,7 @@ impl StorageProvider for SqliteAccountStorage {
         // Snapshot capture/replacement/release also bump this counter; foreign
         // protocol commits are covered by the packed `cgka_openmls_write_epoch`
         // foreign half.
-        let data_version = self.openmls_data_version()?;
+        let data_version = self.openmls_data_version(&*self.lock()?)?;
         let own = self.connection.openmls_write_generation() & 0xffff_ffff;
         Ok((data_version << 32) | own)
     }
@@ -259,6 +254,20 @@ pub(crate) fn install_openmls_write_epoch_tracker(
 }
 
 impl SqliteAccountStorage {
+    pub(super) fn mls_group_write_generation_on(
+        &self,
+        conn: &rusqlite::Connection,
+        group_id: &cgka_traits::types::GroupId,
+    ) -> Option<u64> {
+        // Packed like `mls_write_generation`, with this connection's half
+        // counting only the group's own OpenMLS writes and the writes that
+        // move every group (rollbacks, restores, wipes).
+        let group_key = crate::protocol::openmls_storage::mls_group_key(group_id).ok()?;
+        let data_version = self.openmls_data_version(conn).ok()?;
+        let own = self.connection.openmls_group_write_generation(&group_key) & 0xffff_ffff;
+        Some((data_version << 32) | own)
+    }
+
     /// The upper half of the OpenMLS write generations.
     /// Tracks committed writes by other connections or processes to the
     /// protocol tables backing cached MLS groups, past peel contexts, and
@@ -269,8 +278,7 @@ impl SqliteAccountStorage {
     /// moving this epoch, avoiding cross-connection cache wipes. Each half
     /// wraps at 2^32; a wrap between two reads of the same cache entry is not
     /// a realistic event.
-    fn openmls_data_version(&self) -> StorageResult<u64> {
-        let conn = self.lock()?;
+    fn openmls_data_version(&self, conn: &rusqlite::Connection) -> StorageResult<u64> {
         let data_version: i64 = conn
             .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
             .storage()?;
