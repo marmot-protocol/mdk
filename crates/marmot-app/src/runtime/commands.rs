@@ -470,16 +470,8 @@ impl AccountManager {
     }
 
     pub(super) fn spawn_invite_catch_up(&self, command: WorkerCommands) {
-        let mut tasks = self
-            .invite_catch_up_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tasks.handles.retain(|task| !task.is_finished());
-        if !tasks.accepting {
-            return;
-        }
         let post_mutation = self.clone();
-        let handle = tokio::spawn(async move {
+        super::TrackedRuntimeTasks::spawn(&self.invite_catch_up_tasks, async move {
             let catch_up_started_at = PerformanceTimer::start();
             let catch_up = post_mutation.catch_up_account_commands(vec![command]).await;
             post_mutation.shared.observer.performance().record(
@@ -496,7 +488,6 @@ impl AccountManager {
                 );
             }
         });
-        tasks.handles.push(handle);
     }
 
     /// Refresh the affected account after an irreversible mutation without
@@ -524,16 +515,8 @@ impl AccountManager {
     }
 
     pub(super) fn spawn_create_catch_up(&self, command: WorkerCommands) {
-        let mut tasks = self
-            .invite_catch_up_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tasks.handles.retain(|task| !task.is_finished());
-        if !tasks.accepting {
-            return;
-        }
         let manager = self.clone();
-        let handle = tokio::spawn(async move {
+        super::TrackedRuntimeTasks::spawn(&self.invite_catch_up_tasks, async move {
             let mut stopping = manager.shared.lifecycle().subscribe_shutdown();
             // Test-only barrier (`test-policy-overrides`): lets integration
             // tests prove the caller returned while this catch-up was still
@@ -579,7 +562,6 @@ impl AccountManager {
                 );
             }
         });
-        tasks.handles.push(handle);
     }
 
     /// Create the group and return its canonical id. Invitation delivery is

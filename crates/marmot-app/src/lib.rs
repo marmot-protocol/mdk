@@ -2951,14 +2951,19 @@ impl MarmotApp {
                 drop(rejected);
             }
         };
-        if let Some(tasks) = tasks {
-            tasks.spawn_blocking(run_open);
-        } else {
-            tokio::task::spawn_blocking(run_open);
-        }
-        let open = open_rx
-            .await
-            .map_err(|_| AppError::BlockingTask("blocking account open task failed".into()))??;
+        let open = {
+            let _open_task = if let Some(tasks) = tasks {
+                tasks.spawn_blocking(run_open);
+                None
+            } else {
+                Some(tokio_util::task::AbortOnDropHandle::new(
+                    tokio::task::spawn_blocking(run_open),
+                ))
+            };
+            open_rx
+                .await
+                .map_err(|_| AppError::BlockingTask("blocking account open task failed".into()))??
+        };
         enter_stage(startup_progress, AccountStartupStage::ClientRestore);
         if let Some(lifecycle) = &lifecycle {
             lifecycle.ensure_running()?;

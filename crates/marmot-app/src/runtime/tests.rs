@@ -12416,3 +12416,142 @@ async fn pause_maintenance_keeps_hourly_keep_media_expiry_running() {
     drop(storage);
     runtime.shutdown_and_close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_closes_and_drains_moderation_retry_and_unlink_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = MarmotAppRuntime::new(MarmotApp::with_relay(dir.path(), "wss://relay.example"));
+    let (mod_release_tx, mod_release_rx) = oneshot::channel::<()>();
+    let (mod_done_tx, mut mod_done_rx) = oneshot::channel::<()>();
+    assert!(TrackedRuntimeTasks::spawn(
+        &runtime.moderation_retry_tasks,
+        async move {
+            let _ = mod_release_rx.await;
+            let _ = mod_done_tx.send(());
+        },
+    ));
+
+    let (unlink_release_tx, unlink_release_rx) = oneshot::channel::<()>();
+    let (unlink_done_tx, mut unlink_done_rx) = oneshot::channel::<()>();
+    let accounts_for_unlink = runtime.accounts.clone();
+    assert!(TrackedRuntimeTasks::spawn(
+        &runtime.accounts.unlink_tasks,
+        async move {
+            let _ = unlink_release_rx.await;
+            // `worker_transactions` must not be held while `shutdown` drains
+            // `unlink_tasks`, or an in-flight `deactivate_account_marking` would
+            // deadlock waiting for it.
+            assert!(
+                accounts_for_unlink.worker_transactions.try_lock().is_ok(),
+                "worker_transactions must be released before draining unlink_tasks"
+            );
+            let _ = unlink_done_tx.send(());
+        },
+    ));
+
+    let shutdown_runtime = runtime.clone();
+    let shutdown = tokio::spawn(async move {
+        shutdown_runtime.shutdown().await;
+    });
+
+    // Wait until shutdown closes moderation_retry_tasks and blocks on the tracked task.
+    timeout(Duration::from_secs(5), async {
+        while runtime
+            .moderation_retry_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepting
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("shutdown should close moderation_retry_tasks");
+    assert!(!shutdown.is_finished());
+    assert!(!TrackedRuntimeTasks::spawn(
+        &runtime.moderation_retry_tasks,
+        async {},
+    ));
+    let _ = mod_release_tx.send(());
+
+    // Wait until shutdown closes unlink_tasks and blocks on the tracked unlink task.
+    timeout(Duration::from_secs(5), async {
+        while runtime
+            .accounts
+            .unlink_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepting
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("shutdown should close unlink_tasks");
+    assert!(!shutdown.is_finished());
+    assert!(!TrackedRuntimeTasks::spawn(
+        &runtime.accounts.unlink_tasks,
+        async {},
+    ));
+    let _ = unlink_release_tx.send(());
+
+    timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("runtime shutdown should complete after releasing tracked tasks")
+        .expect("shutdown task should not panic");
+    assert!(mod_done_rx.try_recv().is_ok());
+    assert!(unlink_done_rx.try_recv().is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_closes_and_drains_conversation_window_acquire_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = MarmotAppRuntime::new(MarmotApp::with_relay(dir.path(), "wss://relay.example"));
+    let manager = runtime.accounts.clone();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+    let manager_for_task = manager.clone();
+    assert!(TrackedRuntimeTasks::spawn(
+        &manager.conversation_window_acquire_tasks,
+        async move {
+            let _ = release_rx.await;
+            // `conversation_window_acquire_tasks` call `worker_lane` -> `reconcile`,
+            // which acquires `worker_transactions`; shutdown must drain them first.
+            assert!(
+                manager_for_task.worker_transactions.try_lock().is_ok(),
+                "worker_transactions must not be held while draining conversation_window_acquire_tasks"
+            );
+            let _ = done_tx.send(());
+        },
+    ));
+
+    let shutdown_manager = manager.clone();
+    let shutdown = tokio::spawn(async move {
+        shutdown_manager.shutdown().await;
+    });
+
+    timeout(Duration::from_secs(5), async {
+        while manager
+            .conversation_window_acquire_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepting
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("shutdown should close conversation_window_acquire_tasks");
+    assert!(!shutdown.is_finished());
+    assert!(!TrackedRuntimeTasks::spawn(
+        &manager.conversation_window_acquire_tasks,
+        async {},
+    ));
+
+    let _ = release_tx.send(());
+    timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("manager shutdown should complete after releasing acquire task")
+        .expect("shutdown task should not panic");
+    assert!(done_rx.try_recv().is_ok());
+}

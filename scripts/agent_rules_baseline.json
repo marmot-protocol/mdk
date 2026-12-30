@@ -1,11 +1,5 @@
 {
   "version": 1,
   "comment": "Agent-rule violations that predate the gate, as `rule path` -> count. Only decreases are expected; see scripts/check_agent_rules.py.",
-  "violations": {
-    "detached-tokio-spawn crates/marmot-app/src/lib.rs": 1,
-    "detached-tokio-spawn crates/marmot-app/src/runtime/account_worker.rs": 1,
-    "detached-tokio-spawn crates/marmot-app/src/runtime/conversation_window.rs": 1,
-    "detached-tokio-spawn crates/marmot-app/src/runtime/mod.rs": 1,
-    "detached-tokio-spawn crates/marmot-app/src/runtime/moderation.rs": 1
-  }
+  "violations": {}
 }
