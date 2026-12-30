@@ -1906,14 +1906,10 @@ impl<S: StorageProvider> Engine<S> {
         Ok(tree_len.saturating_add(4096))
     }
 
-    /// Whether a `kind 479` sibling recovery Welcome carrying `request_id` has
-    /// already been durably installed (`MessageState::Processed`) into
-    /// `group_id`. Used on startup/maintenance and after automatic rejoin to
-    /// reconcile post-install app settlement idempotently across crashes.
-    pub fn sibling_recovery_request_installed(
+    fn has_processed_sibling_recovery_offer(
         &self,
         group_id: &GroupId,
-        request_id: &[u8; 32],
+        mut predicate: impl FnMut(&StoredSiblingRecoveryOffer) -> bool,
     ) -> Result<bool, EngineError> {
         let mut matched = false;
         self.storage.visit_messages_in_states(
@@ -1930,7 +1926,7 @@ impl<S: StorageProvider> Engine<S> {
                     return true;
                 }
                 if let Ok(offer) = StoredSiblingRecoveryOffer::decode(&transport.payload)
-                    && offer.request_id == *request_id
+                    && predicate(&offer)
                 {
                     matched = true;
                     return false;
@@ -1939,6 +1935,18 @@ impl<S: StorageProvider> Engine<S> {
             },
         )?;
         Ok(matched)
+    }
+
+    /// Whether a `kind 479` sibling recovery Welcome carrying `request_id` has
+    /// already been durably installed (`MessageState::Processed`) into
+    /// `group_id`. Used on startup/maintenance and after automatic rejoin to
+    /// reconcile post-install app settlement idempotently across crashes.
+    pub fn sibling_recovery_request_installed(
+        &self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> Result<bool, EngineError> {
+        self.has_processed_sibling_recovery_offer(group_id, |offer| offer.request_id == *request_id)
     }
 
     /// Whether `group_id` is currently eligible to build a requester-side
@@ -2004,31 +2012,10 @@ impl<S: StorageProvider> Engine<S> {
         // after `sibling_recovery_welcome_send_failed` re-sent the same
         // Welcome): visit `Processed` rows streaming and stop on the first
         // sibling-recovery Welcome carrying the exact same MLS Welcome bytes.
-        let mut matched = false;
-        self.storage.visit_messages_in_states(
-            group_id,
-            &[MessageState::Processed],
-            EpochId(0),
-            &mut |rec| {
-                let Ok(StoredMessagePayload::RawTransport(transport)) =
-                    StoredMessagePayload::decode(&rec.payload)
-                else {
-                    return true;
-                };
-                if transport.source.0 != SIBLING_RECOVERY_WELCOME_SOURCE {
-                    return true;
-                }
-                if let Ok(offer) = StoredSiblingRecoveryOffer::decode(&transport.payload)
-                    && let Ok(sw) = SiblingWelcome::decode(&offer.welcome)
-                    && sw.welcome.as_slice() == mls_welcome_bytes
-                {
-                    matched = true;
-                    return false;
-                }
-                true
-            },
-        )?;
-        Ok(matched)
+        self.has_processed_sibling_recovery_offer(group_id, |offer| {
+            SiblingWelcome::decode(&offer.welcome)
+                .is_ok_and(|sw| sw.welcome.as_slice() == mls_welcome_bytes)
+        })
     }
 
     fn encode_stored_offer(
