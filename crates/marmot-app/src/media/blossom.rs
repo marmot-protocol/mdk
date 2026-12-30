@@ -898,12 +898,20 @@ pub(super) async fn upload_blossom_attachment(
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
 ) -> Result<String, UploadFailure> {
+    // The host watches no upload of bytes it handed over.
+    let control = std::sync::Arc::<super::file_transfer::MediaFileTransferControl>::default();
+    let step = control.begin(
+        super::file_transfer::MediaFileTransferPhase::Uploading,
+        blob.len() as u64,
+        1,
+    );
     upload_blossom_file(
         server,
         &FileUploadBody::from_bytes(blob, digest),
         signer,
         transport,
-        std::sync::Arc::default(),
+        control,
+        step,
         UploadRules::Bytes,
     )
     .await
@@ -987,8 +995,6 @@ impl FileUploadBody {
     }
 }
 
-/// Streams one file-backed body to `server`. Reports progress as twice the
-/// body length plus the bytes sent, after the stage and hash passes.
 /// What a streamed upload asks of the server and its timing, by the kind of
 /// payload the host handed over. A re-upload after an epoch change keeps its
 /// first upload's rules, so a server that took the first one takes it too.
@@ -1006,17 +1012,18 @@ pub(crate) enum UploadRules {
 struct FileUploadOptions {
     rules: UploadRules,
     deadline: Duration,
-    report_progress: bool,
+    step: super::file_transfer::TransferStep,
 }
 
-/// Streams one staged body to `server` under `rules`. Reports progress as
-/// twice the body length plus the bytes sent, after the stage and hash passes.
+/// Streams one staged body to `server` under `rules`. Reports the bytes sent
+/// as the progress of `step`.
 pub(crate) async fn upload_blossom_file(
     server: &str,
     file: &FileUploadBody,
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+    step: super::file_transfer::TransferStep,
     rules: UploadRules,
 ) -> Result<String, UploadFailure> {
     let deadline = if rules == UploadRules::File {
@@ -1033,22 +1040,27 @@ pub(crate) async fn upload_blossom_file(
         FileUploadOptions {
             rules,
             deadline,
-            report_progress: true,
+            step,
         },
     )
     .await
 }
 
 /// Best-effort bounded mirror PUT of an already-uploaded staged body to a
-/// deployment trusted Blossom server. Preserves host cancellation without
-/// mutating upload byte progress, and bounds DNS, connect, and transfer under
-/// `deadline`.
+/// deployment trusted Blossom server. Preserves host cancellation, reports the
+/// bytes sent as the progress of `step`, and bounds DNS, connect, and transfer
+/// under `deadline`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each upload input is a distinct request parameter"
+)]
 pub(crate) async fn upload_blossom_file_mirror(
     server: &str,
     file: &FileUploadBody,
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+    step: super::file_transfer::TransferStep,
     rules: UploadRules,
     deadline: Duration,
 ) -> Result<String, AppError> {
@@ -1063,7 +1075,7 @@ pub(crate) async fn upload_blossom_file_mirror(
             FileUploadOptions {
                 rules,
                 deadline,
-                report_progress: false,
+                step,
             },
         ),
     )
@@ -1088,9 +1100,7 @@ async fn upload_blossom_file_inner(
     use futures::TryStreamExt;
     control.check()?;
     let mut sent = 0u64;
-    let total = file.len;
     let progress = control.clone();
-    let report_progress = options.report_progress;
     let (upload_progress, upload_observer) = tokio::sync::watch::channel(0u64);
     let stream_progress = upload_progress.clone();
     let stream = (file.open)()?.and_then(move |chunk| {
@@ -1101,9 +1111,7 @@ async fn upload_blossom_file_inner(
                 "media transfer cancelled",
             ))
         } else {
-            if report_progress {
-                progress.advance(total.saturating_mul(2).saturating_add(sent));
-            }
+            progress.advance_step(options.step, sent);
             if !chunk.is_empty() {
                 stream_progress.send_replace(sent);
             }

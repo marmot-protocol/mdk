@@ -1,6 +1,7 @@
 use crate::MarmotStatus;
 use crate::file_media::*;
 use crate::types::common::MarmotStringArray;
+use crate::types::media::{MarmotMediaFileTransferPhase, MarmotMediaFileTransferProgress};
 
 #[test]
 fn file_control_and_upload_out_preflight_are_null_safe() {
@@ -29,6 +30,29 @@ fn file_control_and_upload_out_preflight_are_null_safe() {
             MarmotStatus::Ok
         );
         assert_eq!(bytes, 0);
+        let mut progress = MarmotMediaFileTransferProgress {
+            phase: MarmotMediaFileTransferPhase::Finishing,
+            phase_bytes: 42,
+            phase_total_bytes: 42,
+            attempt: 42,
+        };
+        assert_eq!(
+            marmot_media_file_transfer_control_progress(handle, &mut progress),
+            MarmotStatus::Ok
+        );
+        assert_eq!(progress.phase, MarmotMediaFileTransferPhase::Preparing);
+        assert_eq!(
+            (
+                progress.phase_bytes,
+                progress.phase_total_bytes,
+                progress.attempt
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            marmot_media_file_transfer_control_progress(handle, std::ptr::null_mut()),
+            MarmotStatus::NullPointer
+        );
         assert_eq!(
             marmot_media_file_transfer_control_cancel(handle),
             MarmotStatus::Ok

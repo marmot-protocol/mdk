@@ -200,6 +200,7 @@ suspend fun compileConversationCommands(marmot: Marmot, account: String, group: 
             marmot.messageDraftAttachmentIfRevision(account, initial.draft.revision, "a")
             marmot.saveMessageDraftIfRevision(account, initial.draft.revision, "draft", null, emptyList())
             val control = MediaFileTransferControlFfi()
+            check(control.progress() == MediaFileTransferProgressFfi(MediaFileTransferPhaseFfi.PREPARING, 0uL, 0uL, 0u))
             val request = MessageDraftAttachmentFileRequestFfi("v", "/tmp/clip.mp4", null, "clip.mp4", "video/mp4",
                 null, null, null, emptyList())
             val staged = marmot.stageMessageDraftAttachmentFile(account, initial.draft.revision, request, control)

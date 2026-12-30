@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::blossom::{self, BlossomHttpTransport, FileUploadBody, UploadRules};
-use super::file_transfer::MediaFileTransferControl;
+use super::file_transfer::{MediaFileTransferControl, MediaFileTransferPhase};
 use crate::AppError;
 use crate::runtime::account_worker::WorkerTaskScope;
 
@@ -238,6 +238,7 @@ impl MirrorBatch {
                 .collect::<Vec<_>>();
             let candidates = servers.len();
             let (mut attempted, mut mirrored) = (0_usize, false);
+            let mut attempt = 0;
             for server in servers {
                 if control.is_cancelled() {
                     return;
@@ -247,6 +248,8 @@ impl MirrorBatch {
                     break;
                 };
                 attempted += 1;
+                attempt += 1;
+                let step = control.begin(MediaFileTransferPhase::Mirroring, job.body.len, attempt);
                 let started = tokio::time::Instant::now();
                 let outcome = blossom::upload_blossom_file_mirror(
                     &server.url,
@@ -254,6 +257,7 @@ impl MirrorBatch {
                     &job.upload_keys,
                     &self.transport,
                     control.clone(),
+                    step,
                     self.rules,
                     deadline,
                 )

@@ -260,10 +260,13 @@ pub unsafe extern "C" fn marmot_{prefix}_free(control:*mut {ty}) {{
                     .fields();
                 ensure!(
                     !fields.is_empty()
-                        && fields
-                            .iter()
-                            .all(|field| scalar(&field.as_type()).is_some()),
-                    "{name}::progress must contain only scalars for caller-owned output"
+                        && fields.iter().all(|field| match field.as_type() {
+                            Type::Enum { name, .. } => {
+                                ci.get_enum_definition(&name).is_some_and(|e| e.is_flat())
+                            }
+                            ty => scalar(&ty).is_some(),
+                        }),
+                    "{name}::progress must contain only scalars or flat enums for caller-owned output"
                 );
                 let mirror = owners
                     .mirrors

@@ -3662,7 +3662,11 @@ Create one owned control per file upload. The required output is checked and cle
 
 ### `marmot_media_file_transfer_control_processed_bytes`
 
-Read monotonic processed bytes into a required cleared output. It counts the copy into the encrypted media store, the digest pass and the transfer, including retries, so it can exceed the source length; this is not a percentage. Query concurrently without freeing the handle.
+Read monotonic processed bytes into a required cleared output. It counts the copy into the encrypted media store, the digest pass and the transfer, so it can exceed the source length; this is not a percentage, and it stands still while a body is sent again. Query concurrently without freeing the handle.
+
+### `marmot_media_file_transfer_control_progress`
+
+Write the current phase, its bytes and total for one file at a time, and the attempt into a required caller-owned output, for a progress bar. The bytes start again at 0 with each phase, file and attempt. A plain value: nothing to free, and it is left unwritten on an error. Query concurrently without freeing the handle. See the [shared contract](../marmot-uniffi/README.md#file-backed-media-upload) for each phase.
 
 ### `marmot_upload_media_files`
 

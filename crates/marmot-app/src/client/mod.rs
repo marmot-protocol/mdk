@@ -519,7 +519,8 @@ impl EncryptedMediaUploadHttp {
                     &tasks,
                 )
                 .await?;
-                uploads.set_mirror(mirrors.settle(control, &tasks).await?);
+                uploads.set_mirror(mirrors.settle(control.clone(), &tasks).await?);
+                control.begin(crate::MediaFileTransferPhase::Finishing, 0, 0);
                 result
             }
             crate::media::file_transfer::MediaUploadPayload::Bytes(mut request) => {
@@ -830,7 +831,8 @@ impl StagedReupload {
             tasks,
         )
         .await?;
-        uploads.set_mirror(mirrors.settle(control, tasks).await?);
+        uploads.set_mirror(mirrors.settle(control.clone(), tasks).await?);
+        control.begin(crate::MediaFileTransferPhase::Finishing, 0, 0);
         for attachment in &mut result.attachments {
             attachment.reference.source_epoch_identity = Some(self.source_epoch_identity.clone());
         }

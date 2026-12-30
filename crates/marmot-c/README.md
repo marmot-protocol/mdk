@@ -437,7 +437,9 @@ The field changes the reference layout, including records embedding it.
 Calls block; run them off the UI thread. Strings and request arrays must remain
 valid until return. Create one `MarmotMediaFileTransferControl` per call, query or
 cancel it from another thread, and free it only after all calls on the handle
-have returned. Results use the existing upload/submission deep-free functions.
+have returned. `marmot_media_file_transfer_control_progress` writes the phase, its
+bytes and the attempt to a caller-owned `MarmotMediaFileTransferProgress`, which
+holds no memory to free. Results use the existing upload/submission deep-free functions.
 No host path is included in published attachment metadata. A source the disk
 cannot hold returns `MARMOT_STATUS_STORAGE_FULL` before any upload.
 File-backed calls have no fixed worker-response timeout; per-endpoint network

@@ -154,6 +154,13 @@ int main(int argc, char **argv) {
     check(marmot_media_file_transfer_control_processed_bytes(control, &processed) == MARMOT_STATUS_OK,
           "file control progress read");
     check(processed == 0, "no bytes processed before transfer");
+    MarmotMediaFileTransferProgress progress;
+    memset(&progress, 0xff, sizeof progress);
+    check(marmot_media_file_transfer_control_progress(control, &progress) == MARMOT_STATUS_OK,
+          "file control phase read");
+    check(progress.phase == MARMOT_MEDIA_FILE_TRANSFER_PHASE_PREPARING && progress.phase_bytes == 0 &&
+              progress.phase_total_bytes == 0 && progress.attempt == 0,
+          "nothing is under way before transfer");
     check(marmot_media_file_transfer_control_cancel(control) == MARMOT_STATUS_OK,
           "file control cancellation");
     check(marmot_media_file_transfer_control_is_cancelled(control, &cancelled) == MARMOT_STATUS_OK,

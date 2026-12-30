@@ -373,10 +373,72 @@ impl From<MediaFileUploadRequestFfi> for marmot_app::MediaFileUploadRequest {
     }
 }
 
+/// What a file-backed media operation is doing now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MediaFileTransferPhaseFfi {
+    /// Copying one file, or not started yet.
+    Preparing,
+    /// Reading the copy of one file to find the digest of its ciphertext.
+    Encrypting,
+    /// Sending one ciphertext to a server, or waiting for that server's
+    /// answer once all of its bytes are sent.
+    Uploading,
+    /// Every server failed for now: waiting before asking some of them again.
+    Retrying,
+    /// Copying one uploaded ciphertext to a server of the deployment, which
+    /// may fail without failing the upload.
+    Mirroring,
+    /// Every file is uploaded: storing the result and, for an upload that also
+    /// sends, admitting its message.
+    Finishing,
+}
+
+impl From<marmot_app::MediaFileTransferPhase> for MediaFileTransferPhaseFfi {
+    fn from(value: marmot_app::MediaFileTransferPhase) -> Self {
+        use marmot_app::MediaFileTransferPhase as Phase;
+        match value {
+            Phase::Preparing => Self::Preparing,
+            Phase::Encrypting => Self::Encrypting,
+            Phase::Uploading => Self::Uploading,
+            Phase::Retrying => Self::Retrying,
+            Phase::Mirroring => Self::Mirroring,
+            Phase::Finishing => Self::Finishing,
+        }
+    }
+}
+
+/// Where a file-backed media operation stands. Its bytes start again at 0 with
+/// each phase, each file of the batch and each attempt, so a bar over them
+/// goes back when a body is sent again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MediaFileTransferProgressFfi {
+    pub phase: MediaFileTransferPhaseFfi,
+    /// Bytes handled in this phase, for this file and attempt.
+    pub phase_bytes: u64,
+    /// What `phase_bytes` counts up to; 0 while there is nothing to count.
+    /// A ciphertext is 16 bytes longer than its file.
+    pub phase_total_bytes: u64,
+    /// How often this file has been offered to a server in this phase, from 1.
+    /// While retrying, the attempts that failed so far; 0 in other phases.
+    pub attempt: u32,
+}
+
+impl From<marmot_app::MediaFileTransferProgress> for MediaFileTransferProgressFfi {
+    fn from(value: marmot_app::MediaFileTransferProgress) -> Self {
+        Self {
+            phase: value.phase.into(),
+            phase_bytes: value.phase_bytes,
+            phase_total_bytes: value.phase_total_bytes,
+            attempt: value.attempt,
+        }
+    }
+}
+
 /// Cancellation and progress for one file-backed media operation. Create one
-/// per operation; `processed_bytes` is monotonic across the copy into the
-/// account's encrypted media store, the digest pass over that copy and the
-/// body transfer, and is not a percentage. Cancellation observed before
+/// per operation. `progress` tells what it is doing and how far that is.
+/// `processed_bytes` is monotonic across the copy into the account's encrypted
+/// media store, the digest pass over that copy and the body transfer, and is
+/// not a percentage: it stands still while a body is sent again. Cancellation observed before
 /// message admission starts prevents publication. Admission is not
 /// interruptible once started; delivery follows the normal local-send status.
 #[derive(uniffi::Object)]
@@ -403,6 +465,10 @@ impl MediaFileTransferControlFfi {
 
     pub fn processed_bytes(&self) -> u64 {
         self.inner.processed_bytes()
+    }
+
+    pub fn progress(&self) -> MediaFileTransferProgressFfi {
+        self.inner.progress().into()
     }
 }
 

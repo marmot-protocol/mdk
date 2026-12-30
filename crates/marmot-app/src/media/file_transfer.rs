@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use openssl::symm::{Cipher, Crypter, Mode};
 use sha2::{Digest, Sha256};
@@ -159,11 +159,58 @@ impl MediaUploadPayload {
     }
 }
 
-/// One operation's cancellation and monotonic preparation/transfer counters.
+/// What a file transfer is doing now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaFileTransferPhase {
+    /// Copying one file, or not started yet.
+    #[default]
+    Preparing,
+    /// Reading the copy of one file to find the digest of its ciphertext.
+    Encrypting,
+    /// Sending one ciphertext to a server, or waiting for that server's
+    /// answer once all of its bytes are sent.
+    Uploading,
+    /// Every server failed for now: waiting before asking some of them again.
+    Retrying,
+    /// Copying one uploaded ciphertext to a server of the deployment, which
+    /// may fail without failing the upload.
+    Mirroring,
+    /// Every file is uploaded: storing the result and, for an upload that also
+    /// sends, admitting its message.
+    Finishing,
+}
+
+/// Where a file transfer stands. Unlike
+/// [`MediaFileTransferControl::processed_bytes`], the bytes start again at 0
+/// with each phase, each file and each attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaFileTransferProgress {
+    pub phase: MediaFileTransferPhase,
+    /// Bytes handled in this phase, for this file and attempt.
+    pub phase_bytes: u64,
+    /// What `phase_bytes` counts up to; 0 while there is nothing to count.
+    pub phase_total_bytes: u64,
+    /// How often this file has been offered to a server in this phase, from 1.
+    /// While retrying, the attempts that failed so far; 0 in other phases.
+    pub attempt: u32,
+}
+
+/// One run of a phase, which [`MediaFileTransferControl::begin`] starts. A
+/// later run takes its place, so that bytes still counted for it are dropped.
+#[derive(Clone, Copy)]
+pub(crate) struct TransferStep {
+    run: u64,
+    /// Where this run starts in the monotonic count, if it counts there.
+    processed_before: Option<u64>,
+}
+
+/// One operation's cancellation and preparation/transfer counters.
 #[derive(Default)]
 pub struct MediaFileTransferControl {
     cancelled: tokio_util::sync::CancellationToken,
     processed_bytes: AtomicU64,
+    /// The latest [`TransferStep`]'s run and progress.
+    progress: Mutex<(u64, MediaFileTransferProgress)>,
 }
 
 impl MediaFileTransferControl {
@@ -175,8 +222,60 @@ impl MediaFileTransferControl {
         self.cancelled.is_cancelled()
     }
 
+    /// The most bytes any pass has counted. It never goes back, so it stands
+    /// still while a body is sent again; see [`Self::progress`].
     pub fn processed_bytes(&self) -> u64 {
         self.processed_bytes.load(Ordering::Acquire)
+    }
+
+    /// The current phase and its own bytes and attempt. It keeps its last
+    /// value once the operation returned.
+    pub fn progress(&self) -> MediaFileTransferProgress {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+    }
+
+    /// Starts `phase` at 0 of `total` bytes.
+    pub(crate) fn begin(
+        &self,
+        phase: MediaFileTransferPhase,
+        total: u64,
+        attempt: u32,
+    ) -> TransferStep {
+        let mut current = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        current.0 += 1;
+        current.1 = MediaFileTransferProgress {
+            phase,
+            phase_bytes: 0,
+            phase_total_bytes: total,
+            attempt,
+        };
+        TransferStep {
+            run: current.0,
+            processed_before: match phase {
+                MediaFileTransferPhase::Preparing => Some(0),
+                MediaFileTransferPhase::Encrypting => {
+                    Some(total.saturating_sub(MEDIA_AEAD_TAG_BYTES))
+                }
+                MediaFileTransferPhase::Uploading => Some(total.saturating_mul(2)),
+                MediaFileTransferPhase::Retrying
+                | MediaFileTransferPhase::Mirroring
+                | MediaFileTransferPhase::Finishing => None,
+            },
+        }
+    }
+
+    /// Counts `bytes` in all for `step`.
+    pub(crate) fn advance_step(&self, step: TransferStep, bytes: u64) {
+        if let Some(before) = step.processed_before {
+            self.advance(before.saturating_add(bytes));
+        }
+        let mut current = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.0 == step.run {
+            current.1.phase_bytes = bytes;
+        }
     }
 
     pub(crate) async fn cancelled(&self) {
