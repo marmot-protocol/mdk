@@ -1784,8 +1784,12 @@ pub(super) fn run_transfer_pass(
             if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
                 app_storage.enable_attachment_automatic_history(&candidate)?;
             }
-            let Some(job) =
-                app_storage.claim_attachment_acquisition(&candidate, now, lease_until)?
+            let Some(job) = app_storage.claim_attachment_acquisition_matching(
+                &candidate,
+                now,
+                lease_until,
+                explicit,
+            )?
             else {
                 return Ok(None);
             };
@@ -1902,7 +1906,6 @@ pub(super) fn run_transfer_pass(
         // source-epoch key from the retained anchor; automatic work reads only
         // what projection and sync cached.
         let message = Some(source.message_id_hex.as_str());
-        let reference_for_reprepare = reference.clone();
         let allow_untrusted_locators = explicit
             || fetch_policy.host_policy == storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators;
         let prepared = (|| {
@@ -1921,7 +1924,7 @@ pub(super) fn run_transfer_pass(
                 allow_untrusted_locators,
             )
         })();
-        let mut prepared = match prepared {
+        let prepared = match prepared {
             Ok(Some(prepared)) => prepared,
             // Local readiness is not a failed transfer. Defer only this candidate,
             // preserving siblings and their attempts. The deferral streak is
@@ -1937,38 +1940,17 @@ pub(super) fn run_transfer_pass(
                 return Ok(more);
             }
         };
-        // A source change replaces the asset token. Claim rechecks the same
-        // token/source after preparation, so stale prepared material cannot run.
+        // A source change replaces the asset token, and a concurrent tap flips
+        // `explicit_request` from 0 to 1. `claim_attachment_acquisition_matching`
+        // refuses stale automatic claims without charging an attempt so the
+        // next pass admits the promoted row with explicit lease, size limit,
+        // and exclusive permits.
         let Some((job, media)) = claim()? else {
+            if !explicit && app_storage.attachment_request_is_explicit(&candidate)? {
+                return Ok(true);
+            }
             continue;
         };
-        // If a user tap promoted the row between preparation and claim, upgrade
-        // this claimed attempt immediately so it uses sender locators instead
-        // of running a stale trusted-only GET without the delayed-mirror marker.
-        let mut explicit = explicit;
-        let mut permission = permission;
-        if !explicit && app_storage.attachment_request_is_explicit(&candidate)? {
-            explicit = true;
-            permission = None;
-            if !allow_untrusted_locators {
-                let _ = client.cache_attachment_source_epoch_secret(
-                    &group,
-                    &source.message_id_hex,
-                    &reference_for_reprepare,
-                );
-                if let Ok(Some(upgraded)) = client
-                    .prepare_background_attachment_download_for_message(
-                        &group,
-                        message,
-                        reference_for_reprepare,
-                        max,
-                        true,
-                    )
-                {
-                    prepared = upgraded;
-                }
-            }
-        }
         let resume = crate::media::attachment_resume::AttachmentResume {
             explicit_permission: Default::default(),
             storage: storage.clone(),

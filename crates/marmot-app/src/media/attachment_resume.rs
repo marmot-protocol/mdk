@@ -251,29 +251,25 @@ impl AttachmentResume {
             return Err(retry("automatic attachment permission revoked"));
         }
         let this = self.clone();
-        let (allowed, paused_by_permission) = self
+        let outcome = self
             .tasks
             .spawn_blocking(move || {
-                let now = crate::unix_now_seconds();
-                let app = this.storage.app_storage();
-                let allowed = app.begin_attachment_network_attempt(&this.job, now)?;
-                let paused_by_permission = if allowed {
-                    false
-                } else {
-                    app.attachment_attempt_paused_by_permission(&this.job, now)?
-                };
-                Ok::<_, cgka_traits::storage::StorageError>((allowed, paused_by_permission))
+                this.storage
+                    .app_storage()
+                    .begin_attachment_network_attempt_outcome(&this.job, crate::unix_now_seconds())
             })
             .await
             .map_err(|_| stop("attachment admission task failed"))?
             .map_err(|_| stop("attachment admission failed"))?;
-        if !allowed {
-            if paused_by_permission {
-                return Err(retry("automatic attachment permission revoked"));
+        match outcome {
+            storage_sqlite::AttachmentNetworkAdmission::Admitted => Ok(()),
+            storage_sqlite::AttachmentNetworkAdmission::PermissionPaused => {
+                Err(retry("automatic attachment permission revoked"))
             }
-            return Err(stop("attachment network attempt not admitted"));
+            storage_sqlite::AttachmentNetworkAdmission::Refused => {
+                Err(stop("attachment network attempt not admitted"))
+            }
         }
-        Ok(())
     }
     /// Final progress keeps ciphertext units; only the receipt uses plaintext
     /// length. The ciphertext is on disk now (its wire checkpoint, or `held`

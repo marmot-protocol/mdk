@@ -275,6 +275,30 @@ impl AttachmentAcquisition {
     }
 }
 
+/// Settle an expired lease on an interrupted permission-paused or delayed-mirror
+/// lookup before checking eligibility or exhaustion, matching
+/// `resume_attachment_acquisitions`.
+fn settle_expired_attachment_lease(
+    conn: &rusqlite::Connection,
+    token: &[u8],
+    now: i64,
+) -> StorageResult<()> {
+    let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
+    conn.execute(
+        "UPDATE attachment_acquisition SET
+            acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END),
+            attempts=max(0,attempts-CASE WHEN untrusted_host_blocked=1 AND body_completed=0 THEN 1 ELSE 0 END),
+            state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 2 ELSE 0 END,
+            untrusted_host_blocked=CASE WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 1 ELSE 0 END,
+            due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE due END,
+            attempt=NULL
+         WHERE token=?1 AND state=1 AND due<=?2 AND (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0",
+        params![token, now, allow_sender],
+    )
+    .storage()?;
+    Ok(())
+}
+
 impl SqliteAppStorage {
     /// Read source changes without a history scan. Oversized descriptors are
     /// represented as null so the shared parser rejects them without allocation.
@@ -514,22 +538,7 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if !matches_store(&conn, reference)? { return Ok(None); }
-            // Settle an expired lease on an interrupted permission-paused or
-            // delayed-mirror lookup before checking eligibility so a failed
-            // completion write never parks an unrefunded row into state 5.
-            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
-            conn.execute(
-                "UPDATE attachment_acquisition SET
-                    acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END),
-                    attempts=max(0,attempts-CASE WHEN untrusted_host_blocked=1 AND body_completed=0 THEN 1 ELSE 0 END),
-                    state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 2 ELSE 0 END,
-                    untrusted_host_blocked=CASE WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 1 ELSE 0 END,
-                    due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE due END,
-                    attempt=NULL
-                 WHERE token=?1 AND state=1 AND due<=?2 AND (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0",
-                params![reference.token, now, allow_sender],
-            )
-            .storage()?;
+            settle_expired_attachment_lease(&conn, &reference.token, now)?;
             let row = conn.query_row(&format!("SELECT q.group_id_hex,q.message_id_hex,q.source_epoch,q.slot_json,
                 COALESCE((SELECT h.sender FROM attachment_history h
                     WHERE h.group_id_hex=q.group_id_hex AND h.message_id_hex=q.message_id_hex
@@ -635,6 +644,36 @@ impl SqliteAppStorage {
         now: u64,
         lease_until: u64,
     ) -> StorageResult<Option<AttachmentAcquisition>> {
+        self.claim_attachment_acquisition_inner(reference, now, lease_until, None)
+    }
+
+    /// Like [`Self::claim_attachment_acquisition`], but refuses to claim without
+    /// spending an attempt when `explicit_request` no longer matches
+    /// `expected_explicit` (e.g., a user tap promoted an automatic row between
+    /// preparation and claim), letting the worker re-admit it with explicit
+    /// lease, size limit, and exclusive transfer permits.
+    pub fn claim_attachment_acquisition_matching(
+        &self,
+        reference: &AttachmentAssetRef,
+        now: u64,
+        lease_until: u64,
+        expected_explicit: bool,
+    ) -> StorageResult<Option<AttachmentAcquisition>> {
+        self.claim_attachment_acquisition_inner(
+            reference,
+            now,
+            lease_until,
+            Some(expected_explicit),
+        )
+    }
+
+    fn claim_attachment_acquisition_inner(
+        &self,
+        reference: &AttachmentAssetRef,
+        now: u64,
+        lease_until: u64,
+        expected_explicit: Option<bool>,
+    ) -> StorageResult<Option<AttachmentAcquisition>> {
         if lease_until <= now {
             return Err(invalid("attachment lease must end after now"));
         }
@@ -645,22 +684,7 @@ impl SqliteAppStorage {
             if !matches_store(&conn, reference)? {
                 return Ok(None);
             }
-            // Settle an expired lease on an interrupted permission-paused or
-            // mirror lookup before checking exhaustion, matching
-            // `resume_attachment_acquisitions` and `prepare_attachment_acquisition`.
-            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
-            conn.execute(
-                "UPDATE attachment_acquisition SET
-                    acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END),
-                    attempts=max(0,attempts-CASE WHEN untrusted_host_blocked=1 AND body_completed=0 THEN 1 ELSE 0 END),
-                    state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 2 ELSE 0 END,
-                    untrusted_host_blocked=CASE WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 1 ELSE 0 END,
-                    due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE due END,
-                    attempt=NULL
-                 WHERE token=?1 AND state=1 AND due<=?2 AND (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0",
-                params![reference.token, now, allow_sender],
-            )
-            .storage()?;
+            settle_expired_attachment_lease(&conn, &reference.token, now)?;
             // A completed body or exhausted budget must survive lease recovery.
             conn.execute("UPDATE attachment_acquisition SET state=4,due=NULL,attempt=NULL WHERE token=?1 AND due<=?2 AND state<>3 AND (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts>=4))", params![reference.token, now]).storage()?;
             let claimable: bool = conn
@@ -685,6 +709,18 @@ impl SqliteAppStorage {
                 )
                 .storage()?;
                 return Ok(None);
+            }
+            if let Some(expected_explicit) = expected_explicit {
+                let actual_explicit: bool = conn
+                    .query_row(
+                        "SELECT explicit_request FROM attachment_acquisition WHERE token=?1",
+                        [&reference.token],
+                        |r| r.get(0),
+                    )
+                    .storage()?;
+                if actual_explicit != expected_explicit {
+                    return Ok(None);
+                }
             }
             // A new admitted attempt discards a crash-interrupted import, never
             // another active lease or a verified retained body.
@@ -1257,8 +1293,9 @@ pub use storage_usage::{
 
 mod controls;
 pub use controls::{
-    AttachmentDownloadPolicy, AttachmentTransferFrame, AttachmentTransferState,
-    AttachmentTransferStatus, ReadmitAdmission, STORAGE_READMIT_MARGIN_BYTES,
+    AttachmentDownloadPolicy, AttachmentNetworkAdmission, AttachmentTransferFrame,
+    AttachmentTransferState, AttachmentTransferStatus, ReadmitAdmission,
+    STORAGE_READMIT_MARGIN_BYTES,
 };
 
 mod outgoing;

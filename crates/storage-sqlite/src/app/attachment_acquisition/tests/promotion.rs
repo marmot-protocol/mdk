@@ -2687,12 +2687,13 @@ fn settlement_handles_null_sent_at_paused_404_and_tap_before_fail() {
         .unwrap();
     assert_eq!(host_row(&store, &asset), (4, None, 1, 1, 0));
 
-    // 2. 404 arriving while permission_paused=1 refunds and parks in state=5.
+    // 2. 404 arriving while permission_paused=1 refunds and parks in state=5
+    //    without writing the 120s automatic mirror delay into retry_not_before.
     let (store2, app2, asset2) = requested("paused-404-await-copy");
     app2.enable_attachment_automatic_history(&asset2).unwrap();
-    let job2 = claim(&app2, &asset2, 30, 90);
-    app2.pause_automatic_attachments(32).unwrap();
-    app2.block_attachment_untrusted_host_with_wait(&job2, 35, true)
+    let job2 = claim(&app2, &asset2, 130, 190);
+    app2.pause_automatic_attachments(132).unwrap();
+    app2.block_attachment_untrusted_host_with_wait(&job2, 135, true)
         .unwrap();
     assert_eq!(host_row(&store2, &asset2), (5, None, 1, 0, 0));
     let paused_flag: i64 = store2
@@ -2705,6 +2706,23 @@ fn settlement_handles_null_sent_at_paused_404_and_tap_before_fail() {
         )
         .unwrap();
     assert_eq!(paused_flag, 1);
+    // An explicit tap after the pause cooldown (132 + 15 = 147) must be
+    // immediately due and claimable at 150 without waiting behind the 120s
+    // automatic mirror delay (135 + 120 = 255), and a stale automatic claim
+    // must be refused without charging an attempt.
+    assert!(app2.promote_attachment_demand(&asset2, 150).unwrap());
+    assert_eq!(host_row(&store2, &asset2), (0, Some(150), 0, 0, 0));
+    assert!(
+        app2.claim_attachment_acquisition_matching(&asset2, 150, 210, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host_row(&store2, &asset2), (0, Some(150), 0, 0, 0));
+    assert!(
+        app2.claim_attachment_acquisition_matching(&asset2, 150, 210, true)
+            .unwrap()
+            .is_some()
+    );
 
     // 3. Tap/Retry after permission pause but before fail_attachment_acquisition
     //    clears permission_paused=0 while keeping untrusted_host_blocked=1;

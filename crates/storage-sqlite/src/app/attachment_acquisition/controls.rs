@@ -144,6 +144,21 @@ struct PolicyBlockSettlement {
     refund_delayed_mirror_lookup: bool,
 }
 
+/// Outcome of checking and charging one attachment network attempt inside a
+/// single SQLite transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentNetworkAdmission {
+    /// Network attempt admitted and charged.
+    Admitted,
+    /// Refused strictly because automatic permission was revoked (paused or
+    /// disabled) while lease, cancellation, receipt, and the 64-request cap
+    /// were still eligible.
+    PermissionPaused,
+    /// Refused for any other reason (exhausted network cap, cancelled,
+    /// superseded lease, or completed body).
+    Refused,
+}
+
 impl SqliteAppStorage {
     /// Pause automatic network work without invalidating verified publication.
     /// A live claim stays charged until its interrupted owner settles; promotion
@@ -312,43 +327,60 @@ impl SqliteAppStorage {
         job: &AttachmentAcquisition,
         now: u64,
     ) -> StorageResult<bool> {
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            if !partial::valid_attempt(&conn, job, now)? { return Ok(false); }
-            Ok(conn.execute(&format!("UPDATE attachment_acquisition AS q SET network_attempts=min(network_attempts+automatic_history,2147483647)
-                WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
-                AND (automatic_history=0 OR network_attempts<64) AND permission_paused=0 AND (explicit_request=1 OR COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=1) AND {}",super::outgoing::STAGED_UPLOAD_MATCH),
-                [&job.reference.token]).storage()? == 1)
-        })
+        Ok(self.begin_attachment_network_attempt_outcome(job, now)?
+            == AttachmentNetworkAdmission::Admitted)
     }
 
-    /// Whether a live attempt's network admission was refused strictly because
-    /// automatic permission was revoked (paused or disabled) while its lease,
-    /// body receipt, cancellation state, and network-attempt cap were still
-    /// eligible. Returns `false` when `network_attempts >= 64` so a genuinely
-    /// exhausted network cap still holds.
-    pub fn attachment_attempt_paused_by_permission(
+    /// Check eligibility and charge one network attempt in a single SQLite
+    /// transaction, distinguishing automatic permission revocation from a
+    /// genuinely exhausted network cap or stale/cancelled lease.
+    pub fn begin_attachment_network_attempt_outcome(
         &self,
         job: &AttachmentAcquisition,
         now: u64,
-    ) -> StorageResult<bool> {
-        let conn = self.lock()?;
-        if !partial::valid_publication_attempt(&conn, job, now)? {
-            return Ok(false);
-        }
-        conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM attachment_acquisition AS q
-                 WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
-                   AND (automatic_history=0 OR network_attempts<64)
-                   AND (permission_paused=1 OR (explicit_request=0 AND COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=0))
-                   AND {})",
-                super::outgoing::STAGED_UPLOAD_MATCH
-            ),
-            [&job.reference.token],
-            |r| r.get(0),
-        )
-        .storage()
+    ) -> StorageResult<AttachmentNetworkAdmission> {
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if !partial::valid_publication_attempt(&conn, job, now)? {
+                return Ok(AttachmentNetworkAdmission::Refused);
+            }
+            let admitted = conn
+                .execute(
+                    &format!(
+                        "UPDATE attachment_acquisition AS q SET network_attempts=min(network_attempts+automatic_history,2147483647)
+                         WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
+                           AND (automatic_history=0 OR network_attempts<64) AND permission_paused=0
+                           AND (explicit_request=1 OR COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=1)
+                           AND {}",
+                        super::outgoing::STAGED_UPLOAD_MATCH
+                    ),
+                    [&job.reference.token],
+                )
+                .storage()?
+                == 1;
+            if admitted {
+                return Ok(AttachmentNetworkAdmission::Admitted);
+            }
+            let paused_by_permission: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM attachment_acquisition AS q
+                         WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
+                           AND (automatic_history=0 OR network_attempts<64)
+                           AND (permission_paused=1 OR (explicit_request=0 AND COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=0))
+                           AND {})",
+                        super::outgoing::STAGED_UPLOAD_MATCH
+                    ),
+                    [&job.reference.token],
+                    |r| r.get(0),
+                )
+                .storage()?;
+            Ok(if paused_by_permission {
+                AttachmentNetworkAdmission::PermissionPaused
+            } else {
+                AttachmentNetworkAdmission::Refused
+            })
+        })
     }
 
     /// Record a verified body receipt before publication. A crash or retention
@@ -994,19 +1026,22 @@ impl SqliteAppStorage {
                     .clamp(TRUSTED_COPY_MIN_DELAY_SECONDS, TRUSTED_COPY_MAX_DELAY_SECONDS);
                 let next_due = u64_to_i64(now.saturating_add(delay))?;
                 if permission_paused {
+                    // Leave `retry_not_before` untouched (matching
+                    // `park_attachment_permission`) so an explicit tap or
+                    // policy switch does not wait behind the automatic mirror
+                    // delay.
                     conn.execute(
                         "UPDATE attachment_acquisition SET
                         acquisition_attempts=max(0,acquisition_attempts-automatic_history),
                         attempts=max(0,attempts-1),
                         state=5,
                         due=NULL,
-                        retry_not_before=max(?3,retry_not_before),
                         attempt=NULL,
                         permission_paused=1,
                         untrusted_host_blocked=1,
                         size_blocked_max=NULL
                         WHERE token=?1 AND state=1 AND attempt=?2",
-                        params![job.reference.token, job.attempt, next_due],
+                        params![job.reference.token, job.attempt],
                     )
                     .storage()?;
                 } else {

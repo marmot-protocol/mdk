@@ -549,6 +549,9 @@ impl MarmotAppRuntime {
             if let Some(control) = &control {
                 control.check()?;
             }
+            if let Some(mirror) = &mirror {
+                mirror.detach_host_cancel();
+            }
             request.media_upload_receipt_json =
                 Some(serde_json::to_string(&receipt).map_err(|_| {
                     AppError::InvalidAppMessagePayload("invalid media upload receipt".into())

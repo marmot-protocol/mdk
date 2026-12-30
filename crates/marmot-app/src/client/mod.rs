@@ -8064,6 +8064,7 @@ impl AppClient {
             uploads.release().await;
             return Err(error);
         }
+        uploads.detach_mirror_host_cancel();
         if !finish.should_send {
             // Upload only: the host sends the references later, and admission
             // then protects the bound uploads; unsent ones expire.
