@@ -631,6 +631,10 @@ struct Signals {
     /// so coalesced EOSE+`CLOSED` sequences between two surveys still renew
     /// the affected unit's window and refresh paused status.
     ended_live_tails: Arc<Mutex<EndedLiveTails>>,
+    /// Generation counter incremented whenever a comparison lane commits newly
+    /// staged events so concurrent clean completions on other relays
+    /// invalidate `cached_rechecks` immediately and run admission (mdk#5208).
+    staged_events: Arc<AtomicU64>,
     /// Generation counter incremented only by explicit
     /// [`RecoveryRunnerHandle::bump`] calls so routine non-window wakes (live
     /// EOSE fence tickets, single-relay reconnects, route changes) wake the
@@ -658,6 +662,7 @@ impl Signals {
         Self {
             reconnected: Mutex::default(),
             late_findings: AtomicU64::new(0),
+            staged_events: Arc::new(AtomicU64::new(0)),
             connectivity_restored,
             ended_live_tails,
             renew_windows: AtomicU64::new(0),
@@ -722,6 +727,25 @@ impl Heard {
         latest
     }
 
+    /// Non-blocking check for whether any silent cooling relay has been heard
+    /// from since its recorded failure second. Clears `silent` when true so
+    /// subsequent polls wait for the next survey to repopulate it.
+    fn has_spoken(&mut self) -> bool {
+        if self.silent.is_empty() {
+            return false;
+        }
+        let latest = self.latest();
+        if self
+            .silent
+            .iter()
+            .any(|(relay, failed_at)| latest.get(relay) > Some(failed_at))
+        {
+            self.silent.clear();
+            return true;
+        }
+        false
+    }
+
     /// Resolves once a silent relay is heard from, and then not again before
     /// the next survey; or never once its pool is gone.
     async fn spoke(heard: &mut Option<Self>) {
@@ -729,13 +753,7 @@ impl Heard {
             let Some(open) = heard.as_mut().filter(|open| !open.silent.is_empty()) else {
                 return std::future::pending().await;
             };
-            let latest = open.latest();
-            if open
-                .silent
-                .iter()
-                .any(|(relay, failed_at)| latest.get(relay) > Some(failed_at))
-            {
-                open.silent.clear();
+            if open.has_spoken() {
                 return;
             }
             if open.feed.changed().await.is_err() {
@@ -1135,6 +1153,31 @@ pub(crate) struct RecoveryRunner<H> {
     /// only when a live-fenced frame actually awaits recovery (not for quiet
     /// fence-expiration timers).
     paused_held_frame_demand: bool,
+    /// Remaining due recheck candidates from the most recent clean unpaused
+    /// recheck-only survey (mdk#5208). Invalidated on any wake, hint, pause,
+    /// relay, fence, explicit request, or non-clean lane outcome.
+    cached_rechecks: Option<CachedRecheckPlan>,
+}
+
+/// Maximum wall-clock age (seconds) a cached recheck plan may be reused before
+/// forcing a fresh account survey so live tails and route state cannot go stale
+/// indefinitely across a long burst (mdk#5208).
+const MAX_CACHED_RECHECK_PLAN_AGE_SECS: u64 = 60;
+
+struct CachedRecheckPlan {
+    rechecks: Vec<Candidate>,
+    probe_due: Option<u64>,
+    /// Raw watch-channel hints captured before `prepare_pick` merges
+    /// `survey.held_frames` and `survey.window`, so an open conversation
+    /// (`survey.window`) does not defeat cache reuse.
+    raw_hints: PriorityHints,
+    surveyed_at: u64,
+    admission_due: Option<u64>,
+    wake_gen: u64,
+    connectivity_gen: u64,
+    renew_windows_gen: u64,
+    staged_events_gen: u64,
+    fence_due: Option<u64>,
 }
 
 /// Result of awaiting a future bounded by runner cancellation and an optional
@@ -1150,6 +1193,9 @@ struct SettledUnit {
     report: Option<quantum::QuantumReport>,
     outcome: RecoveryUnitOutcome,
     recheck_moved: bool,
+    recheck_complete: bool,
+    recheck_caps_rearmed: bool,
+    recheck_invalidated_cache: bool,
     mark_served: bool,
 }
 
@@ -1172,6 +1218,9 @@ struct LaneMeta {
     /// for `Inbox`), tracked with reference counts so demoted slow groups stay
     /// capped at 1 concurrent relay lane.
     groups: Vec<Vec<u8>>,
+    /// Unit keys currently executing on this lane so a fresh survey does not
+    /// cache an already-running unit for another relay's completion to re-pick.
+    unit_keys: Vec<UnitKey>,
     probe_since: Option<u64>,
     /// Picked because its cooling relay was heard again, not on a reconnect
     /// probe.
@@ -1179,11 +1228,12 @@ struct LaneMeta {
     connectivity_gen: u64,
 }
 
-/// Active background lanes' relay URLs and refcounted group keys.
+/// Active background lanes' relay URLs, refcounted group keys, and unit keys.
 #[derive(Default)]
 struct InFlightLanes {
     relays: BTreeSet<String>,
     groups: BTreeMap<Vec<u8>, usize>,
+    unit_keys: BTreeSet<UnitKey>,
 }
 
 impl InFlightLanes {
@@ -1192,6 +1242,9 @@ impl InFlightLanes {
         self.relays.insert(meta.relay.clone());
         for group in &meta.groups {
             *self.groups.entry(group.clone()).or_default() += 1;
+        }
+        for key in &meta.unit_keys {
+            self.unit_keys.insert(key.clone());
         }
     }
 
@@ -1206,11 +1259,15 @@ impl InFlightLanes {
                 }
             }
         }
+        for key in &meta.unit_keys {
+            self.unit_keys.remove(key);
+        }
     }
 
     fn clear(&mut self) {
         self.relays.clear();
         self.groups.clear();
+        self.unit_keys.clear();
     }
 
     fn group_keys(&self) -> BTreeSet<Vec<u8>> {
@@ -1300,6 +1357,9 @@ impl LaneOutcome {
                 report: None,
                 outcome: RecoveryUnitOutcome::LocalFailure,
                 recheck_moved: false,
+                recheck_complete: false,
+                recheck_caps_rearmed: false,
+                recheck_invalidated_cache: false,
                 mark_served: false,
             }],
             false,
@@ -1368,6 +1428,13 @@ struct PreparedPick {
     /// Whether the survey met a relay's stored cooldown and added it to the
     /// reconnects.
     stored_cooldowns: bool,
+    /// Wake generation snapshotted BEFORE the async survey turn so any wake
+    /// arriving during the survey invalidates cached recheck reuse (mdk#5208).
+    wake_gen: u64,
+    /// Staged-events generation snapshotted BEFORE admission/survey so any
+    /// concurrent lane staging events invalidates cached recheck reuse.
+    staged_events_gen: u64,
+    raw_hints: PriorityHints,
     hints: PriorityHints,
     admission_due: Option<u64>,
     now: u64,
@@ -1782,6 +1849,9 @@ impl<H: RunnerHost> LaneContext<H> {
                 report: Some(report),
                 outcome,
                 recheck_moved: false,
+                recheck_complete: false,
+                recheck_caps_rearmed: false,
+                recheck_invalidated_cache: false,
                 mark_served: false,
             }],
             true,
@@ -1931,6 +2001,9 @@ impl<H: RunnerHost> LaneContext<H> {
                         report,
                         outcome,
                         recheck_moved: false,
+                        recheck_complete: false,
+                        recheck_caps_rearmed: false,
+                        recheck_invalidated_cache: false,
                         mark_served: index > 0,
                     });
                 }
@@ -2038,6 +2111,7 @@ impl<H: RunnerHost> LaneContext<H> {
         let meta = LaneMeta {
             relay: candidate.key.relay.clone(),
             groups: select::route_group_key(&candidate).into_iter().collect(),
+            unit_keys: vec![candidate.key.clone()],
             probe_since: None,
             heard_retry: false,
             connectivity_gen,
@@ -2182,8 +2256,15 @@ impl<H: RunnerHost> LaneContext<H> {
             async move {
                 match &plan.compare {
                     Some(compared) => {
-                        let (report, facts) =
-                            compare::run(host, compared, deadline, &preempt, &policy).await;
+                        let (report, facts) = compare::run(
+                            host,
+                            compared,
+                            deadline,
+                            &preempt,
+                            &policy,
+                            Some(Arc::clone(&self.signals.staged_events)),
+                        )
+                        .await;
                         (report, Some(facts))
                     }
                     None => {
@@ -2559,6 +2640,7 @@ impl<H: RunnerHost> LaneContext<H> {
         let hints = self.hints.clone();
         let cancel_for_turn = req.cancel.clone();
         let pass_for_turn = req.pass.clone();
+        let staged_events = Arc::clone(&self.signals.staged_events);
         let (plan, fetch_audit) = match self
             .begin_turn(req.pass.as_ref(), move |turn, admission| {
                 let maintenance_paused = is_background && *paused.borrow();
@@ -2588,7 +2670,15 @@ impl<H: RunnerHost> LaneContext<H> {
                         return Ok(BeginGate::PausedOrEnded);
                     }
                 }
-                match recheck::begin(turn, admission, &key, caps, &policy, probe_since)? {
+                match recheck::begin(
+                    turn,
+                    admission,
+                    &key,
+                    caps,
+                    &policy,
+                    probe_since,
+                    &staged_events,
+                )? {
                     Some(plan) => {
                         open.begun(&plan.compare.key, AttemptKind::Recheck);
                         let fetch_audit = build_fetch_audit(
@@ -2633,7 +2723,17 @@ impl<H: RunnerHost> LaneContext<H> {
         let (report, facts) =
             run_preemptible(&req.cancel, req.pass.as_ref(), pause_preempt, |preempt| {
                 let compare = &plan.compare;
-                async move { compare::run(&*self.host, compare, deadline, &preempt, &policy).await }
+                async move {
+                    compare::run(
+                        &*self.host,
+                        compare,
+                        deadline,
+                        &preempt,
+                        &policy,
+                        Some(Arc::clone(&self.signals.staged_events)),
+                    )
+                    .await
+                }
             })
             .await;
         let report = preempted_by_transport_stop(&*self.host, report);
@@ -2641,6 +2741,7 @@ impl<H: RunnerHost> LaneContext<H> {
         let open = self.open.clone();
         let raced = self.take_raced(&candidate.key.route);
         let duration_ms = elapsed_ms(started);
+        let caps_rearmed = plan.caps_rearmed;
         let settled_routes = BTreeSet::from([plan.compare.key.route.clone()]);
         let settled = match self
             .host
@@ -2683,6 +2784,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     outcome: RecoveryUnitOutcome::LocalFailure,
                     complete: false,
                     moved: false,
+                    invalidate_recheck_cache: true,
                     escalation: SettlementEscalation::default(),
                 }
             }
@@ -2710,6 +2812,9 @@ impl<H: RunnerHost> LaneContext<H> {
                 report: Some(report),
                 outcome: settled.outcome,
                 recheck_moved: settled.moved,
+                recheck_complete: settled.complete,
+                recheck_caps_rearmed: caps_rearmed,
+                recheck_invalidated_cache: settled.invalidate_recheck_cache,
                 mark_served: false,
             }],
             true,
@@ -2835,6 +2940,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             seen_connectivity_restored,
             seen_renew_windows: 0,
             paused_held_frame_demand: false,
+            cached_rechecks: None,
         };
         let handle = RecoveryRunnerHandle {
             _wake: wake,
@@ -2943,9 +3049,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let unit_keys: Vec<UnitKey> = std::iter::once(&work.primary)
+            .chain(&work.batch_peers)
+            .map(|candidate| candidate.key.clone())
+            .collect();
         let meta = LaneMeta {
             relay: work.primary.key.relay.clone(),
             groups,
+            unit_keys,
             probe_since,
             heard_retry: self.memory.is_heard_retry(&work.primary),
             connectivity_gen: self.seen_connectivity_restored,
@@ -3052,6 +3163,35 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         outcome: LaneOutcome,
         in_flight: &mut InFlightLanes,
     ) -> bool {
+        let keep_recheck_cache = !outcome.would_not_compare
+            && !outcome.meta.heard_retry
+            && outcome.meta.probe_since.is_none()
+            && matches!(
+                &outcome.result,
+                LaneResult::Ran { settled, .. }
+                    if !settled.is_empty()
+                        && settled.iter().all(|unit| {
+                            unit.candidate.recheck
+                                && unit.recheck_complete
+                                && !unit.recheck_caps_rearmed
+                                && !unit.recheck_invalidated_cache
+                                && unit.candidate.relay_cooldown.is_none()
+                                && unit.candidate.relay_unreachable_streak == 0
+                                && !unit.candidate.route_demoted
+                                && unit
+                                    .report
+                                    .as_ref()
+                                    .is_none_or(|report| report.events_staged == 0)
+                                && matches!(
+                                    unit.outcome,
+                                    RecoveryUnitOutcome::Advanced
+                                        | RecoveryUnitOutcome::NoProgress
+                                )
+                        })
+            );
+        if !keep_recheck_cache {
+            self.cached_rechecks = None;
+        }
         in_flight.remove(&outcome.meta);
         matches!(self.apply_lane_outcome(outcome), Step::Stopped)
     }
@@ -3065,6 +3205,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         match joined {
             Ok(outcome) => self.finish_background_lane(outcome, in_flight),
             Err(error) => {
+                self.cached_rechecks = None;
                 tracing::warn!(
                     target: TARGET,
                     method = "run",
@@ -3105,6 +3246,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         lane_cancel: &mut CancellationToken,
         quiet_lane_cancel: &mut CancellationToken,
     ) -> bool {
+        self.cached_rechecks = None;
         self.drain_lanes(lanes, in_flight, lane_cancel).await;
         if self.cancel.is_cancelled() {
             return true;
@@ -3163,6 +3305,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 break;
             }
             let now_paused = *self.paused.borrow_and_update();
+            if now_paused != was_paused {
+                self.cached_rechecks = None;
+            }
             if now_paused && !was_paused {
                 quiet_lane_cancel.cancel();
                 if self.cancel.is_cancelled() {
@@ -3255,23 +3400,32 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     }
                 }
                 changed = self.paused.changed() => {
+                    self.cached_rechecks = None;
                     if changed.is_err() {
                         break;
                     }
                 }
                 changed = self.wake.changed() => {
+                    self.cached_rechecks = None;
                     if changed.is_err() {
                         break;
                     }
                 }
                 changed = self.hints.changed() => {
+                    self.cached_rechecks = None;
                     if changed.is_err() {
                         break;
                     }
                 }
-                () = Connections::published(&mut self.connections), if watch_connections => {}
-                () = Heard::spoke(&mut self.heard), if watch_connections => {}
-                () = sleep_for(sleep) => {}
+                () = Connections::published(&mut self.connections), if watch_connections => {
+                    self.cached_rechecks = None;
+                }
+                () = Heard::spoke(&mut self.heard), if watch_connections => {
+                    self.cached_rechecks = None;
+                }
+                () = sleep_for(sleep) => {
+                    self.cached_rechecks = None;
+                }
             }
         }
         self.drain_lanes(&mut lanes, &mut in_flight, &lane_cancel)
@@ -3366,6 +3520,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &mut self,
         pass: Option<&PassBound>,
     ) -> Result<PreparedPick, PrepareExit> {
+        let wake_gen = *self.wake.borrow();
+        let staged_events_gen = self.signals.staged_events.load(Ordering::Acquire);
+        let raw_hints = self.hints.borrow().clone();
         let admission::Drained {
             due: admission_due,
             stalled,
@@ -3623,7 +3780,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if let Some(exit) = self.report_pause(survey.paused_until, now).await {
             return Err(exit);
         }
-        let mut hints = self.hints.borrow().clone();
+        let mut hints = raw_hints.clone();
         hints.held.extend(std::mem::take(&mut survey.held_frames));
         hints.window.append(&mut survey.window);
         // Under `WakeScope::HeldFramesOnly` (`CursorPersistence::Frozen`), fetch
@@ -3650,11 +3807,134 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         Ok(PreparedPick {
             survey,
             stored_cooldowns,
+            wake_gen,
+            staged_events_gen,
+            raw_hints,
             hints,
             admission_due,
             now,
             wake_scope,
         })
+    }
+
+    fn spawn_picked_lanes(
+        &self,
+        picked: Vec<PickedWork>,
+        held_routes: &BTreeSet<TransportReconciliationRoute>,
+        lanes: &mut JoinSet<LaneOutcome>,
+        in_flight: &mut InFlightLanes,
+        lane_cancel: &CancellationToken,
+        quiet_lane_cancel: &CancellationToken,
+    ) {
+        for work in picked {
+            let fenced = work.fenced;
+            let held_at_pick = held_routes.contains(&work.primary.key.route);
+            let quiet_background = work.primary.recheck || !held_at_pick;
+            let cancel = if quiet_background {
+                quiet_lane_cancel.child_token()
+            } else {
+                lane_cancel.child_token()
+            };
+            let ctx = self.lane_context();
+            let req = self.build_lane_request(work, fenced, held_at_pick, None, cancel);
+            in_flight.insert(&req.meta);
+            lanes.spawn(ctx.execute(req));
+        }
+    }
+
+    fn try_take_cached_rechecks(
+        &mut self,
+        lanes: &mut JoinSet<LaneOutcome>,
+        in_flight: &mut InFlightLanes,
+        lane_cancel: &CancellationToken,
+        quiet_lane_cancel: &CancellationToken,
+    ) -> Option<PrepareExit> {
+        self.cached_rechecks.as_ref()?;
+        self.note_reconnects();
+        if self.heard.as_mut().is_some_and(Heard::has_spoken) {
+            self.cached_rechecks = None;
+            return None;
+        }
+        let plan = self.cached_rechecks.as_ref()?;
+        let now = self.host.now_seconds();
+        let current_scope = self.effective_wake_scope(None);
+        let connectivity_gen = self.signals.connectivity_restored.load(Ordering::Acquire);
+        let renew_windows_gen = self.signals.renew_windows.load(Ordering::Acquire);
+        let staged_events_gen = self.signals.staged_events.load(Ordering::Acquire);
+        let current_fence_due = self.host.next_fence_expiration();
+        let still_valid = !self.cancel.is_cancelled()
+            && !*self.paused.borrow()
+            && current_scope == WakeScope::AllDebt
+            && *self.wake.borrow() == plan.wake_gen
+            && !self.wake.has_changed().unwrap_or(false)
+            && *self.hints.borrow() == plan.raw_hints
+            && !self.hints.has_changed().unwrap_or(false)
+            && now >= plan.surveyed_at
+            && now.saturating_sub(plan.surveyed_at) <= MAX_CACHED_RECHECK_PLAN_AGE_SECS
+            && connectivity_gen == plan.connectivity_gen
+            && renew_windows_gen == plan.renew_windows_gen
+            && staged_events_gen == plan.staged_events_gen
+            && self.reconnected().is_empty()
+            && self.survey_failures == 0
+            && self.reconnect_failures == 0
+            && !self.admission.is_backing_off(now)
+            && self.pending_ended_tail_routes.is_empty()
+            && !self.pending_ended_tail_all
+            && self.pending_capture_status_routes.is_empty()
+            && self
+                .unwritten_races
+                .lock()
+                .is_ok_and(|races| races.is_empty())
+            && current_fence_due == plan.fence_due
+            && plan.fence_due.is_none_or(|due| now < due)
+            && plan.admission_due.is_none_or(|due| now < due)
+            && plan.probe_due.is_none_or(|due| now < due);
+        if !still_valid {
+            self.cached_rechecks = None;
+            return None;
+        }
+        let available_slots = self
+            .policy
+            .max_concurrent_relay_lanes
+            .max(1)
+            .saturating_sub(lanes.len());
+        if available_slots == 0 {
+            return Some(PrepareExit::Idle { next_due: None });
+        }
+        let in_flight_groups = in_flight.group_keys();
+        let mut plan = self.cached_rechecks.take()?;
+        let (picked, next_due) = match select::pick_rechecks_many(
+            &mut plan.rechecks,
+            &mut self.memory,
+            now,
+            true,
+            plan.probe_due,
+            &in_flight.relays,
+            &in_flight_groups,
+            available_slots,
+        ) {
+            PickMany::Units { units, next_due } if !units.is_empty() => {
+                (units, sooner(next_due, plan.admission_due))
+            }
+            PickMany::Units { .. } | PickMany::Idle { .. } => {
+                // No more immediately eligible rechecks in the cached plan:
+                // drop the cache and let a fresh survey confirm no-work / due times.
+                return None;
+            }
+        };
+        if !plan.rechecks.is_empty() {
+            self.cached_rechecks = Some(plan);
+        }
+        let held_routes = self.hints.borrow().held.clone();
+        self.spawn_picked_lanes(
+            picked,
+            &held_routes,
+            lanes,
+            in_flight,
+            lane_cancel,
+            quiet_lane_cancel,
+        );
+        Some(PrepareExit::Idle { next_due })
     }
 
     async fn plan_background_lanes(
@@ -3664,8 +3944,16 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         lane_cancel: &CancellationToken,
         quiet_lane_cancel: &CancellationToken,
     ) -> PrepareExit {
+        if let Some(exit) =
+            self.try_take_cached_rechecks(lanes, in_flight, lane_cancel, quiet_lane_cancel)
+        {
+            return exit;
+        }
         let PreparedPick {
-            survey,
+            mut survey,
+            wake_gen,
+            staged_events_gen,
+            raw_hints,
             hints,
             admission_due,
             now,
@@ -3688,39 +3976,83 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if available_slots == 0 {
             return PrepareExit::Idle { next_due: None };
         }
+        let can_cache_rechecks = wake_scope == WakeScope::AllDebt
+            && survey.candidates.is_empty()
+            && !survey.rechecks.is_empty()
+            && survey.paused_until.is_none()
+            && self.survey_failures == 0
+            && self.reconnect_failures == 0
+            && !self.admission.is_backing_off(now)
+            && self.pending_ended_tail_routes.is_empty()
+            && !self.pending_ended_tail_all
+            && self.pending_capture_status_routes.is_empty();
         let in_flight_groups = in_flight.group_keys();
-        let (picked, next_due) = match select::pick_many(
-            survey,
-            &mut self.memory,
-            &hints,
-            now,
-            true,
-            &in_flight.relays,
-            &in_flight_groups,
-            available_slots,
-            self.policy.max_quiet_sweep_batch_routes,
-        ) {
-            PickMany::Units { units, next_due } => (units, sooner(next_due, admission_due)),
-            PickMany::Idle { next_due } => {
-                return PrepareExit::Idle {
-                    next_due: sooner(next_due, admission_due),
-                };
+        let (picked, next_due) = if can_cache_rechecks {
+            survey
+                .rechecks
+                .retain(|candidate| !in_flight.unit_keys.contains(&candidate.key));
+            let probe_due = survey.probe_due;
+            match select::pick_rechecks_many(
+                &mut survey.rechecks,
+                &mut self.memory,
+                now,
+                true,
+                probe_due,
+                &in_flight.relays,
+                &in_flight_groups,
+                available_slots,
+            ) {
+                PickMany::Units { units, next_due } => {
+                    if !survey.rechecks.is_empty() {
+                        self.cached_rechecks = Some(CachedRecheckPlan {
+                            rechecks: survey.rechecks,
+                            probe_due,
+                            raw_hints,
+                            surveyed_at: now,
+                            admission_due,
+                            wake_gen,
+                            connectivity_gen: self.seen_connectivity_restored,
+                            renew_windows_gen: self.seen_renew_windows,
+                            staged_events_gen,
+                            fence_due: self.host.next_fence_expiration(),
+                        });
+                    }
+                    (units, sooner(next_due, admission_due))
+                }
+                PickMany::Idle { next_due } => {
+                    return PrepareExit::Idle {
+                        next_due: sooner(next_due, admission_due),
+                    };
+                }
+            }
+        } else {
+            match select::pick_many(
+                survey,
+                &mut self.memory,
+                &hints,
+                now,
+                true,
+                &in_flight.relays,
+                &in_flight_groups,
+                available_slots,
+                self.policy.max_quiet_sweep_batch_routes,
+            ) {
+                PickMany::Units { units, next_due } => (units, sooner(next_due, admission_due)),
+                PickMany::Idle { next_due } => {
+                    return PrepareExit::Idle {
+                        next_due: sooner(next_due, admission_due),
+                    };
+                }
             }
         };
-        for work in picked {
-            let fenced = work.fenced;
-            let held_at_pick = hints.held.contains(&work.primary.key.route);
-            let quiet_background = work.primary.recheck || !held_at_pick;
-            let cancel = if quiet_background {
-                quiet_lane_cancel.child_token()
-            } else {
-                lane_cancel.child_token()
-            };
-            let ctx = self.lane_context();
-            let req = self.build_lane_request(work, fenced, held_at_pick, None, cancel);
-            in_flight.insert(&req.meta);
-            lanes.spawn(ctx.execute(req));
-        }
+        self.spawn_picked_lanes(
+            picked,
+            &hints.held,
+            lanes,
+            in_flight,
+            lane_cancel,
+            quiet_lane_cancel,
+        );
         PrepareExit::Idle { next_due }
     }
 

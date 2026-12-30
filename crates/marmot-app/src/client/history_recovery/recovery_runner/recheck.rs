@@ -64,6 +64,9 @@ pub(super) struct RecheckPlan {
     /// under its revision: a pass made due during the quantum (an epoch gap,
     /// explicit repair, a long cooldown) runs again as requested.
     pub(super) pass: RecoveryRecheckPass,
+    /// Whether recording freshly read relay caps during `begin` re-armed any
+    /// parked recovery units on this relay (mdk#5208).
+    pub(super) caps_rearmed: bool,
 }
 
 /// What settling a re-check quantum did.
@@ -74,6 +77,10 @@ pub(super) struct RecheckSettled {
     pub(super) complete: bool,
     /// The pass moved on: it finished or certified a window.
     pub(super) moved: bool,
+    /// Whether settlement ended a durable relay cooldown spell or saw a
+    /// `recheck_revision` mismatch, requiring cached re-check plans to
+    /// re-survey immediately (mdk#5208).
+    pub(super) invalidate_recheck_cache: bool,
     /// Relay failure/cooldown transitions observed inside the committed settle.
     pub(super) escalation: SettlementEscalation,
 }
@@ -341,6 +348,7 @@ pub(super) fn begin(
     caps: Option<RelayCaps>,
     policy: &RecoveryRunnerPolicy,
     allow_cooldown_probe_since: Option<u64>,
+    invalidate_recheck_cache: &std::sync::atomic::AtomicU64,
 ) -> StorageResult<Option<RecheckPlan>> {
     let app = turn.app;
     let now = turn.now;
@@ -368,8 +376,13 @@ pub(super) fn begin(
     {
         return Ok(None);
     }
+    let mut caps_rearmed = false;
     if let Some(read) = caps.map(recovery_caps) {
         let rearmed = app.record_recovery_relay_caps(&key.relay, Some(read), now)?;
+        caps_rearmed = rearmed > 0;
+        if caps_rearmed {
+            invalidate_recheck_cache.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         admission.invalidate_debt();
         super::audit::rearmed(
             turn.audit,
@@ -452,6 +465,7 @@ pub(super) fn begin(
             foreground: false,
         },
         pass,
+        caps_rearmed,
     }))
 }
 
@@ -522,8 +536,12 @@ pub(super) fn settle(
         outcome,
         RecoveryUnitOutcome::Unreachable | RecoveryUnitOutcome::RateLimited
     );
-    let cooldown = turn.app.with_transaction(|| {
-        let before_health = if checks_cooldown {
+    let answered = matches!(
+        outcome,
+        RecoveryUnitOutcome::Advanced | RecoveryUnitOutcome::NoProgress
+    );
+    let (cooldown, invalidate_recheck_cache) = turn.app.with_transaction(|| {
+        let before_health = if checks_cooldown || answered {
             turn.app.recovery_relay_health(&key.relay)?
         } else {
             None
@@ -561,7 +579,9 @@ pub(super) fn settle(
             &policy.unit,
             turn.now,
         );
-        if moved {
+        let relay_cooldown_ended =
+            answered && before_health.as_ref().is_some_and(|h| h.cooldown.is_some());
+        let revision_recorded = if moved {
             turn.app.record_recovery_recheck(
                 &key.route,
                 &key.relay,
@@ -569,14 +589,20 @@ pub(super) fn settle(
                 facts.checked_through.unwrap_or(0),
                 complete,
                 turn.now,
-            )?;
-        }
-        Ok::<_, cgka_traits::storage::StorageError>(cooldown)
+            )?
+        } else {
+            true
+        };
+        Ok::<_, cgka_traits::storage::StorageError>((
+            cooldown,
+            relay_cooldown_ended || !revision_recorded,
+        ))
     })?;
     Ok(RecheckSettled {
         outcome,
         complete,
         moved,
+        invalidate_recheck_cache,
         escalation: SettlementEscalation {
             outcome: Some(outcome),
             relay_failure,
