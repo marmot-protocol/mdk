@@ -267,14 +267,19 @@ impl SqliteAppStorage {
                     tokens.extend(selected.collect::<Result<Vec<_>, _>>().storage()?);
                 }
             }
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             for token in &tokens {
                 conn.execute(
                     "UPDATE attachment_acquisition
-                     SET state=CASE WHEN untrusted_host_blocked!=0 THEN 2 ELSE 0 END,
+                     SET state=CASE WHEN untrusted_host_blocked!=0
+                                    AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 2 ELSE 0 END,
+                         untrusted_host_blocked=CASE WHEN EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 0 ELSE untrusted_host_blocked END,
                          due=max(?2,retry_not_before),
                          permission_paused=0
                      WHERE token=?1",
-                    params![token, u64_to_i64(now)?],
+                    params![token, u64_to_i64(now)?, allow_sender],
                 )
                 .storage()?;
             }
@@ -1110,15 +1115,24 @@ impl SqliteAppStorage {
 
     /// Park the rows still looking for a copy on a trusted server, so that
     /// [`Self::resume_untrusted_host_attachments`] re-admits them at once
-    /// instead of at their next look.
+    /// instead of at their next look, and clear stale delayed-mirror markers on
+    /// permission-paused or storage-parked rows now that sender locators are
+    /// allowed.
     pub(crate) fn park_attachments_awaiting_copy(&self) -> StorageResult<()> {
-        self.lock()?
-            .execute(
-                "UPDATE attachment_acquisition SET state=4,due=NULL
-                 WHERE state=2 AND untrusted_host_blocked=1 AND explicit_request=0",
-                [],
-            )
-            .storage()?;
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE attachment_acquisition SET state=4,due=NULL
+             WHERE state=2 AND untrusted_host_blocked=1 AND explicit_request=0",
+            [],
+        )
+        .storage()?;
+        conn.execute(
+            "UPDATE attachment_acquisition SET untrusted_host_blocked=0
+             WHERE untrusted_host_blocked=1 AND explicit_request=0
+               AND (state=5 OR (state=4 AND storage_blocked_headroom IS NOT NULL))",
+            [],
+        )
+        .storage()?;
         Ok(())
     }
 
@@ -1186,18 +1200,26 @@ impl SqliteAppStorage {
             if !matches_store(&conn, &job.reference)? {
                 return Ok(false);
             }
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             let parked = conn
                 .execute(
                     "UPDATE attachment_acquisition SET
                     storage_blocked_headroom=CASE WHEN permission_paused=1 THEN NULL ELSE ?3 END,
                     state=CASE WHEN permission_paused=1 THEN 5 ELSE 4 END,due=NULL,attempt=NULL,
-                    untrusted_host_blocked=0,
+                    untrusted_host_blocked=CASE WHEN explicit_request=0
+                        AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?4)
+                        THEN untrusted_host_blocked ELSE 0 END,
                     storage_park_count=CASE WHEN permission_paused=1 THEN storage_park_count
                         ELSE min(storage_park_count+1,2147483647) END,
                     attempts=max(0,attempts-1),
                     acquisition_attempts=max(0,acquisition_attempts-automatic_history),body_completed=0
                     WHERE token=?1 AND state=1 AND attempt=?2",
-                    params![job.reference.token, job.attempt, u64_to_i64(headroom)?],
+                    params![
+                        job.reference.token,
+                        job.attempt,
+                        u64_to_i64(headroom)?,
+                        allow_sender
+                    ],
                 )
                 .storage()?
                 == 1;
@@ -1353,6 +1375,7 @@ impl SqliteAppStorage {
             // Free space left beyond the floor for the next job.
             let mut available = free.saturating_sub(floor).saturating_sub(pending);
             let mut readmitted = 0;
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             for (token, target, received) in page {
                 let charge = u64::try_from(target)
                     .unwrap_or(u64::MAX)
@@ -1362,10 +1385,17 @@ impl SqliteAppStorage {
                 }
                 available -= charge;
                 conn.execute(
-                    "UPDATE attachment_acquisition SET state=0,storage_blocked_headroom=NULL,
-                    storage_readmitted=1,due=?2+CASE WHEN storage_park_count<=1 THEN 0 ELSE min(15*(1<<min(storage_park_count-2,8)),3600) END
-                    WHERE token=?1",
-                    params![token, u64_to_i64(now)?],
+                    "UPDATE attachment_acquisition
+                     SET state=CASE WHEN untrusted_host_blocked!=0
+                                    AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 2 ELSE 0 END,
+                         untrusted_host_blocked=CASE WHEN EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 0 ELSE untrusted_host_blocked END,
+                         storage_blocked_headroom=NULL,
+                         storage_readmitted=1,
+                         due=?2+CASE WHEN storage_park_count<=1 THEN 0 ELSE min(15*(1<<min(storage_park_count-2,8)),3600) END
+                     WHERE token=?1",
+                    params![token, u64_to_i64(now)?, allow_sender],
                 )
                 .storage()?;
                 conn.execute(
