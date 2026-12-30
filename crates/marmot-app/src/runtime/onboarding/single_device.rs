@@ -6,8 +6,9 @@ impl AccountSetup<'_> {
         &self,
         checkpoint: &mut OnboardingCheckpoint,
     ) -> Result<(), AppError> {
-        let id = &checkpoint.snapshot.account_id_hex;
-        let account = self.records().resolve(id)?;
+        let account = self
+            .records()
+            .resolve(&checkpoint.snapshot.account_id_hex)?;
         let storage = self.app().account_storage(&account.label)?;
         let owned = marmot_session::durably_owned_key_packages(
             &storage,
@@ -33,7 +34,9 @@ impl AccountSetup<'_> {
             failures: mut findings,
             completed,
             ..
-        } = self.inspect_onboarding_relays(id, 30443, sources).await;
+        } = self
+            .inspect_onboarding_relays(&checkpoint.snapshot.account_id_hex, 30443, sources)
+            .await;
         let now = unix_now_seconds();
         let mut packages = Vec::new();
         let mut seen_slots = HashSet::new();

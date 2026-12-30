@@ -3,6 +3,7 @@
     reason = "test fixtures create files, directories and sockets under temporary directories"
 )]
 
+mod relay_lookups;
 mod selected_relays;
 
 use super::*;
@@ -138,6 +139,11 @@ struct Network {
     kind_inspection_errors:
         FixtureMutex<HashMap<(u64, String), transport_nostr::DirectoryInspectionError>>,
     inspected_endpoints: FixtureMutex<Vec<String>>,
+    /// The kind and relay of every inspection, in order.
+    inspections: FixtureMutex<Vec<(u64, String)>>,
+    /// Relays whose connection never completes. The transport gives up on one
+    /// after five seconds.
+    never_connects: FixtureMutex<Vec<String>>,
     /// Every relay a directory read or inspection asked, answered or not.
     read_endpoints: FixtureMutex<Vec<String>>,
     inspection_signers: FixtureMutex<Vec<(u64, bool)>>,
@@ -274,6 +280,15 @@ impl DirectoryRelayFetcher for Network {
         self.inspected_endpoints
             .lock()
             .extend(request.endpoints.iter().map(|endpoint| endpoint.0.clone()));
+        let relay = &request.endpoints[0].0;
+        self.inspections.lock().push((kind, relay.clone()));
+        let dead = self.never_connects.lock().contains(relay);
+        if dead {
+            let connecting = std::future::pending();
+            return timeout(Duration::from_secs(5), connecting)
+                .await
+                .unwrap_or(Err(transport_nostr::DirectoryInspectionError::TimedOut));
+        }
         if let Some(next) = request.endpoints.iter().find_map(|endpoint| {
             let mut scripted = self.scripted_inspection_errors.lock();
             scripted.iter_mut().find_map(|(needle, queue)| {
@@ -3945,7 +3960,9 @@ async fn public_indexers_are_dialed_outside_the_inspection_cap() {
             "",
             unix_now_seconds(),
         ));
-        let sources = setup.onboarding_sources(&c, OnboardingStep::Profile).await;
+        let sources = setup
+            .onboarding_sources(&mut c, OnboardingStep::Profile)
+            .await;
         assert_eq!(sources[..host], c.options.discovery_relays[..]);
         assert_eq!(sources[host..host + declared], declared_relays[..]);
         assert!(
