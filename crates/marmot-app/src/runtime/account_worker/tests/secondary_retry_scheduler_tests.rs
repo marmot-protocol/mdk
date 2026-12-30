@@ -2548,6 +2548,128 @@ async fn a_send_that_cannot_be_read_at_its_turn_keeps_its_place() {
     }
 }
 
+/// When a yielded catch-up slice hands off to an owed durable send and a busy
+/// write connection triggers the 100 ms `busy_look` retry, catch-up must wait
+/// behind `predecessors_only` instead of resuming early and rejecting a
+/// post-cutoff `AcceptGroupInvite` with `AccountWorkerBusy` (mdk#4187).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn yielded_catch_up_waits_behind_busy_owed_send_and_keeps_invite_queued() {
+    let (_dir, alice, relay, app, group, events, _texts) =
+        setup_continuous_delivery_catch_up_fixture(2).await;
+    let probe_guard = ProbeGuard(alice.clone());
+    let probe = register_probe(&alice, None, Duration::ZERO);
+    let runtime = start_caught_up(&app).await;
+    let mut recovery_idle = app.inner.recovery_runner_paused_idle.subscribe();
+    recovery_idle.borrow_and_update();
+    runtime.pause_maintenance("alice").await.unwrap();
+    timeout(Duration::from_secs(10), recovery_idle.changed())
+        .await
+        .expect("paused recovery runner goes idle")
+        .unwrap();
+
+    let (group_endpoint, group_sub_id) = active_group_subscription(&relay, &group);
+
+    let commands = runtime.accounts().worker_commands("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let (invite_tx, invite_rx) = oneshot::channel();
+    let (pin, catch_up) = hold_catch_up(&runtime, &alice, "catch-up enters its hold").await;
+
+    // On the owed send's drain turn (right after Slice 1 yields with
+    // `active_catch_up.is_some()`), queue a post-cutoff `AcceptGroupInvite`
+    // and hold the read-write database so `try_next_local_submission` returns
+    // `Busy` and arms the 100 ms `busy_look` retry.
+    *probe.before_send.lock().unwrap() = Some(Box::new({
+        let commands = commands.clone();
+        let group = group.clone();
+        move || {
+            let (respond, response) = oneshot::channel();
+            commands
+                .try_send(
+                    GroupCommand::AcceptGroupInvite {
+                        group_id: group,
+                        respond,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            let _ = invite_tx.send(response);
+            Box::new(futures::executor::block_on(hold_database(storage)))
+        }
+    }));
+
+    // Seed one delivery so Slice 1 does work and yields on the durable send.
+    relay.deliver_relay_event(&group_endpoint, &group_sub_id, &events[0]);
+    relay.replies_handled().await;
+    let accepted = runtime
+        .submit_text(
+            "alice",
+            &group,
+            "durable send during yielded catch-up busy retry".into(),
+            "catch-up-busy-retry-invite".into(),
+        )
+        .await
+        .unwrap();
+
+    pin.wait().await;
+
+    let invite_result = timeout(Duration::from_secs(20), async {
+        let response = invite_rx.await.expect("invite queued on busy send turn");
+        let invite_result = response.await.expect("invite response delivered");
+        catch_up
+            .await
+            .expect("catch-up task completed")
+            .expect("catch-up succeeded");
+        invite_result
+    })
+    .await
+    .expect("busy owed send, queued invite, and yielded catch-up all finish");
+
+    assert!(
+        !matches!(invite_result, Err(AppError::AccountWorkerBusy)),
+        "post-cutoff AcceptGroupInvite must stay queued through the 100 ms busy retry instead of being rejected by resumed catch-up: {invite_result:?}"
+    );
+
+    let turns = probe.observations.lock().unwrap().clone();
+    drop(probe_guard);
+    runtime.shutdown_and_close().await.unwrap();
+
+    let unread = turns
+        .iter()
+        .position(|event| matches!(event, Observation::Drain(_)))
+        .expect("worker reaches the owed send drain");
+    assert!(
+        turns[..unread]
+            .iter()
+            .any(|event| matches!(event, Observation::SliceSawSend)),
+        "catch-up must yield with an active slice before the busy owed send: {turns:?}"
+    );
+    let after_unread_slice_and_send = turns[unread..]
+        .iter()
+        .filter(|event| matches!(event, Observation::Slice | Observation::Sent(_)))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            after_unread_slice_and_send[..],
+            [Observation::Sent(id), Observation::Slice, ..] if *id == accepted.message_id_hex
+        ),
+        "yielded catch-up must stay paused until the busy owed send completes: {turns:?}"
+    );
+    let after_unread = looks_and_turns(&turns[unread..]);
+    assert!(
+        matches!(
+            after_unread[..],
+            [
+                Observation::Drain(unread),
+                Observation::Look { busy: false, at: again, .. },
+                Observation::Drain(_),
+                Observation::Sent(id),
+                ..,
+            ] if *id == accepted.message_id_hex && *again >= *unread + Duration::from_millis(100)
+        ),
+        "owed send must retry after 100 ms and send before resumed catch-up preempts it: {after_unread:?}"
+    );
+}
+
 /// A worker held at the top of its loop.
 struct HeldWorker {
     account_id_hex: String,

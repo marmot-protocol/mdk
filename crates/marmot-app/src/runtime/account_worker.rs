@@ -2761,7 +2761,8 @@ async fn run_app_runtime_account_worker(
             // deliveries cannot starve catch-up completion (mdk#2356).
             _ = tokio::task::yield_now(), if active_catch_up.is_some()
                 && !lifecycle.is_stopping()
-                && !local_submission_can_run_now => {
+                && !local_submission_can_run_now
+                && !predecessors_only => {
                 client.open_read_state_unit();
                 maintenance_due_dirty = true;
                 let active = active_catch_up
