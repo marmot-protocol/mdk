@@ -180,7 +180,13 @@ impl HistoryUpload {
     }
 
     async fn upload(&self) -> Result<Vec<UploadedBundle>, AppError> {
-        let export = |segment: Arc<HistorySegment>, after: Option<ChatPosition>| {
+        let start_floor = self
+            .owed
+            .from_epoch
+            .map(|epoch| (epoch, self.owed.from_timestamp.unwrap_or(0)));
+        let export = |segment: Arc<HistorySegment>,
+                      after: Option<ChatPosition>,
+                      segment_floor: Option<(u64, u64)>| {
             let storage = self.storage.clone();
             let allow_loopback_http = self.allow_loopback_http;
             tokio::task::spawn_blocking(move || {
@@ -190,6 +196,7 @@ impl HistoryUpload {
                     &segment.group_hex,
                     &segment.lineage,
                     after.as_ref(),
+                    segment_floor,
                     HISTORY_BUNDLE_MAX_PLAINTEXT,
                     allow_loopback_http,
                 )?
@@ -204,9 +211,11 @@ impl HistoryUpload {
             let allow_loopback_http = self.allow_loopback_http;
             tokio::task::spawn_blocking(move || {
                 let segments = history_segments(&storage.app_storage(), &group_id_hex)?;
+                let last_index = segments.len().saturating_sub(1);
                 let starts = newest_segment_starts(
                     &storage,
                     &segments,
+                    start_floor,
                     HISTORY_BUNDLE_MAX_PLAINTEXT,
                     MAX_BLOSSOM_BUNDLES,
                     allow_loopback_http,
@@ -215,7 +224,10 @@ impl HistoryUpload {
                 Ok::<_, AppError>(
                     starts
                         .into_iter()
-                        .map(|(at, start)| (segments[at].clone(), start))
+                        .map(|(at, start)| {
+                            let floor = if at == last_index { start_floor } else { None };
+                            (segments[at].clone(), start, floor)
+                        })
                         .collect::<Vec<_>>(),
                 )
             })
@@ -223,10 +235,10 @@ impl HistoryUpload {
             .map_err(|_| AppError::BlockingTask("history export failed".into()))??
         };
         let mut uploaded = Vec::new();
-        for (segment, start) in plan {
+        for (segment, start, segment_floor) in plan {
             let mut after = start;
             while uploaded.len() < MAX_BLOSSOM_BUNDLES {
-                let Some((sealed, to)) = export(segment.clone(), after)
+                let Some((sealed, to)) = export(segment.clone(), after, segment_floor)
                     .await
                     .map_err(|_| AppError::BlockingTask("history export failed".into()))??
                 else {
@@ -363,11 +375,9 @@ impl AppClient {
             .saturating_sub(HISTORY_DELIVERY_RETENTION_SECS);
         for add in account.sibling_adds()? {
             if add.added_at >= expired_before {
-                storage.owe_history_delivery(
-                    &hex::encode(add.group_id.as_slice()),
-                    &hex::encode(add.slot),
-                    add.added_at,
-                )?;
+                let group_id_hex = hex::encode(add.group_id.as_slice());
+                let slot_hex = hex::encode(add.slot);
+                storage.owe_history_delivery(&group_id_hex, &slot_hex, add.added_at)?;
                 self.note_history_dispatch_changed();
             }
             account.forget_sibling_add(&add)?;
@@ -519,12 +529,16 @@ impl AppClient {
         let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
         let initial_max = inline_bundle_max_plaintext_for_ciphersuite(device_group_ciphersuite)
             .min(INLINE_BUNDLE_MAX_PLAINTEXT);
+        let start_floor = owed
+            .from_epoch
+            .map(|epoch| (epoch, owed.from_timestamp.unwrap_or(0)));
         let build = |limit| {
             self.build_inline_delivery_events(
                 exchange,
                 device_group_ciphersuite,
                 &receiver,
                 &chat,
+                start_floor,
                 limit,
             )
         };
@@ -554,12 +568,19 @@ impl AppClient {
         device_group_ciphersuite: u16,
         receiver: &DeviceSlotId,
         chat: &GroupId,
+        start_floor: Option<(u64, u64)>,
         max_plaintext: usize,
     ) -> Result<InlineBuildOutcome, AppError> {
         let storage = self.app.account_storage(&self.state.label)?;
         let allow_loopback_http = self.app.allow_loopback_blob_endpoints();
         let mut bundles = Vec::new();
-        for segment in history_segments(&storage.app_storage(), &hex::encode(chat.as_slice()))? {
+        let segments = history_segments(&storage.app_storage(), &hex::encode(chat.as_slice()))?;
+        let last_index = segments.len().saturating_sub(1);
+        for (at, segment) in segments.into_iter().enumerate() {
+            if start_floor.is_some() && at != last_index {
+                continue;
+            }
+            let segment_floor = if at == last_index { start_floor } else { None };
             let mut after = None;
             while let Some(exported) = export_history(
                 &storage,
@@ -567,6 +588,7 @@ impl AppClient {
                 &segment.group_hex,
                 &segment.lineage,
                 after.as_ref(),
+                segment_floor,
                 max_plaintext,
                 allow_loopback_http,
             )? {

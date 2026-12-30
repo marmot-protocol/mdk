@@ -1423,6 +1423,59 @@ pub struct GroupRecoveryStatus {
     /// `dismiss_history_notice`. Empty exactly when the flag is false.
     #[serde(default)]
     pub history_notice_ids: Vec<String>,
+    /// Live status of the latest trusted device-group sibling chat healing
+    /// episode (`kind 479`, `marmot-protocol/mdk#5252`), when one exists for
+    /// this chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_recovery: Option<SiblingChatRecoveryStatus>,
+}
+
+/// What initiated a trusted device-group sibling chat recovery episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingChatRecoveryTrigger {
+    Manual,
+    Unrecoverable,
+}
+
+/// Current phase of a trusted device-group sibling chat recovery episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingChatRecoveryState {
+    Probing,
+    Granted,
+    AwaitingConfirmation,
+    Healed,
+    AlreadyConverged,
+    RequiresAdminResync,
+    NoHealthySibling,
+    FallbackNip59,
+    Failed,
+}
+
+/// Live host-facing status of trusted device-group sibling chat healing for a
+/// group (`kind 479`, `marmot-protocol/mdk#5252`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingChatRecoveryStatus {
+    pub state: SiblingChatRecoveryState,
+    pub trigger: SiblingChatRecoveryTrigger,
+    pub started_at: u64,
+    pub updated_at: u64,
+    /// Own sent message ids definitively confirmed absent within the chosen
+    /// coordinator's covered history floor (preserved locally and marked
+    /// `sibling_recovery_fork_undelivered` on install; never auto-resent).
+    #[serde(default)]
+    pub confirmed_missing_own_message_ids: Vec<String>,
+    /// Presentation-only flag indicating some local own messages exceeded the
+    /// probe window or predated the coordinator's history floor; never marks
+    /// individual messages undelivered.
+    #[serde(default)]
+    pub delivery_unverified: bool,
+    /// True when no sibling has authority to heal this chat (for example, a
+    /// non-`account-devices.v1` chat with only non-admin siblings), directing
+    /// the host to `#4107` admin re-sync.
+    #[serde(default)]
+    pub requires_admin_resync: bool,
 }
 
 /// A fully validated Welcome awaiting a recipient's explicit decision to

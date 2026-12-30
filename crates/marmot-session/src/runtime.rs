@@ -135,6 +135,8 @@ mod reinit_auto_upgrade;
 pub use reinit_auto_upgrade::{ReInitAutoUpgradeTiers, reinit_upgrade_target};
 mod removed_device_slot;
 mod removed_slot_expiry;
+mod sibling_recovery;
+pub use sibling_recovery::{SiblingRecoveryCommitStatus, SiblingRecoveryPublishOutcome};
 mod sign_in_rejection;
 mod slot_announcement;
 mod welcome_audit;
@@ -418,6 +420,10 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     finish_stage_failure: Option<cgka_traits::MessageId>,
     publication_progress: PublicationProgressSlot,
     recovery_turn: Vec<storage_sqlite::GroupRecoveryRecord>,
+    /// `Unrecoverable` groups currently deferred from `#2672` NIP-59 (`kind 1159`)
+    /// recovery while the trusted device-group `KIND_SIBLING_RECOVERY` (`479`)
+    /// fast-path attempts healing first.
+    sibling_recovery_deferred_groups: HashSet<GroupId>,
 }
 
 impl<A, R, K> AccountDeviceRuntime<A, R, K>
@@ -542,6 +548,7 @@ where
             finish_stage_failure: None,
             publication_progress: Arc::new(std::sync::Mutex::new(None)),
             recovery_turn: Vec::new(),
+            sibling_recovery_deferred_groups: HashSet::new(),
         }
     }
 

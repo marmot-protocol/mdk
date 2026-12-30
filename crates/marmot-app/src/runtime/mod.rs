@@ -3691,6 +3691,20 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Explicitly request trusted device-group sibling chat healing (`kind 479`,
+    /// `marmot-protocol/mdk#5252`) for `group_id`. Broadcasts a read-only
+    /// `Probe` inside the account's trusted device group and returns the live
+    /// [`crate::GroupRecoveryStatus`].
+    pub async fn request_sibling_chat_resync(
+        &self,
+        account_ref: &str,
+        group_id: &cgka_traits::GroupId,
+    ) -> Result<crate::GroupRecoveryStatus, AppError> {
+        self.accounts
+            .request_sibling_chat_resync(account_ref, group_id)
+            .await
+    }
+
     /// List incoming invites whose external ratchet tree is hosted only outside
     /// the deployment's media servers and therefore await explicit user consent
     /// before any external host is contacted (`marmot-protocol/mdk#4312`).

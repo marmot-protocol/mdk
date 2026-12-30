@@ -308,7 +308,15 @@ impl<S: StorageProvider> Engine<S> {
                             pre_record.protocol_profile,
                             staged,
                         )?;
-                        if kind == crate::epoch_manager::PendingKind::GroupEvolution {
+                        let is_sibling_recovery_commit = match origin_commit_id.as_ref() {
+                            Some(id) => {
+                                Self::is_sibling_recovery_commit_in(storage, &group_id, id)?
+                            }
+                            None => false,
+                        };
+                        if kind == crate::epoch_manager::PendingKind::GroupEvolution
+                            && !is_sibling_recovery_commit
+                        {
                             sibling_slots = self.sibling_slots_added(storage, &group_id, staged);
                         }
                         // Capture the convergence ordering stamp while the

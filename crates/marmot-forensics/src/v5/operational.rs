@@ -598,6 +598,7 @@ const LEGACY_FIELD_RENAMES: &[(&str, &str)] = &[
     ("device_id", "device_ref"),
     ("obligation_id", "obligation_ref"),
     ("obligation_ids", "obligation_refs"),
+    ("request_id", "request_ref"),
 ];
 
 fn renamed(key: &str) -> &str {
@@ -730,7 +731,9 @@ fn protect(value: &mut Value) -> Result<(), ContractError> {
                     | "fetch"
                     | "purpose"
                     | "end"
-                    | "break_reason" => {
+                    | "break_reason"
+                    | "role"
+                    | "outcome_reason" => {
                         if matches!(child, Value::String(_) | Value::Array(_)) {
                             map_strings(&mut child, |s| Ok(safe_category(s)))?;
                         }

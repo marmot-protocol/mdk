@@ -43,6 +43,7 @@ pub(crate) mod recovery_epoch_gap;
 pub(crate) mod recovery_staging;
 pub(crate) mod recovery_units;
 pub(crate) mod reinit_lineage;
+pub(crate) mod sibling_recovery;
 pub(crate) mod sibling_welcomes;
 pub(crate) mod sign_ins;
 pub(crate) mod stickers;

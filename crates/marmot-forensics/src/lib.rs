@@ -21,7 +21,8 @@ pub use audit::{
     RecoveryRunnerBreak, RecoveryRunnerCap, RecoveryRunnerChange, RecoveryRunnerFetch,
     RecoveryRunnerFetchEnd, RecoveryRunnerOutcome, RecoveryRunnerPurpose, RecoveryRunnerRoute,
     RecoveryScopeProgress, RelayRegistration, SUBSCRIPTION_REFUSAL_AUDIT_MAX_ENTRIES,
-    SharedRecorder, SubscriptionRefusalCategory, SubscriptionRefusalEntry,
+    SharedRecorder, SiblingRecoveryReason, SiblingRecoveryRole, SiblingRecoveryStage,
+    SiblingRecoveryTrigger, SubscriptionRefusalCategory, SubscriptionRefusalEntry,
     SubscriptionRefusalOutcome, SubscriptionRefusalRoute, TransportCursorTrigger, WeakRecorder,
     application_send_operation_id, default_v5_jsonl_path, member_ref_hex,
 };

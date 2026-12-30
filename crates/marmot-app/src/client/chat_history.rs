@@ -64,6 +64,7 @@ impl AppClient {
             &group_id_hex,
             &[],
             after,
+            None,
             budget,
             self.app.allow_loopback_blob_endpoints(),
         )
@@ -275,6 +276,7 @@ impl AppClient {
                 &segment.group_hex,
                 &segment.lineage,
                 after.as_ref(),
+                None,
                 crate::history_bundle::HISTORY_BUNDLE_MAX_PLAINTEXT,
                 self.app.allow_loopback_blob_endpoints(),
             )? {
@@ -374,12 +376,23 @@ pub(crate) fn history_segments(
 /// [`AppClient::export_chat_history`] gives it, for a caller that already
 /// checked the chat and holds no client. `lineage` leads from the group to
 /// the chat the bundle is for, and is empty when that is the group itself.
+///
+/// When `after` is `None` and `start_floor` is `Some((epoch, timestamp))`,
+/// export starts strictly after `(epoch, timestamp, "")` (including every row
+/// at `(epoch, >= timestamp)`) while leaving `bundle.from` set to the first
+/// real exported row's well-formed `ChatPosition` (for scoped delta
+/// `KIND_HISTORY_DELIVERY` on sibling recovery).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "export_history keeps storage, group identity, lineage, cursor/floor, budget, and transport policy explicit"
+)]
 pub(crate) fn export_history(
     storage: &SqliteAccountStorage,
     group_id: &GroupId,
     group_id_hex: &str,
     lineage: &[ReInitLink],
     after: Option<&ChatPosition>,
+    start_floor: Option<(u64, u64)>,
     budget: usize,
     allow_loopback_http: bool,
 ) -> Result<Option<ExportedBundle>, AppError> {
@@ -399,14 +412,12 @@ pub(crate) fn export_history(
             })
         };
         loop {
-            let page = storage.history_export_page(
-                group_id_hex,
-                cursor
-                    .as_ref()
-                    .map(|position| (position.epoch, position.at, position.id.as_str())),
-                now,
-                EXPORT_PAGE_ROWS,
-            )?;
+            let page_after = match cursor.as_ref() {
+                Some(position) => Some((position.epoch, position.at, position.id.as_str())),
+                None => start_floor.map(|(epoch, ts)| (epoch, ts, "")),
+            };
+            let page =
+                storage.history_export_page(group_id_hex, page_after, now, EXPORT_PAGE_ROWS)?;
             let last_page = page.len() < EXPORT_PAGE_ROWS;
             for row in page {
                 let position = ChatPosition::of_row(&row);
@@ -439,11 +450,16 @@ pub(crate) fn export_history(
 /// most `budget` bytes of plaintext, and how many of them there are: the
 /// history's start (none) when it takes at most `cap`, else the end of the
 /// bundle before them. It reads the whole history once, one bundle at a time.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "newest_bundles_start forwards the same scoped export parameters as export_history"
+)]
 pub(crate) fn newest_bundles_start(
     storage: &SqliteAccountStorage,
     group_id: &GroupId,
     group_id_hex: &str,
     lineage: &[ReInitLink],
+    start_floor: Option<(u64, u64)>,
     budget: usize,
     cap: usize,
     allow_loopback_http: bool,
@@ -456,6 +472,7 @@ pub(crate) fn newest_bundles_start(
         group_id_hex,
         lineage,
         after.as_ref(),
+        start_floor,
         budget,
         allow_loopback_http,
     )? {
@@ -474,21 +491,30 @@ pub(crate) fn newest_bundles_start(
 pub(crate) fn newest_segment_starts(
     storage: &SqliteAccountStorage,
     segments: &[HistorySegment],
+    start_floor: Option<(u64, u64)>,
     budget: usize,
     cap: usize,
     allow_loopback_http: bool,
 ) -> Result<Vec<(usize, Option<ChatPosition>)>, AppError> {
     let mut starts = Vec::new();
     let mut left = cap;
+    let last_index = segments.len().saturating_sub(1);
     for (at, segment) in segments.iter().enumerate().rev() {
         if left == 0 {
             break;
         }
+        // Scoped delta deliveries only export the target chat's own segment
+        // from its floor onward (not older ReInit predecessors).
+        if start_floor.is_some() && at != last_index {
+            break;
+        }
+        let segment_floor = if at == last_index { start_floor } else { None };
         let (start, count) = newest_bundles_start(
             storage,
             &segment.group,
             &segment.group_hex,
             &segment.lineage,
+            segment_floor,
             budget,
             left,
             allow_loopback_http,

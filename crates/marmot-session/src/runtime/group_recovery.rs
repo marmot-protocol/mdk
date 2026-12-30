@@ -298,9 +298,10 @@ where
         }
         if !coordinating && recipient_count < MAX_RECIPIENT_JOBS {
             for group_id in self.session.engine.unrecoverable_group_ids() {
-                if records
-                    .iter()
-                    .any(|record| record.role == Role::Recipient && record.group_id == group_id)
+                if self.sibling_recovery_deferred_groups.contains(&group_id)
+                    || records
+                        .iter()
+                        .any(|record| record.role == Role::Recipient && record.group_id == group_id)
                 {
                     continue;
                 }
@@ -586,9 +587,10 @@ where
             .count();
         if recipient_count < MAX_RECIPIENT_JOBS {
             for group_id in self.session.engine.unrecoverable_group_ids() {
-                if records
-                    .iter()
-                    .any(|record| record.role == Role::Recipient && record.group_id == group_id)
+                if self.sibling_recovery_deferred_groups.contains(&group_id)
+                    || records
+                        .iter()
+                        .any(|record| record.role == Role::Recipient && record.group_id == group_id)
                 {
                     continue;
                 }

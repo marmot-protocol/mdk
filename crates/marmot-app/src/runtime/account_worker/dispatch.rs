@@ -1071,6 +1071,16 @@ fn handle_group_command<'a>(
             let _ = reply(respond, result, client);
             true
         }),
+        GroupCommand::RequestSiblingChatResync { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.request_sibling_chat_resync(&group_id).await;
+                if result.is_ok() {
+                    publish.group_with_projections(client, &group_id);
+                }
+                diagnostics.respond(respond, result, client);
+                true
+            })
+        }
         GroupCommand::PendingExternalTreeInvites { respond } => {
             crate::client::boxed(move || async move {
                 let result = client.pending_external_tree_invites();

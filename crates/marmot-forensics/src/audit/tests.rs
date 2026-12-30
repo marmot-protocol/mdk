@@ -1043,6 +1043,16 @@ fn sample_v5_only_kinds() -> Vec<AuditEventKind> {
             msg_id: "5c".repeat(32),
             pending_secs: 600,
         },
+        AuditEventKind::SiblingRecoveryChanged {
+            role: SiblingRecoveryRole::Requester,
+            stage: SiblingRecoveryStage::AwaitingConfirmation,
+            trigger: Some(SiblingRecoveryTrigger::Manual),
+            request_id: Some("6d".repeat(32)),
+            corroborated: Some(true),
+            clean_fork: Some(false),
+            missing_own_count: Some(2),
+            outcome_reason: Some(SiblingRecoveryReason::ForkLocalOwnMessages),
+        },
         AuditEventKind::TransportCursorAdvanced {
             trigger: TransportCursorTrigger::LivePromotion,
             cursor_before_secs: Some(1_700_000_000),
@@ -2022,7 +2032,7 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
             assert!(uncovered.insert(tag, fields).is_none());
         }
     }
-    assert_eq!(expected[2..].iter().collect::<BTreeSet<_>>().len(), 56);
+    assert_eq!(expected[2..].iter().collect::<BTreeSet<_>>().len(), 57);
     uncovered
         .get_mut("ingest_entry")
         .unwrap()
@@ -2037,10 +2047,14 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
             converted.is_ok(),
             "v5 conversion failed for {tag}: {converted:?}"
         );
-        // A pending commit's row must name its group; the rest are written
-        // account-scoped.
-        let group =
-            matches!(kind, AuditEventKind::PendingCommitChanged { .. }).then(|| "ab".repeat(16));
+        // Group-scoped operational rows must name their group; the rest are
+        // written account-scoped.
+        let group = matches!(
+            kind,
+            AuditEventKind::PendingCommitChanged { .. }
+                | AuditEventKind::SiblingRecoveryChanged { .. }
+        )
+        .then(|| "ab".repeat(16));
         recorder.record(AuditRecord::new(group, kind));
     }
     let validator = &*V5_VALIDATOR;

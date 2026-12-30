@@ -47,6 +47,12 @@ impl SqliteAppStorage {
                             WHERE sent_at IS NULL AND blossom_due_at IS NULL)
                  OR EXISTS(SELECT 1 FROM sibling_welcomes_received
                             WHERE held_group_id_hex IS NULL)
+                 OR EXISTS(SELECT 1 FROM sibling_recovery_welcomes_stashed)
+                 OR EXISTS(SELECT 1 FROM sibling_recovery_episodes
+                            WHERE phase = 'granted' AND grant_sent = 0)
+                 OR EXISTS(SELECT 1 FROM sibling_recovery_coordinator_state
+                            WHERE pending_grant_json IS NOT NULL
+                               OR (commit_id IS NOT NULL AND delta_history_queued = 0))
                  OR EXISTS(SELECT 1 FROM private_key_package_requests
                             WHERE requested_at IS NULL)",
         )

@@ -153,6 +153,10 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     failures when no relay explicitly admits inline fallback.
   - `runtime/removed_slot_expiry.rs` — maintenance drops `removed` slot records 30 days after their `rejected_at`, by
     this device's clock (device-roster-v1.md), in one roster update after the KeyPackage steps. `not_me` records stay.
+  - `runtime/sibling_recovery.rs` — trusted device-group sibling chat healing (`kind 479`, `mdk#5252`): runtime
+    forwards to the engine's probe/grant/welcome methods, Policy A Blossom ratchet-tree upload for coordinator
+    `RecoverMembers` commits, retirement of expired stored sibling-recovery offers, and `#2672` deferral while the
+    `Unrecoverable` device-group fast-path runs first.
   - `runtime/sign_in_rejection.rs` — the host's rejected sign-ins (mdk#2628 3.2) as `not_me` rejected slots, in one
     roster update behind the same gate (`reject_device_slots`), which refuses a `removed` record. The lone `removed`
     record a deciding device makes after a failed link's undo (mdk#2761) goes only through `record_removed_slot`, as

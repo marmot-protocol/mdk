@@ -446,6 +446,7 @@ impl AppClient {
         if let Some(group_id) = self.trusted_device_group()? {
             owed |= self.device_group_work_changed
                 || self.small_state_edited
+                || !self.pending_sibling_recovery_probe_responses.is_empty()
                 || storage.device_group_work_owed()?
                 || !self
                     .app
@@ -475,6 +476,9 @@ impl AppClient {
             }
             if let Some(requested) = storage.private_key_package_earliest_request()? {
                 at(requested.saturating_add(super::private_key_packages::REQUEST_INTERVAL_SECS));
+            }
+            if let Some(next_sibling_recovery) = storage.sibling_recovery_next_deadline_secs()? {
+                at(next_sibling_recovery);
             }
             for next in self
                 .leaving_siblings

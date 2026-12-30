@@ -1640,6 +1640,7 @@ async fn a_history_longer_than_the_cap_sends_its_newest_bundles() {
             &chat,
             &chat_hex,
             &[],
+            None,
             INLINE_BUNDLE_MAX_PLAINTEXT,
             cap,
             true,

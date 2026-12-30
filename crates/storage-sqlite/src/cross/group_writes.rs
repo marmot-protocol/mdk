@@ -1110,6 +1110,7 @@ const WHOLE_ROW_TABLES: &[(&str, &str, i64, i64)] = &[
     ("cgka_welcomes", "group_id", RAW_ID, STATE),
     ("cgka_own_commit_intents", "group_id", RAW_ID, STATE),
     ("cgka_group_rejoin", "group_id", RAW_ID, STATE),
+    ("sibling_recovery_episodes", "group_id_hex", HEX_ID, STATE),
 ];
 
 fn trigger_sql() -> String {
