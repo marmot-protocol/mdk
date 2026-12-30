@@ -6365,3 +6365,136 @@ fn normalization_cas_miss_preserves_concurrent_replacement_and_rescans() {
             .is_none()
     );
 }
+
+#[test]
+fn residence_expiry_sweep_stays_pending_when_sibling_replaces_row_after_payload_read() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use storage_sqlite::SqlCipherKey;
+
+    struct HookState {
+        fired: bool,
+        sibling: SqliteAccountStorage,
+        replacement: MessageRecord,
+    }
+
+    static HOOK: Mutex<Option<HookState>> = Mutex::new(None);
+
+    fn trace_replace_after_payload_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Profile(stmt, _) = event
+            && stmt.sql().contains("FROM cgka_messages WHERE id = ?1")
+        {
+            let mut guard = HOOK.lock().unwrap();
+            if let Some(state) = guard.as_mut()
+                && !state.fired
+            {
+                state.fired = true;
+                state.sibling.put_message(&state.replacement).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("residence-expiry-sibling-replace.sqlite");
+    let key = SqlCipherKey::raw([0x64; 32]);
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+
+    let msg = send_app(&mut alice, &group_id, "residence-expiry-replaced-row");
+    let msg_id = msg.id.clone();
+    assert_deferred(carol.ingest(msg).unwrap());
+
+    // First sweep stamps `last_context_fingerprint = Some(context.full)`.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let _ = carol.drain_pending_convergence_groups();
+    let stamped = storage.get_message(&msg_id).unwrap();
+    let stamped_lifecycle = stamped.deferred_peel.as_ref().unwrap().clone();
+    assert_eq!(stamped_lifecycle.distinct_context_attempts, 1);
+
+    // Advance past the residence deadline on the same clock instance so the
+    // fast-path residence-expiry sweep selects this row for release.
+    let delta_ms = 30 * 24 * 60 * 60 * 1_000;
+    clock.advance_ms(delta_ms);
+    let expired_mono = 1_000_000 + delta_ms;
+    let expired_wall = 1_700_000_000_000 + delta_ms;
+
+    let mut replacement = stamped;
+    replacement.deferred_peel = Some(cgka_traits::message::DeferredPeelLifecycle {
+        clock_instance_id: stamped_lifecycle.clock_instance_id,
+        first_observed_wall_ms: expired_wall,
+        residence_deadline_wall_ms: expired_wall + 7 * 24 * 60 * 60 * 1_000,
+        residence_deadline_monotonic_ms: expired_mono + 7 * 24 * 60 * 60 * 1_000,
+        wall_high_water_ms: expired_wall,
+        distinct_context_attempts: 0,
+        live_context_attempts: 0,
+        last_context_fingerprint: None,
+        last_live_context_fingerprint: None,
+    });
+
+    *HOOK.lock().unwrap() = Some(HookState {
+        fired: false,
+        sibling,
+        replacement: replacement.clone(),
+    });
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(trace_replace_after_payload_read),
+        )
+        .unwrap();
+
+    let progressed = carol.retry_deferred_peels(&group_id).unwrap();
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = HOOK.lock().unwrap().take().unwrap().fired;
+    assert!(
+        fired,
+        "sibling overwrite hook must have fired after payload read"
+    );
+
+    assert_eq!(
+        progressed, 0,
+        "failed conditional delete must not be counted as released"
+    );
+    assert!(
+        carol.drain_pending_convergence_groups().contains(&group_id),
+        "residence-expiry sweep must schedule another pass when conditional delete preserves a sibling replacement"
+    );
+
+    let survived = storage
+        .get_message(&msg_id)
+        .expect("replacement row must survive residence-expiry CAS miss");
+    assert_eq!(survived.state, MessageState::PeelDeferred);
+    assert_eq!(
+        survived
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        0
+    );
+
+    // Follow-up pass retries the preserved replacement row cleanly.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let retried = storage.get_message(&msg_id).unwrap();
+    assert_eq!(
+        retried
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+}

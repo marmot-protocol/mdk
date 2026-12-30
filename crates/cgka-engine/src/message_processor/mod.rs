@@ -3293,12 +3293,17 @@ impl<S: StorageProvider> Engine<S> {
                 finish_one_background_row = false;
                 execution.consume_row();
                 let record = self.storage.get_message(&metadata.id)?;
-                self.release_deferred_peel_row(
-                    &record,
-                    InboundResourceLimit::TransportDeferredResidenceBudget,
-                    crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
-                )?;
-                released += 1;
+                if record.state == MessageState::PeelDeferred
+                    && record.epoch == metadata.epoch
+                    && record.deferred_peel == metadata.deferred_peel
+                    && self.release_deferred_peel_row(
+                        &record,
+                        InboundResourceLimit::TransportDeferredResidenceBudget,
+                        crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
+                    )?
+                {
+                    released += 1;
+                }
             }
 
             let incomplete = has_more_after_page || deferred.len() > released;
@@ -3543,12 +3548,17 @@ impl<S: StorageProvider> Engine<S> {
                     finish_one_background_row = false;
                     execution.consume_row();
                     let record = self.storage.get_message(&metadata.id)?;
-                    self.release_deferred_peel_row(
-                        &record,
-                        InboundResourceLimit::TransportDeferredResidenceBudget,
-                        crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
-                    )?;
-                    released += 1;
+                    if record.state == MessageState::PeelDeferred
+                        && record.epoch == metadata.epoch
+                        && record.deferred_peel == metadata.deferred_peel
+                        && self.release_deferred_peel_row(
+                            &record,
+                            InboundResourceLimit::TransportDeferredResidenceBudget,
+                            crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
+                        )?
+                    {
+                        released += 1;
+                    }
                 }
                 let incomplete = has_more_after_page || deferred.len() > released;
                 if incomplete {
