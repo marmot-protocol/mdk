@@ -3062,6 +3062,17 @@ impl<S: StorageProvider> Engine<S> {
                 progressed: 0,
             }
         };
+        let normalization_pending_exit = |engine: &mut Self, page_len, is_exhausted| {
+            engine.schedule_pending_convergence_group(group_id);
+            if foreground_budget_ms.is_some() && is_exhausted {
+                return exhausted(engine, page_len);
+            }
+            note(engine, 0, page_len, Outcome::NormalizationPending);
+            DeferredPeelWorkResult {
+                status: DeferredPeelWorkStatus::Pending,
+                progressed: 0,
+            }
+        };
         let status_for = |incomplete: bool| {
             if !incomplete {
                 DeferredPeelWorkStatus::Complete
@@ -3220,15 +3231,12 @@ impl<S: StorageProvider> Engine<S> {
                     state.retry_continuation = None;
                     state.normalization_continuation = None;
                 }
-                self.schedule_pending_convergence_group(group_id);
-                if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
-                    return Ok(exhausted(self, last_norm_page_len));
-                }
-                note(self, 0, last_norm_page_len, Outcome::NormalizationPending);
-                return Ok(DeferredPeelWorkResult {
-                    status: DeferredPeelWorkStatus::Pending,
-                    progressed: 0,
-                });
+                let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+                return Ok(normalization_pending_exit(
+                    self,
+                    last_norm_page_len,
+                    is_exhausted,
+                ));
             }
             let normalization_rows = if matches!(
                 execution,
@@ -3260,15 +3268,12 @@ impl<S: StorageProvider> Engine<S> {
                 } else if let Some(state) = self.deferred_peel.get_mut(group_id) {
                     state.normalization_continuation = None;
                 }
-                self.schedule_pending_convergence_group(group_id);
-                if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
-                    return Ok(exhausted(self, last_norm_page_len));
-                }
-                note(self, 0, last_norm_page_len, Outcome::NormalizationPending);
-                return Ok(DeferredPeelWorkResult {
-                    status: DeferredPeelWorkStatus::Pending,
-                    progressed: 0,
-                });
+                let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+                return Ok(normalization_pending_exit(
+                    self,
+                    last_norm_page_len,
+                    is_exhausted,
+                ));
             }
             if let Some(state) = self.deferred_peel.get_mut(group_id) {
                 state.normalization_continuation = None;
@@ -3380,15 +3385,12 @@ impl<S: StorageProvider> Engine<S> {
                 state.retry_continuation = None;
                 state.normalization_continuation = None;
             }
-            self.schedule_pending_convergence_group(group_id);
-            if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
-                return Ok(exhausted(self, deferred.len()));
-            }
-            note(self, 0, deferred.len(), Outcome::NormalizationPending);
-            return Ok(DeferredPeelWorkResult {
-                status: DeferredPeelWorkStatus::Pending,
-                progressed: 0,
-            });
+            let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+            return Ok(normalization_pending_exit(
+                self,
+                deferred.len(),
+                is_exhausted,
+            ));
         }
         let mut any_cas_miss = false;
         // Charge normalization only to the wall-clock worker's allowance.
@@ -3429,15 +3431,12 @@ impl<S: StorageProvider> Engine<S> {
                     after_order,
                 });
             }
-            self.schedule_pending_convergence_group(group_id);
-            if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
-                return Ok(exhausted(self, deferred.len()));
-            }
-            note(self, 0, deferred.len(), Outcome::NormalizationPending);
-            return Ok(DeferredPeelWorkResult {
-                status: DeferredPeelWorkStatus::Pending,
-                progressed: 0,
-            });
+            let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+            return Ok(normalization_pending_exit(
+                self,
+                deferred.len(),
+                is_exhausted,
+            ));
         }
 
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
@@ -3606,12 +3605,12 @@ impl<S: StorageProvider> Engine<S> {
                     if let Some(state) = self.deferred_peel.get_mut(group_id) {
                         state.retry_continuation = None;
                     }
-                    self.schedule_pending_convergence_group(group_id);
-                    note(self, 0, deferred.len(), Outcome::NormalizationPending);
-                    return Ok(DeferredPeelWorkResult {
-                        status: DeferredPeelWorkStatus::Pending,
-                        progressed: 0,
-                    });
+                    let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+                    return Ok(normalization_pending_exit(
+                        self,
+                        deferred.len(),
+                        is_exhausted,
+                    ));
                 }
                 let gen_after = self.storage.deferred_peel_metadata_generation()?;
                 if let (Some(after_order), Some(gen_token)) =
@@ -3673,12 +3672,12 @@ impl<S: StorageProvider> Engine<S> {
                     if let Some(state) = self.deferred_peel.get_mut(group_id) {
                         state.retry_continuation = None;
                     }
-                    self.schedule_pending_convergence_group(group_id);
-                    note(self, 0, deferred.len(), Outcome::NormalizationPending);
-                    return Ok(DeferredPeelWorkResult {
-                        status: DeferredPeelWorkStatus::Pending,
-                        progressed: 0,
-                    });
+                    let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+                    return Ok(normalization_pending_exit(
+                        self,
+                        deferred.len(),
+                        is_exhausted,
+                    ));
                 }
                 let gen_after = self.storage.deferred_peel_metadata_generation()?;
                 if let (Some(after_order), Some(gen_token)) =
@@ -3698,12 +3697,12 @@ impl<S: StorageProvider> Engine<S> {
                 } else if let Some(state) = self.deferred_peel.get_mut(group_id) {
                     state.retry_continuation = None;
                 }
-                self.schedule_pending_convergence_group(group_id);
-                note(self, 0, deferred.len(), Outcome::NormalizationPending);
-                return Ok(DeferredPeelWorkResult {
-                    status: DeferredPeelWorkStatus::Pending,
-                    progressed: 0,
-                });
+                let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+                return Ok(normalization_pending_exit(
+                    self,
+                    deferred.len(),
+                    is_exhausted,
+                ));
             }
             let expired_in_page: Vec<_> = deferred
                 .iter()
@@ -3723,12 +3722,12 @@ impl<S: StorageProvider> Engine<S> {
                     if let Some(state) = self.deferred_peel.get_mut(group_id) {
                         state.retry_continuation = None;
                     }
-                    self.schedule_pending_convergence_group(group_id);
-                    note(self, 0, deferred.len(), Outcome::NormalizationPending);
-                    return Ok(DeferredPeelWorkResult {
-                        status: DeferredPeelWorkStatus::Pending,
-                        progressed: 0,
-                    });
+                    let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+                    return Ok(normalization_pending_exit(
+                        self,
+                        deferred.len(),
+                        is_exhausted,
+                    ));
                 }
                 let mut released = 0;
                 for metadata in expired_in_page {
@@ -3768,15 +3767,12 @@ impl<S: StorageProvider> Engine<S> {
             if let Some(state) = self.deferred_peel.get_mut(group_id) {
                 state.retry_continuation = None;
             }
-            self.schedule_pending_convergence_group(group_id);
-            if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
-                return Ok(exhausted(self, deferred.len()));
-            }
-            note(self, 0, deferred.len(), Outcome::NormalizationPending);
-            return Ok(DeferredPeelWorkResult {
-                status: DeferredPeelWorkStatus::Pending,
-                progressed: 0,
-            });
+            let is_exhausted = execution.exhausted(self.monotonic.elapsed());
+            return Ok(normalization_pending_exit(
+                self,
+                deferred.len(),
+                is_exhausted,
+            ));
         }
 
         let total = deferred.len();

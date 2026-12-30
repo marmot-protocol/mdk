@@ -6666,17 +6666,21 @@ fn foreground_send_after_restart_and_partial_background_retry_records_full_backl
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static RESUME_CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
-    static RESUME_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static RESUME_CURSOR_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static RESUME_INITIAL_QUERIES: AtomicUsize = AtomicUsize::new(0);
     fn expire_on_resumed_norm_page(event: TraceEvent<'_>) {
         if let TraceEvent::Stmt(_, sql) = event
-            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
             && sql.contains("LIMIT")
         {
-            let count = RESUME_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
-            if count == 1
-                && let Some(clock) = RESUME_CLOCK_HOOK.lock().unwrap().as_ref()
-            {
-                clock.advance_ms(50);
+            if sql.contains("epoch = ?3 AND insert_order > ?4") {
+                let count = RESUME_CURSOR_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 1
+                    && let Some(clock) = RESUME_CLOCK_HOOK.lock().unwrap().as_ref()
+                {
+                    clock.advance_ms(50);
+                }
+            } else if sql.contains("epoch > ?3") {
+                RESUME_INITIAL_QUERIES.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -6714,8 +6718,9 @@ fn foreground_send_after_restart_and_partial_background_retry_records_full_backl
     // Advance the manual clock past the 10 ms foreground budget on the resumed
     // normalization page so `send` must return `BudgetExhausted` immediately
     // (no extra convergence pass), preserve the cursor, and still record the
-    // full 100-row backlog.
-    RESUME_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    // full 140-row backlog.
+    RESUME_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    RESUME_INITIAL_QUERIES.store(0, Ordering::SeqCst);
     *RESUME_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
     storage
         .trace_queries_for_test(
@@ -6734,16 +6739,31 @@ fn foreground_send_after_restart_and_partial_background_retry_records_full_backl
             .unwrap(),
         SendResult::Queued { .. }
     ));
+    assert_eq!(
+        RESUME_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "foreground send must resume from the saved cursor and stop after one page"
+    );
+    assert_eq!(
+        RESUME_INITIAL_QUERIES.load(Ordering::SeqCst),
+        0,
+        "foreground send must not restart from page 1"
+    );
+
+    // A follow-up retry slice must still resume via the preserved cursor rather
+    // than rescanning from page 1.
+    *RESUME_CLOCK_HOOK.lock().unwrap() = None;
+    RESUME_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    RESUME_INITIAL_QUERIES.store(0, Ordering::SeqCst);
+    carol.retry_deferred_peels(&group_id).unwrap();
     storage
         .trace_queries_for_test(TraceEventCodes::empty(), None)
         .unwrap();
-    *RESUME_CLOCK_HOOK.lock().unwrap() = None;
-
-    assert_eq!(
-        RESUME_PAGE_QUERIES.load(Ordering::SeqCst),
-        1,
-        "foreground send must stop after the expired resumed normalization page with no extra pass"
+    assert!(
+        RESUME_CURSOR_QUERIES.load(Ordering::SeqCst) >= 1,
+        "follow-up retry must resume from the cursor preserved across foreground timeout"
     );
+
     let snap = carol.engine_metrics();
     assert_eq!(
         snap.foreground_deferred_backlog.sample_count(),
@@ -6762,6 +6782,111 @@ fn foreground_send_after_restart_and_partial_background_retry_records_full_backl
         snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
         "expected recorded foreground backlog >= {total_rows} after partial background retry, got {:?}",
         snap.foreground_deferred_backlog
+    );
+}
+
+#[test]
+fn foreground_send_already_attempted_loop_normalization_timeout_returns_budget_exhausted() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LOOP_CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static LOOP_CURSOR_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn expire_on_second_page_cursor_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql.contains("epoch = ?3 AND insert_order > ?4")
+            && sql.contains("LIMIT")
+        {
+            let count = LOOP_CURSOR_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(clock) = LOOP_CLOCK_HOOK.lock().unwrap().as_ref()
+            {
+                clock.advance_ms(50);
+            }
+        }
+    }
+
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "loop-norm-timeout");
+    // Page 1 (64 rows) will be attempted and normalized; page 2 (20 rows) will
+    // be left unnormalized across a restart with no normalization continuation.
+    let total_rows = 84usize;
+    for index in 0..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("loop-norm-timeout-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+    // Attempt page 1 (64 rows) so page 1 has the current peel context
+    // fingerprint, while page 2 remains unattempted.
+    carol.retry_deferred_peels(&group_id).unwrap();
+
+    // Reopen `carol` cleanly so all rows need restart rebasing, then run
+    // `deferred_peel_cutoff_delay_ms` which normalizes page 1 (64 rows) without
+    // setting `normalization_continuation`. Page 1 is now normalized + already
+    // attempted; page 2 still has 20 unnormalized rows (> foreground row limit 4).
+    drop(carol);
+    let mut carol = build_epoch_sealed_client_with_storage_and_peeler(
+        b"carol",
+        storage.clone(),
+        peeler.clone(),
+        peeler.clock.clone(),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+    let _ = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+
+    // Expire the 10 ms foreground budget when the already-attempted paging loop
+    // reads page 2. `send` must return `BudgetExhausted` on that single pass
+    // instead of returning `Pending` and starting a second convergence pass.
+    LOOP_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    *LOOP_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_second_page_cursor_read),
+        )
+        .unwrap();
+    carol.set_foreground_deferred_peel_budget(10, 4);
+    assert!(matches!(
+        carol
+            .send(app_intent(
+                &carol,
+                &group_id,
+                "foreground send hitting already-attempted loop normalization timeout"
+            ))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *LOOP_CLOCK_HOOK.lock().unwrap() = None;
+
+    assert_eq!(
+        LOOP_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "already-attempted paging loop must stop after the expired page-2 read with no extra pass"
+    );
+    let snap = carol.engine_metrics();
+    assert_eq!(
+        snap.foreground_deferred_backlog.sample_count(),
+        1,
+        "foreground deferred sweep must run exactly one pass"
+    );
+    assert_eq!(
+        snap.foreground_deferred_budget_exhausted, 1,
+        "expired already-attempted loop normalization must record BudgetExhausted"
+    );
+    assert_eq!(
+        snap.foreground_deferred_normalization_pending, 0,
+        "expired already-attempted loop normalization must not record NormalizationPending"
     );
 }
 
