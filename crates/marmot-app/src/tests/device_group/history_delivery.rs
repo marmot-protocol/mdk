@@ -499,7 +499,13 @@ fn send_before_welcome<'a>(
 /// Tagging devices whose laptop asks for history, and a chat the phone has
 /// one message in.
 async fn history_devices() -> (Devices, GroupId, GroupId, String) {
-    let (mut devices, group) = tagging_devices().await;
+    history_devices_with_clock(None).await
+}
+
+async fn history_devices_with_clock(
+    clock: Option<ManualSessionClock>,
+) -> (Devices, GroupId, GroupId, String) {
+    let (mut devices, group) = tagging_devices_with_clock(clock).await;
     assert!(
         roster(&devices.phone, &group).devices[&slot_of(&devices.laptop)]
             .history_key
@@ -570,11 +576,18 @@ async fn lose_phone_edit(devices: &mut Devices, group: &GroupId, history: Option
 
 /// A lost local history toggle waits for D37 before either disclosing history
 /// or irreversibly forgetting debt. Maintenance recovers before making that
-/// destination decision. An unrelated lost label does not hold history.
+/// destination decision, even while a refused delivery waits to retry. An
+/// unrelated lost label does not hold history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
-    for desired in [Some(false), Some(true), None] {
-        let (mut devices, group) = tagging_devices().await;
+    for (desired, refuse_first_delivery) in [
+        (Some(false), false),
+        (Some(false), true),
+        (Some(true), false),
+        (None, false),
+    ] {
+        let clock = ManualSessionClock::from_system_now();
+        let (mut devices, group) = tagging_devices_with_clock(Some(clock)).await;
         if desired != Some(true) {
             edit_laptop_entry(&mut devices, &group, |entry| {
                 entry.settings.bring_history = true;
@@ -584,6 +597,14 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
         let chat = create_chat(&mut devices.phone, "owed", &[]).await;
         send_text(&mut devices.phone, &chat, "owed history").await;
         add_laptop(&mut devices, &chat).await;
+        let phone_storage = alice_storage(&devices.phone_app);
+        if refuse_first_delivery {
+            let attempts = devices.relay.attempted_event_ids().len();
+            devices.relay.reject_next_publish();
+            devices.phone.drive_history_deliveries().await;
+            assert_eq!(devices.relay.attempted_event_ids().len(), attempts + 1);
+            assert_eq!(unsent(&phone_storage).len(), 1, "refusal leaves debt owed");
+        }
         lose_phone_edit(&mut devices, &group, desired).await;
         let slot = slot_of(&devices.laptop);
         assert_eq!(
@@ -592,7 +613,6 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
                 .bring_history,
             desired != Some(true)
         );
-        let phone_storage = alice_storage(&devices.phone_app);
         let deliveries = || {
             phone_storage
                 .device_group_messages()
@@ -629,7 +649,10 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
                 .bring_history,
             desired
         );
-        assert!(unsent(&phone_storage).is_empty());
+        assert!(
+            unsent(&phone_storage).is_empty(),
+            "a settled history setting takes effect immediately"
+        );
         assert_eq!(
             deliveries(),
             before + usize::from(desired),
@@ -987,7 +1010,8 @@ async fn chat_history_imports_are_empty_and_silent_with_device_groups_off() {
 /// imported or parked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delivery_the_receiver_cannot_open_is_refused() {
-    let (mut devices, group, chat, first) = history_devices().await;
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, group, chat, first) = history_devices_with_clock(Some(clock.clone())).await;
     let chat_hex = hex::encode(chat.as_slice());
     add_laptop(&mut devices, &chat).await;
     let suite = devices.phone.runtime.group_ciphersuite_id(&group).unwrap();
@@ -1044,18 +1068,118 @@ async fn a_delivery_the_receiver_cannot_open_is_refused() {
     })
     .await;
     let mut cursor = published_count(&devices.relay);
+    clock.advance_secs(60);
     devices.phone.drive_history_deliveries().await;
     deliver_and_sync(&mut devices.laptop, &devices.relay, &mut cursor).await;
     assert!(has_message(&laptop_storage, &chat_hex, &first));
 }
 
-/// A history whose delivery reached no relay stays owed and goes at the
-/// next pass. Withdrawing a sent delivery, or a later drain reporting that
+/// A history the relay refuses waits before it is built and sent again,
+/// longer after each refusal, at once or in a later drain. Until then it
+/// leaves no maintenance due and holds no other history back. The laptop
+/// gets it once the relay takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_history_waits_before_it_is_sent_again() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _group, chat, first) = history_devices_with_clock(Some(clock.clone())).await;
+    let other = create_chat(&mut devices.phone, "other", &[]).await;
+    let second = send_text(&mut devices.phone, &other, "in the other chat").await;
+    add_laptop(&mut devices, &chat).await;
+    add_laptop(&mut devices, &other).await;
+    let phone_storage = alice_storage(&devices.phone_app);
+    let mut cursor = published_count(&devices.relay);
+
+    devices.relay.reject_next_publish();
+    devices.phone.drive_history_deliveries().await;
+    let owed = unsent(&phone_storage);
+    assert_eq!(owed.len(), 1, "the other history went out");
+    let refused = owed[0].group_id_hex.clone();
+
+    let attempts = || devices.relay.attempted_event_ids().len();
+    for wait in [60, 120] {
+        let before = attempts();
+        clock.advance_secs(wait - 1);
+        devices.phone.drive_history_deliveries().await;
+        assert_eq!(attempts(), before, "resent within {wait} s");
+        clock.advance_secs(1);
+        if wait == 60 {
+            devices.relay.reject_next_publish();
+        }
+        devices.phone.drive_history_deliveries().await;
+        assert_eq!(attempts(), before + 1);
+    }
+    assert!(unsent(&phone_storage).is_empty(), "the relay took it");
+
+    // A later drain reports that publish failed for good.
+    let (_, app_event_id, ..) = phone_storage
+        .device_group_messages()
+        .unwrap()
+        .into_iter()
+        .rfind(|(.., kind)| *kind == KIND_HISTORY_DELIVERY)
+        .expect("the delivery is recorded");
+    devices
+        .phone
+        .history_delivery_failed(&app_event_id)
+        .unwrap();
+    let before = attempts();
+    devices.phone.drive_history_deliveries().await;
+    assert_eq!(attempts(), before, "resent at once after a late refusal");
+    // The first sign-in check waits a random few seconds of real time: run it
+    // now, so it is not the earliest time due.
+    devices.phone.check_sign_ins_now().await.unwrap();
+    // A whole maintenance run leaves nothing for the worker to come back to.
+    devices.phone.run_due_maintenance().await.unwrap();
+    assert_eq!(unsent(&phone_storage)[0].group_id_hex, refused);
+    let due = devices.phone.device_group_due(&[]).unwrap();
+    assert!(!due.owed, "a waiting history is owed only at its time");
+    assert!(due.at.is_some_and(|at| at > clock.wall_secs()));
+    clock.advance_secs(240);
+    devices.phone.drive_history_deliveries().await;
+    assert!(unsent(&phone_storage).is_empty());
+
+    deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
+    let laptop_storage = alice_storage(&devices.laptop_app);
+    for (chat, message) in [(&chat, &first), (&other, &second)] {
+        assert!(has_message(
+            &laptop_storage,
+            &hex::encode(chat.as_slice()),
+            message
+        ));
+    }
+}
+
+/// A same-second sibling add owes a fresh delivery even if the previous one
+/// failed and is waiting to retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_owed_again_in_the_same_second_sends_without_waiting() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _group, chat, _first) = history_devices_with_clock(Some(clock)).await;
+    add_laptop(&mut devices, &chat).await;
+    let phone_storage = alice_storage(&devices.phone_app);
+    devices.relay.reject_next_publish();
+    devices.phone.drive_history_deliveries().await;
+    let owed = unsent(&phone_storage)
+        .pop()
+        .expect("refused history stays owed");
+
+    let account = devices.phone_app.account_storage("alice").unwrap();
+    account
+        .record_sibling_adds(&chat, &[slot_of(&devices.laptop)], owed.owed_at)
+        .unwrap();
+    let before = published_count(&devices.relay);
+    devices.phone.drive_history_deliveries().await;
+    assert!(unsent(&phone_storage).is_empty());
+    assert_eq!(published_count(&devices.relay), before + 1);
+}
+
+/// A history whose delivery reached no relay stays owed and goes after a
+/// wait. Withdrawing a sent delivery, or a later drain reporting that
 /// its publish failed for good, makes it owed again; the receiver imports
 /// the copies without adding a row twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_history_stays_owed_until_it_reaches_a_relay_and_again_once_withdrawn_or_failed() {
-    let (mut devices, group, chat, first) = history_devices().await;
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, group, chat, first) = history_devices_with_clock(Some(clock.clone())).await;
     let chat_hex = hex::encode(chat.as_slice());
     add_laptop(&mut devices, &chat).await;
     let phone_storage = alice_storage(&devices.phone_app);
@@ -1063,6 +1187,7 @@ async fn a_history_stays_owed_until_it_reaches_a_relay_and_again_once_withdrawn_
     devices.relay.reject_next_publish();
     devices.phone.drive_history_deliveries().await;
     assert_eq!(unsent(&phone_storage).len(), 1);
+    clock.advance_secs(60);
     devices.phone.drive_history_deliveries().await;
     assert!(unsent(&phone_storage).is_empty());
 
@@ -1104,6 +1229,7 @@ async fn a_history_stays_owed_until_it_reaches_a_relay_and_again_once_withdrawn_
     };
     let _ = devices.phone.observe_drained_session_events(&failed).await;
     assert_eq!(unsent(&phone_storage).len(), 1);
+    clock.advance_secs(120);
     devices.phone.drive_history_deliveries().await;
     assert!(unsent(&phone_storage).is_empty());
 
