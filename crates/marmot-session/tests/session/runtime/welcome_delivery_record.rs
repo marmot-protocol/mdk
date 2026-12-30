@@ -2119,6 +2119,12 @@ async fn all_terminal_rejected_welcome_retires_old_relay_across_reopen_and_deliv
         1,
         "reopened runtime must keep terminally refused relay retired"
     );
+    let lookup_plan = runtime.plan_welcome_route_lookups(4, &[]).unwrap();
+    assert_eq!(
+        lookup_plan.start,
+        vec![bob_id.clone()],
+        "reopened runtime must queue a route lookup for Bob so a new inbox relay can be discovered"
+    );
 
     // Route refresh discovers `new_ep` alongside `refused_ep`: maintenance
     // delivers to `new_ep` and settles the Welcome without ever re-attempting

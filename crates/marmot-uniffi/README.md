@@ -1766,8 +1766,9 @@ commit settles, so a clock set back in that time can let it go out once the comm
 whose deadline passes while the app is closed is announced on the next start, while its invite is still listed. The `TooLarge` and
 `KeyPackageRetired` problems are not produced yet. At startup MDK asks again only the relays it never asked and those
 whose retry backoff (30 seconds, doubling to an hour) has passed, excluding relays that already returned a
-terminal refusal (`invalid:`, `blocked:`, `too-large:`); manual `redeliver_welcome` or a newly discovered inbox
-relay route can still retry them. The account
+terminal refusal (`invalid:`, `blocked:`, `too-large:`). A newly discovered inbox relay can receive the Welcome
+automatically on maintenance, while manual `redeliver_welcome` can retry the refused relay while the Welcome is
+still owed. The account
 database adds one table (schema 0225); older native builds cannot reopen it. There is no wire change.
 
 ## Members are accounts
