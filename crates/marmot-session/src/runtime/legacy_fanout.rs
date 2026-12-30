@@ -1979,12 +1979,13 @@ fn welcome_all_targets_failed(fanout: &DurableTransportFanout) -> bool {
         })
 }
 
-/// Whether `failure` is a terminal relay rejection (`TerminalRejected`, e.g.
-/// `invalid:`, `too-large:`, `blocked:`) that scheduled maintenance should
-/// stop retrying automatically, excluding retryable categories (`pow:`,
-/// `rate-limited:`, `auth-required:`). Manual `redeliver_welcome` or a newly
-/// discovered inbox relay route can still recover if relay policy changes
-/// (mdk#5185).
+/// Whether `failure` is a terminal relay rejection (`TerminalRejected`, i.e.
+/// `invalid:` including oversized event refusals, `blocked:`, `restricted:`,
+/// `unsupported:`, or `duplicate:`) that scheduled maintenance should stop
+/// retrying automatically, excluding retryable categories (`pow:`,
+/// `rate-limited:`, `auth-required:`). A newly discovered inbox relay route can
+/// still recover automatically, and manual `redeliver_welcome` on the Rust app
+/// API / CLI can retry a refused relay if relay policy changes (mdk#5185).
 pub(super) fn is_terminal_rejected_failure(failure: &TransportEndpointFailure) -> bool {
     failure.kind == TransportEndpointFailureKind::TerminalRejected
         && failure.required_pow_difficulty.is_none()

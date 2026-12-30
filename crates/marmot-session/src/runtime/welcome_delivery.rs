@@ -10,7 +10,9 @@
 //! deadline expired once nothing it has received can still deliver it, and
 //! records that once (`expire_welcome`). Per-endpoint
 //! attempts and backoff live on the Welcome's `DurableTransportFanout`,
-//! which maintenance retries; only `redeliver_welcome` skips that backoff.
+//! which maintenance retries once backoff expires except for relays that
+//! already returned a terminal refusal (`TerminalRejected`); only
+//! `redeliver_welcome` skips that backoff and terminal-refusal skip.
 
 use super::*;
 use crate::session::{OutboundWelcomeStatus, WelcomeExpiry, WelcomeSettlement};
@@ -65,7 +67,8 @@ where
 
     /// Retry retained Welcome obligations with the shared bounded fanout, as
     /// the startup pass does: a relay that already failed one is asked again
-    /// only once its backoff has passed, and one never asked is asked now.
+    /// only once its backoff has passed (skipping relays that already returned
+    /// a terminal refusal), and one never asked is asked now.
     pub async fn retry_welcome_messages_with_audit_context(
         &mut self,
         welcomes: Vec<TransportMessage>,
