@@ -629,6 +629,7 @@ pub struct RuntimeConversationWindowSubscription {
     updates: watch::Receiver<Result<ConversationWindowSnapshot, ConversationWindowError>>,
     stopping: watch::Receiver<bool>,
     _close_on_drop: tokio_util::sync::DropGuard,
+    _task: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl RuntimeConversationWindowSubscription {
     pub fn window_handle(&self) -> ConversationWindowHandle {
@@ -680,15 +681,18 @@ struct Command {
 }
 type WorkerConnection = watch::Receiver<Option<Result<WorkerLane, ConversationWindowError>>>;
 
-// This future is joined with the window actor, not polled under its display
-// timeout. Every admitted reconcile runs to completion, even if the window
-// closes, so worker teardown cannot be abandoned inside worker_transactions.
+// Tracked on `AccountManager::conversation_window_acquire_tasks`, separate from
+// the window actor's `AbortOnDropHandle`, so an admitted reconcile runs to
+// completion even if the window closes (worker teardown cannot be abandoned
+// inside `worker_transactions`) while runtime shutdown joins it before taking
+// `worker_transactions`.
 async fn acquire_worker(
     accounts: AccountManager,
     label: String,
     account_id: String,
     ready: watch::Sender<Option<Result<WorkerLane, ConversationWindowError>>>,
 ) {
+    let mut stopping = accounts.shared.lifecycle().subscribe_shutdown();
     while !ready.is_closed() {
         let observation = accounts
             .shared
@@ -714,9 +718,11 @@ async fn acquire_worker(
             return;
         }
         // A missing worker during account restart is transient. Retry only
-        // after the previous acquisition finished; closing cancels this wait.
+        // after the previous acquisition finished; closing or shutdown cancels
+        // this wait.
         tokio::select! {
             _ = ready.closed() => return,
+            _ = wait_for_runtime_shutdown(&mut stopping) => return,
             _ = tokio::time::sleep(RETRY_DELAY) => {},
         }
     }
@@ -1200,21 +1206,22 @@ impl MarmotAppRuntime {
             let accounts = self.accounts.clone();
             let label = reader.label.clone();
             let account_id = reader.account_id.clone();
-            tokio::spawn(async move {
-                tokio::join!(
-                    acquire_worker(accounts, label, account_id, ready),
-                    run(
-                        reader,
-                        position,
-                        snapshot_for_actor,
-                        sources,
-                        resets,
-                        command_rx,
-                        updates,
-                        closed_for_actor,
-                    ),
-                );
-            });
+            if !super::TrackedRuntimeTasks::spawn(
+                &self.accounts.conversation_window_acquire_tasks,
+                acquire_worker(accounts, label, account_id, ready),
+            ) {
+                return Err(ConversationWindowError::Closed);
+            }
+            let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run(
+                reader,
+                position,
+                snapshot_for_actor,
+                sources,
+                resets,
+                command_rx,
+                updates,
+                closed_for_actor,
+            )));
             Ok(RuntimeConversationWindowSubscription {
                 snapshot,
                 handle: ConversationWindowHandle {
@@ -1225,6 +1232,7 @@ impl MarmotAppRuntime {
                 updates: rx,
                 stopping,
                 _close_on_drop: closed.drop_guard(),
+                _task: task,
             })
         })
         .await

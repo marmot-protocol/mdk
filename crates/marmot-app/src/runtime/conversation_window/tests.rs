@@ -4140,3 +4140,54 @@ async fn conversation_window_drop_during_hydration_omits_phase_samples() {
 
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_conversation_window_aborts_actor_task_independently_of_close_token() {
+    let f = Fixture::new(1).await;
+    let (_keep_updates, _keep_handle, _keep_close_guard, actor_abort) = {
+        let mut sub = f
+            .runtime
+            .open_conversation_window("alice", &f.group, ConversationOpenQuery::default())
+            .await
+            .unwrap();
+        // Keep cloned update/command channels and the original `_close_on_drop`
+        // guard alive outside this block so neither channel closure nor
+        // `closed.cancel()` can stop the actor when `sub` drops; only `_task`
+        // (`AbortOnDropHandle`) can abort it.
+        let keep_updates = sub.updates.clone();
+        let keep_handle = sub.handle.clone();
+        let keep_close_guard = std::mem::replace(
+            &mut sub._close_on_drop,
+            tokio_util::sync::CancellationToken::new().drop_guard(),
+        );
+        let actor_abort = sub._task.abort_handle();
+        assert!(!actor_abort.is_finished());
+        // Partial move of `snapshot` still drops `_task` at block exit.
+        let _snapshot = sub.snapshot;
+        (keep_updates, keep_handle, keep_close_guard, actor_abort)
+    };
+
+    timeout(Duration::from_secs(5), async {
+        while !actor_abort.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping conversation window subscription must abort owned actor task");
+
+    // Once `conversation_window_acquire_tasks` stops accepting new tasks,
+    // opening another window returns `Closed` without spawning an actor.
+    f.runtime
+        .accounts
+        .conversation_window_acquire_tasks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .accepting = false;
+    let closed_open = f
+        .runtime
+        .open_conversation_window("alice", &f.group, ConversationOpenQuery::default())
+        .await;
+    assert!(matches!(closed_open, Err(ConversationWindowError::Closed)));
+
+    f.close().await;
+}

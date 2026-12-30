@@ -202,6 +202,11 @@ impl AccountSlot {
         self.fences.load(std::sync::atomic::Ordering::Acquire) == 0
             && !generation.has_changed().unwrap_or(true)
     }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_work_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.work.lock().await
+    }
 }
 
 /// Claims one report's publish in this process until dropped.
@@ -635,7 +640,16 @@ impl MarmotApp {
             return Ok(ModerationReportRetrySummary::default());
         };
         let mut generation = slot.generation.subscribe();
-        let work = slot.work.lock().await;
+        let work = tokio::select! {
+            biased;
+            _ = runtime_stopping(&mut stopping) => {
+                return Ok(ModerationReportRetrySummary::default());
+            }
+            _ = generation_changed(&mut generation) => {
+                return Ok(ModerationReportRetrySummary::default());
+            }
+            work = slot.work.lock() => work,
+        };
         if !slot.admits(&generation) || self.inner.account_home.account(label)?.signed_out {
             return Ok(ModerationReportRetrySummary::default());
         }

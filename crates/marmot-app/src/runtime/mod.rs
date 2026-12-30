@@ -211,6 +211,7 @@ pub struct MarmotAppRuntime {
     setup: onboarding::SetupState,
     follow_list_updates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     initial_directory_sync: Arc<Mutex<Option<JoinHandle<()>>>>,
+    moderation_retry_tasks: Arc<StdMutex<TrackedRuntimeTasks>>,
     #[cfg(test)]
     shutdown_test_hook: Arc<StdMutex<Option<ShutdownTestHook>>>,
     #[cfg(test)]
@@ -277,7 +278,9 @@ pub struct AccountManager {
     setup: onboarding::SetupState,
     #[cfg(test)]
     reconcile_invocations: Arc<std::sync::atomic::AtomicU64>,
-    invite_catch_up_tasks: Arc<StdMutex<InviteCatchUpTasks>>,
+    invite_catch_up_tasks: Arc<StdMutex<TrackedRuntimeTasks>>,
+    conversation_window_acquire_tasks: Arc<StdMutex<TrackedRuntimeTasks>>,
+    unlink_tasks: Arc<StdMutex<TrackedRuntimeTasks>>,
     nip46_adoption_owner: Arc<()>,
 }
 
@@ -605,9 +608,37 @@ impl<'a> AccountLifecycleFences<'a> {
     }
 }
 
-struct InviteCatchUpTasks {
+struct TrackedRuntimeTasks {
     accepting: bool,
     handles: Vec<JoinHandle<()>>,
+}
+
+impl TrackedRuntimeTasks {
+    fn new() -> Self {
+        Self {
+            accepting: true,
+            handles: Vec::new(),
+        }
+    }
+
+    fn spawn(
+        slot: &StdMutex<Self>,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let mut tasks = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.handles.retain(|handle| !handle.is_finished());
+        if !tasks.accepting {
+            return false;
+        }
+        tasks.handles.push(tokio::spawn(task));
+        true
+    }
+
+    fn close_and_take(slot: &StdMutex<Self>) -> Vec<JoinHandle<()>> {
+        let mut tasks = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.accepting = false;
+        std::mem::take(&mut tasks.handles)
+    }
 }
 
 // Existing-account discovery includes two relay-list hops and an advisory
@@ -2248,6 +2279,7 @@ impl MarmotAppRuntime {
             setup,
             follow_list_updates: Arc::new(Mutex::new(HashMap::new())),
             initial_directory_sync: Arc::new(Mutex::new(None)),
+            moderation_retry_tasks: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
             #[cfg(test)]
             shutdown_test_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -7682,6 +7714,9 @@ impl MarmotAppRuntime {
         for task in self.accounts.app.abort_all_public_indexer_copies() {
             let _ = task.await;
         }
+        for task in TrackedRuntimeTasks::close_and_take(&self.moderation_retry_tasks) {
+            let _ = task.await;
+        }
         self.shared.stop_relay_telemetry_exporter();
         #[cfg(test)]
         self.stall_shutdown_phase_for_test(ShutdownTestPhase::DirectorySync)
@@ -8089,10 +8124,9 @@ impl AccountManager {
             setup,
             #[cfg(test)]
             reconcile_invocations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            invite_catch_up_tasks: Arc::new(StdMutex::new(InviteCatchUpTasks {
-                accepting: true,
-                handles: Vec::new(),
-            })),
+            invite_catch_up_tasks: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
+            conversation_window_acquire_tasks: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
+            unlink_tasks: Arc::new(StdMutex::new(TrackedRuntimeTasks::new())),
             nip46_adoption_owner: Arc::new(()),
         }
     }
@@ -8781,7 +8815,7 @@ impl AccountManager {
         unlinked: oneshot::Receiver<()>,
     ) {
         let accounts = self.clone();
-        tokio::spawn(async move {
+        TrackedRuntimeTasks::spawn(&self.unlink_tasks, async move {
             if unlinked.await.is_err() {
                 return;
             }
@@ -11075,41 +11109,43 @@ impl AccountManager {
             let _ = task.await;
         }
         self.setup.shutdown_first_phase().await;
-        let invite_catch_up_tasks = {
-            let mut tasks = self
-                .invite_catch_up_tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tasks.accepting = false;
-            std::mem::take(&mut tasks.handles)
-        };
-        // A catch-up may already have passed reconcile's lifecycle check and
-        // still be replacing a stale worker. Reap every tracked catch-up
-        // before the final worker-map drain so no replacement can escape
-        // shutdown. This must run *before* taking `worker_transactions`:
-        // catch-up tasks call `catch_up_accounts` -> `reconcile`, which
-        // acquires that lock, so awaiting them while holding it would
-        // deadlock.
-        for task in invite_catch_up_tasks {
+        // A catch-up or conversation-window worker acquisition may already have
+        // passed reconcile's lifecycle check and still be replacing a stale
+        // worker. Reap every tracked task before the final worker-map drain so
+        // no replacement can escape shutdown. This must run *before* taking
+        // `worker_transactions`: those tasks call `reconcile`, which acquires
+        // that lock, so awaiting them while holding it would deadlock.
+        for task in TrackedRuntimeTasks::close_and_take(&self.invite_catch_up_tasks) {
             let _ = task.await;
         }
-        let _worker_transaction = self.lock_worker_transaction_measured().await;
-        self.finish_worker_reapers_unbounded().await;
-        // An admitted cancellation or reconcile can register a worker reaper
-        // after the first handle snapshot. Cancellation tasks have now joined,
-        // and this lock excludes every remaining reaper producer. Reapers do
-        // not acquire worker_transactions, so they can safely be joined here.
-        self.setup.shutdown_second_phase().await;
-        let workers = {
-            let mut workers = self.workers.lock().await;
-            workers.drain().collect::<Vec<_>>()
-        };
-        self.register_worker_reapers(workers);
-        self.finish_worker_reapers_unbounded().await;
-        self.startup_retries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear_all();
+        for task in TrackedRuntimeTasks::close_and_take(&self.conversation_window_acquire_tasks) {
+            let _ = task.await;
+        }
+        {
+            let _worker_transaction = self.lock_worker_transaction_measured().await;
+            self.finish_worker_reapers_unbounded().await;
+            // An admitted cancellation or reconcile can register a worker reaper
+            // after the first handle snapshot. Cancellation tasks have now joined,
+            // and this lock excludes every remaining reaper producer. Reapers do
+            // not acquire worker_transactions, so they can safely be joined here.
+            self.setup.shutdown_second_phase().await;
+            let workers = {
+                let mut workers = self.workers.lock().await;
+                workers.drain().collect::<Vec<_>>()
+            };
+            self.register_worker_reapers(workers);
+            self.finish_worker_reapers_unbounded().await;
+            self.startup_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear_all();
+        }
+        // Every worker has now stopped and dropped its `unlinked` sender, and
+        // `worker_transactions` is released so any task already inside
+        // `deactivate_account_marking` can observe `RuntimeStopping` and exit.
+        for task in TrackedRuntimeTasks::close_and_take(&self.unlink_tasks) {
+            let _ = task.await;
+        }
     }
 }
 

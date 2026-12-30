@@ -165,7 +165,7 @@ impl MarmotAppRuntime {
             }
             let app = app.clone();
             let stopping = self.shared.lifecycle().subscribe_shutdown();
-            tokio::spawn(async move {
+            TrackedRuntimeTasks::spawn(&self.moderation_retry_tasks, async move {
                 if let Err(error) = app
                     .retry_pending_moderation_reports(&account.label, Some(stopping))
                     .await

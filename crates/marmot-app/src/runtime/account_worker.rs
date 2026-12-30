@@ -1167,6 +1167,8 @@ async fn run_app_runtime_account_worker(
     } else {
         None
     };
+    #[cfg(test)]
+    let mut test_recovery_passes: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     // What the runner's survey finds catching up; only a runner changes it.
     // Each client has its own, so a reconnect subscribes again.
     let mut recovery_catching_up = client.routing.subscribe_recovery_runner_catching_up();
@@ -2269,7 +2271,8 @@ async fn run_app_runtime_account_worker(
                                 match &recovery_runner {
                                     Some(runner) => {
                                         let handle = runner.handle().clone();
-                                        tokio::spawn(async move {
+                                        while test_recovery_passes.try_join_next().is_some() {}
+                                        test_recovery_passes.spawn(async move {
                                             let _ = answer_off_quiescent(
                                                 respond,
                                                 handle.run_pass(budget).await,
@@ -4033,6 +4036,8 @@ async fn run_app_runtime_account_worker(
     // other exit's drop aborts the task and refunds the attempts it left
     // open. What a quantum staged stays durable.
     drop(recovery_runner);
+    #[cfg(test)]
+    test_recovery_passes.shutdown().await;
 }
 
 /// Wait for coalesced source changes, including same-generation progress.
