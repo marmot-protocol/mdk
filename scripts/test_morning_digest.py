@@ -208,6 +208,25 @@ class MorningDigestTest(unittest.TestCase):
         self.assertEqual(v7["p50_review_rounds"], 2.0)
         self.assertEqual(v7["measured_counts"]["review_secs"], 1)
 
+    def test_digest_shows_failed_steps_alongside_failing_tests(self) -> None:
+        run = {"created_at": "2026-12-20T12:00:00Z", "complete": False}
+        runs = [
+            dict(run, failed_step="android-check"),
+            dict(run, failed_step="workspace-nextest", outcomes={"tests::retry": {"failed": 1}}),
+        ]
+        git = {
+            "tree_state": {"state": "green"},
+            "canary_branch": {"lag_commits": 0},
+            "canary_telemetry": md.summarize_flake_feed({"runs": runs}, self.now),
+        }
+        rendered = md.render_markdown({"generated_at": self.now.isoformat(), "git": git})
+        summary, details = rendered.split("## 1. Canary", 1)
+        self.assertIn("android-check", summary)
+        self.assertIn("tests::retry", summary)
+        self.assertIn("`android-check` — failed in 1 run", details)
+        self.assertIn("workspace-nextest", details)
+        self.assertIn("tests::retry", details)
+
     def test_overall_status_fails_closed_when_inputs_missing_or_warned(self) -> None:
         base_git = {
             "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
@@ -446,6 +465,16 @@ class MorningDigestTest(unittest.TestCase):
             "labels": {"nodes": []},
         }
 
+        advisory = {"state": "CHANGES_REQUESTED", "author": {"login": "Datawav"}}
+        human = {"state": "CHANGES_REQUESTED", "author": {"login": "teammate"}}
+        reviews = [
+            {"totalCount": 2, "nodes": [advisory, dict(human, state="APPROVED")]},
+            {"totalCount": 2, "nodes": [advisory, human]},
+            {"totalCount": 2, "nodes": [advisory]},
+            {"totalCount": 2, "nodes": [advisory, dict(human, author=None)]},
+        ]
+        reviewed = [dict(young_cr_pr, number=i, latestOpinionatedReviews=r) for i, r in enumerate(reviews, 903)]
+
         # 2. Truncated action-queue (201 matches, 200 sampled with no urgent label) -> UNKNOWN.
         def fake_graphql_truncated(query: str, variables: dict[str, object] | None = None) -> dict[str, object]:
             q_var = str((variables or {}).get("q") or "")
@@ -480,7 +509,7 @@ class MorningDigestTest(unittest.TestCase):
                 }
             if "changesRequested:" in query:
                 return {
-                    "changesRequested": {"issueCount": 2, "nodes": [young_cr_pr, overlap_pr]},
+                    "changesRequested": {"issueCount": 6, "nodes": [young_cr_pr, overlap_pr, *reviewed]},
                     "staleOpen": {"issueCount": 1, "nodes": [overlap_pr]},
                 }
             raise AssertionError(f"unexpected query: {query[:80]}")
@@ -491,7 +520,10 @@ class MorningDigestTest(unittest.TestCase):
             gh_data = md.collect_github_data(self.now, warnings, notes=notes)
 
         attn_by_num = {pr["number"]: pr for pr in gh_data["action_queue"]["mdk_attention_prs"]}
-        self.assertEqual(set(attn_by_num.keys()), {901, 902})
+        self.assertEqual(set(attn_by_num), {901, 902, 903, 904, 905, 906})
+        self.assertEqual(attn_by_num[903]["reasons"], ["datawav_advisory"])
+        for number in (904, 905, 906):
+            self.assertEqual(attn_by_num[number]["reasons"], ["changes_requested"])
         self.assertIn("changes_requested", attn_by_num[901]["reasons"])
         self.assertIn("changes_requested", attn_by_num[902]["reasons"])
         self.assertTrue(any(r.startswith("open_") for r in attn_by_num[902]["reasons"]))

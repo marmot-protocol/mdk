@@ -561,6 +561,20 @@ def _paginate_search(
     return items, total_count, truncated, ok
 
 
+def _only_datawav_requested_changes(pr: dict[str, Any]) -> bool:
+    reviews = pr.get("latestOpinionatedReviews") or {}
+    nodes = reviews.get("nodes") or []
+    # Incomplete reviewer data cannot rule out a human change request.
+    if len(nodes) != reviews.get("totalCount") or any(not r for r in nodes):
+        return False
+    requesters = {
+        ((r.get("author") or {}).get("login") or "").lower()
+        for r in nodes
+        if r["state"] == "CHANGES_REQUESTED"
+    }
+    return requesters == {"datawav"}
+
+
 def collect_github_data(now: datetime, warnings: list[str], notes: list[str] | None = None) -> dict[str, Any]:
     since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     since_7d = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -754,18 +768,22 @@ query($q: String!, $cursor: String) {
 
     # Query 5: Dedicated MDK open non-draft PR attention queries (changes requested + stale >48h).
     attention_pr_query = f"""
+fragment AttentionPR on PullRequest {{
+  number title createdAt url reviewDecision
+  labels(first: 10) {{ nodes {{ name }} }}
+  latestOpinionatedReviews(first: 50) {{
+    totalCount
+    nodes {{ state author {{ login }} }}
+  }}
+}}
 query {{
   changesRequested: search(type: ISSUE, query: "repo:{MDK_REPO} is:pr is:open -is:draft review:changes_requested", first: 50) {{
     issueCount
-    nodes {{
-      ... on PullRequest {{ number title createdAt updatedAt url reviewDecision labels(first: 10) {{ nodes {{ name }} }} }}
-    }}
+    nodes {{ ...AttentionPR }}
   }}
   staleOpen: search(type: ISSUE, query: "repo:{MDK_REPO} is:pr is:open -is:draft created:<={stale_pr_cutoff_str} sort:created-asc", first: 50) {{
     issueCount
-    nodes {{
-      ... on PullRequest {{ number title createdAt updatedAt url reviewDecision labels(first: 10) {{ nodes {{ name }} }} }}
-    }}
+    nodes {{ ...AttentionPR }}
   }}
 }}
 """
@@ -804,7 +822,7 @@ query {{
             # Under zero-required-approvals repos, reviewDecision can be null even when
             # `review:changes_requested` matched, so preserve cr_nodes membership directly.
             if num in cr_pr_nums or decision == "CHANGES_REQUESTED":
-                reasons.append("changes_requested")
+                reasons.append("datawav_advisory" if _only_datawav_requested_changes(pr) else "changes_requested")
             if any(lbl.lower() in ACTION_LABELS for lbl in labels):
                 reasons.append("action_label")
             if created_at is not None and created_at <= stale_cutoff:
@@ -960,13 +978,11 @@ def compute_overall_status(
     if w24.get("failing_tests"):
         top_test, top_cnt = w24["failing_tests"][0]
         reasons.append(f"Canary 24h failure: `{top_test}` ({top_cnt} run(s))")
-    elif failed_24h > 0:
-        failed_steps = w24.get("failed_steps") or []
-        if failed_steps:
-            top_step, step_cnt = failed_steps[0]
-            reasons.append(f"Canary 24h failure: step `{top_step}` failed in {step_cnt}/{total_24h} run(s)")
-        else:
-            reasons.append(f"Canary 24h failure: {failed_24h}/{total_24h} non-green run(s)")
+    if w24.get("failed_steps"):
+        top_step, step_cnt = w24["failed_steps"][0]
+        reasons.append(f"Canary 24h failure: step `{top_step}` failed in {step_cnt}/{total_24h} run(s)")
+    elif failed_24h > 0 and not w24.get("failing_tests"):
+        reasons.append(f"Canary 24h failure: {failed_24h}/{total_24h} non-green run(s)")
 
     action_truncated_no_urgent = False
     if gh_data is not None:
@@ -1077,8 +1093,13 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"({rust_loc['other']:,} prod / {rust_loc['test']:,} test){delta_txt}"
         )
 
+    if w24.get("failed_steps"):
+        lines.append("- **Failed Canary steps (24h)**")
+        for step, count in w24["failed_steps"]:
+            lines.append(f"  - `{step}` — failed in {count} run(s)")
+
     if w24.get("failing_tests"):
-        lines.append("- **Canary failures (24h; run `just flake-report` for full ranking):**")
+        lines.append("- **Failing Canary tests (24h)** — run `just flake-report` for the full ranking")
         for test_name, count in w24["failing_tests"]:
             tag = " [recurring]" if count >= 2 else ""
             lines.append(f"  - `{test_name}` — failed in {count} run(s){tag}")
