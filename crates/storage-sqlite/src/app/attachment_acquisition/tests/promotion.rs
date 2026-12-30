@@ -2743,3 +2743,57 @@ fn settlement_handles_null_sent_at_paused_404_and_tap_before_fail() {
     assert!(app3.fail_attachment_acquisition(&job3, Some(40)).unwrap());
     assert_eq!(host_row(&store3, &asset3), (2, Some(40), 0, 3, 3));
 }
+
+/// mdk#5255: toggling automatic downloads off after a worker reads policy and
+/// before claiming a waiting trusted-copy lookup at three of four slots must
+/// refuse the non-explicit claim in SQLite without spending slot 4 or clearing
+/// `untrusted_host_blocked`, and opting back in must let the claim succeed.
+#[test]
+fn claim_rechecks_automatic_switch_before_spending_fourth_slot_on_waiting_mirror() {
+    let (store, app, asset) = requested("auto-off-before-claim-fourth-slot");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+
+    // Toggle automatic downloads off before claiming; waiting mirror rows stay
+    // unpaused in state 2, so the claim transaction itself must recheck the
+    // persisted automatic switch.
+    app.set_attachment_download_policy(&policy(false, 64), 30)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (2, Some(30), 1, 3, 3));
+
+    assert!(
+        app.claim_attachment_acquisition(&asset, 30, 90)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        app.claim_attachment_acquisition_matching(&asset, 30, 90, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        host_row(&store, &asset),
+        (2, Some(30), 1, 3, 3),
+        "refused automatic claim must leave state, delayed-mirror marker, and attempt counters intact"
+    );
+
+    // Opting back in lets the fourth slot be claimed cleanly.
+    app.set_attachment_download_policy(&policy(true, 64), 35)
+        .unwrap();
+    let job = app
+        .claim_attachment_acquisition_matching(&asset, 35, 95, false)
+        .unwrap()
+        .expect("re-enabled automatic downloads must allow claiming slot 4");
+    assert_eq!(host_row(&store, &asset), (1, Some(95), 1, 4, 4));
+    assert_eq!(
+        app.begin_attachment_network_attempt_outcome(&job, 35)
+            .unwrap(),
+        crate::AttachmentNetworkAdmission::Admitted
+    );
+}

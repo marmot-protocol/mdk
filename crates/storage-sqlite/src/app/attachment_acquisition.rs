@@ -710,15 +710,27 @@ impl SqliteAppStorage {
                 .storage()?;
                 return Ok(None);
             }
-            if let Some(expected_explicit) = expected_explicit {
-                let actual_explicit: bool = conn
+            let actual_explicit: bool = conn
+                .query_row(
+                    "SELECT explicit_request FROM attachment_acquisition WHERE token=?1",
+                    [&reference.token],
+                    |r| r.get(0),
+                )
+                .storage()?;
+            if let Some(expected_explicit) = expected_explicit
+                && actual_explicit != expected_explicit
+            {
+                return Ok(None);
+            }
+            if !actual_explicit {
+                let automatic_allowed: bool = conn
                     .query_row(
-                        "SELECT explicit_request FROM attachment_acquisition WHERE token=?1",
-                        [&reference.token],
+                        "SELECT COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=1",
+                        [],
                         |r| r.get(0),
                     )
                     .storage()?;
-                if actual_explicit != expected_explicit {
+                if !automatic_allowed {
                     return Ok(None);
                 }
             }
