@@ -1267,8 +1267,9 @@ impl<S: StorageProvider> Engine<S> {
         let mut to_persist = Vec::new();
         let normalization_pending =
             self.collect_normalized_deferred_peel_lifecycles(records, now, limit, &mut to_persist);
-        self.persist_normalized_deferred_peel_lifecycles(group_id, &to_persist)?;
-        Ok(normalization_pending)
+        let all_updated =
+            self.persist_normalized_deferred_peel_lifecycles(group_id, &to_persist)?;
+        Ok(normalization_pending || !all_updated)
     }
 
     pub(super) fn release_deferred_peel_row(

@@ -444,7 +444,7 @@ struct DeferredPeelRetryContinuation {
     context_fingerprint: [u8; 32],
     clock_instance_id: u64,
     storage_generation: (u64, u64),
-    after_order: u64,
+    after_order: (u64, u64),
     earliest_residence_deadline_ms: Option<u64>,
 }
 
@@ -3086,7 +3086,7 @@ impl<S: StorageProvider> Engine<S> {
             .get(group_id)
             .and_then(|state| state.retry_continuation.clone());
         let mut preloaded_context = None;
-        let mut cursor: Option<u64> = None;
+        let mut cursor: Option<(u64, u64)> = None;
         let mut earliest_residence_deadline_ms: Option<u64> = None;
         let mut resumed_from_cursor = false;
         if let Some(cont) = saved_continuation {
@@ -3115,7 +3115,7 @@ impl<S: StorageProvider> Engine<S> {
             .storage
             .list_deferred_message_metadata_page(group_id, cursor, page_limit)?;
         let mut has_more_after_page = page.len() > scan_page_rows;
-        let mut orders: Vec<u64> = page.iter().map(|(order, _)| *order).collect();
+        let mut orders: Vec<(u64, u64)> = page.iter().map(|(order, _)| *order).collect();
         let mut deferred: Vec<DeferredMessageMetadata> =
             page.drain(..).map(|(_, metadata)| metadata).collect();
         tracing::debug!(

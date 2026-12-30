@@ -3,7 +3,7 @@ use crate::base::connection::CachedSql;
 use crate::base::connection::retry_on_busy;
 use crate::{
     SqliteAccountStorage, SqliteResultExt, deserialize, epoch_to_i64, i64_to_u64,
-    message_state_from_i64, message_state_to_i64, serialize, unix_now_seconds_i64,
+    message_state_from_i64, message_state_to_i64, serialize, u64_to_i64, unix_now_seconds_i64,
 };
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::message::{
@@ -27,6 +27,16 @@ const MESSAGE_FORMAT_PROMOTION_BATCH_MAX: usize = 256;
 
 const MESSAGE_COLUMNS: &str =
     "id, group_id, epoch, state, storage_format, record, payload, deferred_peel";
+
+const DEFERRED_MESSAGE_METADATA_PAGE_SQL: &str =
+    "SELECT insert_order, id, group_id, epoch, storage_format,
+                    CASE WHEN storage_format = 1 THEN record END,
+                    CASE WHEN typeof(payload) = 'blob' THEN length(payload) END,
+                    deferred_peel
+             FROM cgka_messages
+             WHERE group_id = ?1 AND state = ?2 AND (epoch, insert_order) > (?3, ?4)
+             ORDER BY epoch, insert_order
+             LIMIT ?5";
 
 // `openmls_content` values: what a row's payload carries, derived on every
 // write so convergence listings can filter in SQL (`OpenMlsContentFilter`).
@@ -349,11 +359,22 @@ impl MessageStorage for SqliteAccountStorage {
                             |row| row.get(0),
                         )
                         .storage()?;
+                    let has_higher_epoch: bool = conn
+                        .query_row_cached(
+                            "SELECT EXISTS(SELECT 1 FROM cgka_messages WHERE group_id = ?1 AND state = ?2 AND epoch > ?3)",
+                            params![
+                                record.group_id.as_slice(),
+                                message_state_to_i64(MessageState::PeelDeferred),
+                                u64_to_i64(record.epoch.0)?,
+                            ],
+                            |row| row.get(0),
+                        )
+                        .storage()?;
                     let returned_order = put_message_returning_order_on_connection(&conn, record)?;
                     let previous_highest = self
                         .highest_deferred_insert_order
                         .fetch_max(returned_order, std::sync::atomic::Ordering::Relaxed);
-                    if existed || returned_order <= previous_highest {
+                    if existed || returned_order <= previous_highest || has_higher_epoch {
                         self.deferred_peel_overwrite_gen
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // Notify any sibling connection via `openmls_data_version()`
@@ -517,41 +538,31 @@ impl MessageStorage for SqliteAccountStorage {
     fn list_deferred_message_metadata_page(
         &self,
         group_id: &GroupId,
-        after_order: Option<u64>,
+        after_cursor: Option<(u64, u64)>,
         limit: usize,
-    ) -> StorageResult<Vec<(u64, DeferredMessageMetadata)>> {
+    ) -> StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let after_order_i64 = match after_order {
-            Some(order) => i64::try_from(order).unwrap_or(i64::MAX),
-            None => 0,
+        let (after_epoch_i64, after_order_i64) = match after_cursor {
+            Some((epoch, order)) => (u64_to_i64(epoch)?, i64::try_from(order).unwrap_or(i64::MAX)),
+            None => (-1, 0),
         };
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.lock()?;
-        // Select matching row ids from the covering `(group_id, state, epoch)`
-        // index and fetch at most `limit` metadata rows strictly after
-        // `after_order` in stable `insert_order` order (mdk#5205).
+        // Seek directly into `idx_cgka_messages_group_state_epoch` using the
+        // `(epoch, insert_order)` row-value cursor so each page's SQLite work
+        // stays O(log N + limit) independent of remaining backlog size
+        // (mdk#5205).
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT insert_order, id, group_id, epoch, storage_format,
-                    CASE WHEN storage_format = 1 THEN record END,
-                    CASE WHEN typeof(payload) = 'blob' THEN length(payload) END,
-                    deferred_peel
-             FROM cgka_messages
-             WHERE insert_order IN (
-                 SELECT insert_order FROM cgka_messages
-                 WHERE group_id = ?1 AND state = ?2 AND epoch >= 0 AND insert_order > ?3
-             )
-             ORDER BY insert_order
-             LIMIT ?4",
-            )
+            .prepare_cached(DEFERRED_MESSAGE_METADATA_PAGE_SQL)
             .storage()?;
         let rows = stmt
             .query_map(
                 params![
                     group_id.as_slice(),
                     message_state_to_i64(MessageState::PeelDeferred),
+                    after_epoch_i64,
                     after_order_i64,
                     limit_i64,
                 ],
@@ -570,7 +581,7 @@ impl MessageStorage for SqliteAccountStorage {
             )
             .storage()?;
         let mut max_order = 0u64;
-        let result: StorageResult<Vec<(u64, DeferredMessageMetadata)>> = rows
+        let result: StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> = rows
             .map(|row| {
                 let (insert_order, id, group_id, epoch, format, record, payload_len, lifecycle) =
                     row.storage()?;
@@ -608,7 +619,7 @@ impl MessageStorage for SqliteAccountStorage {
                         )));
                     }
                 };
-                Ok((order, metadata))
+                Ok(((metadata.epoch.0, order), metadata))
             })
             .collect();
         if max_order > 0 {
@@ -3575,6 +3586,126 @@ mod tests {
         assert_eq!(
             store.get_message(&mid(12)).unwrap().deferred_peel,
             Some(updated)
+        );
+    }
+
+    #[test]
+    fn deferred_message_metadata_page_is_bounded_independent_of_backlog_size() {
+        use rusqlite::StatementStatus;
+
+        let measure = |backlog_rows: usize| -> (Vec<String>, i32, i32, i32, i32) {
+            let store = SqliteAccountStorage::in_memory().unwrap();
+            store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+            for i in 0..backlog_rows {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                let mut msg = sample_message(MessageId::new(id.to_vec()), gid(1), (i / 32) as u64);
+                msg.state = MessageState::PeelDeferred;
+                store.put_message(&msg).unwrap();
+            }
+            let conn = store.lock().unwrap();
+            let explain_sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::DEFERRED_MESSAGE_METADATA_PAGE_SQL
+            );
+            let mut explain_stmt = conn.prepare(&explain_sql).unwrap();
+            let plan: Vec<String> = explain_stmt
+                .query_map(
+                    params![
+                        gid(1).as_slice(),
+                        crate::message_state_to_i64(MessageState::PeelDeferred),
+                        -1i64,
+                        0i64,
+                        65i64,
+                    ],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+
+            let run_page = |after_epoch: i64, after_order: i64| -> (usize, i32, i32) {
+                let mut stmt = conn
+                    .prepare(super::DEFERRED_MESSAGE_METADATA_PAGE_SQL)
+                    .unwrap();
+                let count = stmt
+                    .query_map(
+                        params![
+                            gid(1).as_slice(),
+                            crate::message_state_to_i64(MessageState::PeelDeferred),
+                            after_epoch,
+                            after_order,
+                            65i64,
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                    .count();
+                (
+                    count,
+                    stmt.get_status(StatementStatus::VmStep),
+                    stmt.get_status(StatementStatus::Sort),
+                )
+            };
+
+            let (first_count, first_steps, first_sorts) = run_page(-1, 0);
+            assert_eq!(first_count, 65);
+            let (mid_count, mid_steps, mid_sorts) = run_page(4, 150);
+            assert_eq!(mid_count, 65);
+            let (end_count, end_steps, end_sorts) = run_page(i64::MAX / 2, i64::MAX);
+            assert_eq!(end_count, 0);
+            (
+                plan,
+                first_steps,
+                mid_steps,
+                end_steps,
+                first_sorts + mid_sorts + end_sorts,
+            )
+        };
+
+        let (plan_512, first_512, mid_512, end_512, sorts_512) = measure(512);
+        let (plan_1024, first_1024, mid_1024, end_1024, sorts_1024) = measure(1024);
+
+        assert_eq!(sorts_512, 0, "page query must never sort");
+        assert_eq!(sorts_1024, 0, "page query must never sort");
+        let joined = plan_1024.join(" | ");
+        assert!(
+            joined.contains("idx_cgka_messages_group_state_epoch"),
+            "expected idx_cgka_messages_group_state_epoch seek, got: {joined}"
+        );
+        assert!(
+            !joined.contains("LIST SUBQUERY") && !joined.contains("TEMP B-TREE"),
+            "page query must not materialize backlog or temp B-tree: {joined}"
+        );
+        assert_eq!(plan_512, plan_1024);
+        assert!(
+            (first_1024 - first_512).abs() <= 64,
+            "first-page VM steps scaled with backlog: 512={first_512}, 1024={first_1024}"
+        );
+        assert!(
+            (mid_1024 - mid_512).abs() <= 64,
+            "mid-page VM steps scaled with backlog: 512={mid_512}, 1024={mid_1024}"
+        );
+        assert!(
+            (end_1024 - end_512).abs() <= 64,
+            "empty end-page VM steps scaled with backlog: 512={end_512}, 1024={end_1024}"
+        );
+
+        // Inserting an earlier-epoch deferred row invalidates the metadata
+        // generation so an active `(epoch, insert_order)` cursor resets.
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        let mut high = sample_message(mid(1), gid(1), 5);
+        high.state = MessageState::PeelDeferred;
+        store.put_message(&high).unwrap();
+        let gen_before = store.deferred_peel_metadata_generation().unwrap().unwrap();
+        let mut earlier = sample_message(mid(2), gid(1), 3);
+        earlier.state = MessageState::PeelDeferred;
+        store.put_message(&earlier).unwrap();
+        assert_ne!(
+            store.deferred_peel_metadata_generation().unwrap().unwrap(),
+            gen_before,
+            "earlier-epoch deferred arrival must invalidate active cursor generation"
         );
     }
 }

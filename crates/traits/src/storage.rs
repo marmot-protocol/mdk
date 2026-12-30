@@ -644,28 +644,29 @@ pub trait MessageStorage {
             .collect())
     }
 
-    /// Bounded slice of deferred message metadata strictly after `after_order`
-    /// (or from the beginning when `None`), in the same stable order as
-    /// `list_deferred_message_metadata`, returning `(order_key, metadata)` pairs
-    /// up to `limit` rows (mdk#5205).
+    /// Bounded slice of deferred message metadata strictly after `after_cursor`
+    /// `(epoch, insert_order)` (or from the beginning when `None`), ordered by
+    /// `(epoch, insert_order)`, returning `((epoch, insert_order), metadata)`
+    /// pairs up to `limit` rows (mdk#5205).
     fn list_deferred_message_metadata_page(
         &self,
         group_id: &GroupId,
-        after_order: Option<u64>,
+        after_cursor: Option<(u64, u64)>,
         limit: usize,
-    ) -> StorageResult<Vec<(u64, DeferredMessageMetadata)>> {
+    ) -> StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let skip_until = after_order.unwrap_or(0);
-        Ok(self
+        let mut indexed: Vec<((u64, u64), DeferredMessageMetadata)> = self
             .list_deferred_message_metadata(group_id)?
             .into_iter()
             .enumerate()
-            .filter_map(|(idx, record)| {
-                let order = (idx as u64).saturating_add(1);
-                (order > skip_until).then_some((order, record))
-            })
+            .map(|(idx, record)| ((record.epoch.0, (idx as u64).saturating_add(1)), record))
+            .collect();
+        indexed.sort_by_key(|(cursor, _)| *cursor);
+        Ok(indexed
+            .into_iter()
+            .filter(|(cursor, _)| after_cursor.is_none_or(|after| *cursor > after))
             .take(limit)
             .collect())
     }

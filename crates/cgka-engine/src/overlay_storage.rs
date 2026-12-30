@@ -2587,26 +2587,27 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
     fn list_deferred_message_metadata_page(
         &self,
         group_id: &GroupId,
-        after_order: Option<u64>,
+        after_cursor: Option<(u64, u64)>,
         limit: usize,
-    ) -> StorageResult<Vec<(u64, DeferredMessageMetadata)>> {
+    ) -> StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> {
         if self.lock_marmot().messages.entries.is_empty() {
             return self
                 .base
-                .list_deferred_message_metadata_page(group_id, after_order, limit);
+                .list_deferred_message_metadata_page(group_id, after_cursor, limit);
         }
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let skip_until = after_order.unwrap_or(0);
-        Ok(self
+        let mut indexed: Vec<((u64, u64), DeferredMessageMetadata)> = self
             .list_deferred_message_metadata(group_id)?
             .into_iter()
             .enumerate()
-            .filter_map(|(idx, record)| {
-                let order = (idx as u64).saturating_add(1);
-                (order > skip_until).then_some((order, record))
-            })
+            .map(|(idx, record)| ((record.epoch.0, (idx as u64).saturating_add(1)), record))
+            .collect();
+        indexed.sort_by_key(|(cursor, _)| *cursor);
+        Ok(indexed
+            .into_iter()
+            .filter(|(cursor, _)| after_cursor.is_none_or(|after| *cursor > after))
             .take(limit)
             .collect())
     }
