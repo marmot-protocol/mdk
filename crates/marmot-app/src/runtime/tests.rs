@@ -1771,7 +1771,7 @@ async fn ensure_worker_reaped_allows_multiple_concurrent_waiters() {
             account_id: account.account_id_hex.clone(),
             shared: Arc::new(ReaperShared {
                 handle: tokio::sync::Mutex::new(Some(handle)),
-                result: tokio::sync::Mutex::new(None),
+                result: StdMutex::new(None),
             }),
         });
     let releaser = tokio::spawn(async move {
@@ -1821,7 +1821,7 @@ async fn ensure_worker_reaped_reports_already_failed_reaper_to_every_waiter() {
             account_id: account.account_id_hex.clone(),
             shared: Arc::new(ReaperShared {
                 handle: tokio::sync::Mutex::new(Some(handle)),
-                result: tokio::sync::Mutex::new(None),
+                result: StdMutex::new(None),
             }),
         });
 
@@ -1844,6 +1844,154 @@ async fn ensure_worker_reaped_reports_already_failed_reaper_to_every_waiter() {
         );
     }
     runtime.shutdown().await;
+}
+
+/// Wait until a reaper waiter owns the shared handle lock, proving it is
+/// blocked joining the held cleanup task.
+async fn wait_for_reaper_handle_lock(shared: &ReaperShared) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if shared.handle.try_lock().is_err() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("waiter did not start joining the reaper");
+}
+
+/// mdk#4708: cancelling the first reaper waiter must not drop the shared
+/// cleanup handle; a later waiter still joins the task and finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_reaper_waiter_keeps_cleanup_for_later_waiter() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, account) = relayless_alice(root.path());
+    let runtime = app.runtime();
+    let manager = runtime.accounts();
+    let (release, released) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = released.await;
+        Ok::<(), AppError>(())
+    });
+    let shared = Arc::new(ReaperShared {
+        handle: tokio::sync::Mutex::new(Some(handle)),
+        result: StdMutex::new(None),
+    });
+    manager
+        .worker_reapers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(TrackedWorkerReaper {
+            account_id: account.account_id_hex.clone(),
+            shared: shared.clone(),
+        });
+
+    let first_manager = manager.clone();
+    let first_id = account.account_id_hex.clone();
+    let first = tokio::spawn(async move { first_manager.ensure_worker_reaped(&first_id).await });
+    wait_for_reaper_handle_lock(&shared).await;
+    first.abort();
+    let cancelled = first
+        .await
+        .expect_err("first waiter should have been cancelled");
+    assert!(cancelled.is_cancelled());
+    assert!(shared.result.lock().unwrap().is_none());
+    {
+        let slot = shared
+            .handle
+            .try_lock()
+            .expect("cancelled waiter released its handle lock");
+        assert!(
+            slot.is_some(),
+            "cancelled waiter must keep the cleanup handle in shared state"
+        );
+    }
+
+    let second_manager = manager.clone();
+    let second_id = account.account_id_hex.clone();
+    let second = tokio::spawn(async move { second_manager.ensure_worker_reaped(&second_id).await });
+    wait_for_reaper_handle_lock(&shared).await;
+    release.send(()).unwrap();
+    let second = timeout(Duration::from_secs(5), second)
+        .await
+        .expect("later waiter is stuck")
+        .expect("later waiter panicked");
+    assert!(
+        second.is_ok(),
+        "later waiter must finish the cleanup, got {second:?}"
+    );
+    assert!(
+        manager
+            .worker_reapers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    );
+    runtime.shutdown().await;
+}
+
+/// mdk#4708: cancelling the first reaper waiter must not hang the
+/// unbounded shutdown drain on a result that can no longer be recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_reaper_waiter_does_not_hang_runtime_shutdown() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, account) = relayless_alice(root.path());
+    let runtime = app.runtime();
+    let manager = runtime.accounts();
+    let (release, released) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = released.await;
+        Ok::<(), AppError>(())
+    });
+    let shared = Arc::new(ReaperShared {
+        handle: tokio::sync::Mutex::new(Some(handle)),
+        result: StdMutex::new(None),
+    });
+    manager
+        .worker_reapers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(TrackedWorkerReaper {
+            account_id: account.account_id_hex.clone(),
+            shared: shared.clone(),
+        });
+
+    let first_manager = manager.clone();
+    let first_id = account.account_id_hex.clone();
+    let first = tokio::spawn(async move { first_manager.ensure_worker_reaped(&first_id).await });
+    wait_for_reaper_handle_lock(&shared).await;
+    first.abort();
+    let cancelled = first
+        .await
+        .expect_err("first waiter should have been cancelled");
+    assert!(cancelled.is_cancelled());
+    {
+        let slot = shared
+            .handle
+            .try_lock()
+            .expect("cancelled waiter released its handle lock");
+        assert!(
+            slot.is_some(),
+            "cancelled waiter must keep the cleanup handle in shared state"
+        );
+    }
+
+    let shutdown_runtime = runtime.clone();
+    let shutdown = tokio::spawn(async move { shutdown_runtime.shutdown().await });
+    wait_for_reaper_handle_lock(&shared).await;
+    release.send(()).unwrap();
+    timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("cancelled reaper waiter left runtime shutdown blocked")
+        .expect("shutdown task panicked");
+    assert!(
+        manager
+            .worker_reapers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    );
 }
 
 /// mdk#4708: an external account that starts signing in (signed-out flips

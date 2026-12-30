@@ -477,91 +477,104 @@ struct TrackedWorkerReaper {
 }
 
 /// One worker-cleanup task plus the single result every waiter shares. The
-/// handle is taken by whichever waiter polls it first; its outcome is
-/// cached so later waiters (reap, reconcile drain, shutdown) read the same
-/// result instead of polling a completed `JoinHandle` again (mdk#4708).
+/// handle stays in shared state while awaited; its outcome is cached so later
+/// waiters (reap, reconcile drain, shutdown) read the same result instead of
+/// polling a completed `JoinHandle` again (mdk#4708).
 struct ReaperShared {
     handle: Mutex<Option<JoinHandle<Result<(), AppError>>>>,
     // The one outcome every waiter observes, as a message (`AppError` is
     // not `Clone`, so waiters cannot each own the original error value).
-    result: Mutex<Option<Result<(), String>>>,
+    // Synchronous so a completed join stores its result before yielding.
+    result: StdMutex<Option<Result<(), String>>>,
 }
 
 impl TrackedWorkerReaper {
+    fn cached_result(&self) -> Option<Result<(), String>> {
+        self.shared
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Poll the shared task if it has finished, caching and returning its
     /// result. `None` while it is still running or another waiter owns it.
     async fn poll_finished(&self) -> Option<Result<(), String>> {
-        if let Some(cached) = self.shared.result.lock().await.clone() {
+        if let Some(cached) = self.cached_result() {
             return Some(cached);
         }
-        let mut slot = self.shared.handle.lock().await;
-        let Some(mut handle) = slot.take() else {
-            return None;
-        };
-        if !handle.is_finished() {
-            *slot = Some(handle);
-            return None;
+        // Never block an observer behind a waiter joining the same task.
+        let mut slot = self.shared.handle.try_lock().ok()?;
+        if let Some(cached) = self.cached_result() {
+            return Some(cached);
         }
-        let result = Self::finish_result((&mut handle).await);
-        *self.shared.result.lock().await = Some(result.clone());
+        let result = {
+            let handle = slot.as_mut()?;
+            if !handle.is_finished() {
+                return None;
+            }
+            Self::finish_result(handle.await)
+        };
+        *self
+            .shared
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+        *slot = None;
         Some(result)
     }
 
     /// Join the shared task (waiting up to `deadline` when given) and
     /// return the cached result every waiter observes. Times out with
-    /// `still in progress` while the task — or another waiter polling it —
-    /// has not produced a result by the deadline.
+    /// `still in progress` while the task has not finished by the deadline.
+    ///
+    /// The handle stays in `ReaperShared` while awaited. Cancelling this
+    /// future drops only the lock guard, so a later waiter (and shutdown)
+    /// can still join the same task instead of waiting for a result that
+    /// was lost with the handle (mdk#4708).
     async fn shared_result(
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Result<(), String>, AppError> {
-        loop {
-            if let Some(cached) = self.shared.result.lock().await.clone() {
-                return Ok(cached);
-            }
-            let mut slot = self.shared.handle.lock().await;
-            if let Some(mut handle) = slot.take() {
-                let outcome = match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, &mut handle).await,
-                    None => Ok((&mut handle).await),
-                };
-                match outcome {
-                    Ok(output) => {
-                        let result = Self::finish_result(output);
-                        *self.shared.result.lock().await = Some(result.clone());
-                        return Ok(result);
-                    }
-                    Err(_) => {
-                        *slot = Some(handle);
-                        return Err(AppError::BlockingTask(
-                            "account worker cleanup still in progress".into(),
-                        ));
-                    }
-                }
-            }
-            drop(slot);
-            // Another waiter owns the handle right now: wait for its result.
-            let deadline = match deadline {
-                Some(deadline) => deadline,
-                None => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    continue;
-                }
-            };
-            let waited = tokio::time::timeout_at(deadline, async {
-                loop {
-                    if self.shared.result.lock().await.is_some() {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await;
-            if waited.is_err() {
+        if let Some(cached) = self.cached_result() {
+            return Ok(cached);
+        }
+        let mut slot = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, self.shared.handle.lock())
+                .await
+                .map_err(|_| {
+                    AppError::BlockingTask("account worker cleanup still in progress".into())
+                })?,
+            None => self.shared.handle.lock().await,
+        };
+        if let Some(cached) = self.cached_result() {
+            return Ok(cached);
+        }
+        let outcome = {
+            let Some(handle) = slot.as_mut() else {
                 return Err(AppError::BlockingTask(
-                    "account worker cleanup still in progress".into(),
+                    "account worker cleanup failed".into(),
                 ));
+            };
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, handle).await,
+                None => Ok(handle.await),
             }
+        };
+        match outcome {
+            Ok(output) => {
+                let result = Self::finish_result(output);
+                *self
+                    .shared
+                    .result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+                *slot = None;
+                Ok(result)
+            }
+            Err(_) => Err(AppError::BlockingTask(
+                "account worker cleanup still in progress".into(),
+            )),
         }
     }
 
@@ -8399,7 +8412,7 @@ impl AccountManager {
                             relay_plane.deactivate_account_context(&member).await?;
                             Ok(())
                         }))),
-                        result: Mutex::new(None),
+                        result: StdMutex::new(None),
                     }),
                 });
             }
