@@ -2559,3 +2559,169 @@ fn mid_flight_storage_block_preserves_delayed_mirror_lookup_through_readmission(
     assert_eq!(app2.resume_permitted_attachments(40, [true; 4]).unwrap(), 1);
     assert_eq!(host_row(&store2, &asset2), (0, Some(47), 0, 3, 3));
 }
+
+/// mdk#5255: if SQLite fails to record the interruption of a live
+/// permission-paused delayed mirror lookup, the next worker pass calls
+/// `prepare_attachment_acquisition` before `claim_attachment_acquisition`.
+/// Preparation must settle the expired lookup (refunding both counters,
+/// fencing the old lease, and preserving the delayed-mirror marker) while
+/// still enforcing the 64-request network cap.
+#[test]
+fn prepare_after_failed_permission_pause_write_refunds_delayed_lookup_and_preserves_network_cap() {
+    // Case A: failed completion write on a permission-paused delayed lookup
+    // below the network cap refunds both counters, fences the old lease, and
+    // lets permission restoration + Retry succeed.
+    let (store, app, asset) = requested("prepare-failed-perm-pause");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3,
+             acquisition_attempts=3, network_attempts=5
+         WHERE token=?1",
+        [&asset.token],
+    );
+    let old_job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+    app.pause_automatic_attachments(35).unwrap();
+    // Simulate failed completion write: row stays state=1 with expired due=90
+    // until the normal worker pass calls `prepare_attachment_acquisition`.
+    assert!(
+        app.prepare_attachment_acquisition(&asset, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
+    // Old lease is fenced (attempt cleared to NULL).
+    assert!(
+        !app.fail_attachment_acquisition(&old_job, Some(120))
+            .unwrap()
+    );
+
+    // Permission restores after the 5-minute window: restores state=2 with
+    // both counters at 3, final 404 refunds to PolicyBlocked, and Retry works.
+    assert_eq!(app.resume_permitted_attachments(400, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
+    let resumed_job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    app.block_attachment_untrusted_host_with_wait(&resumed_job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "prepare-failed-perm-pause", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+    assert!(app.retry_attachment_acquisition(&asset, 405).unwrap());
+    assert_eq!(
+        transfer(&app, "prepare-failed-perm-pause", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 405, true), vec![asset]);
+
+    // Case B: when network_attempts is already at the 64-request cap,
+    // preparation parks permanently into state=4 (RetryExhausted) and
+    // permission restoration cannot resurrect it.
+    let (store_cap, app_cap, asset_cap) = requested("prepare-failed-perm-pause-net-cap");
+    app_cap
+        .enable_attachment_automatic_history(&asset_cap)
+        .unwrap();
+    execute(
+        &store_cap,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3,
+             acquisition_attempts=3, network_attempts=63
+         WHERE token=?1",
+        [&asset_cap.token],
+    );
+    let _cap_job = claim(&app_cap, &asset_cap, 30, 90);
+    execute(
+        &store_cap,
+        "UPDATE attachment_acquisition SET network_attempts=64 WHERE token=?1",
+        [&asset_cap.token],
+    );
+    app_cap.pause_automatic_attachments(35).unwrap();
+    assert!(
+        app_cap
+            .prepare_attachment_acquisition(&asset_cap, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host_row(&store_cap, &asset_cap), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app_cap, "prepare-failed-perm-pause-net-cap", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+    assert_eq!(
+        app_cap
+            .resume_permitted_attachments(400, [true; 4])
+            .unwrap(),
+        0
+    );
+    assert_no_claim(&app_cap, &asset_cap, 400, 460);
+}
+
+/// mdk#5255: covers three settlement edge cases:
+/// 1. Pruned/missing `app_events` row (`sent_at` subquery is NULL) settles
+///    cleanly without throwing `InvalidColumnType`.
+/// 2. A 404 arriving after `permission_paused=1` parks in `state=5` with
+///    `permission_paused=1` and refunded counters instead of arming a live
+///    `state=2` wake.
+/// 3. A tap/Retry arriving after permission pause but before
+///    `fail_attachment_acquisition` still refunds the delayed mirror lookup
+///    instead of exhausting slot 4.
+#[test]
+fn settlement_handles_null_sent_at_paused_404_and_tap_before_fail() {
+    // 1. NULL sent_at settles cleanly to parked state 4 without error.
+    let (store, app, asset) = requested("null-sent-at-settle");
+    let job = claim(&app, &asset, 30, 90);
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM app_events WHERE message_id_hex='null-sent-at-settle';
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    app.block_attachment_untrusted_host_with_wait(&job, 35, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 1, 0));
+
+    // 2. 404 arriving while permission_paused=1 refunds and parks in state=5.
+    let (store2, app2, asset2) = requested("paused-404-await-copy");
+    app2.enable_attachment_automatic_history(&asset2).unwrap();
+    let job2 = claim(&app2, &asset2, 30, 90);
+    app2.pause_automatic_attachments(32).unwrap();
+    app2.block_attachment_untrusted_host_with_wait(&job2, 35, true)
+        .unwrap();
+    assert_eq!(host_row(&store2, &asset2), (5, None, 1, 0, 0));
+    let paused_flag: i64 = store2
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&asset2.token],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(paused_flag, 1);
+
+    // 3. Tap/Retry after permission pause but before fail_attachment_acquisition
+    //    clears permission_paused=0 while keeping untrusted_host_blocked=1;
+    //    fail_attachment_acquisition still refunds both counters instead of
+    //    exhausting attempt 4.
+    let (store3, app3, asset3) = requested("tap-after-pause-before-fail");
+    app3.enable_attachment_automatic_history(&asset3).unwrap();
+    execute(
+        &store3,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset3.token],
+    );
+    let job3 = claim(&app3, &asset3, 30, 90);
+    app3.pause_automatic_attachments(32).unwrap();
+    assert!(app3.promote_attachment_demand(&asset3, 33).unwrap());
+    assert!(app3.fail_attachment_acquisition(&job3, Some(40)).unwrap());
+    assert_eq!(host_row(&store3, &asset3), (2, Some(40), 0, 3, 3));
+}

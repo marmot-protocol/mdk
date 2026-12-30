@@ -8,6 +8,7 @@
 //! receiver that finds no copy yet looks again.
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::blossom::{self, BlossomHttpTransport, FileUploadBody, UploadRules};
@@ -203,15 +204,23 @@ impl MirrorBatch {
             && let Some(slot) = self.transport.background_mirror_slot()
         {
             let stop = Arc::new(MediaFileTransferControl::default());
-            let (copying, ended) = (stop.clone(), tasks.token());
+            let released = Arc::new(AtomicBool::new(false));
+            let (copying, ended, released_task, host_control) =
+                (stop.clone(), tasks.token(), released.clone(), control);
             tasks.spawn(async move {
                 let _slot = slot;
                 tokio::select! {
                     () = ended.cancelled() => {}
+                    () = async {
+                        host_control.cancelled().await;
+                        if released_task.load(Ordering::Acquire) {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
                     () = self.run(&copying) => {}
                 }
             });
-            return Ok(Some(BackgroundMirror(Some(stop))));
+            return Ok(Some(BackgroundMirror(Some((stop, released)))));
         }
         self.run(&control).await;
         control.check()?;
@@ -276,24 +285,26 @@ fn warn_not_mirrored(attempted: usize) {
 /// the upload it belongs to is cancelled or fails before its references are
 /// handed on, or is made again.
 #[must_use]
-pub(crate) struct BackgroundMirror(Option<Arc<MediaFileTransferControl>>);
+pub(crate) struct BackgroundMirror(Option<(Arc<MediaFileTransferControl>, Arc<AtomicBool>)>);
 
 impl BackgroundMirror {
     #[cfg(test)]
     pub(crate) fn from_control_for_test(stop: Arc<MediaFileTransferControl>) -> Self {
-        Self(Some(stop))
+        Self(Some((stop, Arc::new(AtomicBool::new(false)))))
     }
 
     /// Lets the copy finish on its own: a message carries its references, or
     /// may.
     pub(crate) fn let_go(mut self) {
-        self.0 = None;
+        if let Some((_, released)) = self.0.take() {
+            released.store(true, Ordering::Release);
+        }
     }
 }
 
 impl Drop for BackgroundMirror {
     fn drop(&mut self) {
-        if let Some(stop) = &self.0 {
+        if let Some((stop, _)) = &self.0 {
             stop.cancel();
         }
     }

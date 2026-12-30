@@ -322,6 +322,35 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Whether a live attempt's network admission was refused strictly because
+    /// automatic permission was revoked (paused or disabled) while its lease,
+    /// body receipt, cancellation state, and network-attempt cap were still
+    /// eligible. Returns `false` when `network_attempts >= 64` so a genuinely
+    /// exhausted network cap still holds.
+    pub fn attachment_attempt_paused_by_permission(
+        &self,
+        job: &AttachmentAcquisition,
+        now: u64,
+    ) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        if !partial::valid_publication_attempt(&conn, job, now)? {
+            return Ok(false);
+        }
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM attachment_acquisition AS q
+                 WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
+                   AND (automatic_history=0 OR network_attempts<64)
+                   AND (permission_paused=1 OR (explicit_request=0 AND COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=0))
+                   AND {})",
+                super::outgoing::STAGED_UPLOAD_MATCH
+            ),
+            [&job.reference.token],
+            |r| r.get(0),
+        )
+        .storage()
+    }
+
     /// Record a verified body receipt before publication. A crash or retention
     /// failure after this point cannot turn an opted-in completed body into demand.
     pub fn mark_attachment_body_completed(
@@ -839,6 +868,26 @@ impl SqliteAppStorage {
         conn.query_row("SELECT COALESCE((SELECT explicit_request FROM attachment_acquisition WHERE token=?1),0)",[&reference.token],|r|r.get(0)).storage()
     }
 
+    /// Whether an automatic attachment row is currently waiting on a delayed
+    /// trusted-mirror lookup (`state = 2, untrusted_host_blocked = 1`) rather
+    /// than terminally parked in `state = 4`.
+    pub fn attachment_request_is_awaiting_trusted_copy(
+        &self,
+        reference: &AttachmentAssetRef,
+    ) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        if !matches_store(&conn, reference)? {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_acquisition
+             WHERE token=?1 AND state=2 AND untrusted_host_blocked=1 AND explicit_request=0)",
+            [&reference.token],
+            |r| r.get(0),
+        )
+        .storage()
+    }
+
     pub fn attachment_transfer_is_active(
         &self,
         job: &AttachmentAcquisition,
@@ -885,7 +934,8 @@ impl SqliteAppStorage {
                             nonnegative(r, 5)?,
                             nonnegative(r, 6)?,
                             nonnegative(r, 7)?,
-                            nonnegative(r, 8)?,
+                            r.get::<_, Option<i64>>(8)?
+                                .and_then(|value| u64::try_from(value).ok()),
                         ))
                     },
                 )
@@ -926,34 +976,55 @@ impl SqliteAppStorage {
                 } else {
                     settlement.automatic_requeue_allowed
                 };
-            // `sent_at` is the sender's clock, which may also be ahead.
-            let age = now.abs_diff(sent_at);
+            // `sent_at` is the sender's clock, which may also be ahead. If the
+            // event row was already pruned while the download was in flight,
+            // fall through to normal settlement instead of failing the write.
+            let age = sent_at.map(|at| now.abs_diff(at));
             let await_copy = settlement.await_trusted_copy
                 && !body_completed
                 && !(automatic_history && network_attempts >= 64)
-                && age < TRUSTED_COPY_WINDOW_SECONDS;
+                && age.is_some_and(|age| age < TRUSTED_COPY_WINDOW_SECONDS);
             if await_copy {
                 // Finding no copy yet spends no acquisition and is no failure, so
-                // a later failure still gets the first backoff.
-                let delay = age.clamp(TRUSTED_COPY_MIN_DELAY_SECONDS, TRUSTED_COPY_MAX_DELAY_SECONDS);
-                conn.execute(
-                    "UPDATE attachment_acquisition SET
-                    acquisition_attempts=max(0,acquisition_attempts-automatic_history),
-                    attempts=max(0,attempts-1),
-                    state=2,
-                    due=max(?3,retry_not_before),
-                    attempt=NULL,
-                    permission_paused=0,
-                    untrusted_host_blocked=1,
-                    size_blocked_max=NULL
-                    WHERE token=?1 AND state=1 AND attempt=?2",
-                    params![
-                        job.reference.token,
-                        job.attempt,
-                        u64_to_i64(now.saturating_add(delay))?,
-                    ],
-                )
-                .storage()?;
+                // a later failure still gets the first backoff. If permission
+                // was revoked while the lookup was in flight, park in state 5
+                // with `permission_paused=1` instead of arming a live wake.
+                let delay = age
+                    .unwrap_or(0)
+                    .clamp(TRUSTED_COPY_MIN_DELAY_SECONDS, TRUSTED_COPY_MAX_DELAY_SECONDS);
+                let next_due = u64_to_i64(now.saturating_add(delay))?;
+                if permission_paused {
+                    conn.execute(
+                        "UPDATE attachment_acquisition SET
+                        acquisition_attempts=max(0,acquisition_attempts-automatic_history),
+                        attempts=max(0,attempts-1),
+                        state=5,
+                        due=NULL,
+                        retry_not_before=max(?3,retry_not_before),
+                        attempt=NULL,
+                        permission_paused=1,
+                        untrusted_host_blocked=1,
+                        size_blocked_max=NULL
+                        WHERE token=?1 AND state=1 AND attempt=?2",
+                        params![job.reference.token, job.attempt, next_due],
+                    )
+                    .storage()?;
+                } else {
+                    conn.execute(
+                        "UPDATE attachment_acquisition SET
+                        acquisition_attempts=max(0,acquisition_attempts-automatic_history),
+                        attempts=max(0,attempts-1),
+                        state=2,
+                        due=max(?3,retry_not_before),
+                        attempt=NULL,
+                        permission_paused=0,
+                        untrusted_host_blocked=1,
+                        size_blocked_max=NULL
+                        WHERE token=?1 AND state=1 AND attempt=?2",
+                        params![job.reference.token, job.attempt, next_due],
+                    )
+                    .storage()?;
+                }
             } else if requeue {
                 conn.execute(
                     "UPDATE attachment_acquisition SET
@@ -1573,10 +1644,11 @@ fn transfer_status_with_sender(
                     4 if hard_size_blocked => AttachmentTransferState::Failed,
                     _ if r.get::<_,bool>(14)? && (nonnegative(r,11)? >= 64 || nonnegative(r,13)? >= 4) && stored_state!=1 => AttachmentTransferState::RetryExhausted,
                     4 if automatic_size_blocked => AttachmentTransferState::PolicyBlocked,
-                    2 | 4 if !explicit && untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
+                    4 if !explicit && untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
                     _ if r.get::<_,bool>(15)? && !r.get::<_,bool>(10)? => AttachmentTransferState::Paused,
                     4 => AttachmentTransferState::Failed,
                     _ if !automatic && !explicit => AttachmentTransferState::Paused,
+                    2 if !explicit && untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
                     0 => AttachmentTransferState::Queued,
                     1 => match phase {
                         2 => AttachmentTransferState::VerifyingCiphertext,

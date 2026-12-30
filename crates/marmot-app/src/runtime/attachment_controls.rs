@@ -320,7 +320,15 @@ impl MarmotAppRuntime {
                             | AttachmentTransferState::VerifyingCiphertext
                             | AttachmentTransferState::Decrypting
                             | AttachmentTransferState::VerifyingPlaintext
-                    ) {
+                    ) || (status.state == AttachmentTransferState::PolicyBlocked
+                        && status.policy_block_reason
+                            == Some(storage_sqlite::PolicyBlockReason::UntrustedHost)
+                        && status.reference.as_ref().is_some_and(|reference| {
+                            app_storage
+                                .attachment_request_is_awaiting_trusted_copy(reference)
+                                .unwrap_or(false)
+                        }))
+                    {
                         status.state = AttachmentTransferState::Paused;
                         status.policy_block_reason = Some(reason);
                         status.retry_at = None;

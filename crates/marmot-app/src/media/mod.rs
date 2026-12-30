@@ -1623,7 +1623,9 @@ async fn fetch_encrypted_media_blob(
                             saw_other_terminal = true;
                         }
                     }
-                    AttachmentDownloadFailure::Retry(AppError::UnsafeMediaFetch(_)) => {}
+                    AttachmentDownloadFailure::Retry(AppError::UnsafeMediaFetch(_)) => {
+                        saw_other_terminal = true;
+                    }
                     AttachmentDownloadFailure::Retry(_) => retryable_failure = true,
                 }
                 record_candidate_failure(&mut last_error, media_download_failure(err.into_error()));

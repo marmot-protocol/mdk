@@ -419,13 +419,21 @@ impl SqliteAppStorage {
             .storage()?;
             // Only policy parking is resumable through ordinary demand. Failed
             // jobs still require explicit retry; backoff and leases stay intact.
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             conn.execute(
                 "INSERT INTO attachment_acquisition(
                     token,group_id_hex,message_id_hex,attachment_index,
                     source_message_id_hex,source_epoch,slot_json,plaintext_digest,expires_at,due,permission_category)
                  VALUES(randomblob(16),?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                  ON CONFLICT(group_id_hex,message_id_hex,attachment_index)
-                 DO UPDATE SET state=0,due=excluded.due,permission_category=excluded.permission_category
+                 DO UPDATE SET
+                    state=CASE WHEN attachment_acquisition.untrusted_host_blocked!=0
+                               AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?11)
+                          THEN 2 ELSE 0 END,
+                    untrusted_host_blocked=CASE WHEN EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?11)
+                          THEN 0 ELSE attachment_acquisition.untrusted_host_blocked END,
+                    due=excluded.due,
+                    permission_category=excluded.permission_category
                  WHERE attachment_acquisition.state=5 AND attachment_acquisition.cancelled=0 AND (attachment_acquisition.automatic_history=0 OR (attachment_acquisition.body_completed=0 AND attachment_acquisition.network_attempts<64 AND attachment_acquisition.acquisition_attempts<4)) AND attachment_acquisition.permission_paused=0",
                 params![
                     group,
@@ -437,7 +445,8 @@ impl SqliteAppStorage {
                     &plaintext_digest[..],
                     expires,
                     now,
-                    AttachmentPermissionCategory::from_media_type(&controls::slot_media_type(&slot)) as u8
+                    AttachmentPermissionCategory::from_media_type(&controls::slot_media_type(&slot)) as u8,
+                    allow_sender
                 ],
             )
             .storage()?;
@@ -505,6 +514,22 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if !matches_store(&conn, reference)? { return Ok(None); }
+            // Settle an expired lease on an interrupted permission-paused or
+            // delayed-mirror lookup before checking eligibility so a failed
+            // completion write never parks an unrefunded row into state 5.
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
+            conn.execute(
+                "UPDATE attachment_acquisition SET
+                    acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END),
+                    attempts=max(0,attempts-CASE WHEN untrusted_host_blocked=1 AND body_completed=0 THEN 1 ELSE 0 END),
+                    state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 2 ELSE 0 END,
+                    untrusted_host_blocked=CASE WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 1 ELSE 0 END,
+                    due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE due END,
+                    attempt=NULL
+                 WHERE token=?1 AND state=1 AND due<=?2 AND (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0",
+                params![reference.token, now, allow_sender],
+            )
+            .storage()?;
             let row = conn.query_row(&format!("SELECT q.group_id_hex,q.message_id_hex,q.source_epoch,q.slot_json,
                 COALESCE((SELECT h.sender FROM attachment_history h
                     WHERE h.group_id_hex=q.group_id_hex AND h.message_id_hex=q.message_id_hex
@@ -620,17 +645,19 @@ impl SqliteAppStorage {
             if !matches_store(&conn, reference)? {
                 return Ok(None);
             }
-            // Settle an expired lease on an interrupted mirror lookup before
-            // checking exhaustion, matching `resume_attachment_acquisitions`.
+            // Settle an expired lease on an interrupted permission-paused or
+            // mirror lookup before checking exhaustion, matching
+            // `resume_attachment_acquisitions` and `prepare_attachment_acquisition`.
             let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             conn.execute(
                 "UPDATE attachment_acquisition SET
-                    acquisition_attempts=max(0,acquisition_attempts-automatic_history),
-                    attempts=max(0,attempts-1),
-                    state=CASE WHEN explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 2 ELSE 0 END,
-                    untrusted_host_blocked=CASE WHEN explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 1 ELSE 0 END,
+                    acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END),
+                    attempts=max(0,attempts-CASE WHEN untrusted_host_blocked=1 AND body_completed=0 THEN 1 ELSE 0 END),
+                    state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 2 ELSE 0 END,
+                    untrusted_host_blocked=CASE WHEN untrusted_host_blocked=1 AND explicit_request=0 AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3) THEN 1 ELSE 0 END,
+                    due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE due END,
                     attempt=NULL
-                 WHERE token=?1 AND state=1 AND due<=?2 AND untrusted_host_blocked=1 AND body_completed=0",
+                 WHERE token=?1 AND state=1 AND due<=?2 AND (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0",
                 params![reference.token, now, allow_sender],
             )
             .storage()?;
@@ -808,7 +835,7 @@ impl SqliteAppStorage {
         let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
         Ok(conn
             .execute(
-                "UPDATE attachment_acquisition SET attempts=max(0,attempts-CASE WHEN permission_paused=1 AND untrusted_host_blocked=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),acquisition_attempts=max(0,acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 AND ?4 IS NOT NULL THEN 5 ELSE ?3 END,due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE ?4 END,retry_not_before=CASE WHEN permission_paused=1 THEN COALESCE(?4,retry_not_before) ELSE retry_not_before END,permission_paused=CASE WHEN ?4 IS NULL OR (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) THEN 0 ELSE permission_paused END,untrusted_host_blocked=CASE WHEN permission_paused=1 AND ?4 IS NOT NULL AND explicit_request=0 AND NOT (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?5) THEN untrusted_host_blocked ELSE 0 END,attempt=NULL
+                "UPDATE attachment_acquisition SET attempts=max(0,attempts-CASE WHEN (permission_paused=1 OR explicit_request=1) AND untrusted_host_blocked=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 AND ?4 IS NOT NULL THEN 5 ELSE ?3 END,due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE ?4 END,retry_not_before=CASE WHEN permission_paused=1 THEN COALESCE(?4,retry_not_before) ELSE retry_not_before END,permission_paused=CASE WHEN ?4 IS NULL OR (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) THEN 0 ELSE permission_paused END,untrusted_host_blocked=CASE WHEN permission_paused=1 AND ?4 IS NOT NULL AND explicit_request=0 AND NOT (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?5) THEN untrusted_host_blocked ELSE 0 END,attempt=NULL
              WHERE token=?1 AND state=1 AND attempt=?2",
                 params![
                     job.reference.token,
