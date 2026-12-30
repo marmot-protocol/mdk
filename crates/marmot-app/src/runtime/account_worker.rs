@@ -3157,6 +3157,9 @@ async fn run_app_runtime_account_worker(
                         // The replacement starts with empty notice queues.
                         publish.welcome_deliveries(&mut client);
                         let was_maintenance_paused = client.runtime.maintenance_is_paused();
+                        let preserved_upload_holds = client.upload_holds.clone();
+                        let preserved_requested_rotations =
+                            std::mem::take(&mut client.requested_rotations);
                         drop(client);
                         client = loop {
                             let reconnect_wait = shared.observer.performance().observe(RuntimeOp::WorkerReconnectWait);
@@ -3286,6 +3289,9 @@ async fn run_app_runtime_account_worker(
                                     if was_maintenance_paused {
                                         reopened.pause_maintenance();
                                     }
+                                    reopened.upload_holds = preserved_upload_holds.clone();
+                                    reopened.requested_rotations =
+                                        preserved_requested_rotations.clone();
                                     #[cfg(any(test, feature = "app-performance-telemetry"))]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());

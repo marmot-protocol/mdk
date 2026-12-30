@@ -12681,3 +12681,349 @@ async fn shutdown_drains_real_moderation_retry_and_unlink_spawns_even_while_repo
     assert!(unlink_abort.is_finished());
     drop(_work_guard);
 }
+
+/// mdk#4161: a receive-session reconnect must carry `upload_holds` across the
+/// reopened client so scheduled maintenance does not rotate the group's epoch
+/// mid-upload and force a duplicate upload; once the upload finishes,
+/// maintenance runs normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_hold_survives_worker_reconnect_and_runs_maintenance_afterward() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    use cgka_traits::storage::GroupStorage;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = marmot_account::AccountHome::open(dir.path());
+    let alice = home.create_account("alice").expect("create alice");
+    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    relay.run().await.expect("start relay");
+    let relay_url = relay.url().await.to_string();
+    let gate = Arc::new(UploadGate::default());
+    let (upload_url, puts, server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+    let clock = crate::test_support::ManualSessionClock::from_system_now();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        &relay_url,
+        crate::MarmotAppConfig::white_noise()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![upload_url.clone()],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_allow_loopback_relay_endpoints(true)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_device_groups(false),
+    )
+    .with_session_clock_for_test(clock.clone());
+    let mut client = app.client("alice").await.expect("open alice");
+    let group = client
+        .create_group("upload hold reconnect", &[])
+        .await
+        .expect("create group")
+        .operation
+        .expect("eligible fixture members");
+    client.run_due_maintenance().await.expect("initial maint");
+    client.runtime.schedule_manual_self_update(&group).unwrap();
+    let mut periodic_ob = client
+        .runtime
+        .maintenance_obligations_for_group(&group)
+        .unwrap()
+        .remove(0);
+    periodic_ob.trigger = cgka_traits::MaintenanceTrigger::Periodic;
+    periodic_ob.phase = cgka_traits::MaintenancePhase::Jitter;
+    periodic_ob.not_before = Some(cgka_traits::Timestamp(
+        (clock.wall_ms() / 1_000).saturating_add(60),
+    ));
+    client
+        .runtime
+        .session()
+        .put_maintenance_obligation(&periodic_ob)
+        .unwrap();
+    let epoch_before = client.runtime.group_record(&group).unwrap().epoch.0;
+    drop(client);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenance) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup maintenance completed");
+    assert_eq!(
+        app.account_storage("alice")
+            .unwrap()
+            .get_group(&group)
+            .unwrap()
+            .epoch
+            .0,
+        epoch_before,
+        "startup maintenance must not rotate before not_before"
+    );
+
+    let entered = gate.entered.notified();
+    let upload_runtime = runtime.clone();
+    let upload_group = group.clone();
+    let upload_url_req = upload_url.clone();
+    let upload_task = tokio::spawn(async move {
+        upload_runtime
+            .upload_media(
+                "alice",
+                &upload_group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "reconnect-held.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![7; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: true,
+                    blossom_server: Some(upload_url_req),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+    });
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+        .await
+        .expect("upload entered PUT gate");
+
+    // Advance the session clock so the periodic rotation is now due while the
+    // upload is in flight, then force a receive-session reconnect so the
+    // reopened client runs `Schedule::opened()` maintenance immediately.
+    clock.advance_secs(61);
+    let reopens_before = count(RuntimeOp::WorkerReopen);
+    let maint_before = count(RuntimeOp::WorkerMaintenance);
+    trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerReopen) <= reopens_before
+            || count(RuntimeOp::WorkerMaintenance) <= maint_before
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker reopened and ran scheduled maintenance");
+
+    // Drive due maintenance explicitly on the reopened worker to ensure the
+    // hold is actively checked after reconnect rather than relying on an
+    // earlier watchdog tick.
+    runtime
+        .run_due_maintenance("alice")
+        .await
+        .expect("run due maintenance on reopened worker");
+
+    assert_eq!(
+        app.account_storage("alice")
+            .unwrap()
+            .get_group(&group)
+            .unwrap()
+            .epoch
+            .0,
+        epoch_before,
+        "upload hold must survive reconnect and hold scheduled periodic rotation"
+    );
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        1,
+        "in-flight upload must not have been forced to re-upload during reconnect"
+    );
+
+    // Release the upload and confirm it finishes once without re-uploading, and
+    // that the held periodic rotation runs right afterwards.
+    gate.release.add_permits(1);
+    let uploaded = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task)
+        .await
+        .expect("upload task finished")
+        .expect("upload task joined")
+        .expect("upload succeeded");
+    assert!(uploaded.sent.is_some());
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        1,
+        "file must upload exactly once across reconnect"
+    );
+
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            if app
+                .account_storage("alice")
+                .unwrap()
+                .get_group(&group)
+                .unwrap()
+                .epoch
+                .0
+                == epoch_before + 1
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("held periodic rotation must run after upload finishes");
+
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// mdk#4161: a user-requested rotation marker (`requested_rotations`) on a
+/// pre-existing non-`Manual` obligation must also survive receive-session
+/// reconnect so the rotation still bypasses an active upload hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requested_rotation_marker_survives_worker_reconnect() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    use cgka_traits::storage::GroupStorage;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = marmot_account::AccountHome::open(dir.path());
+    let alice = home.create_account("alice").expect("create alice");
+    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    relay.run().await.expect("start relay");
+    let relay_url = relay.url().await.to_string();
+    let gate = Arc::new(UploadGate::default());
+    let (upload_url, _puts, server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+    let clock = crate::test_support::ManualSessionClock::from_system_now();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        &relay_url,
+        crate::MarmotAppConfig::white_noise()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![upload_url.clone()],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_allow_loopback_relay_endpoints(true)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_device_groups(false),
+    )
+    .with_session_clock_for_test(clock.clone());
+    let mut client = app.client("alice").await.expect("open alice");
+    let group = client
+        .create_group("requested rotation reconnect", &[])
+        .await
+        .expect("create group")
+        .operation
+        .expect("eligible fixture members");
+    client.run_due_maintenance().await.expect("initial maint");
+    client.runtime.schedule_manual_self_update(&group).unwrap();
+    let mut post_join_ob = client
+        .runtime
+        .maintenance_obligations_for_group(&group)
+        .unwrap()
+        .remove(0);
+    post_join_ob.trigger = cgka_traits::MaintenanceTrigger::PostJoin;
+    post_join_ob.phase = cgka_traits::MaintenancePhase::Jitter;
+    post_join_ob.not_before = Some(cgka_traits::Timestamp(
+        (clock.wall_ms() / 1_000).saturating_add(60),
+    ));
+    client
+        .runtime
+        .session()
+        .put_maintenance_obligation(&post_join_ob)
+        .unwrap();
+    let epoch_before = client.runtime.group_record(&group).unwrap().epoch.0;
+    drop(client);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    runtime.pause_maintenance("alice").await.unwrap();
+    clock.advance_secs(61);
+    assert_eq!(
+        app.account_storage("alice")
+            .unwrap()
+            .get_group(&group)
+            .unwrap()
+            .epoch
+            .0,
+        epoch_before,
+        "startup maintenance must not have rotated the future-dated PostJoin obligation"
+    );
+
+    let entered = gate.entered.notified();
+    let upload_runtime = runtime.clone();
+    let upload_group = group.clone();
+    let upload_url_req = upload_url.clone();
+    let upload_task = tokio::spawn(async move {
+        upload_runtime
+            .upload_media(
+                "alice",
+                &upload_group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "manual-rotation.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![9; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(upload_url_req),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+    });
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+        .await
+        .expect("upload entered PUT gate");
+
+    // User asks for a rotation while the PostJoin obligation already exists:
+    // the obligation keeps trigger=PostJoin and `requested_rotations` records
+    // its id. Reconnect while maintenance is paused, then resume and verify the
+    // rotation still bypasses the active upload hold.
+    runtime
+        .schedule_manual_self_update("alice", &group)
+        .await
+        .expect("schedule manual rotation");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let reopens_before = count(RuntimeOp::WorkerReopen);
+    trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerReopen) <= reopens_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker reopened");
+    assert_eq!(
+        app.account_storage("alice")
+            .unwrap()
+            .get_group(&group)
+            .unwrap()
+            .epoch
+            .0,
+        epoch_before,
+        "paused rotation must still be at epoch_before right before resuming after reconnect"
+    );
+
+    runtime.resume_maintenance("alice").await.unwrap();
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            if app
+                .account_storage("alice")
+                .unwrap()
+                .get_group(&group)
+                .unwrap()
+                .epoch
+                .0
+                == epoch_before + 1
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("user-requested rotation marker must survive reconnect and bypass active upload hold");
+
+    gate.release.add_permits(2);
+    let _ = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task).await;
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}
