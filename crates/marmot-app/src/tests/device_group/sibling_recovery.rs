@@ -3829,3 +3829,243 @@ async fn second_recovery_preserves_new_cooldown_and_delta_handoff_and_fallback_r
         "group that previously fell back to NIP-59 and healed must get sibling-first recovery on a later Unrecoverable state"
     );
 }
+
+fn account_database_for_fault_injection(app: &MarmotApp) -> rusqlite::Connection {
+    let path = app.account_storage_path("alice");
+    let keys = app.account_home().load_signing_keys("alice").unwrap();
+    let key = app
+        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
+        .unwrap();
+    storage_sqlite::expect_uncounted_writes_for_test(&path);
+    let connection = rusqlite::Connection::open(path).unwrap();
+    storage_sqlite::open_hardened_sqlcipher(
+        &connection,
+        &key,
+        storage_sqlite::SqlCipherHardening::cipher_only(),
+    )
+    .unwrap();
+    connection
+}
+
+/// Regression (Arbiter Round 4): Inject a SQLite abort on the coordinator's
+/// post-accept `cgka_messages` confirmation write (`state = 2` / `Processed`)
+/// during a SECOND recovery for the same `(chat, device)` after the first
+/// completed (`delta_history_queued = true`).
+///
+/// Proves `stage_and_publish_sibling_recovery_grant` enters
+/// `SiblingRecoveryPublishOutcome::UncertainPostPublish` (emitting
+/// `Failed / PublishFailed` instead of `CommitStaged`) AND preserves:
+/// - the NEW 600 s cooldown timestamp (`> first_started_at`),
+/// - the exact second `commit_id` (`!= first_commit_id`),
+/// - cleared `pending_grant_json`, and
+/// - `delta_history_queued == false` until the fault is removed and the second
+///   commit confirms, at which point scoped delta history delivers the missed
+///   message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_accept_commit_confirm_failure_hits_uncertain_post_publish_and_preserves_cooldown_and_delta()
+ {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    devices
+        .laptop_app
+        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    devices.laptop.set_audit_recording(true);
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+    let chat_hex = hex::encode(chat.as_slice());
+    let phone_slot_hex = own_slot(&devices.phone);
+
+    // 1. Complete first recovery cleanly (`delta_history_queued = true`).
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("fault-r1-heal"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        drive_recovery_round_partitioned(
+            &mut devices.phone,
+            &mut phone_cursor,
+            &mut devices.laptop,
+            &mut laptop_cursor,
+            &devices.relay,
+            &chat_h,
+        )
+        .await;
+    }
+    let laptop_storage = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage();
+    let coord_first = laptop_storage
+        .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+        .unwrap()
+        .unwrap();
+    assert!(coord_first.delta_history_queued);
+    let first_started_at = coord_first.commit_started_at.unwrap();
+    let first_commit_id = coord_first.commit_id.clone().expect("first commit_id");
+
+    // Drain first recovery delta history and sync Bob to the post-recovery
+    // epoch so Bob's second-round commit advances the canonical chain.
+    for _ in 0..2 {
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    }
+
+    // 2. Advance past the 600 s cooldown, create a second fork with a missed
+    //    message, and have Phone probe + issue its second Grant.
+    clock.advance_secs(COORDINATOR_COMMIT_COOLDOWN_SECS + 30);
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("fault-r2-heal"), None)
+    })
+    .await
+    .unwrap();
+    let missed_second_id = send_chat(&mut bob.client, &chat, "missed-during-fault-r2").await;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_h,
+    )
+    .await;
+
+    // Deliver Phone's second Grant to Laptop.
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let group_events_before = count_group_events_since(&devices.relay, 0, &chat_h);
+
+    // 3. Inject a SQLite trigger that aborts the coordinator's post-accept
+    //    commit confirmation write (`cgka_messages.state -> 2` / `Processed`)
+    //    AFTER the relay has already accepted the commit!
+    let conn = account_database_for_fault_injection(&devices.laptop_app);
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_recovery_commit_confirm BEFORE UPDATE ON cgka_messages
+         WHEN NEW.group_id = X'{chat_hex}' AND NEW.state = 2 AND OLD.state <> 2
+         BEGIN SELECT RAISE(ABORT, 'injected post-accept confirm failure'); END;"
+    ))
+    .unwrap();
+
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+
+    // Relay MUST have accepted the second RecoverMembers commit before the
+    // confirmation write aborted.
+    assert!(
+        count_group_events_since(&devices.relay, 0, &chat_h) > group_events_before,
+        "relay must have accepted the second RecoverMembers commit before confirmation write aborted"
+    );
+
+    // Confirm `UncertainPostPublish` ran (emitting `Failed / publish_failed`
+    // rather than `CommitStaged` for this second request).
+    let laptop_audit =
+        crate::client::recorded_v5_rows(&devices.laptop_app, "sibling_recovery_changed");
+    assert!(
+        laptop_audit.iter().any(|row| {
+            row["event"]["role"] == "coordinator"
+                && row["event"]["stage"] == "failed"
+                && row["event"]["outcome_reason"] == "publish_failed"
+        }),
+        "injected post-accept confirm abort must take the UncertainPostPublish path: {laptop_audit:?}"
+    );
+
+    // Assert durable coordinator state preserved NEW cooldown, exact second
+    // commit_id, cleared pending grant, and `delta_history_queued = false`.
+    let coord_after_fault = laptop_storage
+        .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+        .unwrap()
+        .unwrap();
+    assert!(
+        coord_after_fault.commit_started_at.unwrap() > first_started_at,
+        "UncertainPostPublish must preserve the NEW 600s cooldown timestamp (not restore expired first timestamp)"
+    );
+    let second_commit_id = coord_after_fault
+        .commit_id
+        .clone()
+        .expect("UncertainPostPublish must retain exact second commit_id");
+    assert_ne!(
+        second_commit_id, first_commit_id,
+        "retained commit_id must be the second recovery commit, not the first"
+    );
+    assert!(
+        coord_after_fault.pending_grant_json.is_none(),
+        "UncertainPostPublish must clear pending_grant_json"
+    );
+    assert!(
+        !coord_after_fault.delta_history_queued,
+        "UncertainPostPublish must keep delta_history_queued = false until confirmation succeeds"
+    );
+
+    // 4. Remove the fault, resume confirmation, and verify scoped delta
+    //    history queues and delivers the missed message to Phone!
+    conn.execute_batch("DROP TRIGGER fail_recovery_commit_confirm")
+        .unwrap();
+    let resumed = boxed(|| devices.laptop.runtime.resume_outbound_fanouts())
+        .await
+        .unwrap();
+    devices
+        .laptop
+        .observe_drained_session_events(&resumed)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| {
+            deliver_excluding_group(
+                &mut devices.phone,
+                &devices.relay,
+                &mut phone_cursor,
+                &chat_h,
+            )
+        })
+        .await;
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    }
+
+    let coord_confirmed = laptop_storage
+        .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+        .unwrap()
+        .unwrap();
+    assert!(
+        coord_confirmed.delta_history_queued,
+        "after clearing fault and confirming commit, coordinator must queue scoped delta history"
+    );
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Healed
+    );
+    let phone_tl = timeline_for(&devices.phone_app, "alice", &chat);
+    assert!(
+        phone_tl
+            .iter()
+            .any(|msg| msg.message_id_hex == missed_second_id),
+        "scoped delta history after UncertainPostPublish confirmation must deliver missed message to Phone"
+    );
+}

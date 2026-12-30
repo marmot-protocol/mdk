@@ -2479,11 +2479,15 @@ impl AppClient {
                             }
                             Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish {
                                 commit_id,
+                                effects,
                             }) => {
                                 // Retain the newly recorded cooldown, keep
                                 // `delta_history_queued = false`, and persist
                                 // `commit_id` so step 2 reconciles once the
-                                // commit confirms or is withdrawn.
+                                // commit confirms or is withdrawn. Project any
+                                // already-drained effects returned by a
+                                // successful publish so `EpochChanged` and
+                                // sibling events are never discarded.
                                 coord.commit_id = Some(commit_id.as_slice().to_vec());
                                 coord.pending_grant_json = None;
                                 coord.pending_grant_expires_at = None;
@@ -2501,6 +2505,9 @@ impl AppClient {
                                     None,
                                     Some(SiblingRecoveryReason::PublishFailed),
                                 );
+                                if let Some(effects) = effects {
+                                    self.observe_drained_session_events(&effects).await?;
+                                }
                             }
                             Ok(SiblingRecoveryPublishOutcome::AlreadyConverged) => {
                                 coord.commit_started_at = prev_commit_started_at;

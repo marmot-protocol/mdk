@@ -53,9 +53,12 @@ pub enum SiblingRecoveryPublishOutcome {
     RolledBackUnexposed { effects: Box<AccountDeviceEffects> },
     /// `publish_session_effects` or post-publish status inspection returned an
     /// error after the commit may have reached a relay; caller MUST preserve
-    /// cooldown, retain `commit_id`, and keep `delta_history_queued = false`
-    /// so post-confirm reconciliation resolves it cleanly.
-    UncertainPostPublish { commit_id: MessageId },
+    /// cooldown, retain `commit_id`, keep `delta_history_queued = false`, and
+    /// project any already-drained `effects` returned by a successful publish.
+    UncertainPostPublish {
+        commit_id: MessageId,
+        effects: Option<Box<AccountDeviceEffects>>,
+    },
     /// Requester's probed state already matches this coordinator's settled tip;
     /// zero Commit and zero Welcome emitted.
     AlreadyConverged,
@@ -330,7 +333,10 @@ where
                     commit_id,
                     effects: Box::new(published_effects),
                 }),
-                Err(_) => Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish { commit_id }),
+                Err(_) => Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish {
+                    commit_id,
+                    effects: Some(Box::new(published_effects)),
+                }),
             },
             Err(_) => {
                 // Once `publish_session_effects` has been entered, only treat
@@ -346,7 +352,10 @@ where
                         effects: Box::new(AccountDeviceEffects::default()),
                     })
                 } else {
-                    Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish { commit_id })
+                    Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish {
+                        commit_id,
+                        effects: None,
+                    })
                 }
             }
         }
