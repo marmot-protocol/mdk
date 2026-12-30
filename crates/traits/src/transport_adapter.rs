@@ -444,6 +444,11 @@ impl TryFrom<OutboundFanoutWire> for OutboundFanout {
 /// [`OutboundFanout::reattach_held_attempt`] consumes it once to restore
 /// in-memory attempt ownership on a reloaded fanout without incrementing the
 /// attempt count or clearing earlier exposure.
+///
+/// `attempt_count` tells attempts apart only because a new attempt never
+/// restarts a detached target's count. Targets detach once the fanout can
+/// expire them, and [`OutboundFanout::mark_attempt_started_at`] restarts counts
+/// only before that.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct HeldAttemptToken {
@@ -1124,6 +1129,12 @@ impl OutboundFanout {
     /// The stored `Attempting` is the attempt's write-ahead record. This value
     /// also holds the attempt's identity in memory, so only it can later
     /// report the attempt as unexposed (see [`Self::record_target_failure`]).
+    ///
+    /// While the event still needs acknowledgements, an attempt after one that
+    /// got no connection, or a relay's retryable answer, starts the count
+    /// again: it then counts unanswered sends in a row, so an outage's failed
+    /// connections do not lengthen the wait after the next unanswered send
+    /// (mdk#4837). A secondary copy backs off by every attempt.
     pub fn mark_attempt_started(&mut self, index: usize) -> Result<bool, TransportAdapterError> {
         self.mark_attempt_started_at(index, self.created_at_ms)
     }
@@ -1144,6 +1155,13 @@ impl OutboundFanout {
         self.first_attempt_at_ms = Some(self.first_attempt_at_ms().unwrap_or(attempted_at_ms));
         self.fold_stored_exposure(index);
         self.target_statuses[index] = FanoutTargetStatus::Attempting;
+        if !self.can_expire_secondary_targets()
+            && self.target_failures[index].as_ref().is_some_and(|failure| {
+                failure.kind == TransportEndpointFailureKind::RetryableUnavailable
+            })
+        {
+            self.target_attempt_counts[index] = 0;
+        }
         self.target_attempt_counts[index] = self.target_attempt_counts[index].saturating_add(1);
         self.target_last_attempt_at_ms[index] = Some(attempted_at_ms);
         self.target_failures[index] = None;

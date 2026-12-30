@@ -15,7 +15,14 @@ This crate implements the shared `TransportAdapter` boundary for Nostr-shaped tr
 
 It does not own MLS peeling, CGKA convergence, storage, account key custody, or real relay socket policy by default. The
 optional `sdk` feature provides `NostrSdkRelayClient` through the `NostrRelayClient` boundary and relies on `nostr-sdk`
-for reconnect/backoff and relay status mechanics.
+for reconnect/backoff and relay status mechanics. `Redial` corrects the reconnect interval of READ relays: it counts
+dials since the last stable connection, and holds a relay `Idle` when nostr-sdk would dial it sooner (mdk#4838). It also
+schedules the next dial at that reconnect interval when a READ relay goes from dialing to `Idle` with no dial scheduled
+(such as after a publish's one-time `try_connect` fails). A connected relay that a caller disconnects on purpose stays
+closed until something connects it, unless the monitor loses status notices and finds it `Idle`. Without those notices,
+the monitor cannot tell a deliberate disconnect from a failed dial, so it schedules a reconnect. Connect pool relays
+through `SdkNotificationFrontier::connect`, because `Client::connect` dials held `Idle` relays at once and defeats the
+backoff.
 
 ## Key files
 

@@ -5538,6 +5538,7 @@ dependencies = [
  "base64 0.22.1",
  "cgka-traits",
  "futures",
+ "getrandom 0.4.3",
  "hex",
  "marmot-pairing",
  "ml-kem",
