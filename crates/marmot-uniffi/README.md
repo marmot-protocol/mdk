@@ -1713,9 +1713,15 @@ future annotations; it is evidence of neither delivery nor non-delivery.
 
 The event remains once per process/Welcome. Later cause changes are obtained from the query, not another event.
 A later coarse legacy retry may replace a specific displayed cause with Unknown while the same debt persists.
-MDK continues its existing retry behavior; this diagnosis neither removes the member nor adds another leaf,
-rolls back the confirmed Add, or declares the obligation terminal. Hosts can distinguish a known size refusal
-from an unexplained delivery problem without receiving relay details or another account's device information.
+MDK continues retrying transient and retryable relay failures, while skipping future scheduled retries to
+relays that returned a terminal refusal (`invalid:` including oversized event refusals, `blocked:`,
+`restricted:`, `unsupported:`) — a newly discovered inbox relay route can recover delivery automatically on
+maintenance, and on the Rust app API and CLI manual `redeliver_welcome` can retry a refused relay while the
+Welcome is still owed (UniFFI exposes the `pending_welcome_deliveries` and `invite_deliveries` queries, not
+`redeliver_welcome`); this diagnosis neither removes the member nor adds another leaf, rolls back the confirmed
+Add, or declares the obligation terminal. Hosts can distinguish
+a known size refusal from an unexplained delivery problem without receiving relay details or another account's
+device information.
 
 The event gains a field and the pending query returns a new record. The account database adds one nullable
 annotation to each existing repair row;
@@ -1771,7 +1777,11 @@ does not reopen it. A Welcome still waiting for the invite's commit to be confir
 commit settles, so a clock set back in that time can let it go out once the commit confirms. A Welcome
 whose deadline passes while the app is closed is announced on the next start, while its invite is still listed. The `TooLarge` and
 `KeyPackageRetired` problems are not produced yet. At startup MDK asks again only the relays it never asked and those
-whose retry backoff (30 seconds, doubling to an hour) has passed. The account
+whose retry backoff (30 seconds, doubling to an hour) has passed, excluding relays that already returned a
+terminal refusal (`invalid:` including oversized event refusals, `blocked:`, `restricted:`, `unsupported:`).
+A newly discovered inbox relay can receive the Welcome automatically on maintenance; on the Rust app API and
+CLI, manual `redeliver_welcome` can also retry a refused relay while the Welcome is still owed (UniFFI exposes
+only the `pending_welcome_deliveries` and `invite_deliveries` queries). The account
 database adds one table (schema 0225); older native builds cannot reopen it. There is no wire change.
 
 ## Members are accounts

@@ -918,6 +918,9 @@ where
             };
             Ok(Some((group_id, fanout.exact_message)))
         } else {
+            if accepted == 0 && welcome_all_targets_failed(&fanout) {
+                self.update_welcome_route_refresh_state(&fanout, 0);
+            }
             self.settle_met_welcome(&fanout.exact_message, accepted, fanout.required_acks);
             Ok(None)
         }
@@ -1084,6 +1087,7 @@ where
             if let Some(pass) = v5_welcome.as_mut() {
                 pass.start(&self.audit);
             }
+            let mut pass_failures = Vec::new();
             for (endpoint, result) in futures::future::join_all(attempts).await {
                 match result {
                     Ok(report) => {
@@ -1113,7 +1117,7 @@ where
                             self.wall_clock.now(),
                         );
                         if !report.met_required_acks() {
-                            output.failures.push(PublishFailure {
+                            pass_failures.push(PublishFailure {
                                 oversized: None,
                                 no_usable_relay: false,
                                 message_id: report.message_id.clone(),
@@ -1141,6 +1145,10 @@ where
                         {
                             fanout.possible_exposure = true;
                         }
+                        let endpoint_failure = error
+                            .publish_endpoint_failures()
+                            .iter()
+                            .find(|failure| failure.endpoint == endpoint);
                         if let Some(target) = fanout
                             .targets
                             .iter_mut()
@@ -1149,9 +1157,18 @@ where
                             target.attempt_count = target.attempt_count.saturating_add(1);
                             target.last_attempt_at = Some(self.wall_clock.now());
                             target.state = TransportFanoutAttemptState::AttemptedFailed;
-                            target.failure_code = Some("adapter_error".into());
+                            target.failure_code = Some(
+                                if is_welcome
+                                    && endpoint_failure.is_some_and(is_terminal_rejected_failure)
+                                {
+                                    TERMINAL_REJECTED_FAILURE_CODE
+                                } else {
+                                    "adapter_error"
+                                }
+                                .into(),
+                            );
                         }
-                        output.failures.push(PublishFailure {
+                        pass_failures.push(PublishFailure {
                             oversized: None,
                             no_usable_relay: false,
                             message_id: message_id.clone(),
@@ -1169,6 +1186,10 @@ where
             };
             self.put_pass_fanout(&fanout, &v5_welcome, outcome)?;
             let accepted_total = accepted_fanout_targets(&fanout);
+            let met_required_acks = accepted_total >= required_acks;
+            if !met_required_acks {
+                output.failures.extend(pass_failures);
+            }
             self.record_audit_event(
                 audit_group_id.as_ref(),
                 Some(publish_context),
@@ -1180,7 +1201,7 @@ where
                     accepted_relay_urls: pass_accepted,
                     failed_relays: pass_failed,
                     required_acks: fanout.required_acks as u64,
-                    met_required_acks: accepted_total >= required_acks,
+                    met_required_acks,
                     transport: Some(wire),
                     event_age_secs: publish_event_age_secs(
                         &fanout.exact_message,
@@ -1783,33 +1804,38 @@ where
                 },
             );
         }
+        let had_endpoint_report = report.is_some();
         let report = match result {
             Ok(report) => report,
             Err(error) => {
-                self.record_audit_event(
-                    audit_group_id.as_ref(),
-                    Some(publish_context),
-                    AuditEventKind::PublishFailure {
-                        msg_id: msg_id_hex,
-                        artifact_kind,
-                        stage: "adapter".into(),
-                        target_kind,
-                        relay_url: None,
-                        relay_urls,
-                        required_acks: Some(required_acks as u64),
-                        // `Display` always reads "publish failed: ..." and
-                        // never passes the audit category allowlist.
-                        reason: error.privacy_safe_kind().into(),
-                        detail: None,
-                        transport: Some(wire),
-                    },
-                );
-                output.failures.push(PublishFailure {
-                    oversized,
-                    no_usable_relay: false,
-                    message_id,
-                    reason: error.to_string(),
-                });
+                if !published || !had_endpoint_report {
+                    self.record_audit_event(
+                        audit_group_id.as_ref(),
+                        Some(publish_context),
+                        AuditEventKind::PublishFailure {
+                            msg_id: msg_id_hex,
+                            artifact_kind,
+                            stage: "adapter".into(),
+                            target_kind,
+                            relay_url: None,
+                            relay_urls,
+                            required_acks: Some(required_acks as u64),
+                            // `Display` always reads "publish failed: ..." and
+                            // never passes the audit category allowlist.
+                            reason: error.privacy_safe_kind().into(),
+                            detail: None,
+                            transport: Some(wire),
+                        },
+                    );
+                }
+                if !published {
+                    output.failures.push(PublishFailure {
+                        oversized,
+                        no_usable_relay: false,
+                        message_id,
+                        reason: error.to_string(),
+                    });
+                }
                 return Ok(PublishStatus::from_legacy_fanout(
                     &fanout,
                     accepted_before,
@@ -1953,12 +1979,48 @@ fn welcome_all_targets_failed(fanout: &DurableTransportFanout) -> bool {
         })
 }
 
+/// Whether `failure` is a terminal relay rejection (`TerminalRejected`, i.e.
+/// `invalid:` including oversized event refusals, `blocked:`, `restricted:`,
+/// `unsupported:`, or `duplicate:`) that scheduled maintenance should stop
+/// retrying automatically, excluding retryable categories (`pow:`,
+/// `rate-limited:`, `auth-required:`). A newly discovered inbox relay route can
+/// still recover automatically, and manual `redeliver_welcome` on the Rust app
+/// API / CLI can retry a refused relay if relay policy changes (mdk#5185).
+pub(super) fn is_terminal_rejected_failure(failure: &TransportEndpointFailure) -> bool {
+    failure.kind == TransportEndpointFailureKind::TerminalRejected
+        && failure.required_pow_difficulty.is_none()
+        && !matches!(
+            failure.rejection_category,
+            Some(
+                TransportEndpointRejectionCategory::Pow
+                    | TransportEndpointRejectionCategory::RateLimited
+                    | TransportEndpointRejectionCategory::AuthRequired
+            )
+        )
+}
+
+pub(super) fn failure_code_for_endpoint_failure(
+    failure: Option<&TransportEndpointFailure>,
+) -> &'static str {
+    if failure.is_some_and(is_terminal_rejected_failure) {
+        TERMINAL_REJECTED_FAILURE_CODE
+    } else if failure.is_none_or(|failure| failure.reason.is_empty()) {
+        "publish_failed"
+    } else {
+        "transport_rejected"
+    }
+}
+
 fn apply_report_to_fanout(
     fanout: &mut DurableTransportFanout,
     attempted: &[TransportEndpoint],
     report: &TransportPublishReport,
     attempted_at: Timestamp,
 ) {
+    let is_welcome = matches!(
+        fanout.exact_message.envelope,
+        TransportEnvelope::Welcome { .. }
+    );
     for target in &mut fanout.targets {
         if target.state == TransportFanoutAttemptState::Accepted
             || !attempted.contains(&target.endpoint)
@@ -1982,8 +2044,12 @@ fn apply_report_to_fanout(
             target.state = TransportFanoutAttemptState::AttemptedFailed;
             // Persist a coarse category only. Detailed transport errors may
             // contain endpoint-specific or otherwise identifying data.
+            // Scope terminal retirement strictly to Welcome fanouts so legacy
+            // pre-#2255 group evolution recovery stays unchanged (mdk#5185).
             target.failure_code = Some(
-                if failed.is_none_or(|failure| failure.reason.is_empty()) {
+                if is_welcome {
+                    failure_code_for_endpoint_failure(failed)
+                } else if failed.is_none_or(|failure| failure.reason.is_empty()) {
                     "publish_failed"
                 } else {
                     "transport_rejected"

@@ -533,9 +533,9 @@ where
                 .failed
                 .iter()
                 .find(|failure| failure.endpoint == target.endpoint)
-                && !failure.reason.is_empty()
             {
-                target.failure_code = Some("transport_rejected".into());
+                target.failure_code =
+                    Some(legacy_fanout::failure_code_for_endpoint_failure(Some(failure)).into());
             }
         }
         let accepted_total = accepted_fanout_targets(&fanout);

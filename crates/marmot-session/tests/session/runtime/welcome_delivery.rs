@@ -131,7 +131,7 @@ async fn a_retry_after_the_policy_was_met_keeps_the_stored_acceptance() {
         TransportEndpoint("wss://carol-second.example".into()),
     );
     let adapter = RecordingAdapter::default();
-    adapter.accept_only_endpoints(vec![
+    adapter.accept_only_endpoints_retryable(vec![
         TransportEndpoint("wss://group.example".into()),
         first.clone(),
     ]);
@@ -609,7 +609,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
     let primary = TransportEndpoint("wss://carol-primary.example".into());
     let secondary = TransportEndpoint("wss://carol-secondary.example".into());
     let adapter = RecordingAdapter::default();
-    adapter.accept_only_endpoints(vec![TransportEndpoint("wss://group.example".into())]);
+    adapter.accept_only_endpoints_retryable(vec![TransportEndpoint("wss://group.example".into())]);
     let (
         OwedInviteWelcome {
             mut runtime,

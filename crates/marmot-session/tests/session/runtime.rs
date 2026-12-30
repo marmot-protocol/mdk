@@ -489,7 +489,7 @@ struct RecordingAdapterInner {
     syncs: Mutex<Vec<TransportGroupSync>>,
     publishes: Mutex<Vec<TransportPublishRequest>>,
     accepted_counts: Mutex<VecDeque<usize>>,
-    accept_policy: Mutex<Option<Vec<TransportEndpoint>>>,
+    accept_policy: Mutex<Option<(Vec<TransportEndpoint>, TransportEndpointFailureKind)>>,
     error_endpoints: Mutex<Vec<TransportEndpoint>>,
     error_kind: Mutex<Option<TransportEndpointFailureKind>>,
     error_category: Mutex<Option<TransportEndpointRejectionCategory>>,
@@ -589,7 +589,17 @@ impl RecordingAdapter {
     /// the intersection of its target endpoints with this set. Deterministic
     /// under concurrent single-endpoint publishes, unlike the FIFO knobs.
     fn accept_only_endpoints(&self, endpoints: Vec<TransportEndpoint>) {
-        *self.inner.accept_policy.lock().unwrap() = Some(endpoints);
+        *self.inner.accept_policy.lock().unwrap() =
+            Some((endpoints, TransportEndpointFailureKind::TerminalRejected));
+    }
+
+    /// Like [`Self::accept_only_endpoints`], but unaccepted endpoints fail
+    /// transiently (`RetryableUnavailable`) so maintenance keeps retrying them.
+    fn accept_only_endpoints_retryable(&self, endpoints: Vec<TransportEndpoint>) {
+        *self.inner.accept_policy.lock().unwrap() = Some((
+            endpoints,
+            TransportEndpointFailureKind::RetryableUnavailable,
+        ));
     }
 
     /// Persistent whole-call error policy: a publish call whose target
@@ -918,8 +928,11 @@ impl TransportAdapter for RecordingAdapter {
                 ));
             }
         }
-        let accepted_endpoints = self.inner.accept_policy.lock().unwrap().clone();
-        if let Some(accepted_endpoints) = accepted_endpoints {
+        let accepted_policy = self.inner.accept_policy.lock().unwrap().clone();
+        if let Some((accepted_endpoints, failure_kind)) = accepted_policy {
+            let rejection_category = (failure_kind
+                == TransportEndpointFailureKind::TerminalRejected)
+                .then_some(TransportEndpointRejectionCategory::Blocked);
             return Ok(TransportPublishReport {
                 message_id: self.reported_id(request.message.id),
                 accepted: request
@@ -946,8 +959,8 @@ impl TransportAdapter for RecordingAdapter {
                         required_pow_difficulty: None,
                         endpoint,
                         reason: "injected explicit relay rejection".into(),
-                        kind: TransportEndpointFailureKind::TerminalRejected,
-                        rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
+                        kind: failure_kind,
+                        rejection_category,
                     })
                     .collect(),
                 required_acks: request.required_acks,

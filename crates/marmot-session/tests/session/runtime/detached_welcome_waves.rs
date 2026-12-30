@@ -52,7 +52,7 @@ async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
         .group_id;
 
     let adapter = RecordingAdapter::default();
-    adapter.accept_only_endpoints(vec![
+    adapter.accept_only_endpoints_retryable(vec![
         TransportEndpoint("wss://group.example".into()),
         TransportEndpoint("wss://carol-inbox.example".into()),
     ]);
