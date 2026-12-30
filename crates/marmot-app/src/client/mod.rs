@@ -8027,7 +8027,7 @@ impl AppClient {
         &mut self,
         finish: EncryptedMediaUploadFinish,
         mut result: MediaUploadResult,
-        mut uploads: crate::media::outgoing::OutgoingUploads,
+        uploads: crate::media::outgoing::OutgoingUploads,
     ) -> Result<
         (
             MediaUploadResult,
@@ -8046,7 +8046,7 @@ impl AppClient {
             // then protects the bound uploads; unsent ones expire.
             return Ok((result, Some(uploads)));
         }
-        let attachments = result
+        let attachments: Vec<_> = result
             .attachments
             .iter()
             .map(|attachment| attachment.reference.clone())
@@ -8062,12 +8062,11 @@ impl AppClient {
         {
             Ok(summary) => summary,
             Err(error) => {
-                // An admitted pending or canonical source keeps its uploads:
-                // the release leaves any upload a message still carries. Such
-                // a message needs its copy too, and this error does not tell
-                // whether there is one.
-                uploads.let_mirror_go();
-                uploads.release().await;
+                // Keep the background copy alive only if an admitted pending
+                // or canonical message actually owns an upload (or ownership
+                // could not be verified). Definite pre-admission failures
+                // leave no owner, so dropping the guard cancels the mirror.
+                uploads.release_preserving_owned_mirror().await;
                 return Err(error);
             }
         };

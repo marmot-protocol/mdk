@@ -482,7 +482,12 @@ impl SqliteAppStorage {
         if limit == 0 || limit > ATTACHMENT_ACQUISITION_BATCH_LIMIT {
             return Err(invalid("invalid attachment resume limit"));
         }
-        self.lock()?.execute("UPDATE attachment_acquisition SET acquisition_attempts=max(0,acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 THEN 1 ELSE 0 END),state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 THEN 1 ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 ELSE 0 END,due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN permission_paused=1 AND body_completed=0 THEN 1 ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE ?1 END,attempt=NULL
+        self.lock()?.execute("UPDATE attachment_acquisition SET
+            acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END),
+            attempts=max(0,attempts-CASE WHEN untrusted_host_blocked=1 AND body_completed=0 THEN 1 ELSE 0 END),
+            state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 THEN 2 ELSE 0 END,
+            due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE ?1 END,
+            attempt=NULL
             WHERE token IN (SELECT token FROM attachment_acquisition WHERE state=1 ORDER BY token LIMIT ?2)",
             params![u64_to_i64(now)?,limit as i64]).storage()
     }
@@ -645,7 +650,7 @@ impl SqliteAppStorage {
                 [&reference.token],
             ).storage()?;
             conn.execute(
-                "UPDATE attachment_acquisition SET state=1,due=?2,attempt=randomblob(16),progress_phase=0,untrusted_host_blocked=0,body_completed=CASE WHEN automatic_history=0 THEN 0 ELSE body_completed END,
+                "UPDATE attachment_acquisition SET state=1,due=?2,attempt=randomblob(16),progress_phase=0,untrusted_host_blocked=CASE WHEN state=2 AND untrusted_host_blocked=1 AND explicit_request=0 THEN 1 ELSE 0 END,body_completed=CASE WHEN automatic_history=0 THEN 0 ELSE body_completed END,
                     progress_epoch=progress_epoch+1,progress_received=0,progress_total=NULL,
                     attempts=min(attempts+1,2147483647),acquisition_attempts=min(acquisition_attempts+automatic_history,2147483647),preparation_deferrals=0 WHERE token=?1",
                 params![reference.token, deadline],

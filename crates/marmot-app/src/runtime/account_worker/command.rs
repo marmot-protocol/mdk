@@ -516,7 +516,15 @@ pub(crate) enum MediaCommand {
         admission: OwnedSemaphorePermit,
         group_id: GroupId,
         request: Box<crate::media::file_transfer::MediaUploadPayload>,
-        respond: oneshot::Sender<Result<MediaUploadResult, AppError>>,
+        respond: oneshot::Sender<
+            Result<
+                (
+                    MediaUploadResult,
+                    Option<crate::media::mirror::BackgroundMirror>,
+                ),
+                AppError,
+            >,
+        >,
     },
     DownloadMedia {
         admission: OwnedSemaphorePermit,

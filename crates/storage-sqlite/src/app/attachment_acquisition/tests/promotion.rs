@@ -58,9 +58,13 @@ fn new_message_looks_again_for_a_trusted_copy_before_parking() {
             app.enable_attachment_automatic_history(&asset).unwrap();
         }
         let mut now = 12;
-        for delay in [15, 17, 34, 68, 120, 120] {
+        for (step, delay) in [15, 17, 34, 68, 120, 120].into_iter().enumerate() {
             let job = claim(&app, &asset, now, now + 60);
-            assert_eq!(host_row(&store, &asset).2, 0, "a claim clears the mark");
+            assert_eq!(
+                host_row(&store, &asset).2,
+                i64::from(step > 0),
+                "delayed mirror-wait claims preserve the mark for crash-safe attempt refund"
+            );
             app.block_attachment_untrusted_host(&job, now).unwrap();
             let due = now + delay;
             assert_eq!(host_row(&store, &asset), (2, Some(due as i64), 1, 0, 0));
@@ -1937,5 +1941,52 @@ fn resume_untrusted_host_if_allowed_respects_persisted_host_policy() {
     assert_eq!(
         transfer(&app, "stranded-exhausted", true).state,
         AttachmentTransferState::RetryExhausted
+    );
+}
+
+/// mdk#5255: restarting while a delayed mirror lookup is claimed (before any
+/// GET settles) must refund the lookup's acquisition attempt so a row already
+/// at 3 charged attempts does not exhaust its 4-attempt budget.
+#[test]
+fn delayed_mirror_lookup_reopen_at_three_attempts_refunds_claim_without_exhausting() {
+    let (store, app, asset) = requested("reopen-mirror-wait");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    // Simulate 3 prior charged acquisitions and a pending delayed mirror lookup
+    // (`state=2, untrusted_host_blocked=1`).
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim the delayed mirror lookup: temporarily increments acquisition_attempts to 4.
+    let _job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+
+    // Process restarts before any GET finishes: `resume_attachment_acquisitions`
+    // refunds the interrupted lookup back to 3 and keeps it in state 2 (not 4).
+    assert_eq!(app.resume_attachment_acquisitions(35, 16).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (2, Some(35), 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "reopen-mirror-wait", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+}
+
+/// mdk#5255: `block_attachment_untrusted_host_with_wait(..., false)` parks
+/// immediately in state 4 even for a brand-new message (non-404 terminal or
+/// integrity errors must not enter the 5-minute mirror-wait loop).
+#[test]
+fn terminal_non_404_untrusted_host_parks_immediately_even_for_new_message() {
+    let (store, app, asset) = requested("terminal-non-404");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    let job = claim(&app, &asset, 12, 72);
+    app.block_attachment_untrusted_host_with_wait(&job, 12, false)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 1, 1));
+    assert_eq!(
+        transfer(&app, "terminal-non-404", true).state,
+        AttachmentTransferState::PolicyBlocked
     );
 }

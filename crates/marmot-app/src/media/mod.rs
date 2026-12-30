@@ -1250,7 +1250,13 @@ pub(crate) enum AttachmentDownloadFailure {
     SizeLimit(AppError, u64),
     /// Automatic fetch under `TrustedServersOnly` found no blob on any trusted
     /// deployment endpoint, while untrusted group/sender locators exist.
-    UntrustedHost(AppError),
+    /// `missing_on_trusted` is true only when trusted endpoints answered with a
+    /// missing-blob status (HTTP 404) rather than integrity or other terminal
+    /// protocol errors.
+    UntrustedHost {
+        error: AppError,
+        missing_on_trusted: bool,
+    },
     /// Explicit acquisitions select a file sink before buffering a large body.
     FileRequired,
     /// Free disk cannot cover the publication reserve. `headroom` is the free
@@ -1271,7 +1277,7 @@ impl AttachmentDownloadFailure {
             Self::Retry(error)
             | Self::Stop(error)
             | Self::SizeLimit(error, _)
-            | Self::UntrustedHost(error) => error,
+            | Self::UntrustedHost { error, .. } => error,
             Self::FileRequired => {
                 AppError::MediaDownloadFailed("file-backed download required".into())
             }
@@ -1504,6 +1510,8 @@ async fn fetch_encrypted_media_blob(
     let mut size_failure = None;
     let mut integrity_failure = false;
     let mut terminal_failure = false;
+    let mut saw_not_found = false;
+    let mut saw_other_terminal = false;
     let expected_hash = &reference.ciphertext_sha256;
     let candidate_count = candidates.len();
     let download_deadline = tokio::time::Instant::now() + transport.transfer_timeout();
@@ -1594,8 +1602,24 @@ async fn fetch_encrypted_media_blob(
                     // cannot help, and its checkpoint must stay for readmission.
                     AttachmentDownloadFailure::StorageBlocked { .. } => return Err(err),
                     AttachmentDownloadFailure::SizeLimit(_, limit) => size_failure = Some(*limit),
-                    AttachmentDownloadFailure::Stop(_)
-                    | AttachmentDownloadFailure::UntrustedHost(_) => terminal_failure = true,
+                    AttachmentDownloadFailure::Stop(err) => {
+                        terminal_failure = true;
+                        if is_missing_blob_error(err) {
+                            saw_not_found = true;
+                        } else {
+                            saw_other_terminal = true;
+                        }
+                    }
+                    AttachmentDownloadFailure::UntrustedHost {
+                        missing_on_trusted, ..
+                    } => {
+                        terminal_failure = true;
+                        if *missing_on_trusted {
+                            saw_not_found = true;
+                        } else {
+                            saw_other_terminal = true;
+                        }
+                    }
                     AttachmentDownloadFailure::Retry(AppError::UnsafeMediaFetch(_)) => {}
                     AttachmentDownloadFailure::Retry(_) => retryable_failure = true,
                 }
@@ -1610,12 +1634,19 @@ async fn fetch_encrypted_media_blob(
         Err(AttachmentDownloadFailure::SizeLimit(error, limit))
     } else if terminal_failure && !retryable_failure {
         if !allow_untrusted_locators && safe_candidates(true).len() > candidate_count {
-            return Err(AttachmentDownloadFailure::UntrustedHost(error));
+            return Err(AttachmentDownloadFailure::UntrustedHost {
+                error,
+                missing_on_trusted: !integrity_failure && saw_not_found && !saw_other_terminal,
+            });
         }
         Err(AttachmentDownloadFailure::Stop(error))
     } else {
         Err(AttachmentDownloadFailure::Retry(error))
     }
+}
+
+pub(crate) fn is_missing_blob_error(error: &AppError) -> bool {
+    matches!(error, AppError::BlobStore(message) if message.ends_with("returned HTTP 404"))
 }
 
 /// Let a body that keeps producing bytes borrow the old equal locator shares.

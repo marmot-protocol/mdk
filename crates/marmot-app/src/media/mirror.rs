@@ -279,6 +279,11 @@ fn warn_not_mirrored(attempted: usize) {
 pub(crate) struct BackgroundMirror(Option<Arc<MediaFileTransferControl>>);
 
 impl BackgroundMirror {
+    #[cfg(test)]
+    pub(crate) fn from_control_for_test(stop: Arc<MediaFileTransferControl>) -> Self {
+        Self(Some(stop))
+    }
+
     /// Lets the copy finish on its own: a message carries its references, or
     /// may.
     pub(crate) fn let_go(mut self) {

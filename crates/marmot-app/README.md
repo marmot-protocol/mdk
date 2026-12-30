@@ -731,10 +731,14 @@ the sender's deployment server), terminal misses on its trusted deployment serve
 `PolicyBlocked(UntrustedHost)` until explicit user tap (when another usable non-deployment locator exists), while
 transient failures on trusted servers (such as HTTP 503 or timeouts) retain normal retry behavior. A receiver whose
 deployment trusts the winning primary or fallback server can still auto-fetch. Because a sender may still be mirroring a
-large file, an attachment of a message less than five minutes old shows as parked but is looked up again, after 15 seconds
-at first and then after as long as the message is old, up to two minutes. These lookups spend none of a host-managed
-row's four acquisition attempts, though each request counts towards its 64 network requests. They do not lengthen the
-backoff of a later failure, and a tap does not wait for the next one.
+large file, an attachment of a message less than five minutes old that gets a missing-blob (HTTP 404) response from
+trusted servers shows as parked between lookups and is looked up again after a delay equal to the message age clamped
+between 15 seconds and two minutes (other terminal responses such as integrity mismatches or non-404 protocol errors
+park immediately without retrying). Older receivers that predate this retry window still park at
+`PolicyBlocked(UntrustedHost)` if the message arrives before the background mirror finishes, and load on tap. These
+lookups spend none of a host-managed row's four acquisition attempts (including across a restart before the request
+completes), though each request counts towards its 64 network requests. They do not lengthen the backoff of a later
+failure, and a tap does not wait for the next one.
 
 **Mirror exposure and retention.** Replacing group endpoints (`replace_encrypted_media_blob_endpoints` /
 `wn media set-endpoints`) configures the group's primary upload targets, not an exclusive storage boundary: unless a

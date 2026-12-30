@@ -1039,6 +1039,19 @@ impl SqliteAppStorage {
         job: &AttachmentAcquisition,
         now: u64,
     ) -> StorageResult<()> {
+        self.block_attachment_untrusted_host_with_wait(job, now, true)
+    }
+
+    /// Like [`Self::block_attachment_untrusted_host`], but only enters the
+    /// bounded mirror-wait loop when `allow_mirror_wait` is true (i.e. trusted
+    /// servers reported missing blobs such as HTTP 404 rather than terminal
+    /// integrity or protocol failures).
+    pub fn block_attachment_untrusted_host_with_wait(
+        &self,
+        job: &AttachmentAcquisition,
+        now: u64,
+        allow_mirror_wait: bool,
+    ) -> StorageResult<()> {
         self.settle_policy_blocked_attachment(job, now, |conn, explicit_request| {
             let current_host_policy: Option<i64> = conn
                 .query_row(
@@ -1058,7 +1071,8 @@ impl SqliteAppStorage {
                 explicit_requeue_allowed: true,
                 park_size_blocked_max: None,
                 park_untrusted_host_blocked: !(explicit_request || allow_sender_locators),
-                await_trusted_copy: !(explicit_request || allow_sender_locators),
+                await_trusted_copy: allow_mirror_wait
+                    && !(explicit_request || allow_sender_locators),
             })
         })
     }

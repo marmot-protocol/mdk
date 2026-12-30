@@ -285,10 +285,24 @@ impl SqliteAppStorage {
     /// Release known failed upload reservations, preserving anything already
     /// owned by an admitted message. TTL handles only unobserved crash orphans.
     pub fn abandon_attachment_uploads(&self, tokens: &[Vec<u8>]) -> StorageResult<()> {
+        self.abandon_attachment_uploads_returning_kept(tokens)
+            .map(|_| ())
+    }
+
+    /// Release known failed upload reservations, preserving anything already
+    /// owned by an admitted message, and report whether any reservation was
+    /// kept because an admitted message owns it.
+    pub fn abandon_attachment_uploads_returning_kept(
+        &self,
+        tokens: &[Vec<u8>],
+    ) -> StorageResult<bool> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
+            let mut kept_owned = false;
             for token in tokens {
-                if !staging_has_unfulfilled_owner(&conn, token, outgoing_now(), None)? {
+                if staging_has_unfulfilled_owner(&conn, token, outgoing_now(), None)? {
+                    kept_owned = true;
+                } else {
                     conn.execute(
                         "DELETE FROM outgoing_attachment_uploads WHERE token=?1",
                         [token],
@@ -296,7 +310,7 @@ impl SqliteAppStorage {
                     .storage()?;
                 }
             }
-            Ok(())
+            Ok(kept_owned)
         })
     }
 

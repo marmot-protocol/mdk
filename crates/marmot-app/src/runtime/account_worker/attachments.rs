@@ -2118,8 +2118,10 @@ pub(super) fn complete_acquired_stored(
             app.block_attachment_size_policy(job, limit, now)?;
             return Ok(());
         }
-        Err(AttachmentDownloadFailure::UntrustedHost(_)) => {
-            app.block_attachment_untrusted_host(job, now)?;
+        Err(AttachmentDownloadFailure::UntrustedHost {
+            missing_on_trusted, ..
+        }) => {
+            app.block_attachment_untrusted_host_with_wait(job, now, missing_on_trusted)?;
             return Ok(());
         }
         // Disk, not the network, is the blocker: park with the checkpoint until

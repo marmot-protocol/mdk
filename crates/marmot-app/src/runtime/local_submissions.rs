@@ -459,9 +459,9 @@ impl MarmotAppRuntime {
 
             let mut fingerprint =
                 sources.fingerprint(&submission, MediaUploadReceipt::CURRENT_VERSION)?;
-            let upload = runtime
+            let (upload, mirror) = runtime
                 .accounts
-                .upload_media_payload(owner.clone(), &group, sources.into_payload())
+                .upload_media_payload_with_mirror(owner.clone(), &group, sources.into_payload())
                 .await?;
             for attachment in &upload.attachments {
                 fingerprint.update(&attachment.reference.plaintext_sha256);
@@ -471,6 +471,7 @@ impl MarmotAppRuntime {
                     owner,
                     &group,
                     upload,
+                    mirror,
                     submission,
                     fingerprint.finalize().into(),
                     client_token,
@@ -528,6 +529,7 @@ impl MarmotAppRuntime {
         owner: AccountSummary,
         group: &GroupId,
         upload: MediaUploadResult,
+        mirror: Option<crate::media::mirror::BackgroundMirror>,
         mut request: LocalMessageRequest,
         fingerprint: [u8; 32],
         client_token: String,
@@ -569,8 +571,23 @@ impl MarmotAppRuntime {
         }
         .await;
         match submission {
-            Ok(accepted) => Ok((upload, Some(accepted))),
+            Ok(accepted) => {
+                if let Some(mirror) = mirror {
+                    mirror.let_go();
+                }
+                Ok((upload, Some(accepted)))
+            }
             Err(error) => {
+                // Only keep the background mirror when admission outcome is
+                // uncertain (blocking task join error). Definite pre-admission
+                // refusals drop `mirror` and cancel the background copy.
+                if matches!(error, AppError::BlockingTask(_)) {
+                    if let Some(mirror) = mirror {
+                        mirror.let_go();
+                    }
+                } else {
+                    drop(mirror);
+                }
                 let references = upload
                     .attachments
                     .into_iter()
@@ -1336,6 +1353,9 @@ mod tests {
                 .is_some()
         );
 
+        let mirror_stop = Arc::new(crate::MediaFileTransferControl::default());
+        let mirror =
+            crate::media::mirror::BackgroundMirror::from_control_for_test(mirror_stop.clone());
         let runtime = MarmotAppRuntime::new(app);
         runtime.shutdown().await;
         assert!(matches!(
@@ -1344,6 +1364,7 @@ mod tests {
                     owner,
                     &group,
                     upload,
+                    Some(mirror),
                     Default::default(),
                     [0; 32],
                     "token".into(),
@@ -1352,6 +1373,10 @@ mod tests {
                 .await,
             Err(AppError::RuntimeStopping)
         ));
+        assert!(
+            mirror_stop.is_cancelled(),
+            "definite pre-admission failure must cancel the background mirror"
+        );
         assert!(
             storage
                 .attachment_upload_file(&tokens[0])

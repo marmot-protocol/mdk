@@ -931,6 +931,11 @@ impl OutgoingUploads {
         self.mirror = mirror;
     }
 
+    /// Transfers ownership of the batch's background copy without disarming it.
+    pub(crate) fn take_mirror(&mut self) -> Option<super::mirror::BackgroundMirror> {
+        self.mirror.take()
+    }
+
     /// Lets the background copy outlive the uploads.
     pub(crate) fn let_mirror_go(&mut self) {
         if let Some(mirror) = self.mirror.take() {
@@ -951,6 +956,32 @@ impl OutgoingUploads {
             return;
         };
         release_outgoing_uploads(storage, media, &self.tasks, tokens).await;
+    }
+
+    /// Releases every upload not owned by an admitted message, keeping the
+    /// background copy alive only if an admitted message owns one of the
+    /// uploads or ownership could not be verified.
+    pub(crate) async fn release_preserving_owned_mirror(mut self) {
+        let tokens = std::mem::take(&mut self.tokens);
+        if tokens.is_empty() {
+            return;
+        }
+        let Some((storage, media)) = self.handles.take() else {
+            self.let_mirror_go();
+            return;
+        };
+        let keep_mirror = self
+            .tasks
+            .spawn_blocking(move || {
+                release_uploads_blocking_checking_owners(&storage, &media, &tokens)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true);
+        if keep_mirror {
+            self.let_mirror_go();
+        }
     }
 
     /// Releases every upload synchronously on the current blocking thread and
@@ -1015,7 +1046,15 @@ fn release_uploads_blocking(
     media: &AccountMediaStore,
     tokens: &[Vec<u8>],
 ) {
-    let released = (|| -> Result<(), AppError> {
+    let _ = release_uploads_blocking_checking_owners(storage, media, tokens);
+}
+
+fn release_uploads_blocking_checking_owners(
+    storage: &SqliteAccountStorage,
+    media: &AccountMediaStore,
+    tokens: &[Vec<u8>],
+) -> Result<bool, AppError> {
+    let released = (|| -> Result<bool, AppError> {
         let files = tokens
             .iter()
             .filter_map(|token| {
@@ -1026,14 +1065,17 @@ fn release_uploads_blocking(
                     .flatten()
             })
             .collect::<Vec<_>>();
-        storage.app_storage().abandon_attachment_uploads(tokens)?;
+        let kept_owned = storage
+            .app_storage()
+            .abandon_attachment_uploads_returning_kept(tokens)?;
         media.unlink_released(&files);
-        Ok(())
+        Ok(kept_owned)
     })();
     if released.is_err() {
         tracing::warn!(target: "marmot_app::media", method = "outgoing_upload_release",
             "outgoing upload release deferred");
     }
+    released
 }
 
 /// One send's staging context: the account's database and media store, the

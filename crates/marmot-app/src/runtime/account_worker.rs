@@ -7016,7 +7016,15 @@ enum MediaHttpCompletion {
             ),
             AppError,
         >,
-        respond: oneshot::Sender<Result<MediaUploadResult, AppError>>,
+        respond: oneshot::Sender<
+            Result<
+                (
+                    MediaUploadResult,
+                    Option<crate::media::mirror::BackgroundMirror>,
+                ),
+                AppError,
+            >,
+        >,
         started_at: Instant,
     },
     Download {
@@ -7667,7 +7675,7 @@ async fn complete_media_http(
                 },
                 Err(error) => Err(error),
             };
-            let (result, handoff) = match result {
+            let (result, mut handoff) = match result {
                 Ok((result, uploads)) => match client
                     .finish_encrypted_media_upload(finish, result, *uploads)
                     .await
@@ -7699,8 +7707,14 @@ async fn complete_media_http(
                 media_type,
             );
             // An upload-only result's uploads stay armed until the caller has
-            // its descriptors; if it is gone, dropping them releases them.
-            if reply(respond, result, client).is_ok()
+            // its descriptors; if it is gone, dropping them releases them and
+            // cancels any background mirror. Transfer the mirror guard to the
+            // caller so client-token sends can keep it armed through admission.
+            let mirror = handoff
+                .as_mut()
+                .and_then(crate::media::outgoing::OutgoingUploads::take_mirror);
+            let payload = result.map(|value| (value, mirror));
+            if reply(respond, payload, client).is_ok()
                 && let Some(handoff) = handoff
             {
                 handoff.into_tokens();
