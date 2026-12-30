@@ -1026,7 +1026,11 @@ pub fn create_dir_private(path: &Path) -> io::Result<()> {
 /// Missing directories are created atomically at 0700. An existing entry is
 /// accepted only if it is a real directory (not a symlink, regular file, or
 /// FIFO) and is tightened to 0700 on Unix through an `O_DIRECTORY | O_NOFOLLOW`
-/// descriptor.
+/// descriptor. On Apple, Linux, and Android, an existing real directory without
+/// read permission (such as owner write+search mode 0300) falls back to a
+/// no-read directory descriptor (`O_SEARCH` on Apple, which requires search
+/// permission; `O_PATH` on Linux and Android); other Unix targets require read
+/// permission on an existing directory.
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     let path = normalized_single_dir_path(path)?;
     match create_dir_private_normalized(path) {
@@ -1101,15 +1105,89 @@ fn verify_existing_private_dir(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let directory = OpenOptions::new()
+    match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(directory) => {
+            // SAFETY: `directory` is an open directory descriptor owned by this call.
+            if unsafe { libc::fchmod(directory.as_raw_fd(), PRIVATE_DIR_MODE as libc::mode_t) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            tighten_existing_unreadable_private_dir(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Tighten an existing real directory whose owner lacks read permission (for
+/// example mode `0300`, write+search only), without following a final symlink
+/// or altering non-directories.
+#[cfg(target_vendor = "apple")]
+fn tighten_existing_unreadable_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_SEARCH
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh descriptor owned exclusively by this call.
+    let directory = unsafe { OwnedFd::from_raw_fd(raw) };
     // SAFETY: `directory` is an open directory descriptor owned by this call.
     if unsafe { libc::fchmod(directory.as_raw_fd(), PRIVATE_DIR_MODE as libc::mode_t) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Tighten an existing real directory whose owner lacks read permission (for
+/// example mode `0300`, write+search only), pinned to the verified directory
+/// inode via `O_PATH | O_DIRECTORY | O_NOFOLLOW`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn tighten_existing_unreadable_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh descriptor owned exclusively by this call.
+    let directory = unsafe { OwnedFd::from_raw_fd(raw) };
+    // `/proc/self/fd/N` resolves to this descriptor's inode, not to the path,
+    // so a concurrent swap cannot redirect the chmod.
+    std::fs::set_permissions(
+        format!("/proc/self/fd/{}", directory.as_raw_fd()),
+        std::fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+    )
 }
 
 #[cfg(not(unix))]
@@ -2381,11 +2459,36 @@ mod unix_tests {
         ensure_private_dir(&handoff).unwrap();
         assert_eq!(mode_of(&handoff), 0o700);
 
-        // Final symlink (with or without trailing slash, or trailing `/.`) is refused.
+        // Pre-existing real directory with owner write+search only (0300, no read)
+        // is accepted, tightened to 0700, and usable for creating private children
+        // on platforms with a no-read directory descriptor fallback.
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        {
+            set_mode(&handoff, 0o300);
+            ensure_private_dir(&handoff).unwrap();
+            assert_eq!(mode_of(&handoff), 0o700);
+            let child = handoff.join("lease");
+            create_dir_private(&child).unwrap();
+            assert_eq!(mode_of(&child), 0o700);
+
+            // No-read directory with group/other bits is also tightened to 0700.
+            set_mode(&handoff, 0o355);
+            ensure_private_dir(&handoff).unwrap();
+            assert_eq!(mode_of(&handoff), 0o700);
+        }
+
+        // Final symlink (with or without trailing slash, or trailing `/.`) is refused,
+        // even when its target is an unreadable 0300 directory.
         let (target, link) = directory_symlink(dir.path(), "dir-link");
         let err = ensure_private_dir(&link).unwrap_err();
         assert!(refused_symlink(&err), "{err}");
         assert_eq!(mode_of(&target), 0o755);
+
+        set_mode(&target, 0o300);
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert!(refused_symlink(&err), "{err}");
+        assert_eq!(mode_of(&target), 0o300);
+        set_mode(&target, 0o755);
 
         let mut with_slash = link.as_os_str().to_owned();
         with_slash.push("/");
@@ -2405,13 +2508,20 @@ mod unix_tests {
         assert!(refused_symlink(&err), "{err}");
         assert!(!missing_target.exists());
 
-        // Regular file and FIFO are refused without modifying modes or blocking.
+        // Regular file (including an unreadable 0000 file) and FIFO are refused
+        // without modifying modes or blocking.
         let regular = dir.path().join("regular");
         write_permissive(&regular, b"keep");
         let err = ensure_private_dir(&regular).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
         assert_eq!(mode_of(&regular), 0o644);
         assert_eq!(std::fs::read(&regular).unwrap(), b"keep");
+
+        set_mode(&regular, 0o000);
+        let err = ensure_private_dir(&regular).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        assert_eq!(mode_of(&regular), 0o000);
+        set_mode(&regular, 0o600);
 
         let fifo = dir.path().join("fifo");
         create_fifo(&fifo, 0o644);
@@ -2433,6 +2543,40 @@ mod unix_tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{special:?}");
             assert_eq!(mode_of(special), before);
         }
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn tighten_existing_unreadable_private_dir_tightens_0300_and_refuses_symlinks_and_non_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let unreadable_dir = dir.path().join("unreadable");
+        std::fs::create_dir(&unreadable_dir).unwrap();
+        set_mode(&unreadable_dir, 0o300);
+        tighten_existing_unreadable_private_dir(&unreadable_dir).unwrap();
+        assert_eq!(mode_of(&unreadable_dir), 0o700);
+
+        let (target, link) = directory_symlink(dir.path(), "dir-link");
+        set_mode(&target, 0o300);
+
+        let err = tighten_existing_unreadable_private_dir(&link).unwrap_err();
+        assert!(refused_symlink(&err), "{err}");
+        assert_eq!(mode_of(&target), 0o300);
+        set_mode(&target, 0o700);
+
+        let regular = dir.path().join("regular");
+        write_permissive(&regular, b"keep");
+        set_mode(&regular, 0o000);
+        let err = tighten_existing_unreadable_private_dir(&regular).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        assert_eq!(mode_of(&regular), 0o000);
+        set_mode(&regular, 0o600);
+
+        let fifo = dir.path().join("fifo");
+        create_fifo(&fifo, 0o644);
+        set_mode(&fifo, 0o644);
+        let err = tighten_existing_unreadable_private_dir(&fifo).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        assert_eq!(mode_of(&fifo), 0o644);
     }
 
     #[test]
