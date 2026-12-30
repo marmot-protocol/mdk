@@ -2817,10 +2817,11 @@ async fn ensure_account_group_subscribed_skips_unrelated_dirty_families_and_unsu
     );
 }
 
-/// A repacked family's new batch enters replay coverage before its REQ goes
-/// out, as at activation, so the stored events and EOSE a relay sends inside
-/// the subscribe window count for it. The family the sync left alone keeps
-/// the coverage its own batch earned.
+/// A group sync's new batch enters replay coverage before its REQ goes out,
+/// as at activation, so the stored events and EOSE a relay sends inside the
+/// subscribe window count for it. Joining a settled family preserves its
+/// established batch without replaying it (#5271), while a subsequent leave
+/// repacks the affected batch and counts its replay inside its subscribe window.
 #[tokio::test(start_paused = true)]
 async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     const A: &str = "wss://a.example";
@@ -2828,14 +2829,21 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     let (client, adapter) = stored_replay();
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA1; 32]);
-    let (a1, b1, b2) = (relay_route(1, A), relay_route(3, B), relay_route(4, B));
+    let (a1, b1, b2, b3) = (
+        relay_route(1, A),
+        relay_route(3, B),
+        relay_route(4, B),
+        relay_route(5, B),
+    );
     activate_with_inbox(&adapter, &account_id, vec![a1.clone(), b1.clone()], None).await;
     for _ in 0..2 {
         receive_group(&adapter, &account_id).await;
     }
     let a_batch = group_subscription_id(&adapter, &account_id, &a1).await;
+    let b1_batch = group_subscription_id(&adapter, &account_id, &b1).await;
     relay.replayed_deliveries.store(0, Ordering::SeqCst);
 
+    // Joining b2 preserves settled b1 untouched and issues only b2's new batch.
     adapter
         .sync_account_groups(sync_request(
             account_id.clone(),
@@ -2844,11 +2852,13 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
         ))
         .await
         .expect("the join succeeds");
-    let b_batch = group_subscription_id(&adapter, &account_id, &b2).await;
+    let b2_batch = group_subscription_id(&adapter, &account_id, &b2).await;
     assert_eq!(
         group_subscription_id(&adapter, &account_id, &b1).await,
-        b_batch
+        b1_batch,
+        "B's settled batch stays live without replaying b1"
     );
+    assert_ne!(b2_batch, b1_batch);
     assert_eq!(
         group_subscription_id(&adapter, &account_id, &a1).await,
         a_batch,
@@ -2856,11 +2866,9 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     );
     assert_eq!(
         relay.replayed_deliveries.load(Ordering::SeqCst),
-        2,
-        "B's new batch replayed both of its routes inside the subscribe window"
+        1,
+        "only b2's new batch replayed inside the subscribe window"
     );
-    // B's new batch serves its whole family from its own boundary, and
-    // nothing else is served again.
     let mut delivered = HashSet::new();
     while let Ok(delivery) = tokio::time::timeout(
         Duration::from_millis(50),
@@ -2872,12 +2880,9 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     }
     assert_eq!(
         delivered,
-        HashSet::from([
-            (Some(b1.group_id.clone()), Some(b_batch.clone())),
-            (Some(b2.group_id.clone()), Some(b_batch.clone())),
-        ])
+        HashSet::from([(Some(b2.group_id.clone()), Some(b2_batch.clone()))])
     );
-    for (batch, relay) in [(&b_batch, B), (&a_batch, A)] {
+    for (batch, relay) in [(&b2_batch, B), (&b1_batch, B), (&a_batch, A)] {
         assert_eq!(
             adapter
                 .subscription_endpoint_eose(batch, &TransportEndpoint(relay.into()))
@@ -2887,7 +2892,183 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
         );
     }
     let coverage = adapter.account_subscription_eose(&account_id).await;
-    assert_eq!((coverage.subscriptions, coverage.with_eose), (3, 2));
+    assert_eq!((coverage.subscriptions, coverage.with_eose), (4, 3));
+
+    // A third join compacts the smaller partial batch [b2] with b3 into a
+    // repacked batch that also counts its replay inside its subscribe window.
+    relay.replayed_deliveries.store(0, Ordering::SeqCst);
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            vec![a1.clone(), b1.clone(), b2.clone(), b3.clone()],
+            None,
+        ))
+        .await
+        .expect("the compacting join succeeds");
+    let compacted_batch = group_subscription_id(&adapter, &account_id, &b3).await;
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &b2).await,
+        compacted_batch
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        a_batch,
+        "A's family stays untouched"
+    );
+    assert_eq!(
+        relay.replayed_deliveries.load(Ordering::SeqCst),
+        2,
+        "the compacted batch replayed both of its routes inside the subscribe window"
+    );
+    let mut compacted_delivered = HashSet::new();
+    while let Ok(delivery) = tokio::time::timeout(
+        Duration::from_millis(50),
+        receive_group(&adapter, &account_id),
+    )
+    .await
+    {
+        compacted_delivered.insert((delivery.group_id_hint, delivery.source.subscription_id));
+    }
+    assert_eq!(
+        compacted_delivered,
+        HashSet::from([
+            (Some(b2.group_id.clone()), Some(compacted_batch.clone())),
+            (Some(b3.group_id.clone()), Some(compacted_batch.clone())),
+        ])
+    );
+    assert_eq!(
+        adapter
+            .subscription_endpoint_eose(&compacted_batch, &TransportEndpoint(B.into()))
+            .await,
+        Some(true)
+    );
+}
+
+/// A failed compaction replacement rolls back gap-free: the larger established
+/// batch is never touched, the smaller replaced partial stays live and routing,
+/// the uncommitted route stays out, and a retry succeeds with fresh batch ids (#5271).
+#[tokio::test]
+async fn failed_compaction_replacement_rolls_back_gap_free() {
+    const A: &str = "wss://a.example";
+    let (client, adapter) = scripted_relay::<FamilyFailure>();
+    let relay = &client.script;
+    let account_id = MemberId::new(vec![0xA1; 32]);
+    let since = Some(Timestamp(1_700_000_000));
+    let (a1, a2, a3, a4) = (
+        relay_route(1, A),
+        relay_route(2, A),
+        relay_route(3, A),
+        relay_route(4, A),
+    );
+    activate_with_inbox(&adapter, &account_id, vec![a1.clone(), a2.clone()], since).await;
+    let established_batch = group_subscription_id(&adapter, &account_id, &a1).await;
+    // Settle the established batch via EOSE (0 stored events).
+    adapter
+        .handle_relay_eose(TransportEndpoint(A.into()), established_batch.clone())
+        .await;
+    take_subscriptions(&relay.subscriptions);
+    take_subscriptions(&relay.unsubscribed);
+
+    // Join a3: preserves established_batch ([a1, a2]) and opens a standalone batch for a3.
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            vec![a1.clone(), a2.clone(), a3.clone()],
+            since,
+        ))
+        .await
+        .expect("first join succeeds");
+    let tail_batch = group_subscription_id(&adapter, &account_id, &a3).await;
+    assert_ne!(tail_batch, established_batch);
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        established_batch
+    );
+    assert!(take_subscriptions(&relay.unsubscribed).is_empty());
+    adapter
+        .handle_relay_eose(TransportEndpoint(A.into()), tail_batch.clone())
+        .await;
+    take_subscriptions(&relay.subscriptions);
+
+    // Join a4 while relay A refuses: triggers compaction of [a3] + a4 -> fails & rolls back.
+    *relay.failing.lock().unwrap() = Some(TransportEndpoint(A.into()));
+    let with_a4 = sync_request(
+        account_id.clone(),
+        vec![a1.clone(), a2.clone(), a3.clone(), a4.clone()],
+        since,
+    );
+    adapter
+        .sync_account_groups(with_a4.clone())
+        .await
+        .expect_err("refused compaction fails the sync");
+    let failed = take_subscriptions(&relay.subscriptions);
+    assert_eq!(
+        issued_batches(&failed),
+        vec![(A.to_owned(), vec![3, 4])],
+        "compaction targets only the small tail [a3] + a4, never [a1, a2]"
+    );
+    let refused_id = failed[0].subscription_id();
+    assert_eq!(
+        subscription_ids(&take_subscriptions(&relay.unsubscribed)),
+        vec![refused_id.clone()],
+        "only the abandoned batch closes; both established_batch and tail_batch stay live"
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        established_batch
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a3).await,
+        tail_batch
+    );
+    assert_eq!(
+        adapter
+            .group_route_subscription_id(&account_id, &a4.transport_group_id)
+            .await,
+        None
+    );
+    // Live events for both established and tail routes still route gap-free.
+    assert_eq!(
+        adapter
+            .handle_relay_event(relay_event(
+                TransportEndpoint(A.into()),
+                tail_batch.clone(),
+                group_event("81", &a3.transport_group_id),
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        adapter
+            .handle_relay_event(relay_event(
+                TransportEndpoint(A.into()),
+                established_batch.clone(),
+                group_event("82", &a1.transport_group_id),
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Retry succeeds with a fresh batch id and closes only tail_batch.
+    *relay.failing.lock().unwrap() = None;
+    adapter
+        .sync_account_groups(with_a4)
+        .await
+        .expect("retry succeeds");
+    let retried = take_subscriptions(&relay.subscriptions);
+    assert_eq!(issued_batches(&retried), vec![(A.to_owned(), vec![3, 4])]);
+    assert_ne!(retried[0].subscription_id(), refused_id);
+    assert_eq!(
+        subscription_ids(&take_subscriptions(&relay.unsubscribed)),
+        vec![tail_batch]
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        established_batch,
+        "established_batch stayed untouched across failure and retry"
+    );
 }
 
 // Regression for mdk#337: a failed relay unsubscribe must not fail the sync or
@@ -4110,9 +4291,14 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
         .handle_relay_eose(group_b_inbound.clone(), group_id.clone())
         .await;
 
-    // A sync that joins a group on the same two relays repacks their
-    // family. The still-wanted group keeps both relays, so A answering the
-    // repacked batch cannot substitute for B serving the successor request.
+    // Force a real repack of `group`'s batch while joining a second group on
+    // the same two relays. The still-wanted group keeps both relays, so A
+    // answering the repacked batch cannot substitute for B serving the
+    // successor request.
+    let group_route_id: [u8; 32] = group.transport_group_id.as_slice().try_into().unwrap();
+    adapter
+        .mark_group_routes_for_reissue(&account_id, &[group_route_id])
+        .await;
     let joined = short_route(0x55, 0x66, vec![group_b.clone(), group_a.clone()]);
     adapter
         .sync_account_groups(sync_request(
