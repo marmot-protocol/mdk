@@ -684,6 +684,43 @@ impl SqliteAppStorage {
         Ok((messages, truncated))
     }
 
+    /// Whether `group_id_hex` has any non-invalidated, non-deleted, non-system
+    /// own sent message still pending publication (`source_epoch IS NULL` or
+    /// `source_message_id_hex IS NULL`), which therefore has no coordinator
+    /// history coverage.
+    pub fn has_pending_own_sent_messages_for_sibling_recovery(
+        &self,
+        group_id_hex: &str,
+        self_pubkey_hex: &str,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let conn = self.lock()?;
+        let exists: i64 = conn
+            .query_row_cached(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM app_events AS event
+                     WHERE event.group_id_hex = ?1
+                       AND event.direction = 'sent'
+                       AND event.sender = ?2
+                       AND (event.source_epoch IS NULL OR event.source_message_id_hex IS NULL)
+                       AND event.invalidated = 0
+                       AND event.content_scrubbed = 0
+                       AND event.kind != 1210
+                       AND NOT EXISTS (
+                           SELECT 1 FROM message_timeline AS msg
+                           WHERE msg.group_id_hex = event.group_id_hex
+                             AND msg.message_id_hex = event.message_id_hex
+                             AND msg.deleted != 0
+                       )
+                 )",
+                params![group_id_hex.as_ref(), self_pubkey_hex],
+                |row| row.get(0),
+            )
+            .storage()?;
+        Ok(exists != 0)
+    }
+
     /// Coordinator-side history coverage probe for `group_id_hex`: returns the
     /// earliest non-invalidated `(source_epoch, recorded_at)` stored locally
     /// and the subset of `message_ids_hex` missing from this coordinator's

@@ -1352,6 +1352,12 @@ impl AppClient {
             )?;
         let tree_key = match inspection {
             RatchetTreeFetchInspection::Ready { tree_key, .. } => tree_key,
+            RatchetTreeFetchInspection::Rejected(ref err)
+                if super::sibling_recovery::is_retryable_sibling_recovery_engine_error(err) =>
+            {
+                self.device_group_work_changed = true;
+                return Ok(SiblingV4Disposition::Held);
+            }
             RatchetTreeFetchInspection::AlreadyProcessed { .. }
             | RatchetTreeFetchInspection::Rejected(_)
             | RatchetTreeFetchInspection::SiblingHeld { .. } => {
@@ -1683,6 +1689,13 @@ impl AppClient {
                         unverified_group_name: None,
                         unverified_group_description: None,
                     }),
+                    RatchetTreeFetchInspection::Rejected(ref err)
+                        if super::sibling_recovery::is_retryable_sibling_recovery_engine_error(
+                            err,
+                        ) =>
+                    {
+                        Ok(HeldPayloadInspection::DeferredSibling)
+                    }
                     _ => Ok(HeldPayloadInspection::DropHeld),
                 }
             }
@@ -1753,6 +1766,7 @@ impl AppClient {
             }
             HeldPayloadInspection::DeferredSibling | HeldPayloadInspection::DeferredReInit => {
                 defer_held_welcome(storage, row, now)?;
+                self.note_ratchet_tree_fetch_changed();
             }
             HeldPayloadInspection::RejectedExternal { err } => {
                 if matches!(err, EngineError::WelcomeNotAddressedToThisDevice) {

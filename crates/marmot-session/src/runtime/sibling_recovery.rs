@@ -51,6 +51,11 @@ pub enum SiblingRecoveryPublishOutcome {
     /// Commit was rolled back synchronously before any relay accepted it;
     /// caller should restore cooldown and avoid tracking a pending commit.
     RolledBackUnexposed { effects: Box<AccountDeviceEffects> },
+    /// `publish_session_effects` or post-publish status inspection returned an
+    /// error after the commit may have reached a relay; caller MUST preserve
+    /// cooldown, retain `commit_id`, and keep `delta_history_queued = false`
+    /// so post-confirm reconciliation resolves it cleanly.
+    UncertainPostPublish { commit_id: MessageId },
     /// Requester's probed state already matches this coordinator's settled tip;
     /// zero Commit and zero Welcome emitted.
     AlreadyConverged,
@@ -314,19 +319,37 @@ where
             }
         };
 
-        let published_effects = self.publish_session_effects(effects).await?;
-        if matches!(
-            self.sibling_recovery_commit_status(&commit_id)?,
-            SiblingRecoveryCommitStatus::RolledBackUnexposed
-        ) {
-            return Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed {
-                effects: Box::new(published_effects),
-            });
+        match self.publish_session_effects(effects).await {
+            Ok(published_effects) => match self.sibling_recovery_commit_status(&commit_id) {
+                Ok(SiblingRecoveryCommitStatus::RolledBackUnexposed) => {
+                    Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed {
+                        effects: Box::new(published_effects),
+                    })
+                }
+                Ok(_) => Ok(SiblingRecoveryPublishOutcome::Published {
+                    commit_id,
+                    effects: Box::new(published_effects),
+                }),
+                Err(_) => Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish { commit_id }),
+            },
+            Err(_) => {
+                // Once `publish_session_effects` has been entered, only treat
+                // the commit as unexposed when durable status proves zero
+                // relay exposure (`RolledBackUnexposed`). Any other outcome
+                // (including a status-read failure) preserves cooldown and
+                // commit tracking so post-confirm reconciliation resolves it.
+                if matches!(
+                    self.sibling_recovery_commit_status(&commit_id),
+                    Ok(SiblingRecoveryCommitStatus::RolledBackUnexposed)
+                ) {
+                    Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed {
+                        effects: Box::new(AccountDeviceEffects::default()),
+                    })
+                } else {
+                    Ok(SiblingRecoveryPublishOutcome::UncertainPostPublish { commit_id })
+                }
+            }
         }
-        Ok(SiblingRecoveryPublishOutcome::Published {
-            commit_id,
-            effects: Box::new(published_effects),
-        })
     }
 
     #[expect(
