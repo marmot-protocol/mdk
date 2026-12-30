@@ -306,6 +306,72 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_after_publication_reuses_only_unchanged_groups() {
+        use cgka_traits::app_components::GROUP_PROFILE_COMPONENT_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reconcile.sqlite");
+        let key = SqlCipherKey::raw([0x45; 32]);
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let foreign = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let mut creator = test_engine_with_storage(storage.clone());
+        let id = create_confirmed_group(&mut creator);
+        let mls_id = openmls::group::GroupId::from_slice(id.as_slice());
+        let ids = [
+            GROUP_PROFILE_COMPONENT_ID,
+            0xf333,
+            GROUP_PROFILE_COMPONENT_ID,
+        ];
+        let push = creator.group_push_v2_context(&id).unwrap();
+        let components = creator.app_components(&id, &ids).unwrap();
+        let admins = creator.admin_pubkeys(&id).unwrap();
+        drop(creator);
+        let reopen = || {
+            let mut engine = test_engine_with_storage(storage.clone());
+            engine.hydrate_stable_groups_from_storage().unwrap();
+            engine.ensure_hydrated_batch(std::slice::from_ref(&id))[0]
+                .as_ref()
+                .unwrap();
+            engine.app_owned_components(&id).unwrap();
+            engine.group_ciphersuite(&id).unwrap();
+            engine
+        };
+
+        let engine = reopen();
+        assert_eq!(engine.group_push_v2_context(&id).unwrap(), push);
+        assert_eq!(engine.app_components(&id, &ids).unwrap(), components);
+        assert_eq!(engine.admin_pubkeys(&id).unwrap(), admins);
+        assert!(!serves_cached(&engine, &id), "reconciliation reloaded MLS");
+        assert_eq!(engine.group_push_v2_context(&id).unwrap(), push);
+        assert!(serves_cached(&engine, &id));
+
+        // A write at the same epoch between cleanup and projection.
+        let engine = reopen();
+        assert_eq!(engine.group_push_v2_context(&id).unwrap(), push);
+        let mut group = MlsGroup::load(storage.mls_storage(), &mls_id)
+            .unwrap()
+            .unwrap();
+        let config = group.configuration().clone();
+        group
+            .set_configuration(storage.mls_storage(), &config)
+            .unwrap();
+        assert_eq!(engine.app_components(&id, &ids).unwrap(), components);
+        assert!(serves_cached(&engine, &id));
+
+        let before_push = reopen();
+        let before_admin = reopen();
+        assert_eq!(before_admin.group_push_v2_context(&id).unwrap(), push);
+        assert_eq!(before_admin.app_components(&id, &ids).unwrap(), components);
+        OpenMlsStorageProvider::delete_group_state(foreign.mls_storage(), &mls_id).unwrap();
+        assert!(
+            matches!(before_push.group_push_v2_context(&id), Err(EngineError::UnknownGroup(g)) if g == id)
+        );
+        assert!(
+            matches!(before_admin.admin_pubkeys(&id), Err(EngineError::UnknownGroup(g)) if g == id)
+        );
+    }
+
+    #[test]
     fn batch_hydration_serves_empty_components_once_and_observes_invalidation() {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let mut creator = test_engine_with_storage(storage.clone());

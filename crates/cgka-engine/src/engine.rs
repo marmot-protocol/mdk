@@ -247,6 +247,24 @@ type PendingValidationMarker = (GroupId, u64, Vec<u8>);
 const MAX_HYDRATED_READS: usize = 256;
 const MAX_HYDRATED_COMPONENT_BYTES: usize = 4096;
 
+// The live-group sweep follows publication of the whole account. Keep
+// its answers separate from the short-lived publication batch. Bound
+// every variable-length field and never retain the GroupContext here:
+// even a small one can contain image keys and private profile data.
+const MAX_RECONCILIATION_GROUPS: usize = 1024;
+const MAX_RECONCILIATION_LEAVES: usize = 8;
+const MAX_RECONCILIATION_ID_BYTES: usize = 64;
+
+// Cleanup takes push first, projection asks for components and then
+// consumes the entry with its admin read. Other orders stay on the
+// ordinary path, where consecutive reads share the loaded MLS group.
+struct HydratedReconciliation {
+    generation: u64,
+    push: Option<crate::GroupPushV2Context>,
+    components_pending: bool,
+    admins: Vec<[u8; 32]>,
+}
+
 struct HydratedRead {
     generation: u64,
     ciphersuite: Ciphersuite,
@@ -283,6 +301,7 @@ pub struct Engine<S: StorageProvider> {
     pub(crate) epoch_manager: crate::epoch_manager::EpochManager,
     pub(crate) mls_group_cache: crate::mls_group_cache::MlsGroupCache,
     hydrated_reads: Mutex<HashMap<GroupId, HydratedRead>>,
+    hydrated_reconciliation: Mutex<HashMap<GroupId, HydratedReconciliation>>,
 
     pub(crate) events_buf: VecDeque<GroupEvent>,
     pub(crate) authority_recovery_cursor: Option<MessageId>,
@@ -944,6 +963,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             epoch_manager,
             mls_group_cache: crate::mls_group_cache::MlsGroupCache::default(),
             hydrated_reads: Mutex::default(),
+            hydrated_reconciliation: Mutex::default(),
             events_buf: pending_application_events.into(),
             authority_recovery_cursor: None,
             authority_recovery_attempts: HashMap::new(),
@@ -1168,6 +1188,89 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
         Ok(keys.into_iter().collect())
+    }
+
+    fn discard_hydrated_reads(&mut self, group_id: &GroupId) {
+        self.hydrated_reconciliation
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(group_id);
+        self.hydrated_reads
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(group_id);
+    }
+
+    fn reconciliation_reads(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<GroupId, HydratedReconciliation>> {
+        self.hydrated_reconciliation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    // Projection needs protocol components, unlike publication's app-owned
+    // entries. Read just the context row of the already validated group.
+    // Recheck after the read in case another connection replaced or deleted
+    // the group. Never hold the map lock while accessing storage.
+    fn reconciliation_components(
+        &self,
+        group_id: &GroupId,
+        component_ids: &[AppComponentId],
+    ) -> Option<Vec<Option<Vec<u8>>>> {
+        use openmls_traits::storage::StorageProvider as _;
+        let generation = {
+            let mut pending = self.reconciliation_reads();
+            let entry = pending.get_mut(group_id)?;
+            if entry.push.is_some() || !std::mem::take(&mut entry.components_pending) {
+                return None;
+            }
+            entry.generation
+        };
+        if self.storage.mls_group_write_generation(group_id)? != generation {
+            return None;
+        }
+        let id = openmls::group::GroupId::from_slice(group_id.as_slice());
+        let context: openmls::group::GroupContext =
+            self.storage.mls_storage().group_context(&id).ok()??;
+        if self.storage.mls_group_write_generation(group_id)? != generation {
+            return None;
+        }
+        Some(
+            component_ids
+                .iter()
+                .map(|id| {
+                    crate::app_components::app_component_bytes_of_extensions(
+                        context.extensions(),
+                        *id,
+                    )
+                    .map(ToOwned::to_owned)
+                })
+                .collect(),
+        )
+    }
+
+    /// Read `is_pq_ciphersuite`, canonical ratchet-tree leaves, `0x8011`
+    /// requirement, and convergence rollback horizon for `group_id`.
+    pub fn group_push_v2_context(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<crate::GroupPushV2Context, EngineError> {
+        self.ensure_group_live(group_id)?;
+        let max_rewind_commits = self.convergence_policy.convergence.max_rewind_commits;
+        let hydrated = self
+            .reconciliation_reads()
+            .get_mut(group_id)
+            .and_then(|entry| Some((entry.generation, entry.push.take()?)));
+        if let Some((generation, mut ctx)) = hydrated
+            && self.storage.mls_group_write_generation(group_id) == Some(generation)
+        {
+            ctx.max_rewind_commits = max_rewind_commits;
+            return Ok(ctx);
+        }
+        self.with_mls_group(group_id, |mls_group| {
+            crate::push_v2::group_push_v2_context_from_mls_group(mls_group, max_rewind_commits)
+        })
     }
 
     /// Live MLS ciphersuite for `group_id`.
@@ -3471,10 +3574,7 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         markers: Option<&mut Vec<PendingValidationMarker>>,
     ) -> Result<EpochId, GroupHydrationQuarantineReason> {
-        self.hydrated_reads
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(group_id);
+        self.discard_hydrated_reads(group_id);
         // Hydration and repair replace the live OpenMLS projection. Any
         // exporter-bearing candidate contexts from the prior projection are
         // stale even when the durable fingerprint later compares equal.
@@ -4127,6 +4227,43 @@ impl<S: StorageProvider> Engine<S> {
             self.schedule_pending_convergence_group(group_id);
         }
         self.unfinished_staging_cleanups.clear(group_id);
+
+        // Keep only public leaf metadata, stamped before the load. A
+        // missing own leaf or invalid credential must still be reported
+        // by the ordinary push read, never treated as an empty roster.
+        let pending = self
+            .hydrated_reconciliation
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(generation) = generation
+            && !group.removed
+            && !group.is_terminal()
+            && pending.len() < MAX_RECONCILIATION_GROUPS
+            && group_id.as_slice().len() <= MAX_RECONCILIATION_ID_BYTES
+            && crate::app_components::group_tree_leaves(&mls_group)
+                .nth(MAX_RECONCILIATION_LEAVES)
+                .is_none()
+            && let Ok(ctx) = crate::push_v2::group_push_v2_context_from_mls_group(
+                &mls_group,
+                self.convergence_policy.convergence.max_rewind_commits,
+            )
+            && ctx
+                .leaves
+                .iter()
+                .all(|l| l.member.as_slice().len() <= MAX_RECONCILIATION_ID_BYTES)
+            && let Ok(admins) = crate::app_components::admins_of_group(&mls_group)
+            && admins.capacity() <= MAX_RECONCILIATION_LEAVES
+        {
+            pending.insert(
+                group_id.clone(),
+                HydratedReconciliation {
+                    generation,
+                    push: Some(ctx),
+                    components_pending: true,
+                    admins,
+                },
+            );
+        }
 
         // Only successful batch hydration has a pre-load generation. Keep
         // just the answer for the next publication, never the MLS secrets.
@@ -5347,10 +5484,7 @@ impl<S: StorageProvider> Engine<S> {
     /// without altering epoch metadata, quarantine flags, or queued events.
     pub(crate) fn clear_group_runtime_shadow_state(&mut self, group_id: &GroupId) {
         self.mls_group_cache.forget_group(group_id);
-        self.hydrated_reads
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(group_id);
+        self.discard_hydrated_reads(group_id);
         self.transport_group_id_index
             .retain(|_, mapped_group| mapped_group != group_id);
         self.route_backfill_pending.remove(group_id);
@@ -5960,9 +6094,16 @@ impl<S: StorageProvider> Engine<S> {
     /// Return the current Marmot admin policy keys mirrored from signed MLS
     /// group state.
     pub fn admin_pubkeys(&self, group_id: &GroupId) -> Result<Vec<[u8; 32]>, EngineError> {
-        let mut admins = self.with_live_mls_group(group_id, |mls_group| {
-            crate::app_components::admins_of_group(mls_group)
-        })?;
+        self.ensure_group_live(group_id)?;
+        let hydrated = self.reconciliation_reads().remove(group_id);
+        let mut admins = if let Some(entry) = hydrated
+            && !entry.components_pending
+            && self.storage.mls_group_write_generation(group_id) == Some(entry.generation)
+        {
+            entry.admins
+        } else {
+            self.with_mls_group(group_id, crate::app_components::admins_of_group)?
+        };
         admins.sort();
         admins.dedup();
         Ok(admins)
@@ -6335,7 +6476,11 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
         group_id: &GroupId,
         component_ids: &[AppComponentId],
     ) -> Result<Vec<Option<Vec<u8>>>, EngineError> {
-        self.with_live_mls_group(group_id, |mls_group| {
+        self.ensure_group_live(group_id)?;
+        if let Some(components) = self.reconciliation_components(group_id, component_ids) {
+            return Ok(components);
+        }
+        self.with_mls_group(group_id, |mls_group| {
             Ok(component_ids
                 .iter()
                 .map(|component_id| {

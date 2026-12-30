@@ -349,19 +349,6 @@ impl<S: StorageProvider> Engine<S> {
             Ok(saw_leaf)
         })
     }
-
-    /// Read `is_pq_ciphersuite`, canonical ratchet-tree leaves, `0x8011`
-    /// requirement, and convergence rollback horizon for `group_id`.
-    pub fn group_push_v2_context(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<GroupPushV2Context, EngineError> {
-        self.ensure_group_live(group_id)?;
-        let max_rewind_commits = self.convergence_policy.convergence.max_rewind_commits;
-        self.with_mls_group(group_id, |mls_group| {
-            group_push_v2_context_from_mls_group(mls_group, max_rewind_commits)
-        })
-    }
 }
 
 pub(crate) fn group_push_v2_context_from_mls_group(
