@@ -46,9 +46,10 @@ use marmot_forensics::{
 };
 use marmot_session::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES,
-    SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
-    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
-    SiblingRecoveryProbeResponse, SiblingRecoveryPublishOutcome, SiblingRecoveryWelcome,
+    SiblingRecoveryCommitStatus, SiblingRecoveryGrant, SiblingRecoveryIneligibleReason,
+    SiblingRecoveryJoinOutcome, SiblingRecoveryMessage, SiblingRecoveryProbe,
+    SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeResponse, SiblingRecoveryPublishOutcome,
+    SiblingRecoveryWelcome,
 };
 use rand::RngCore as _;
 use rand::rngs::OsRng;
@@ -246,7 +247,7 @@ fn episode_to_public_status(record: &SiblingRecoveryEpisodeRecord) -> SiblingCha
     }
 }
 
-fn expected_grant_from_episode(
+pub(super) fn expected_grant_from_episode(
     group_id: &GroupId,
     episode: &SiblingRecoveryEpisodeRecord,
 ) -> Option<ExpectedSiblingRecoveryGrant> {
@@ -263,6 +264,34 @@ fn expected_grant_from_episode(
         corroborated_by_other_account: episode.grant_corroborated,
         allow_auto_install: episode.grant_allow_auto_install,
     })
+}
+
+/// Whether an error from `join_sibling_recovery_welcome` is transient and
+/// should preserve the stashed/held Welcome for retry until the grant expires.
+pub(super) fn is_retryable_sibling_recovery_join_error(
+    error: &marmot_session::AccountError,
+) -> bool {
+    matches!(
+        error,
+        marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+            EngineError::GroupRecoveryUnsettled { .. }
+                | EngineError::InvalidTransition(_)
+                | EngineError::Storage(_)
+        ))
+    )
+}
+
+fn is_permanent_unrecoverable_probe_ineligibility(error: &AppError) -> bool {
+    matches!(
+        error.as_engine_error(),
+        Some(
+            EngineError::GroupRecoverySourceMismatch { .. }
+                | EngineError::NotAMember { .. }
+                | EngineError::UnknownGroup(_)
+                | EngineError::InvalidTransition(_)
+                | EngineError::UnsupportedCiphersuite { .. }
+        )
+    )
 }
 
 fn hex_ids_to_fixed_32(messages: &[SiblingRecoveryOwnMessage]) -> Vec<[u8; 32]> {
@@ -438,6 +467,7 @@ impl AppClient {
                 grant_delivery_unverified: false,
                 grant_sent: false,
                 grant_payload_json: None,
+                pending_offer_welcome_id_hex: None,
                 candidates_json: EpisodeSettleState::default().encode()?,
                 seen_already_converged: false,
                 seen_requires_admin: false,
@@ -509,6 +539,7 @@ impl AppClient {
             grant_delivery_unverified: false,
             grant_sent: false,
             grant_payload_json: None,
+            pending_offer_welcome_id_hex: None,
             candidates_json: EpisodeSettleState::default().encode()?,
             seen_already_converged: false,
             seen_requires_admin: false,
@@ -1013,6 +1044,136 @@ impl AppClient {
         Ok(())
     }
 
+    /// Reconcile any `Granted` or `AwaitingConfirmation` sibling-recovery
+    /// episode whose `RecoveryWelcome` was already durably installed by MLS
+    /// (for example after a crash between MLS install and app settlement, or
+    /// when automatic rejoin installed a stored sibling-recovery offer).
+    /// Idempotently marks confirmed-missing fork-local own messages and settles
+    /// the episode to `Healed`.
+    pub(crate) fn reconcile_installed_sibling_recovery_episodes(&mut self) -> Result<(), AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let now = self.wall_now_seconds();
+        let mut any_reconciled = false;
+        for mut episode in storage.list_sibling_recovery_episodes()? {
+            if !matches!(
+                episode.phase,
+                SiblingRecoveryEpisodePhase::Granted
+                    | SiblingRecoveryEpisodePhase::AwaitingConfirmation
+            ) {
+                continue;
+            }
+            let Ok(group_bytes) = hex::decode(&episode.group_id_hex) else {
+                continue;
+            };
+            let group_id = GroupId::new(group_bytes);
+            if !self
+                .runtime
+                .ensure_group_hydrated(&group_id)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if !self
+                .runtime
+                .sibling_recovery_request_installed(&group_id, &episode.request_id)?
+            {
+                continue;
+            }
+            if self.has_post_probe_own_messages(&group_id, &episode)? {
+                episode.grant_delivery_unverified = true;
+            }
+            let marked = self.mark_confirmed_missing_fork_own_messages(&group_id, &episode)?;
+            self.history_recovery.clear_recovered_group(&group_id);
+            episode.phase = SiblingRecoveryEpisodePhase::Healed;
+            episode.pending_offer_welcome_id_hex = None;
+            episode.updated_at = now;
+            storage.put_sibling_recovery_episode(&episode)?;
+            for stashed in storage.list_stashed_sibling_recovery_welcomes()? {
+                if stashed.group_id_hex == episode.group_id_hex
+                    && stashed.request_id == episode.request_id
+                {
+                    let _ =
+                        storage.delete_stashed_sibling_recovery_welcome(&stashed.message_id_hex);
+                }
+            }
+            self.mark_recovery_status_changed(&group_id);
+            self.record_sibling_recovery_audit(
+                &group_id,
+                SiblingRecoveryRole::Requester,
+                SiblingRecoveryStage::WelcomeInstalled,
+                Some(map_trigger_to_audit(episode.trigger_kind)),
+                Some(episode.request_id),
+                Some(episode.grant_corroborated),
+                Some(episode.grant_allow_auto_install),
+                Some(marked),
+                None,
+            );
+            any_reconciled = true;
+        }
+        if any_reconciled {
+            self.sync_sibling_recovery_nip59_deferrals()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the requester authored any new own message in `group_id` after
+    /// the probe snapshot was captured (or crossed the 64-message truncation
+    /// boundary since the probe).
+    fn has_post_probe_own_messages(
+        &self,
+        group_id: &GroupId,
+        episode: &SiblingRecoveryEpisodeRecord,
+    ) -> Result<bool, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let self_pubkey_hex = hex::encode(self.runtime.self_id().as_slice());
+        let (current_own, current_truncated) = storage
+            .recent_own_sent_messages_for_sibling_recovery(
+                &group_id_hex,
+                &self_pubkey_hex,
+                MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES,
+            )?;
+        if current_truncated && !episode.recent_own_truncated {
+            return Ok(true);
+        }
+        let probed_own: Vec<SiblingRecoveryOwnMessage> =
+            serde_json::from_str(&episode.recent_own_messages_json).unwrap_or_default();
+        let probed_ids: HashSet<&str> = probed_own
+            .iter()
+            .map(|msg| msg.message_id_hex.as_str())
+            .collect();
+        Ok(current_own
+            .iter()
+            .any(|msg| !probed_ids.contains(msg.message_id_hex.as_str())))
+    }
+
+    /// Re-check local own messages immediately before joining a
+    /// `RecoveryWelcome` (both inline and after an off-worker Blossom fetch).
+    /// Any own message sent after the probe lacks coordinator evidence: force
+    /// explicit confirmation (`allow_auto_install = false`) and mark
+    /// `delivery_unverified = true` without falsely marking the unchecked
+    /// message undelivered.
+    pub(super) fn recheck_post_probe_own_messages(
+        &self,
+        group_id: &GroupId,
+        episode: &mut SiblingRecoveryEpisodeRecord,
+        expected_grant: &mut ExpectedSiblingRecoveryGrant,
+    ) -> Result<bool, AppError> {
+        if !self.has_post_probe_own_messages(group_id, episode)? {
+            return Ok(false);
+        }
+        let changed = episode.grant_allow_auto_install
+            || !episode.grant_delivery_unverified
+            || expected_grant.allow_auto_install;
+        episode.grant_allow_auto_install = false;
+        episode.grant_delivery_unverified = true;
+        expected_grant.allow_auto_install = false;
+        if changed {
+            episode.updated_at = self.wall_now_seconds();
+        }
+        Ok(changed)
+    }
+
     /// Retire any stored `AwaitingConfirmation` sibling-recovery rejoin offers
     /// whose grant deadline has expired (called both at startup/rehydration and
     /// on every maintenance pass so downtime expiry never wedges a group).
@@ -1039,6 +1200,7 @@ impl AppClient {
                 } else {
                     SiblingRecoveryEpisodePhase::Failed
                 };
+                episode.pending_offer_welcome_id_hex = None;
                 episode.updated_at = now;
                 storage.put_sibling_recovery_episode(&episode)?;
                 self.record_sibling_recovery_audit(
@@ -1092,13 +1254,22 @@ impl AppClient {
             }
             let group_id_hex = hex::encode(group_id.as_slice());
             match storage.sibling_recovery_episode(&group_id_hex)? {
-                // Fast-path not yet started for this Unrecoverable copy: defer
-                // `#2672` so maintenance launches `kind 479` first.
+                // Fast-path not yet started for this Unrecoverable copy (or a
+                // prior episode already healed and the group became
+                // Unrecoverable again): defer `#2672` only when this group is
+                // actually probe-eligible so an unprobeable chat never wedges
+                // `#2672`.
                 None => {
-                    deferred.insert(group_id);
+                    if self.runtime.is_sibling_recovery_probe_eligible(&group_id) {
+                        deferred.insert(group_id);
+                    }
                 }
-                Some(ep) if !ep.unrecoverable => {
-                    deferred.insert(group_id);
+                Some(ep)
+                    if !ep.unrecoverable || ep.phase == SiblingRecoveryEpisodePhase::Healed =>
+                {
+                    if self.runtime.is_sibling_recovery_probe_eligible(&group_id) {
+                        deferred.insert(group_id);
+                    }
                 }
                 Some(ep)
                     if matches!(
@@ -1129,6 +1300,14 @@ impl AppClient {
     /// Maintenance pass driving all requester-side and coordinator-side
     /// `kind 479` sibling recovery work.
     pub(crate) async fn drive_sibling_recovery(&mut self, held: &[GroupId]) {
+        if let Err(error) = self.reconcile_installed_sibling_recovery_episodes() {
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "reconcile_installed_sibling_recovery_episodes",
+                error_kind = error.privacy_safe_kind(),
+                "failed reconciling installed sibling recovery episodes"
+            );
+        }
         if let Err(error) = self.retire_expired_sibling_recovery_offers() {
             tracing::warn!(
                 target: TRACE_TARGET,
@@ -1297,18 +1476,77 @@ impl AppClient {
             let should_start = match storage.sibling_recovery_episode(&group_id_hex)? {
                 None => true,
                 // If an earlier manual episode ran before the group became
-                // Unrecoverable, give the Unrecoverable fast-path its attempt.
-                Some(ep) => !ep.unrecoverable,
+                // Unrecoverable, or a previously healed chat later became
+                // Unrecoverable again, give the fast-path a fresh attempt.
+                Some(ep) => !ep.unrecoverable || ep.phase == SiblingRecoveryEpisodePhase::Healed,
             };
             if should_start {
-                let _ = self
+                match self
                     .start_sibling_recovery_episode(
                         &group_id,
                         SiblingRecoveryTriggerKind::Unrecoverable,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) if is_permanent_unrecoverable_probe_ineligibility(&error) => {
+                        let now = self.wall_now_seconds();
+                        let prev_attempts = storage
+                            .sibling_recovery_episode(&group_id_hex)?
+                            .map_or(0, |ep| ep.attempts_used);
+                        let local_epoch = self
+                            .runtime
+                            .group_record(&group_id)
+                            .map_or(0, |group| group.epoch.0);
+                        let mut request_id = [0u8; 32];
+                        OsRng.fill_bytes(&mut request_id);
+                        let fallback = SiblingRecoveryEpisodeRecord {
+                            group_id_hex: group_id_hex.clone(),
+                            request_id,
+                            trigger_kind: SiblingRecoveryTriggerKind::Unrecoverable,
+                            phase: SiblingRecoveryEpisodePhase::FallbackNip59,
+                            started_at: now,
+                            expires_at: now,
+                            settle_deadline_ms: None,
+                            local_epoch,
+                            local_state_token: [0u8; 32],
+                            recent_own_messages_json: "[]".into(),
+                            recent_own_truncated: false,
+                            unrecoverable: true,
+                            attempts_used: prev_attempts.saturating_add(1),
+                            grant_coordinator_slot: None,
+                            grant_kp_ref: None,
+                            grant_expires_at: None,
+                            grant_corroborated: false,
+                            grant_allow_auto_install: false,
+                            grant_confirmed_missing_json: "[]".into(),
+                            grant_delivery_unverified: false,
+                            grant_sent: false,
+                            grant_payload_json: None,
+                            pending_offer_welcome_id_hex: None,
+                            candidates_json: EpisodeSettleState::default().encode()?,
+                            seen_already_converged: false,
+                            seen_requires_admin: false,
+                            updated_at: now,
+                        };
+                        storage.put_sibling_recovery_episode(&fallback)?;
+                        self.mark_recovery_status_changed(&group_id);
+                    }
+                    Err(error) => {
+                        // Isolate per-chat probe errors so one unsettled or
+                        // unprobeable chat never blocks recovery for other
+                        // `Unrecoverable` chats.
+                        tracing::warn!(
+                            target: TRACE_TARGET,
+                            method = "drive_unrecoverable_sibling_recovery_fast_path",
+                            error_kind = error.privacy_safe_kind(),
+                            "skipped unrecoverable chat during sibling recovery fast-path"
+                        );
+                    }
+                }
             }
         }
+        self.sync_sibling_recovery_nip59_deferrals()?;
         Ok(())
     }
 
@@ -1364,8 +1602,11 @@ impl AppClient {
                         winner.local_history_floor_timestamp,
                         &winner.missing_own_message_ids_hex,
                     );
-                    let allow_auto_install =
-                        winner.corroborated_by_other_account && classification.clean_fork;
+                    let post_probe_own = self.has_post_probe_own_messages(&group_id, &episode)?;
+                    let allow_auto_install = winner.corroborated_by_other_account
+                        && classification.clean_fork
+                        && !post_probe_own;
+                    let delivery_unverified = classification.delivery_unverified || post_probe_own;
                     let confirmed_missing_json =
                         serde_json::to_string(&classification.confirmed_missing_ids_hex)
                             .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
@@ -1450,7 +1691,7 @@ impl AppClient {
                     episode.grant_corroborated = winner.corroborated_by_other_account;
                     episode.grant_allow_auto_install = allow_auto_install;
                     episode.grant_confirmed_missing_json = confirmed_missing_json;
-                    episode.grant_delivery_unverified = classification.delivery_unverified;
+                    episode.grant_delivery_unverified = delivery_unverified;
                     episode.grant_sent = false;
                     episode.grant_payload_json = Some(grant_json.clone());
                     episode.updated_at = now;
@@ -1464,7 +1705,7 @@ impl AppClient {
                         Some(map_trigger_to_audit(episode.trigger_kind)),
                         Some(episode.request_id),
                         Some(winner.corroborated_by_other_account),
-                        Some(classification.clean_fork),
+                        Some(allow_auto_install),
                         Some(classification.confirmed_missing_ids_hex.len() as u64),
                         None,
                     );
@@ -1475,7 +1716,7 @@ impl AppClient {
                         Some(map_trigger_to_audit(episode.trigger_kind)),
                         Some(episode.request_id),
                         Some(winner.corroborated_by_other_account),
-                        Some(classification.clean_fork),
+                        Some(allow_auto_install),
                         Some(classification.confirmed_missing_ids_hex.len() as u64),
                         None,
                     );
@@ -1693,7 +1934,7 @@ impl AppClient {
                 storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
                 continue;
             };
-            let Some(expected_grant) = expected_grant_from_episode(&group_id, &episode) else {
+            let Some(mut expected_grant) = expected_grant_from_episode(&group_id, &episode) else {
                 storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
                 continue;
             };
@@ -1727,6 +1968,10 @@ impl AppClient {
                 continue;
             }
 
+            if self.recheck_post_probe_own_messages(&group_id, &mut episode, &mut expected_grant)? {
+                storage.put_sibling_recovery_episode(&episode)?;
+            }
+
             let offers_before = self.rejoin_offer_snapshot()?;
             let join_result = self
                 .runtime
@@ -1738,7 +1983,6 @@ impl AppClient {
                     Some(Timestamp(row.created_at)),
                 )
                 .await;
-            storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
             match join_result {
                 Ok(outcome) => {
                     self.settle_sibling_recovery_join_outcome(
@@ -1748,16 +1992,29 @@ impl AppClient {
                         offers_before,
                     )
                     .await?;
+                    storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
                 }
                 Err(error) => {
                     self.reconcile_rejoin_offer_changes(offers_before)?;
-                    let app_err = AppError::from(error);
-                    tracing::warn!(
-                        target: TRACE_TARGET,
-                        method = "join_stashed_sibling_recovery_welcomes",
-                        error_kind = app_err.privacy_safe_kind(),
-                        "rejected sibling recovery welcome during join"
-                    );
+                    if is_retryable_sibling_recovery_join_error(&error) {
+                        self.device_group_work_changed = true;
+                        let app_err = AppError::from(error);
+                        tracing::debug!(
+                            target: TRACE_TARGET,
+                            method = "join_stashed_sibling_recovery_welcomes",
+                            error_kind = app_err.privacy_safe_kind(),
+                            "retained stashed sibling recovery welcome for retry while group is unsettled"
+                        );
+                    } else {
+                        storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
+                        let app_err = AppError::from(error);
+                        tracing::warn!(
+                            target: TRACE_TARGET,
+                            method = "join_stashed_sibling_recovery_welcomes",
+                            error_kind = app_err.privacy_safe_kind(),
+                            "rejected sibling recovery welcome during join"
+                        );
+                    }
                 }
             }
         }
@@ -1785,6 +2042,7 @@ impl AppClient {
                 let marked = self.mark_confirmed_missing_fork_own_messages(group_id, episode)?;
                 self.history_recovery.clear_recovered_group(group_id);
                 episode.phase = SiblingRecoveryEpisodePhase::Healed;
+                episode.pending_offer_welcome_id_hex = None;
                 episode.updated_at = now;
                 storage.put_sibling_recovery_episode(episode)?;
                 self.reconcile_rejoin_offer_changes(offers_before)?;
@@ -1803,8 +2061,9 @@ impl AppClient {
                 );
                 Ok(true)
             }
-            SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. } => {
+            SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id, .. } => {
                 episode.phase = SiblingRecoveryEpisodePhase::AwaitingConfirmation;
+                episode.pending_offer_welcome_id_hex = Some(hex::encode(welcome_id.as_slice()));
                 episode.updated_at = now;
                 storage.put_sibling_recovery_episode(episode)?;
                 self.reconcile_rejoin_offer_changes(offers_before)?;
@@ -1837,10 +2096,11 @@ impl AppClient {
     }
 
     /// Complete a sibling-recovery episode after the user explicitly confirmed
-    /// its stored rejoin offer via `confirm_group_rejoin`.
+    /// its exact stored rejoin offer via `confirm_group_rejoin`.
     pub(crate) fn finish_confirmed_sibling_recovery_episode(
         &mut self,
         group_id: &GroupId,
+        welcome_id: &MessageId,
     ) -> Result<(), AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -1850,8 +2110,16 @@ impl AppClient {
         if episode.phase != SiblingRecoveryEpisodePhase::AwaitingConfirmation {
             return Ok(());
         }
+        let welcome_id_hex = hex::encode(welcome_id.as_slice());
+        if episode.pending_offer_welcome_id_hex.as_deref() != Some(welcome_id_hex.as_str()) {
+            return Ok(());
+        }
+        if self.has_post_probe_own_messages(group_id, &episode)? {
+            episode.grant_delivery_unverified = true;
+        }
         let marked = self.mark_confirmed_missing_fork_own_messages(group_id, &episode)?;
         episode.phase = SiblingRecoveryEpisodePhase::Healed;
+        episode.pending_offer_welcome_id_hex = None;
         episode.updated_at = self.wall_now_seconds();
         storage.put_sibling_recovery_episode(&episode)?;
         self.sync_sibling_recovery_nip59_deferrals()?;
@@ -1871,10 +2139,12 @@ impl AppClient {
     }
 
     /// Update any `AwaitingConfirmation` sibling-recovery episode when the user
-    /// declines its rejoin invitation.
+    /// declines its exact rejoin invitation (leaving the episode untouched when
+    /// an unrelated ordinary invitation for the same group is declined).
     pub(crate) fn decline_sibling_recovery_episode(
         &mut self,
         group_id: &GroupId,
+        welcome_id: &MessageId,
     ) -> Result<(), AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -1882,6 +2152,10 @@ impl AppClient {
             return Ok(());
         };
         if episode.phase != SiblingRecoveryEpisodePhase::AwaitingConfirmation {
+            return Ok(());
+        }
+        let welcome_id_hex = hex::encode(welcome_id.as_slice());
+        if episode.pending_offer_welcome_id_hex.as_deref() != Some(welcome_id_hex.as_str()) {
             return Ok(());
         }
         if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
@@ -1894,6 +2168,7 @@ impl AppClient {
         } else {
             SiblingRecoveryEpisodePhase::Failed
         };
+        episode.pending_offer_welcome_id_hex = None;
         episode.updated_at = self.wall_now_seconds();
         storage.put_sibling_recovery_episode(&episode)?;
         self.sync_sibling_recovery_nip59_deferrals()?;
@@ -2012,9 +2287,14 @@ impl AppClient {
                         SiblingRecoveryMessage::decode(&grant_json),
                     ) {
                         // Record cooldown intent BEFORE publishing so a crash
-                        // during publish cannot bypass the 600 s cooldown.
+                        // during publish cannot bypass the 600 s cooldown, and
+                        // clear any previous commit id so a failed second grant
+                        // cannot re-queue delta history for an earlier commit.
                         let prev_commit_started_at = coord.commit_started_at;
+                        let prev_commit_id = coord.commit_id.clone();
+                        let prev_delta_queued = coord.delta_history_queued;
                         coord.commit_started_at = Some(now);
+                        coord.commit_id = None;
                         coord.delta_history_queued = false;
                         coord.updated_at = now;
                         storage.put_sibling_recovery_coordinator_state(&coord)?;
@@ -2052,8 +2332,31 @@ impl AppClient {
                                 self.observe_drained_session_events(&effects).await?;
                                 self.device_group_work_changed = true;
                             }
+                            Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed { effects }) => {
+                                coord.commit_started_at = prev_commit_started_at;
+                                coord.commit_id = prev_commit_id;
+                                coord.delta_history_queued = prev_delta_queued;
+                                coord.pending_grant_json = None;
+                                coord.pending_grant_expires_at = None;
+                                coord.updated_at = self.wall_now_seconds();
+                                storage.put_sibling_recovery_coordinator_state(&coord)?;
+                                self.record_sibling_recovery_audit(
+                                    &group_id,
+                                    SiblingRecoveryRole::Coordinator,
+                                    SiblingRecoveryStage::Failed,
+                                    None,
+                                    Some(grant.request_id),
+                                    None,
+                                    None,
+                                    None,
+                                    Some(SiblingRecoveryReason::PublishFailed),
+                                );
+                                self.observe_drained_session_events(&effects).await?;
+                            }
                             Ok(SiblingRecoveryPublishOutcome::AlreadyConverged) => {
                                 coord.commit_started_at = prev_commit_started_at;
+                                coord.commit_id = prev_commit_id;
+                                coord.delta_history_queued = prev_delta_queued;
                                 coord.pending_grant_json = None;
                                 coord.pending_grant_expires_at = None;
                                 coord.updated_at = self.wall_now_seconds();
@@ -2072,6 +2375,8 @@ impl AppClient {
                             }
                             Ok(SiblingRecoveryPublishOutcome::Ineligible(reason)) => {
                                 coord.commit_started_at = prev_commit_started_at;
+                                coord.commit_id = prev_commit_id;
+                                coord.delta_history_queued = prev_delta_queued;
                                 coord.pending_grant_json = None;
                                 coord.pending_grant_expires_at = None;
                                 coord.updated_at = self.wall_now_seconds();
@@ -2094,6 +2399,8 @@ impl AppClient {
                                     marmot_session::AccountError::RatchetTreeBlobUploadFailed
                                 );
                                 coord.commit_started_at = prev_commit_started_at;
+                                coord.commit_id = prev_commit_id;
+                                coord.delta_history_queued = prev_delta_queued;
                                 if !retryable {
                                     coord.pending_grant_json = None;
                                     coord.pending_grant_expires_at = None;
@@ -2127,52 +2434,66 @@ impl AppClient {
                 }
             }
 
-            // 2. Once the `RecoverMembers` Commit confirms, queue a scoped delta
-            //    `KIND_HISTORY_DELIVERY` starting just before the stuck device's
-            //    probed epoch (if not already queued by `owe_added_siblings_history`).
+            // 2. Authoritative post-confirm scoped delta `KIND_HISTORY_DELIVERY`
+            //    handoff keyed by exact `commit_id`, plus cleanup of rolled-back,
+            //    failed, withdrawn, or missing commits so maintenance never spins.
             if let Some(commit_bytes) = coord.commit_id.clone()
                 && !coord.delta_history_queued
             {
                 let commit_id = MessageId::new(commit_bytes);
-                if let Ok(record) = cgka_traits::MessageStorage::get_message(&account, &commit_id)
-                    && record.state == MessageState::Processed
-                {
-                    let from_epoch = coord.last_probe_epoch.saturating_sub(1);
-                    let from_timestamp = 0;
-                    storage.owe_delta_history_delivery(
-                        &coord.group_id_hex,
-                        &coord.requester_slot_hex,
-                        self.wall_now_seconds(),
-                        from_epoch,
-                        from_timestamp,
-                    )?;
-                    coord.delta_history_queued = true;
-                    coord.updated_at = self.wall_now_seconds();
-                    storage.put_sibling_recovery_coordinator_state(&coord)?;
-                    self.note_history_dispatch_changed();
-                    self.device_group_work_changed = true;
-                    self.record_sibling_recovery_audit(
-                        &group_id,
-                        SiblingRecoveryRole::Coordinator,
-                        SiblingRecoveryStage::CommitConfirmed,
-                        None,
-                        coord.last_request_id,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                    self.record_sibling_recovery_audit(
-                        &group_id,
-                        SiblingRecoveryRole::Coordinator,
-                        SiblingRecoveryStage::DeltaHistoryQueued,
-                        None,
-                        coord.last_request_id,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+                match self.runtime.sibling_recovery_commit_status(&commit_id)? {
+                    SiblingRecoveryCommitStatus::Confirmed => {
+                        let from_epoch = coord.last_probe_epoch.saturating_sub(1);
+                        let from_timestamp = 0;
+                        storage.owe_delta_history_delivery(
+                            &coord.group_id_hex,
+                            &coord.requester_slot_hex,
+                            self.wall_now_seconds(),
+                            from_epoch,
+                            from_timestamp,
+                        )?;
+                        coord.delta_history_queued = true;
+                        coord.updated_at = self.wall_now_seconds();
+                        storage.put_sibling_recovery_coordinator_state(&coord)?;
+                        self.note_history_dispatch_changed();
+                        self.device_group_work_changed = true;
+                        self.record_sibling_recovery_audit(
+                            &group_id,
+                            SiblingRecoveryRole::Coordinator,
+                            SiblingRecoveryStage::CommitConfirmed,
+                            None,
+                            coord.last_request_id,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        self.record_sibling_recovery_audit(
+                            &group_id,
+                            SiblingRecoveryRole::Coordinator,
+                            SiblingRecoveryStage::DeltaHistoryQueued,
+                            None,
+                            coord.last_request_id,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    SiblingRecoveryCommitStatus::Pending => {}
+                    SiblingRecoveryCommitStatus::RolledBackUnexposed => {
+                        coord.commit_id = None;
+                        coord.commit_started_at = None;
+                        coord.delta_history_queued = false;
+                        coord.updated_at = self.wall_now_seconds();
+                        storage.put_sibling_recovery_coordinator_state(&coord)?;
+                    }
+                    SiblingRecoveryCommitStatus::FailedOrWithdrawn => {
+                        coord.commit_id = None;
+                        coord.delta_history_queued = false;
+                        coord.updated_at = self.wall_now_seconds();
+                        storage.put_sibling_recovery_coordinator_state(&coord)?;
+                    }
                 }
             }
         }
@@ -2210,6 +2531,33 @@ impl AppClient {
                 || !exchange.link_made(&rw.to)
             {
                 continue;
+            }
+
+            // Crash-recovery safeguard: if a `RecoverMembers` commit confirmed
+            // before `coord.commit_id` could be written to SQLite, this owed
+            // `RecoveryWelcome` proves confirmation for `rw.request_id` — queue
+            // the scoped delta history once now.
+            let storage = self.app.account_storage(&self.state.label)?.app_storage();
+            let group_id_hex = hex::encode(rw.group_id.as_slice());
+            let to_slot_hex = hex::encode(rw.to);
+            if let Some(mut coord) =
+                storage.sibling_recovery_coordinator_state(&group_id_hex, &to_slot_hex)?
+                && coord.last_request_id == Some(rw.request_id)
+                && !coord.delta_history_queued
+            {
+                let from_epoch = coord.last_probe_epoch.saturating_sub(1);
+                storage.owe_delta_history_delivery(
+                    &group_id_hex,
+                    &to_slot_hex,
+                    self.wall_now_seconds(),
+                    from_epoch,
+                    0,
+                )?;
+                coord.delta_history_queued = true;
+                coord.updated_at = self.wall_now_seconds();
+                storage.put_sibling_recovery_coordinator_state(&coord)?;
+                self.note_history_dispatch_changed();
+                self.device_group_work_changed = true;
             }
 
             let event = self.device_group_event(KIND_SIBLING_RECOVERY, content_str)?;

@@ -1886,6 +1886,106 @@ impl<S: StorageProvider> Engine<S> {
         Ok(retired_groups)
     }
 
+    /// Estimate the raw byte size of an inline `SiblingWelcome` for a
+    /// `RecoverMembers` commit on `group_id` before staging it, so Policy A
+    /// can choose external Blossom delivery upfront when the inline envelope
+    /// would exceed either the configured inline threshold or
+    /// [`MAX_SIBLING_RECOVERY_BODY_BYTES`].
+    pub fn estimate_inline_sibling_recovery_welcome_bytes(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<usize, EngineError> {
+        let mls_group = self.load_mls_group(group_id)?;
+        let tree_len = mls_group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?
+            .len();
+        // Account for MLS Welcome framing, encrypted GroupSecrets, KeyPackage
+        // ref, and `SiblingWelcome` envelope fields around the inline tree.
+        Ok(tree_len.saturating_add(4096))
+    }
+
+    /// Whether a `kind 479` sibling recovery Welcome carrying `request_id` has
+    /// already been durably installed (`MessageState::Processed`) into
+    /// `group_id`. Used on startup/maintenance and after automatic rejoin to
+    /// reconcile post-install app settlement idempotently across crashes.
+    pub fn sibling_recovery_request_installed(
+        &self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> Result<bool, EngineError> {
+        let mut matched = false;
+        self.storage.visit_messages_in_states(
+            group_id,
+            &[MessageState::Processed],
+            EpochId(0),
+            &mut |rec| {
+                let Ok(StoredMessagePayload::RawTransport(transport)) =
+                    StoredMessagePayload::decode(&rec.payload)
+                else {
+                    return true;
+                };
+                if transport.source.0 != SIBLING_RECOVERY_WELCOME_SOURCE {
+                    return true;
+                }
+                if let Ok(offer) = StoredSiblingRecoveryOffer::decode(&transport.payload)
+                    && offer.request_id == *request_id
+                {
+                    matched = true;
+                    return false;
+                }
+                true
+            },
+        )?;
+        Ok(matched)
+    }
+
+    /// Whether `group_id` is currently eligible to build a requester-side
+    /// `kind 479` `Probe` (read-only check; returns `false` for terminal
+    /// groups, pending leave/disband/reinit, legacy chats under strict
+    /// cutover, unsettled usable copies, and the device group itself).
+    pub fn is_sibling_recovery_probe_eligible(&self, group_id: &GroupId) -> bool {
+        self.requester_eligible_group(group_id).is_ok()
+    }
+
+    /// Whether `commit_id` is a `kind 479` sibling recovery `RecoverMembers`
+    /// commit (identified by its staged/outbound recovery Welcome record in
+    /// `cgka_messages`), so `publish_confirmed` skips recording an ordinary
+    /// `SiblingAdd` row that would otherwise trigger a full-history export.
+    pub(crate) fn is_sibling_recovery_commit_in(
+        storage: &S,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> Result<bool, EngineError> {
+        let mut matched = false;
+        storage.visit_messages_in_states(
+            group_id,
+            &[MessageState::Created, MessageState::Sent],
+            EpochId(0),
+            &mut |rec| {
+                if matches!(
+                    StoredMessagePayload::decode(&rec.payload),
+                    Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                        origin_commit_id,
+                        ..
+                    }) if &origin_commit_id == commit_id
+                ) || matches!(
+                    StoredMessagePayload::decode(&rec.payload),
+                    Ok(StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+                        origin: SiblingWelcomeOrigin::ConfirmedCommit(id),
+                        ..
+                    }) if &id == commit_id
+                ) {
+                    matched = true;
+                    return false;
+                }
+                true
+            },
+        )?;
+        Ok(matched)
+    }
+
     fn welcome_already_installed_for_group(
         &self,
         group_id: &GroupId,

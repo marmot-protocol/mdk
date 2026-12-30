@@ -47,9 +47,10 @@ pub use runtime::{
     PreparedOutboundFanoutTail, PreparedSessionCommit, PreparedSessionSend,
     PreparedWelcomePublishTask, PublicationProgressGuard, PublishFailure,
     PublishedApplicationMessage, QUEUED_RATCHET_TREE_UPLOAD_MAX_ATTEMPTS, ReInitAutoUpgradeTiers,
-    SiblingRecoveryPublishOutcome, UndeliveredCommit, UnresolvedApplicationMessage,
-    UnresolvedPublish, UnresolvedPublishReason, WallClockWindow, WelcomeDeliveryFailure,
-    WelcomeDeliveryOutcome, WelcomeRouteLookup, WelcomeRouteLookupPlan, reinit_upgrade_target,
+    SiblingRecoveryCommitStatus, SiblingRecoveryPublishOutcome, UndeliveredCommit,
+    UnresolvedApplicationMessage, UnresolvedPublish, UnresolvedPublishReason, WallClockWindow,
+    WelcomeDeliveryFailure, WelcomeDeliveryOutcome, WelcomeRouteLookup, WelcomeRouteLookupPlan,
+    reinit_upgrade_target,
 };
 pub use session::{
     CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,

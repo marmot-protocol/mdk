@@ -3065,6 +3065,29 @@ impl AccountDeviceSession {
         Ok(self.engine.retire_expired_sibling_recovery_offers()?)
     }
 
+    pub fn estimate_inline_sibling_recovery_welcome_bytes(
+        &self,
+        group_id: &GroupId,
+    ) -> SessionResult<usize> {
+        Ok(self
+            .engine
+            .estimate_inline_sibling_recovery_welcome_bytes(group_id)?)
+    }
+
+    pub fn sibling_recovery_request_installed(
+        &self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .sibling_recovery_request_installed(group_id, request_id)?)
+    }
+
+    pub fn is_sibling_recovery_probe_eligible(&self, group_id: &GroupId) -> bool {
+        self.engine.is_sibling_recovery_probe_eligible(group_id)
+    }
+
     pub fn group_requires_account_devices(&self, group_id: &GroupId) -> SessionResult<bool> {
         let record = self.group_record(group_id)?;
         Ok(record

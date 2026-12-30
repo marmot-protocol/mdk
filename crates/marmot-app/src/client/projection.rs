@@ -785,6 +785,14 @@ impl AppClient {
         }
         self.reconcile_device_groups()?;
         self.sync_device_tag_group()?;
+        if let Err(error) = self.reconcile_installed_sibling_recovery_episodes() {
+            tracing::warn!(
+                target: "marmot_app::groups",
+                method = "reconcile_hydrated_account_state",
+                error_kind = error.privacy_safe_kind(),
+                "could not reconcile installed sibling recovery episodes during open reconciliation"
+            );
+        }
         if let Err(error) = self.retire_expired_sibling_recovery_offers() {
             tracing::warn!(
                 target: "marmot_app::groups",

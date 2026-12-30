@@ -31,6 +31,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
              grant_delivery_unverified INTEGER NOT NULL DEFAULT 0,
              grant_sent INTEGER NOT NULL DEFAULT 0,
              grant_payload_json TEXT,
+             pending_offer_welcome_id_hex TEXT,
              candidates_json TEXT NOT NULL DEFAULT '[]',
              seen_already_converged INTEGER NOT NULL DEFAULT 0,
              seen_requires_admin INTEGER NOT NULL DEFAULT 0,

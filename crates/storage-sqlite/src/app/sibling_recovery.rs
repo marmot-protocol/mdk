@@ -131,6 +131,7 @@ pub struct SiblingRecoveryEpisodeRecord {
     pub grant_delivery_unverified: bool,
     pub grant_sent: bool,
     pub grant_payload_json: Option<String>,
+    pub pending_offer_welcome_id_hex: Option<String>,
     pub candidates_json: String,
     pub seen_already_converged: bool,
     pub seen_requires_admin: bool,
@@ -182,8 +183,8 @@ const EPISODE_COLUMNS: &str = "group_id_hex, request_id, trigger_kind, phase, st
     expires_at, settle_deadline_ms, local_epoch, local_state_token, recent_own_messages_json, \
     recent_own_truncated, unrecoverable, attempts_used, grant_coordinator_slot, grant_kp_ref, \
     grant_expires_at, grant_corroborated, grant_allow_auto_install, grant_confirmed_missing_json, \
-    grant_delivery_unverified, grant_sent, grant_payload_json, candidates_json, \
-    seen_already_converged, seen_requires_admin, updated_at";
+    grant_delivery_unverified, grant_sent, grant_payload_json, pending_offer_welcome_id_hex, \
+    candidates_json, seen_already_converged, seen_requires_admin, updated_at";
 
 const COORDINATOR_COLUMNS: &str = "group_id_hex, requester_slot_hex, last_request_id, \
     last_probe_epoch, last_probe_authenticator_hash, last_probe_min_own_timestamp, \
@@ -241,10 +242,11 @@ fn decode_episode_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecoveryE
         grant_delivery_unverified: row.get::<_, i64>(19).storage()? != 0,
         grant_sent: row.get::<_, i64>(20).storage()? != 0,
         grant_payload_json: row.get(21).storage()?,
-        candidates_json: row.get(22).storage()?,
-        seen_already_converged: row.get::<_, i64>(23).storage()? != 0,
-        seen_requires_admin: row.get::<_, i64>(24).storage()? != 0,
-        updated_at: i64_to_u64(row.get::<_, i64>(25).storage()?)?,
+        pending_offer_welcome_id_hex: row.get(22).storage()?,
+        candidates_json: row.get(23).storage()?,
+        seen_already_converged: row.get::<_, i64>(24).storage()? != 0,
+        seen_requires_admin: row.get::<_, i64>(25).storage()? != 0,
+        updated_at: i64_to_u64(row.get::<_, i64>(26).storage()?)?,
     })
 }
 
@@ -349,7 +351,7 @@ impl SqliteAppStorage {
                 &format!(
                     "INSERT INTO sibling_recovery_episodes ({EPISODE_COLUMNS})
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                             ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                             ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
                      ON CONFLICT(group_id_hex) DO UPDATE SET
                          request_id = excluded.request_id,
                          trigger_kind = excluded.trigger_kind,
@@ -372,6 +374,7 @@ impl SqliteAppStorage {
                          grant_delivery_unverified = excluded.grant_delivery_unverified,
                          grant_sent = excluded.grant_sent,
                          grant_payload_json = excluded.grant_payload_json,
+                         pending_offer_welcome_id_hex = excluded.pending_offer_welcome_id_hex,
                          candidates_json = excluded.candidates_json,
                          seen_already_converged = excluded.seen_already_converged,
                          seen_requires_admin = excluded.seen_requires_admin,
@@ -403,6 +406,7 @@ impl SqliteAppStorage {
                     i64::from(record.grant_delivery_unverified),
                     i64::from(record.grant_sent),
                     record.grant_payload_json.as_deref(),
+                    record.pending_offer_welcome_id_hex.as_deref(),
                     record.candidates_json,
                     i64::from(record.seen_already_converged),
                     i64::from(record.seen_requires_admin),
@@ -780,6 +784,7 @@ mod tests {
             grant_delivery_unverified: false,
             grant_sent: false,
             grant_payload_json: Some("{\"type\":\"grant\"}".into()),
+            pending_offer_welcome_id_hex: Some("ee".repeat(32)),
             candidates_json: "[]".into(),
             seen_already_converged: false,
             seen_requires_admin: false,

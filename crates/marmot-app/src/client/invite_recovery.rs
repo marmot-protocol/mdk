@@ -223,7 +223,7 @@ impl AppClient {
                 cgka_traits::EngineError::InvalidWelcome,
             )))?;
         self.runtime.decline_group_rejoin(welcome_id)?;
-        self.decline_sibling_recovery_episode(&candidate.group_id)?;
+        self.decline_sibling_recovery_episode(&candidate.group_id, welcome_id)?;
         self.mark_recovery_status_changed(&candidate.group_id);
         Ok(())
     }
@@ -408,6 +408,7 @@ impl AppClient {
             if joined? {
                 let summary = self.drain_pending_session_events().await?;
                 self.pending_applied_sync_summary.merge(summary);
+                self.reconcile_installed_sibling_recovery_episodes()?;
             }
         }
         let now_ms = super::sync::epoch_stall_now_ms();

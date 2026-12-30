@@ -377,34 +377,7 @@ impl AppClient {
             if add.added_at >= expired_before {
                 let group_id_hex = hex::encode(add.group_id.as_slice());
                 let slot_hex = hex::encode(add.slot);
-                // A `RecoverMembers` sibling recovery Commit also adds the
-                // sibling's fresh KeyPackage; queue a scoped delta delivery
-                // starting just before the stuck device's probed epoch rather
-                // than re-exporting the entire chat history (mdk#5252).
-                if let Some(mut coord) =
-                    storage.sibling_recovery_coordinator_state(&group_id_hex, &slot_hex)?
-                    && coord.commit_started_at.is_some_and(|ts| {
-                        add.added_at.abs_diff(ts)
-                            <= super::sibling_recovery::COORDINATOR_COMMIT_COOLDOWN_SECS
-                    })
-                {
-                    let from_epoch = coord.last_probe_epoch.saturating_sub(1);
-                    let from_timestamp = 0;
-                    storage.owe_delta_history_delivery(
-                        &group_id_hex,
-                        &slot_hex,
-                        add.added_at,
-                        from_epoch,
-                        from_timestamp,
-                    )?;
-                    if !coord.delta_history_queued {
-                        coord.delta_history_queued = true;
-                        coord.updated_at = self.wall_now_seconds();
-                        storage.put_sibling_recovery_coordinator_state(&coord)?;
-                    }
-                } else {
-                    storage.owe_history_delivery(&group_id_hex, &slot_hex, add.added_at)?;
-                }
+                storage.owe_history_delivery(&group_id_hex, &slot_hex, add.added_at)?;
                 self.note_history_dispatch_changed();
             }
             account.forget_sibling_add(&add)?;

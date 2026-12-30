@@ -1375,18 +1375,25 @@ impl AppClient {
 
         match lookup_cached_decrypted_tree(&storage, reference, &tree_key, now)? {
             CachedBlobLookup::Decrypted(tree_bytes) => {
+                let mut effective_grant = expected_grant.clone();
+                if self.recheck_post_probe_own_messages(
+                    &expected_grant.group_id,
+                    episode,
+                    &mut effective_grant,
+                )? {
+                    storage.put_sibling_recovery_episode(episode)?;
+                }
                 let offers_before = self.rejoin_offer_snapshot()?;
                 let join_result = self
                     .runtime
                     .join_sibling_recovery_welcome(
                         carrier_id,
                         envelope,
-                        expected_grant,
+                        &effective_grant,
                         Some(&tree_bytes),
                         Some(Timestamp(record.created_at)),
                     )
                     .await;
-                storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
                 return match join_result {
                     Ok(outcome) => {
                         let installed =
@@ -1398,15 +1405,24 @@ impl AppClient {
                             offers_before,
                         )
                         .await?;
+                        storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
                         if installed {
                             Ok(SiblingV4Disposition::Joined)
                         } else {
                             Ok(SiblingV4Disposition::Held)
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         self.reconcile_rejoin_offer_changes(offers_before)?;
-                        Ok(SiblingV4Disposition::Failed)
+                        if super::sibling_recovery::is_retryable_sibling_recovery_join_error(&error)
+                        {
+                            self.device_group_work_changed = true;
+                            Ok(SiblingV4Disposition::Held)
+                        } else {
+                            storage
+                                .delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+                            Ok(SiblingV4Disposition::Failed)
+                        }
                     }
                 };
             }
@@ -2290,34 +2306,66 @@ impl AppClient {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);
                 };
+                let Some(mut effective_grant) =
+                    super::sibling_recovery::expected_grant_from_episode(
+                        &expected_grant.group_id,
+                        &episode,
+                    )
+                else {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    return Ok(false);
+                };
+                if effective_grant.request_id != expected_grant.request_id
+                    || effective_grant.coordinator_slot != expected_grant.coordinator_slot
+                {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    return Ok(false);
+                }
+                if self.recheck_post_probe_own_messages(
+                    &expected_grant.group_id,
+                    &mut episode,
+                    &mut effective_grant,
+                )? {
+                    storage.put_sibling_recovery_episode(&episode)?;
+                }
                 let offers_before = self.rejoin_offer_snapshot()?;
                 let join = self
                     .runtime
                     .join_sibling_recovery_welcome(
                         &carrier_id,
                         &envelope,
-                        &expected_grant,
+                        &effective_grant,
                         Some(&tree_bytes),
                         Some(Timestamp(created_at)),
                     )
                     .await;
-                let deleted = storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex);
                 match join {
                     Ok(outcome) => {
                         let installed = self
                             .settle_sibling_recovery_join_outcome(
-                                &expected_grant.group_id,
+                                &effective_grant.group_id,
                                 &mut episode,
                                 outcome,
                                 offers_before,
                             )
                             .await?;
-                        deleted?;
+                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                         Ok(installed)
                     }
-                    Err(_) => {
+                    Err(error) => {
                         self.reconcile_rejoin_offer_changes(offers_before)?;
-                        deleted?;
+                        if super::sibling_recovery::is_retryable_sibling_recovery_join_error(&error)
+                        {
+                            let now = self.wall_now_seconds();
+                            let _ = storage.record_held_ratchet_tree_attempt(
+                                &row.delivery_id_hex,
+                                row.attempts.saturating_add(1),
+                                now.saturating_add(5),
+                            )?;
+                            self.note_ratchet_tree_fetch_changed();
+                        } else {
+                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                        }
                         Ok(false)
                     }
                 }
@@ -2347,6 +2395,9 @@ impl AppClient {
                 settlement.cleanup?;
                 reconciled?;
                 deleted?;
+                if settlement.joined {
+                    self.reconcile_installed_sibling_recovery_episodes()?;
+                }
                 Ok(settlement.joined)
             }
         }
@@ -2701,7 +2752,8 @@ impl AppClient {
                 .confirm_group_rejoin_with_ratchet_tree(welcome_id, token, peeled, None)
                 .await;
             return Ok(ConfirmRejoinStep::Immediate(
-                self.finish_confirmed_rejoin_result(offers, confirmed).await,
+                self.finish_confirmed_rejoin_result(welcome_id, offers, confirmed)
+                    .await,
             ));
         };
 
@@ -2758,7 +2810,8 @@ impl AppClient {
                     storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
                 }
                 return Ok(ConfirmRejoinStep::Immediate(
-                    self.finish_confirmed_rejoin_result(offers, confirmed).await,
+                    self.finish_confirmed_rejoin_result(welcome_id, offers, confirmed)
+                        .await,
                 ));
             }
             CachedBlobLookup::InvalidBlob => {
@@ -2913,11 +2966,13 @@ impl AppClient {
         if confirmed.is_ok() {
             storage.delete_held_ratchet_tree_welcome(&delivery_id_hex)?;
         }
-        self.finish_confirmed_rejoin_result(offers, confirmed).await
+        self.finish_confirmed_rejoin_result(&state.welcome_id, offers, confirmed)
+            .await
     }
 
     async fn finish_confirmed_rejoin_result(
         &mut self,
+        welcome_id: &MessageId,
         offers: InvitationRowsRejoinSnapshot,
         confirmed: Result<GroupId, marmot_session::AccountError>,
     ) -> Result<GroupRecoveryStatus, AppError> {
@@ -2926,7 +2981,7 @@ impl AppClient {
         let summary = self.drain_pending_session_events().await?;
         self.pending_applied_sync_summary.merge(summary);
         self.history_recovery.clear_recovered_group(&group_id);
-        self.finish_confirmed_sibling_recovery_episode(&group_id)?;
+        self.finish_confirmed_sibling_recovery_episode(&group_id, welcome_id)?;
         self.mark_group_projection_dirty_hex(hex::encode(group_id.as_slice()));
         self.group_recovery_status(&group_id)
     }

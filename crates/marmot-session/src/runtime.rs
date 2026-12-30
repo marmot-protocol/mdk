@@ -136,7 +136,7 @@ pub use reinit_auto_upgrade::{ReInitAutoUpgradeTiers, reinit_upgrade_target};
 mod removed_device_slot;
 mod removed_slot_expiry;
 mod sibling_recovery;
-pub use sibling_recovery::SiblingRecoveryPublishOutcome;
+pub use sibling_recovery::{SiblingRecoveryCommitStatus, SiblingRecoveryPublishOutcome};
 mod sign_in_rejection;
 mod slot_announcement;
 mod welcome_audit;

@@ -5,18 +5,39 @@
 
 use cgka_traits::app_components::{DeviceRosterV1, DeviceSlotId};
 use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
+use cgka_traits::storage::OutboundFanoutStorage as _;
 use cgka_traits::transport::Timestamp;
-use cgka_traits::{EngineError, EpochId, GroupId, KeyPackage, MessageId, TransportAdapter};
+use cgka_traits::{
+    EngineError, EpochId, FanoutMlsState, GroupId, KeyPackage, MessageId, MessageState,
+    OutboundFanout, TransportAdapter,
+};
 
 use super::{AccountDeviceEffects, AccountDeviceRuntime, AccountError, AccountResult, PublishWork};
 use crate::key_package::KeyPackagePublisher;
 use crate::routing::TransportRoutingPolicy;
 use crate::session::{
-    ExpectedSiblingRecoveryGrant, OwedSiblingWelcome, RatchetTreeFetchInspection,
-    SessionSiblingRecoveryStageOutcome, SiblingRecoveryGrant, SiblingRecoveryIneligibleReason,
-    SiblingRecoveryJoinOutcome, SiblingRecoveryMessage, SiblingRecoveryProbe,
-    SiblingRecoveryProbeEvaluation,
+    ExpectedSiblingRecoveryGrant, MAX_SIBLING_RECOVERY_BODY_BYTES, OwedSiblingWelcome,
+    RatchetTreeFetchInspection, SessionEffects, SessionError, SessionSiblingRecoveryStageOutcome,
+    SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
+    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
 };
+
+/// Current lifecycle status of a coordinator-staged `kind 479` `RecoverMembers`
+/// commit, used to confirm post-commit delta history handoff and clean up
+/// withdrawn or refused commits without infinite polling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiblingRecoveryCommitStatus {
+    /// Commit is still awaiting relay confirmation.
+    Pending,
+    /// Commit confirmed (`Processed` / `FanoutMlsState::Confirmed`).
+    Confirmed,
+    /// Commit rolled back or failed with zero relays accepting it; safe to
+    /// restore coordinator cooldown.
+    RolledBackUnexposed,
+    /// Commit failed, lost convergence, or was invalidated after relay
+    /// exposure; clear pending tracking while preserving cooldown.
+    FailedOrWithdrawn,
+}
 
 /// Outcome of staging and publishing a coordinator-side `kind 479` sibling
 /// recovery `Grant` commit under Policy A ratchet-tree delivery.
@@ -27,10 +48,22 @@ pub enum SiblingRecoveryPublishOutcome {
         commit_id: MessageId,
         effects: Box<AccountDeviceEffects>,
     },
+    /// Commit was rolled back synchronously before any relay accepted it;
+    /// caller should restore cooldown and avoid tracking a pending commit.
+    RolledBackUnexposed { effects: Box<AccountDeviceEffects> },
     /// Requester's probed state already matches this coordinator's settled tip;
     /// zero Commit and zero Welcome emitted.
     AlreadyConverged,
     /// Coordinator is no longer eligible to serve this grant.
+    Ineligible(SiblingRecoveryIneligibleReason),
+}
+
+enum StagedExternalOutcome {
+    Ready {
+        commit_id: MessageId,
+        effects: SessionEffects,
+    },
+    AlreadyConverged,
     Ineligible(SiblingRecoveryIneligibleReason),
 }
 
@@ -54,9 +87,147 @@ where
             .evaluate_sibling_recovery_probe(group_id, roster, requester_slot, probe)?)
     }
 
-    /// Coordinator-side staging + Policy A (64 KiB + device-group NIP-11)
-    /// Blossom ratchet-tree upload + publication of an atomic `RecoverMembers`
-    /// commit for a validated `kind 479` sibling recovery `Grant`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "external ratchet-tree staging binds group, roster, requester slot, probed anchor, grant, upload endpoints, and inline fallback eligibility"
+    )]
+    async fn stage_external_sibling_recovery_grant(
+        &mut self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        requester_slot: DeviceSlotId,
+        probe_epoch: EpochId,
+        probe_authenticator_hash: [u8; 32],
+        grant: &SiblingRecoveryGrant,
+        endpoints: &[String],
+        allow_inline_fallback: bool,
+    ) -> AccountResult<StagedExternalOutcome> {
+        let ext_staged = self
+            .session
+            .stage_sibling_recovery_grant(
+                group_id,
+                roster,
+                requester_slot,
+                probe_epoch,
+                probe_authenticator_hash,
+                grant,
+                OutboundRatchetTreeMode::ExternalReference,
+            )
+            .await?;
+        let ext_effects = match ext_staged {
+            SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
+                return Ok(StagedExternalOutcome::AlreadyConverged);
+            }
+            SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
+                return Ok(StagedExternalOutcome::Ineligible(reason));
+            }
+            SessionSiblingRecoveryStageOutcome::Staged(ext_effects) => *ext_effects,
+        };
+        let Some((ext_commit_id, ext_pending)) =
+            ext_effects.publish.iter().find_map(|work| match work {
+                PublishWork::GroupEvolution { msg, pending, .. } => {
+                    Some((msg.id.clone(), *pending))
+                }
+                _ => None,
+            })
+        else {
+            return Err(EngineError::Backend(
+                "external sibling recovery staging did not produce a group evolution".into(),
+            )
+            .into());
+        };
+        self.note_sealing_commit(ext_pending);
+        let blob = self
+            .ratchet_tree_custody()
+            .outbound_blob_for_commit(group_id, &ext_commit_id)?
+            .ok_or_else(|| {
+                EngineError::Backend(
+                    "staged external sibling recovery missing outbound ratchet_tree blob".into(),
+                )
+            })?;
+        match self
+            .upload_ratchet_tree_blob_to_endpoints(endpoints, &blob)
+            .await
+        {
+            Ok(locators) => {
+                if let Err(error) = self
+                    .ratchet_tree_custody()
+                    .attach_locators(&blob.blob_sha256, &locators)
+                {
+                    self.forget_sealing_commit(ext_pending);
+                    let rb = self.session.publish_failed(ext_pending).await?;
+                    let _ = self.publish_session_effects(rb).await;
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(error.into());
+                }
+                self.forget_sealing_commit(ext_pending);
+                self.note_ratchet_tree_custody_changed();
+                Ok(StagedExternalOutcome::Ready {
+                    commit_id: ext_commit_id,
+                    effects: ext_effects,
+                })
+            }
+            Err(AccountError::RatchetTreeBlobUploadFailed) => {
+                self.forget_sealing_commit(ext_pending);
+                let rb = self.session.publish_failed(ext_pending).await?;
+                let _ = self.publish_session_effects(rb).await;
+                self.note_ratchet_tree_custody_changed();
+                if !allow_inline_fallback {
+                    return Err(AccountError::RatchetTreeBlobUploadFailed);
+                }
+                let fallback = self
+                    .session
+                    .stage_sibling_recovery_grant(
+                        group_id,
+                        roster,
+                        requester_slot,
+                        probe_epoch,
+                        probe_authenticator_hash,
+                        grant,
+                        OutboundRatchetTreeMode::Inline,
+                    )
+                    .await?;
+                match fallback {
+                    SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
+                        Ok(StagedExternalOutcome::AlreadyConverged)
+                    }
+                    SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
+                        Ok(StagedExternalOutcome::Ineligible(reason))
+                    }
+                    SessionSiblingRecoveryStageOutcome::Staged(inline_effects) => {
+                        let commit_id = inline_effects
+                            .publish
+                            .iter()
+                            .find_map(|work| match work {
+                                PublishWork::GroupEvolution { msg, .. } => Some(msg.id.clone()),
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                EngineError::Backend(
+                                    "inline fallback sibling recovery missing evolution".into(),
+                                )
+                            })?;
+                        Ok(StagedExternalOutcome::Ready {
+                            commit_id,
+                            effects: *inline_effects,
+                        })
+                    }
+                }
+            }
+            Err(error) => {
+                self.forget_sealing_commit(ext_pending);
+                let rb = self.session.publish_failed(ext_pending).await?;
+                let _ = self.publish_session_effects(rb).await;
+                self.note_ratchet_tree_custody_changed();
+                Err(error)
+            }
+        }
+    }
+
+    /// Coordinator-side staging + Policy A (64 KiB + device-group NIP-11 +
+    /// 256 KiB `kind 479` envelope cap) Blossom ratchet-tree upload +
+    /// publication of an atomic `RecoverMembers` commit for a validated
+    /// `kind 479` sibling recovery `Grant`.
     #[expect(
         clippy::too_many_arguments,
         reason = "coordinator grant publication binds group, roster, requester slot, probed anchor, grant, and device group for Policy A limits"
@@ -71,6 +242,109 @@ where
         grant: &SiblingRecoveryGrant,
         device_group_id: Option<&GroupId>,
     ) -> AccountResult<SiblingRecoveryPublishOutcome> {
+        let endpoints = self.ratchet_tree_upload_endpoints(Some(group_id));
+        let supports_ref = self
+            .session
+            .private_key_package_supports_ratchet_tree_reference(&grant.key_package)
+            .unwrap_or(false);
+        let can_use_external = !endpoints.is_empty() && supports_ref;
+
+        // Pre-stage Policy A check: estimate inline welcome size from the
+        // current ratchet tree before staging inline, so trees exceeding the
+        // 64 KiB threshold, device-group relay limits, or the 256 KiB
+        // `kind 479` JSON cap go directly to Blossom external delivery without
+        // failing inline envelope encoding first.
+        let staged = if can_use_external
+            && let Ok(estimate_raw) = self
+                .session
+                .estimate_inline_sibling_recovery_welcome_bytes(group_id)
+        {
+            let estimated_json = estimate_raw.saturating_mul(4) / 3 + 512;
+            let exceeds_envelope_cap = estimated_json > MAX_SIBLING_RECOVERY_BODY_BYTES;
+            let (needs_external_tree, inline_explicitly_admitted) = self
+                .evaluate_sibling_welcome_delivery(device_group_id, estimate_raw)
+                .await;
+            if needs_external_tree || exceeds_envelope_cap {
+                self.stage_external_sibling_recovery_grant(
+                    group_id,
+                    roster,
+                    requester_slot,
+                    probe_epoch,
+                    probe_authenticator_hash,
+                    grant,
+                    &endpoints,
+                    inline_explicitly_admitted && !exceeds_envelope_cap,
+                )
+                .await?
+            } else {
+                self.stage_inline_or_upgrade_sibling_recovery_grant(
+                    group_id,
+                    roster,
+                    requester_slot,
+                    probe_epoch,
+                    probe_authenticator_hash,
+                    grant,
+                    device_group_id,
+                    &endpoints,
+                    can_use_external,
+                )
+                .await?
+            }
+        } else {
+            self.stage_inline_or_upgrade_sibling_recovery_grant(
+                group_id,
+                roster,
+                requester_slot,
+                probe_epoch,
+                probe_authenticator_hash,
+                grant,
+                device_group_id,
+                &endpoints,
+                can_use_external,
+            )
+            .await?
+        };
+        let (commit_id, effects) = match staged {
+            StagedExternalOutcome::Ready { commit_id, effects } => (commit_id, effects),
+            StagedExternalOutcome::AlreadyConverged => {
+                return Ok(SiblingRecoveryPublishOutcome::AlreadyConverged);
+            }
+            StagedExternalOutcome::Ineligible(reason) => {
+                return Ok(SiblingRecoveryPublishOutcome::Ineligible(reason));
+            }
+        };
+
+        let published_effects = self.publish_session_effects(effects).await?;
+        if matches!(
+            self.sibling_recovery_commit_status(&commit_id)?,
+            SiblingRecoveryCommitStatus::RolledBackUnexposed
+        ) {
+            return Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed {
+                effects: Box::new(published_effects),
+            });
+        }
+        Ok(SiblingRecoveryPublishOutcome::Published {
+            commit_id,
+            effects: Box::new(published_effects),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inline staging with external-tree fallback carries group, roster, requester slot, anchor, grant, device group, and upload endpoints"
+    )]
+    async fn stage_inline_or_upgrade_sibling_recovery_grant(
+        &mut self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        requester_slot: DeviceSlotId,
+        probe_epoch: EpochId,
+        probe_authenticator_hash: [u8; 32],
+        grant: &SiblingRecoveryGrant,
+        device_group_id: Option<&GroupId>,
+        endpoints: &[String],
+        can_use_external: bool,
+    ) -> AccountResult<StagedExternalOutcome> {
         let initial = self
             .session
             .stage_sibling_recovery_grant(
@@ -82,18 +356,37 @@ where
                 grant,
                 OutboundRatchetTreeMode::Inline,
             )
-            .await?;
-        let mut effects = match initial {
+            .await;
+        let initial = match initial {
+            Ok(outcome) => outcome,
+            Err(SessionError::Engine(EngineError::Serialize(ref msg)))
+                if can_use_external && msg.contains("exceeds byte limit") =>
+            {
+                return self
+                    .stage_external_sibling_recovery_grant(
+                        group_id,
+                        roster,
+                        requester_slot,
+                        probe_epoch,
+                        probe_authenticator_hash,
+                        grant,
+                        endpoints,
+                        false,
+                    )
+                    .await;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let effects = match initial {
             SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
-                return Ok(SiblingRecoveryPublishOutcome::AlreadyConverged);
+                return Ok(StagedExternalOutcome::AlreadyConverged);
             }
             SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
-                return Ok(SiblingRecoveryPublishOutcome::Ineligible(reason));
+                return Ok(StagedExternalOutcome::Ineligible(reason));
             }
             SessionSiblingRecoveryStageOutcome::Staged(effects) => *effects,
         };
-
-        let Some((mut commit_id, pending)) = effects.publish.iter().find_map(|work| match work {
+        let Some((commit_id, pending)) = effects.publish.iter().find_map(|work| match work {
             PublishWork::GroupEvolution { msg, pending, .. } => Some((msg.id.clone(), *pending)),
             _ => None,
         }) else {
@@ -102,164 +395,88 @@ where
             )
             .into());
         };
-
-        // Policy A: switch to Blossom external ratchet-tree delivery whenever
-        // the inline RecoveryWelcome exceeds the 64 KiB threshold or the device
-        // group's known relay limits, the requester's KP supports `0xF2E1`, and
-        // an upload endpoint is configured.
-        let endpoints = self.ratchet_tree_upload_endpoints(Some(group_id));
-        let supports_ref = self
-            .session
-            .private_key_package_supports_ratchet_tree_reference(&grant.key_package)
-            .unwrap_or(false);
-        if !endpoints.is_empty()
-            && supports_ref
+        if can_use_external
             && let Some(json_bytes) = self
                 .session
                 .staged_sibling_recovery_welcome_bytes(group_id, &commit_id)?
         {
-            // `json_bytes` already carries base64-encoded `SiblingWelcome`;
-            // convert to raw-equivalent length for `evaluate_sibling_welcome_delivery`.
             let raw_equiv = json_bytes.saturating_mul(3) / 4;
             let (needs_external_tree, inline_explicitly_admitted) = self
                 .evaluate_sibling_welcome_delivery(device_group_id, raw_equiv)
                 .await;
             if needs_external_tree {
-                // Roll back the unexposed inline staging before staging the
-                // external-reference commit so no stale Pending row remains.
                 let rollback = self.session.publish_failed(pending).await?;
                 let _ = self.publish_session_effects(rollback).await?;
-
-                let ext_staged = self
-                    .session
-                    .stage_sibling_recovery_grant(
+                return self
+                    .stage_external_sibling_recovery_grant(
                         group_id,
                         roster,
                         requester_slot,
                         probe_epoch,
                         probe_authenticator_hash,
                         grant,
-                        OutboundRatchetTreeMode::ExternalReference,
+                        endpoints,
+                        inline_explicitly_admitted,
                     )
-                    .await?;
-                let ext_effects = match ext_staged {
-                    SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
-                        return Ok(SiblingRecoveryPublishOutcome::AlreadyConverged);
-                    }
-                    SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
-                        return Ok(SiblingRecoveryPublishOutcome::Ineligible(reason));
-                    }
-                    SessionSiblingRecoveryStageOutcome::Staged(ext_effects) => *ext_effects,
-                };
-                let Some((ext_commit_id, ext_pending)) =
-                    ext_effects.publish.iter().find_map(|work| match work {
-                        PublishWork::GroupEvolution { msg, pending, .. } => {
-                            Some((msg.id.clone(), *pending))
-                        }
-                        _ => None,
-                    })
-                else {
-                    return Err(EngineError::Backend(
-                        "external sibling recovery staging did not produce a group evolution"
-                            .into(),
-                    )
-                    .into());
-                };
-                self.note_sealing_commit(ext_pending);
-                let blob = self
-                    .ratchet_tree_custody()
-                    .outbound_blob_for_commit(group_id, &ext_commit_id)?
-                    .ok_or_else(|| {
-                        EngineError::Backend(
-                            "staged external sibling recovery missing outbound ratchet_tree blob"
-                                .into(),
-                        )
-                    })?;
-                match self
-                    .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
-                    .await
-                {
-                    Ok(locators) => {
-                        if let Err(error) = self
-                            .ratchet_tree_custody()
-                            .attach_locators(&blob.blob_sha256, &locators)
-                        {
-                            self.forget_sealing_commit(ext_pending);
-                            let rb = self.session.publish_failed(ext_pending).await?;
-                            let _ = self.publish_session_effects(rb).await;
-                            self.note_ratchet_tree_custody_changed();
-                            return Err(error.into());
-                        }
-                        self.forget_sealing_commit(ext_pending);
-                        self.note_ratchet_tree_custody_changed();
-                        commit_id = ext_commit_id;
-                        effects = ext_effects;
-                    }
-                    Err(AccountError::RatchetTreeBlobUploadFailed) => {
-                        self.forget_sealing_commit(ext_pending);
-                        let rb = self.session.publish_failed(ext_pending).await?;
-                        let _ = self.publish_session_effects(rb).await;
-                        self.note_ratchet_tree_custody_changed();
-                        if !inline_explicitly_admitted {
-                            return Err(AccountError::RatchetTreeBlobUploadFailed);
-                        }
-                        // Fallback to inline only when device-group relays
-                        // explicitly admit the inline payload size.
-                        let fallback = self
-                            .session
-                            .stage_sibling_recovery_grant(
-                                group_id,
-                                roster,
-                                requester_slot,
-                                probe_epoch,
-                                probe_authenticator_hash,
-                                grant,
-                                OutboundRatchetTreeMode::Inline,
-                            )
-                            .await?;
-                        match fallback {
-                            SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
-                                return Ok(SiblingRecoveryPublishOutcome::AlreadyConverged);
-                            }
-                            SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
-                                return Ok(SiblingRecoveryPublishOutcome::Ineligible(reason));
-                            }
-                            SessionSiblingRecoveryStageOutcome::Staged(inline_effects) => {
-                                commit_id = inline_effects
-                                    .publish
-                                    .iter()
-                                    .find_map(|work| match work {
-                                        PublishWork::GroupEvolution { msg, .. } => {
-                                            Some(msg.id.clone())
-                                        }
-                                        _ => None,
-                                    })
-                                    .ok_or_else(|| {
-                                        EngineError::Backend(
-                                            "inline fallback sibling recovery missing evolution"
-                                                .into(),
-                                        )
-                                    })?;
-                                effects = *inline_effects;
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        self.forget_sealing_commit(ext_pending);
-                        let rb = self.session.publish_failed(ext_pending).await?;
-                        let _ = self.publish_session_effects(rb).await;
-                        self.note_ratchet_tree_custody_changed();
-                        return Err(error);
-                    }
-                }
+                    .await;
             }
         }
+        Ok(StagedExternalOutcome::Ready { commit_id, effects })
+    }
 
-        let published_effects = self.publish_session_effects(effects).await?;
-        Ok(SiblingRecoveryPublishOutcome::Published {
-            commit_id,
-            effects: Box::new(published_effects),
-        })
+    /// Inspect the current durable status of a coordinator-staged `kind 479`
+    /// `RecoverMembers` commit so the app can confirm delta history or clear
+    /// withdrawn/failed commits without polling forever.
+    pub fn sibling_recovery_commit_status(
+        &self,
+        commit_id: &MessageId,
+    ) -> AccountResult<SiblingRecoveryCommitStatus> {
+        let fanout = self
+            .session
+            .storage
+            .outbound_fanout(commit_id)
+            .map_err(SessionError::from)?;
+        match fanout.as_ref().map(OutboundFanout::mls_state) {
+            Some(FanoutMlsState::Pending(_)) => {
+                return Ok(SiblingRecoveryCommitStatus::Pending);
+            }
+            Some(FanoutMlsState::Confirmed) => {
+                return Ok(SiblingRecoveryCommitStatus::Confirmed);
+            }
+            Some(FanoutMlsState::RolledBack) => {
+                return Ok(
+                    if fanout
+                        .as_ref()
+                        .is_none_or(|f| f.outcome().accepted_targets == 0)
+                    {
+                        SiblingRecoveryCommitStatus::RolledBackUnexposed
+                    } else {
+                        SiblingRecoveryCommitStatus::FailedOrWithdrawn
+                    },
+                );
+            }
+            _ => {}
+        }
+        if self.commit_withdrawn(commit_id)? {
+            return Ok(SiblingRecoveryCommitStatus::FailedOrWithdrawn);
+        }
+        match self.session.stored_message_state(commit_id)? {
+            Some(MessageState::Processed) => Ok(SiblingRecoveryCommitStatus::Confirmed),
+            // No active `OutboundFanout` remains and the commit is not
+            // `Processed`: `publish_failed` leaves the commit's stored row in
+            // `Sent` while retiring/rolling back its fanout, matching
+            // `reconcile_recovery_commit`.
+            _ => Ok(
+                if fanout
+                    .as_ref()
+                    .is_none_or(|f| f.outcome().accepted_targets == 0)
+                {
+                    SiblingRecoveryCommitStatus::RolledBackUnexposed
+                } else {
+                    SiblingRecoveryCommitStatus::FailedOrWithdrawn
+                },
+            ),
+        }
     }
 
     /// Confirmed `kind 479` sibling recovery Welcomes owed for delivery over
@@ -434,6 +651,35 @@ where
     /// wedged offer behind (`SiblingRecovery.tla`).
     pub fn retire_expired_sibling_recovery_offers(&mut self) -> AccountResult<Vec<GroupId>> {
         Ok(self.session.retire_expired_sibling_recovery_offers()?)
+    }
+
+    /// Whether a `kind 479` sibling recovery Welcome carrying `request_id` was
+    /// durably installed into `group_id`.
+    pub fn sibling_recovery_request_installed(
+        &self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .sibling_recovery_request_installed(group_id, request_id)?)
+    }
+
+    /// Whether `group_id` is currently eligible to build a requester-side
+    /// `kind 479` `Probe`.
+    pub fn is_sibling_recovery_probe_eligible(&self, group_id: &GroupId) -> bool {
+        self.session.is_sibling_recovery_probe_eligible(group_id)
+    }
+
+    /// Estimate the raw byte size of an inline `SiblingWelcome` for a
+    /// `RecoverMembers` commit on `group_id` before staging it.
+    pub fn estimate_inline_sibling_recovery_welcome_bytes(
+        &self,
+        group_id: &GroupId,
+    ) -> AccountResult<usize> {
+        Ok(self
+            .session
+            .estimate_inline_sibling_recovery_welcome_bytes(group_id)?)
     }
 
     /// Configure the set of `Unrecoverable` groups currently deferred from
