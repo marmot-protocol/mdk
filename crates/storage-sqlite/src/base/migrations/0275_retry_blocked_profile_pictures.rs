@@ -5,10 +5,13 @@
 //! (mdk#5254). A restart alone leaves that source blocked under the same
 //! policy.
 //!
-//! Give restricted-refusal URL pictures whose owning chat/identity is still
-//! live one more attempt under the new redirect rule. Evicted `identity:*`
-//! rows (absent from `avatar_identity_demand`) and rows belonging to deleted,
-//! pending, left, or removed chats stay parked so the migration never revives
+//! Give restricted-refusal URL pictures whose owning chat or identity is still
+//! live one more attempt under the new redirect rule — including host-requested
+//! pictures in still-pending invites (which are the main chat/identity rows
+//! carrying `restricted_refusal = 1`). Evicted `identity:*` rows (absent from
+//! `avatar_identity_demand`) and rows belonging to deleted, declined, left, or
+//! removed chats (checked against `COALESCE(account_groups.self_membership,
+//! chat_list_rows.self_membership)`) stay parked so the migration never revives
 //! orphaned jobs. Claim still checks fetch policy and blocks, and a fresh
 //! refusal blocks the source again.
 
@@ -34,18 +37,20 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
                              AND EXISTS (
                                  SELECT 1 FROM avatar_identity_demand d
                                  JOIN chat_list_rows r ON r.group_id_hex = d.group_id_hex
+                                 LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
                                  WHERE d.owner_key = a.owner_key
-                                     AND r.pending_confirmation = 0
-                                     AND r.self_membership NOT IN ('left', 'removed', 'device_removed')
+                                     AND COALESCE(g.self_membership, r.self_membership)
+                                         NOT IN ('left', 'removed', 'device_removed')
                              )
                          )
                          OR (
                              a.owner_key LIKE 'chat:%'
                              AND EXISTS (
                                  SELECT 1 FROM chat_list_rows r
+                                 LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
                                  WHERE 'chat:' || lower(hex(r.presentation_row_epoch)) = a.owner_key
-                                     AND r.pending_confirmation = 0
-                                     AND r.self_membership NOT IN ('left', 'removed', 'device_removed')
+                                     AND COALESCE(g.self_membership, r.self_membership)
+                                         NOT IN ('left', 'removed', 'device_removed')
                              )
                          )
                      )

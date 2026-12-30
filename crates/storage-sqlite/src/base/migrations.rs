@@ -5168,7 +5168,8 @@ mod poll_response_edge_tests {
         // 2: evicted identity (no avatar_identity_demand row after cap eviction / leave / delete) -> MUST stay parked.
         insert_refused(&conn, "identity:chat:02:peer-evicted", 2);
 
-        // 3..=6: identities still registered under pending / left / removed / device_removed chats -> MUST stay parked.
+        // 3: live pending-invite identity (host-requested under restricted fetch) -> MUST requeue.
+        // 4..=6: left / removed / device_removed chats -> MUST stay parked.
         for (token_byte, group) in [
             (3_u8, "pending-chat"),
             (4, "left-chat"),
@@ -5185,6 +5186,40 @@ mod poll_response_edge_tests {
             .unwrap();
         }
 
+        // Drifted chat: `account_groups` recorded `left` before `chat_list_rows`
+        // re-projected (still `member`) -> MUST stay parked for both `identity:*`
+        // (10) and `chat:*` (11).
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at,
+                 pending_confirmation, self_membership)
+             VALUES ('drifted-left-chat', 'fixture', '', 7, 0, 'left')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at,
+                 pending_confirmation, self_membership)
+             VALUES ('drifted-left-chat', 19, 7, 0, 'member')",
+            [],
+        )
+        .unwrap();
+        let drifted_identity = "identity:chat:10:peer-drifted";
+        insert_refused(&conn, drifted_identity, 10);
+        conn.execute(
+            "INSERT INTO avatar_identity_demand(owner_key, group_id_hex, member_id_hex, profile_epoch, profile_revision, accessed)
+             VALUES (?1, 'drifted-left-chat', 'peer-drifted', zeroblob(16), 1, 10)",
+            [drifted_identity],
+        )
+        .unwrap();
+        let drifted_chat_owner: String = conn
+            .query_row(
+                "SELECT 'chat:' || lower(hex(presentation_row_epoch)) FROM chat_list_rows WHERE group_id_hex = 'drifted-left-chat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        insert_refused(&conn, &drifted_chat_owner, 11);
+
         // 7: live chat:* avatar for active chat -> MUST requeue.
         let active_chat_owner: String = conn
             .query_row(
@@ -5198,7 +5233,7 @@ mod poll_response_edge_tests {
         // 8: orphaned chat:* avatar whose chat_list_rows row was deleted -> MUST stay parked.
         insert_refused(&conn, "chat:deadbeefdeadbeefdeadbeefdeadbeef", 8);
 
-        // 9: held chat:* avatar for left chat -> MUST stay parked.
+        // 9: left chat:* avatar -> MUST stay parked.
         let left_chat_owner: String = conn
             .query_row(
                 "SELECT 'chat:' || lower(hex(presentation_row_epoch)) FROM chat_list_rows WHERE group_id_hex = 'left-chat'",
@@ -5207,6 +5242,16 @@ mod poll_response_edge_tests {
             )
             .unwrap();
         insert_refused(&conn, &left_chat_owner, 9);
+
+        // 12: live pending-invite chat:* avatar -> MUST requeue.
+        let pending_chat_owner: String = conn
+            .query_row(
+                "SELECT 'chat:' || lower(hex(presentation_row_epoch)) FROM chat_list_rows WHERE group_id_hex = 'pending-chat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        insert_refused(&conn, &pending_chat_owner, 12);
 
         run_through(&mut conn, 275).unwrap();
 
@@ -5231,8 +5276,8 @@ mod poll_response_edge_tests {
         );
         assert_eq!(
             state_for(3),
-            (4, None, 2, true),
-            "pending-chat identity must stay parked"
+            (1, Some(0), 0, false),
+            "live pending-chat identity must requeue"
         );
         assert_eq!(
             state_for(4),
@@ -5263,6 +5308,21 @@ mod poll_response_edge_tests {
             state_for(9),
             (4, None, 2, true),
             "left chat avatar must stay parked"
+        );
+        assert_eq!(
+            state_for(10),
+            (4, None, 2, true),
+            "drifted account_groups=left identity must stay parked"
+        );
+        assert_eq!(
+            state_for(11),
+            (4, None, 2, true),
+            "drifted account_groups=left chat avatar must stay parked"
+        );
+        assert_eq!(
+            state_for(12),
+            (1, Some(0), 0, false),
+            "live pending-chat avatar must requeue"
         );
     }
 

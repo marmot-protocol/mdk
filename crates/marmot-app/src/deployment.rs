@@ -29,12 +29,18 @@ pub struct MarmotDeployment {
     /// primary upload, runs a bounded best-effort mirror to a receiver-fetchable
     /// server here (preferring one also in group endpoints) when the winning
     /// primary server is not in this receiver-fetchable subset, and falls back
-    /// here only if every usable group endpoint fails. Encrypted attachment
-    /// and ratchet-tree fetches never follow redirects.
+    /// here only if every usable group endpoint fails. These endpoints are also
+    /// trusted origins for automatic `RemoteImage` avatar fetches (whose
+    /// redirects may lead to other hosts on the same registrable domain,
+    /// scheme, and port); encrypted attachment and ratchet-tree downloads keep
+    /// their existing redirect policy unchanged.
     pub new_group_media_endpoints: Vec<String>,
     /// Blossom server for encrypted group images. Group state records no
-    /// server, so every client sharing a group must use the same one.
-    /// Encrypted group-image fetches never follow redirects.
+    /// server, so every client sharing a group must use the same one. This
+    /// endpoint is also a trusted origin for automatic `RemoteImage` avatar
+    /// fetches (whose redirects may lead to other hosts on the same registrable
+    /// domain, scheme, and port); encrypted group-image downloads keep their
+    /// existing redirect policy unchanged.
     pub group_image_endpoint: Option<String>,
     /// Public profile-image upload server. The resulting URL is published in
     /// kind:0 metadata. Peers' avatars load from their own profile URL, and
