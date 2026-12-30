@@ -64,6 +64,9 @@ pub(super) struct RecheckPlan {
     /// under its revision: a pass made due during the quantum (an epoch gap,
     /// explicit repair, a long cooldown) runs again as requested.
     pub(super) pass: RecoveryRecheckPass,
+    /// Whether recording freshly read relay caps during `begin` re-armed any
+    /// parked recovery units on this relay (mdk#5208).
+    pub(super) caps_rearmed: bool,
 }
 
 /// What settling a re-check quantum did.
@@ -368,8 +371,10 @@ pub(super) fn begin(
     {
         return Ok(None);
     }
+    let mut caps_rearmed = false;
     if let Some(read) = caps.map(recovery_caps) {
         let rearmed = app.record_recovery_relay_caps(&key.relay, Some(read), now)?;
+        caps_rearmed = rearmed > 0;
         admission.invalidate_debt();
         super::audit::rearmed(
             turn.audit,
@@ -452,6 +457,7 @@ pub(super) fn begin(
             foreground: false,
         },
         pass,
+        caps_rearmed,
     }))
 }
 

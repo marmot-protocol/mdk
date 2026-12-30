@@ -1177,6 +1177,7 @@ struct SettledUnit {
     outcome: RecoveryUnitOutcome,
     recheck_moved: bool,
     recheck_complete: bool,
+    recheck_caps_rearmed: bool,
     mark_served: bool,
 }
 
@@ -1339,6 +1340,7 @@ impl LaneOutcome {
                 outcome: RecoveryUnitOutcome::LocalFailure,
                 recheck_moved: false,
                 recheck_complete: false,
+                recheck_caps_rearmed: false,
                 mark_served: false,
             }],
             false,
@@ -1407,6 +1409,9 @@ struct PreparedPick {
     /// Whether the survey met a relay's stored cooldown and added it to the
     /// reconnects.
     stored_cooldowns: bool,
+    /// Wake generation snapshotted BEFORE the async survey turn so any wake
+    /// arriving during the survey invalidates cached recheck reuse (mdk#5208).
+    wake_gen: u64,
     raw_hints: PriorityHints,
     hints: PriorityHints,
     admission_due: Option<u64>,
@@ -1823,6 +1828,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 outcome,
                 recheck_moved: false,
                 recheck_complete: false,
+                recheck_caps_rearmed: false,
                 mark_served: false,
             }],
             true,
@@ -1973,6 +1979,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         outcome,
                         recheck_moved: false,
                         recheck_complete: false,
+                        recheck_caps_rearmed: false,
                         mark_served: index > 0,
                     });
                 }
@@ -2684,6 +2691,7 @@ impl<H: RunnerHost> LaneContext<H> {
         let open = self.open.clone();
         let raced = self.take_raced(&candidate.key.route);
         let duration_ms = elapsed_ms(started);
+        let caps_rearmed = plan.caps_rearmed;
         let settled_routes = BTreeSet::from([plan.compare.key.route.clone()]);
         let settled = match self
             .host
@@ -2754,6 +2762,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 outcome: settled.outcome,
                 recheck_moved: settled.moved,
                 recheck_complete: settled.complete,
+                recheck_caps_rearmed: caps_rearmed,
                 mark_served: false,
             }],
             true,
@@ -3110,6 +3119,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         && settled.iter().all(|unit| {
                             unit.candidate.recheck
                                 && unit.recheck_complete
+                                && !unit.recheck_caps_rearmed
                                 && unit
                                     .report
                                     .as_ref()
@@ -3452,6 +3462,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &mut self,
         pass: Option<&PassBound>,
     ) -> Result<PreparedPick, PrepareExit> {
+        let wake_gen = *self.wake.borrow();
+        let raw_hints = self.hints.borrow().clone();
         let admission::Drained {
             due: admission_due,
             stalled,
@@ -3709,7 +3721,6 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if let Some(exit) = self.report_pause(survey.paused_until, now).await {
             return Err(exit);
         }
-        let raw_hints = self.hints.borrow().clone();
         let mut hints = raw_hints.clone();
         hints.held.extend(std::mem::take(&mut survey.held_frames));
         hints.window.append(&mut survey.window);
@@ -3737,6 +3748,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         Ok(PreparedPick {
             survey,
             stored_cooldowns,
+            wake_gen,
             raw_hints,
             hints,
             admission_due,
@@ -3790,6 +3802,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             && current_scope == WakeScope::AllDebt
             && current_scope == plan.wake_scope
             && *self.wake.borrow() == plan.wake_gen
+            && !self.wake.has_changed().unwrap_or(false)
             && *self.hints.borrow() == plan.raw_hints
             && now >= plan.surveyed_at
             && now.saturating_sub(plan.surveyed_at) <= MAX_CACHED_RECHECK_PLAN_AGE_SECS
@@ -3809,6 +3822,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             && current_fence_due == plan.fence_due
             && plan.fence_due.is_none_or(|due| now < due)
             && plan.admission_due.is_none_or(|due| now < due)
+            && plan.probe_due.is_none_or(|due| now < due)
             && plan.paused_until.is_none_or(|until| now >= until);
         if !still_valid {
             self.cached_rechecks = None;
@@ -3872,6 +3886,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         }
         let PreparedPick {
             mut survey,
+            wake_gen,
             raw_hints,
             hints,
             admission_due,
@@ -3932,7 +3947,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             surveyed_at: now,
                             admission_due,
                             wake_scope,
-                            wake_gen: *self.wake.borrow(),
+                            wake_gen,
                             connectivity_gen: self.seen_connectivity_restored,
                             renew_windows_gen: self.seen_renew_windows,
                             fence_due: self.host.next_fence_expiration(),

@@ -2745,3 +2745,142 @@ async fn recheck_plan_cache_invalidates_on_staged_events_debt_pause_and_relay_ch
         let _ = task.await;
     }
 }
+
+/// mdk#5208: verify the three scheduling invalidation invariants directly:
+/// 1. `recheck_caps_rearmed` on a settled clean recheck drops `cached_rechecks`
+///    so newly re-armed sibling debt runs before the next cached recheck.
+/// 2. `plan.probe_due` expires `cached_rechecks` as soon as `now >= probe_due`.
+/// 3. A wake arriving after `plan.wake_gen` was snapshotted before the survey
+///    invalidates `cached_rechecks` even if a clean completion wins biased select.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_recheck_plan_invalidates_on_caps_rearm_probe_due_and_pending_wake() {
+    let (account, clock, t0) = timed_account();
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    record_caps(&account.app, RELAY, caps(500, true), t0);
+    let route_a = group(0xC1);
+    let route_b = group(0xC2);
+    for route in [&route_a, &route_b] {
+        account.goal(route, t0 - DAY);
+        account.live_boundary(route, RELAY, t0 - DAY, t0 - 1);
+        account.rechecked(route, RELAY, t0 - RUNNER_RECHECK_INTERVAL_SECS);
+        account.recheck_due(route);
+    }
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route_a, &[RELAY]), required(&route_b, &[RELAY])],
+        &[&relay],
+    );
+    host.tails.stand(&route_a, RELAY, t0);
+    host.tails.stand(&route_b, RELAY, t0);
+
+    let survey = host.survey(test_policy()).await;
+    assert_eq!(survey.rechecks.len(), 2);
+    let cand_a = survey.rechecks[0].clone();
+    let cand_b = survey.rechecks[1].clone();
+
+    // 1. `recheck_caps_rearmed == true` invalidates `cached_rechecks`.
+    {
+        let (mut runner, _handle) = runner(&host, test_policy());
+        runner.cached_rechecks = Some(CachedRecheckPlan {
+            rechecks: vec![cand_b.clone()],
+            probe_due: None,
+            paused_until: None,
+            raw_hints: PriorityHints::default(),
+            surveyed_at: t0,
+            admission_due: None,
+            wake_scope: WakeScope::AllDebt,
+            wake_gen: *runner.wake.borrow(),
+            connectivity_gen: runner.seen_connectivity_restored,
+            renew_windows_gen: runner.seen_renew_windows,
+            fence_due: None,
+        });
+        let meta = LaneMeta {
+            relay: RELAY.to_owned(),
+            groups: Vec::new(),
+            unit_keys: vec![cand_a.key.clone()],
+            probe_since: None,
+            heard_retry: false,
+            connectivity_gen: runner.seen_connectivity_restored,
+        };
+        let mut in_flight = InFlightLanes::default();
+        in_flight.insert(&meta);
+        let outcome = LaneOutcome::ran_units(
+            meta,
+            vec![SettledUnit {
+                candidate: cand_a,
+                report: None,
+                outcome: RecoveryUnitOutcome::NoProgress,
+                recheck_moved: true,
+                recheck_complete: true,
+                recheck_caps_rearmed: true,
+                mark_served: false,
+            }],
+            true,
+            false,
+            quantum::BatchSuppression::None,
+        );
+        runner.finish_background_lane(outcome, &mut in_flight);
+        assert!(
+            runner.cached_rechecks.is_none(),
+            "caps re-arming during a clean recheck must invalidate cached_rechecks"
+        );
+    }
+
+    // 2. `probe_due` expires `cached_rechecks` when `now >= probe_due`.
+    {
+        let (mut runner, _handle) = runner(&host, test_policy());
+        runner.cached_rechecks = Some(CachedRecheckPlan {
+            rechecks: vec![cand_b.clone()],
+            probe_due: Some(t0 + 10),
+            paused_until: None,
+            raw_hints: PriorityHints::default(),
+            surveyed_at: t0,
+            admission_due: None,
+            wake_scope: WakeScope::AllDebt,
+            wake_gen: *runner.wake.borrow(),
+            connectivity_gen: runner.seen_connectivity_restored,
+            renew_windows_gen: runner.seen_renew_windows,
+            fence_due: None,
+        });
+        clock.advance_to(t0 + 10);
+        let mut lanes = tokio::task::JoinSet::new();
+        let mut in_flight = InFlightLanes::default();
+        let cancel = CancellationToken::new();
+        let exit = runner.try_take_cached_rechecks(&mut lanes, &mut in_flight, &cancel, &cancel);
+        assert!(
+            exit.is_none() && runner.cached_rechecks.is_none(),
+            "cached_rechecks must expire once now >= probe_due"
+        );
+    }
+
+    // 3. Interleaved wake arriving after `plan.wake_gen` snapshot invalidates
+    //    `cached_rechecks` even before the select! wake arm runs.
+    {
+        let (mut runner, handle) = runner(&host, test_policy());
+        let snapshotted_wake_gen = *runner.wake.borrow_and_update();
+        runner.cached_rechecks = Some(CachedRecheckPlan {
+            rechecks: vec![cand_b],
+            probe_due: None,
+            paused_until: None,
+            raw_hints: PriorityHints::default(),
+            surveyed_at: clock.now(),
+            admission_due: None,
+            wake_scope: WakeScope::AllDebt,
+            wake_gen: snapshotted_wake_gen,
+            connectivity_gen: runner.seen_connectivity_restored,
+            renew_windows_gen: runner.seen_renew_windows,
+            fence_due: None,
+        });
+        // Simulate a wake arriving while a survey/lane was in flight.
+        handle.wake_only();
+        let mut lanes = tokio::task::JoinSet::new();
+        let mut in_flight = InFlightLanes::default();
+        let cancel = CancellationToken::new();
+        let exit = runner.try_take_cached_rechecks(&mut lanes, &mut in_flight, &cancel, &cancel);
+        assert!(
+            exit.is_none() && runner.cached_rechecks.is_none(),
+            "wake arriving after snapshotted wake_gen must invalidate cached_rechecks"
+        );
+    }
+}
