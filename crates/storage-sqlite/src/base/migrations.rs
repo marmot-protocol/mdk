@@ -566,6 +566,8 @@ register_migrations! {
     mod migration_0272_explicit_avatar_approvals;
     #[path = "migrations/0273_sibling_recovery_runtime.rs"]
     mod migration_0273_sibling_recovery_runtime;
+    #[path = "migrations/0274_sibling_recovery_phase2.rs"]
+    mod migration_0274_sibling_recovery_phase2;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

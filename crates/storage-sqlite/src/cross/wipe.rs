@@ -474,8 +474,10 @@ fn retire_device_sync_preparations(
         DELETE FROM private_key_packages_received WHERE taken_at IS NULL;
         DELETE FROM private_key_package_requests;
         DELETE FROM sibling_welcomes_received;
+        DELETE FROM sibling_recovery_auto_state;
         DELETE FROM sibling_recovery_episodes;
         DELETE FROM sibling_recovery_coordinator_state;
+        DELETE FROM sibling_recovery_group_commits;
         DELETE FROM sibling_recovery_welcomes_stashed;
         DELETE FROM held_ratchet_tree_welcomes WHERE kind = 'sibling';
         DELETE FROM expired_ratchet_tree_invites WHERE kind = 'sibling';
@@ -577,8 +579,10 @@ fn wipe_terminal_hop_state_tx(
     )?;
     for table in [
         "app_invite_plans",
+        "sibling_recovery_auto_state",
         "sibling_recovery_episodes",
         "sibling_recovery_coordinator_state",
+        "sibling_recovery_group_commits",
         "sibling_recovery_welcomes_stashed",
     ] {
         deleted = deleted.saturating_add(
@@ -701,8 +705,10 @@ fn forget_single_hop_tx(
         "history_deliveries_owed",
         "history_deliveries_parked",
         "history_delivery_sends",
+        "sibling_recovery_auto_state",
         "sibling_recovery_episodes",
         "sibling_recovery_coordinator_state",
+        "sibling_recovery_group_commits",
         "sibling_recovery_welcomes_stashed",
         "app_invite_plans",
         "app_pending_welcome_delivery",

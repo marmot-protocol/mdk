@@ -20,6 +20,7 @@ pub enum SiblingRecoveryRole {
 pub enum SiblingRecoveryTrigger {
     Manual,
     UnrecoverableFastPath,
+    Automatic,
 }
 
 /// Lifecycle stage of a `kind 479` sibling recovery episode.
@@ -65,6 +66,8 @@ pub enum SiblingRecoveryReason {
     NotActiveLeaf,
     NotMember,
     CommitCooldown,
+    GroupCommitRateCap,
+    AutomaticBudgetExhausted,
     Expired,
     SourceMismatch,
     BranchMoved,
@@ -97,10 +100,14 @@ mod tests {
         assert_enum_catalog(&V5_SCHEMA, "Operational_siblingRecoveryRole", &roles);
 
         use SiblingRecoveryTrigger as Trigger;
-        let triggers = [Trigger::Manual, Trigger::UnrecoverableFastPath];
+        let triggers = [
+            Trigger::Manual,
+            Trigger::UnrecoverableFastPath,
+            Trigger::Automatic,
+        ];
         for trigger in triggers {
             match trigger {
-                Trigger::Manual | Trigger::UnrecoverableFastPath => {}
+                Trigger::Manual | Trigger::UnrecoverableFastPath | Trigger::Automatic => {}
             }
         }
         assert_enum_catalog(&V5_SCHEMA, "Operational_siblingRecoveryTrigger", &triggers);
@@ -169,6 +176,8 @@ mod tests {
             Reason::NotActiveLeaf,
             Reason::NotMember,
             Reason::CommitCooldown,
+            Reason::GroupCommitRateCap,
+            Reason::AutomaticBudgetExhausted,
             Reason::Expired,
             Reason::SourceMismatch,
             Reason::BranchMoved,
@@ -194,6 +203,8 @@ mod tests {
                 | Reason::NotActiveLeaf
                 | Reason::NotMember
                 | Reason::CommitCooldown
+                | Reason::GroupCommitRateCap
+                | Reason::AutomaticBudgetExhausted
                 | Reason::Expired
                 | Reason::SourceMismatch
                 | Reason::BranchMoved

@@ -894,3 +894,40 @@ fn withdrawn_and_size_rows_are_group_scoped_and_pair_size_with_reason() {
         reject(name, &account_scoped);
     }
 }
+
+#[test]
+fn sibling_recovery_phase2_trigger_and_reasons_round_trip() {
+    for (role, stage, trigger, reason) in [
+        ("requester", "probe_sent", Some("automatic"), None),
+        (
+            "requester",
+            "refused",
+            Some("automatic"),
+            Some("automatic_budget_exhausted"),
+        ),
+        (
+            "coordinator",
+            "refused",
+            None,
+            Some("group_commit_rate_cap"),
+        ),
+    ] {
+        let mut row = fixture("recording_started");
+        row["group_ref"] =
+            json!("1e50a718a6a13c6bac32359e1bdadfacb0a3e41845081b0dfdeb197bfb648b10");
+        let mut event = json!({
+            "type": "sibling_recovery_changed",
+            "role": role,
+            "stage": stage,
+            "request_ref": "0000000000000000000000000000000000000000000000000000000000000000"
+        });
+        if let Some(trigger) = trigger {
+            event["trigger"] = json!(trigger);
+        }
+        if let Some(reason) = reason {
+            event["outcome_reason"] = json!(reason);
+        }
+        row["event"] = event;
+        assert_round_trip(&row);
+    }
+}

@@ -477,7 +477,7 @@ impl AppClient {
             if let Some(requested) = storage.private_key_package_earliest_request()? {
                 at(requested.saturating_add(super::private_key_packages::REQUEST_INTERVAL_SECS));
             }
-            if let Some(next_sibling_recovery) = storage.sibling_recovery_next_deadline_secs()? {
+            if let Some(next_sibling_recovery) = self.sibling_recovery_next_due_secs(&storage)? {
                 at(next_sibling_recovery);
             }
             for next in self

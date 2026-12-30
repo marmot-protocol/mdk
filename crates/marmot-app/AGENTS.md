@@ -547,17 +547,22 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   the Add after it runs its own refusal check. Keep the wait memory-only; a restart or a changed expiry starts it
   again.
 - Coordinate trusted device-group sibling chat healing (`kind 479`, `mdk#5252`) in `client/sibling_recovery.rs`. Manual
-  resync (`request_sibling_chat_resync`) and the `Unrecoverable` fast-path broadcast a read-only `Probe`, settle
-  responses (4 s after the first corroborated reply, up to 20 s max, ranking `(corroborated > uncorroborated, highest
-  epoch, lowest DeviceSlotId)`, with `already_converged` winning unless a corroborated sibling is strictly ahead of the
-  probed epoch), durably persist one self-signed `Grant` before sending (preventing duplicate grants on
-  restart), enforce a durable 600 s per-`(group, target)` coordinator Commit cooldown and local epoch-gap check, reuse
-  `SiblingWelcomeV4` + Policy A Blossom ratchet-tree upload/fetch, retire expired stored offers on startup and
-  maintenance, queue scoped delta `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch once
-  `RecoverMembers` confirms, mark only confirmed-missing covered fork-local own messages with
-  `SIBLING_RECOVERY_FORK_UNDELIVERED_REASON` on install (keeping unverified notices presentation-only), and fall back
-  to `#2672` NIP-59 (`kind 1159`) for `Unrecoverable` copies when no healthy sibling heals the group. Ordinary
-  `kind 461` sibling Welcomes stay 100% D72-locked.
+  resync (`request_sibling_chat_resync`), the `Unrecoverable` fast-path, and Phase 2 automatic pull-on-`NeedsDeepRepair`
+  (armed only after `account_recovery_epoch_gaps` parks as `NeedsDeepRepair` plus a durable randomized 30–180 s jitter
+  surfaced via `worker_due.rs`, bounded to `MAX_AUTOMATIC_EPISODES = 2` per `(group_id, stalled_epoch, local_state_token)`
+  with zero restart rearm and disabled under `CursorPersistence::Frozen` / `MaintenancePasses::Frozen`) broadcast a
+  read-only `Probe`, settle responses (4 s after the first corroborated reply, up to 20 s max, ranking
+  `(corroborated > uncorroborated, highest epoch, lowest DeviceSlotId)`, with `already_converged` winning unless a
+  corroborated sibling is strictly ahead of the probed epoch and stopping Phase 2 automatic probing cleanly), durably
+  persist one self-signed `Grant` before sending (preventing duplicate grants on restart), enforce BOTH a durable 600 s
+  per-`(group, target)` coordinator Commit cooldown AND a durable rolling-window per-group Commit rate cap
+  (`sibling_recovery_group_commits`) plus local epoch-gap checks, reuse `SiblingWelcomeV4` + Policy A Blossom
+  ratchet-tree upload/fetch, retire expired stored offers on startup and maintenance, queue scoped delta
+  `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch once `RecoverMembers` confirms, mark only
+  confirmed-missing covered fork-local own messages with `SIBLING_RECOVERY_FORK_UNDELIVERED_REASON` on install (keeping
+  unverified notices presentation-only), and fall back to `#2672` NIP-59 (`kind 1159`) for `Unrecoverable` copies when
+  no healthy sibling heals the group. Hybrid install consent is identical in Phase 1 and Phase 2; ordinary `kind 461`
+  sibling Welcomes stay 100% D72-locked.
 - Send a chat's history to a sibling only as sealed history deliveries (mdk#2628 4.2b and 4.2c, D76, D77,
   `src/history_delivery.rs` for the format, `src/client/history_delivery.rs` for both sides). Only the adder sends: the engine records each
   sibling an own confirmed Commit adds (`SiblingAddStorage`), and maintenance owes each its chat's history

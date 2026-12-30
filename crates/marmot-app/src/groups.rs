@@ -1436,6 +1436,7 @@ pub struct GroupRecoveryStatus {
 pub enum SiblingChatRecoveryTrigger {
     Manual,
     Unrecoverable,
+    Automatic,
 }
 
 /// Current phase of a trusted device-group sibling chat recovery episode.
