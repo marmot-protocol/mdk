@@ -46,6 +46,7 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   [moderation reports to the operator](#moderation-reports-to-the-operator),
   [stickers](#stickers), [emoji sets](#emoji-sets),
   [history may be incomplete notices](#history-may-be-incomplete-notices),
+  [sibling device-group chat healing](#sibling-device-group-chat-healing),
   [ReInit lineage and continuity](#reinit-lineage-and-continuity),
   [Push v2 server KEM configuration](#push-v2-server-kem-configuration)
 - Media: [file-backed media upload](#file-backed-media-upload),
@@ -2506,6 +2507,38 @@ Hosts use the existing Repair action to rearm an eligible parked episode; restar
 A reachable eligible admin and eventual delivery are required. Usable forks still need explicit replacement
 consent, and pruned epoch secrets are not restored. See the
 [automatic rejoin contract](../../docs/marmot-architecture/invitation-recovery.md#automatic-rejoin-of-an-unrecoverable-copy).
+
+## Sibling device-group chat healing
+
+When a linked device's copy of a chat lags behind or forks from another trusted device of the same account, MDK can
+heal the chat through the account's trusted device group:
+
+- `request_sibling_chat_resync(account_ref, group_id_hex)` triggers a manual healing episode for `group_id_hex` (opaque
+  variable-length MLS `GroupId`, not the 32-byte Nostr routing handle). It attempts to broadcast a read-only probe
+  inside the account's trusted device group and returns the updated `GroupRecoveryStatusFfi`. Calling it again while an
+  unexpired `Probing`, `Granted`, or `AwaitingConfirmation` episode is already in flight is idempotent and returns the
+  current status without issuing a duplicate probe. Check `sibling_recovery.state` on a successful return: it may
+  already be terminal (`NoHealthySibling` when the roster has no linked siblings, or `Failed` if publishing the probe
+  failed) rather than `Probing`. It fails with `MarmotKitError::Refused` carrying `roster_unsupported` (device groups
+  disabled), `not_trusted_device_group` (no trusted device group yet), `device_group_forbidden` (`group_id_hex` names
+  the device group itself), or `sender_not_tagged` (this device's leaf does not carry its device tag yet; retry after
+  device-group sync settles).
+- `GroupRecoveryStatusFfi.sibling_recovery` holds `Option<SiblingChatRecoveryStatusFfi>` (`None` when no episode has
+  run for the group), with `state` (`SiblingChatRecoveryStateFfi`: `Probing`, `Granted`, `AwaitingConfirmation`,
+  `Healed`, `AlreadyConverged`, `RequiresAdminResync`, `NoHealthySibling`, `FallbackNip59`, `Failed`), `trigger`
+  (`SiblingChatRecoveryTriggerFfi`: `Manual`, `Unrecoverable`, `Automatic`), Unix-second timestamps `started_at` and
+  `updated_at`, `confirmed_missing_own_message_ids`, `delivery_unverified`, and `requires_admin_resync`.
+- Re-read `group_recovery_status` on `MarmotEventFfi::GroupStateUpdated`. When `state` is `AwaitingConfirmation`,
+  `SiblingChatRecoveryStatusFfi` does not carry a `welcome_id_hex` identifying a specific entry in `rejoin_invitations`;
+  present the pending authenticated offers in `rejoin_invitations` (showing each offer's authenticated inviter) and
+  require explicit user consent via `confirm_group_rejoin` or `decline_group_rejoin` before replacing a usable local
+  copy.
+- `confirmed_missing_own_message_ids` lists own sent message ids definitively confirmed absent within the coordinator's
+  covered history floor (preserved locally and never auto-resent); `delivery_unverified` is a presentation-only notice
+  that some local own messages exceeded the probe window or predated the coordinator's history floor. When
+  `requires_admin_resync` is `true` (or `state` is `RequiresAdminResync`), no sibling holds authority to heal the chat
+  and an admin re-sync is needed. Keep message ids out of logs and analytics. C callers: see the
+  [C guide](../marmot-c/README.md#sibling-device-group-chat-healing).
 
 While unresolved epoch-gap recovery covers a group's current local epoch, the group may
 have moved past this device. Group changes (invite, remove, admin changes, profile, image,

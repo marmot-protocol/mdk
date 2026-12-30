@@ -1338,7 +1338,7 @@ Write the account's invite deliveries (mdk#1706) to required `out`, which is cle
 
 ### `marmot_group_recovery_status`
 
-Query advisory membership health and pending rejoin offers. Free with `marmot_group_recovery_status_free`.
+Query advisory membership health, pending rejoin offers, and optional `sibling_recovery` (`MarmotSiblingChatRecoveryStatus`, NULL when no sibling recovery episode exists for this group). Free with `marmot_group_recovery_status_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_recovery_status)
 
@@ -2310,6 +2310,12 @@ Register up to 16 visible avatar targets without awaiting HTTP. Free the returne
 Explicit user tap to load up to 16 opaque avatar targets, bypassing automatic fetch policy holds and persisting owner approval in MDK's local account store without awaiting HTTP. Free the returned list with `marmot_avatar_asset_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrequest_explicit_avatar_assets)
+
+### `marmot_request_sibling_chat_resync`
+
+Blocking call on the account worker that requests trusted device-group sibling chat healing for `group_id_hex` (a variable-length opaque MLS `GroupId`, not a 32-byte Nostr route id) and writes an owned `MarmotGroupRecoveryStatus` to required `out` (cleared before client work). Free with `marmot_group_recovery_status_free`, which also releases the embedded nullable `sibling_recovery` pointer and its `confirmed_missing_own_message_ids` array.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrequest_sibling_chat_resync)
 
 ### `marmot_read_avatar_assets`
 

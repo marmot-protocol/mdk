@@ -1439,7 +1439,7 @@ Whether each of the account's invites reached the invited account's inbox relays
 
 **Current.**
 
-Re-read on GroupStateUpdated; display uncertainty separately from whether the user accepted the original invitation. `history_may_be_incomplete` and `history_notice_ids` report recovery parked on this group's own history; account-wide occurrences are listed only by `history_notices`, and each id can be passed to `dismiss_history_notice`.
+Re-read on GroupStateUpdated; display uncertainty separately from whether the user accepted the original invitation. `history_may_be_incomplete` and `history_notice_ids` report recovery parked on this group's own history; account-wide occurrences are listed only by `history_notices`, and each id can be passed to `dismiss_history_notice`. `sibling_recovery` carries the live `SiblingChatRecoveryStatusFfi` for the latest trusted device-group sibling chat healing episode when one exists for this group (`None` otherwise).
 
 ### `Marmot::confirm_group_rejoin`
 
@@ -1452,6 +1452,12 @@ Call only after explicit user consent to replace the active copy. Show the offer
 **Current.**
 
 Decline a proposed recovery rejoin.
+
+### `Marmot::request_sibling_chat_resync`
+
+**Current.**
+
+Explicitly request trusted device-group sibling chat healing for `group_id_hex` (a variable-length opaque MLS `GroupId`, not the 32-byte Nostr routing handle). Broadcasts a read-only probe inside the account's trusted device group and returns the updated `GroupRecoveryStatusFfi` with its `sibling_recovery` field populated. Idempotent while an unexpired `Probing`, `Granted`, or `AwaitingConfirmation` episode is already in flight. Callers must inspect `sibling_recovery.state` on a successful return: it is `Probing` when a probe was sent, `NoHealthySibling` when the roster has no linked siblings, or `Failed` if the probe publish failed. Fails with `MarmotKitError::Refused` and one of four codes: `roster_unsupported` (device groups are disabled for this runtime), `not_trusted_device_group` (no trusted device group yet; link a device first), `device_group_forbidden` (`group_id_hex` names the device group itself), or `sender_not_tagged` (this device's leaf does not carry its device tag yet; retry once device-group sync settles). Runs on the account worker; re-read `group_recovery_status` on `GroupStateUpdated`. See [sibling device-group chat healing](README.md#sibling-device-group-chat-healing).
 
 ### `Marmot::pending_external_tree_invites`
 

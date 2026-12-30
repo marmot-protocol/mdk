@@ -34,7 +34,8 @@ per feature.
   [Markdown rendering](#markdown-rendering), [identity references and pseudonyms](#identity-references-and-pseudonyms),
   [KeyPackage inventory](#keypackage-inventory), [invitation lookup outcomes](#invitation-lookup-outcomes), [selected chat-list presentation](#selected-chat-list-presentation),
   [chat screens and avatars](#chat-screens-and-avatars), [advanced timeline search](#advanced-timeline-search),
-  [history may be incomplete notices](#history-may-be-incomplete-notices), [blocked leaves](#blocked-leaves),
+  [history may be incomplete notices](#history-may-be-incomplete-notices),
+  [sibling device-group chat healing](#sibling-device-group-chat-healing), [blocked leaves](#blocked-leaves),
   [ReInit lifecycle and continuity](#reinit-lifecycle-and-continuity),
   [group reporting](#group-reporting),
   [turning on account devices](#turning-on-account-devices),
@@ -918,6 +919,20 @@ announces a direct one, and `marmot_acknowledge_change_not_delivered` clears one
 Automatic Unrecoverable rejoin runs inside the account workers; C hosts keep their existing group-state
 subscriptions. See the [shared automatic rejoin contract](../../docs/marmot-architecture/invitation-recovery.md#automatic-rejoin-of-an-unrecoverable-copy)
 for authorization, history retention and availability requirements.
+
+## Sibling device-group chat healing
+
+`marmot_request_sibling_chat_resync` blocks on the account worker, validates `group_id_hex` as a variable-length
+opaque MLS `GroupId`, broadcasts a read-only probe inside the account's trusted device group, and writes an owned
+`MarmotGroupRecoveryStatus` to required `out` (cleared before client work). `MarmotGroupRecoveryStatus` appends an
+embedded nullable `MarmotSiblingChatRecoveryStatus *sibling_recovery` (NULL when no sibling recovery episode exists
+for the group), carrying `MarmotSiblingChatRecoveryState state`, `MarmotSiblingChatRecoveryTrigger trigger`,
+`uint64_t started_at`, `uint64_t updated_at`, `char **confirmed_missing_own_message_ids` with
+`uintptr_t confirmed_missing_own_message_ids_len`, `bool delivery_unverified`, and `bool requires_admin_resync`.
+Release the entire `MarmotGroupRecoveryStatus` root (including `sibling_recovery` and its message-id array) once with
+`marmot_group_recovery_status_free`; do not free `sibling_recovery` directly. Re-read `marmot_group_recovery_status`
+on `MARMOT_EVENT_GROUP_STATE_UPDATED`. See the
+[shared contract](../marmot-uniffi/README.md#sibling-device-group-chat-healing).
 
 ## Blocked leaves
 

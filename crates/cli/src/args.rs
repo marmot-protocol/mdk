@@ -922,6 +922,14 @@ pub(crate) enum GroupsCommand {
         group_id: String,
     },
     #[command(
+        name = "resync-from-device",
+        about = "Request trusted device-group sibling chat resync from another linked device (requires wnd)"
+    )]
+    ResyncFromDevice {
+        #[arg(help = "Group id to resync")]
+        group_id: String,
+    },
+    #[command(
         name = "confirm-rejoin",
         about = "Replace the local group copy with a reviewed rejoin offer; needs the exact offer id and token"
     )]
