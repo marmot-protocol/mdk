@@ -2317,24 +2317,34 @@ fn permission_loss_during_live_delayed_lookup_preserves_marker_through_resume() 
     assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
 
     // Permission drops while the lookup is in flight; `fail_attachment_acquisition`
-    // refunds the interrupted attempt into `state=5` while preserving
+    // refunds both `attempts` (so retry backoff does not compound) and
+    // `acquisition_attempts` into `state=5` while preserving
     // `untrusted_host_blocked=1`.
     app.pause_automatic_attachments(35).unwrap();
     assert!(app.fail_attachment_acquisition(&job, Some(400)).unwrap());
-    assert_eq!(host_row(&store, &asset), (5, None, 1, 4, 3));
+    assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
 
     // Permission returns after the 5-minute window: restores `state=2` with
-    // the delayed marker intact.
+    // the delayed marker and uncompounded `attempts=3` intact.
     assert_eq!(app.resume_permitted_attachments(400, [true; 4]).unwrap(), 1);
-    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 4, 3));
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
 
-    // Next claim keeps `untrusted_host_blocked=1`, and a final 404 refunds
-    // attempt 4 back to 3 (`PolicyBlocked`) so an explicit tap readmits cleanly.
+    // Next claim keeps `untrusted_host_blocked=1` and records `attempts=4`, and
+    // a final 404 refunds attempt 4 back to 3 (`PolicyBlocked`) so an explicit
+    // tap readmits cleanly.
     let resumed_job = claim(&app, &asset, 400, 460);
-    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 5, 4));
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    assert_eq!(
+        app.attachment_acquisition_status(&resumed_job.reference)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        4,
+        "retry_at reads attachment_acquisition_status().attempts; permission interruption must not double backoff"
+    );
     app.block_attachment_untrusted_host_with_wait(&resumed_job, 401, true)
         .unwrap();
-    assert_eq!(host_row(&store, &asset), (4, None, 1, 4, 3));
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
     assert_eq!(
         transfer(&app, "perm-loss-live-mirror-lookup", true).state,
         AttachmentTransferState::PolicyBlocked
@@ -2469,8 +2479,9 @@ fn policy_switch_while_permission_paused_clears_delayed_marker_before_ordinary_f
 
 /// mdk#5255: hitting low disk while a delayed mirror lookup is already claimed
 /// (`block_attachment_storage`) must preserve `untrusted_host_blocked=1` across
-/// storage parking and readmission under `TrustedServersOnly`, while clearing
-/// it if policy switches to `AllowSenderLocators`.
+/// storage parking and readmission under `TrustedServersOnly`, while switching
+/// to `AllowSenderLocators` during a live lookup clears the marker on settle
+/// so subsequent ordinary claims do not inherit delayed-mirror refunds.
 #[test]
 fn mid_flight_storage_block_preserves_delayed_mirror_lookup_through_readmission() {
     let (store, app, asset) = requested("mid-flight-storage-mirror-lookup");
@@ -2521,4 +2532,30 @@ fn mid_flight_storage_block_preserves_delayed_mirror_lookup_through_readmission(
         transfer(&app, "mid-flight-storage-mirror-lookup", true).state,
         AttachmentTransferState::PolicyBlocked
     );
+
+    // Policy switch to `AllowSenderLocators` while a delayed lookup is live
+    // pauses the live row and clears `untrusted_host_blocked` when settled via
+    // `block_attachment_storage`, so permission resume opens an ordinary claim.
+    let (store2, app2, asset2) = requested("live-storage-block-policy-switch");
+    app2.enable_attachment_automatic_history(&asset2).unwrap();
+    execute(
+        &store2,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset2.token],
+    );
+    let live_job = claim(&app2, &asset2, 30, 90);
+    app2.set_automatic_fetch_policy(
+        &crate::AutomaticFetchPolicy {
+            host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+            ..crate::AutomaticFetchPolicy::default()
+        },
+        32,
+    )
+    .unwrap();
+    assert!(app2.block_attachment_storage(&live_job, 1024, 35).unwrap());
+    assert_eq!(host_row(&store2, &asset2), (5, None, 0, 3, 3));
+    assert_eq!(app2.resume_permitted_attachments(40, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store2, &asset2), (0, Some(47), 0, 3, 3));
 }
