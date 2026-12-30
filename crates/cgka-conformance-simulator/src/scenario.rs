@@ -1491,6 +1491,43 @@ async fn execute_assertion(
     })
 }
 
+fn is_observe_step(step: &ScenarioStep) -> bool {
+    matches!(
+        step,
+        ScenarioStep::Observe { .. }
+            | ScenarioStep::ObserveExact { .. }
+            | ScenarioStep::ObserveAdminPolicy { .. }
+            | ScenarioStep::ObserveGroupCiphersuite { .. }
+    )
+}
+
+/// Keep timer-driven commits out of observations and the final assertions
+/// that establish convergence. A manual SelfUpdate only schedules work, and
+/// even a later Tick does not guarantee that worker has run. In that case
+/// leave maintenance available to assertions waiting for the update.
+pub(crate) fn actions_with_maintenance_pause(
+    actions: &[crate::CompiledScenarioActionV2],
+) -> impl Iterator<Item = (&crate::CompiledScenarioActionV2, bool)> {
+    let start = actions
+        .iter()
+        .rposition(|action| {
+            !is_observe_step(&action.step) && !matches!(action.step, ScenarioStep::Assert { .. })
+        })
+        .map_or(0, |index| index + 1);
+    let pause_tail = actions[start..]
+        .iter()
+        .any(|action| is_observe_step(&action.step))
+        && !actions[..start]
+            .iter()
+            .any(|action| matches!(action.step, ScenarioStep::SelfUpdate { .. }));
+    actions.iter().enumerate().map(move |(index, action)| {
+        (
+            action,
+            is_observe_step(&action.step) || (pause_tail && index >= start),
+        )
+    })
+}
+
 async fn run_scenario_report_inner(
     spec: &ScenarioSpec,
     expected_trace: Option<ScenarioTrace>,
@@ -1509,8 +1546,9 @@ async fn run_scenario_report_inner(
     // The first action after which a committed roster disagreed with its
     // group's committed membership (mdk#3273 B).
     let mut roster_divergence: Option<(usize, Vec<String>)> = None;
+    let mut maintenance_paused = false;
 
-    for action in &compiled.actions {
+    for (action, want_paused) in actions_with_maintenance_pause(&compiled.actions) {
         let step_started = std::time::Instant::now();
         let step_index = action.schedule.source_step_index;
         let step = &action.step;
@@ -1524,27 +1562,30 @@ async fn run_scenario_report_inner(
                 "scenario action"
             );
         }
-        let step_result = if let Some(group) = action.scenario_group.as_deref() {
-            subject
-                .select_scenario_group(group, matches!(step, ScenarioStep::CreateGroup { .. }))
-                .map_err(|error| subject_step_error(step_index, error))
-        } else {
-            Ok(())
-        };
-        let step_result = match step_result {
-            Ok(()) => {
-                execute_scenario_step(
-                    spec,
-                    step_index,
-                    &action.schedule.action_id,
-                    step,
-                    subject,
-                    &mut outputs,
-                )
-                .await
+        let step_result = async {
+            if want_paused != maintenance_paused {
+                subject
+                    .set_background_maintenance_paused(want_paused)
+                    .await
+                    .map_err(|error| subject_step_error(step_index, error))?;
+                maintenance_paused = want_paused;
             }
-            Err(error) => Err(error),
-        };
+            if let Some(group) = action.scenario_group.as_deref() {
+                subject
+                    .select_scenario_group(group, matches!(step, ScenarioStep::CreateGroup { .. }))
+                    .map_err(|error| subject_step_error(step_index, error))?;
+            }
+            execute_scenario_step(
+                spec,
+                step_index,
+                &action.schedule.action_id,
+                step,
+                subject,
+                &mut outputs,
+            )
+            .await
+        }
+        .await;
         if descriptor.supports(crate::SubjectCapability::StructuralProgress)
             && let Ok(progress) = subject.structural_progress()
         {
@@ -1563,6 +1604,11 @@ async fn run_scenario_report_inner(
             }
         }
         if let Err(error) = step_result {
+            if maintenance_paused {
+                // Preserve the original step failure if cleanup also fails.
+                let _ = subject.set_background_maintenance_paused(false).await;
+                maintenance_paused = false;
+            }
             step_log.push(ScenarioStepLogEntry {
                 step_index,
                 step_type: step.kind().into(),
@@ -1581,6 +1627,12 @@ async fn run_scenario_report_inner(
             status: ScenarioStepStatus::Completed,
             wall_us: elapsed_us(step_started.elapsed()),
         });
+    }
+    if maintenance_paused {
+        subject
+            .set_background_maintenance_paused(false)
+            .await
+            .map_err(|error| subject_step_error(step_log.len() - 1, error))?;
     }
 
     let ScenarioStepOutputs {
@@ -2613,5 +2665,146 @@ mod tests {
         };
 
         assert_eq!(final_planned_recipient_tick(&spec), Some(2));
+    }
+
+    #[tokio::test]
+    async fn runner_pauses_maintenance_across_terminal_assert_and_observe_tail() {
+        #[derive(Default)]
+        struct RecordingSubject {
+            log: Vec<String>,
+            fail_assert: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl ConvergenceSubject for RecordingSubject {
+            fn descriptor(&self) -> SubjectDescriptor {
+                SubjectDescriptor {
+                    adapter: "recording".into(),
+                    adapter_version: "1".into(),
+                    storage_backend: "memory".into(),
+                    capabilities: BTreeSet::from([
+                        SubjectCapability::GroupMutation,
+                        SubjectCapability::TransportDelivery,
+                        SubjectCapability::AssertionEvaluation,
+                        SubjectCapability::ClientStateAssertion,
+                        SubjectCapability::EventObservation,
+                    ]),
+                }
+            }
+
+            async fn self_update(
+                &mut self,
+                _action: crate::SubjectSelfUpdate<'_>,
+            ) -> Result<(), SubjectError> {
+                self.log.push("self_update".into());
+                Ok(())
+            }
+
+            async fn tick(&mut self, _clients: &[String]) -> Result<(), SubjectError> {
+                self.log.push("tick".into());
+                Ok(())
+            }
+
+            fn evaluate_predicate(
+                &mut self,
+                _predicate: &crate::ScenarioPredicateV2,
+            ) -> Result<crate::ScenarioPredicateObservationV2, SubjectError> {
+                self.log.push("assert".into());
+                Ok(crate::ScenarioPredicateObservationV2 {
+                    matched: !self.fail_assert,
+                    actual: serde_json::json!({}),
+                })
+            }
+
+            fn observe(
+                &mut self,
+                _clients: &[String],
+            ) -> Result<Vec<ClientObservation>, SubjectError> {
+                self.log.push("observe".into());
+                Ok(Vec::new())
+            }
+
+            async fn set_background_maintenance_paused(
+                &mut self,
+                paused: bool,
+            ) -> Result<(), SubjectError> {
+                self.log
+                    .push(if paused { "pause" } else { "resume" }.into());
+                Ok(())
+            }
+        }
+
+        let assert_step = ScenarioStep::Assert {
+            assertion: crate::ScenarioAssertionV2::Exactly {
+                predicate: crate::ScenarioPredicateV2::ClientState {
+                    client: "alice".into(),
+                    epoch: Some(1),
+                    member_count: Some(1),
+                },
+            },
+        };
+        let tick = ScenarioStep::Tick {
+            clients: vec!["alice".into()],
+        };
+        let observe = ScenarioStep::Observe {
+            clients: vec!["alice".into()],
+        };
+        let update = ScenarioStep::SelfUpdate {
+            client: "alice".into(),
+            pending: "su-1".into(),
+        };
+        for (steps, fail_assert, expected) in [
+            (
+                vec![tick.clone(), assert_step.clone(), observe.clone()],
+                false,
+                vec!["tick", "pause", "assert", "observe", "resume"],
+            ),
+            (
+                vec![assert_step.clone(), observe.clone()],
+                true,
+                vec!["pause", "assert", "resume"],
+            ),
+            (
+                vec![observe.clone(), tick.clone(), assert_step.clone()],
+                false,
+                vec!["pause", "observe", "resume", "tick", "assert"],
+            ),
+            // A tick can return before a scheduled self-update runs.
+            (
+                vec![update, tick, assert_step, observe],
+                false,
+                vec![
+                    "self_update",
+                    "tick",
+                    "assert",
+                    "pause",
+                    "observe",
+                    "resume",
+                ],
+            ),
+        ] {
+            let spec = ScenarioSpec {
+                name: "terminal-maintenance-pause".into(),
+                spec_version: "3".into(),
+                topology: Default::default(),
+                clients: vec!["alice".into()],
+                steps,
+            };
+            let mut subject = RecordingSubject {
+                fail_assert,
+                ..Default::default()
+            };
+            let report = run_scenario_report_with_subject(&spec, None, Vec::new(), &mut subject)
+                .await
+                .unwrap();
+            assert_eq!(subject.log, expected);
+            assert_eq!(
+                report
+                    .step_log
+                    .iter()
+                    .any(|entry| matches!(entry.status, ScenarioStepStatus::Failed { .. })),
+                fail_assert,
+            );
+        }
     }
 }

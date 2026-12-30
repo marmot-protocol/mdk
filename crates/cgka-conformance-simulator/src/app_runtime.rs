@@ -2887,6 +2887,32 @@ impl ConvergenceSubject for AppRuntimeHarness {
         self.legacy_observations(clients)
     }
 
+    async fn set_background_maintenance_paused(
+        &mut self,
+        paused: bool,
+    ) -> Result<(), SubjectError> {
+        self.set_all_maintenance_paused(paused).await?;
+        if !paused {
+            return Ok(());
+        }
+        // A self-update can finish between the last tick and the pause.
+        // Refresh each group's projection so a stale epoch cannot satisfy
+        // PublicGroupState and skip the catch-up tick before observation.
+        for (label, group_id) in &self.scenario_groups {
+            for participant in self.participants.values_mut() {
+                if participant.online
+                    && participant.runtime.is_some()
+                    && let Err(error) =
+                        refresh_participant_cached_group(participant, label, group_id, false).await
+                {
+                    let _ = self.set_all_maintenance_paused(false).await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn evaluate_predicate(
         &mut self,
         predicate: &crate::ScenarioPredicateV2,
