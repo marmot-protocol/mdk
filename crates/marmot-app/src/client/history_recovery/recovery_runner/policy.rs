@@ -98,7 +98,8 @@ pub(crate) const RUNNER_MAX_EVENT_BYTES_PER_HOUR: u64 = 256 * 1024 * 1024;
 /// One quantum's network deadline.
 pub(crate) const RUNNER_QUANTUM: Duration = Duration::from_secs(10);
 /// One relay request's own timeout. Shorter than [`RUNNER_QUANTUM`], so a
-/// quantum the deadline cut before any answer was preempted, never slow. A
+/// quantum the deadline cut before any answer was preempted, never slow. Every
+/// event restarts it, up to half as long again for the request (mdk#5118). A
 /// comparison of several rounds may take half as long again in all
 /// (`SdkSweepRelay::comparison_timeout`), under [`RUNNER_COMPARE_QUANTUM`].
 pub(crate) const RUNNER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -111,9 +112,10 @@ pub(crate) const RUNNER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`RUNNER_REQUEST_TIMEOUT`]. A comparison that then never converges may be
 /// read as preempted once, and as timed out the next time. When the wait and the
 /// comparison together take more than 7.5 s, the fetch has less than its own
-/// timeout; if the deadline cuts it, the answered comparison counts as one
-/// answer without progress in a debt quantum, and as a slow mark on a group's
-/// route in either kind. The next quantum starts connected.
+/// timeout; if the deadline cuts it before it brought anything, the answered
+/// comparison counts as one answer without progress in a debt quantum, and as a
+/// slow mark on a group's route in either kind. The next quantum starts
+/// connected.
 pub(crate) const RUNNER_COMPARE_QUANTUM: Duration = Duration::from_millis(12_500);
 /// A local failure (staging or a ledger write) holds its unit back in memory,
 /// doubling from the base to the cap, as worker retries do.

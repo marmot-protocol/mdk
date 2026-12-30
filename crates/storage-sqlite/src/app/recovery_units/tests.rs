@@ -282,6 +282,32 @@ fn each_outcome_settles_the_unit_its_relay_and_the_budget() {
             attempts: 2,
         },
         Row {
+            name: "narrowed",
+            earlier: &[Outcome::NoProgress],
+            outcome: Outcome::Narrowed,
+            at: NOW + 30,
+            // No second strike or backoff, but the attempt stays charged.
+            unit: (active, 1, 1, NOW + 30, false, Some(NOW + 30)),
+            relay: (0, 0, None),
+            attempts: 2,
+        },
+        Row {
+            name: "narrowed after a timeout",
+            earlier: &[Outcome::Unreachable],
+            outcome: Outcome::Narrowed,
+            at: NOW,
+            unit: (
+                active,
+                0,
+                0,
+                NOW + POLICY.unreachable_retry_seconds,
+                false,
+                Some(NOW),
+            ),
+            relay: (0, 0, None),
+            attempts: 2,
+        },
+        Row {
             name: "unanswered",
             earlier: &[Outcome::NoProgress],
             outcome: Outcome::Unanswered,

@@ -35,7 +35,7 @@ use nostr_sdk::prelude::{
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::NostrSdkRelayClient;
 use transport_nostr_adapter::compare::{
-    CompareEnd, ComparePolicy, CompareReply, CompareRequest, CompareSink, run_comparison,
+    CompareEnd, ComparePolicy, CompareReply, CompareRequest, CompareSink, LocalItem, run_comparison,
 };
 use transport_nostr_adapter::sweep::{
     ClosedReason, CoveredSlice, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay,
@@ -148,6 +148,8 @@ struct Sink {
     /// Cancel once this many slices were admitted.
     cancel_after: Option<(usize, CancellationToken)>,
     covered_through: Option<Arc<Mutex<Option<u64>>>>,
+    /// Events of replies that ran out of time, by the range asked for.
+    partial: Vec<(SweepRange, Vec<Event>)>,
 }
 
 impl Sink {
@@ -185,6 +187,15 @@ impl SweepSink for Sink {
         {
             token.cancel();
         }
+        Ok(())
+    }
+
+    async fn admit_partial(
+        &mut self,
+        range: SweepRange,
+        events: Vec<Event>,
+    ) -> Result<(), SweepSinkError> {
+        self.partial.push((range, events));
         Ok(())
     }
 }
@@ -1401,8 +1412,9 @@ async fn a_slice_cut_mid_reply_reports_every_byte_it_read() {
 
 /// A saturated second cut by cancellation (shutdown, or a pass preempting
 /// it) after two of its id-fetch chunks completed and mid-way through the
-/// third: every byte the slice and the chunks read is reported, and no
-/// further chunk goes out.
+/// third: every byte the slice and the chunks read is reported, no further
+/// chunk goes out, and the completed chunks are kept, though they prove
+/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_cut_after_completed_chunks_reports_every_byte_it_read() {
     let fixture = Fixture::with_limits(LimitConfig {
@@ -1449,7 +1461,16 @@ async fn a_second_cut_after_completed_chunks_reports_every_byte_it_read() {
     let returned = tokio::time::Instant::now();
     assert_eq!(report.end, SweepEnd::Cancelled, "{report:?}");
     assert_eq!(report.stats.saturated_seconds, 1);
-    assert!(report.covered.is_empty());
+    assert!(report.covered.is_empty() && sink.slices.is_empty());
+    assert_eq!(report.cursor.unwrap().next_since, burst, "it stays owed");
+    // Chunks go out in id order.
+    let mut ids = events.iter().map(|event| event.id).collect::<Vec<_>>();
+    ids.sort();
+    let [(range, kept)] = &sink.partial[..] else {
+        panic!("the completed chunks were dropped");
+    };
+    assert_eq!((*range, kept.len()), (second, 100));
+    assert_eq!(event_ids(kept), ids[..100].iter().copied().collect());
     assert_eq!(relay.take_fetched_bytes(), read as u64 * one);
     assert!(returned < cancelled_at + INTERRUPT_GRACE);
     // The slice and three chunks; the interrupted fetch asked for no fourth.
@@ -1515,6 +1536,63 @@ async fn a_comparison_fetch_cut_mid_reply_reports_every_byte_it_read() {
     assert_eq!(fixture.limit.stats().events_before_stall, 30);
     assert_eq!(sink.bytes + report.unadmitted_bytes, 30 * one);
     assert!(returned < deadline + INTERRUPT_GRACE);
+}
+
+/// A comparison's fetch that outgrew the byte budget is asked again in halves.
+/// Cut mid-way through the second one, it keeps the first, uncertified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_comparison_fetch_cut_after_its_first_half_keeps_that_half() {
+    let fixture = Fixture::new().await;
+    let (events, one) = uniform_events(4, |_| T0);
+    fixture.store(&events).await;
+    // All four, over the budget of three, then two, then one of the last two.
+    let read = 4 + 2 + 1;
+    fixture.limit.stall_after_events(read);
+    let relay = fixture.relay().with_reply_max_bytes(3 * one as usize);
+    let window = SweepRange {
+        since: T0,
+        until: T0,
+    };
+    let cancel = CancellationToken::new();
+    let mut sink = CompareBatches::default();
+    let (report, ()) = tokio::join!(
+        run_comparison(
+            CompareRequest {
+                route: GROUP_ROUTE,
+                range: window,
+                local: &[],
+                deadline: None,
+                policy: ComparePolicy::new(50, 8 * 1024 * 1024),
+            },
+            &relay,
+            &mut sink,
+            &cancel,
+        ),
+        async {
+            assert!(
+                fixture
+                    .limit
+                    .wait_for(Duration::from_secs(10), |stats| {
+                        stats.events_before_stall == read && stats.stalled_frames > 0
+                    })
+                    .await,
+                "the second half stalls"
+            );
+            cancel.cancel();
+        }
+    );
+    assert_eq!(report.end, CompareEnd::Cancelled, "{report:?}");
+    assert!(report.certified.is_empty());
+    let mut ids = events.iter().map(|event| event.id).collect::<Vec<_>>();
+    ids.sort();
+    let [(kept_in, certified, kept)] = &sink.batches[..] else {
+        panic!("the first half was dropped");
+    };
+    assert_eq!((*kept_in, *certified, kept.len()), (window, false, 2));
+    assert!(
+        kept.iter().all(|event| ids[..2].contains(&event.id)),
+        "ids are asked for in order"
+    );
 }
 
 /// Comparison exact-id fetches have their own splitting implementation; the
@@ -1739,4 +1817,427 @@ async fn sdk_sweep_group_batch_slice_fetches_multiple_groups_in_one_req() {
         "reply reaching cap=4 must NOT prove completeness"
     );
     fixture.sdk.shutdown().await;
+}
+
+/// One wait for a relay in the slow-link tests, and the most a request may
+/// take in all: half as long again.
+const SLOW_WAIT: Duration = Duration::from_millis(1_000);
+const SLOW_TOTAL: Duration = Duration::from_millis(1_500);
+
+/// `count` one-size group events over [`range`], and a link that carries one
+/// every `each`.
+async fn slow_link(count: usize, each: Duration) -> (Fixture, HashSet<EventId>) {
+    slow_link_over(DAY, count, each).await
+}
+
+/// [`slow_link`] with its events in the first `span` seconds alone.
+async fn slow_link_over(span: u64, count: usize, each: Duration) -> (Fixture, HashSet<EventId>) {
+    let fixture = Fixture::new().await;
+    let (events, one) = uniform_events(count, |n| T0 + n as u64 * span / count as u64);
+    fixture.store(&events).await;
+    fixture
+        .limit
+        .throttle((one as f64 / each.as_secs_f64()) as u64);
+    let ids = event_ids(&events);
+    (fixture, ids)
+}
+
+fn slow_relay(fixture: &Fixture) -> SdkSweepRelay {
+    SdkSweepRelay::new(
+        &fixture.sdk,
+        RelayUrl::parse(&fixture.limit.url()).unwrap(),
+        RelayCaps::from_nip11_json(STRFRY_NIP11).unwrap(),
+        SLOW_WAIT,
+    )
+    // Tests that share a process do not wait for each other's queues.
+    .with_reply_max_bytes(1024 * 1024)
+}
+
+fn day_query() -> SliceQuery {
+    SliceQuery {
+        route: GROUP_ROUTE,
+        since: range().since,
+        until: range().until,
+        limit: Some(500),
+    }
+}
+
+/// A steady reply that needs more than one wait finishes (mdk#5118): each of
+/// its events restarts the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_steady_slice_finishes_past_one_wait() {
+    let (fixture, ids) = slow_link(12, Duration::from_millis(100)).await;
+    let mut sink = Sink::default();
+    let started = tokio::time::Instant::now();
+    let report = sink
+        .sweep(&slow_relay(&fixture), range(), &MemoryStore::default())
+        .await;
+    assert!(started.elapsed() > SLOW_WAIT, "the link was not slow");
+    assert_eq!(report.end, SweepEnd::Finished, "{report:?}");
+    assert_eq!(report.stats.requests, 1);
+    assert_eq!(event_ids(&sink.events), ids);
+}
+
+/// A page far larger than the link carries narrows, call by call, until its
+/// slices finish. Nothing on the way reads as an unreachable relay, though the
+/// rest of each cut page is still coming in when the next request is due, and
+/// no partial reply covers anything. The stored width survives a new relay,
+/// store and sink, as after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_past_the_hard_limit_narrows_until_its_slices_finish() {
+    narrows_until_its_slices_finish(DAY).await;
+}
+
+/// The same when every event lies in the first hour, which a page sent newest
+/// first says nothing about by how far back it reaches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_past_the_hard_limit_narrows_as_far() {
+    narrows_until_its_slices_finish(3_600).await;
+}
+
+async fn narrows_until_its_slices_finish(span: u64) {
+    let (fixture, ids) = slow_link_over(span, 100, Duration::from_millis(30)).await;
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    let mut widths = Vec::new();
+    let mut busy = 0;
+    for call in 0.. {
+        assert!(call < 40, "no progress: {widths:?}");
+        let store = MemoryStore(Mutex::new(cursor));
+        let mut sink = Sink::default();
+        let report = run_sweep(
+            SweepRequest {
+                deadline: Some(tokio::time::Instant::now() + 2 * SLOW_WAIT),
+                policy: SweepPolicy {
+                    slow_answer: SLOW_WAIT / 2,
+                    ..request(range()).policy
+                },
+                ..request(range())
+            },
+            &slow_relay(&fixture),
+            &mut sink,
+            &store,
+            &CancellationToken::new(),
+        )
+        .await;
+        cursor = *store.0.lock().unwrap();
+        for (asked, events) in &sink.partial {
+            assert!(!events.is_empty());
+            assert!(events.len() < ids.len());
+            assert_eq!(
+                asked.since,
+                sink.slices.last().map_or(asked.since, |s| s.until + 1)
+            );
+        }
+        seen.extend(event_ids(&sink.events));
+        match report.end {
+            SweepEnd::Finished => break,
+            SweepEnd::PartialReply => widths.push(cursor.unwrap().delta),
+            SweepEnd::LocalBusy => busy += 1,
+            SweepEnd::DeadlineReached => {}
+            end => panic!("a slow relay read as {end:?}"),
+        }
+    }
+    assert_eq!(seen, ids, "every event came in a proven slice");
+    assert!(
+        widths[0] <= DAY / 2,
+        "the next request is smaller: {widths:?}"
+    );
+    assert!(busy > 0, "the cut page's rest never held a request back");
+    let log = fixture.limit.stats().req_log;
+    assert_eq!(log[0].limit, Some(500));
+    assert!(
+        log[1..].iter().all(|req| req.limit < Some(100)),
+        "a later page asks for what the link carried"
+    );
+}
+
+/// The same for one REQ over several groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_group_batch_finishes_or_answers_with_what_came() {
+    for (count, partial) in [(12, false), (40, true)] {
+        let (fixture, ids) = slow_link(count, Duration::from_millis(100)).await;
+        let reply = slow_relay(&fixture)
+            .fetch_group_batch_slice(GroupBatchSliceQuery {
+                nostr_group_ids: vec![GROUP, OTHER_GROUP],
+                since: range().since,
+                until: range().until,
+                limit: Some(500),
+            })
+            .await
+            .unwrap();
+        match reply {
+            SliceReply::Answered { events, .. } if !partial => assert_eq!(event_ids(&events), ids),
+            SliceReply::Partial(events) if partial => {
+                assert!(!events.is_empty() && events.len() < count);
+                assert!(event_ids(&events).is_subset(&ids));
+            }
+            reply => panic!("{count} events: {reply:?}"),
+        }
+    }
+}
+
+/// A fetch by id cut by the hard limit hands over what came, uncertified. The
+/// next call holds those events, starts at the narrower window it was given,
+/// and gets there without fetching anything twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_fetch_by_id_keeps_what_came_and_asks_for_fewer() {
+    let (fixture, ids) = slow_link(60, Duration::from_millis(50)).await;
+    let mut held = Vec::<LocalItem>::new();
+    let mut since = range().since;
+    let mut first_width = u64::MAX;
+    let mut asked = Vec::new();
+    let mut partials = 0;
+    for call in 0.. {
+        assert!(call < 40, "no progress: {asked:?}");
+        let mut sink = CompareBatches::default();
+        held.sort_unstable();
+        let report = run_comparison(
+            CompareRequest {
+                route: GROUP_ROUTE,
+                range: SweepRange { since, ..range() },
+                local: &held,
+                deadline: Some(tokio::time::Instant::now() + 3 * SLOW_WAIT),
+                policy: ComparePolicy {
+                    first_width,
+                    ..ComparePolicy::new(2_048, 8 * 1024 * 1024)
+                },
+            },
+            &slow_relay(&fixture),
+            &mut sink,
+            &CancellationToken::new(),
+        )
+        .await;
+        for (window, certified, events) in sink.batches {
+            if certified {
+                since = window.until + 1;
+            }
+            for event in events {
+                let item = LocalItem {
+                    created_at: event.created_at.as_secs(),
+                    id: event.id,
+                };
+                assert!(!held.contains(&item), "an event was fetched twice");
+                held.push(item);
+            }
+        }
+        match report.end {
+            CompareEnd::Finished => break,
+            CompareEnd::PartialReply => {
+                partials += 1;
+                asked.push(report.stats.missing);
+                assert!(report.next_width < DAY);
+                first_width = report.next_width;
+            }
+            CompareEnd::LocalBusy | CompareEnd::DeadlineReached => {}
+            end => panic!("a slow relay read as {end:?}"),
+        }
+    }
+    assert!(partials > 0, "the first fetch was not cut");
+    assert_eq!(asked[0], 60);
+    assert!(asked[1..].iter().all(|missing| *missing < 60), "{asked:?}");
+    let held = held.iter().map(|item| item.id).collect::<HashSet<_>>();
+    assert_eq!(held, ids);
+}
+
+/// A relay that sends nothing times out after one wait, not the longer limit,
+/// and as unreachable; so does one that went silent after a partial reply
+/// once that reply's rest has stopped coming.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_relay_still_times_out_after_one_wait() {
+    let (fixture, _) = slow_link(20, Duration::from_millis(1)).await;
+    let relay = slow_relay(&fixture);
+    for before_stall in [0, 5] {
+        fixture.limit.stall_after_events(before_stall);
+        if before_stall > 0 {
+            let reply = relay.fetch_slice(day_query()).await;
+            assert!(
+                matches!(&reply, SliceReply::Partial(events) if events.len() == before_stall),
+                "{reply:?}"
+            );
+        }
+        let started = tokio::time::Instant::now();
+        let reply = relay.fetch_slice(day_query()).await;
+        let took = started.elapsed();
+        assert!(
+            matches!(reply, SliceReply::Unreachable(UnreachableKind::TimedOut)),
+            "{reply:?}"
+        );
+        // The second waits out the cut reply's rest first, two fifths of a wait.
+        let limit = if before_stall > 0 {
+            SLOW_TOTAL + SLOW_WAIT.mul_f64(0.4)
+        } else {
+            SLOW_TOTAL
+        };
+        assert!(
+            took >= SLOW_WAIT && took < limit,
+            "took {took:?} after {before_stall} events"
+        );
+    }
+}
+
+/// A relay that trickles events forever is stopped by the hard limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trickling_relay_is_stopped_by_the_hard_limit() {
+    let (fixture, _) = slow_link(400, Duration::from_millis(100)).await;
+    let started = tokio::time::Instant::now();
+    let reply = slow_relay(&fixture).fetch_slice(day_query()).await;
+    let took = started.elapsed();
+    assert!(matches!(reply, SliceReply::Partial(_)), "{reply:?}");
+    assert!(
+        took >= SLOW_TOTAL && took < SLOW_TOTAL + SLOW_WAIT / 2,
+        "took {took:?}"
+    );
+}
+
+/// After a partial reply a page asks for fewer events. One that fills that
+/// limit slowly is partial too, whatever the relay's own cap would prove; one
+/// that fills it quickly shows the connection carries more, so the whole page
+/// is asked for at once. A one-second slice, which cannot split, always asks
+/// for the relay's whole page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_filled_to_a_reduced_limit_proves_nothing() {
+    let (fixture, ids) = slow_link(30, Duration::from_millis(100)).await;
+    let relay = slow_relay(&fixture);
+    let fetch = async |query: SliceQuery| loop {
+        match relay.fetch_slice(query).await {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    let SliceReply::Partial(first) = fetch(day_query()).await else {
+        panic!("the page fit the link");
+    };
+    let reply = fetch(day_query()).await;
+    let SliceReply::Partial(second) = &reply else {
+        panic!("a slow page cut by its own limit read as whole: {reply:?}");
+    };
+    assert!(!second.is_empty() && second.len() <= first.len());
+
+    let limits = || {
+        fixture
+            .limit
+            .stats()
+            .req_log
+            .iter()
+            .map(|req| req.limit.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let asked = limits();
+    assert_eq!(asked[0], 500);
+    assert!(
+        asked[1..].iter().all(|limit| *limit <= first.len() as u64),
+        "{asked:?}"
+    );
+
+    let one_second = SliceQuery {
+        until: range().since,
+        ..day_query()
+    };
+    assert!(matches!(
+        fetch(one_second).await,
+        SliceReply::Answered {
+            received: 1,
+            more: false,
+            ..
+        }
+    ));
+    assert_eq!(limits().last(), Some(&500));
+
+    fixture.limit.throttle(u64::MAX);
+    let whole = fetch(day_query()).await;
+    assert!(
+        matches!(&whole, SliceReply::Answered { received, more: false, .. } if *received == ids.len()),
+        "{whole:?}"
+    );
+    let asked = limits();
+    assert!(asked[asked.len() - 2] < 500 && asked[asked.len() - 1] == 500);
+}
+
+/// A relay that is slow to start fills a small page slowly however much its
+/// connection carries, so each one asks for twice as many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_slow_to_start_gets_its_pages_back() {
+    let (fixture, ids) = slow_link(30, Duration::from_millis(100)).await;
+    let relay = slow_relay(&fixture);
+    let SliceReply::Partial(first) = relay.fetch_slice(day_query()).await else {
+        panic!("the page fit the link");
+    };
+    fixture.limit.throttle(u64::MAX);
+    fixture.limit.set_client_delay(SLOW_WAIT * 7 / 10);
+
+    let mut limit = first.len();
+    let mut expected = vec![500];
+    loop {
+        // The CLOSE of the page before is held up too: not part of this page.
+        assert!(
+            fixture
+                .limit
+                .wait_for(Duration::from_secs(5), |stats| stats.closes
+                    >= expected.len())
+                .await
+        );
+        match relay.fetch_slice(day_query()).await {
+            SliceReply::Busy => {}
+            SliceReply::Partial(events) => {
+                assert_eq!(events.len(), limit);
+                expected.push(limit as u64);
+                limit *= 2;
+            }
+            SliceReply::Answered { received, .. } => {
+                assert_eq!(received, ids.len());
+                expected.push(limit as u64);
+                break;
+            }
+            reply => panic!("{reply:?}"),
+        }
+    }
+    assert!(expected.len() > 2, "no page filled slowly: {expected:?}");
+    let asked = fixture.limit.stats().req_log;
+    assert_eq!(
+        asked
+            .iter()
+            .map(|req| req.limit.unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+/// A connection that recovers gets whole pages again at once: waiting out the
+/// rest of the cut reply says nothing about how fast the next page came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovered_connection_is_asked_for_whole_pages_again() {
+    let (fixture, ids) = slow_link(30, Duration::from_millis(100)).await;
+    let relay = slow_relay(&fixture);
+    let reply = relay.fetch_slice(day_query()).await;
+    assert!(matches!(reply, SliceReply::Partial(_)), "{reply:?}");
+    // What the relay queued before still crosses at the old rate.
+    fixture.limit.throttle(u64::MAX);
+    let reply = loop {
+        match relay.fetch_slice(day_query()).await {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    assert!(
+        matches!(&reply, SliceReply::Answered { received, more: false, .. } if *received == ids.len()),
+        "{reply:?}"
+    );
+}
+
+/// The relay's own cap reached slowly is no different: the events are kept and
+/// their times narrow the next slice, where halving alone would take a request
+/// for each step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_page_filled_slowly_is_partial() {
+    let (fixture, _) = slow_link(12, Duration::from_millis(100)).await;
+    let query = SliceQuery {
+        limit: Some(8),
+        ..day_query()
+    };
+    let reply = slow_relay(&fixture).fetch_slice(query).await;
+    assert!(
+        matches!(&reply, SliceReply::Partial(events) if events.len() == 8),
+        "{reply:?}"
+    );
 }

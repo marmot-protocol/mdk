@@ -296,6 +296,18 @@ every slice reads as unreachable. A call cut by its deadline or cancellation end
 frames and still reports every event frame the relay sent it, read or not, so a caller's byte budget sees the cut
 reply too. The recovery runner schedules it for the ranges an account owes.
 
+A slow connection is not a silent relay (mdk#5118). The request timeout bounds each wait for the relay, and every
+event restarts it, up to half as long again for the whole request. A reply that still ran out of time, or that filled
+its page slowly, is partial: its events are handed over, it proves nothing, and the stored slice width narrows to
+about half of what one wait carried, so the next call asks for less, after a restart too. The call ends
+`PartialReply`, not as an unreachable relay. When the call's own deadline or cancellation cut the request after a whole
+wait, its events are kept and the width narrows in the same way, and the call ends as `DeadlineReached` or `Cancelled`.
+The relay usually has the rest of a cut reply queued already, so the next
+request waits for it to pass, up to one timeout, and asks for no more events than the last one delivered until such a
+page comes quickly again. A relay that
+sends no event still times out after one request timeout. That starts once the request has its place in the client's
+queue budget, so the client's other requests do not use up its relay's time.
+
 ## NIP-77 comparison
 
 `compare::run_comparison` compares one route's range on one relay with the ids the caller already holds there, a
@@ -303,7 +315,9 @@ window at a time from the oldest end, and fetches each window's difference by id
 under the relay's cap). A window whose relay set reaches the 16,384-item limit may hide more, so it halves. A window
 is certified once every id the relay named is fetched; a call cut by its deadline, its event or byte budget, a
 withheld id or a refusal hands over what it fetched uncertified, so its caller holds those events and the next call
-resumes without fetching them again. A cut fetch is interrupted as a sweep's request is, so what it read is reported.
+resumes without fetching them again. A fetch by id that ran out of time while events were arriving does the same and
+reports a narrower `next_width` for the next call to start at, and so does one the call cut after a whole wait. A cut
+fetch is interrupted as a sweep's request is, so what it read is reported.
 `SdkSweepRelay` implements the relay side. Wrapper clones of one SDK pool share eight NIP-77 comparison permits per
 canonical relay (`SDK_NEG_CONCURRENT_SESSIONS`), and watch for strfry's session-less `ERROR: too many concurrent NEG
 requests` NOTICE so cap refusals surface as rate limits rather than generic timeouts. A relay that is not connected is

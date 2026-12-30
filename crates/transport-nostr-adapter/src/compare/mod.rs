@@ -25,6 +25,11 @@
 //!   the certified prefix ends below that window. The caller holds those events
 //!   from then on, so the next call's comparison no longer names them: a large
 //!   difference finishes over several calls, and nothing is fetched twice.
+//! - A fetch by id that ran out of time while its events were still arriving
+//!   ends the call that way too ([`CompareEnd::PartialReply`]), and
+//!   [`CompareReport::next_width`] narrows to half of the share of the window
+//!   the connection carried (mdk#5118). The same when the end of the call cut
+//!   it after a whole wait, but the call ends as that says.
 //!
 //! The call schedules nothing and keeps no cursor. Its caller (the recovery
 //! runner) passes the range still owed and what it holds there, and reads the
@@ -39,8 +44,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::sweep::{
-    ClosedReason, Interrupt, RelayCaps, RequestPacer, SweepPolicy, SweepRange, SweepRoute,
-    SweepSinkError, UnreachableKind,
+    ClosedReason, Cut, Interrupt, RelayCaps, RequestPacer, SweepPolicy, SweepRange, SweepRoute,
+    SweepSinkError, UnreachableKind, narrowed,
 };
 
 #[cfg(test)]
@@ -89,6 +94,9 @@ pub enum CompareReply {
     /// The relay does not speak NIP-77, or broke its protocol.
     Unsupported,
     Unreachable(UnreachableKind),
+    /// A history reply cut earlier was still coming in on the connection: the
+    /// relay was not asked, or its answer could not get past it.
+    Busy,
 }
 
 /// A relay's answer to one fetch by id.
@@ -96,10 +104,13 @@ pub enum CompareReply {
 pub enum IdsReply {
     /// The relay reached EOSE: every event it sent.
     Answered(Vec<Event>),
+    /// The request ran out of time while the relay was still sending: the
+    /// valid events that came, at least one.
+    Partial(Vec<Event>),
     Closed(ClosedReason),
     Unreachable(UnreachableKind),
-    /// Local finite-request queue capacity stayed full before any REQ went out;
-    /// the relay was never asked.
+    /// Local finite-request queue capacity stayed full, or a history reply cut
+    /// earlier was still coming in: the silence was not the relay's.
     Busy,
 }
 
@@ -175,8 +186,12 @@ pub struct ComparePolicy {
     /// asks for no more.
     pub max_events: usize,
     pub max_bytes: u64,
-    /// Request pacing and refusal waits, as a sweep applies them; its slicing
-    /// fields are not read.
+    /// The seconds the first comparison may span; the range bounds it. A
+    /// caller passes [`CompareReport::next_width`] back after a call that
+    /// ended in a partial reply.
+    pub first_width: u64,
+    /// Request pacing, refusal waits and what counts as a slow answer, as a
+    /// sweep applies them; its other slicing fields are not read.
     pub pacing: SweepPolicy,
 }
 
@@ -187,6 +202,7 @@ impl ComparePolicy {
             ids_per_request: COMPARE_IDS_PER_REQUEST,
             max_events,
             max_bytes,
+            first_width: u64::MAX,
             pacing: SweepPolicy::default(),
         }
     }
@@ -226,8 +242,14 @@ pub enum CompareEnd {
     /// The relay does not speak NIP-77.
     Unsupported,
     Unreachable(UnreachableKind),
-    /// Local finite-request queue capacity stayed full before a REQ could be
-    /// admitted; neither the relay's nor the route's fault.
+    /// A fetch by id ran out of its own time while its events were still
+    /// arriving. What came reached the sink, uncertified. So it does when the
+    /// call cut the fetch, which ends as [`Self::DeadlineReached`] or
+    /// [`Self::Cancelled`].
+    PartialReply,
+    /// Local finite-request queue capacity stayed full, or a history reply cut
+    /// earlier was still coming in, before a request could be answered;
+    /// neither the relay's nor the route's fault.
     LocalBusy,
     SinkFailed,
 }
@@ -245,6 +267,7 @@ impl CompareEnd {
             Self::Refused(_) => "refused",
             Self::Unsupported => "unsupported",
             Self::Unreachable(_) => "unreachable",
+            Self::PartialReply => "partial_reply",
             Self::LocalBusy => "local_busy",
             Self::SinkFailed => "sink_failed",
         }
@@ -268,8 +291,12 @@ pub struct CompareStats {
     pub comparisons: u32,
     pub narrowings: u32,
     pub fetches: u32,
-    /// Answers the relay gave (comparisons and fetches).
+    /// Answers the relay gave (comparisons and fetches). A request the call
+    /// itself cut is not one.
     pub answers: u32,
+    /// Fetches cut while their events were still arriving, by their own time or
+    /// by the end of the call: at most one, the call's last.
+    pub partial_replies: u32,
     pub rate_limited_waits: u32,
     pub blocked_waits: u32,
     /// Ids the relay named that the local set lacked.
@@ -288,6 +315,10 @@ pub struct CompareReport {
     pub rate_limited: bool,
     /// Event bytes the relay sent that no batch handed to the sink carried.
     pub unadmitted_bytes: u64,
+    /// The seconds the next call's first comparison should span
+    /// ([`ComparePolicy::first_width`]): after a fetch cut by time, half of what
+    /// the connection carried; otherwise as wide as this call had got to.
+    pub next_width: u64,
     pub stats: CompareStats,
 }
 
@@ -312,6 +343,8 @@ struct Comparison<'a, R: ?Sized, K: ?Sized> {
     stats: CompareStats,
     events_left: usize,
     bytes_left: u64,
+    /// The seconds the next comparison may span.
+    width: u64,
     /// Event bytes read since the last batch reached the sink.
     pending_bytes: u64,
     /// Valid, route-matching events fetched by timestamp-guidance probes and
@@ -347,6 +380,14 @@ where
         stats: CompareStats::default(),
         events_left: request.policy.max_events,
         bytes_left: request.policy.max_bytes,
+        width: request.policy.first_width.clamp(
+            1,
+            request
+                .range
+                .until
+                .saturating_sub(request.range.since)
+                .saturating_add(1),
+        ),
         pending_bytes: 0,
         prefetched: Vec::new(),
         prefetched_ids: HashSet::new(),
@@ -365,6 +406,7 @@ where
         end,
         rate_limited: call.pacer.rate_limited(),
         unadmitted_bytes: call.pending_bytes,
+        next_width: call.width,
         stats: call.stats,
     };
     tracing::debug!(
@@ -383,6 +425,7 @@ where
         narrowings = report.stats.narrowings,
         fetches = report.stats.fetches,
         answers = report.stats.answers,
+        partial_replies = report.stats.partial_replies,
         rate_limited_waits = report.stats.rate_limited_waits,
         blocked_waits = report.stats.blocked_waits,
         missing = report.stats.missing,
@@ -400,7 +443,6 @@ where
         let range = self.request.range;
         let set_limit = self.request.policy.set_limit.max(1);
         let mut since = range.since;
-        let mut width = range.until.saturating_sub(range.since).saturating_add(1);
         let mut over_budget_narrowings: u32 = 0;
         let mut probes: u32 = 0;
         // Upper bound and remaining unfetched count from the last untruncated
@@ -419,18 +461,19 @@ where
             }
             let window = SweepRange {
                 since,
-                until: self.window_until(since, width),
+                until: self.window_until(since, self.width),
             };
             let local = self.local_for_window(window);
             let reply = match self
                 .ask(
                     self.relay
                         .compare(self.request.route, window, &local, set_limit + 1),
+                    |_| Vec::new(),
                 )
                 .await
             {
                 Ok(reply) => reply,
-                Err(interrupt) => return interrupt.into(),
+                Err(cut) => return cut.by.into(),
             };
             self.stats.comparisons += 1;
             let (mut missing, relay_set) = match reply {
@@ -441,6 +484,7 @@ where
                 },
                 CompareReply::Unsupported => return CompareEnd::Unsupported,
                 CompareReply::Unreachable(kind) => return CompareEnd::Unreachable(kind),
+                CompareReply::Busy => return CompareEnd::LocalBusy,
             };
             self.pacer.answered(&mut self.stats.answers);
             let span = window.until - window.since + 1;
@@ -452,7 +496,7 @@ where
                     };
                 }
                 self.stats.narrowings += 1;
-                width = span / 2;
+                self.width = span / 2;
                 continue;
             }
             missing.sort_unstable();
@@ -491,7 +535,7 @@ where
                     // First try a proportional narrow (fast path for roughly
                     // uniform distributions and tiny spans, no extra fetch).
                     let fits = u128::from(span) * self.events_left as u128 / missing.len() as u128;
-                    width = u64::try_from(fits).unwrap_or(u64::MAX).min(span / 2).max(1);
+                    self.width = u64::try_from(fits).unwrap_or(u64::MAX).min(span / 2).max(1);
                     continue;
                 }
                 // Still over budget after proportional narrowing: missing
@@ -523,18 +567,20 @@ where
                 if !sample_times.is_empty() {
                     let until =
                         guided_until(window, &sample_times, remaining_missing, self.events_left);
-                    width = until - window.since + 1;
+                    self.width = until - window.since + 1;
                 } else {
                     let fits = u128::from(span) * self.events_left as u128 / missing.len() as u128;
-                    width = u64::try_from(fits).unwrap_or(u64::MAX).min(span / 2).max(1);
+                    self.width = u64::try_from(fits).unwrap_or(u64::MAX).min(span / 2).max(1);
                 }
                 continue;
             }
             let fetched_unfetched = missing.len();
             self.stats.missing += fetched_unfetched as u64;
+            let asked = Instant::now();
             if let Some(end) = self.fetch(window, missing, true).await {
                 return end;
             }
+            let slow = asked.elapsed() >= self.request.policy.pacing.slow_answer;
             if let Some((_, left)) = &mut known_unfetched {
                 *left = left.saturating_sub(fetched_unfetched);
             }
@@ -554,8 +600,10 @@ where
             {
                 return CompareEnd::BudgetSpent;
             }
-            // Widen while the relay's sets and differences stay small.
-            width = if found.saturating_mul(4) <= self.events_left
+            // Widen while the relay's sets and differences stay small and come
+            // quickly.
+            self.width = if !slow
+                && found.saturating_mul(4) <= self.events_left
                 && relay_set.saturating_mul(4) < set_limit
             {
                 span.saturating_mul(2)
@@ -671,13 +719,30 @@ where
         let mut start = 0;
         while start < ids.len() {
             let chunk = &ids[start..(start + per_request).min(ids.len())];
-            let reply = match self.ask(self.relay.fetch_ids(route, window, chunk)).await {
-                Ok(reply) => reply,
-                Err(interrupt) => return Err((events, interrupt.into())),
+            // `partial` is how a partial reply ends the call.
+            let (reply, partial) = match self
+                .ask(
+                    self.relay.fetch_ids(route, window, chunk),
+                    |reply| match reply {
+                        IdsReply::Partial(events) => events,
+                        _ => Vec::new(),
+                    },
+                )
+                .await
+            {
+                Ok(reply) => (reply, CompareEnd::PartialReply),
+                Err(cut) if cut.events.is_empty() => {
+                    if !events.is_empty() {
+                        self.narrow_to_share(window, events.len(), ids.len());
+                    }
+                    return Err((events, cut.by.into()));
+                }
+                Err(cut) => (IdsReply::Partial(cut.events), cut.by.into()),
             };
             self.stats.fetches += 1;
-            let got = match reply {
-                IdsReply::Answered(got) => got,
+            let (got, stop) = match reply {
+                IdsReply::Answered(got) => (got, None),
+                IdsReply::Partial(got) => (got, Some(partial)),
                 IdsReply::Closed(reason) => {
                     self.read_bytes(0);
                     match self.refused(reason).await {
@@ -694,7 +759,9 @@ where
                     return Err((events, CompareEnd::LocalBusy));
                 }
             };
-            self.pacer.answered(&mut self.stats.answers);
+            if stop.is_none_or(|end| end == CompareEnd::PartialReply) {
+                self.pacer.answered(&mut self.stats.answers);
+            }
             self.read_bytes(event_bytes(&got));
             let asked = chunk.iter().copied().collect::<HashSet<_>>();
             let mut kept = got
@@ -712,6 +779,11 @@ where
             let short = kept.len() < chunk.len();
             self.events_left = self.events_left.saturating_sub(kept.len());
             events.extend(kept);
+            if let Some(end) = stop {
+                self.stats.partial_replies += 1;
+                self.narrow_to_share(window, events.len(), ids.len());
+                return Err((events, end));
+            }
             start += chunk.len();
             if short {
                 return Err((events, CompareEnd::Withheld));
@@ -721,6 +793,15 @@ where
             }
         }
         Ok(events)
+    }
+
+    /// `kept` of the `asked` ids of `window` came before the time ran out. Ids
+    /// come back in no time order, so that share of them is the share of the
+    /// window the connection carries: span half of it next.
+    fn narrow_to_share(&mut self, window: SweepRange, kept: usize, asked: usize) {
+        let span = window.until - window.since + 1;
+        let share = u128::from(span) * kept as u128 / asked.max(1) as u128;
+        self.width = narrowed(span, u64::try_from(share / 2).unwrap_or(span));
     }
 
     /// Fetch a small strided sample of `missing` from `window` so their real
@@ -883,10 +964,19 @@ where
             .map_err(Into::into)
     }
 
-    async fn ask<T>(&mut self, request: impl Future<Output = T>) -> Result<T, Interrupt> {
+    async fn ask<T>(
+        &mut self,
+        request: impl Future<Output = T>,
+        partial: impl FnOnce(T) -> Vec<Event>,
+    ) -> Result<T, Cut> {
         let relay = self.relay;
         self.pacer
-            .ask(&mut self.stats.requests, request, || relay.interrupt())
+            .ask(
+                &mut self.stats.requests,
+                request,
+                || relay.interrupt(),
+                partial,
+            )
             .await
     }
 }

@@ -23,7 +23,7 @@
     reason = "each test binary that includes this support module uses a different subset of it"
 )]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -183,6 +183,8 @@ pub struct ReqRecord {
     pub connection: usize,
     pub subscription_id: String,
     pub filters: usize,
+    /// The first filter's `limit`, before any clamp.
+    pub limit: Option<u64>,
     pub outcome: ReqOutcome,
 }
 
@@ -392,6 +394,9 @@ struct Shared {
     neg_fault: Option<NegFault>,
     /// REQs still to refuse with `reason::RATE_LIMITED`.
     rate_limit_next_reqs: usize,
+    /// Bytes a second each connection carries to its client. What the upstream
+    /// sent waits its turn in a queue, and a CLOSE takes nothing back out.
+    bytes_per_second: Option<u64>,
     /// Delay before each client frame is handled, so a refusal or an upstream
     /// answer costs about one simulated round trip.
     client_delay: Duration,
@@ -593,6 +598,10 @@ impl LimitRelay {
                     });
                     let (mut client_write, mut client_read) = client.split();
                     let (mut relay_write, mut relay_read) = relay.split();
+                    // A throttled link: what is queued on it and when each
+                    // frame has crossed it.
+                    let mut link = VecDeque::new();
+                    let mut link_free = tokio::time::Instant::now();
                     loop {
                         tokio::select! {
                             _ = drop_rx.changed() => break,
@@ -699,6 +708,24 @@ impl LimitRelay {
                                         message
                                     }
                                 };
+                                let rate = shared.read(|shared| shared.bytes_per_second);
+                                if rate.is_some() || !link.is_empty() {
+                                    let carry = rate.map_or(Duration::ZERO, |rate| {
+                                        Duration::from_secs_f64(message.len() as f64 / rate as f64)
+                                    });
+                                    link_free =
+                                        link_free.max(tokio::time::Instant::now()) + carry;
+                                    link.push_back((link_free, message));
+                                    continue;
+                                }
+                                if client_write.send(message).await.is_err() {
+                                    break;
+                                }
+                            }
+                            () = tokio::time::sleep_until(
+                                link.front().map_or(link_free, |(arrives, _)| *arrives)
+                            ), if !link.is_empty() => {
+                                let Some((_, message)) = link.pop_front() else { continue };
                                 if client_write.send(message).await.is_err() {
                                     break;
                                 }
@@ -735,6 +762,12 @@ impl LimitRelay {
     /// Simulate a round trip of about `delay` on every connection.
     pub fn set_client_delay(&self, delay: Duration) {
         self.shared.mutate(|shared| shared.client_delay = delay);
+    }
+
+    /// Carry at most `bytes` a second to each client: a steady, slow link.
+    pub fn throttle(&self, bytes: u64) {
+        self.shared
+            .mutate(|shared| shared.bytes_per_second = Some(bytes));
     }
 
     /// Refuse the next `count` otherwise-valid REQs with `reason::RATE_LIMITED`.
@@ -990,6 +1023,10 @@ fn inspect_client_frame(
                     connection,
                     subscription_id: id.clone(),
                     filters: filters.len(),
+                    limit: filters
+                        .first()
+                        .and_then(|filter| filter.get("limit"))
+                        .and_then(Value::as_u64),
                     outcome: outcome.clone(),
                 });
                 match violation {

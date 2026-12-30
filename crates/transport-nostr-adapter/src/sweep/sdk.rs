@@ -19,10 +19,21 @@
 //! without finite requests ([`NostrSdkRelayClient::new`]) reads as
 //! unreachable.
 //!
+//! Each event kept restarts a request's wait, up to
+//! [`SdkSweepRelay::comparison_timeout`] in all, so a slow connection is not
+//! cut like a silent relay. A request that still runs out of time answers with
+//! what it kept, as a partial reply; one that kept nothing timed out. The rest
+//! of a reply cut that way may keep coming ahead of the next one, so the next
+//! request or comparison waits for it first, one that hears nothing meanwhile
+//! reads as busy, not timed out, and later slices ask for no more events than
+//! the partial reply delivered. A page that fills such a limit is a cut, never
+//! a proof (mdk#5118).
+//!
 //! An interrupted relay cancels its request in flight rather than dropping
 //! it: a cancelled request still reports every event byte it received, so a
-//! cut reply is metered like any other. Its NIP-77 exchanges carry ids, not
-//! events, and are dropped.
+//! cut reply is metered like any other. A fetch by id over several REQs hands
+//! over what the completed ones brought, as a partial reply. Its NIP-77
+//! exchanges carry ids, not events, and are dropped.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -32,9 +43,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::TransportEndpointRejectionCategory;
 use nostr_sdk::prelude::{
-    Client, EventId, Filter, Relay, RelayStatus, RelayUrl, SyncDirection, SyncOptions, Timestamp,
+    Client, Event, EventId, Filter, Relay, RelayStatus, RelayUrl, SyncDirection, SyncOptions,
+    Timestamp,
 };
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -43,14 +56,20 @@ use super::{
 };
 use crate::NostrSdkRelayClient;
 use crate::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
-use crate::finite_req::{FiniteEnd, FiniteFetchOutcome, FiniteLimits, FiniteReply, FiniteRequests};
+use crate::finite_req::{
+    DEFAULT_GLOBAL_QUEUE_BYTES, FiniteEnd, FiniteFetchOutcome, FiniteLimits, FiniteRequests,
+    MAX_FRAME_BYTES,
+};
 use crate::sdk_client::{
     NegBounds, NegCompared, neg_sync_dry_run, sweep_finite_requests, sweep_neg_credit,
     while_connecting,
 };
 
-/// Default bytes one reply may carry. A full wok page is 5,000 events.
-const REPLY_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// History replies the client's queue budget holds at once: one for each relay
+/// the recovery runner asks at a time, so they do not wait for each other.
+const REPLIES_AT_ONCE: usize = 3;
+/// Default bytes one reply may carry, 59 MiB. A full wok page is 5,000 events.
+const REPLY_MAX_BYTES: usize = DEFAULT_GLOBAL_QUEUE_BYTES / REPLIES_AT_ONCE - MAX_FRAME_BYTES;
 /// Ids per exact-id REQ when the relay publishes no cap.
 const DEFAULT_IDS_PER_REQUEST: usize = 500;
 /// `limit` on a one-second NIP-77 comparison, well under strfry's NEG ceiling
@@ -111,13 +130,15 @@ impl SdkSweepRelay {
         self
     }
 
-    /// The most one [`CompareRelay`] comparison may take under
+    /// The most one [`CompareRelay`] comparison, or one REQ, may take under
     /// `request_timeout`, which bounds each wait for the relay's next reply:
     /// half as long again, so a comparison of several rounds that keep coming
-    /// can finish (mdk#4966). A relay whose replies never converge is cut here
-    /// and read as timed out, so a caller's own deadline must be longer, or it
-    /// is never held to account. Other traffic on the connection can restart the
-    /// SDK's wait for one reply, but never move this deadline.
+    /// can finish (mdk#4966), and so can a reply whose events do (mdk#5118). A
+    /// REQ's time starts once it has its place in the client's queue budget. A
+    /// relay whose replies never converge is cut here and read as timed out, so
+    /// a caller's own deadline must be longer, or it is never held to account.
+    /// Other traffic on the connection can restart the SDK's wait for one
+    /// reply, but never move this deadline.
     ///
     /// A sweep's own exchange, for a saturated second, takes no more than
     /// `request_timeout` in all: it shares its caller's deadline with the
@@ -197,7 +218,7 @@ impl SdkSweepRelay {
         since: u64,
         until: u64,
         ids: &[EventId],
-    ) -> Option<FiniteReply> {
+    ) -> Option<FiniteFetchOutcome> {
         // An explicit limit, so a relay's default page cannot short the chunk.
         let filter = route
             .second_filter(since, until)
@@ -205,7 +226,15 @@ impl SdkSweepRelay {
             .limit(ids.len());
         self.acquire_outcome(filter, ids.len().saturating_add(1))
             .await
-            .map(|outcome| outcome.reply)
+    }
+
+    /// Whether the call was cut before the fetch that ended as `outcome` was
+    /// done, after the ones before it brought `events`: those are kept.
+    fn cut_after(&self, events: &[Event], outcome: Option<&FiniteFetchOutcome>) -> bool {
+        !events.is_empty()
+            && self.interrupted.is_cancelled()
+            && !outcome
+                .is_some_and(|outcome| outcome.partial || outcome.reply.end == FiniteEnd::Eose)
     }
 
     async fn acquire_outcome(
@@ -224,16 +253,117 @@ impl SdkSweepRelay {
             timeout: self.request_timeout,
         };
         let outcome = finite
-            .fetch_outcome(&relay, vec![filter], limits, &self.interrupted)
+            .fetch_history(
+                &relay,
+                vec![filter],
+                limits,
+                Self::comparison_timeout(self.request_timeout),
+                &self.interrupted,
+            )
             .await;
         self.fetched_bytes
             .fetch_add(outcome.reply.fetched_bytes, Ordering::Relaxed);
         Some(outcome)
     }
+
+    /// One slice REQ over `filter` with `limit`, or with the page the connection
+    /// lately earned ([`Self::carried`]) when that is less. A one-second slice (`whole`) cannot
+    /// be split, so it always asks for the relay's whole page.
+    async fn fetch_filter_slice(
+        &self,
+        filter: Filter,
+        limit: Option<u32>,
+        whole: bool,
+    ) -> SliceReply {
+        let (Some(finite), Ok(Some(relay))) =
+            (&self.finite, self.client.relay(&self.endpoint).await)
+        else {
+            return self.fetch_page(filter, limit).await.0;
+        };
+        // Waited out here, so the time a page takes is this page's alone.
+        if !finite
+            .drained(&relay, self.request_timeout, &self.interrupted)
+            .await
+        {
+            return SliceReply::Busy;
+        }
+        let full = limit.map_or(usize::MAX, |limit| limit as usize);
+        let page = finite.page(&relay).filter(|page| !whole && *page < full);
+        if let Some(page) = page {
+            let limit = u32::try_from(page).unwrap_or(u32::MAX);
+            let (reply, took) = self
+                .fetch_page(filter.clone().limit(page), Some(limit))
+                .await;
+            let filled =
+                matches!(&reply, SliceReply::Answered { received, .. } if *received >= page);
+            if !filled {
+                return self.carried(&relay, finite, reply, took, usize::MAX);
+            }
+            let reply = self.carried(&relay, finite, reply, took, page);
+            if matches!(reply, SliceReply::Partial(_)) {
+                return reply;
+            }
+            // Full only by this limit, which says nothing of the relay's own,
+            // and quick: the connection carries more again.
+            finite.forget_page(&relay);
+        }
+        let (reply, took) = self.fetch_page(filter, limit).await;
+        self.carried(
+            &relay,
+            finite,
+            reply,
+            took,
+            if whole { usize::MAX } else { full },
+        )
+    }
+
+    /// `reply` to a slice REQ for `page` events that `took` so long. A page
+    /// filled slowly is all the connection carries, as if more had been asked
+    /// for and cut: partial, so its events are kept and their times say how
+    /// much to ask for next. The next page is no larger than a cut reply, and
+    /// twice as large as one filled slowly.
+    fn carried(
+        &self,
+        relay: &Relay,
+        finite: &FiniteRequests,
+        reply: SliceReply,
+        took: Duration,
+        page: usize,
+    ) -> SliceReply {
+        match reply {
+            SliceReply::Answered {
+                events, received, ..
+            } if received >= page && !events.is_empty() && took >= self.request_timeout / 2 => {
+                // It did finish, and a relay slow to start is not one that
+                // sends little: a small page must not stay one.
+                finite.set_page(relay, page.saturating_mul(2));
+                SliceReply::Partial(events)
+            }
+            SliceReply::Partial(events) => {
+                finite.set_page(relay, events.len());
+                SliceReply::Partial(events)
+            }
+            reply => reply,
+        }
+    }
+
     /// One slice REQ over `filter` with `limit`, handling the single post-AUTH
     /// retry and NIP-67 `auth` / `more` hints identically for single-route and
-    /// multi-`#h` group-batch slice queries.
-    async fn fetch_filter_slice(&self, filter: Filter, limit: Option<u32>) -> SliceReply {
+    /// multi-`#h` group-batch slice queries. With the time it took, its wait
+    /// for the queue budget left out.
+    async fn fetch_page(&self, filter: Filter, limit: Option<u32>) -> (SliceReply, Duration) {
+        let asked = Instant::now();
+        let mut queued = Duration::ZERO;
+        let reply = self.ask_page(filter, limit, &mut queued).await;
+        (reply, asked.elapsed().saturating_sub(queued))
+    }
+
+    async fn ask_page(
+        &self,
+        filter: Filter,
+        limit: Option<u32>,
+        queued: &mut Duration,
+    ) -> SliceReply {
         let max_items = limit.map_or(usize::MAX, |limit| limit as usize);
         // One over the limit, so a relay that ignores `limit` reads as a cut.
         let Some(mut outcome) = self
@@ -242,6 +372,7 @@ impl SdkSweepRelay {
         else {
             return SliceReply::Unreachable(UnreachableKind::Disconnected);
         };
+        *queued += outcome.queued;
         // Only when the unauthenticated attempt received EVENT frames does the
         // post-AUTH retry join two attempts' pages and run on a reduced budget
         // (`merged_pre_auth_page`): ask the slice once more, now authenticated,
@@ -267,9 +398,13 @@ impl SdkSweepRelay {
                     TransportEndpointRejectionCategory::AuthRequired,
                 )));
             }
+            *queued += fresh.queued;
             outcome = fresh;
         }
         let reply = outcome.reply;
+        if outcome.partial {
+            return SliceReply::Partial(reply.events);
+        }
         match failed_end(reply.end) {
             // NIP-67 `auth` after the finite request's retry: the relay may
             // still hold events back, so it stands as an `auth-required:`
@@ -291,6 +426,37 @@ impl SdkSweepRelay {
             Err(FailedEnd::Unreachable(kind)) => SliceReply::Unreachable(kind),
             Err(FailedEnd::Busy) => SliceReply::Busy,
         }
+    }
+
+    /// Run a NIP-77 exchange once no history reply cut earlier is still coming
+    /// in ahead of its answer. `None` when one is, or came in while the relay
+    /// seemed silent: the connection was busy, not the relay unreachable.
+    async fn neg_compare_drained(
+        &self,
+        relay: &Relay,
+        filter: Filter,
+        items: Vec<(EventId, Timestamp)>,
+        timeout: Duration,
+    ) -> Option<Result<NegCompared, NegFailure>> {
+        if let Some(finite) = &self.finite
+            && !finite
+                .drained(relay, self.request_timeout, &self.interrupted)
+                .await
+        {
+            return None;
+        }
+        let asked = Instant::now();
+        let compared = self.neg_compare(relay, filter, items, timeout).await;
+        let silent = matches!(
+            compared,
+            Err(NegFailure::Unreachable(UnreachableKind::TimedOut))
+        );
+        (!silent
+            || !self
+                .finite
+                .as_ref()
+                .is_some_and(|finite| finite.heard_leftovers_since(relay, asked)))
+        .then_some(compared)
     }
 }
 
@@ -328,7 +494,9 @@ impl SweepRelay for SdkSweepRelay {
     }
 
     async fn fetch_slice(&self, query: SliceQuery) -> SliceReply {
-        self.fetch_filter_slice(query.filter(), query.limit).await
+        let whole = query.since >= query.until;
+        self.fetch_filter_slice(query.filter(), query.limit, whole)
+            .await
     }
 
     fn supports_group_batch_slice(&self) -> bool {
@@ -339,7 +507,11 @@ impl SweepRelay for SdkSweepRelay {
         if query.nostr_group_ids.is_empty() {
             return None;
         }
-        Some(self.fetch_filter_slice(query.filter(), query.limit).await)
+        let whole = query.since >= query.until;
+        Some(
+            self.fetch_filter_slice(query.filter(), query.limit, whole)
+                .await,
+        )
     }
 
     async fn fetch_second(&self, route: SweepRoute, second: u64, cap: Option<u32>) -> SecondReply {
@@ -349,15 +521,18 @@ impl SweepRelay for SdkSweepRelay {
         let Ok(Some(relay)) = self.client.relay(&self.endpoint).await else {
             return SecondReply::Unreachable(UnreachableKind::Disconnected);
         };
-        let ids = match self
-            .neg_compare(
+        let Some(compared) = self
+            .neg_compare_drained(
                 &relay,
                 route.second_filter(second, second).limit(SECOND_NEG_LIMIT),
                 Vec::new(),
                 self.request_timeout,
             )
             .await
-        {
+        else {
+            return SecondReply::Busy;
+        };
+        let ids = match compared {
             Ok(compared) => compared.remote,
             Err(NegFailure::Declined(reason)) => return self.second_declined(reason),
             Err(NegFailure::Closed(reason)) => return self.second_refused(reason),
@@ -390,9 +565,18 @@ impl SweepRelay for SdkSweepRelay {
         let mut events = Vec::with_capacity(wanted.len());
         let mut pending = wanted.chunks(per_request).rev().collect::<Vec<_>>();
         while let Some(chunk) = pending.pop() {
-            let Some(reply) = self.acquire_ids(route, second, second, chunk).await else {
+            let outcome = self.acquire_ids(route, second, second, chunk).await;
+            if self.cut_after(&events, outcome.as_ref()) {
+                return SecondReply::Partial(events);
+            }
+            let Some(outcome) = outcome else {
                 return SecondReply::Unreachable(UnreachableKind::Disconnected);
             };
+            let reply = outcome.reply;
+            if outcome.partial {
+                events.extend(reply.events);
+                return SecondReply::Partial(events);
+            }
             match failed_end(reply.end) {
                 Ok(()) => {}
                 Err(FailedEnd::Closed(reason)) => return self.second_refused(reason),
@@ -408,8 +592,8 @@ impl SweepRelay for SdkSweepRelay {
                 }
                 // The budget counts every frame before duplicates are
                 // dropped, so a cut one-id reply is not an event that fits
-                // no reply (64 MiB is far above any relay's event limit): a
-                // later attempt may prove the second.
+                // no reply (`REPLY_MAX_BYTES` is far above any relay's event
+                // limit): a later attempt may prove the second.
                 Err(FailedEnd::Cut) => return SecondReply::Inconclusive,
             }
             let asked = chunk.iter().copied().collect::<HashSet<_>>();
@@ -468,15 +652,18 @@ impl CompareRelay for SdkSweepRelay {
             .iter()
             .map(|item| (item.id, Timestamp::from_secs(item.created_at)))
             .collect();
-        match self
-            .neg_compare(
+        let Some(compared) = self
+            .neg_compare_drained(
                 &relay,
                 route.second_filter(window.since, window.until).limit(limit),
                 items,
                 Self::comparison_timeout(self.request_timeout),
             )
             .await
-        {
+        else {
+            return CompareReply::Busy;
+        };
+        match compared {
             Ok(compared) => CompareReply::Compared {
                 missing: compared.remote.into_iter().collect(),
                 relay_set: compared.relay_set,
@@ -501,12 +688,20 @@ impl CompareRelay for SdkSweepRelay {
             if chunk.is_empty() {
                 continue;
             }
-            let Some(reply) = self
+            let outcome = self
                 .acquire_ids(route, window.since, window.until, chunk)
-                .await
-            else {
+                .await;
+            if self.cut_after(&events, outcome.as_ref()) {
+                return IdsReply::Partial(events);
+            }
+            let Some(outcome) = outcome else {
                 return IdsReply::Unreachable(UnreachableKind::Disconnected);
             };
+            let reply = outcome.reply;
+            if outcome.partial {
+                events.extend(reply.events);
+                return IdsReply::Partial(events);
+            }
             match failed_end(reply.end) {
                 Ok(()) => events.extend(reply.events),
                 Err(FailedEnd::Closed(reason)) => return IdsReply::Closed(reason),
@@ -559,6 +754,7 @@ pub(crate) enum NegFailure {
 mod tests {
     use cgka_traits::TransportEndpointRejectionCategory as Category;
     use futures::FutureExt;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
     use nostr_sdk::local_relay::LocalRelay;
 
     use super::*;
@@ -673,6 +869,69 @@ mod tests {
             SdkSweepRelay::comparison_timeout(Duration::MAX),
             Duration::MAX
         );
+    }
+
+    /// A page that waited for this client's own requests and then came at once
+    /// was not filled slowly (mdk#5118).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_is_not_slow_for_the_time_it_was_queued() {
+        let upstream = LocalRelay::builder().build();
+        upstream.run().await.unwrap();
+        let endpoint = upstream.url().await;
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::MlsGroupMessage, "page")
+            .tags([Tag::custom("h", [hex::encode([7; 32])])])
+            .custom_created_at(Timestamp::from_secs(5))
+            .finalize(&keys)
+            .unwrap();
+        upstream.add_event(event.clone()).await.unwrap();
+
+        let builder = crate::network_proxy::nostr_builder(Ok(None));
+        let finite = FiniteRequests::one_at_a_time(&builder);
+        let transport = finite.transport(builder.websocket_transport.clone());
+        let client = builder.websocket_transport(transport).build();
+        client.add_relay(&endpoint).await.unwrap();
+        client
+            .try_connect_relay(&endpoint)
+            .timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let relay = |request_timeout| SdkSweepRelay {
+            client: client.clone(),
+            endpoint: endpoint.clone(),
+            caps: None,
+            neg_credit: Arc::new(Semaphore::new(1)),
+            finite: Some(finite.clone()),
+            request_timeout,
+            reply_max_bytes: 1_500,
+            fetched_bytes: AtomicU64::new(0),
+            interrupted: CancellationToken::new(),
+        };
+        let whole_page = SliceQuery {
+            route: SweepRoute::Group {
+                nostr_group_id: [7; 32],
+            },
+            since: 1,
+            until: 9,
+            limit: Some(1),
+        };
+
+        let wait = Duration::from_millis(1_500);
+        let queue = finite.fill_queue().await;
+        let (asked, waiting) = (relay(wait), relay(wait * 2 / 3));
+        let (reply, ()) = tokio::join!(asked.fetch_slice(whole_page), async {
+            // Gets no place in two thirds of the other's wait.
+            assert!(matches!(
+                waiting.fetch_slice(whole_page).await,
+                SliceReply::Busy
+            ));
+            drop(queue);
+        });
+        assert!(
+            matches!(&reply, SliceReply::Answered { events, .. } if *events == [event]),
+            "{reply:?}"
+        );
+        client.shutdown().await;
     }
 
     #[tokio::test]

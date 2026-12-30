@@ -258,6 +258,7 @@ struct RecordingSink {
     slices: Vec<CoveredSlice>,
     events: Vec<Event>,
     covered_through: Arc<Mutex<Option<u64>>>,
+    partial: Vec<(SweepRange, Vec<Event>)>,
 }
 
 #[async_trait]
@@ -270,6 +271,15 @@ impl SweepSink for RecordingSink {
         self.slices.push(slice);
         self.events.extend(events);
         *self.covered_through.lock().unwrap() = Some(slice.until);
+        Ok(())
+    }
+
+    async fn admit_partial(
+        &mut self,
+        range: SweepRange,
+        events: Vec<Event>,
+    ) -> Result<(), SweepSinkError> {
+        self.partial.push((range, events));
         Ok(())
     }
 }
@@ -957,6 +967,9 @@ struct HangingRelay {
     can_interrupt: bool,
     ends_after: Option<Duration>,
     read: u64,
+    /// Events its interrupted slice reply had delivered over a whole wait: a
+    /// partial reply when any.
+    partial: Vec<Event>,
     interrupted: CancellationToken,
     metered: std::sync::atomic::AtomicU64,
     ended: std::sync::atomic::AtomicU32,
@@ -968,6 +981,7 @@ impl HangingRelay {
             can_interrupt,
             ends_after,
             read: 4_096,
+            partial: Vec::new(),
             interrupted: CancellationToken::new(),
             metered: Default::default(),
             ended: Default::default(),
@@ -1001,6 +1015,9 @@ impl SweepRelay for HangingRelay {
 
     async fn fetch_slice(&self, _query: SliceQuery) -> SliceReply {
         self.read_until_interrupted().await;
+        if !self.partial.is_empty() {
+            return SliceReply::Partial(self.partial.clone());
+        }
         // An empty answer would prove the slice: it must never be used.
         SliceReply::Answered {
             events: Vec::new(),
@@ -1071,6 +1088,216 @@ async fn a_cut_request_is_interrupted_and_reports_what_it_read() {
     assert!(report.covered.is_empty());
     assert_eq!(relay.take_fetched_bytes(), relay.read);
     assert_eq!(started.elapsed(), Duration::from_millis(2_100));
+}
+
+/// Runs `sweep` on `relay`, cut ten seconds in by its deadline, or by a
+/// cancellation when `cancelled`.
+async fn cut_after_ten_seconds(
+    mut sweep: SweepRequest,
+    relay: &impl SweepRelay,
+    sink: &mut RecordingSink,
+    store: &MemoryStore,
+    cancelled: bool,
+) -> SweepReport {
+    let at = Instant::now() + Duration::from_secs(10);
+    let cancel = CancellationToken::new();
+    let run = async {
+        if !cancelled {
+            sweep.deadline = Some(at);
+        }
+        run_sweep(sweep, relay, sink, store, &cancel).await
+    };
+    let cutting = async {
+        if cancelled {
+            tokio::time::sleep_until(at).await;
+            cancel.cancel();
+        }
+    };
+    tokio::join!(run, cutting).0
+}
+
+/// A request cut while its events were still arriving after a whole wait: they
+/// are kept and the next request is narrower, and the call still ends as what
+/// cut it says, which is no answer of the relay's (mdk#5118).
+#[tokio::test(start_paused = true)]
+async fn a_cut_request_keeps_a_partial_reply_and_narrows() {
+    for (cancelled, end, outcome) in [
+        (
+            false,
+            SweepEnd::DeadlineReached,
+            SweepOutcomeKind::Unanswered,
+        ),
+        (true, SweepEnd::Cancelled, SweepOutcomeKind::Cancelled),
+    ] {
+        let mut relay = HangingRelay::new(true, Some(Duration::from_millis(100)));
+        let first_slice = SweepRange {
+            since: month().since,
+            until: month().since + SweepPolicy::default().initial_delta - 1,
+        };
+        relay.partial = EventFactory::new().spread(GROUP, first_slice, 3);
+        let store = MemoryStore::default();
+        let mut sink = RecordingSink::default();
+        let report =
+            cut_after_ten_seconds(request(month()), &relay, &mut sink, &store, cancelled).await;
+        assert_eq!((report.end, report.outcome()), (end, outcome));
+        assert_eq!((report.stats.answers, report.stats.partial_replies), (0, 1));
+        assert!(report.covered.is_empty() && sink.slices.is_empty());
+        assert_eq!(sink.partial.len(), 1);
+        assert_eq!(sink.partial[0].1, relay.partial);
+        let asked = sink.partial[0].0.until - sink.partial[0].0.since + 1;
+        let cursor = store.cursor.lock().unwrap().unwrap();
+        assert_eq!(cursor.next_since, month().since);
+        assert!(cursor.delta <= asked / 2);
+    }
+}
+
+/// A relay with a full page for its one second, whose fetch of that second by
+/// id brings `events` and runs out of time, on its own or once interrupted. An
+/// interruption that comes too late finds it `whole`.
+struct PartialSecond {
+    events: Vec<Event>,
+    until_interrupted: bool,
+    whole: bool,
+    interrupted: CancellationToken,
+}
+
+#[async_trait]
+impl SweepRelay for PartialSecond {
+    fn caps(&self) -> RelayCaps {
+        RelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }
+    }
+
+    async fn fetch_slice(&self, _query: SliceQuery) -> SliceReply {
+        SliceReply::Answered {
+            events: self.events.clone(),
+            received: 500,
+            more: false,
+        }
+    }
+
+    async fn fetch_second(
+        &self,
+        _route: SweepRoute,
+        _second: u64,
+        _cap: Option<u32>,
+    ) -> SecondReply {
+        if self.until_interrupted {
+            self.interrupted.cancelled().await;
+        }
+        if self.whole {
+            return SecondReply::Complete(self.events.clone());
+        }
+        SecondReply::Partial(self.events.clone())
+    }
+
+    fn interrupt(&self) -> bool {
+        self.interrupted.cancel();
+        true
+    }
+}
+
+/// What came of a second that ran out of time is kept and proves nothing. Only
+/// one that ran out of its own time is an answer that spends the budget; of a
+/// cut one, the full page before it is.
+#[tokio::test(start_paused = true)]
+async fn a_partial_second_is_kept_and_proves_nothing() {
+    let second = SweepRange {
+        since: T0,
+        until: T0,
+    };
+    for (cut, whole, end, answers) in [
+        (None, false, SweepEnd::PartialReply, 2),
+        (Some(false), false, SweepEnd::DeadlineReached, 1),
+        (Some(true), false, SweepEnd::Cancelled, 1),
+        (Some(true), true, SweepEnd::Cancelled, 1),
+    ] {
+        let relay = PartialSecond {
+            events: EventFactory::new().spread(GROUP, second, 3),
+            until_interrupted: cut.is_some(),
+            whole,
+            interrupted: CancellationToken::new(),
+        };
+        let store = MemoryStore::default();
+        let mut sink = RecordingSink::default();
+        let report = cut_after_ten_seconds(
+            request(second),
+            &relay,
+            &mut sink,
+            &store,
+            cut.unwrap_or_default(),
+        )
+        .await;
+        assert_eq!(report.end, end);
+        assert_eq!(
+            (report.stats.answers, report.stats.partial_replies),
+            (answers, 1),
+            "{end:?}"
+        );
+        assert!(report.covered.is_empty() && sink.slices.is_empty());
+        let (range, kept) = &sink.partial[0];
+        assert_eq!((sink.partial.len(), *range), (1, second));
+        assert_eq!(
+            kept.iter().map(|event| event.id).collect::<HashSet<_>>(),
+            relay.events.iter().map(|event| event.id).collect()
+        );
+        assert_eq!(report.cursor.unwrap().next_since, T0, "it stays owed");
+    }
+}
+
+/// A partial reply narrows by what the older half of it spans, never to
+/// nothing.
+#[test]
+fn a_partial_reply_narrows_by_what_it_carried() {
+    let window = |width: u64| SweepRange {
+        since: 1_000,
+        until: 1_000 + width - 1,
+    };
+    let at = |seconds: &[u64]| {
+        seconds
+            .iter()
+            .map(|second| EventFactory::new().event([1; 32], *second))
+            .collect::<Vec<_>>()
+    };
+    // Evenly spread over two hundred seconds: half of that is asked for next,
+    // whether they lie at the window's end or its start.
+    assert_eq!(
+        narrowed_width(window(800), &at(&[1_799, 1_699, 1_599])),
+        100
+    );
+    assert_eq!(
+        narrowed_width(window(800), &at(&[1_000, 1_100, 1_200])),
+        100
+    );
+    // A burst shows through the scattered events that came after it.
+    assert_eq!(
+        narrowed_width(window(800), &at(&[1_799, 1_400, 1_040, 1_020, 1_000])),
+        40
+    );
+    // Never less than 1/32 of what was asked, nor more than half.
+    assert_eq!(narrowed_width(window(800), &at(&[1_799])), 25);
+    assert_eq!(narrowed_width(window(800), &at(&[1_799, 1_000])), 400);
+    assert_eq!(narrowed_width(window(1), &at(&[1_000])), 1);
+}
+
+/// A reply that took half a wait is not followed by a wider request, which
+/// would be cut; an empty one says nothing about the connection.
+#[tokio::test(start_paused = true)]
+async fn slow_answers_with_events_do_not_widen_the_slice() {
+    for (count, widens) in [(30, false), (0, true)] {
+        let events = spread(&mut EventFactory::new(), month(), count);
+        let mut relay = ModelRelay::new(Profile::Strfry, events);
+        relay.latency = SweepPolicy::default().slow_answer;
+        let mut sink = relay.sink();
+        let report = fresh_sweep(request(month()), &relay, &mut sink).await;
+        assert_eq!(report.end, SweepEnd::Finished);
+        let queries = relay.queries();
+        let width = |query: &SliceQuery| query.until - query.since + 1;
+        let widest = queries.iter().map(width).max().unwrap();
+        assert_eq!(widest > width(&queries[0]), widens, "{count} events");
+    }
 }
 
 /// The grace bounds the wait for a relay that does not end its request, and

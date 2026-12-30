@@ -267,6 +267,7 @@ impl Memory {
             }
             RecoveryUnitOutcome::Advanced
             | RecoveryUnitOutcome::NoProgress
+            | RecoveryUnitOutcome::Narrowed
             | RecoveryUnitOutcome::Unreachable => {
                 self.rate_limited.remove(relay);
             }
@@ -423,7 +424,9 @@ impl Memory {
     pub(super) fn settle_reconnect_probe(&mut self, relay: &str, outcome: RecoveryUnitOutcome) {
         if matches!(
             outcome,
-            RecoveryUnitOutcome::Advanced | RecoveryUnitOutcome::NoProgress
+            RecoveryUnitOutcome::Advanced
+                | RecoveryUnitOutcome::NoProgress
+                | RecoveryUnitOutcome::Narrowed
         ) {
             self.reconnect_probes.remove(relay);
         }
@@ -1855,12 +1858,22 @@ fn plan_unit(
     } else {
         None
     };
+    let observed_cap = unit
+        .as_ref()
+        .and_then(|unit| unit.observed_cap)
+        .max(relay_observed_cap);
+    let delta = unit
+        .as_ref()
+        .and_then(|unit| unit.slice_width_seconds)
+        .unwrap_or(policy.sweep.initial_delta);
     let compare = compared.map(|(caps, local)| ComparePlan {
         key: key.clone(),
         route,
         best_effort,
         caps,
         ranges: ranges.clone(),
+        width: (delta < policy.sweep.initial_delta).then_some(delta),
+        observed_cap,
         covered_ranges: Vec::new(),
         local,
         mark,
@@ -1878,19 +1891,12 @@ fn plan_unit(
                 negentropy: caps.negentropy,
             }),
     };
-    let observed_cap = unit
-        .as_ref()
-        .and_then(|unit| unit.observed_cap)
-        .max(relay_observed_cap);
     Ok(Some(SweepPlan {
         key: key.clone(),
         route,
         best_effort,
         ranges,
-        delta: unit
-            .as_ref()
-            .and_then(|unit| unit.slice_width_seconds)
-            .unwrap_or(policy.sweep.initial_delta),
+        delta,
         caps,
         observed_cap,
         mark,
