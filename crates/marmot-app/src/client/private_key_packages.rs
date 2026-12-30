@@ -1500,19 +1500,14 @@ impl AppClient {
         Ok(())
     }
 
-    /// Settle every sibling Welcome a 461 in `effects` carried: delivered
-    /// once published, owed again once it reached no one. A 461 goes only
-    /// to the device group this device tags from, so effects from other
-    /// groups read nothing. Each carrier leaves the in-flight set before the
-    /// engine settles it, so one whose settling fails reads as carried
-    /// before this run and the next pass sends its Welcome again.
-    pub(crate) fn settle_sibling_welcome_carriers(
-        &mut self,
+    /// Extract decoded published/failed app-event carrier ids for the
+    /// account's device tag group from `effects`. Returns `None` when no
+    /// device tag group is active or `effects` carries no messages for it.
+    pub(crate) fn device_group_effect_carriers(
+        &self,
         effects: &marmot_session::AccountDeviceEffects,
-    ) -> Result<(), AppError> {
-        let Some(device_group) = self.runtime.device_tag_group() else {
-            return Ok(());
-        };
+    ) -> Option<DeviceGroupEffectCarriers> {
+        let device_group = self.runtime.device_tag_group()?;
         let carrier = |group_id: &GroupId, app_event_id: &str| {
             (group_id == device_group)
                 .then(|| hex::decode(app_event_id).ok())
@@ -1529,8 +1524,26 @@ impl AppClient {
             .filter_map(|message| carrier(&message.group_id, &message.app_event_id))
             .collect();
         if published.is_empty() && failed.is_empty() {
-            return Ok(());
+            return None;
         }
+        Some(DeviceGroupEffectCarriers { published, failed })
+    }
+
+    /// Settle every sibling Welcome a 461 in `effects` carried: delivered
+    /// once published, owed again once it reached no one. A 461 goes only
+    /// to the device group this device tags from, so effects from other
+    /// groups read nothing. Each carrier leaves the in-flight set before the
+    /// engine settles it, so one whose settling fails reads as carried
+    /// before this run and the next pass sends its Welcome again.
+    pub(crate) fn settle_sibling_welcome_carriers(
+        &mut self,
+        effects: &marmot_session::AccountDeviceEffects,
+    ) -> Result<(), AppError> {
+        let Some(DeviceGroupEffectCarriers { published, failed }) =
+            self.device_group_effect_carriers(effects)
+        else {
+            return Ok(());
+        };
         for carrier in published.iter().chain(&failed) {
             self.sibling_welcome_carriers.remove(carrier);
         }
@@ -1610,4 +1623,9 @@ impl AppClient {
             .delete_received_private_key_packages_from(&hex::encode(sibling))?;
         Ok(())
     }
+}
+
+pub(crate) struct DeviceGroupEffectCarriers {
+    pub(crate) published: Vec<Vec<u8>>,
+    pub(crate) failed: Vec<Vec<u8>>,
 }
