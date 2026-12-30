@@ -10021,15 +10021,32 @@ impl AppClient {
     /// re-creating the group, re-committing the invite, or re-consuming
     /// KeyPackages.
     fn reconcile_pending_welcome_delivery_index(&self) -> Result<(), AppError> {
-        let index = self.runtime.welcome_delivery_index()?;
-        let outstanding = index.outstanding;
-        let tracked_ids = index
-            .tracked_ids
-            .into_iter()
-            .map(|id| hex::encode(id.as_slice()))
-            .collect::<HashSet<_>>();
         let storage = self.app_storage()?;
-        let existing = storage.list_pending_welcome_deliveries()?;
+        // Only existing rows need tracked IDs to distinguish settled Welcomes
+        // from legacy entries. Still scan every live group for missing obligations.
+        // If a row appeared during that scan, reconcile it against a fresh index.
+        let owed = if storage.list_pending_welcome_deliveries()?.is_empty() {
+            Some(self.runtime.outstanding_welcome_deliveries()?)
+        } else {
+            None
+        };
+        let (outstanding, tracked_ids, existing) = if let Some(owed) = owed
+            && storage.list_pending_welcome_deliveries()?.is_empty()
+        {
+            (owed, HashSet::new(), Vec::new())
+        } else {
+            let index = self.runtime.welcome_delivery_index()?;
+            let tracked_ids = index
+                .tracked_ids
+                .into_iter()
+                .map(|id| hex::encode(id.as_slice()))
+                .collect::<HashSet<_>>();
+            (
+                index.outstanding,
+                tracked_ids,
+                storage.list_pending_welcome_deliveries()?,
+            )
+        };
         let outstanding_ids = outstanding
             .iter()
             .map(|(_, welcome)| hex::encode(welcome.id.as_slice()))
