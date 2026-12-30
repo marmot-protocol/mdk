@@ -3034,14 +3034,7 @@ impl<S: StorageProvider> Engine<S> {
                 .deferred_peel
                 .get(group_id)
                 .map_or(0, |state| state.deferred_rows);
-            let has_settled_continuation = engine
-                .deferred_peel
-                .get(group_id)
-                .is_some_and(|state| state.retry_continuation.is_some());
-            if foreground_budget_ms.is_some()
-                && !engine.deferred_peel_account.counted
-                && (page_len > 0 || has_settled_continuation)
-            {
+            if foreground_budget_ms.is_some() && !engine.deferred_peel_account.counted {
                 engine
                     .storage
                     .count_deferred_messages(group_id)
@@ -3228,6 +3221,9 @@ impl<S: StorageProvider> Engine<S> {
                     state.normalization_continuation = None;
                 }
                 self.schedule_pending_convergence_group(group_id);
+                if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
+                    return Ok(exhausted(self, last_norm_page_len));
+                }
                 note(self, 0, last_norm_page_len, Outcome::NormalizationPending);
                 return Ok(DeferredPeelWorkResult {
                     status: DeferredPeelWorkStatus::Pending,
@@ -3265,6 +3261,9 @@ impl<S: StorageProvider> Engine<S> {
                     state.normalization_continuation = None;
                 }
                 self.schedule_pending_convergence_group(group_id);
+                if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
+                    return Ok(exhausted(self, last_norm_page_len));
+                }
                 note(self, 0, last_norm_page_len, Outcome::NormalizationPending);
                 return Ok(DeferredPeelWorkResult {
                     status: DeferredPeelWorkStatus::Pending,
@@ -3382,6 +3381,9 @@ impl<S: StorageProvider> Engine<S> {
                 state.normalization_continuation = None;
             }
             self.schedule_pending_convergence_group(group_id);
+            if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
+                return Ok(exhausted(self, deferred.len()));
+            }
             note(self, 0, deferred.len(), Outcome::NormalizationPending);
             return Ok(DeferredPeelWorkResult {
                 status: DeferredPeelWorkStatus::Pending,
@@ -3428,6 +3430,9 @@ impl<S: StorageProvider> Engine<S> {
                 });
             }
             self.schedule_pending_convergence_group(group_id);
+            if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
+                return Ok(exhausted(self, deferred.len()));
+            }
             note(self, 0, deferred.len(), Outcome::NormalizationPending);
             return Ok(DeferredPeelWorkResult {
                 status: DeferredPeelWorkStatus::Pending,
@@ -3764,6 +3769,9 @@ impl<S: StorageProvider> Engine<S> {
                 state.retry_continuation = None;
             }
             self.schedule_pending_convergence_group(group_id);
+            if foreground_budget_ms.is_some() && execution.exhausted(self.monotonic.elapsed()) {
+                return Ok(exhausted(self, deferred.len()));
+            }
             note(self, 0, deferred.len(), Outcome::NormalizationPending);
             return Ok(DeferredPeelWorkResult {
                 status: DeferredPeelWorkStatus::Pending,

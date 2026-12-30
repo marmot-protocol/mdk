@@ -630,7 +630,7 @@ impl MessageStorage for SqliteAccountStorage {
                 params![group_id.as_slice(), state_i64],
                 |row| row.get(0),
             )
-            .map_err(|e| StorageError::Backend(e.to_string()))?;
+            .storage()?;
         usize::try_from(count.max(0)).map_err(|e| StorageError::Backend(e.to_string()))
     }
 

@@ -6661,11 +6661,31 @@ fn foreground_send_after_restart_records_full_group_backlog_before_any_new_row()
 
 #[test]
 fn foreground_send_after_restart_and_partial_background_retry_records_full_backlog() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RESUME_CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static RESUME_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn expire_on_resumed_norm_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            let count = RESUME_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(clock) = RESUME_CLOCK_HOOK.lock().unwrap().as_ref()
+            {
+                clock.advance_ms(50);
+            }
+        }
+    }
+
     let client = build_budgeted_client(b"carol");
     let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
         carol_behind_two_epochs_with(client);
     let template = send_app(&mut alice, &group_id, "restart-partial-bg");
-    let total_rows = 100usize;
+    let total_rows = 140usize;
     for index in 0..total_rows {
         assert_deferred(
             carol
@@ -6678,18 +6698,32 @@ fn foreground_send_after_restart_and_partial_background_retry_records_full_backl
     }
 
     // Reopen `carol` so account usage is uninitialized, then run one partial
-    // background sweep that processes page 1 (64 rows) and populates partial
-    // `deferred_rows = 64` while `deferred_peel_account.counted` is still false.
+    // background sweep that normalizes page 1 (64 rows) and saves a
+    // `normalization_continuation` at page 1's tail while
+    // `deferred_peel_account.counted` is still false.
     drop(carol);
     let mut carol = build_epoch_sealed_client_with_storage_and_peeler(
         b"carol",
-        storage,
+        storage.clone(),
         peeler.clone(),
         peeler.clock.clone(),
     );
     carol.hydrate_all_stored_groups().unwrap();
     carol.retry_deferred_peels(&group_id).unwrap();
 
+    // Advance the manual clock past the 10 ms foreground budget on the resumed
+    // normalization page so `send` must return `BudgetExhausted` immediately
+    // (no extra convergence pass), preserve the cursor, and still record the
+    // full 100-row backlog.
+    RESUME_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *RESUME_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_resumed_norm_page),
+        )
+        .unwrap();
+    carol.set_foreground_deferred_peel_budget(10, 4);
     assert!(matches!(
         carol
             .send(app_intent(
@@ -6700,11 +6734,29 @@ fn foreground_send_after_restart_and_partial_background_retry_records_full_backl
             .unwrap(),
         SendResult::Queued { .. }
     ));
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *RESUME_CLOCK_HOOK.lock().unwrap() = None;
 
+    assert_eq!(
+        RESUME_PAGE_QUERIES.load(Ordering::SeqCst),
+        1,
+        "foreground send must stop after the expired resumed normalization page with no extra pass"
+    );
     let snap = carol.engine_metrics();
-    assert!(
-        snap.foreground_deferred_backlog.sample_count() >= 1,
-        "foreground deferred sweep must record backlog metric"
+    assert_eq!(
+        snap.foreground_deferred_backlog.sample_count(),
+        1,
+        "foreground deferred sweep must run exactly one pass before yielding"
+    );
+    assert_eq!(
+        snap.foreground_deferred_budget_exhausted, 1,
+        "expired foreground normalization must record BudgetExhausted"
+    );
+    assert_eq!(
+        snap.foreground_deferred_normalization_pending, 0,
+        "expired foreground normalization must not report NormalizationPending"
     );
     assert!(
         snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
