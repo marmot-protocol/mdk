@@ -162,7 +162,9 @@ impl MediaUploadPayload {
 /// What a file transfer is doing now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MediaFileTransferPhase {
-    /// Copying one file, or not started yet.
+    /// Copying one file, reading the source to match an existing client
+    /// token (which then returns the saved receipt without staging a copy), or
+    /// not started yet.
     #[default]
     Preparing,
     /// Reading the copy of one file to find the digest of its ciphertext.

@@ -376,7 +376,9 @@ impl From<MediaFileUploadRequestFfi> for marmot_app::MediaFileUploadRequest {
 /// What a file-backed media operation is doing now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MediaFileTransferPhaseFfi {
-    /// Copying one file, or not started yet.
+    /// Copying one file, reading the source to match an existing client
+    /// token (which then returns the saved receipt without staging a copy), or
+    /// not started yet.
     Preparing,
     /// Reading the copy of one file to find the digest of its ciphertext.
     Encrypting,
