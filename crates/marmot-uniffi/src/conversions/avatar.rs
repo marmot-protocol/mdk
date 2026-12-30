@@ -20,9 +20,12 @@ pub enum AvatarAcquisitionStateFfi {
     /// unblocked. Show a placeholder; bytes MDK already holds still read.
     HeldForBlockedAccount,
     /// Held by the account's automatic fetch policy (mdk#4225, mdk#2512):
-    /// the `RemoteImage` avatar's host is not deployment-trusted, its sender is
-    /// not trusted under `TrustedOnly`, or the current network/category rule
-    /// denies remote avatar fetches. Show a placeholder; bytes already held still read.
+    /// blocked by the current network/category rule (such as Lockdown Mode or
+    /// `remote_avatars = Never`), `TrustedOnly` sender audience,
+    /// `disablePublicAvatarAcquisition`, or a pending/ended chat from an
+    /// unfollowed stranger outside deployment-trusted origins. Call
+    /// `requestExplicitAvatarAssets` on user tap to load and persist approval;
+    /// bytes already held still read.
     HeldForPolicy,
 }
 #[derive(Clone, uniffi::Record)]

@@ -64,8 +64,12 @@ impl AutoFetchSenderAudience {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum AutoFetchHostPolicy {
-    /// Automatic fetches dial only deployment-trusted media servers;
-    /// sender-chosen locators are tried only on explicit tap.
+    /// Automatic encrypted-attachment fetches dial only deployment-trusted media
+    /// servers; sender-chosen attachment locators are tried only on explicit tap.
+    /// For `RemoteImage` avatars under `AllMembers`, arbitrary HTTPS hosts are
+    /// allowed by default for accepted chats, members of accepted chats, Nostr
+    /// follows, the account's own picture, and explicitly tapped owners; pending
+    /// or ended stranger chats remain restricted to deployment-trusted origins.
     #[default]
     TrustedServersOnly = 0,
     /// Legacy/interop opt-in: automatic fetches may fall back to sender-chosen locators.

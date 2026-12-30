@@ -340,6 +340,35 @@ impl<R: DirectoryResources> Directory<R> {
         DirectoryFreshness::from_now(self.config.max_future_skew)
     }
 
+    /// Locally cached kind-3 follow list for `account_id_hex`, reconciling
+    /// promoted `directory_users` entries with `directory_search_graph_follows`
+    /// so accounts whose follow list was cached before a full directory entry
+    /// still return their follows without network I/O.
+    pub fn cached_follows_for_account_id(
+        &self,
+        account_id_hex: &str,
+    ) -> Result<Vec<String>, DirectoryError> {
+        let account_id_hex = parse_account_id_hex(account_id_hex)?;
+        let caches = self.resources.current_caches()?;
+        let shared_storage = self.resources.shared_storage()?;
+        let local_accounts = self.local_accounts_by_id()?;
+        let entry = self.directory_entry_for_account_id_with_handles(
+            &account_id_hex,
+            &caches,
+            &shared_storage,
+            &local_accounts,
+        )?;
+        match entry {
+            Some(mut record) => {
+                reconcile_entry_follows_from_search_graph(&mut record, &caches)?;
+                Ok(record.follows)
+            }
+            None => Ok(latest_search_graph_follows(&caches, &account_id_hex)?
+                .map(|(follows, _)| follows)
+                .unwrap_or_default()),
+        }
+    }
+
     pub fn directory_entry_for_account_id_with_handles(
         &self,
         account_id_hex: &str,

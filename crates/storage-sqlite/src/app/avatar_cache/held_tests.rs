@@ -325,13 +325,14 @@ fn a_blocked_members_avatar_stays_held_without_its_registration() {
     );
 }
 
-/// mdk#4225 + mdk#2512 (Decision 3A): RemoteImage avatars are held by
-/// `AvatarWorkFilter` unless their host is deployment-trusted or their owner is
-/// in `trusted_fetch_senders` (or own account), while `EncryptedGroupImage`
-/// avatars remain claimable regardless of public-avatar host/sender policy.
+/// RemoteImage avatars auto-load from arbitrary hosts for accepted chats,
+/// members of accepted chats, Nostr follows, explicit trusted senders, own
+/// account, and explicitly tapped owners; pending/ended chats from strangers
+/// remain gated by `TrustedServersOnly`, while `TrustedOnly`, network rules,
+/// `acquire_public_avatars = false`, and `user_blocks` remain enforced.
 #[test]
 fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
-    let (store, app) = chat(false);
+    let (store, app) = chat(true);
     let version = ChatPresentationVersion {
         store_epoch: vec![4; 16],
         revision: 1,
@@ -339,6 +340,7 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
     let untrusted_peer = "44".repeat(32);
     let trusted_peer = "55".repeat(32);
     let own_account = "66".repeat(32);
+    let followed_peer = "99".repeat(32);
     let untrusted_remote = SelectedAvatar::RemoteImage {
         cache_key: "k:untrusted".into(),
         url: "https://attacker.example/avatar.png".into(),
@@ -351,15 +353,21 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         cache_key: "k:trusted-sender".into(),
         url: "https://other.example/avatar.png".into(),
     };
+    let followed_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:followed".into(),
+        url: "https://nostr.build/followed.png".into(),
+    };
     app.request_identity_avatar_acquisition(GROUP, &untrusted_peer, &untrusted_remote, &version)
         .unwrap();
 
     let strict_filter = crate::AvatarWorkFilter {
+        acquire_public_avatars: true,
         include_public: true,
         own_account_id_hex: Some(own_account.clone()),
         sender_audience: crate::AutoFetchSenderAudience::AllMembers,
         host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
         trusted_origins: vec!["https://media.trusted.example".into()],
+        followed_accounts: std::collections::HashSet::from([followed_peer.clone()]),
     };
     let allowed = |peer: &str, url: &str, filter: &crate::AvatarWorkFilter| {
         app.avatar_remote_image_allowed(GROUP, Some(peer), url, filter)
@@ -369,7 +377,7 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         app.claim_avatar_acquisition_filtered(u64::MAX >> 2, filter)
             .unwrap()
     };
-    // Untrusted host + untrusted sender -> held (not scheduled, not claimed).
+    // Pending chat + untrusted host + untrusted stranger -> held (not scheduled, not claimed).
     assert_eq!(
         app.avatar_work_schedule_filtered(&strict_filter).unwrap(),
         (None, false)
@@ -381,7 +389,20 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         &strict_filter
     ));
 
-    // Deployment-trusted host under AllMembers + TrustedServersOnly -> allowed.
+    // Pending chat + Nostr follow on arbitrary host -> allowed without redirect restriction.
+    app.request_identity_avatar_acquisition(GROUP, &followed_peer, &followed_remote, &version)
+        .unwrap();
+    assert!(allowed(
+        &followed_peer,
+        "https://nostr.build/followed.png",
+        &strict_filter
+    ));
+    let claimed_followed = claim(&strict_filter).unwrap();
+    assert!(claimed_followed.descriptor == followed_remote);
+    assert!(!claimed_followed.restrict_redirects_to_trusted_origins());
+
+    // Pending chat + deployment-trusted host under AllMembers + TrustedServersOnly ->
+    // allowed, with redirects restricted to trusted origins.
     app.request_identity_avatar_acquisition(GROUP, &untrusted_peer, &trusted_host_remote, &version)
         .unwrap();
     assert!(allowed(
@@ -391,6 +412,7 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
     ));
     let claimed = claim(&strict_filter).unwrap();
     assert!(claimed.descriptor == trusted_host_remote);
+    assert!(claimed.restrict_redirects_to_trusted_origins());
 
     // Prefix lookalike host must NOT match trusted origin.
     assert!(!allowed(
@@ -399,7 +421,8 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         &strict_filter
     ));
 
-    // TrustedOnly: requires explicit sender trust (or own account), even on a trusted host.
+    // TrustedOnly: requires explicit sender trust (or own account), even on a trusted host
+    // or for a Nostr follow.
     let trusted_only_filter = crate::AvatarWorkFilter {
         sender_audience: crate::AutoFetchSenderAudience::TrustedOnly,
         ..strict_filter.clone()
@@ -407,6 +430,11 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
     assert!(!allowed(
         &untrusted_peer,
         "https://media.trusted.example/avatar.png",
+        &trusted_only_filter
+    ));
+    assert!(!allowed(
+        &followed_peer,
+        "https://nostr.build/followed.png",
         &trusted_only_filter
     ));
     assert!(allowed(
@@ -422,9 +450,10 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         .unwrap();
     let claimed_trusted = claim(&trusted_only_filter).unwrap();
     assert!(claimed_trusted.descriptor == trusted_sender_remote);
+    assert!(!claimed_trusted.restrict_redirects_to_trusted_origins());
 
     // include_public = false (e.g. Restricted/Lockdown Mode or remote_avatars = Never):
-    // RemoteImage denied, EncryptedGroupImage still allowed.
+    // automatic RemoteImage denied, EncryptedGroupImage still allowed.
     let encrypted = SelectedAvatar::EncryptedGroupImage {
         cache_key: "k:group-img".into(),
         image: crate::ChatListAvatar {
@@ -444,9 +473,9 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
     let claimed_group = claim(&restricted_filter).unwrap();
     assert!(claimed_group.descriptor == encrypted);
 
-    // sync_avatar_policy_holds persists policy_held = 1 (due = NULL) so snapshots
-    // and subscriptions report HeldForPolicy and due-work scans skip held rows,
-    // then releases them back to Queued when the policy permits them.
+    // sync_avatar_policy_holds persists policy_held = 1 without altering state/due
+    // so snapshots and subscriptions report HeldForPolicy and due-work scans skip
+    // held rows, then releases them back to Queued when the policy permits them.
     let held_peer = "77".repeat(32);
     app.request_identity_avatar_acquisition(GROUP, &held_peer, &untrusted_remote, &version)
         .unwrap();
@@ -533,5 +562,795 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         due_after,
         Some(future_refresh_due),
         "idle avatar refresh deadline must be preserved across hold/release"
+    );
+}
+
+#[test]
+fn accepted_chat_and_explicit_tap_allow_arbitrary_remote_avatar_hosts() {
+    let (store, app) = chat(false);
+    let version = ChatPresentationVersion {
+        store_epoch: vec![4; 16],
+        revision: 1,
+    };
+    let peer_in_accepted = peer();
+    let arbitrary_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:nostr-build".into(),
+        url: "https://image.nostr.build/peer.png".into(),
+    };
+    select(&app, arbitrary_remote.clone(), 1);
+
+    let strict_filter = crate::AvatarWorkFilter {
+        acquire_public_avatars: true,
+        include_public: true,
+        own_account_id_hex: Some("aa".repeat(32)),
+        sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+        host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+        trusted_origins: vec!["https://media.trusted.example".into()],
+        followed_accounts: std::collections::HashSet::new(),
+    };
+
+    // Accepted DM/group auto-loads arbitrary hosts without redirect restriction.
+    assert!(
+        app.avatar_remote_image_allowed(
+            GROUP,
+            None,
+            "https://image.nostr.build/peer.png",
+            &strict_filter,
+        )
+        .unwrap()
+    );
+    let claimed = app
+        .claim_avatar_acquisition_filtered(10, &strict_filter)
+        .unwrap()
+        .expect("accepted chat avatar on arbitrary host must be claimable");
+    assert!(claimed.descriptor == arbitrary_remote);
+    assert!(!claimed.restrict_redirects_to_trusted_origins());
+
+    // A second pending chat with the same peer (already a member of the accepted
+    // chat) also auto-loads from arbitrary hosts.
+    let pending_group = "22";
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count, pending_confirmation)
+             VALUES (?1, 'fixture', '', 7, 2, 1)",
+            [pending_group],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at, pending_confirmation)
+             VALUES (?1, 20, 7, 1)",
+            [pending_group],
+        )
+        .unwrap();
+    }
+    assert!(
+        app.avatar_remote_image_allowed(
+            pending_group,
+            Some(&peer_in_accepted),
+            "https://image.nostr.build/peer.png",
+            &strict_filter,
+        )
+        .unwrap()
+    );
+
+    // A stranger in the pending chat is held until explicitly tapped.
+    let stranger = "cc".repeat(32);
+    let stranger_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:stranger".into(),
+        url: "https://stranger.example/avatar.png".into(),
+    };
+    let stranger_target = app
+        .avatar_target_presentation(pending_group, Some(&stranger), &stranger_remote, 10)
+        .unwrap()
+        .unwrap()
+        .target;
+    let initial = app
+        .request_avatar_target(&stranger_target, &stranger_remote, Some(&version), 10)
+        .unwrap();
+    let initial_ref = initial.reference.as_ref().unwrap();
+    app.set_avatar_policy_held(initial_ref, true, 10).unwrap();
+    assert!(
+        app.claim_avatar_acquisition_filtered(10, &strict_filter)
+            .unwrap()
+            .is_none()
+    );
+
+    // Explicit tap marks the row explicit_request = 1, clears policy_held, and
+    // persists the owner in approved_avatar_owners.
+    let tapped = app
+        .request_explicit_avatar_target(&stranger_target, &stranger_remote, Some(&version), 15)
+        .unwrap();
+    assert_eq!(tapped.acquisition, Some(AvatarAcquisitionState::Queued));
+    assert_eq!(
+        app.approved_avatar_owners().unwrap(),
+        vec![stranger.clone()]
+    );
+
+    // Even under Restricted/Never (include_public = false), the explicitly tapped
+    // job is claimable and sync_avatar_policy_holds does not re-hold it.
+    let restricted_filter = crate::AvatarWorkFilter {
+        include_public: false,
+        ..strict_filter.clone()
+    };
+    assert!(
+        !app.sync_avatar_policy_holds(16, &restricted_filter)
+            .unwrap()
+    );
+    let claimed_tapped = app
+        .claim_avatar_acquisition_filtered(16, &restricted_filter)
+        .unwrap()
+        .expect("explicitly tapped avatar must be claimable even when include_public = false");
+    assert!(claimed_tapped.is_explicit());
+    assert!(claimed_tapped.descriptor == stranger_remote);
+
+    // When the stranger later changes their profile picture, approved_avatar_owners
+    // keeps them allowed automatically under AllMembers without another tap.
+    let stranger_remote_v2 = SelectedAvatar::RemoteImage {
+        cache_key: "k:stranger-v2".into(),
+        url: "https://stranger.example/avatar-v2.png".into(),
+    };
+    assert!(
+        app.avatar_remote_image_allowed(
+            pending_group,
+            Some(&stranger),
+            "https://stranger.example/avatar-v2.png",
+            &strict_filter,
+        )
+        .unwrap()
+    );
+
+    // Regression (`codex #2`): under TrustedOnly, approved_avatar_owners must NOT
+    // bypass sender_audience for an untrusted sender's future URLs or refreshes.
+    let trusted_only_filter = crate::AvatarWorkFilter {
+        sender_audience: crate::AutoFetchSenderAudience::TrustedOnly,
+        ..strict_filter.clone()
+    };
+    assert!(
+        !app.avatar_remote_image_allowed(
+            pending_group,
+            Some(&stranger),
+            "https://stranger.example/avatar-v2.png",
+            &trusted_only_filter,
+        )
+        .unwrap(),
+        "TrustedOnly must reject future automatic fetches for a previously tapped untrusted owner"
+    );
+
+    // Regression (`codex #1` + `claude #2`): settling a tapped fetch clears the
+    // one-shot `explicit_request` bypass so the 24 h refresh obeys `Restricted` /
+    // `include_public = false`, while still allowing refresh when `include_public = true`.
+    let image = crate::AvatarImage::new(vec![1; 8], crate::AvatarImageFormat::Png, 1, 1).unwrap();
+    let refresh_due = 86_400;
+    assert_eq!(
+        app.complete_avatar_acquisition(&claimed_tapped, &image, Some(refresh_due))
+            .unwrap(),
+        crate::AvatarPublishResult::Published {
+            content_revision: 1
+        }
+    );
+    assert!(
+        app.sync_avatar_policy_holds(refresh_due, &restricted_filter)
+            .unwrap(),
+        "settled tapped avatar's future refresh must be held under include_public = false"
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(refresh_due, &restricted_filter)
+            .unwrap()
+            .is_none(),
+        "settled tapped avatar's 24 h refresh must not bypass Restricted/Never"
+    );
+    assert!(
+        app.sync_avatar_policy_holds(refresh_due, &strict_filter)
+            .unwrap(),
+        "releasing back to AllMembers + include_public = true restores refresh via approved_avatar_owners"
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(refresh_due, &strict_filter)
+            .unwrap()
+            .is_some()
+    );
+
+    // Blocking the stranger deletes their approved_avatar_owners entry and
+    // refuses even explicit taps with HeldForBlockedAccount.
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 20)",
+            [&stranger],
+        )
+        .unwrap();
+    }
+    assert!(app.approved_avatar_owners().unwrap().is_empty());
+    let stranger_v2_target = app
+        .avatar_target_presentation(pending_group, Some(&stranger), &stranger_remote_v2, 20)
+        .unwrap()
+        .unwrap()
+        .target;
+    let blocked_tap = app
+        .request_explicit_avatar_target(
+            &stranger_v2_target,
+            &stranger_remote_v2,
+            Some(&version),
+            20,
+        )
+        .unwrap();
+    assert_eq!(
+        blocked_tap.acquisition,
+        Some(AvatarAcquisitionState::HeldForBlockedAccount)
+    );
+    assert!(app.approved_avatar_owners().unwrap().is_empty());
+    assert!(
+        app.claim_avatar_acquisition_filtered(20, &strict_filter)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Regression (`claude #1` + `claude #2`):
+/// 1. Members of a 3+ member accepted group (whose `chat_presentation_members`
+///    is empty because that table stores only 2-party chats) still auto-load in
+///    a new pending DM via `cgka_committed_roster_members`.
+/// 2. An ownerless group `avatar_url` tapped once retains `user_approved = 1`
+///    after settlement so it refreshes under `AllMembers` while still being
+///    held under `include_public = false` or `TrustedOnly`.
+#[test]
+fn multi_member_accepted_group_roster_and_ownerless_group_avatar_approval() {
+    use crate::base::test_support::{gid, sample_group};
+    use cgka_traits::storage::{CommittedMembers, GroupStorage};
+    use cgka_traits::types::MemberId;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+
+    let alice_id = "aa".repeat(32);
+    let bob_id = "bb".repeat(32);
+    let carol_id = "cc".repeat(32);
+    let group_id = gid(0x42);
+    let group_hex = hex::encode(group_id.as_slice());
+
+    // Accepted 3-member group with a committed roster and NO chat_presentation_members rows.
+    let record = sample_group(group_id.clone(), 1, 3);
+    let committed = CommittedMembers::from_ids(vec![
+        MemberId::new(hex::decode(&alice_id).unwrap()),
+        MemberId::new(hex::decode(&bob_id).unwrap()),
+        MemberId::new(hex::decode(&carol_id).unwrap()),
+    ]);
+    store.put_group_with_roster(&record, &committed).unwrap();
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count, pending_confirmation)
+             VALUES (?1, 'fixture', 'Team', 7, 3, 0)",
+            [&group_hex],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at, pending_confirmation)
+             VALUES (?1, 19, 7, 0)",
+            [&group_hex],
+        )
+        .unwrap();
+    }
+    // Setting 3 members intentionally clears chat_presentation_members (2-party only).
+    app.set_chat_presentation_members(
+        &group_hex,
+        &[alice_id.clone(), bob_id.clone(), carol_id.clone()],
+    )
+    .unwrap();
+    let pres_count: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM chat_presentation_members WHERE group_id_hex = ?1",
+            [&group_hex],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pres_count, 0);
+
+    // Pending DM invite from Carol (member of the 3-person accepted group).
+    let pending_dm = "99".repeat(16);
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count, pending_confirmation)
+             VALUES (?1, 'fixture', '', 8, 2, 1)",
+            [&pending_dm],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at, pending_confirmation)
+             VALUES (?1, 20, 8, 1)",
+            [&pending_dm],
+        )
+        .unwrap();
+    }
+    let strict_filter = crate::AvatarWorkFilter {
+        acquire_public_avatars: true,
+        include_public: true,
+        own_account_id_hex: Some(alice_id),
+        sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+        host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+        trusted_origins: vec!["https://media.trusted.example".into()],
+        followed_accounts: std::collections::HashSet::new(),
+    };
+    assert!(
+        app.avatar_remote_image_allowed(
+            &pending_dm,
+            Some(&carol_id),
+            "https://nostr.build/carol.png",
+            &strict_filter,
+        )
+        .unwrap(),
+        "member of an accepted 3+ person group must auto-load in a pending DM via committed roster"
+    );
+
+    // Ownerless group avatar URL in a pending group: tapping sets both
+    // explicit_request and user_approved; after settlement explicit_request
+    // clears while user_approved keeps refreshes working under AllMembers.
+    let pending_group = "77".repeat(16);
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count, pending_confirmation)
+             VALUES (?1, 'fixture', 'Pending Group', 9, 4, 1)",
+            [&pending_group],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at, pending_confirmation)
+             VALUES (?1, 21, 9, 1)",
+            [&pending_group],
+        )
+        .unwrap();
+    }
+    let group_url_avatar = SelectedAvatar::RemoteImage {
+        cache_key: "k:pending-group-url".into(),
+        url: "https://third-party.example/group.png".into(),
+    };
+    let input = app
+        .chat_presentation_input(&pending_group)
+        .unwrap()
+        .unwrap();
+    app.store_chat_presentation(
+        &input,
+        &StoredChatPresentation {
+            presentation: ConversationPresentation {
+                title: PresentationText::Literal("Pending Group".into()),
+                avatar: group_url_avatar.clone(),
+                title_source: PresentationSource::Group,
+                avatar_source: PresentationSource::Group,
+                peer_id: None,
+                resolution: PresentationResolution::Cached,
+            },
+            profile_version: None,
+        },
+    )
+    .unwrap();
+    let target = app
+        .avatar_target_presentation(&pending_group, None, &group_url_avatar, 10)
+        .unwrap()
+        .unwrap()
+        .target;
+    let tapped = app
+        .request_explicit_avatar_target(&target, &group_url_avatar, None, 10)
+        .unwrap();
+    assert_eq!(tapped.acquisition, Some(AvatarAcquisitionState::Queued));
+    let job = app
+        .claim_avatar_acquisition_filtered(10, &strict_filter)
+        .unwrap()
+        .unwrap();
+    assert!(job.is_explicit());
+    let image = crate::AvatarImage::new(vec![2; 8], crate::AvatarImageFormat::Png, 1, 1).unwrap();
+    let refresh_due = 90_000;
+    app.complete_avatar_acquisition(&job, &image, Some(refresh_due))
+        .unwrap();
+
+    // Held under Restricted (include_public = false)...
+    let restricted = crate::AvatarWorkFilter {
+        include_public: false,
+        ..strict_filter.clone()
+    };
+    assert!(
+        app.sync_avatar_policy_holds(refresh_due, &restricted)
+            .unwrap()
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(refresh_due, &restricted)
+            .unwrap()
+            .is_none()
+    );
+    // ...release back so policy_held = 0, then verify TrustedOnly itself holds
+    // the row (without relying on the prior Restricted hold)...
+    assert!(
+        app.sync_avatar_policy_holds(refresh_due, &strict_filter)
+            .unwrap()
+    );
+    let trusted_only = crate::AvatarWorkFilter {
+        sender_audience: crate::AutoFetchSenderAudience::TrustedOnly,
+        ..strict_filter.clone()
+    };
+    assert!(
+        app.sync_avatar_policy_holds(refresh_due, &trusted_only)
+            .unwrap()
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(refresh_due, &trusted_only)
+            .unwrap()
+            .is_none()
+    );
+    // ...and still allowed to refresh under AllMembers + include_public = true via user_approved!
+    assert!(
+        app.sync_avatar_policy_holds(refresh_due, &strict_filter)
+            .unwrap()
+    );
+    let refresh_job = app
+        .claim_avatar_acquisition_filtered(refresh_due, &strict_filter)
+        .unwrap()
+        .expect(
+            "tapped ownerless group avatar must keep refreshing under AllMembers via user_approved",
+        );
+    assert!(!refresh_job.is_explicit());
+}
+
+/// Regression (Round 2 / Arbiter): the one-shot `explicit_request` bypass is
+/// armed only when an immediate fetch is queued and consumed atomically at
+/// claim time, so cached re-taps, retryable failures, and interrupted claims
+/// all obey `Restricted` / `Never` / `TrustedOnly` while remaining claimable
+/// (with `is_explicit() == false`) when automatic policy permits.
+#[test]
+fn explicit_request_one_shot_bypass_closes_cached_retap_retry_and_restart_paths() {
+    let (_store, app) = chat(true);
+    let version = ChatPresentationVersion {
+        store_epoch: vec![4; 16],
+        revision: 1,
+    };
+    let strict_filter = crate::AvatarWorkFilter {
+        acquire_public_avatars: true,
+        include_public: true,
+        own_account_id_hex: Some("aa".repeat(32)),
+        sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+        host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+        trusted_origins: vec!["https://media.trusted.example".into()],
+        followed_accounts: std::collections::HashSet::new(),
+    };
+    let restricted_filter = crate::AvatarWorkFilter {
+        include_public: false,
+        ..strict_filter.clone()
+    };
+    let image = crate::AvatarImage::new(vec![1; 8], crate::AvatarImageFormat::Png, 1, 1).unwrap();
+
+    // 1. Cached re-tap path: tap -> claim -> settle with future refresh -> re-tap
+    // while already cached & idle -> future refresh must stay held under Restricted
+    // and become claimable without explicit bypass when automatic policy permits.
+    let cached_peer = "41".repeat(32);
+    let cached_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:cached-retap".into(),
+        url: "https://stranger.example/cached.png".into(),
+    };
+    let cached_target = app
+        .avatar_target_presentation(GROUP, Some(&cached_peer), &cached_remote, 10)
+        .unwrap()
+        .unwrap()
+        .target;
+    app.request_explicit_avatar_target(&cached_target, &cached_remote, Some(&version), 10)
+        .unwrap();
+    let job = app
+        .claim_avatar_acquisition_filtered(10, &restricted_filter)
+        .unwrap()
+        .expect("initial tap on missing avatar must claim under Restricted");
+    assert!(job.is_explicit());
+    let refresh_due = 86_400;
+    app.complete_avatar_acquisition(&job, &image, Some(refresh_due))
+        .unwrap();
+    assert!(
+        app.sync_avatar_policy_holds(15, &restricted_filter)
+            .unwrap()
+    );
+    // User taps the already-cached avatar again while Restricted.
+    let retapped = app
+        .request_explicit_avatar_target(&cached_target, &cached_remote, Some(&version), 15)
+        .unwrap();
+    assert_eq!(
+        retapped.acquisition,
+        Some(AvatarAcquisitionState::HeldForPolicy),
+        "re-tapping an already-cached idle avatar under Restricted must not arm explicit_request"
+    );
+    assert!(
+        !app.sync_avatar_policy_holds(refresh_due, &restricted_filter)
+            .unwrap()
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(refresh_due, &restricted_filter)
+            .unwrap()
+            .is_none(),
+        "cached re-tap must not bypass Restricted on the 24 h refresh"
+    );
+    assert!(
+        app.sync_avatar_policy_holds(refresh_due, &strict_filter)
+            .unwrap()
+    );
+    let refresh_job = app
+        .claim_avatar_acquisition_filtered(refresh_due, &strict_filter)
+        .unwrap()
+        .expect("settled cached avatar must refresh automatically once policy permits");
+    assert!(!refresh_job.is_explicit());
+    app.complete_avatar_acquisition(&refresh_job, &image, None)
+        .unwrap();
+
+    // 2. Retryable failure path: tap -> claim -> fail_avatar_acquisition(retryable=true) ->
+    // subsequent automatic retry must be held under Restricted and claimable
+    // without explicit bypass once automatic policy permits.
+    let retry_peer = "42".repeat(32);
+    let retry_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:retry-fail".into(),
+        url: "https://stranger.example/retry.png".into(),
+    };
+    let retry_target = app
+        .avatar_target_presentation(GROUP, Some(&retry_peer), &retry_remote, 20)
+        .unwrap()
+        .unwrap()
+        .target;
+    app.request_explicit_avatar_target(&retry_target, &retry_remote, Some(&version), 20)
+        .unwrap();
+    let retry_job = app
+        .claim_avatar_acquisition_filtered(20, &restricted_filter)
+        .unwrap()
+        .expect("initial tap must claim under Restricted");
+    assert!(retry_job.is_explicit());
+    assert!(app.fail_avatar_acquisition(&retry_job, 20, true).unwrap());
+    assert!(
+        app.sync_avatar_policy_holds(1_000, &restricted_filter)
+            .unwrap()
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(1_000, &restricted_filter)
+            .unwrap()
+            .is_none(),
+        "automatic retry after a failed tap must not bypass Restricted"
+    );
+    assert!(app.sync_avatar_policy_holds(1_000, &strict_filter).unwrap());
+    let retried = app
+        .claim_avatar_acquisition_filtered(1_000, &strict_filter)
+        .unwrap()
+        .expect("failed tapped avatar must retry automatically once policy permits");
+    assert!(!retried.is_explicit());
+    app.complete_avatar_acquisition(&retried, &image, None)
+        .unwrap();
+
+    // 3. Interrupted claim (restart) path: tap -> claim -> resume_avatar_acquisition ->
+    // resumed job must be held under Restricted and claimable without explicit
+    // bypass once automatic policy permits.
+    let restart_peer = "43".repeat(32);
+    let restart_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:restart".into(),
+        url: "https://stranger.example/restart.png".into(),
+    };
+    let restart_target = app
+        .avatar_target_presentation(GROUP, Some(&restart_peer), &restart_remote, 30)
+        .unwrap()
+        .unwrap()
+        .target;
+    app.request_explicit_avatar_target(&restart_target, &restart_remote, Some(&version), 30)
+        .unwrap();
+    let interrupted = app
+        .claim_avatar_acquisition_filtered(30, &restricted_filter)
+        .unwrap()
+        .expect("initial tap must claim under Restricted");
+    assert!(interrupted.is_explicit());
+    app.resume_avatar_acquisition().unwrap();
+    assert!(
+        app.sync_avatar_policy_holds(35, &restricted_filter)
+            .unwrap()
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(35, &restricted_filter)
+            .unwrap()
+            .is_none(),
+        "resumed attempt after crash must not inherit explicit bypass under Restricted"
+    );
+    assert!(app.sync_avatar_policy_holds(35, &strict_filter).unwrap());
+    let resumed = app
+        .claim_avatar_acquisition_filtered(35, &strict_filter)
+        .unwrap()
+        .expect("resumed tapped avatar must run automatically once policy permits");
+    assert!(!resumed.is_explicit());
+}
+
+/// Regression (`codex` blocker): blocking a peer whose `avatar_identity_demand`
+/// registration was evicted must still clear `approved_avatar_owners`,
+/// `avatar_acquisition.user_approved`, and `avatar_acquisition.explicit_request`
+/// so neither durable approval nor a one-shot bypass survives after unblocking.
+#[test]
+fn blocking_peer_after_demand_eviction_clears_explicit_request_and_user_approved() {
+    let (store, app) = chat(true);
+    let stranger = peer();
+    let version = ChatPresentationVersion {
+        store_epoch: vec![7; 16],
+        revision: 1,
+    };
+    let remote_avatar = SelectedAvatar::RemoteImage {
+        cache_key: "k:evicted-block".into(),
+        url: "https://stranger.example/evicted-block.png".into(),
+    };
+    let target = app
+        .avatar_target_presentation(GROUP, Some(&stranger), &remote_avatar, 10)
+        .unwrap()
+        .unwrap()
+        .target;
+    app.request_explicit_avatar_target(&target, &remote_avatar, Some(&version), 10)
+        .unwrap();
+    assert_eq!(
+        app.approved_avatar_owners().unwrap(),
+        vec![stranger.clone()]
+    );
+
+    // Evict avatar_identity_demand (as capacity eviction can do independently of
+    // avatar_assets / avatar_acquisition), then block and later unblock the peer.
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM avatar_identity_demand", [])
+        .unwrap();
+    block_peer(&store);
+    assert!(app.approved_avatar_owners().unwrap().is_empty());
+
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM user_blocks WHERE public_key = ?1", [&stranger])
+        .unwrap();
+
+    let strict_filter = AvatarWorkFilter {
+        acquire_public_avatars: true,
+        include_public: true,
+        own_account_id_hex: Some("aa".repeat(32)),
+        sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+        host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+        trusted_origins: vec!["https://blossom.primal.net".into()],
+        followed_accounts: std::collections::HashSet::new(),
+    };
+    let restricted_filter = AvatarWorkFilter {
+        include_public: false,
+        ..strict_filter.clone()
+    };
+    assert!(
+        app.claim_avatar_acquisition_filtered(20, &restricted_filter)
+            .unwrap()
+            .is_none(),
+        "explicit_request must not survive block/unblock after demand eviction"
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(20, &strict_filter)
+            .unwrap()
+            .is_none(),
+        "user_approved must not survive block/unblock after demand eviction"
+    );
+    assert!(
+        !app.avatar_remote_image_allowed(
+            GROUP,
+            Some(&stranger),
+            "https://stranger.example/evicted-block.png",
+            &strict_filter,
+        )
+        .unwrap()
+    );
+}
+
+/// Regression (`claude` should-fix): a permanent failure (`state = 4`) from a
+/// redirect-restricted attempt (`restrict_redirects_to_trusted_origins = true`)
+/// must stay blocked while pending, then requeue automatically once policy
+/// becomes unrestricted (e.g. accepting the chat), whereas a non-restricted
+/// permanent failure stays blocked.
+#[test]
+fn restricted_redirect_refusal_requeues_when_policy_becomes_unrestricted() {
+    let (store, app) = chat(true);
+    let stranger = peer();
+    let other_peer = "77".repeat(32);
+    let version = ChatPresentationVersion {
+        store_epoch: vec![8; 16],
+        revision: 1,
+    };
+    let trusted_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:redirect-trusted".into(),
+        url: "https://blossom.primal.net/redirect.png".into(),
+    };
+    let strict_filter = AvatarWorkFilter {
+        acquire_public_avatars: true,
+        include_public: true,
+        own_account_id_hex: Some("aa".repeat(32)),
+        sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+        host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+        trusted_origins: vec!["https://blossom.primal.net".into()],
+        followed_accounts: std::collections::HashSet::new(),
+    };
+
+    // Pending chat on trusted origin: claimed with redirect restriction, then
+    // permanently refused (e.g. off-origin redirect).
+    let target = app
+        .avatar_target_presentation(GROUP, Some(&stranger), &trusted_remote, 10)
+        .unwrap()
+        .unwrap()
+        .target;
+    app.request_avatar_target(&target, &trusted_remote, Some(&version), 10)
+        .unwrap();
+    let restricted_job = app
+        .claim_avatar_acquisition_filtered(10, &strict_filter)
+        .unwrap()
+        .expect("trusted-origin avatar in pending chat must be claimable");
+    assert!(restricted_job.restrict_redirects_to_trusted_origins());
+    assert!(
+        app.fail_avatar_acquisition(&restricted_job, 10, false)
+            .unwrap()
+    );
+
+    // While still pending (still restricted), it stays Blocked and unscheduled.
+    assert!(
+        !app.sync_avatar_policy_holds(20, &strict_filter).unwrap(),
+        "still-restricted Blocked row must not requeue while chat is pending"
+    );
+    assert_eq!(
+        app.avatar_work_schedule_filtered(&strict_filter).unwrap(),
+        (None, false)
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(20, &strict_filter)
+            .unwrap()
+            .is_none()
+    );
+
+    // Accept the chat: verdict becomes unrestricted, schedule wakes immediately,
+    // sync requeues the restricted refusal, and claim runs unrestricted.
+    execute(
+        &store,
+        "UPDATE account_groups SET pending_confirmation = 0 WHERE group_id_hex = ?1",
+    );
+    execute(
+        &store,
+        "UPDATE chat_list_rows SET pending_confirmation = 0 WHERE group_id_hex = ?1",
+    );
+    while app.bootstrap_avatar_acquisition().unwrap() {}
+    assert_eq!(
+        app.avatar_work_schedule_filtered(&strict_filter).unwrap(),
+        (Some(0), false),
+        "restricted refusal must schedule work immediately once policy becomes unrestricted"
+    );
+    assert!(
+        app.sync_avatar_policy_holds(30, &strict_filter).unwrap(),
+        "sync must requeue restricted refusal once policy becomes unrestricted"
+    );
+    let unrestricted_job = app
+        .claim_avatar_acquisition_filtered(30, &strict_filter)
+        .unwrap()
+        .expect("requeued avatar must claim unrestricted after chat accept");
+    assert!(!unrestricted_job.restrict_redirects_to_trusted_origins());
+
+    // A permanent failure on an already-unrestricted attempt must NOT requeue.
+    let bad_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:unrestricted-bad".into(),
+        url: "https://attacker.example/bad.png".into(),
+    };
+    let bad_target = app
+        .avatar_target_presentation(GROUP, Some(&other_peer), &bad_remote, 40)
+        .unwrap()
+        .unwrap()
+        .target;
+    app.request_avatar_target(&bad_target, &bad_remote, Some(&version), 40)
+        .unwrap();
+    let bad_job = app
+        .claim_avatar_acquisition_filtered(40, &strict_filter)
+        .unwrap()
+        .unwrap();
+    assert!(!bad_job.restrict_redirects_to_trusted_origins());
+    assert!(app.fail_avatar_acquisition(&bad_job, 40, false).unwrap());
+    assert!(
+        !app.sync_avatar_policy_holds(50, &strict_filter).unwrap(),
+        "unrestricted permanent failure must remain Blocked"
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(50, &strict_filter)
+            .unwrap()
+            .is_none()
     );
 }

@@ -4131,7 +4131,7 @@ fn avatar_work_filter_for_client(
     Ok(permissions.avatar_work_filter(
         &store_identity,
         &own_account_id_hex,
-        &client.app.inner.config,
+        &client.app,
         fetch_policy,
     ))
 }
@@ -7038,6 +7038,17 @@ enum MediaHttpCompletion {
     },
 }
 
+/// Returns the allowed redirect-origin list when a `RemoteImage` avatar fetch
+/// was admitted solely because its initial URL matched a deployment-trusted
+/// origin, or `None` when arbitrary HTTPS redirects (still subject to dial
+/// safety) are permitted.
+fn remote_avatar_trusted_redirect_origins(
+    restrict_redirects: bool,
+    trusted_origins: &[String],
+) -> Option<Vec<String>> {
+    restrict_redirects.then(|| trusted_origins.to_vec())
+}
+
 fn schedule_avatar_acquisition(
     client: &AppClient,
     shared: &RuntimeSharedServices,
@@ -7059,7 +7070,7 @@ fn schedule_avatar_acquisition(
     let filter = shared.attachment_permissions.avatar_work_filter(
         &store_identity,
         &own_account_id_hex,
-        &client.app.inner.config,
+        &client.app,
         fetch_policy,
     );
     app_storage.sync_avatar_policy_holds(client.wall_now_seconds(), &filter)?;
@@ -7070,7 +7081,6 @@ fn schedule_avatar_acquisition(
     let cancellations = shared.attachment_cancellations.clone();
     let mode = client.app.inner.config.attachment_acquisition_mode;
     let trusted_origins = filter.trusted_origins.clone();
-    let host_policy = filter.host_policy;
     let mut dispatched = false;
     let result = dispatch_avatar_acquisition_filtered(
         &app_storage,
@@ -7078,7 +7088,7 @@ fn schedule_avatar_acquisition(
         &filter,
         resumed,
         &mut dispatched,
-        move |descriptor| {
+        move |descriptor, explicit_request, restrict_redirects| {
             let transport = transport.clone();
             let group_image_server = group_image_server.clone();
             let permissions = permissions.clone();
@@ -7086,7 +7096,30 @@ fn schedule_avatar_acquisition(
             let trusted_origins = trusted_origins.clone();
             let mut cancel_rx = cancellations.subscribe();
             async move {
-                if let storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. } = descriptor {
+                if matches!(
+                    descriptor,
+                    storage_sqlite::SelectedAvatar::RemoteImage { .. }
+                ) {
+                    // When TrustedServersOnly admitted this avatar solely because
+                    // its initial URL was on a deployment-trusted origin, enforce
+                    // that every redirect hop stays within those origins too.
+                    let redirect_origins = remote_avatar_trusted_redirect_origins(
+                        restrict_redirects,
+                        &trusted_origins,
+                    );
+                    if explicit_request {
+                        // Explicit user tap bypasses automatic fetch policy leases
+                        // (process-wide `acquire_public_avatars` and `user_blocks`
+                        // are already enforced before claim, and dial safety remains
+                        // active inside `fetch_with_origins`).
+                        return crate::media::avatar::fetch_with_origins(
+                            &descriptor,
+                            group_image_server.as_deref(),
+                            &transport,
+                            redirect_origins,
+                        )
+                        .await;
+                    }
                     let Some(lease) = permissions.avatar_lease_if_unchanged(
                         &store_identity,
                         mode,
@@ -7102,13 +7135,6 @@ fn schedule_avatar_acquisition(
                             "avatar fetch paused by automatic fetch policy".into(),
                         ));
                     }
-                    // When TrustedServersOnly admitted this avatar because its
-                    // initial URL was on a deployment-trusted origin, enforce
-                    // that every redirect hop stays within those origins too.
-                    let redirect_origins = (host_policy
-                        == storage_sqlite::AutoFetchHostPolicy::TrustedServersOnly
-                        && storage_sqlite::url_matches_trusted_origins(url, &trusted_origins))
-                    .then_some(trusted_origins);
                     let fetch_fut = crate::media::avatar::fetch_with_origins(
                         &descriptor,
                         group_image_server.as_deref(),
@@ -7175,7 +7201,14 @@ where
     } else {
         storage_sqlite::AvatarWorkFilter::encrypted_only()
     };
-    dispatch_avatar_acquisition_filtered(storage, media_http, &filter, resumed, dispatched, fetch)
+    dispatch_avatar_acquisition_filtered(
+        storage,
+        media_http,
+        &filter,
+        resumed,
+        dispatched,
+        move |descriptor, _, _| fetch(descriptor),
+    )
 }
 
 fn dispatch_avatar_acquisition_filtered<F, Fut>(
@@ -7187,7 +7220,7 @@ fn dispatch_avatar_acquisition_filtered<F, Fut>(
     fetch: F,
 ) -> Result<bool, AppError>
 where
-    F: Fn(storage_sqlite::SelectedAvatar) -> Fut,
+    F: Fn(storage_sqlite::SelectedAvatar, bool, bool) -> Fut,
     Fut: std::future::Future<Output = Result<storage_sqlite::AvatarImage, AppError>>
         + Send
         + 'static,
@@ -7214,9 +7247,14 @@ where
         };
         *dispatched = true;
         let descriptor = job.descriptor.clone();
-        spawn_media_http(media_http, permit, fetch(descriptor), move |result| {
-            MediaHttpCompletion::Avatar { job, result }
-        });
+        let explicit_request = job.is_explicit();
+        let restrict_redirects = job.restrict_redirects_to_trusted_origins();
+        spawn_media_http(
+            media_http,
+            permit,
+            fetch(descriptor, explicit_request, restrict_redirects),
+            move |result| MediaHttpCompletion::Avatar { job, result },
+        );
     }
     Ok(more_bootstrap)
 }
@@ -12116,6 +12154,100 @@ mod tests {
                 .unwrap()
                 .reference,
             reference
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_avatar_schedule_bypasses_automatic_policy_lease_but_keeps_dial_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let _alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let config = crate::MarmotAppConfig {
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::HostManaged,
+            ..crate::MarmotAppConfig::white_noise()
+        };
+        let app =
+            crate::MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+                .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let runtime = app.runtime();
+        let gen_restricted = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class(
+                    "alice",
+                    gen_restricted,
+                    storage_sqlite::RuntimeNetworkClass::Restricted,
+                )
+                .await
+                .unwrap()
+        );
+
+        let mut client = app.client("alice").await.unwrap();
+        let group_hex = hex::encode(
+            client
+                .create_group("Explicit avatar test", &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members")
+                .as_slice(),
+        );
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        let peer = "bb".repeat(32);
+        let selected = storage_sqlite::SelectedAvatar::RemoteImage {
+            url: "https://127.0.0.1/explicit.png".into(),
+            cache_key: "source-explicit".into(),
+        };
+        let version = app
+            .shared_storage()
+            .unwrap()
+            .directory_presentation_version()
+            .unwrap();
+        let target = app_storage
+            .avatar_target_presentation(&group_hex, Some(&peer), &selected, 0)
+            .unwrap()
+            .unwrap()
+            .target;
+        let requested = app_storage
+            .request_explicit_avatar_target(&target, &selected, Some(&version), 0)
+            .unwrap();
+        let reference = requested.reference.unwrap();
+
+        let (media_http, mut completions) = media_http_context(2);
+        let mut resumed = false;
+        schedule_avatar_acquisition(&client, &runtime.shared, &media_http, &mut resumed).unwrap();
+
+        let done = timeout(Duration::from_secs(2), completions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let MediaHttpCompletion::Avatar { job, result } = done.completion else {
+            panic!("expected avatar completion");
+        };
+        assert_eq!(job.reference, reference);
+        assert!(job.is_explicit());
+        assert!(
+            matches!(result, Err(AppError::UnsafeMediaFetch(_))),
+            "explicit tap under Restricted mode must bypass the automatic lease and reach dial-safety fetch, got: {result:?}"
+        );
+        runtime.shutdown_and_close().await.unwrap();
+    }
+
+    #[test]
+    fn remote_avatar_trusted_redirect_origins_enforces_origins_only_when_restricted() {
+        let origins = vec![
+            "https://blossom.primal.net".to_owned(),
+            "https://blossom.ditto.pub".to_owned(),
+        ];
+        assert_eq!(
+            remote_avatar_trusted_redirect_origins(true, &origins),
+            Some(origins.clone())
+        );
+        assert_eq!(
+            remote_avatar_trusted_redirect_origins(false, &origins),
+            None
         );
     }
 

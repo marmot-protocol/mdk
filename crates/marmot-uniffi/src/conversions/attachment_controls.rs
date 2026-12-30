@@ -140,6 +140,13 @@ impl From<AutoFetchSenderAudienceFfi> for app::AutoFetchSenderAudience {
 }
 
 /// Which hosts automatic fetches may contact.
+///
+/// Under `TrustedServersOnly`, encrypted attachments dial only deployment-trusted
+/// media servers (sender-chosen locators require an explicit download), while
+/// `RemoteImage` avatars under `AllMembers` still auto-load from arbitrary HTTPS
+/// hosts for accepted chats, members of accepted chats, Nostr follows, own
+/// account, and previously tapped owners (pending/ended stranger chats remain
+/// restricted to deployment-trusted origins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AutoFetchHostPolicyFfi {
     TrustedServersOnly,

@@ -196,6 +196,164 @@ impl SqliteAppStorage {
                 .unwrap_or_else(|| AvatarAssetPresentation::invalidated(target.clone())))
         })
     }
+
+    /// Explicit user tap to load an avatar target: registers demand, records
+    /// durable approval (`approved_avatar_owners` and `user_approved`), and—when
+    /// an immediate fetch is queued (`state IN (1, 3, 4)` or `state = 0` with
+    /// no cached digest)—arms the one-shot `explicit_request = 1` bypass, clears
+    /// `policy_held`, and resets retry backoff. Never overrides `user_blocks`
+    /// (`HeldForBlockedAccount`).
+    pub fn request_explicit_avatar_target(
+        &self,
+        target: &AvatarAssetTarget,
+        selected: &SelectedAvatar,
+        version: Option<&ChatPresentationVersion>,
+        now: u64,
+    ) -> StorageResult<AvatarAssetPresentation> {
+        let now_i64 = u64_to_i64(now)?;
+        self.connection.with_transaction(|| {
+            let Some(group) = self.resolve_avatar_target(target)? else {
+                return Ok(AvatarAssetPresentation::invalidated(target.clone()));
+            };
+            if !target.matches_source(selected) {
+                return Ok(AvatarAssetPresentation::invalidated(target.clone()));
+            }
+            let blocked: bool = {
+                let conn = self.lock()?;
+                if let Some(member) = target.member() {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM user_blocks WHERE public_key = ?1)",
+                        [member],
+                        |r| r.get(0),
+                    )
+                    .storage()?
+                } else {
+                    conn.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM chat_presentation_dependencies d
+                             JOIN user_blocks b ON b.public_key = d.member_id_hex
+                             WHERE d.group_id_hex = ?1 AND (d.roles & 2) != 0
+                         )",
+                        [&group],
+                        |r| r.get(0),
+                    )
+                    .storage()?
+                }
+            };
+            if blocked {
+                return Ok(self
+                    .avatar_target_presentation(&group, target.member(), selected, now)?
+                    .unwrap_or_else(|| AvatarAssetPresentation::invalidated(target.clone())));
+            }
+            let reference = if let Some(member) = target.member() {
+                let version = version.ok_or_else(|| invalid("avatar profile version missing"))?;
+                self.request_identity_avatar_acquisition(&group, member, selected, version)?
+            } else {
+                let crate::ChatPresentationRead::Ready(current) = self.chat_presentation(&group)?
+                else {
+                    return Ok(AvatarAssetPresentation::invalidated(target.clone()));
+                };
+                if current.presentation.avatar != *selected {
+                    return Ok(AvatarAssetPresentation::invalidated(target.clone()));
+                }
+                self.request_avatar_acquisition(
+                    &format!("chat:{}", hex::encode(&target.row)),
+                    selected,
+                    true,
+                )?
+            };
+            let conn = self.lock()?;
+            let is_remote = matches!(selected, SelectedAvatar::RemoteImage { .. });
+            if let Some(reference) = reference.as_ref() {
+                // Only arm the one-shot `explicit_request` bypass when an
+                // immediate fetch is actually queued (not on an already-cached
+                // idle avatar with a future refresh deadline). Durable
+                // `user_approved` is always recorded for remote images.
+                conn.execute(
+                    "UPDATE avatar_acquisition
+                     SET explicit_request = CASE
+                             WHEN ?2 AND (
+                                 state IN (1, 3, 4)
+                                 OR (state = 0 AND EXISTS(
+                                     SELECT 1 FROM avatar_assets a
+                                     WHERE a.token = avatar_acquisition.token AND a.digest IS NULL
+                                 ))
+                             ) THEN 1
+                             ELSE explicit_request
+                         END,
+                         user_approved = CASE WHEN ?2 THEN 1 ELSE user_approved END,
+                         restricted_refusal = CASE
+                             WHEN state IN (1, 3, 4)
+                                 OR (state = 0 AND EXISTS(
+                                     SELECT 1 FROM avatar_assets a
+                                     WHERE a.token = avatar_acquisition.token AND a.digest IS NULL
+                                 ))
+                             THEN 0
+                             ELSE restricted_refusal
+                         END,
+                         policy_held = CASE
+                             WHEN state IN (1, 3, 4)
+                                 OR (state = 0 AND EXISTS(
+                                     SELECT 1 FROM avatar_assets a
+                                     WHERE a.token = avatar_acquisition.token AND a.digest IS NULL
+                                 ))
+                             THEN 0
+                             ELSE policy_held
+                         END,
+                         priority = 1,
+                         failures = 0,
+                         state = CASE
+                             WHEN state IN (3, 4) THEN 1
+                             WHEN state = 0 AND EXISTS(
+                                 SELECT 1 FROM avatar_assets a
+                                 WHERE a.token = avatar_acquisition.token AND a.digest IS NULL
+                             ) THEN 1
+                             ELSE state
+                         END,
+                         due = CASE
+                             WHEN state IN (1, 3, 4) THEN 0
+                             WHEN state = 0 AND EXISTS(
+                                 SELECT 1 FROM avatar_assets a
+                                 WHERE a.token = avatar_acquisition.token AND a.digest IS NULL
+                             ) THEN 0
+                             ELSE due
+                         END,
+                         attempt = CASE WHEN state IN (3, 4) THEN NULL ELSE attempt END
+                     WHERE token = ?1",
+                    params![&reference.token, is_remote],
+                )
+                .storage()?;
+            }
+            if is_remote {
+                let owner_pubkey: Option<String> = if let Some(member) = target.member() {
+                    Some(member.to_owned())
+                } else {
+                    conn.query_row(
+                        "SELECT member_id_hex FROM chat_presentation_dependencies
+                         WHERE group_id_hex = ?1 AND (roles & 2) != 0 LIMIT 1",
+                        [&group],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .storage()?
+                };
+                if let Some(pk) = owner_pubkey
+                    && let Ok(canonical) = crate::canonical_fetch_sender_pubkey(&pk)
+                {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO approved_avatar_owners(public_key, created_at)
+                         VALUES (?1, ?2)",
+                        params![canonical, now_i64],
+                    )
+                    .storage()?;
+                }
+            }
+            drop(conn);
+            Ok(self
+                .avatar_target_presentation(&group, target.member(), selected, now)?
+                .unwrap_or_else(|| AvatarAssetPresentation::invalidated(target.clone())))
+        })
+    }
 }
 struct AvatarPresentationFields<'a> {
     epoch: Vec<u8>,

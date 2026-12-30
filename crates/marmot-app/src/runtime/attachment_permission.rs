@@ -175,6 +175,21 @@ pub(crate) fn deployment_trusted_avatar_origins(config: &MarmotAppConfig) -> Vec
     origins
 }
 
+fn cached_followed_accounts(
+    app: &crate::MarmotApp,
+    own_account_id_hex: &str,
+) -> std::collections::HashSet<String> {
+    app.directory()
+        .cached_follows_for_account_id(own_account_id_hex)
+        .map(|follows| {
+            follows
+                .into_iter()
+                .map(|pk| pk.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl Permissions {
     /// A poisoned update revokes all approvals once; a fresh host generation can
     /// recover. Never silently disable the runtime for its remaining lifetime.
@@ -240,17 +255,27 @@ impl Permissions {
     }
 
     /// Build the [`AvatarWorkFilter`] for scheduling, claiming, or presenting
-    /// avatars under the account's current durable policy and runtime network class.
+    /// avatars under the account's current durable policy, runtime network
+    /// class, and locally cached Nostr follow list.
     pub(super) fn avatar_work_filter(
         &self,
         store: &[u8],
         own_account_id_hex: &str,
-        config: &MarmotAppConfig,
+        app: &crate::MarmotApp,
         policy: AutomaticFetchPolicy,
     ) -> AvatarWorkFilter {
-        let include_public = config.acquire_public_avatars
+        let config = &app.inner.config;
+        let acquire_public_avatars = config.acquire_public_avatars;
+        let include_public = acquire_public_avatars
             && self.allows_remote_avatars(store, config.attachment_acquisition_mode, policy);
+        let followed_accounts =
+            if include_public && policy.sender_audience == AutoFetchSenderAudience::AllMembers {
+                cached_followed_accounts(app, own_account_id_hex)
+            } else {
+                std::collections::HashSet::new()
+            };
         AvatarWorkFilter {
+            acquire_public_avatars,
             include_public,
             own_account_id_hex: Some(own_account_id_hex.to_owned()),
             sender_audience: policy.sender_audience,
@@ -260,6 +285,7 @@ impl Permissions {
             } else {
                 Vec::new()
             },
+            followed_accounts,
         }
     }
 
@@ -533,7 +559,7 @@ fn refresh_avatar_policy(
     let avatar_filter = shared.attachment_permissions.avatar_work_filter(
         store,
         &account.account_id_hex,
-        &app.inner.config,
+        app,
         fetch_policy,
     );
     storage
@@ -590,7 +616,7 @@ impl MarmotAppRuntime {
             let avatar_filter = shared.attachment_permissions.avatar_work_filter(
                 &store,
                 &account.account_id_hex,
-                &app.inner.config,
+                app,
                 policy,
             );
             storage
@@ -672,7 +698,7 @@ impl MarmotAppRuntime {
             let avatar_filter = shared.attachment_permissions.avatar_work_filter(
                 &store,
                 &account.account_id_hex,
-                &app.inner.config,
+                app,
                 fetch_policy,
             );
             storage
@@ -1057,11 +1083,11 @@ mod tests {
             .unwrap();
     }
 
-    /// Regression for mdk#4530: White Noise's configured profile image server
-    /// (`https://blossom.primal.net`) must be trusted for automatic `RemoteImage`
-    /// avatar acquisition under default `TrustedServersOnly` with empty
-    /// `trusted_fetch_senders`, while unrelated hosts, sender-audience,
-    /// network-class, pending-invitation, and block-list gates remain enforced.
+    /// Verify remote-avatar policy across White Noise deployment origins,
+    /// accepted DMs/groups, Nostr follows, accepted-group peers in new pending
+    /// invites, unfollowed strangers in pending invites, explicit taps
+    /// (`request_explicit_avatar_assets`), `TrustedOnly`, `Restricted`, and
+    /// `user_blocks`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn white_noise_deployment_trusts_profile_image_server_for_automatic_avatars() {
         let dir = tempfile::tempdir().unwrap();
@@ -1113,13 +1139,32 @@ mod tests {
         let accepted_primal_group = "aa".repeat(16);
         let accepted_third_party_group = "cc".repeat(16);
         let pending_primal_group = "ee".repeat(16);
+        let pending_stranger_group = "12".repeat(16);
+        let pending_followed_group = "34".repeat(16);
+        let pending_known_peer_group = "56".repeat(16);
         let bob = "bb".repeat(32);
         let carol = "dd".repeat(32);
         let dave = "ff".repeat(32);
+        let eve = "11".repeat(32);
+        let frank = "22".repeat(32);
 
         seed_peer_picture(&app, &bob, "https://blossom.primal.net/bob.png");
         seed_peer_picture(&app, &carol, "https://third-party.example/carol.png");
         seed_peer_picture(&app, &dave, "https://blossom.primal.net/dave.png");
+        seed_peer_picture(&app, &eve, "https://stranger.example/eve.png");
+        seed_peer_picture(&app, &frank, "https://nostr.build/frank.png");
+
+        // Alice follows Frank on Nostr.
+        app.directory()
+            .remember_directory_follow_list_for_test(
+                &alice.account_id_hex,
+                &nostr_directory::FetchedFollowList {
+                    follows: vec![frank.clone()],
+                    source_relays: vec!["wss://relay.example".into()],
+                    created_at: 50,
+                },
+            )
+            .unwrap();
 
         app_storage
             .save_account_projection_state(
@@ -1134,6 +1179,15 @@ mod tests {
                             false,
                         ),
                         seed_dm_group(&pending_primal_group, &alice.account_id_hex, &dave, true),
+                        seed_dm_group(&pending_stranger_group, &alice.account_id_hex, &eve, true),
+                        seed_dm_group(&pending_followed_group, &alice.account_id_hex, &frank, true),
+                        // Pending chat with Carol, who is already in an accepted chat with Alice.
+                        seed_dm_group(
+                            &pending_known_peer_group,
+                            &alice.account_id_hex,
+                            &carol,
+                            true,
+                        ),
                     ],
                     ..Default::default()
                 },
@@ -1158,8 +1212,8 @@ mod tests {
             presentation.target
         };
 
-        // Run real presentation maintenance so the pending invitation chat binds
-        // its avatar source without creating automatic demand.
+        // Run real presentation maintenance so pending invitation chats bind
+        // their avatar sources without creating background demand.
         let shared_storage = app.shared_storage().unwrap();
         while crate::chat_presentation::maintenance::prepare_batch(
             &storage,
@@ -1168,8 +1222,7 @@ mod tests {
         )
         .unwrap()
         {}
-        // Confirm the pending invitation chat created no automatic avatar demand
-        // even though its peer uses blossom.primal.net.
+        // Confirm pending invitation chats created no automatic background avatar demand.
         assert!(
             app_storage
                 .chat_avatar_reference(&pending_primal_group)
@@ -1177,95 +1230,157 @@ mod tests {
                 .is_some(),
             "pending chat should bind its avatar source"
         );
-        // Clear any non-pending chat-level demands first by checking claims directly below.
         let store_id = app_storage.attachment_store_identity().unwrap();
         let default_filter = runtime.shared.attachment_permissions.avatar_work_filter(
             &store_id,
             &alice.account_id_hex,
-            &config,
+            &app,
             AutomaticFetchPolicy::default(),
         );
-        let claimed_chat = app_storage
+        // Both accepted DMs (Bob on blossom.primal.net AND Carol on third-party.example)
+        // must be claimable immediately under default policy; pending chats must not.
+        let mut claimed_urls = Vec::new();
+        while let Some(job) = app_storage
             .claim_avatar_acquisition_filtered(now, &default_filter)
             .unwrap()
-            .expect("accepted chat avatar on blossom.primal.net must be claimable");
-        assert!(matches!(
-            claimed_chat.descriptor,
-            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
-                if url == "https://blossom.primal.net/bob.png"
-        ));
-        // Neither carol's third-party avatar nor dave's pending-invitation avatar is claimable.
-        assert!(
-            app_storage
-                .claim_avatar_acquisition_filtered(now, &default_filter)
-                .unwrap()
-                .is_none(),
-            "third-party avatar and pending-invitation avatar must not be claimable"
+        {
+            if let storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. } = job.descriptor {
+                assert!(
+                    !job.restrict_redirects_to_trusted_origins(),
+                    "accepted chat avatars should allow arbitrary hosts/redirects"
+                );
+                claimed_urls.push(url.clone());
+            }
+        }
+        claimed_urls.sort();
+        assert_eq!(
+            claimed_urls,
+            vec![
+                "https://blossom.primal.net/bob.png".to_owned(),
+                "https://third-party.example/carol.png".to_owned(),
+            ],
+            "both accepted DM avatars (deployment-trusted and third-party) must auto-load, while pending invites stay unqueued"
         );
 
         let bob_target = identity_target(&accepted_primal_group, &bob);
         let carol_target = identity_target(&accepted_third_party_group, &carol);
+        let carol_pending_target = identity_target(&pending_known_peer_group, &carol);
+        let eve_pending_target = identity_target(&pending_stranger_group, &eve);
+        let frank_pending_target = identity_target(&pending_followed_group, &frank);
+        let dave_pending_target = identity_target(&pending_primal_group, &dave);
 
-        // 1. Default White Noise deployment allows automatic acquisition from blossom.primal.net.
-        let bob_res = runtime
-            .request_avatar_assets("alice", vec![bob_target.clone()])
+        // 1. Accepted DM identity avatars auto-load from both deployment and arbitrary hosts.
+        let accepted_res = runtime
+            .request_avatar_assets("alice", vec![bob_target.clone(), carol_target])
             .await
             .unwrap();
         assert_eq!(
-            bob_res[0].acquisition,
+            accepted_res[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued)
+        );
+        assert_eq!(
+            accepted_res[1].acquisition,
             Some(storage_sqlite::AvatarAcquisitionState::Queued),
-            "configured profile image server must not be HeldForPolicy under default TrustedServersOnly"
+            "accepted chat member on arbitrary host must auto-load under default policy"
         );
-        assert!(
-            app_storage
-                .avatar_remote_image_allowed(
-                    &accepted_primal_group,
-                    Some(&bob),
-                    "https://blossom.primal.net/bob.png",
-                    &default_filter,
-                )
-                .unwrap()
+
+        // 2. Pending invite from a Nostr follow (Frank) or an existing accepted-chat
+        // peer (Carol) auto-loads from arbitrary hosts; pending invite from a stranger
+        // on a deployment-trusted host (Dave) loads with redirect restriction;
+        // pending invite from an unfollowed stranger on an arbitrary host (Eve) stays HeldForPolicy.
+        let pending_res = runtime
+            .request_avatar_assets(
+                "alice",
+                vec![
+                    frank_pending_target,
+                    carol_pending_target,
+                    dave_pending_target,
+                    eve_pending_target.clone(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pending_res[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "Nostr follow in pending invite must auto-load from arbitrary host"
         );
-        let claimed = app_storage
+        assert_eq!(
+            pending_res[1].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "existing accepted-chat member in pending invite must auto-load from arbitrary host"
+        );
+        assert_eq!(
+            pending_res[2].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "pending invite on deployment-trusted origin remains allowed"
+        );
+        assert_eq!(
+            pending_res[3].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy),
+            "unfollowed stranger in pending invite on arbitrary host must stay HeldForPolicy"
+        );
+
+        // Drain claimed jobs and verify Dave (stranger on trusted origin) restricts redirects
+        // while Eve (stranger on untrusted origin) is not claimed.
+        let mut dave_restricted = None;
+        while let Some(job) = app_storage
             .claim_avatar_acquisition_filtered(now, &default_filter)
             .unwrap()
-            .expect("identity avatar on blossom.primal.net must be claimable");
-        assert!(matches!(
-            claimed.descriptor,
-            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
-                if url == "https://blossom.primal.net/bob.png"
-        ));
+        {
+            if let storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. } = job.descriptor {
+                assert_ne!(url, "https://stranger.example/eve.png");
+                if url == "https://blossom.primal.net/dave.png" {
+                    dave_restricted = Some(job.restrict_redirects_to_trusted_origins());
+                }
+            }
+        }
+        assert_eq!(
+            dave_restricted,
+            Some(true),
+            "stranger on deployment-trusted host must keep redirect restriction"
+        );
 
-        // 2. Unrelated third-party host is still rejected under TrustedServersOnly.
-        let carol_res = runtime
-            .request_avatar_assets("alice", vec![carol_target])
+        // 3. Explicit tap on Eve's held avatar clears HeldForPolicy, persists owner
+        // approval, and survives subsequent passive request_avatar_assets calls.
+        let eve_tapped = runtime
+            .request_explicit_avatar_assets("alice", vec![eve_pending_target.clone()])
             .await
             .unwrap();
         assert_eq!(
-            carol_res[0].acquisition,
-            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+            eve_tapped[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued)
         );
-        assert!(
-            !app_storage
-                .avatar_remote_image_allowed(
-                    &accepted_third_party_group,
-                    Some(&carol),
-                    "https://third-party.example/carol.png",
-                    &default_filter,
-                )
-                .unwrap()
+        assert_eq!(
+            app_storage.approved_avatar_owners().unwrap(),
+            vec![eve.clone()]
         );
-        assert!(
-            app_storage
-                .claim_avatar_acquisition_filtered(now, &default_filter)
-                .unwrap()
-                .is_none()
+        let eve_after_passive = runtime
+            .request_avatar_assets("alice", vec![eve_pending_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            eve_after_passive[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "passive viewport request must never re-hold an explicitly tapped avatar"
         );
+        let claimed_eve = app_storage
+            .claim_avatar_acquisition_filtered(now, &default_filter)
+            .unwrap()
+            .expect("explicitly tapped stranger avatar must be claimable");
+        assert!(claimed_eve.is_explicit());
+        assert!(!claimed_eve.restrict_redirects_to_trusted_origins());
+        assert!(matches!(
+            claimed_eve.descriptor,
+            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
+                if url == "https://stranger.example/eve.png"
+        ));
 
-        // Release bob's in-flight leases back to queued so policy restrictions can be re-evaluated.
+        // Release in-flight leases back to queued so policy restrictions can be re-evaluated.
         app_storage.resume_avatar_acquisition().unwrap();
 
-        // 3. Sender-audience restriction (TrustedOnly) remains intact even on blossom.primal.net.
+        // 4. Sender-audience restriction (TrustedOnly) remains intact even on blossom.primal.net
+        // and for accepted chats/follows; explicit tap still overrides it for that target.
         let trusted_only = AutomaticFetchPolicy {
             sender_audience: AutoFetchSenderAudience::TrustedOnly,
             ..AutomaticFetchPolicy::default()
@@ -1287,7 +1402,8 @@ mod tests {
             .await
             .unwrap();
 
-        // 4. Network-class restriction (Restricted / Lockdown Mode) remains intact.
+        // 5. Network-class restriction (Restricted / Lockdown Mode) remains intact
+        // for automatic requests, while explicit tap still allows the tapped target.
         let gen_restricted = runtime.begin_network_class_update("alice").await.unwrap();
         assert!(
             runtime
@@ -1303,6 +1419,15 @@ mod tests {
             bob_restricted[0].acquisition,
             Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
         );
+        let bob_tapped_restricted = runtime
+            .request_explicit_avatar_assets("alice", vec![bob_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_tapped_restricted[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "explicit user tap must bypass automatic Lockdown/Restricted hold"
+        );
         let gen_unmetered2 = runtime.begin_network_class_update("alice").await.unwrap();
         assert!(
             runtime
@@ -1311,7 +1436,8 @@ mod tests {
                 .unwrap()
         );
 
-        // 5. Block-list restriction remains intact even on blossom.primal.net.
+        // 6. Block-list restriction remains intact even after explicit approval:
+        // blocking removes approved_avatar_owners and refuses explicit taps too.
         app_storage
             .adopt_block_list(
                 &storage_sqlite::StoredBlockList {
@@ -1325,19 +1451,29 @@ mod tests {
                 &|_, _| false,
             )
             .unwrap();
+        assert!(
+            !app_storage.approved_avatar_owners().unwrap().contains(&bob),
+            "blocking a user must clear their approved_avatar_owners entry"
+        );
         let bob_blocked = runtime
-            .request_avatar_assets("alice", vec![bob_target])
+            .request_avatar_assets("alice", vec![bob_target.clone()])
             .await
             .unwrap();
         assert_eq!(
             bob_blocked[0].acquisition,
             Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
         );
+        let bob_blocked_explicit = runtime
+            .request_explicit_avatar_assets("alice", vec![bob_target])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_blocked_explicit[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
+        );
         assert!(
-            app_storage
-                .claim_avatar_acquisition_filtered(now, &default_filter)
-                .unwrap()
-                .is_none()
+            !app_storage.approved_avatar_owners().unwrap().contains(&bob),
+            "explicit tap on a blocked user must not re-approve them"
         );
 
         runtime.shutdown_and_close().await.unwrap();
@@ -1450,5 +1586,664 @@ mod tests {
             deployment_trusted_avatar_origins(&loopback_cfg),
             vec!["http://127.0.0.1:8080".to_owned()]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_avatar_tap_releases_peer_across_views_and_respects_kill_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let config = MarmotAppConfig {
+            attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
+            ..MarmotAppConfig::white_noise()
+        };
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            config.clone(),
+        );
+        let runtime = app.runtime();
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+
+        let gen_unmetered = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_unmetered, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+
+        let pending_group = "77".repeat(16);
+        let stranger = "88".repeat(32);
+        seed_peer_picture(&app, &stranger, "https://stranger.example/avatar.png");
+        app_storage
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![seed_dm_group(
+                        &pending_group,
+                        &alice.account_id_hex,
+                        &stranger,
+                        true,
+                    )],
+                    ..Default::default()
+                },
+                100,
+                120,
+            )
+            .unwrap();
+        app_storage
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+        let shared_storage = app.shared_storage().unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &storage,
+            &shared_storage,
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+
+        let now = crate::unix_now_seconds();
+        let chat_selected = match app_storage.chat_presentation(&pending_group).unwrap() {
+            storage_sqlite::ChatPresentationRead::Ready(value) => value.presentation.avatar,
+            _ => panic!("expected ready presentation"),
+        };
+        let chat_target = app_storage
+            .avatar_target_presentation(&pending_group, None, &chat_selected, now)
+            .unwrap()
+            .unwrap()
+            .target;
+        let input = app_storage
+            .chat_presentation_input(&pending_group)
+            .unwrap()
+            .unwrap();
+        let (id_selected, _) =
+            super::super::avatar::selected_identity(&app, &input, &alice.account_id_hex, &stranger)
+                .unwrap();
+        let identity_target = app_storage
+            .avatar_target_presentation(&pending_group, Some(&stranger), &id_selected, now)
+            .unwrap()
+            .unwrap()
+            .target;
+
+        // Passive viewport requests hold both the chat-list avatar and the identity avatar.
+        let held = runtime
+            .request_avatar_assets("alice", vec![chat_target.clone(), identity_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            held[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        assert_eq!(
+            held[1].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+
+        // Tapping the chat-list avatar once approves the owner and releases BOTH views.
+        let tapped = runtime
+            .request_explicit_avatar_assets("alice", vec![chat_target])
+            .await
+            .unwrap();
+        assert_eq!(
+            tapped[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued)
+        );
+        let identity_after = app_storage
+            .avatar_target_presentation(&pending_group, Some(&stranger), &id_selected, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            identity_after.acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "tapping a person's chat avatar must also release their identity avatar"
+        );
+        // Consume stranger's legitimate queued fetches so only the kill-switch
+        // peer remains pending in the next phase of this test.
+        let store_id_init = app_storage.attachment_store_identity().unwrap();
+        let filter_init = runtime.shared.attachment_permissions.avatar_work_filter(
+            &store_id_init,
+            &alice.account_id_hex,
+            &app,
+            AutomaticFetchPolicy::default(),
+        );
+        while let Some(job) = app_storage
+            .claim_avatar_acquisition_filtered(now, &filter_init)
+            .unwrap()
+        {
+            let image = storage_sqlite::AvatarImage::new(
+                vec![1; 8],
+                storage_sqlite::AvatarImageFormat::Png,
+                1,
+                1,
+            )
+            .unwrap();
+            app_storage
+                .complete_avatar_acquisition(&job, &image, Some(now + 86_400))
+                .unwrap();
+        }
+        // Process-wide `disable_public_avatar_acquisition` (`acquire_public_avatars = false`)
+        // still holds even explicit taps, claims nothing, and must NOT arm
+        // `explicit_request`, `user_approved`, or `approved_avatar_owners` for a
+        // later restart with public avatars re-enabled.
+        let killswitch_group = "71".repeat(16);
+        let killswitch_stranger = "72".repeat(32);
+        seed_peer_picture(
+            &app,
+            &killswitch_stranger,
+            "https://stranger.example/killswitch.png",
+        );
+        let app_storage_ks = app.account_storage("alice").unwrap().app_storage();
+        app_storage_ks
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![
+                        seed_dm_group(&pending_group, &alice.account_id_hex, &stranger, true),
+                        seed_dm_group(
+                            &killswitch_group,
+                            &alice.account_id_hex,
+                            &killswitch_stranger,
+                            true,
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                100,
+                140,
+            )
+            .unwrap();
+        app_storage_ks
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &app.account_storage("alice").unwrap(),
+            &app.shared_storage().unwrap(),
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+        let ks_input = app_storage_ks
+            .chat_presentation_input(&killswitch_group)
+            .unwrap()
+            .unwrap();
+        let (ks_selected, _) = super::super::avatar::selected_identity(
+            &app,
+            &ks_input,
+            &alice.account_id_hex,
+            &killswitch_stranger,
+        )
+        .unwrap();
+        let ks_target = app_storage_ks
+            .avatar_target_presentation(
+                &killswitch_group,
+                Some(&killswitch_stranger),
+                &ks_selected,
+                now,
+            )
+            .unwrap()
+            .unwrap()
+            .target;
+        runtime.shutdown_and_close().await.unwrap();
+
+        let disabled_config = MarmotAppConfig {
+            attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
+            acquire_public_avatars: false,
+            ..MarmotAppConfig::white_noise()
+        };
+        let disabled_app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            disabled_config,
+        );
+        let disabled_runtime = disabled_app.runtime();
+        let gen2 = disabled_runtime
+            .begin_network_class_update("alice")
+            .await
+            .unwrap();
+        assert!(
+            disabled_runtime
+                .set_runtime_network_class("alice", gen2, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+        let still_held = disabled_runtime
+            .request_explicit_avatar_assets("alice", vec![identity_target, ks_target])
+            .await
+            .unwrap();
+        assert_eq!(
+            still_held[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        assert_eq!(
+            still_held[1].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        let disabled_storage = disabled_app.account_storage("alice").unwrap();
+        let disabled_app_storage = disabled_storage.app_storage();
+        let disabled_store_id = disabled_app_storage.attachment_store_identity().unwrap();
+        let disabled_filter = disabled_runtime
+            .shared
+            .attachment_permissions
+            .avatar_work_filter(
+                &disabled_store_id,
+                &alice.account_id_hex,
+                &disabled_app,
+                AutomaticFetchPolicy::default(),
+            );
+        assert!(
+            disabled_app_storage
+                .claim_avatar_acquisition_filtered(now, &disabled_filter)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !disabled_app_storage
+                .approved_avatar_owners()
+                .unwrap()
+                .contains(&killswitch_stranger),
+            "tap refused by acquire_public_avatars=false must not record owner approval"
+        );
+        disabled_runtime.shutdown_and_close().await.unwrap();
+
+        // Re-enabling acquire_public_avatars later must NOT fetch the previously
+        // refused kill-switch tap under Restricted or AllMembers.
+        let reenabled_app =
+            crate::MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+        let reenabled_runtime = reenabled_app.runtime();
+        let gen3 = reenabled_runtime
+            .begin_network_class_update("alice")
+            .await
+            .unwrap();
+        assert!(
+            reenabled_runtime
+                .set_runtime_network_class("alice", gen3, RuntimeNetworkClass::Restricted)
+                .await
+                .unwrap()
+        );
+        let reenabled_storage = reenabled_app.account_storage("alice").unwrap();
+        let reenabled_app_storage = reenabled_storage.app_storage();
+        let reenabled_store_id = reenabled_app_storage.attachment_store_identity().unwrap();
+        let restricted_after = reenabled_runtime
+            .shared
+            .attachment_permissions
+            .avatar_work_filter(
+                &reenabled_store_id,
+                &alice.account_id_hex,
+                &reenabled_app,
+                AutomaticFetchPolicy::default(),
+            );
+        reenabled_app_storage
+            .sync_avatar_policy_holds(now, &restricted_after)
+            .unwrap();
+        assert!(
+            reenabled_app_storage
+                .claim_avatar_acquisition_filtered(now, &restricted_after)
+                .unwrap()
+                .is_none(),
+            "refused kill-switch tap must not wake up and bypass Restricted on restart"
+        );
+        let gen4 = reenabled_runtime
+            .begin_network_class_update("alice")
+            .await
+            .unwrap();
+        assert!(
+            reenabled_runtime
+                .set_runtime_network_class("alice", gen4, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+        let unmetered_after = reenabled_runtime
+            .shared
+            .attachment_permissions
+            .avatar_work_filter(
+                &reenabled_store_id,
+                &alice.account_id_hex,
+                &reenabled_app,
+                AutomaticFetchPolicy::default(),
+            );
+        reenabled_app_storage
+            .sync_avatar_policy_holds(now, &unmetered_after)
+            .unwrap();
+        assert!(
+            reenabled_app_storage
+                .claim_avatar_acquisition_filtered(now, &unmetered_after)
+                .unwrap()
+                .is_none(),
+            "refused kill-switch tap must not arm user_approved/approved_avatar_owners for Unmetered restart"
+        );
+        reenabled_runtime.shutdown_and_close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publishing_follow_list_wakes_account_and_releases_held_avatar() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = std::sync::Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let config = MarmotAppConfig {
+            attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
+            ..MarmotAppConfig::white_noise()
+        };
+        let app =
+            crate::MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+                .with_test_relay_client(relay);
+        let runtime = app.runtime();
+        let gen_unmetered = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_unmetered, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+
+        let pending_group = "66".repeat(16);
+        let stranger = "99".repeat(32);
+        seed_peer_picture(&app, &stranger, "https://stranger.example/avatar.png");
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        app_storage
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![seed_dm_group(
+                        &pending_group,
+                        &alice.account_id_hex,
+                        &stranger,
+                        true,
+                    )],
+                    ..Default::default()
+                },
+                100,
+                120,
+            )
+            .unwrap();
+        app_storage
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+        let shared_storage = app.shared_storage().unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &storage,
+            &shared_storage,
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+
+        let now = crate::unix_now_seconds();
+        let input = app_storage
+            .chat_presentation_input(&pending_group)
+            .unwrap()
+            .unwrap();
+        let (selected, _) =
+            super::super::avatar::selected_identity(&app, &input, &alice.account_id_hex, &stranger)
+                .unwrap();
+        let target = app_storage
+            .avatar_target_presentation(&pending_group, Some(&stranger), &selected, now)
+            .unwrap()
+            .unwrap()
+            .target;
+
+        // Before following: passive request holds the stranger's avatar.
+        let held = runtime
+            .request_avatar_assets("alice", vec![target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            held[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+
+        // Subscribe to the account work wake before publishing the follow list.
+        let wake_rx = app
+            .inner
+            .presentation_signals
+            .subscribe_account_work("alice");
+        assert!(!wake_rx.has_changed().unwrap());
+
+        let bootstrap = crate::AccountRelayListBootstrap::new(
+            vec![crate::TransportEndpoint("wss://relay.example".into())],
+            vec![],
+        );
+        app.publish_account_follow_list("alice", &[stranger.as_str()], bootstrap)
+            .await
+            .unwrap();
+
+        assert!(
+            wake_rx.has_changed().unwrap(),
+            "publishing a follow list must wake the account avatar worker"
+        );
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let filter_after = runtime.shared.attachment_permissions.avatar_work_filter(
+            &store_id,
+            &alice.account_id_hex,
+            &app,
+            AutomaticFetchPolicy::default(),
+        );
+        assert!(
+            app_storage
+                .sync_avatar_policy_holds(now, &filter_after)
+                .unwrap()
+        );
+        let claimed = app_storage
+            .claim_avatar_acquisition_filtered(now, &filter_after)
+            .unwrap()
+            .expect("newly followed peer's held avatar must release after follow-list publish");
+        assert!(matches!(
+            claimed.descriptor,
+            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
+                if url == "https://stranger.example/avatar.png"
+        ));
+        runtime.shutdown_and_close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn passive_request_keeps_fetching_and_cached_tap_clears_held_presentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let config = MarmotAppConfig {
+            attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
+            ..MarmotAppConfig::white_noise()
+        };
+        let app =
+            crate::MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+        let runtime = app.runtime();
+        let gen_restricted = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_restricted, RuntimeNetworkClass::Restricted)
+                .await
+                .unwrap()
+        );
+
+        let pending_group = "77".repeat(16);
+        let stranger = "88".repeat(32);
+        seed_peer_picture(&app, &stranger, "https://stranger.example/tapped.png");
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        app_storage
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![seed_dm_group(
+                        &pending_group,
+                        &alice.account_id_hex,
+                        &stranger,
+                        true,
+                    )],
+                    ..Default::default()
+                },
+                100,
+                120,
+            )
+            .unwrap();
+        app_storage
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+        let shared_storage = app.shared_storage().unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &storage,
+            &shared_storage,
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+
+        let now = crate::unix_now_seconds();
+        let input = app_storage
+            .chat_presentation_input(&pending_group)
+            .unwrap()
+            .unwrap();
+        let (selected, _) =
+            super::super::avatar::selected_identity(&app, &input, &alice.account_id_hex, &stranger)
+                .unwrap();
+        let target = app_storage
+            .avatar_target_presentation(&pending_group, Some(&stranger), &selected, now)
+            .unwrap()
+            .unwrap()
+            .target;
+
+        // 1) Under Restricted: tap, claim (consuming explicit_request = 0, moving
+        //    state = 2 Fetching), then call passive request_avatar_assets.
+        let tapped = runtime
+            .request_explicit_avatar_assets("alice", vec![target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            tapped[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued)
+        );
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let filter_restricted = runtime.shared.attachment_permissions.avatar_work_filter(
+            &store_id,
+            &alice.account_id_hex,
+            &app,
+            AutomaticFetchPolicy::default(),
+        );
+        let claimed = app_storage
+            .claim_avatar_acquisition_filtered(now, &filter_restricted)
+            .unwrap()
+            .expect("explicit tap must be claimable under Restricted");
+        assert!(claimed.is_explicit());
+
+        let mut avatar_signals = app.inner.presentation_signals.avatars.subscribe();
+        let passive = runtime
+            .request_avatar_assets("alice", vec![target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            passive[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Fetching),
+            "passive viewport request must not overwrite in-flight explicit Fetching with HeldForPolicy"
+        );
+        assert!(
+            avatar_signals.try_recv().is_err(),
+            "unchanged in-flight Fetching must not emit a spurious avatar change signal"
+        );
+
+        // 2) Finish caching bytes on an unapproved stranger, mark the idle cached
+        //    row HeldForPolicy under Unmetered AllMembers, then tap it: the return
+        //    value must reflect the post-sync un-held presentation immediately.
+        let cached_group = "78".repeat(16);
+        let stranger2 = "89".repeat(32);
+        seed_peer_picture(&app, &stranger2, "https://stranger.example/cached.png");
+        app_storage
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![
+                        seed_dm_group(&pending_group, &alice.account_id_hex, &stranger, true),
+                        seed_dm_group(&cached_group, &alice.account_id_hex, &stranger2, true),
+                    ],
+                    ..Default::default()
+                },
+                100,
+                130,
+            )
+            .unwrap();
+        app_storage
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &storage,
+            &shared_storage,
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+        let input2 = app_storage
+            .chat_presentation_input(&cached_group)
+            .unwrap()
+            .unwrap();
+        let (selected2, _) = super::super::avatar::selected_identity(
+            &app,
+            &input2,
+            &alice.account_id_hex,
+            &stranger2,
+        )
+        .unwrap();
+        let target2 = app_storage
+            .avatar_target_presentation(&cached_group, Some(&stranger2), &selected2, now)
+            .unwrap()
+            .unwrap()
+            .target;
+        let gen_unmetered = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_unmetered, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+        // Seed a cached image for stranger2 without approving them, then hold it.
+        let req2 = runtime
+            .request_avatar_assets("alice", vec![target2.clone()])
+            .await
+            .unwrap();
+        let ref2 = req2[0].reference.clone().unwrap();
+        // Temporarily allow claim via a permissive filter, store bytes, then re-hold.
+        let permissive = storage_sqlite::AvatarWorkFilter {
+            include_public: true,
+            acquire_public_avatars: true,
+            sender_audience: storage_sqlite::AutoFetchSenderAudience::AllMembers,
+            host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+            ..Default::default()
+        };
+        app_storage
+            .sync_avatar_policy_holds(now, &permissive)
+            .unwrap();
+        let job2 = app_storage
+            .claim_avatar_acquisition_filtered(now, &permissive)
+            .unwrap()
+            .unwrap();
+        let image = storage_sqlite::AvatarImage::new(
+            vec![1; 8],
+            storage_sqlite::AvatarImageFormat::Png,
+            1,
+            1,
+        )
+        .unwrap();
+        app_storage
+            .complete_avatar_acquisition(&job2, &image, Some(now + 86_400))
+            .unwrap();
+        app_storage
+            .set_avatar_policy_held(&ref2, true, now)
+            .unwrap();
+
+        let tapped_cached = runtime
+            .request_explicit_avatar_assets("alice", vec![target2])
+            .await
+            .unwrap();
+        assert_ne!(
+            tapped_cached[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy),
+            "tapping a cached held avatar must return the refreshed un-held presentation"
+        );
+        runtime.shutdown_and_close().await.unwrap();
     }
 }
