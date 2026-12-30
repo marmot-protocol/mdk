@@ -667,3 +667,96 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
     runtime.shutdown_and_close().await.unwrap();
     server.abort();
 }
+
+/// mdk#5256: staging an inline draft attachment after a file-backed one resets
+/// and advances `progress()` in `Preparing` (instead of leaving the previous
+/// file's completed counts visible) while preserving `processed_bytes()` for
+/// existing callers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_draft_inline_attachment_resets_preparing_progress_and_preserves_processed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, group, group_hex) = new_draft(&dir).await;
+
+    let file_len = 64usize;
+    let inline_len = 128usize; // larger than `file_len` to prove `processed_bytes` stays at `file_len`
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("first.bin");
+    std::fs::write(&file_path, vec![0x41u8; file_len]).unwrap();
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let started = app.selected_message_draft("alice", &group_hex).unwrap();
+    let staged = runtime
+        .stage_message_draft_attachment_file(
+            "alice",
+            started.revision.clone(),
+            crate::MessageDraftAttachmentFileRequest {
+                id: "file".into(),
+                source_path: file_path.to_string_lossy().into_owned(),
+                expected_size: Some(file_len as u64),
+                file_name: "first.bin".into(),
+                media_type: "application/octet-stream".into(),
+                dim: None,
+                thumbhash: None,
+                duration_seconds: None,
+                waveform_samples: vec![],
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+        )
+        .await
+        .unwrap();
+    let saved = app
+        .save_message_draft_inputs_if_revision(
+            "alice",
+            &staged.revision,
+            "mixed draft",
+            None,
+            vec![
+                crate::MessageDraftAttachmentInput::Retained("file".into()),
+                crate::MessageDraftAttachmentInput::Inline(crate::MessageDraftAttachment {
+                    id: "inline".into(),
+                    file_name: "second.bin".into(),
+                    media_type: "application/octet-stream".into(),
+                    plaintext: vec![0x42u8; inline_len],
+                    dim: None,
+                    thumbhash: None,
+                    duration_seconds: None,
+                    waveform_samples: vec![],
+                }),
+            ],
+        )
+        .unwrap();
+
+    let staging = crate::media::outgoing::SendStaging::open(&app, "alice", &group, 0).unwrap();
+    let mut tokens = Vec::new();
+    let control = crate::MediaFileTransferControl::default();
+    let sources = crate::media::outgoing::stage_draft_sources(
+        &staging,
+        &mut tokens,
+        crate::media::file_transfer::DraftUploadRequest {
+            revision: saved.revision,
+            attachment_ids: vec!["file".into(), "inline".into()],
+            blossom_server: None,
+        },
+        crate::EncryptedMediaVersion::V2,
+        &control,
+    )
+    .unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(
+        control.progress(),
+        crate::MediaFileTransferProgress {
+            phase: crate::MediaFileTransferPhase::Preparing,
+            phase_bytes: inline_len as u64,
+            phase_total_bytes: inline_len as u64,
+            attempt: 0,
+        },
+        "inline draft attachment must reset and report Preparing progress for its own size"
+    );
+    assert_eq!(
+        control.processed_bytes(),
+        file_len as u64,
+        "inline draft copy must preserve processed_bytes for existing callers"
+    );
+
+    runtime.shutdown_and_close().await.unwrap();
+}

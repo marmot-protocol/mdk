@@ -1337,13 +1337,17 @@ pub(crate) fn stage_draft_sources(
                 let sanitized_len = bytes.len() as u64;
                 account_for_attachment(sanitized_len)?;
                 let (file, digest) = staging.stage(tokens, sanitized_len, |media, target| {
-                    stage_body(
-                        media,
-                        target,
-                        &mut std::io::Cursor::new(Zeroizing::new(bytes)),
-                        sanitized_len,
-                        &cancelled,
-                    )
+                    let mut body = ProgressReader {
+                        inner: std::io::Cursor::new(Zeroizing::new(bytes)),
+                        read: 0,
+                        control,
+                        step: control.begin_uncounted(
+                            MediaFileTransferPhase::Preparing,
+                            sanitized_len,
+                            0,
+                        ),
+                    };
+                    stage_body(media, target, &mut body, sanitized_len, &cancelled)
                 })?;
                 (file, sanitized_len, digest)
             }

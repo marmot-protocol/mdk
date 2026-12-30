@@ -2623,7 +2623,7 @@ time, and the `attempt`:
 
 | `phase` | What happens | Bytes | `attempt` |
 | --- | --- | --- | --- |
-| `Preparing` | A source is copied. All sources are copied first. With a client token, each is also read once before that. | of the file | 0 |
+| `Preparing` | A source is copied. All sources are copied first. For `uploadMediaFilesWithClientToken`, a new token stages normally; an existing token reads the source to match it and returns the saved receipt without copying or uploading. | of the file | 0 |
 | `Encrypting` | The digest pass over one copy. | of the ciphertext | 0 |
 | `Uploading` | The ciphertext is sent to a group or fallback server. At the total, MDK waits for that server's answer. | of the ciphertext | 1 for the first server, then one more for each server asked, also when one is asked again |
 | `Retrying` | Every server failed, and MDK pauses for a few seconds before it asks some again. | 0 of 0 | the attempts that failed |

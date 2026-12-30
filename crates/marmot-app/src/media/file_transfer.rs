@@ -244,6 +244,36 @@ impl MediaFileTransferControl {
         total: u64,
         attempt: u32,
     ) -> TransferStep {
+        let processed_before = match phase {
+            MediaFileTransferPhase::Preparing => Some(0),
+            MediaFileTransferPhase::Encrypting => Some(total.saturating_sub(MEDIA_AEAD_TAG_BYTES)),
+            MediaFileTransferPhase::Uploading => Some(total.saturating_mul(2)),
+            MediaFileTransferPhase::Retrying
+            | MediaFileTransferPhase::Mirroring
+            | MediaFileTransferPhase::Finishing => None,
+        };
+        self.begin_with_processed_before(phase, total, attempt, processed_before)
+    }
+
+    /// Starts `phase` at 0 of `total` bytes without changing
+    /// [`Self::processed_bytes`], preserving monotonic byte counts for callers
+    /// that did not previously count this step (such as inline draft bodies).
+    pub(crate) fn begin_uncounted(
+        &self,
+        phase: MediaFileTransferPhase,
+        total: u64,
+        attempt: u32,
+    ) -> TransferStep {
+        self.begin_with_processed_before(phase, total, attempt, None)
+    }
+
+    fn begin_with_processed_before(
+        &self,
+        phase: MediaFileTransferPhase,
+        total: u64,
+        attempt: u32,
+        processed_before: Option<u64>,
+    ) -> TransferStep {
         let mut current = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         current.0 += 1;
         current.1 = MediaFileTransferProgress {
@@ -254,16 +284,7 @@ impl MediaFileTransferControl {
         };
         TransferStep {
             run: current.0,
-            processed_before: match phase {
-                MediaFileTransferPhase::Preparing => Some(0),
-                MediaFileTransferPhase::Encrypting => {
-                    Some(total.saturating_sub(MEDIA_AEAD_TAG_BYTES))
-                }
-                MediaFileTransferPhase::Uploading => Some(total.saturating_mul(2)),
-                MediaFileTransferPhase::Retrying
-                | MediaFileTransferPhase::Mirroring
-                | MediaFileTransferPhase::Finishing => None,
-            },
+            processed_before,
         }
     }
 
