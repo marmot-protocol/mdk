@@ -39,10 +39,11 @@ pub struct SqliteAccountStorage {
     pub(crate) deferred_peel_overwrite_gen: Arc<AtomicU64>,
     /// Highest `insert_order` observed for `PeelDeferred` rows on this handle.
     pub(crate) highest_deferred_insert_order: Arc<AtomicU64>,
-    /// Highest `epoch + 1` observed for `PeelDeferred` rows on this handle
-    /// (`0` means none observed yet). Outlives retired rows so backdated
+    /// Highest `epoch` observed per group for `PeelDeferred` rows on this
+    /// handle. Scoped per group and outlives retired rows so backdated
     /// arrivals invalidate cursors even after higher-epoch rows retire.
-    pub(crate) highest_deferred_epoch: Arc<AtomicU64>,
+    pub(crate) highest_deferred_epoch_by_group:
+        Arc<Mutex<HashMap<cgka_traits::types::GroupId, u64>>>,
 }
 
 /// Each ciphersuite's KeyPackage lifecycle record as last read, and its
@@ -87,7 +88,7 @@ impl SqliteAccountStorage {
             last_key_package_lifecycles: Default::default(),
             deferred_peel_overwrite_gen: Arc::new(AtomicU64::new(0)),
             highest_deferred_insert_order: Arc::new(AtomicU64::new(0)),
-            highest_deferred_epoch: Arc::new(AtomicU64::new(0)),
+            highest_deferred_epoch_by_group: Arc::new(Mutex::new(HashMap::new())),
             draft_commit_observer: Default::default(),
             storage_work,
             migrations_applied: opened.migrations_applied,

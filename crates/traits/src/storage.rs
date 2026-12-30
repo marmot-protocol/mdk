@@ -712,6 +712,34 @@ pub trait MessageStorage {
         }
     }
 
+    /// Atomically delete a `PeelDeferred` row only if it still matches
+    /// `group_id`, `expected_epoch`, `expected_payload`, and
+    /// `expected_previous` lifecycle. Returns `Ok(true)` when deleted and
+    /// `Ok(false)` when absent or concurrently replaced.
+    fn delete_deferred_peel_message_if_matches(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: &[u8],
+        expected_previous: Option<&crate::message::DeferredPeelLifecycle>,
+    ) -> StorageResult<bool> {
+        match self.get_message(id) {
+            Ok(record)
+                if record.group_id == *group_id
+                    && record.state == MessageState::PeelDeferred
+                    && record.epoch == expected_epoch
+                    && record.payload.as_slice() == expected_payload
+                    && record.deferred_peel.as_ref() == expected_previous =>
+            {
+                self.delete_message(id)?;
+                Ok(true)
+            }
+            Ok(_) | Err(StorageError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Persist authenticated app-visible output until its app projection has
     /// committed. Implementations accept `MessageReceived` and `GroupJoined`,
     /// keyed by their source message or Welcome id, and reject other events.

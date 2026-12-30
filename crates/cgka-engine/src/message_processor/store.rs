@@ -1282,7 +1282,7 @@ impl<S: StorageProvider> Engine<S> {
         record: &MessageRecord,
         resource: InboundResourceLimit,
         disposition: crate::message_disposition::MessageDisposition,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         // Traffic older than this copy's Welcome is recorded under
         // `PredatesLocalCopy` and does not emit `TransportObjectResourceRefused`,
         // because this copy's epochs begin at the commit that minted its Welcome.
@@ -1320,7 +1320,15 @@ impl<S: StorageProvider> Engine<S> {
                 .max(self.convergence_now().wall_ms)
                 .saturating_sub(lifecycle.first_observed_wall_ms)
         });
-        self.storage.delete_message(&record.id)?;
+        if !self.storage.delete_deferred_peel_message_if_matches(
+            &record.id,
+            &record.group_id,
+            record.epoch,
+            record.payload.as_slice(),
+            record.deferred_peel.as_ref(),
+        )? {
+            return Ok(false);
+        }
         let release_reason = released_as.tag();
         tracing::info!(
             target: "cgka_engine::message_processor",
@@ -1349,7 +1357,7 @@ impl<S: StorageProvider> Engine<S> {
                 });
         }
         self.note_peel_deferred_row_retired(record);
-        Ok(())
+        Ok(true)
     }
 
     /// Whether a released deferred row's envelope predates the Welcome that

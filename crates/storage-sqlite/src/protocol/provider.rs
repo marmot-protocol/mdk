@@ -48,7 +48,7 @@ impl StorageProvider for SqliteAccountStorage {
         // Snapshot capture/replacement/release also bump this counter; foreign
         // protocol commits are covered by the packed `cgka_openmls_write_epoch`
         // foreign half.
-        let data_version = self.openmls_data_version(&*self.lock()?)?;
+        let data_version = self.openmls_data_version()?;
         let own = self.connection.openmls_write_generation() & 0xffff_ffff;
         Ok((data_version << 32) | own)
     }
@@ -282,7 +282,10 @@ impl SqliteAccountStorage {
         self.openmls_data_version_on(&*self.lock()?)
     }
 
-    pub(crate) fn openmls_data_version_on(&self, conn: &rusqlite::Connection) -> StorageResult<u64> {
+    pub(crate) fn openmls_data_version_on(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> StorageResult<u64> {
         let data_version: i64 = conn
             .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
             .storage()?;

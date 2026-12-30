@@ -3133,7 +3133,12 @@ impl<S: StorageProvider> Engine<S> {
             "deferred-peel preparation"
         );
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-            return Ok(exhausted(self, deferred.len()));
+            let authoritative_backlog = self
+                .deferred_peel
+                .get(group_id)
+                .map_or(0, |state| state.deferred_rows)
+                .max(deferred.len());
+            return Ok(exhausted(self, authoritative_backlog));
         }
 
         // Collect the bounded normalization batch across pages first, then
@@ -3238,7 +3243,12 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-            return Ok(exhausted(self, deferred.len()));
+            let authoritative_backlog = self
+                .deferred_peel
+                .get(group_id)
+                .map_or(0, |state| state.deferred_rows)
+                .max(deferred.len());
+            return Ok(exhausted(self, authoritative_backlog));
         }
         let row_limit = execution.row_limit();
         if has_more_after_page {
@@ -3314,15 +3324,29 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 self.clear_peel_candidates(group_id);
                 if self.storage.deferred_peel_generation(group_id)?.is_some() {
-                    self.storage.delete_deferred_peel_generation(group_id)?;
-                    self.converge_stored_openmls_messages_with_deadline(
+                    if self.storage.delete_deferred_peel_generation_if_tail_empty(
                         group_id,
-                        now,
-                        execution.replay_deadline(),
-                    )
-                    .map_err(|error| {
-                        EngineError::Backend(format!("converge completed peel generation: {error}"))
-                    })?;
+                        storage_gen_before,
+                        None,
+                    )? {
+                        self.converge_stored_openmls_messages_with_deadline(
+                            group_id,
+                            now,
+                            execution.replay_deadline(),
+                        )
+                        .map_err(|error| {
+                            EngineError::Backend(format!(
+                                "converge completed peel generation: {error}"
+                            ))
+                        })?;
+                    } else {
+                        self.schedule_pending_convergence_group(group_id);
+                        note(self, 0, 0, Outcome::Unchanged);
+                        return Ok(DeferredPeelWorkResult {
+                            status: DeferredPeelWorkStatus::Pending,
+                            progressed: 0,
+                        });
+                    }
                 }
                 note(self, 0, 0, Outcome::Completed);
                 return Ok(DeferredPeelWorkResult::complete());
@@ -3595,13 +3619,35 @@ impl<S: StorageProvider> Engine<S> {
             }
             self.clear_peel_candidates(group_id);
             if self.storage.deferred_peel_generation(group_id)?.is_some() {
-                self.storage.delete_deferred_peel_generation(group_id)?;
-                self.converge_stored_openmls_messages_with_deadline(
+                if self.storage.delete_deferred_peel_generation_if_tail_empty(
                     group_id,
-                    now,
-                    execution.replay_deadline(),
-                )
-                .map_err(|error| EngineError::Backend(format!("converge swept batch: {error}")))?;
+                    storage_gen_before,
+                    tail_order,
+                )? {
+                    self.converge_stored_openmls_messages_with_deadline(
+                        group_id,
+                        now,
+                        execution.replay_deadline(),
+                    )
+                    .map_err(|error| {
+                        EngineError::Backend(format!("converge swept batch: {error}"))
+                    })?;
+                } else {
+                    if let Some(state) = self.deferred_peel.get_mut(group_id) {
+                        state.retry_continuation = None;
+                    }
+                    self.schedule_pending_convergence_group(group_id);
+                    let authoritative_backlog = self
+                        .deferred_peel
+                        .get(group_id)
+                        .map_or(0, |state| state.deferred_rows)
+                        .max(total);
+                    note(self, 0, authoritative_backlog, Outcome::Unchanged);
+                    return Ok(DeferredPeelWorkResult {
+                        status: DeferredPeelWorkStatus::Pending,
+                        progressed: 0,
+                    });
+                }
             }
             tracing::debug!(
                 target: "cgka_engine::message_processor",
@@ -3791,43 +3837,35 @@ impl<S: StorageProvider> Engine<S> {
             // deleting a row at the residence or retry cutoff so a commit that
             // unlocks the row on the cutoff sweep is never silently discarded.
             if residence_expired || over_retry_budget {
-                match self.storage.get_message(&record.id) {
-                    Ok(current)
-                        if current.state == MessageState::PeelDeferred
-                            && current.epoch == record.epoch
-                            && current.payload == record.payload
-                            && current.deferred_peel == record.deferred_peel =>
-                    {
-                        let (resource, disposition) = if residence_expired {
-                            (
-                                InboundResourceLimit::TransportDeferredResidenceBudget,
-                                crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
-                            )
-                        } else {
-                            (
-                                InboundResourceLimit::TransportDeferredRetryBudget,
-                                crate::message_disposition::MessageDisposition::RetryBudgetRefused,
-                            )
-                        };
-                        self.release_deferred_peel_row(&current, resource, disposition)?;
-                        terminal += 1;
-                        last_finished_order = Some(order_key);
-                    }
-                    Ok(current) if current.state == MessageState::PeelDeferred => {
-                        // Row was replaced in place while evaluated: do not
-                        // retire the replacement under the old payload's
-                        // decision, and force a fresh rescan.
-                        any_cas_miss = true;
-                        break;
-                    }
-                    Ok(_) | Err(StorageError::NotFound) => {
-                        last_finished_order = Some(order_key);
-                    }
-                    Err(_) => {
-                        // Transient storage read error: keep the cursor behind
-                        // this row and do not release the barrier.
-                        timed_out = true;
-                        break;
+                let (resource, disposition) = if residence_expired {
+                    (
+                        InboundResourceLimit::TransportDeferredResidenceBudget,
+                        crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
+                    )
+                } else {
+                    (
+                        InboundResourceLimit::TransportDeferredRetryBudget,
+                        crate::message_disposition::MessageDisposition::RetryBudgetRefused,
+                    )
+                };
+                if self.release_deferred_peel_row(&record, resource, disposition)? {
+                    terminal += 1;
+                    last_finished_order = Some(order_key);
+                } else {
+                    match self.storage.get_message(&record.id) {
+                        Ok(current) if current.state == MessageState::PeelDeferred => {
+                            // Row was replaced in place while evaluated: keep
+                            // cursor behind and force a fresh rescan.
+                            any_cas_miss = true;
+                            break;
+                        }
+                        Ok(_) | Err(StorageError::NotFound) => {
+                            last_finished_order = Some(order_key);
+                        }
+                        Err(_) => {
+                            timed_out = true;
+                            break;
+                        }
                     }
                 }
                 continue;

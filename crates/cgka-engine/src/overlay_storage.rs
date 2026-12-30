@@ -2646,6 +2646,39 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         }
     }
 
+    fn delete_deferred_peel_message_if_matches(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: &[u8],
+        expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+    ) -> StorageResult<bool> {
+        if self.lock_marmot().messages.entries.is_empty() {
+            return self.base.delete_deferred_peel_message_if_matches(
+                id,
+                group_id,
+                expected_epoch,
+                expected_payload,
+                expected_previous,
+            );
+        }
+        match self.get_message(id) {
+            Ok(record)
+                if record.group_id == *group_id
+                    && record.state == MessageState::PeelDeferred
+                    && record.epoch == expected_epoch
+                    && record.payload.as_slice() == expected_payload
+                    && record.deferred_peel.as_ref() == expected_previous =>
+            {
+                self.delete_message(id)?;
+                Ok(true)
+            }
+            Ok(_) | Err(StorageError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
         let key = pending_event_key(event)?;
         self.lock_marmot().pending_app_events.put(key, event);

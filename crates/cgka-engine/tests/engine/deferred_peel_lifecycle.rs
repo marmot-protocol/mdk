@@ -5974,7 +5974,9 @@ fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_
 
     fn trace_sql(event: TraceEvent<'_>) {
         if let TraceEvent::Stmt(_, sql) = event {
-            if sql.contains("(epoch, insert_order) > (?3, ?4)") && sql.contains("LIMIT ?5") {
+            if (sql.contains("epoch = ?3 AND insert_order > ?4") && sql.contains("LIMIT ?5"))
+                || (sql.contains("epoch > ?3") && sql.contains("LIMIT ?4"))
+            {
                 METADATA_PAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
             } else if sql.contains("SELECT id, group_id, epoch, storage_format")
                 && sql.contains("ORDER BY insert_order")
@@ -6042,10 +6044,13 @@ fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_
             full_list_queries <= 1,
             "expected <= 1 full-list query across {slices} slices for {backlog_size} rows, got {full_list_queries}"
         );
+        // #5205: one bounded same-epoch page query per slice plus at most two
+        // next-epoch probes on the final slice and LIMIT 1 tail check (instead
+        // of 2 full-backlog scans per slice).
         assert!(
-            page_queries <= slices + 2,
+            page_queries <= slices + 4,
             "expected <= {} bounded metadata queries for {backlog_size} rows, got {page_queries}",
-            slices + 2
+            slices + 4
         );
         // #5206: exactly 1 full-body read per row (down from 5) and 0 broad
         // upserts (down from N), using guarded lifecycle-only updates instead.
