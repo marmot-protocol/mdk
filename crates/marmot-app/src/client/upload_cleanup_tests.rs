@@ -179,7 +179,7 @@ async fn uncertain_admission_keeps_background_mirror_running() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        loopback_config("https://blossom.example").with_background_large_file_mirror(true),
+        loopback_config("https://blossom.example"),
     )
     .with_test_relay_client(relay.clone());
     let (mut client, group) = upload_group(&app, "uncertain-admission-mirror").await;
@@ -689,7 +689,7 @@ async fn a_large_file_is_sent_before_its_deployment_copy_ends() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        loopback_config(&trusted).with_background_large_file_mirror(true),
+        loopback_config(&trusted),
     )
     .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let (mut client, group) = upload_group(&app, "large file").await;

@@ -661,12 +661,11 @@ pub(crate) async fn download_file(
                     }
                     // Disk pressure is not locator-specific; park with the checkpoint.
                     super::AttachmentDownloadFailure::StorageBlocked { .. } => return Err(error),
-                    super::AttachmentDownloadFailure::Stop(err) => {
-                        if super::is_missing_blob_error(err) {
-                            saw_not_found = true;
-                        } else {
-                            saw_other_terminal = true;
-                        }
+                    super::AttachmentDownloadFailure::MissingBlob(_) => {
+                        saw_not_found = true;
+                    }
+                    super::AttachmentDownloadFailure::Stop(_) => {
+                        saw_other_terminal = true;
                     }
                     _ => saw_other_terminal = true,
                 }

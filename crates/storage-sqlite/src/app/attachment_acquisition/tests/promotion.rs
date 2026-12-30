@@ -2196,3 +2196,101 @@ fn ordinary_fourth_acquisition_on_old_message_stays_exhausted_on_trusted_404() {
         AttachmentTransferState::RetryExhausted
     );
 }
+
+/// mdk#5255: `explicitly_retry_attachment` (`AttachmentControl::Retry`) during
+/// an in-flight delayed mirror lookup (`state=1, untrusted_host_blocked=1`) at
+/// three prior charged attempts must preserve `untrusted_host_blocked=1` so a
+/// 404 settlement refunds the lookup and requeues onto sender locators instead
+/// of exhausting into `RetryExhausted`.
+#[test]
+fn retry_during_delayed_mirror_lookup_at_three_attempts_requeues_instead_of_exhausting() {
+    let (store, app, asset) = requested("retry-during-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // User triggers explicit Retry while the trusted-only GET is still running.
+    assert!(app.explicitly_retry_attachment(&asset, 401).unwrap());
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    assert_eq!(
+        transfer(&app, "retry-during-mirror-lookup", true).state,
+        AttachmentTransferState::Downloading
+    );
+
+    // 404 settlement must refund the delayed mirror lookup back to 3 and
+    // requeue immediately for explicit sender-locator fetch.
+    app.block_attachment_untrusted_host_with_wait(&job, 402, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (0, Some(402), 0, 3, 3));
+    assert_eq!(
+        transfer(&app, "retry-during-mirror-lookup", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}
+
+/// mdk#5255: losing network permission during a delayed mirror wait (`state=2,
+/// untrusted_host_blocked=1`) and automatically restoring permission later must
+/// restore `state=2` rather than `state=0`, preserving the delayed-mirror
+/// lookup identity so a post-window 404 refunds attempt 4 and lets an explicit
+/// tap readmit with 3 attempts remaining instead of reporting `RetryExhausted`.
+#[test]
+fn permission_loss_and_automatic_resume_preserves_delayed_mirror_lookup_identity() {
+    let (store, app, asset) = requested("perm-resume-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+
+    // Permission loss parks the waiting row in state 5 while keeping its
+    // delayed-mirror marker intact.
+    app.park_attachment_permission(&asset).unwrap();
+    assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
+
+    // Automatic permission restoration after the 5-minute waiting window must
+    // restore state 2 (delayed mirror lookup) instead of state 0.
+    assert_eq!(app.resume_permitted_attachments(400, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
+
+    // Claiming the resumed lookup preserves `untrusted_host_blocked = 1`.
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // A final 404 after window expiry refunds the lookup back to 3 attempts
+    // and parks as `PolicyBlocked` rather than exhausting into `RetryExhausted`.
+    app.block_attachment_untrusted_host_with_wait(&job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "perm-resume-mirror-lookup", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+
+    // Explicit tap readmits the row with 3 attempts remaining.
+    assert!(matches!(
+        app.request_explicit_attachment(
+            GROUP,
+            &selected("perm-resume-mirror-lookup"),
+            digest(),
+            402
+        )
+        .unwrap(),
+        AttachmentDemand::Requested(_)
+    ));
+    assert_eq!(
+        transfer(&app, "perm-resume-mirror-lookup", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}

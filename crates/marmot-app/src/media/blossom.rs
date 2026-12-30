@@ -1761,13 +1761,13 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             let status = response.status();
             let error =
                 AppError::BlobStore(format!("file download returned HTTP {}", status.as_u16()));
-            return Err(
-                if status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429) {
-                    AttachmentDownloadFailure::Retry(error)
-                } else {
-                    AttachmentDownloadFailure::Stop(error)
-                },
-            );
+            return Err(if status == reqwest::StatusCode::NOT_FOUND {
+                AttachmentDownloadFailure::MissingBlob(error)
+            } else if status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429) {
+                AttachmentDownloadFailure::Retry(error)
+            } else {
+                AttachmentDownloadFailure::Stop(error)
+            });
         }
         let limit = max_bytes.min(super::file_transfer::MAX_FILE_MEDIA_CIPHERTEXT_BYTES);
         let etag = super::attachment_resume::strong_etag(response.headers());
@@ -2544,16 +2544,11 @@ where
             let error = AppError::BlobStore(format!("download returned HTTP {}", status.as_u16()));
             // A content-addressed blob the server reports absent or gone will
             // not reappear at this locator; other statuses may be transient.
-            return Err(
-                if matches!(
-                    status,
-                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
-                ) {
-                    AttachmentDownloadFailure::Stop(error)
-                } else {
-                    error.into()
-                },
-            );
+            return Err(match status {
+                reqwest::StatusCode::NOT_FOUND => AttachmentDownloadFailure::MissingBlob(error),
+                reqwest::StatusCode::GONE => AttachmentDownloadFailure::Stop(error),
+                _ => error.into(),
+            });
         }
 
         if redirects >= BLOSSOM_REDIRECT_LIMIT {

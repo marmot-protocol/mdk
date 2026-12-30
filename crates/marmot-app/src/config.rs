@@ -263,14 +263,6 @@ pub struct MarmotAppConfig {
     /// Groups requiring `0x8011` or using a PQ ciphersuite already enforce
     /// this policy unconditionally.
     pub require_push_v2_only: bool,
-    /// Whether large file uploads (`> 8 MiB` of ciphertext) return as soon as
-    /// primary servers accept the blob and finish best-effort deployment
-    /// mirroring in the background (mdk#5255). Defaults to `false` during
-    /// rollout so older `TrustedServersOnly` receivers that predate delayed
-    /// mirror lookups never see a message before its trusted mirror finishes.
-    /// Deployments whose receivers support delayed mirror lookups can opt in
-    /// via [`Self::with_background_large_file_mirror`].
-    pub background_large_file_mirror: bool,
     /// Test-only override for the account worker's 6-hour periodic relay
     /// reachability check interval.
     #[cfg(test)]
@@ -333,7 +325,6 @@ impl Default for MarmotAppConfig {
             reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::all(),
             welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy::Transitional,
             require_push_v2_only: false,
-            background_large_file_mirror: false,
             #[cfg(test)]
             periodic_relay_check_interval: None,
             #[cfg(test)]
@@ -606,16 +597,6 @@ impl MarmotAppConfig {
     /// across every group opened under this configuration.
     pub fn with_require_push_v2_only(mut self, enabled: bool) -> Self {
         self.require_push_v2_only = enabled;
-        self
-    }
-
-    /// Opt in to returning large file uploads (`> 8 MiB` of ciphertext) before
-    /// best-effort deployment mirroring completes, running the mirror in the
-    /// background (mdk#5255). Keep disabled (`false`, the default) until
-    /// `TrustedServersOnly` receivers in the deployment carry delayed mirror
-    /// lookups.
-    pub fn with_background_large_file_mirror(mut self, enabled: bool) -> Self {
-        self.background_large_file_mirror = enabled;
         self
     }
 }

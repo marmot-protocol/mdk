@@ -317,7 +317,6 @@ async fn upload_with_rules(
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
-            background_large_file_mirror: false,
         },
         &BlossomHttpTransport::new(true),
         control,
@@ -890,7 +889,6 @@ async fn upload_staged_mirrors_exact_ciphertext_and_key_to_first_trusted_server(
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
-            background_large_file_mirror: false,
         },
         &BlossomHttpTransport::new(true),
         control,
@@ -980,7 +978,6 @@ async fn upload_staged_bounds_stalled_mirror_and_skips_it_for_rest_of_batch() {
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
-            background_large_file_mirror: false,
         },
         &transport,
         control,
@@ -1043,14 +1040,6 @@ struct CopyFixture {
 }
 
 async fn uploaded_with_copy_to_come(len: usize, rules: UploadRules) -> CopyFixture {
-    uploaded_with_copy_to_come_mode(len, rules, true).await
-}
-
-async fn uploaded_with_copy_to_come_mode(
-    len: usize,
-    rules: UploadRules,
-    background_large_file_mirror: bool,
-) -> CopyFixture {
     let directory = tempfile::tempdir().unwrap();
     let (store_dir, catalog, media) = store();
     let (path, _) = generated_source(directory.path(), len);
@@ -1076,7 +1065,6 @@ async fn uploaded_with_copy_to_come_mode(
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
-            background_large_file_mirror,
         },
         &transport,
         Arc::default(),
@@ -1134,27 +1122,6 @@ async fn large_file_does_not_wait_for_its_copy() {
 
     let mut copies = serve_uploads(fixture.trusted, vec![Reply::Descriptor]);
     assert_eq!(copies.recv().await.unwrap(), fixture.primary_put);
-}
-
-/// mdk#5255: during rollout (`background_large_file_mirror = false`, the
-/// default), even a large file waits for its trusted mirror before returning
-/// so older `TrustedServersOnly` receivers never race the copy.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn large_file_waits_for_its_copy_when_background_mirror_is_disabled() {
-    let fixture =
-        uploaded_with_copy_to_come_mode(BACKGROUND_COPY_LEN, UploadRules::File, false).await;
-    let control = Arc::new(MediaFileTransferControl::default());
-    let mut copies = serve_uploads(fixture.trusted, vec![Reply::Descriptor]);
-    let copying = fixture
-        .mirrors
-        .settle(control, &fixture.tasks)
-        .await
-        .unwrap();
-    assert!(
-        copying.is_none(),
-        "default rollout config must wait for the mirror in the foreground"
-    );
-    assert_eq!(copies.try_recv().unwrap(), fixture.primary_put);
 }
 
 /// Released uploads take their copy with them, and a worker that ends does not

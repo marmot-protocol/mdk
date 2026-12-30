@@ -713,15 +713,11 @@ the exact same ciphertext and ephemeral upload key to a receiver-fetchable serve
 `new_group_media_endpoints` (preferring one that also appears in the group's endpoints, skipping mirror servers that
 already failed in the same batch, and staying within a 30-second per-batch mirror budget). Mirror failure is non-fatal.
 A mirror of at most 8 MiB of ciphertext, or of a payload the host handed over as bytes, finishes before the upload
-returns, so its message never overtakes it. By default (`MarmotAppConfig::background_large_file_mirror = false`),
-larger file uploads also wait for their mirror during rollout so older `TrustedServersOnly` receivers that predate
-delayed mirror lookups never see a message before its trusted copy completes. Once a deployment's receivers support
-delayed mirror lookups, hosts can opt in via `MarmotAppConfig::with_background_large_file_mirror(true)` so file
-uploads with more than 8 MiB to mirror return as soon as the primary servers have everything and run the mirror in the
-background (two batches at a time per account; a further one waits as a small one does). A background mirror ends early
-when its upload is cancelled or fails before its references are handed on, or is made again for a new epoch, and when
-the account worker stops; it is not resumed. A send refused before admission stops the mirror; an admitted or uncertain
-send does not, since a message may already carry the references.
+returns, so its message never overtakes it. File uploads with more to mirror return as soon as the primary servers
+have everything, and the mirror runs in the background (two batches at a time per account; a further one waits as a small
+one does). A background mirror ends early when its upload is cancelled or fails before its references are handed on, or
+is made again for a new epoch, and when the account worker stops; it is not resumed. A send refused before admission
+stops the mirror; an admitted or uncertain send does not, since a message may already carry the references.
 Passing an explicit `blossom_server` pins the upload to that single server without failover or deployment mirroring.
 
 **Automatic fetch under `TrustedServersOnly`.** Receivers under `AutoFetchHostPolicy::TrustedServersOnly` dial only

@@ -890,7 +890,6 @@ async fn upload_v1(
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: allowed,
             allow_loopback_http: true,
-            background_large_file_mirror: false,
         },
         transport,
     )
@@ -913,7 +912,6 @@ pub(super) async fn upload_v2(
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: allowed,
             allow_loopback_http: true,
-            background_large_file_mirror: false,
         },
         &BlossomHttpTransport::new(true),
     )
@@ -2618,7 +2616,6 @@ async fn upload_encrypted_media_mirrors_exact_ciphertext_and_key_to_first_truste
             mirror_trusted_endpoints: &plan.mirror_trusted,
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
-            background_large_file_mirror: false,
         },
         &BlossomHttpTransport::new(true),
     )
@@ -2789,7 +2786,6 @@ async fn stalled_mirror_server_is_bounded_and_skipped_for_remaining_attachments_
             mirror_trusted_endpoints: &plan.mirror_trusted,
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
-            background_large_file_mirror: false,
         },
         &transport,
     );
@@ -2985,7 +2981,6 @@ async fn stalled_mirrors_hit_fair_share_deadline_and_exhaust_30s_batch_budget() 
                 mirror_trusted_endpoints: &plan.mirror_trusted,
                 allowed_locator_kinds: &allowed,
                 allow_loopback_http: true,
-                background_large_file_mirror: false,
             },
             &transport,
         );
@@ -5738,4 +5733,127 @@ async fn profile_dns_pool_exhaustion_does_not_block_blossom_lookups() {
     let _ = tokio::time::timeout(Duration::from_secs(5), profile_task)
         .await
         .expect("profile task exited after release");
+}
+
+/// mdk#5255: `fetch_encrypted_media_blob` classifies trusted HTTP 404 as
+/// `UntrustedHost { missing_on_trusted: true }`, while HTTP 410 and corrupted
+/// ciphertext (integrity mismatch) set `missing_on_trusted: false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_encrypted_media_blob_distinguishes_trusted_404_from_410_and_integrity_mismatch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve_fixed(response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&response).await;
+            }
+        });
+        (origin, handle)
+    }
+
+    let transport = BlossomHttpTransport::new(true);
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let expected_cipher = b"authentic-encrypted-payload";
+    let cipher_hash = hex::encode(sha2::Sha256::digest(expected_cipher));
+    let reference = MediaAttachmentReference {
+        version: ENCRYPTED_MEDIA_VERSION.to_owned(),
+        file_name: "clip.mp4".into(),
+        media_type: "video/mp4".into(),
+        plaintext_sha256: hex::encode([0x11u8; 32]),
+        ciphertext_sha256: cipher_hash.clone(),
+        nonce_hex: hex::encode([0x22u8; 12]),
+        dim: None,
+        thumbhash: None,
+        locators: vec![MediaLocator {
+            kind: BLOSSOM_LOCATOR_KIND_V1.into(),
+            value: format!("http://127.0.0.1:9/{cipher_hash}.bin"),
+        }],
+        source_epoch: 1,
+        source_epoch_identity: None,
+    };
+
+    let (origin_404, server_404) =
+        serve_fixed(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
+    let err_404 = fetch_encrypted_media_blob(
+        &reference,
+        &[blossom_endpoint(origin_404)],
+        &[],
+        false,
+        &allowed,
+        &transport,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_404,
+            AttachmentDownloadFailure::UntrustedHost {
+                missing_on_trusted: true,
+                ..
+            }
+        ),
+        "trusted HTTP 404 must report missing_on_trusted = true, got {err_404:?}"
+    );
+    server_404.abort();
+
+    let (origin_410, server_410) =
+        serve_fixed(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
+    let err_410 = fetch_encrypted_media_blob(
+        &reference,
+        &[blossom_endpoint(origin_410)],
+        &[],
+        false,
+        &allowed,
+        &transport,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_410,
+            AttachmentDownloadFailure::UntrustedHost {
+                missing_on_trusted: false,
+                ..
+            }
+        ),
+        "trusted HTTP 410 must report missing_on_trusted = false, got {err_410:?}"
+    );
+    server_410.abort();
+
+    let corrupt_body = b"tampered-bytes";
+    let corrupt_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        corrupt_body.len()
+    );
+    let mut corrupt_wire = corrupt_resp.into_bytes();
+    corrupt_wire.extend_from_slice(corrupt_body);
+    let (origin_corrupt, server_corrupt) = serve_fixed(corrupt_wire).await;
+    let err_corrupt = fetch_encrypted_media_blob(
+        &reference,
+        &[blossom_endpoint(origin_corrupt)],
+        &[],
+        false,
+        &allowed,
+        &transport,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_corrupt,
+            AttachmentDownloadFailure::UntrustedHost {
+                missing_on_trusted: false,
+                ..
+            }
+        ),
+        "trusted integrity mismatch must report missing_on_trusted = false, got {err_corrupt:?}"
+    );
+    server_corrupt.abort();
 }

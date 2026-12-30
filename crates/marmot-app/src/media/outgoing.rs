@@ -692,12 +692,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
             "media locator kind is not allowed by the group policy".into(),
         ));
     }
-    let mut mirrors = super::mirror::MirrorBatch::new(
-        transport,
-        rules,
-        policy.allow_loopback_http,
-        policy.background_large_file_mirror,
-    );
+    let mut mirrors = super::mirror::MirrorBatch::new(transport, rules, policy.allow_loopback_http);
     let mut attachments = Vec::with_capacity(sources.len());
     for source in sources {
         control.check()?;

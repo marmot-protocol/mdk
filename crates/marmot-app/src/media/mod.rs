@@ -759,7 +759,6 @@ pub(crate) struct MediaOperationPolicy<'a> {
     pub(crate) mirror_trusted_endpoints: &'a [crate::AppBlobEndpoint],
     pub(crate) allowed_locator_kinds: &'a [String],
     pub(crate) allow_loopback_http: bool,
-    pub(crate) background_large_file_mirror: bool,
 }
 
 /// Encrypts and uploads an in-memory batch. A send stages each body in the
@@ -784,12 +783,8 @@ pub(crate) async fn upload_encrypted_media(
     }
     validate_media_upload_batch(&request.attachments)?;
     let targets = upload_targets(request.blossom_server, policy)?;
-    let mut mirrors = mirror::MirrorBatch::new(
-        transport,
-        UploadRules::Bytes,
-        policy.allow_loopback_http,
-        policy.background_large_file_mirror,
-    );
+    let mut mirrors =
+        mirror::MirrorBatch::new(transport, UploadRules::Bytes, policy.allow_loopback_http);
     let mut attachments = Vec::with_capacity(request.attachments.len());
     for attachment in request.attachments {
         attachments.push(
@@ -1252,6 +1247,8 @@ pub(crate) async fn download_encrypted_media(
 pub(crate) enum AttachmentDownloadFailure {
     Retry(AppError),
     Stop(AppError),
+    /// The remote server answered HTTP 404 (blob absent at this locator).
+    MissingBlob(AppError),
     SizeLimit(AppError, u64),
     /// Automatic fetch under `TrustedServersOnly` found no blob on any trusted
     /// deployment endpoint, while untrusted group/sender locators exist.
@@ -1281,6 +1278,7 @@ impl AttachmentDownloadFailure {
         match self {
             Self::Retry(error)
             | Self::Stop(error)
+            | Self::MissingBlob(error)
             | Self::SizeLimit(error, _)
             | Self::UntrustedHost { error, .. } => error,
             Self::FileRequired => {
@@ -1607,13 +1605,13 @@ async fn fetch_encrypted_media_blob(
                     // cannot help, and its checkpoint must stay for readmission.
                     AttachmentDownloadFailure::StorageBlocked { .. } => return Err(err),
                     AttachmentDownloadFailure::SizeLimit(_, limit) => size_failure = Some(*limit),
-                    AttachmentDownloadFailure::Stop(err) => {
+                    AttachmentDownloadFailure::MissingBlob(_) => {
                         terminal_failure = true;
-                        if is_missing_blob_error(err) {
-                            saw_not_found = true;
-                        } else {
-                            saw_other_terminal = true;
-                        }
+                        saw_not_found = true;
+                    }
+                    AttachmentDownloadFailure::Stop(_) => {
+                        terminal_failure = true;
+                        saw_other_terminal = true;
                     }
                     AttachmentDownloadFailure::UntrustedHost {
                         missing_on_trusted, ..
@@ -1648,10 +1646,6 @@ async fn fetch_encrypted_media_blob(
     } else {
         Err(AttachmentDownloadFailure::Retry(error))
     }
-}
-
-pub(crate) fn is_missing_blob_error(error: &AppError) -> bool {
-    matches!(error, AppError::BlobStore(message) if message.ends_with("returned HTTP 404"))
 }
 
 /// Let a body that keeps producing bytes borrow the old equal locator shares.

@@ -2130,7 +2130,11 @@ pub(super) fn complete_acquired_stored(
             app.block_attachment_storage(job, headroom, now)?;
             return Ok(());
         }
-        Err(AttachmentDownloadFailure::Stop(_) | AttachmentDownloadFailure::FileRequired) => {
+        Err(
+            AttachmentDownloadFailure::Stop(_)
+            | AttachmentDownloadFailure::MissingBlob(_)
+            | AttachmentDownloadFailure::FileRequired,
+        ) => {
             app.fail_attachment_acquisition(job, None)?;
             return Ok(());
         }
