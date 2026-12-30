@@ -7698,6 +7698,7 @@ impl AppClient {
 
     /// Send already-uploaded attachments as one kind-9 chat that also carries
     /// application tags, such as NIP-30 `emoji` tags naming those attachments.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn send_tagged_media(
         &mut self,
         group_id: &GroupId,
@@ -7705,19 +7706,40 @@ impl AppClient {
         caption: Option<String>,
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
+        let mut admitted_or_unknown = false;
+        self.send_tagged_media_tracking_admission(
+            group_id,
+            attachments,
+            caption,
+            message_tags,
+            &mut admitted_or_unknown,
+        )
+        .await
+    }
+
+    async fn send_tagged_media_tracking_admission(
+        &mut self,
+        group_id: &GroupId,
+        attachments: Vec<MediaAttachmentReference>,
+        caption: Option<String>,
+        message_tags: Vec<Vec<String>>,
+        admitted_or_unknown: &mut bool,
+    ) -> Result<SendSummary, AppError> {
+        *admitted_or_unknown = false;
         let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("send_tagged_media", Some(group_id))
             .await?;
         self.validate_draft_media_references(group_id, &attachments)?;
         let (_event, summary) = self
-            .send_app_event(
+            .send_app_event_tracking_admission(
                 group_id,
                 AppMessageIntent::Media {
                     message_tags,
                     attachments,
                     caption,
                 },
+                admitted_or_unknown,
             )
             .await?;
         Ok(summary)
@@ -8027,7 +8049,7 @@ impl AppClient {
         &mut self,
         finish: EncryptedMediaUploadFinish,
         mut result: MediaUploadResult,
-        uploads: crate::media::outgoing::OutgoingUploads,
+        mut uploads: crate::media::outgoing::OutgoingUploads,
     ) -> Result<
         (
             MediaUploadResult,
@@ -8051,22 +8073,26 @@ impl AppClient {
             .iter()
             .map(|attachment| attachment.reference.clone())
             .collect();
+        let mut admitted_or_unknown = false;
         let summary = match self
-            .send_tagged_media(
+            .send_tagged_media_tracking_admission(
                 &finish.group_id,
                 attachments,
                 finish.caption.clone(),
                 finish.message_tags.clone(),
+                &mut admitted_or_unknown,
             )
             .await
         {
             Ok(summary) => summary,
             Err(error) => {
-                // Keep the background copy alive only if an admitted pending
-                // or canonical message actually owns an upload (or ownership
-                // could not be verified). Definite pre-admission failures
-                // leave no owner, so dropping the guard cancels the mirror.
-                uploads.release_preserving_owned_mirror().await;
+                // Keep the background mirror alive whenever the send may have
+                // been admitted (including ambiguous transport/storage errors);
+                // definite pre-admission refusals drop the guard and cancel it.
+                if admitted_or_unknown {
+                    uploads.let_mirror_go();
+                }
+                uploads.release().await;
                 return Err(error);
             }
         };

@@ -1160,6 +1160,7 @@ impl SqliteAppStorage {
                     "UPDATE attachment_acquisition SET
                     storage_blocked_headroom=CASE WHEN permission_paused=1 THEN NULL ELSE ?3 END,
                     state=CASE WHEN permission_paused=1 THEN 5 ELSE 4 END,due=NULL,attempt=NULL,
+                    untrusted_host_blocked=0,
                     storage_park_count=CASE WHEN permission_paused=1 THEN storage_park_count
                         ELSE min(storage_park_count+1,2147483647) END,
                     attempts=max(0,attempts-1),

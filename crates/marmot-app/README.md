@@ -716,8 +716,8 @@ A mirror of at most 8 MiB of ciphertext, or of a payload the host handed over as
 returns, so its message never overtakes it. File uploads with more to mirror return as soon as the primary servers
 have everything, and the mirror runs in the background (two batches at a time per account; a further one waits as a small
 one does). A background mirror ends early when its upload is cancelled or fails before its references are handed on, or
-is made again for a new epoch, and when the account worker stops; it is not resumed. A send that fails after its upload
-does not stop it, since a message may already carry the references.
+is made again for a new epoch, and when the account worker stops; it is not resumed. A send refused before admission
+stops the mirror; an admitted or uncertain send does not, since a message may already carry the references.
 Passing an explicit `blossom_server` pins the upload to that single server without failover or deployment mirroring.
 
 **Automatic fetch under `TrustedServersOnly`.** Receivers under `AutoFetchHostPolicy::TrustedServersOnly` dial only

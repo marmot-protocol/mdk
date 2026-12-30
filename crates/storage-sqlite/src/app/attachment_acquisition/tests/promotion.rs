@@ -170,6 +170,52 @@ fn wait_for_a_trusted_copy_pauses_without_permission() {
     assert_eq!(host_row(&store, &asset), (0, Some(15), 0, 0, 0));
 }
 
+/// A delayed mirror lookup that subsequently fails with a retryable or
+/// terminal error clears `untrusted_host_blocked` so the row reports
+/// `RetryScheduled` (with its backoff) or `Failed`, never stale
+/// `PolicyBlocked(UntrustedHost)`.
+#[test]
+fn delayed_mirror_lookup_ordinary_failures_clear_untrusted_host_marker() {
+    // Retryable failure after a delayed mirror wait: clears the marker and
+    // surfaces RetryScheduled with its retry_at.
+    let (store, app, asset) = requested("retryable-after-wait");
+    let first = claim(&app, &asset, 12, 100);
+    app.block_attachment_untrusted_host(&first, 13).unwrap();
+    assert_eq!(host_row(&store, &asset), (2, Some(28), 1, 0, 0));
+
+    let second = claim(&app, &asset, 28, 100);
+    assert!(app.fail_attachment_acquisition(&second, Some(90)).unwrap());
+    assert_eq!(host_row(&store, &asset), (2, Some(90), 0, 1, 0));
+    let snapshot = transfer(&app, "retryable-after-wait", true);
+    assert_eq!(snapshot.state, AttachmentTransferState::RetryScheduled);
+    assert_eq!(snapshot.retry_at, Some(90));
+    assert_eq!(snapshot.policy_block_reason, None);
+
+    // Terminal failure after a delayed mirror wait: clears the marker,
+    // surfaces Failed (not PolicyBlocked), and is NOT re-admitted on a host
+    // policy switch to AllowSenderLocators.
+    let (store, app, asset) = requested("terminal-after-wait");
+    let first = claim(&app, &asset, 12, 100);
+    app.block_attachment_untrusted_host(&first, 13).unwrap();
+    let second = claim(&app, &asset, 28, 100);
+    assert!(app.fail_attachment_acquisition(&second, None).unwrap());
+    assert_eq!(host_row(&store, &asset), (4, None, 0, 1, 0));
+    let snapshot = transfer(&app, "terminal-after-wait", true);
+    assert_eq!(snapshot.state, AttachmentTransferState::Failed);
+    assert_eq!(snapshot.policy_block_reason, None);
+
+    let policy = crate::AutomaticFetchPolicy {
+        host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+        ..Default::default()
+    };
+    app.set_automatic_fetch_policy(&policy, 35).unwrap();
+    assert_eq!(
+        host_row(&store, &asset).0,
+        4,
+        "terminal failure must stay Failed after switching host policy"
+    );
+}
+
 /// A look that cannot be prepared leaves the wait: it backs off, or fails, as
 /// any other download does.
 #[test]

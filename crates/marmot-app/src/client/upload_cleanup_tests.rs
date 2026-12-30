@@ -135,7 +135,7 @@ async fn closed_storage_refuses_staging_but_not_a_completed_upload() {
 }
 
 /// Definite pre-admission failures in direct media send cancel the background
-/// mirror, while an uncertain ownership check (e.g. closed DB) preserves it.
+/// mirror.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_admission_send_failure_cancels_background_mirror() {
     let dir = upload_home();
@@ -167,22 +167,6 @@ async fn pre_admission_send_failure_cancels_background_mirror() {
     assert!(
         stop.is_cancelled(),
         "definite pre-admission failure must cancel the background mirror"
-    );
-
-    // Uncertain ownership check (closed storage) preserves the mirror so an
-    // admitted message is never left without its trusted copy.
-    app.account_storage("alice").unwrap().close().unwrap();
-    let uncertain_stop = Arc::new(crate::MediaFileTransferControl::default());
-    let mut uncertain_uploads =
-        crate::media::outgoing::OutgoingUploads::new(app.clone(), "alice".into());
-    uncertain_uploads.tokens_mut().push(vec![9; 16]);
-    uncertain_uploads.set_mirror(Some(
-        crate::media::mirror::BackgroundMirror::from_control_for_test(uncertain_stop.clone()),
-    ));
-    uncertain_uploads.release_preserving_owned_mirror().await;
-    assert!(
-        !uncertain_stop.is_cancelled(),
-        "uncertain ownership check must leave the background mirror running"
     );
 }
 
