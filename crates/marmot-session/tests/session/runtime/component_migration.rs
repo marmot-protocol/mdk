@@ -729,3 +729,191 @@ async fn manual_self_update_preserves_oversized_backoff_and_post_join_trigger() 
         post_join_epoch_before
     );
 }
+
+#[tokio::test]
+async fn maintenance_due_and_runner_preserve_semantics_with_mixed_terminal_and_open_obligations() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let key = raw_test_key("indexed open obligations regression key");
+    let start = 100_000u64;
+    let wall = Arc::new(TestWallClock::new(start));
+
+    // Create two legacy groups (missing the upgraded app component) so the
+    // upgraded runtime would also want to schedule leaf refreshes for both.
+    let mut old = migration_setup(&database, &key, false);
+    let (terminal_only_group, _) = old
+        .create_group(group_request("terminal only", vec![]))
+        .await
+        .unwrap();
+    let (mixed_open_group, _) = old
+        .create_group(group_request("mixed terminal and open", vec![]))
+        .await
+        .unwrap();
+    drop(old);
+
+    let mut runtime = migration_runtime(
+        database,
+        &key,
+        wall.clone(),
+        &[terminal_only_group.clone(), mixed_open_group.clone()],
+        0,
+    );
+
+    let make_obligation = |tag: u8,
+                           group_id: &GroupId,
+                           phase: cgka_traits::MaintenancePhase,
+                           not_before: Option<Timestamp>| {
+        cgka_traits::maintenance::MaintenanceObligation {
+            id: cgka_traits::MessageId::new(vec![tag; 32]),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::Periodic,
+            phase,
+            created_at: Timestamp(start - 100),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(group_id).unwrap()),
+            sampled_jitter_ms: 0,
+            not_before,
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        }
+    };
+
+    // Seed terminal rows for `terminal_only_group` with an exact future
+    // periodic rotation deadline (`start + 300`), and seed three terminal rows
+    // followed by one open Ready obligation for `mixed_open_group` whose
+    // stored periodic deadline is earlier (`start + 50`).
+    for (tag, phase) in [
+        (0x61, cgka_traits::MaintenancePhase::Complete),
+        (0x62, cgka_traits::MaintenancePhase::Failed),
+        (0x63, cgka_traits::MaintenancePhase::Complete),
+    ] {
+        runtime
+            .session()
+            .put_maintenance_obligation(&make_obligation(tag, &terminal_only_group, phase, None))
+            .unwrap();
+    }
+    for (tag, phase) in [
+        (0x71, cgka_traits::MaintenancePhase::Complete),
+        (0x72, cgka_traits::MaintenancePhase::Failed),
+        (0x73, cgka_traits::MaintenancePhase::Complete),
+    ] {
+        runtime
+            .session()
+            .put_maintenance_obligation(&make_obligation(tag, &mixed_open_group, phase, None))
+            .unwrap();
+    }
+    runtime
+        .session()
+        .put_maintenance_obligation(&make_obligation(
+            0x74,
+            &mixed_open_group,
+            cgka_traits::MaintenancePhase::Retry,
+            None,
+        ))
+        .unwrap();
+
+    let mut terminal_state = runtime
+        .session()
+        .group_maintenance(&terminal_only_group)
+        .unwrap()
+        .expect("enrolled group");
+    terminal_state.periodic_enrolled = true;
+    terminal_state.next_periodic_rotation_at = Some(Timestamp(start + 300));
+    runtime
+        .session()
+        .put_group_maintenance(&terminal_state)
+        .unwrap();
+
+    let mut mixed_state = runtime
+        .session()
+        .group_maintenance(&mixed_open_group)
+        .unwrap()
+        .expect("enrolled group");
+    mixed_state.periodic_enrolled = true;
+    mixed_state.next_periodic_rotation_at = Some(Timestamp(start + 50));
+    runtime.session().put_group_maintenance(&mixed_state).unwrap();
+
+    // `mixed_open_group` has an open Ready obligation, so its earlier
+    // `start + 50` periodic deadline is ignored; `terminal_only_group` has
+    // only terminal rows, so its exact `start + 300` periodic deadline is
+    // reported.
+    let due = runtime.maintenance_due(&[]).unwrap();
+    assert_eq!(due.at, Some(Timestamp(start + 300)), "{due:?}");
+    assert!(due.retry_while_owed, "{due:?}");
+
+    // Holding `mixed_open_group` reports its hold-end time when earlier than
+    // `start + 300`, and keeps `terminal_only_group`'s `start + 300` when the
+    // hold extends past it.
+    let earlier_hold = Timestamp(start + 150);
+    let earlier_held_due = runtime
+        .maintenance_due(&[(mixed_open_group.clone(), earlier_hold)])
+        .unwrap();
+    assert_eq!(earlier_held_due.at, Some(earlier_hold), "{earlier_held_due:?}");
+
+    let held_until = Timestamp(start + 900);
+    let held_due = runtime
+        .maintenance_due(&[(mixed_open_group.clone(), held_until)])
+        .unwrap();
+    assert_eq!(held_due.at, Some(Timestamp(start + 300)), "{held_due:?}");
+
+    // Pausing maintenance suppresses periodic deadlines and periodic obligations.
+    runtime.pause_maintenance();
+    let paused_due = runtime.maintenance_due(&[]).unwrap();
+    assert_eq!(
+        paused_due.at, None,
+        "paused maintenance suppresses periodic deadlines and periodic obligations: {paused_due:?}"
+    );
+    runtime.resume_maintenance();
+
+    // Advance to `terminal_only_group`'s periodic deadline while holding
+    // `mixed_open_group` so `mixed_open_group`'s open obligation remains open.
+    // Periodic scheduling persists one Quiet obligation for
+    // `terminal_only_group` and updates the open index in place so
+    // `schedule_leaf_refreshes` does NOT append a duplicate leaf-refresh
+    // obligation for either group.
+    wall.set(start + 300);
+    runtime
+        .run_due_maintenance_holding(std::slice::from_ref(&mixed_open_group))
+        .await
+        .unwrap();
+
+    let open_terminal_group: Vec<_> = group_obligations(&runtime, &terminal_only_group)
+        .into_iter()
+        .filter(|o| {
+            !matches!(
+                o.phase,
+                cgka_traits::MaintenancePhase::Complete | cgka_traits::MaintenancePhase::Failed
+            )
+        })
+        .collect();
+    assert_eq!(
+        open_terminal_group.len(),
+        1,
+        "periodic obligation must deduplicate same-pass leaf refresh: {open_terminal_group:?}"
+    );
+    assert_eq!(
+        open_terminal_group[0].phase,
+        cgka_traits::MaintenancePhase::Jitter
+    );
+
+    let open_mixed_group: Vec<_> = group_obligations(&runtime, &mixed_open_group)
+        .into_iter()
+        .filter(|o| {
+            !matches!(
+                o.phase,
+                cgka_traits::MaintenancePhase::Complete | cgka_traits::MaintenancePhase::Failed
+            )
+        })
+        .collect();
+    assert_eq!(
+        open_mixed_group.len(),
+        1,
+        "existing open obligation must suppress both periodic and leaf-refresh scheduling: {open_mixed_group:?}"
+    );
+    assert_eq!(open_mixed_group[0].id, cgka_traits::MessageId::new(vec![0x74; 32]));
+}

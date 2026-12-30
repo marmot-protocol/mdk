@@ -124,7 +124,7 @@ mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
 mod maintenance_runner;
 pub use maintenance_runner::{MaintenanceActivity, MaintenanceAttemptDuration, MaintenanceTiming};
-use maintenance_runner::{has_open_obligation, obligation_open};
+use maintenance_runner::{OpenObligationGroups, obligation_open};
 mod own_slot;
 pub use own_slot::{ForeignSlotOutcome, ForeignSlotPublication};
 mod private_key_packages;

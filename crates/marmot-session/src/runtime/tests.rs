@@ -1265,3 +1265,72 @@ async fn welcome_retry_tracking_buffers_are_deduplicated_and_bounded() {
     }
     assert!(runtime.welcome_delivery_changes.lock().unwrap().len() <= cap);
 }
+
+#[test]
+fn open_obligation_groups_index_matches_terminal_and_open_membership_and_updates_in_place() {
+    let make_obligation = |group_idx: usize, row_idx: usize, phase: MaintenancePhase| {
+        let mut group_bytes = [0u8; 16];
+        group_bytes[..8].copy_from_slice(&(group_idx as u64).to_be_bytes());
+        let mut id_bytes = [0u8; 32];
+        id_bytes[..8].copy_from_slice(&(group_idx as u64).to_be_bytes());
+        id_bytes[8..16].copy_from_slice(&(row_idx as u64).to_be_bytes());
+        MaintenanceObligation {
+            id: cgka_traits::MessageId::new(id_bytes.to_vec()),
+            group_id: GroupId::new(group_bytes.to_vec()),
+            trigger: MaintenanceTrigger::Periodic,
+            phase,
+            created_at: Timestamp(1_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: None,
+            sampled_jitter_ms: 0,
+            not_before: None,
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        }
+    };
+
+    for group_count in [500usize, 1_000usize] {
+        let mut obligations = Vec::with_capacity(group_count * 4);
+        let mut groups = Vec::with_capacity(group_count);
+        for g in 0..group_count {
+            let mut group_bytes = [0u8; 16];
+            group_bytes[..8].copy_from_slice(&(g as u64).to_be_bytes());
+            groups.push(GroupId::new(group_bytes.to_vec()));
+            // Three terminal rows followed by either one open row (even groups)
+            // or a fourth terminal row (odd groups).
+            obligations.push(make_obligation(g, 0, MaintenancePhase::Complete));
+            obligations.push(make_obligation(g, 1, MaintenancePhase::Failed));
+            obligations.push(make_obligation(g, 2, MaintenancePhase::Complete));
+            let fourth_phase = if g % 2 == 0 {
+                MaintenancePhase::Quiet
+            } else {
+                MaintenancePhase::Failed
+            };
+            obligations.push(make_obligation(g, 3, fourth_phase));
+        }
+
+        let mut index = OpenObligationGroups::from_obligations(&obligations);
+        for (g, group_id) in groups.iter().enumerate() {
+            assert_eq!(
+                index.contains(group_id),
+                g % 2 == 0,
+                "group {g} of {group_count} mismatch"
+            );
+        }
+
+        // Recording a terminal obligation must not mark an odd group open,
+        // while recording an open obligation updates membership in place.
+        let terminal_extra = make_obligation(1, 4, MaintenancePhase::Complete);
+        index.record(&terminal_extra);
+        assert!(!index.contains(&groups[1]));
+
+        let open_extra = make_obligation(1, 5, MaintenancePhase::Quiet);
+        index.record(&open_extra);
+        assert!(index.contains(&groups[1]));
+    }
+}

@@ -103,6 +103,7 @@ where
             due.owed();
         }
         if !self.maintenance_is_paused() {
+            let open_obligations = OpenObligationGroups::from_obligations(&obligations);
             let elapsed = self.monotonic_clock.elapsed();
             for group_id in live_groups {
                 let Some(state) = skips_group_this_tick(self.session.group_maintenance(&group_id))?
@@ -140,7 +141,7 @@ where
                 let Some(state) = state.filter(|state| state.periodic_enrolled) else {
                     continue;
                 };
-                if has_open_obligation(&obligations, &group_id) {
+                if open_obligations.contains(&group_id) {
                     continue;
                 }
                 // A missing deadline is sampled on the next run.
