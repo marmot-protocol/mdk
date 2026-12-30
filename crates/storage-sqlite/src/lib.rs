@@ -186,9 +186,10 @@ pub use app::recovery_units::{
     RecoveryUnitState,
 };
 pub use app::sibling_recovery::{
-    MAX_STASHED_SIBLING_RECOVERY_WELCOMES, SiblingRecoveryCoordinatorRecord,
-    SiblingRecoveryEpisodePhase, SiblingRecoveryEpisodeRecord, SiblingRecoveryHistoryCoverage,
-    SiblingRecoveryOwnMessage, SiblingRecoveryTriggerKind, StashedSiblingRecoveryWelcome,
+    MAX_STASHED_SIBLING_RECOVERY_WELCOMES, SiblingRecoveryAutoParkedReason,
+    SiblingRecoveryAutoStateRecord, SiblingRecoveryCoordinatorRecord, SiblingRecoveryEpisodePhase,
+    SiblingRecoveryEpisodeRecord, SiblingRecoveryHistoryCoverage, SiblingRecoveryOwnMessage,
+    SiblingRecoveryTriggerKind, StashedSiblingRecoveryWelcome,
 };
 pub use app::sibling_welcomes::{MAX_STASHED_SIBLING_WELCOMES, StashedSiblingWelcome};
 pub use app::sign_ins::{ObservedSignIn, SignInAnswer, SignInCheck, SignInPqKey, SignInRecord};

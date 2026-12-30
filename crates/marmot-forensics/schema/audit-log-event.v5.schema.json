@@ -3663,7 +3663,8 @@
     "Operational_siblingRecoveryTrigger": {
       "enum": [
         "manual",
-        "unrecoverable_fast_path"
+        "unrecoverable_fast_path",
+        "automatic"
       ]
     },
     "Operational_siblingRecoveryStage": {
@@ -3704,6 +3705,8 @@
         "not_active_leaf",
         "not_member",
         "commit_cooldown",
+        "group_commit_rate_cap",
+        "automatic_budget_exhausted",
         "expired",
         "source_mismatch",
         "branch_moved",

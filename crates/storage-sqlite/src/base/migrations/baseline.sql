@@ -1989,10 +1989,35 @@ CREATE TABLE approved_avatar_owners (
              public_key TEXT PRIMARY KEY NOT NULL CHECK (length(public_key) = 64),
              created_at INTEGER NOT NULL
          );
-CREATE TABLE sibling_recovery_episodes (
+CREATE TABLE sibling_recovery_coordinator_state (
+             group_id_hex TEXT NOT NULL,
+             requester_slot_hex TEXT NOT NULL,
+             last_request_id BLOB CHECK(last_request_id IS NULL OR length(last_request_id) = 32),
+             last_probe_epoch INTEGER NOT NULL DEFAULT 0,
+             last_probe_authenticator_hash BLOB CHECK(last_probe_authenticator_hash IS NULL OR length(last_probe_authenticator_hash) = 32),
+             last_probe_min_own_timestamp INTEGER,
+             commit_started_at INTEGER,
+             commit_id BLOB,
+             delta_history_queued INTEGER NOT NULL DEFAULT 0,
+             pending_grant_json TEXT,
+             pending_grant_expires_at INTEGER,
+             updated_at INTEGER NOT NULL, commit_rate_cap_reservation_id BLOB
+             CHECK(commit_rate_cap_reservation_id IS NULL OR length(commit_rate_cap_reservation_id) = 32),
+             PRIMARY KEY (group_id_hex, requester_slot_hex)
+         );
+CREATE TABLE sibling_recovery_welcomes_stashed (
+             message_id_hex TEXT PRIMARY KEY NOT NULL,
+             group_id_hex TEXT NOT NULL,
+             request_id BLOB NOT NULL CHECK(length(request_id) = 32),
+             sender_slot_hex TEXT NOT NULL,
+             content_json TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             received_at INTEGER NOT NULL
+         );
+CREATE TABLE "sibling_recovery_episodes" (
              group_id_hex TEXT PRIMARY KEY NOT NULL,
              request_id BLOB NOT NULL CHECK(length(request_id) = 32),
-             trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'unrecoverable')),
+             trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'unrecoverable', 'automatic')),
              phase TEXT NOT NULL CHECK(phase IN (
                  'probing', 'granted', 'awaiting_confirmation', 'healed',
                  'already_converged', 'requires_admin_resync', 'no_healthy_sibling',
@@ -2022,29 +2047,24 @@ CREATE TABLE sibling_recovery_episodes (
              seen_requires_admin INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL
          );
-CREATE TABLE sibling_recovery_coordinator_state (
-             group_id_hex TEXT NOT NULL,
-             requester_slot_hex TEXT NOT NULL,
-             last_request_id BLOB CHECK(last_request_id IS NULL OR length(last_request_id) = 32),
-             last_probe_epoch INTEGER NOT NULL DEFAULT 0,
-             last_probe_authenticator_hash BLOB CHECK(last_probe_authenticator_hash IS NULL OR length(last_probe_authenticator_hash) = 32),
-             last_probe_min_own_timestamp INTEGER,
-             commit_started_at INTEGER,
-             commit_id BLOB,
-             delta_history_queued INTEGER NOT NULL DEFAULT 0,
-             pending_grant_json TEXT,
-             pending_grant_expires_at INTEGER,
-             updated_at INTEGER NOT NULL,
-             PRIMARY KEY (group_id_hex, requester_slot_hex)
+CREATE TABLE sibling_recovery_auto_state (
+             group_id_hex TEXT PRIMARY KEY NOT NULL,
+             stalled_epoch INTEGER NOT NULL,
+             local_state_token BLOB NOT NULL CHECK(length(local_state_token) = 32),
+             gap_revision INTEGER NOT NULL DEFAULT 0,
+             attempts_used INTEGER NOT NULL DEFAULT 0,
+             next_due_at INTEGER,
+             active_request_id BLOB CHECK(active_request_id IS NULL OR length(active_request_id) = 32),
+             parked_reason TEXT CHECK(parked_reason IS NULL OR parked_reason IN (
+                 'exhausted', 'already_converged', 'requires_admin_resync'
+             )),
+             updated_at INTEGER NOT NULL
          );
-CREATE TABLE sibling_recovery_welcomes_stashed (
-             message_id_hex TEXT PRIMARY KEY NOT NULL,
+CREATE TABLE sibling_recovery_group_commits (
              group_id_hex TEXT NOT NULL,
-             request_id BLOB NOT NULL CHECK(length(request_id) = 32),
-             sender_slot_hex TEXT NOT NULL,
-             content_json TEXT NOT NULL,
-             created_at INTEGER NOT NULL,
-             received_at INTEGER NOT NULL
+             reservation_id BLOB NOT NULL CHECK(length(reservation_id) = 32),
+             commit_started_at INTEGER NOT NULL,
+             PRIMARY KEY (group_id_hex, reservation_id)
          );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
@@ -2387,6 +2407,8 @@ CREATE INDEX chat_presentation_members_member_idx
              ON chat_presentation_members(member_id_hex, group_id_hex);
 CREATE INDEX idx_sibling_recovery_welcomes_stashed_received
              ON sibling_recovery_welcomes_stashed (received_at, message_id_hex);
+CREATE INDEX idx_sibling_recovery_group_commits_group_time
+             ON sibling_recovery_group_commits (group_id_hex, commit_started_at);
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);

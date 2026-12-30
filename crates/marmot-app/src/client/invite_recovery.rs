@@ -222,7 +222,12 @@ impl AppClient {
             .ok_or(AppError::Session(marmot_session::SessionError::Engine(
                 cgka_traits::EngineError::InvalidWelcome,
             )))?;
-        self.runtime.decline_group_rejoin(welcome_id)?;
+        let decline_intent =
+            self.record_sibling_recovery_decline_intent(&candidate.group_id, welcome_id)?;
+        if let Err(error) = self.runtime.decline_group_rejoin(welcome_id) {
+            self.compensate_sibling_recovery_decline_intent(decline_intent);
+            return Err(error.into());
+        }
         self.decline_sibling_recovery_episode(&candidate.group_id, welcome_id)?;
         self.mark_recovery_status_changed(&candidate.group_id);
         Ok(())
