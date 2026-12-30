@@ -1117,9 +1117,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   On an unpaused `AllDebt` survey with zero debt candidates and multiple due NIP-77 rechecks (`CachedRecheckPlan`,
   mdk#5208), background replanning reuses the remaining recheck candidates in place for up to 60 seconds instead of
   re-surveying the full account after every clean zero-staging recheck lane; any comparison-staged event
-  (`compare.rs`), wake, hint, pause, relay change, fence, explicit pass, or non-clean outcome invalidates the cache
-  immediately (ordinary fetch staging in `quantum.rs` clears the cache when its fetch lane joins) so admission and
-  debt are never delayed.
+  (`compare.rs`), cap re-arming (`recheck.rs`), ended relay cooldown or `recheck_revision` mismatch, wake, hint, pause,
+  relay change, fence, explicit pass, or non-clean outcome invalidates the cache immediately (ordinary fetch staging in
+  `quantum.rs` clears the cache when its fetch lane joins) so admission and debt are never delayed.
   The worker never awaits a pass, the network or a credit. The host routes a fetched event through the
   adapter's installed subscriptions, which trail the routes a debt turn reads: a valid event that routes nowhere yet
   stops its slice uncovered as a local failure (`SinkStop::Unrouted`), and only an invalid one is dropped. Wake it

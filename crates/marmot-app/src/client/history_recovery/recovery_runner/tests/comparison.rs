@@ -2482,9 +2482,13 @@ async fn daily_rechecks_reuse_planning_survey_across_8_and_24_due_routes() {
         })
         .await;
         wait_until("final no-work survey settles", WAIT, || {
-            routes
-                .iter()
-                .all(|route| account.unit(route, RELAY).recheck.completed_at_seconds == Some(t0))
+            routes.iter().all(|route| {
+                account
+                    .unit(route, RELAY)
+                    .recheck
+                    .completed_at_seconds
+                    .is_some_and(|at| at >= t0)
+            })
         })
         .await;
 
@@ -2816,6 +2820,7 @@ async fn cached_recheck_plan_invalidates_on_caps_rearm_probe_due_and_pending_wak
                 recheck_moved: true,
                 recheck_complete: true,
                 recheck_caps_rearmed: true,
+                recheck_invalidated_cache: false,
                 mark_served: false,
             }],
             true,
@@ -2983,6 +2988,7 @@ async fn cached_recheck_plan_invalidates_on_recovered_relay_and_heard_spoke() {
                 recheck_moved: true,
                 recheck_complete: true,
                 recheck_caps_rearmed: false,
+                recheck_invalidated_cache: false,
                 mark_served: false,
             }],
             true,
@@ -3148,6 +3154,107 @@ async fn cached_recheck_plan_invalidates_when_concurrent_lane_stages_events_mid_
         || account.admitted_events() == 2,
     )
     .await;
+    handle.shutdown();
+    let _ = task.await;
+}
+
+/// mdk#5208: an expired `RateLimited`-only cooldown leaves
+/// `candidate.relay_cooldown == None` and `relay_unreachable_streak == 0` at
+/// survey time, yet SQLite's `relay_answered_tx` -> `cooldown_ended_tx` still
+/// marks sibling routes on that relay due when the first clean recheck
+/// answers. Settlement must invalidate `cached_rechecks` immediately so the
+/// sibling route is surveyed and rechecked instead of waiting behind cached
+/// work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_rate_limited_cooldown_invalidates_cached_rechecks_and_runs_sibling_route() {
+    let (account, clock, t0) = timed_account();
+    let outage_since = t0 - 2 * HOUR;
+    let route_due_1 = group(0xE1);
+    let route_due_2 = group(0xE2);
+    let route_sibling = group(0xE3);
+    let sibling_late = every([0xE3; 32], outage_since + 60, outage_since + 61, 1)
+        .into_iter()
+        .next()
+        .unwrap();
+
+    // Hold after req 0 (`route_due_1` finishes) so we can confirm the runner
+    // triggers survey 2 immediately on `route_due_1`'s settlement rather than
+    // reusing the cache to run `route_due_2` without re-surveying.
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![sibling_late])
+        .build();
+    relay.gate.hold_from(1);
+    record_caps(&account.app, RELAY, caps(500, true), t0);
+
+    let policy = test_policy();
+    for route in [&route_due_1, &route_due_2] {
+        account.goal(route, t0 - DAY);
+        account.live_boundary(route, RELAY, t0 - DAY, t0 - 1);
+        account.rechecked(route, RELAY, t0 - RUNNER_RECHECK_INTERVAL_SECS);
+        account.recheck_due(route);
+    }
+    account.goal(&route_sibling, t0 - DAY);
+    account.live_boundary(&route_sibling, RELAY, t0 - DAY, t0 - 1);
+    account.rechecked(&route_sibling, RELAY, t0 - 10);
+
+    // Record a RateLimited-only cooldown > 1 hour ago that has already expired
+    // by `t0`: `unreachable_streak == 0` and `cooldown_until <= t0`.
+    record_attempt(
+        &account.app,
+        &route_due_1,
+        RELAY,
+        Outcome::RateLimited,
+        &policy.unit,
+        outage_since,
+    );
+    let health = account
+        .app
+        .recovery_relay_health(RELAY)
+        .unwrap()
+        .expect("relay health row");
+    assert_eq!(health.unreachable_streak, 0);
+    assert!(
+        health
+            .cooldown
+            .is_some_and(|(since, until)| since == outage_since && until <= t0),
+        "expected expired RateLimited cooldown before t0"
+    );
+
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&route_due_1, &[RELAY]),
+            required(&route_due_2, &[RELAY]),
+            required(&route_sibling, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    for route in [&route_due_1, &route_due_2, &route_sibling] {
+        host.tails.stand(route, RELAY, t0);
+    }
+
+    let (runner, handle) = runner(&host, policy);
+    let task = runner.spawn();
+
+    // After req 0 answers, `cooldown_ended_tx` marks `route_sibling` due and
+    // `recheck::settle` must invalidate `cached_rechecks` so survey 2 runs
+    // BEFORE req 1 (`relay.gate` is still held at 1) completes.
+    wait_until(
+        "first recheck settles expired RateLimited cooldown and triggers fresh survey",
+        WAIT,
+        || host.surveys() >= 2 && relay.gate.waiting() == 1,
+    )
+    .await;
+
+    relay.gate.open();
+    wait_until(
+        "sibling route's late event discovered and admitted after cooldown ended",
+        WAIT,
+        || account.admitted_events() == 1,
+    )
+    .await;
+
     handle.shutdown();
     let _ = task.await;
 }

@@ -1195,6 +1195,7 @@ struct SettledUnit {
     recheck_moved: bool,
     recheck_complete: bool,
     recheck_caps_rearmed: bool,
+    recheck_invalidated_cache: bool,
     mark_served: bool,
 }
 
@@ -1358,6 +1359,7 @@ impl LaneOutcome {
                 recheck_moved: false,
                 recheck_complete: false,
                 recheck_caps_rearmed: false,
+                recheck_invalidated_cache: false,
                 mark_served: false,
             }],
             false,
@@ -1849,6 +1851,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 recheck_moved: false,
                 recheck_complete: false,
                 recheck_caps_rearmed: false,
+                recheck_invalidated_cache: false,
                 mark_served: false,
             }],
             true,
@@ -2000,6 +2003,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         recheck_moved: false,
                         recheck_complete: false,
                         recheck_caps_rearmed: false,
+                        recheck_invalidated_cache: false,
                         mark_served: index > 0,
                     });
                 }
@@ -2636,6 +2640,7 @@ impl<H: RunnerHost> LaneContext<H> {
         let hints = self.hints.clone();
         let cancel_for_turn = req.cancel.clone();
         let pass_for_turn = req.pass.clone();
+        let staged_events = Arc::clone(&self.signals.staged_events);
         let (plan, fetch_audit) = match self
             .begin_turn(req.pass.as_ref(), move |turn, admission| {
                 let maintenance_paused = is_background && *paused.borrow();
@@ -2665,7 +2670,15 @@ impl<H: RunnerHost> LaneContext<H> {
                         return Ok(BeginGate::PausedOrEnded);
                     }
                 }
-                match recheck::begin(turn, admission, &key, caps, &policy, probe_since)? {
+                match recheck::begin(
+                    turn,
+                    admission,
+                    &key,
+                    caps,
+                    &policy,
+                    probe_since,
+                    &staged_events,
+                )? {
                     Some(plan) => {
                         open.begun(&plan.compare.key, AttemptKind::Recheck);
                         let fetch_audit = build_fetch_audit(
@@ -2771,6 +2784,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     outcome: RecoveryUnitOutcome::LocalFailure,
                     complete: false,
                     moved: false,
+                    invalidate_recheck_cache: true,
                     escalation: SettlementEscalation::default(),
                 }
             }
@@ -2800,6 +2814,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 recheck_moved: settled.moved,
                 recheck_complete: settled.complete,
                 recheck_caps_rearmed: caps_rearmed,
+                recheck_invalidated_cache: settled.invalidate_recheck_cache,
                 mark_served: false,
             }],
             true,
@@ -3159,6 +3174,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             unit.candidate.recheck
                                 && unit.recheck_complete
                                 && !unit.recheck_caps_rearmed
+                                && !unit.recheck_invalidated_cache
                                 && unit.candidate.relay_cooldown.is_none()
                                 && unit.candidate.relay_unreachable_streak == 0
                                 && !unit.candidate.route_demoted
@@ -3852,6 +3868,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             && *self.wake.borrow() == plan.wake_gen
             && !self.wake.has_changed().unwrap_or(false)
             && *self.hints.borrow() == plan.raw_hints
+            && !self.hints.has_changed().unwrap_or(false)
             && now >= plan.surveyed_at
             && now.saturating_sub(plan.surveyed_at) <= MAX_CACHED_RECHECK_PLAN_AGE_SECS
             && connectivity_gen == plan.connectivity_gen
