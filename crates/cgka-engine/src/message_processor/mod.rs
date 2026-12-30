@@ -3110,11 +3110,16 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         // Prepare from a bounded page of metadata; payload reads belong only to
-        // selected rows (mdk#5205).
+        // selected rows (mdk#5205). Truncate the 1-row lookahead BEFORE
+        // normalization so a lookahead row is never normalized twice across
+        // consecutive pages.
         let mut page = self
             .storage
             .list_deferred_message_metadata_page(group_id, cursor, page_limit)?;
         let mut has_more_after_page = page.len() > scan_page_rows;
+        if has_more_after_page {
+            page.truncate(scan_page_rows);
+        }
         let mut orders: Vec<(u64, u64)> = page.iter().map(|(order, _)| *order).collect();
         let mut deferred: Vec<DeferredMessageMetadata> =
             page.drain(..).map(|(_, metadata)| metadata).collect();
@@ -3411,6 +3416,9 @@ impl<S: StorageProvider> Engine<S> {
                 page_limit,
             )?;
             has_more_after_page = next_page.len() > scan_page_rows;
+            if has_more_after_page {
+                next_page.truncate(scan_page_rows);
+            }
             orders = next_page.iter().map(|(order, _)| *order).collect();
             deferred = next_page.drain(..).map(|(_, metadata)| metadata).collect();
             let before_count = loop_norm_persist.len();
@@ -3783,32 +3791,53 @@ impl<S: StorageProvider> Engine<S> {
             // deleting a row at the residence or retry cutoff so a commit that
             // unlocks the row on the cutoff sweep is never silently discarded.
             if residence_expired || over_retry_budget {
-                if let Ok(current) = self.storage.get_message(&record.id)
-                    && current.state == MessageState::PeelDeferred
-                {
-                    let (resource, disposition) = if residence_expired {
-                        (
-                            InboundResourceLimit::TransportDeferredResidenceBudget,
-                            crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
-                        )
-                    } else {
-                        (
-                            InboundResourceLimit::TransportDeferredRetryBudget,
-                            crate::message_disposition::MessageDisposition::RetryBudgetRefused,
-                        )
-                    };
-                    self.release_deferred_peel_row(&current, resource, disposition)?;
-                    terminal += 1;
+                match self.storage.get_message(&record.id) {
+                    Ok(current)
+                        if current.state == MessageState::PeelDeferred
+                            && current.epoch == record.epoch
+                            && current.payload == record.payload
+                            && current.deferred_peel == record.deferred_peel =>
+                    {
+                        let (resource, disposition) = if residence_expired {
+                            (
+                                InboundResourceLimit::TransportDeferredResidenceBudget,
+                                crate::message_disposition::MessageDisposition::ResidenceBudgetRefused,
+                            )
+                        } else {
+                            (
+                                InboundResourceLimit::TransportDeferredRetryBudget,
+                                crate::message_disposition::MessageDisposition::RetryBudgetRefused,
+                            )
+                        };
+                        self.release_deferred_peel_row(&current, resource, disposition)?;
+                        terminal += 1;
+                        last_finished_order = Some(order_key);
+                    }
+                    Ok(current) if current.state == MessageState::PeelDeferred => {
+                        // Row was replaced in place while evaluated: do not
+                        // retire the replacement under the old payload's
+                        // decision, and force a fresh rescan.
+                        any_cas_miss = true;
+                        break;
+                    }
+                    Ok(_) | Err(StorageError::NotFound) => {
+                        last_finished_order = Some(order_key);
+                    }
+                    Err(_) => {
+                        // Transient storage read error: keep the cursor behind
+                        // this row and do not release the barrier.
+                        timed_out = true;
+                        break;
+                    }
                 }
-                last_finished_order = Some(order_key);
                 continue;
             }
 
             // A definitive no-progress result consumes this distinct context.
             // Compare-and-swap only the lifecycle column against the previously
-            // read value; on CAS miss (concurrent overwrite), mark
-            // `any_cas_miss` so the generation barrier stays armed and a fresh
-            // sweep rescans (mdk#5206).
+            // read value, epoch, and payload; on CAS miss (concurrent
+            // overwrite), mark `any_cas_miss` so the generation barrier stays
+            // armed and a fresh sweep rescans (mdk#5206).
             let mut updated_lifecycle = lifecycle.clone();
             updated_lifecycle.distinct_context_attempts = updated_lifecycle
                 .distinct_context_attempts
@@ -3827,6 +3856,8 @@ impl<S: StorageProvider> Engine<S> {
             if !self.storage.update_deferred_peel_lifecycle(
                 &record.id,
                 group_id,
+                record.epoch,
+                Some(record.payload.as_slice()),
                 record.deferred_peel.as_ref(),
                 &updated_lifecycle,
             )? {
@@ -3848,7 +3879,7 @@ impl<S: StorageProvider> Engine<S> {
         let context_changed =
             contexts_invalidated || final_fingerprint != context.full || gen_changed;
 
-        let has_remaining = if context_changed {
+        let mut has_remaining = if context_changed {
             !self
                 .storage
                 .list_deferred_message_metadata_page(group_id, None, 1)?
@@ -3901,21 +3932,44 @@ impl<S: StorageProvider> Engine<S> {
                 self.storage.put_deferred_peel_generation(&generation)?;
             }
             if !has_remaining {
-                // Clearing before the drain is restart-safe: all recovered
-                // content rows are durable, so a crash in between simply lets
-                // the next normal convergence wake process the complete set.
-                self.storage.delete_deferred_peel_generation(group_id)?;
-                self.clear_peel_candidates(group_id);
-                // Reingest records admission time while the sweep runs.
-                // Its completion cannot settle with the pre-sweep instant:
-                // even a zero-quiescence pass would then appear not yet due.
-                let completed_at = self.convergence_now();
-                self.converge_stored_openmls_messages_with_deadline(
+                // Atomically verify the storage generation and tail inside one
+                // transaction before removing the barrier so a concurrent
+                // deferred write landing after the tail check keeps the barrier
+                // armed.
+                let expected_gen = if context_changed {
+                    None
+                } else {
+                    storage_gen_before
+                };
+                let tail_cursor = if context_changed {
+                    None
+                } else {
+                    last_finished_order
+                };
+                if self.storage.delete_deferred_peel_generation_if_tail_empty(
                     group_id,
-                    completed_at,
-                    execution.replay_deadline(),
-                )
-                .map_err(|error| EngineError::Backend(format!("converge swept batch: {error}")))?;
+                    expected_gen,
+                    tail_cursor,
+                )? {
+                    self.clear_peel_candidates(group_id);
+                    // Reingest records admission time while the sweep runs.
+                    // Its completion cannot settle with the pre-sweep instant:
+                    // even a zero-quiescence pass would then appear not yet due.
+                    let completed_at = self.convergence_now();
+                    self.converge_stored_openmls_messages_with_deadline(
+                        group_id,
+                        completed_at,
+                        execution.replay_deadline(),
+                    )
+                    .map_err(|error| {
+                        EngineError::Backend(format!("converge swept batch: {error}"))
+                    })?;
+                } else {
+                    has_remaining = true;
+                    if let Some(state) = self.deferred_peel.get_mut(group_id) {
+                        state.retry_continuation = None;
+                    }
+                }
             }
         }
 
@@ -3925,16 +3979,17 @@ impl<S: StorageProvider> Engine<S> {
         }
         let status = status_for(incomplete);
         let duration_ms = self.elapsed_ms_since(sweep_started);
-        note_finished(self, attempted, total, status);
         let queue_depth = self
             .deferred_peel
             .get(group_id)
             .map_or(0, |state| state.deferred_rows) as u64;
+        let authoritative_backlog = (queue_depth as usize).max(total);
+        note_finished(self, attempted, authoritative_backlog, status);
         tracing::info!(
             target: "cgka_engine::message_processor",
             method = "retry_deferred_peels",
             rows_attempted = attempted as u64,
-            backlog = total as u64,
+            backlog = authoritative_backlog as u64,
             progressed = progressed as u64,
             terminal = terminal as u64,
             contested = peel.contested,

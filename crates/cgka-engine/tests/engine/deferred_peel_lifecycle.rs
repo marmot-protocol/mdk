@@ -5967,14 +5967,20 @@ fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static METADATA_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static FULL_LIST_QUERIES: AtomicUsize = AtomicUsize::new(0);
     static GET_MESSAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
     static PUT_MESSAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
     static LIFECYCLE_UPDATE_QUERIES: AtomicUsize = AtomicUsize::new(0);
 
     fn trace_sql(event: TraceEvent<'_>) {
         if let TraceEvent::Stmt(_, sql) = event {
-            if sql.contains("SELECT insert_order, id, group_id, epoch, storage_format") {
+            if sql.contains("(epoch, insert_order) > (?3, ?4)") && sql.contains("LIMIT ?5") {
                 METADATA_PAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("SELECT id, group_id, epoch, storage_format")
+                && sql.contains("ORDER BY insert_order")
+                && !sql.contains("LIMIT")
+            {
+                FULL_LIST_QUERIES.fetch_add(1, Ordering::Relaxed);
             } else if sql.contains("FROM cgka_messages WHERE id = ?1") {
                 GET_MESSAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
             } else if sql.contains("INSERT INTO cgka_messages") {
@@ -6001,6 +6007,7 @@ fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_
         }
 
         METADATA_PAGE_QUERIES.store(0, Ordering::Relaxed);
+        FULL_LIST_QUERIES.store(0, Ordering::Relaxed);
         GET_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
         PUT_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
         LIFECYCLE_UPDATE_QUERIES.store(0, Ordering::Relaxed);
@@ -6023,12 +6030,18 @@ fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_
             .unwrap();
 
         let page_queries = METADATA_PAGE_QUERIES.load(Ordering::Relaxed);
+        let full_list_queries = FULL_LIST_QUERIES.load(Ordering::Relaxed);
         let get_queries = GET_MESSAGE_QUERIES.load(Ordering::Relaxed);
         let put_queries = PUT_MESSAGE_QUERIES.load(Ordering::Relaxed);
         let lifecycle_updates = LIFECYCLE_UPDATE_QUERIES.load(Ordering::Relaxed);
 
         // #5205: one bounded page query per slice plus one LIMIT 1 tail check
-        // on the final slice (instead of 2 full-backlog scans per slice).
+        // on the final slice (instead of 2 full-backlog scans per slice), and
+        // at most one post-sweep wake-delay check (never O(slices) full scans).
+        assert!(
+            full_list_queries <= 1,
+            "expected <= 1 full-list query across {slices} slices for {backlog_size} rows, got {full_list_queries}"
+        );
         assert!(
             page_queries <= slices + 2,
             "expected <= {} bounded metadata queries for {backlog_size} rows, got {page_queries}",

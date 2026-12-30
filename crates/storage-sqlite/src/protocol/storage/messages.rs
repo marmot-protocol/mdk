@@ -359,22 +359,17 @@ impl MessageStorage for SqliteAccountStorage {
                             |row| row.get(0),
                         )
                         .storage()?;
-                    let has_higher_epoch: bool = conn
-                        .query_row_cached(
-                            "SELECT EXISTS(SELECT 1 FROM cgka_messages WHERE group_id = ?1 AND state = ?2 AND epoch > ?3)",
-                            params![
-                                record.group_id.as_slice(),
-                                message_state_to_i64(MessageState::PeelDeferred),
-                                u64_to_i64(record.epoch.0)?,
-                            ],
-                            |row| row.get(0),
-                        )
-                        .storage()?;
                     let returned_order = put_message_returning_order_on_connection(&conn, record)?;
                     let previous_highest = self
                         .highest_deferred_insert_order
                         .fetch_max(returned_order, std::sync::atomic::Ordering::Relaxed);
-                    if existed || returned_order <= previous_highest || has_higher_epoch {
+                    let prev_max_epoch_plus_one = self.highest_deferred_epoch.fetch_max(
+                        record.epoch.0.saturating_add(1),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let backdated_epoch =
+                        prev_max_epoch_plus_one > 0 && record.epoch.0 < prev_max_epoch_plus_one - 1;
+                    if existed || returned_order <= previous_highest || backdated_epoch {
                         self.deferred_peel_overwrite_gen
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // Notify any sibling connection via `openmls_data_version()`
@@ -531,8 +526,76 @@ impl MessageStorage for SqliteAccountStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<DeferredMessageMetadata>> {
-        self.list_deferred_message_metadata_page(group_id, None, usize::MAX)
-            .map(|rows| rows.into_iter().map(|(_, metadata)| metadata).collect())
+        // Full listing preserves documented `insert_order` order (used by
+        // history recovery id limits in `engine.rs`), distinct from the
+        // epoch-ordered cursor pagination of `list_deferred_message_metadata_page`.
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, group_id, epoch, storage_format,
+                    CASE WHEN storage_format = 1 THEN record END,
+                    CASE WHEN typeof(payload) = 'blob' THEN length(payload) END,
+                    deferred_peel
+             FROM cgka_messages
+             WHERE group_id = ?1 AND state = ?2 AND epoch >= 0
+             ORDER BY insert_order",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map(
+                params![
+                    group_id.as_slice(),
+                    message_state_to_i64(MessageState::PeelDeferred),
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, Option<Vec<u8>>>(6)?,
+                    ))
+                },
+            )
+            .storage()?;
+        rows.map(|row| {
+            let (id, group_id, epoch, format, record, payload_len, lifecycle) = row.storage()?;
+            match format {
+                1 => {
+                    let record = record.ok_or_else(|| {
+                        StorageError::Serialization(
+                            "legacy message row is missing its record blob".into(),
+                        )
+                    })?;
+                    Ok(DeferredMessageMetadata::from(deserialize::<MessageRecord>(
+                        &record,
+                    )?))
+                }
+                NORMALIZED_MESSAGE_STORAGE_FORMAT => Ok(DeferredMessageMetadata {
+                    id: MessageId::new(id),
+                    group_id: GroupId::new(group_id),
+                    epoch: EpochId(i64_to_u64(epoch)?),
+                    payload_len: usize::try_from(payload_len.ok_or_else(|| {
+                        StorageError::Serialization(
+                            "normalized message row is missing its payload blob".into(),
+                        )
+                    })?)
+                    .map_err(|_| {
+                        StorageError::Serialization("invalid deferred payload length".into())
+                    })?,
+                    deferred_peel: lifecycle
+                        .as_deref()
+                        .map(deserialize::<DeferredPeelLifecycle>)
+                        .transpose()?,
+                }),
+                version => Err(StorageError::Serialization(format!(
+                    "unsupported message storage format {version}"
+                ))),
+            }
+        })
+        .collect()
     }
 
     fn list_deferred_message_metadata_page(
@@ -581,6 +644,7 @@ impl MessageStorage for SqliteAccountStorage {
             )
             .storage()?;
         let mut max_order = 0u64;
+        let mut max_epoch_plus_one = 0u64;
         let result: StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> = rows
             .map(|row| {
                 let (insert_order, id, group_id, epoch, format, record, payload_len, lifecycle) =
@@ -619,12 +683,17 @@ impl MessageStorage for SqliteAccountStorage {
                         )));
                     }
                 };
+                max_epoch_plus_one = max_epoch_plus_one.max(metadata.epoch.0.saturating_add(1));
                 Ok(((metadata.epoch.0, order), metadata))
             })
             .collect();
         if max_order > 0 {
             self.highest_deferred_insert_order
                 .fetch_max(max_order, std::sync::atomic::Ordering::Relaxed);
+        }
+        if max_epoch_plus_one > 0 {
+            self.highest_deferred_epoch
+                .fetch_max(max_epoch_plus_one, std::sync::atomic::Ordering::Relaxed);
         }
         result
     }
@@ -644,32 +713,61 @@ impl MessageStorage for SqliteAccountStorage {
         &self,
         id: &MessageId,
         group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: Option<&[u8]>,
         expected_previous: Option<&DeferredPeelLifecycle>,
         lifecycle: &DeferredPeelLifecycle,
     ) -> StorageResult<bool> {
+        let expected_epoch_i64 = epoch_to_i64(expected_epoch)?;
         let expected_encoded = expected_previous.map(serialize).transpose()?;
         let encoded = serialize(lifecycle)?;
         let write = || {
             let conn = self.lock()?;
-            let updated = conn
-                .execute_cached(
+            let updated = if let Some(payload) = expected_payload {
+                conn.execute_cached(
                     "UPDATE cgka_messages
                      SET deferred_peel = ?1
                      WHERE id = ?2
                        AND group_id = ?3
                        AND state = ?4
                        AND storage_format = ?5
-                       AND deferred_peel IS ?6",
+                       AND epoch = ?6
+                       AND payload = ?7
+                       AND deferred_peel IS ?8",
                     params![
                         encoded,
                         id.as_slice(),
                         group_id.as_slice(),
                         message_state_to_i64(MessageState::PeelDeferred),
                         NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                        expected_epoch_i64,
+                        payload,
                         expected_encoded,
                     ],
                 )
-                .storage()?;
+                .storage()?
+            } else {
+                conn.execute_cached(
+                    "UPDATE cgka_messages
+                     SET deferred_peel = ?1
+                     WHERE id = ?2
+                       AND group_id = ?3
+                       AND state = ?4
+                       AND storage_format = ?5
+                       AND epoch = ?6
+                       AND deferred_peel IS ?7",
+                    params![
+                        encoded,
+                        id.as_slice(),
+                        group_id.as_slice(),
+                        message_state_to_i64(MessageState::PeelDeferred),
+                        NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                        expected_epoch_i64,
+                        expected_encoded,
+                    ],
+                )
+                .storage()?
+            };
             if updated > 0 {
                 return Ok(true);
             }
@@ -678,26 +776,34 @@ impl MessageStorage for SqliteAccountStorage {
             // sibling connections): handles (a) historical format-2 rows whose
             // stored JSON bytes omit newly added defaulted fields (e.g.
             // pre-#1957 `live_context_attempts`), and (b) legacy format-1 row
-            // promotion. Both verify decoded `expected_previous` atomically.
+            // promotion. Both verify decoded `expected_previous`, `epoch`, and
+            // optional `payload` atomically.
             self.connection.with_transaction(|| {
+                type StoredDeferredCasRow = (i64, i64, Option<Vec<u8>>, Option<Vec<u8>>);
                 let conn = self.lock()?;
-                let existing: Option<(i64, Option<Vec<u8>>)> = conn
+                let existing: Option<StoredDeferredCasRow> = conn
                     .query_row_cached(
-                        "SELECT storage_format, deferred_peel FROM cgka_messages
+                        "SELECT storage_format, epoch, payload, deferred_peel FROM cgka_messages
                          WHERE id = ?1 AND group_id = ?2 AND state = ?3",
                         params![
                             id.as_slice(),
                             group_id.as_slice(),
                             message_state_to_i64(MessageState::PeelDeferred),
                         ],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()
                     .storage()?;
-                let Some((storage_format, stored_bytes)) = existing else {
+                let Some((storage_format, stored_epoch, stored_payload, stored_bytes)) = existing
+                else {
                     return Ok(false);
                 };
                 if storage_format == NORMALIZED_MESSAGE_STORAGE_FORMAT {
+                    if stored_epoch != expected_epoch_i64
+                        || expected_payload.is_some_and(|p| stored_payload.as_deref() != Some(p))
+                    {
+                        return Ok(false);
+                    }
                     let stored_lifecycle: Option<DeferredPeelLifecycle> = stored_bytes
                         .as_deref()
                         .map(deserialize)
@@ -713,13 +819,15 @@ impl MessageStorage for SqliteAccountStorage {
                                AND group_id = ?3
                                AND state = ?4
                                AND storage_format = ?5
-                               AND deferred_peel IS ?6",
+                               AND epoch = ?6
+                               AND deferred_peel IS ?7",
                             params![
                                 encoded,
                                 id.as_slice(),
                                 group_id.as_slice(),
                                 message_state_to_i64(MessageState::PeelDeferred),
                                 NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                                expected_epoch_i64,
                                 stored_bytes,
                             ],
                         )
@@ -744,7 +852,10 @@ impl MessageStorage for SqliteAccountStorage {
                         .storage()?;
                     if let Some(columns) = columns {
                         let mut record = decode_message_columns(columns)?;
-                        if record.deferred_peel.as_ref() == expected_previous {
+                        if record.epoch == expected_epoch
+                            && expected_payload.is_none_or(|p| record.payload.as_slice() == p)
+                            && record.deferred_peel.as_ref() == expected_previous
+                        {
                             record.deferred_peel = Some(lifecycle.clone());
                             put_message_on_connection(&conn, None, &record)?;
                             return Ok(true);
@@ -3475,27 +3586,81 @@ mod tests {
         updated.distinct_context_attempts = 1;
         updated.last_context_fingerprint = Some([0x55; 32]);
 
-        // Wrong group, missing id, or stale expected_previous must return false.
+        // Wrong group, missing id, wrong epoch, wrong payload, or stale
+        // expected_previous must return false.
         assert!(
             !store
-                .update_deferred_peel_lifecycle(&mid(10), &gid(2), Some(&initial), &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(2),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
                 .unwrap()
         );
         assert!(
             !store
-                .update_deferred_peel_lifecycle(&mid(99), &gid(1), Some(&initial), &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(99),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
                 .unwrap()
         );
         assert!(
             !store
-                .update_deferred_peel_lifecycle(&mid(10), &gid(1), None, &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(4),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(&[0xCD; 256]),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap(),
+            "in-place payload replacement with same lifecycle must fail CAS"
+        );
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    None,
+                    &updated,
+                )
                 .unwrap()
         );
 
         // Matching normalized PeelDeferred row updates lifecycle only.
         assert!(
             store
-                .update_deferred_peel_lifecycle(&mid(10), &gid(1), Some(&initial), &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
                 .unwrap()
         );
         let reloaded = store.get_message(&mid(10)).unwrap();
@@ -3510,7 +3675,14 @@ mod tests {
         stale_write.distinct_context_attempts = 9;
         assert!(
             !store
-                .update_deferred_peel_lifecycle(&mid(10), &gid(1), Some(&initial), &stale_write)
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &stale_write,
+                )
                 .unwrap()
         );
         assert_eq!(
@@ -3524,7 +3696,14 @@ mod tests {
             .unwrap();
         assert!(
             !store
-                .update_deferred_peel_lifecycle(&mid(10), &gid(1), Some(&updated), &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&updated),
+                    &updated,
+                )
                 .unwrap()
         );
 
@@ -3549,12 +3728,26 @@ mod tests {
             .unwrap();
         assert!(
             !store
-                .update_deferred_peel_lifecycle(&mid(11), &gid(1), None, &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(11),
+                    &gid(1),
+                    EpochId(3),
+                    None,
+                    None,
+                    &updated,
+                )
                 .unwrap()
         );
         assert!(
             store
-                .update_deferred_peel_lifecycle(&mid(11), &gid(1), Some(&initial), &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(11),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
                 .unwrap()
         );
         assert_eq!(
@@ -3579,7 +3772,14 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .update_deferred_peel_lifecycle(&mid(12), &gid(1), Some(&initial), &updated)
+                .update_deferred_peel_lifecycle(
+                    &mid(12),
+                    &gid(1),
+                    EpochId(3),
+                    None,
+                    Some(&initial),
+                    &updated,
+                )
                 .unwrap(),
             "historical format-2 JSON missing defaulted fields must update via decoded CAS fallback"
         );
@@ -3692,12 +3892,16 @@ mod tests {
         );
 
         // Inserting an earlier-epoch deferred row invalidates the metadata
-        // generation so an active `(epoch, insert_order)` cursor resets.
+        // generation even AFTER the higher-epoch row has been retired.
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         let mut high = sample_message(mid(1), gid(1), 5);
         high.state = MessageState::PeelDeferred;
         store.put_message(&high).unwrap();
+        // Retire the higher-epoch row before the backdated arrival lands.
+        store
+            .update_message_state(&mid(1), MessageState::Processed)
+            .unwrap();
         let gen_before = store.deferred_peel_metadata_generation().unwrap().unwrap();
         let mut earlier = sample_message(mid(2), gid(1), 3);
         earlier.state = MessageState::PeelDeferred;
@@ -3705,7 +3909,74 @@ mod tests {
         assert_ne!(
             store.deferred_peel_metadata_generation().unwrap().unwrap(),
             gen_before,
-            "earlier-epoch deferred arrival must invalidate active cursor generation"
+            "earlier-epoch deferred arrival must invalidate active cursor generation even after higher-epoch row retired"
+        );
+
+        // Full listing (`list_deferred_message_metadata`) preserves documented
+        // insertion order across interleaved epochs.
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        for (id_byte, epoch) in [(1u8, 5u64), (2, 2), (3, 8)] {
+            let mut msg = sample_message(mid(id_byte), gid(1), epoch);
+            msg.state = MessageState::PeelDeferred;
+            store.put_message(&msg).unwrap();
+        }
+        let full_epochs: Vec<u64> = store
+            .list_deferred_message_metadata(&gid(1))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.epoch.0)
+            .collect();
+        assert_eq!(full_epochs, vec![5, 2, 8]);
+
+        // Deep same-epoch cursor positions stay O(log N + limit) across 512 vs
+        // 1,024 rows all in the same epoch.
+        let measure_same_epoch = |backlog_rows: usize| -> (i32, i32) {
+            let store = SqliteAccountStorage::in_memory().unwrap();
+            store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+            for i in 0..backlog_rows {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                let mut msg = sample_message(MessageId::new(id.to_vec()), gid(1), 7);
+                msg.state = MessageState::PeelDeferred;
+                store.put_message(&msg).unwrap();
+            }
+            let conn = store.lock().unwrap();
+            let run_same_epoch = |after_order: i64| -> (usize, i32) {
+                let mut stmt = conn
+                    .prepare(super::DEFERRED_MESSAGE_METADATA_PAGE_SQL)
+                    .unwrap();
+                let count = stmt
+                    .query_map(
+                        params![
+                            gid(1).as_slice(),
+                            crate::message_state_to_i64(MessageState::PeelDeferred),
+                            7i64,
+                            after_order,
+                            65i64,
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                    .count();
+                assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+                (count, stmt.get_status(StatementStatus::VmStep))
+            };
+            let (c1, s1) = run_same_epoch(0);
+            assert_eq!(c1, 65);
+            let (c2, s2) = run_same_epoch(400);
+            assert_eq!(c2, 65);
+            (s1, s2)
+        };
+        let (se_first_512, se_deep_512) = measure_same_epoch(512);
+        let (se_first_1024, se_deep_1024) = measure_same_epoch(1024);
+        assert!(
+            (se_first_1024 - se_first_512).abs() <= 64,
+            "same-epoch first-page VM steps scaled: 512={se_first_512}, 1024={se_first_1024}"
+        );
+        assert!(
+            (se_deep_1024 - se_deep_512).abs() <= 64,
+            "same-epoch deep-cursor VM steps scaled: 512={se_deep_512}, 1024={se_deep_1024}"
         );
     }
 }

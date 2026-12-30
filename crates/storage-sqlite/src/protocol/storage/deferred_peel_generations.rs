@@ -42,6 +42,59 @@ impl DeferredPeelGenerationStorage for SqliteAccountStorage {
             .storage()?;
         Ok(())
     }
+
+    fn delete_deferred_peel_generation_if_tail_empty(
+        &self,
+        group_id: &GroupId,
+        expected_generation: Option<(u64, u64)>,
+        after_cursor: Option<(u64, u64)>,
+    ) -> StorageResult<bool> {
+        let (after_epoch_i64, after_order_i64) = match after_cursor {
+            Some((epoch, order)) => (
+                crate::u64_to_i64(epoch)?,
+                i64::try_from(order).unwrap_or(i64::MAX),
+            ),
+            None => (-1, 0),
+        };
+        let state_i64 =
+            crate::message_state_to_i64(cgka_traits::message::MessageState::PeelDeferred);
+        self.connection.with_transaction(|| {
+            if let Some((expected_foreign, expected_overwrite)) = expected_generation {
+                let current_foreign = self.openmls_data_version()?;
+                let current_overwrite = self
+                    .deferred_peel_overwrite_gen
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if current_foreign != expected_foreign || current_overwrite != expected_overwrite {
+                    return Ok(false);
+                }
+            }
+            let conn = self.lock()?;
+            let has_tail: bool = conn
+                .query_row_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM cgka_messages
+                        WHERE group_id = ?1 AND state = ?2 AND (epoch, insert_order) > (?3, ?4)
+                    )",
+                    params![
+                        group_id.as_slice(),
+                        state_i64,
+                        after_epoch_i64,
+                        after_order_i64,
+                    ],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if has_tail {
+                return Ok(false);
+            }
+            conn.execute_cached(
+                "DELETE FROM cgka_deferred_peel_generations WHERE group_id = ?1",
+                params![group_id.as_slice()],
+            )
+            .storage()?;
+            Ok(true)
+        })
+    }
 }
 
 #[cfg(test)]

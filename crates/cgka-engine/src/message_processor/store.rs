@@ -1197,6 +1197,7 @@ impl<S: StorageProvider> Engine<S> {
         limit: usize,
         to_persist: &mut Vec<(
             MessageId,
+            EpochId,
             Option<cgka_traits::message::DeferredPeelLifecycle>,
             cgka_traits::message::DeferredPeelLifecycle,
         )>,
@@ -1213,7 +1214,7 @@ impl<S: StorageProvider> Engine<S> {
             record.deferred_peel = Some(lifecycle.clone());
             if changed {
                 if to_persist.len() < limit {
-                    to_persist.push((record.id.clone(), previous, lifecycle));
+                    to_persist.push((record.id.clone(), record.epoch, previous, lifecycle));
                 } else {
                     normalization_pending = true;
                 }
@@ -1227,6 +1228,7 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         to_persist: &[(
             MessageId,
+            EpochId,
             Option<cgka_traits::message::DeferredPeelLifecycle>,
             cgka_traits::message::DeferredPeelLifecycle,
         )],
@@ -1237,14 +1239,17 @@ impl<S: StorageProvider> Engine<S> {
         // Persist the whole normalization slice inside one transaction so
         // post-restart rebasing executes a single commit instead of up to
         // `limit` separate autocommit fsyncs on the foreground send path.
-        // Each row uses optimistic CAS against `previous` so a concurrent
-        // overwrite is never clobbered by stale normalized metadata (mdk#5206).
+        // Each row uses optimistic CAS against `previous` and `epoch` so a
+        // concurrent overwrite is never clobbered by stale normalized metadata
+        // (mdk#5206).
         let mut all_updated = true;
         self.storage.with_transaction(|storage| {
-            for (id, previous, lifecycle) in to_persist {
+            for (id, epoch, previous, lifecycle) in to_persist {
                 let updated = storage.update_deferred_peel_lifecycle(
                     id,
                     group_id,
+                    *epoch,
+                    None,
                     previous.as_ref(),
                     lifecycle,
                 )?;

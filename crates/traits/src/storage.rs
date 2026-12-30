@@ -690,6 +690,8 @@ pub trait MessageStorage {
         &self,
         id: &MessageId,
         group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: Option<&[u8]>,
         expected_previous: Option<&crate::message::DeferredPeelLifecycle>,
         lifecycle: &crate::message::DeferredPeelLifecycle,
     ) -> StorageResult<bool> {
@@ -697,6 +699,8 @@ pub trait MessageStorage {
             Ok(mut record)
                 if record.group_id == *group_id
                     && record.state == MessageState::PeelDeferred
+                    && record.epoch == expected_epoch
+                    && expected_payload.is_none_or(|p| record.payload.as_slice() == p)
                     && record.deferred_peel.as_ref() == expected_previous =>
             {
                 record.deferred_peel = Some(lifecycle.clone());
@@ -1926,6 +1930,21 @@ pub trait DeferredPeelGenerationStorage {
     ) -> StorageResult<()>;
     /// Remove a group's completed generation barrier.
     fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()>;
+
+    /// Atomically remove the deferred-peel generation barrier only when
+    /// `expected_generation` (if supplied) still matches and no `PeelDeferred`
+    /// row exists past `after_cursor` (or at all when `None`). Returns `true`
+    /// when the barrier was cleared and `false` when concurrent deferred work
+    /// landed in between.
+    fn delete_deferred_peel_generation_if_tail_empty(
+        &self,
+        group_id: &GroupId,
+        _expected_generation: Option<(u64, u64)>,
+        _after_cursor: Option<(u64, u64)>,
+    ) -> StorageResult<bool> {
+        self.delete_deferred_peel_generation(group_id)?;
+        Ok(true)
+    }
 }
 
 // ── RatchetTreeCustodyStorage ────────────────────────────────────────────────

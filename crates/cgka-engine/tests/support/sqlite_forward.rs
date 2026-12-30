@@ -159,6 +159,12 @@ mod sqlite_delegates {
                 generation: &DeferredPeelGeneration,
             ) -> StorageResult<()>;
             fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()>;
+            fn delete_deferred_peel_generation_if_tail_empty(
+                &self,
+                group_id: &GroupId,
+                expected_generation: Option<(u64, u64)>,
+                after_cursor: Option<(u64, u64)>,
+            ) -> StorageResult<bool>;
         }
     }
 

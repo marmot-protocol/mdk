@@ -2624,6 +2624,8 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         &self,
         id: &MessageId,
         group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: Option<&[u8]>,
         expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
         lifecycle: &cgka_traits::message::DeferredPeelLifecycle,
     ) -> StorageResult<bool> {
@@ -2631,6 +2633,8 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
             Ok(mut record)
                 if record.group_id == *group_id
                     && record.state == MessageState::PeelDeferred
+                    && record.epoch == expected_epoch
+                    && expected_payload.is_none_or(|p| record.payload.as_slice() == p)
                     && record.deferred_peel.as_ref() == expected_previous =>
             {
                 record.deferred_peel = Some(lifecycle.clone());
