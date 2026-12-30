@@ -5724,6 +5724,15 @@ async fn activate_startup_transport(
     Ok(client.routing.version())
 }
 
+/// A sleep for an elapsed deadline can still wait for the next timer tick.
+/// Make all due startup timers ready on first poll so the biased select
+/// keeps submissions and attachments ahead of an immediately due batch.
+async fn wait_for_startup_deadline(at: Option<TokioInstant>) {
+    if at.is_none_or(|at| at > TokioInstant::now()) {
+        sleep_until_scheduled(at).await;
+    }
+}
+
 /// Hydrate chats in recency order. Sends hydrate their own chat on demand
 /// once transport is live. Sends and explicit transfers keep their order
 /// behind earlier mutations, but do not wait for the initial relay drain.
@@ -5945,7 +5954,7 @@ async fn run_startup_hydration_pipeline(
                 ).await;
                 continue;
             }
-            _ = sleep_until_scheduled(next_submission), if !force_batch && can_submit && !buffered_predecessor => {
+            _ = wait_for_startup_deadline(next_submission), if !force_batch && can_submit && !buffered_predecessor => {
                 if activation.is_none() {
                     // Do not install transport on behalf of an idle account
                     // just because another account woke the shared watch.
@@ -5978,7 +5987,7 @@ async fn run_startup_hydration_pipeline(
                 next_submission.get_or_insert_with(TokioInstant::now);
                 continue;
             }
-            _ = tokio::time::sleep_until(next_attachment),
+            _ = wait_for_startup_deadline(Some(next_attachment)),
                 if !force_batch && next_ordered.is_none() => {
                 let result = attachments::run_transfer_pass(
                     attachments::TransferPass::Startup(client),
@@ -6006,7 +6015,7 @@ async fn run_startup_hydration_pipeline(
                 next_attachment = TokioInstant::now();
                 continue;
             }
-            _ = tokio::time::sleep_until(next_batch) => false,
+            _ = wait_for_startup_deadline(Some(next_batch)) => false,
         };
         if activate {
             publish_cadence.flush_before_work(client);
@@ -10666,6 +10675,22 @@ mod tests {
             .expect("the worker acknowledges the hydration request")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_deadlines_are_ready_on_the_due_poll() {
+        // Put the deadline between timer ticks, as a zero-delay batch can be.
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let now = TokioInstant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            wait_for_startup_deadline(Some(now)).now_or_never(),
+            Some(())
+        );
+        assert_eq!(wait_for_startup_deadline(Some(later)).now_or_never(), None);
+        assert_eq!(wait_for_startup_deadline(None).now_or_never(), None);
+        wait_for_startup_deadline(Some(later)).await;
+        assert!(TokioInstant::now() >= later);
     }
 
     #[test]
