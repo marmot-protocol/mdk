@@ -568,6 +568,8 @@ register_migrations! {
     mod migration_0273_sibling_recovery_runtime;
     #[path = "migrations/0274_sibling_recovery_phase2.rs"]
     mod migration_0274_sibling_recovery_phase2;
+    #[path = "migrations/0275_retry_blocked_profile_pictures.rs"]
+    mod migration_0275_retry_blocked_profile_pictures;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
@@ -5042,6 +5044,70 @@ mod poll_response_edge_tests {
             params![&g_reinit_hex],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_0275_requeues_only_refused_url_pictures() {
+        let mut conn = schema_at(274);
+        let url = br#"{"format":1,"value":{"RemoteImage":{"url":"https://a.example/p","cache_key":"k"}}}"#
+            .as_slice();
+        let group_image = serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "value": crate::SelectedAvatar::EncryptedGroupImage {
+                image: crate::ChatListAvatar {
+                    image_hash_hex: "cc".repeat(32),
+                    image_key_hex: "dd".repeat(32),
+                    image_nonce_hex: "ee".repeat(12),
+                    image_upload_key_hex: String::new(),
+                    media_type: Some("image/png".into()),
+                },
+                cache_key: "k".into(),
+            }
+        }))
+        .unwrap();
+        // The first refusal was restricted, the second unrestricted. Idle
+        // and retry work, encrypted images and malformed rows must not move.
+        let rows: [(&[u8], u8, Option<i64>, u32); 6] = [
+            (url, 4, None, 7),
+            (url, 4, None, 3),
+            (url, 0, Some(500), 0),
+            (url, 3, Some(900), 2),
+            (&group_image, 4, None, 1),
+            (b"not json", 4, None, 1),
+        ];
+        for (index, (descriptor, state, due, failures)) in rows.into_iter().enumerate() {
+            let token = vec![index as u8; 16];
+            conn.execute(
+                "INSERT INTO avatar_assets(owner_key, source_key, token) VALUES (?1, 'source', ?2)",
+                params![format!("owner-{index}"), token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO avatar_acquisition(token, descriptor, state, due, failures, restricted_refusal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![token, descriptor, state, due, failures, index == 0],
+            )
+            .unwrap();
+        }
+        run_through(&mut conn, 275).unwrap();
+        let after: Vec<(u8, Option<i64>, u32, bool)> = conn
+            .prepare("SELECT state, due, failures, restricted_refusal FROM avatar_acquisition ORDER BY token")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            after,
+            [
+                (1, Some(0), 0, false),
+                (1, Some(0), 0, false),
+                (0, Some(500), 0, false),
+                (3, Some(900), 2, false),
+                (4, None, 1, false),
+                (4, None, 1, false),
+            ]
+        );
     }
 
     #[test]

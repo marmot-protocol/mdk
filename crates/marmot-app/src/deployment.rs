@@ -38,6 +38,7 @@ pub struct MarmotDeployment {
     /// kind:0 metadata. Peers' avatars load from their own profile URL, and
     /// this server's origin is also trusted for automatic `RemoteImage` avatar
     /// acquisition under `TrustedServersOnly` (never for group attachments).
+    /// Its redirects may lead to other hosts on its registrable domain.
     pub profile_image_endpoint: Option<String>,
     /// Optional Open Ranking discovery tier for directory search.
     pub open_ranking: Option<OpenRankingProvider>,

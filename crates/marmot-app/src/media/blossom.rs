@@ -2126,9 +2126,10 @@ pub(crate) async fn fetch_profile_image(url: &str, max_bytes: u64) -> Result<Vec
 }
 
 /// Fetch an account's profile picture through that account's transport, so
-/// its connections and TLS sessions are never another account's (mdk#3805),
-/// enforcing that every initial URL and redirect hop stays within
-/// `trusted_origins` when `Some(...)` (mdk#4225, Decision 3A).
+/// its connections and TLS sessions are never another account's (mdk#3805).
+/// When `trusted_origins` is `Some`, `url` must be on one of them (mdk#4225,
+/// Decision 3A) and redirects follow
+/// [`validate_profile_image_redirect_with_origins`].
 pub(crate) async fn fetch_profile_image_with_transport_and_origins(
     url: &str,
     max_bytes: u64,
@@ -2193,6 +2194,8 @@ async fn profile_operation_timeout<T>(
         .map_err(|_| AppError::BlobStore("request timed out".into()))?
 }
 
+/// For an origin-restricted picture, each redirect must reach a trusted
+/// origin or keep the current registrable domain, scheme and port.
 pub(crate) fn validate_profile_image_redirect_with_origins(
     current: &Url,
     location: &str,
@@ -2202,6 +2205,7 @@ pub(crate) fn validate_profile_image_redirect_with_origins(
         parse_profile_image_redirect_url(current, location).map_err(AppError::UnsafeMediaFetch)?;
     if let Some(origins) = trusted_origins
         && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+        && !redirect_preserves_domain_scheme_and_port(current, &next)
     {
         return Err(AppError::UnsafeMediaFetch(
             "avatar redirect target is outside trusted deployment origins".into(),
@@ -2859,6 +2863,14 @@ fn validate_blossom_redirect_host(current: &Url, next: &Url) -> Result<(), Strin
         }
         _ => Err("redirect host must stay on the same host or registrable domain".into()),
     }
+}
+
+/// Allows the storage redirect from `blossom.primal.net` to `r2a.primal.net`
+/// (mdk#5254). A shared registrable domain does not prove common ownership.
+fn redirect_preserves_domain_scheme_and_port(current: &Url, next: &Url) -> bool {
+    current.scheme() == next.scheme()
+        && current.port_or_known_default() == next.port_or_known_default()
+        && validate_blossom_redirect_host(current, next).is_ok()
 }
 
 fn url_hosts_match(left: &Host<&str>, right: &Host<&str>) -> bool {

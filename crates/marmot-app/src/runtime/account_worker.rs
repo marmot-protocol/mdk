@@ -7038,7 +7038,7 @@ enum MediaHttpCompletion {
     },
 }
 
-/// Returns the allowed redirect-origin list when a `RemoteImage` avatar fetch
+/// Returns the trusted origins for redirect checks when a `RemoteImage` avatar fetch
 /// was admitted solely because its initial URL matched a deployment-trusted
 /// origin, or `None` when arbitrary HTTPS redirects (still subject to dial
 /// safety) are permitted.
@@ -7100,9 +7100,8 @@ fn schedule_avatar_acquisition(
                     descriptor,
                     storage_sqlite::SelectedAvatar::RemoteImage { .. }
                 ) {
-                    // When TrustedServersOnly admitted this avatar solely because
-                    // its initial URL was on a deployment-trusted origin, enforce
-                    // that every redirect hop stays within those origins too.
+                    // Apply the per-hop domain, scheme and port checks only
+                    // when the initial trusted origin qualified this avatar.
                     let redirect_origins = remote_avatar_trusted_redirect_origins(
                         restrict_redirects,
                         &trusted_origins,

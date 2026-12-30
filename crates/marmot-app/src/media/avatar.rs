@@ -38,8 +38,9 @@ pub(crate) async fn fetch(
 
 /// `group_image_server` serves encrypted group images, which can't load when
 /// the deployment sets none; a profile picture loads from the URL its signed
-/// kind-0 metadata names. When `trusted_origins` is `Some`, every initial URL
-/// and redirect target for a `RemoteImage` must stay within those origins.
+/// kind-0 metadata names. When `trusted_origins` is `Some`, a `RemoteImage` URL
+/// must be on one of them, and each redirect must reach one of them or stay on
+/// the redirecting host's registrable domain, scheme and port.
 pub(crate) async fn fetch_with_origins(
     selected: &SelectedAvatar,
     group_image_server: Option<&str>,
@@ -321,8 +322,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn white_noise_avatar_trusted_origins_rejects_unrelated_hosts_and_cross_origin_redirects()
-    {
+    async fn white_noise_avatar_requires_a_trusted_origin_and_limits_each_redirect() {
         let origins = crate::runtime::attachment_permission::deployment_trusted_avatar_origins(
             &crate::MarmotAppConfig::white_noise(),
         );
@@ -334,26 +334,34 @@ mod tests {
             "White Noise profile image server must be in trusted avatar origins: {origins:?}"
         );
 
-        let unrelated = SelectedAvatar::RemoteImage {
-            url: "https://third-party.example/avatar.png".into(),
-            cache_key: "test-third-party".into(),
-        };
-        let err = fetch_with_origins(
-            &unrelated,
-            None,
-            &BlossomHttpTransport::new(false),
-            Some(origins.clone()),
-        )
-        .await
-        .unwrap_err();
-        assert!(!retryable(&err));
-        assert!(matches!(err, AppError::UnsafeMediaFetch(_)));
+        // A sibling is a valid redirect destination, never an initial origin.
+        for url in [
+            "https://third-party.example/avatar.png",
+            "https://r2a.primal.net/avatar.png",
+        ] {
+            let untrusted = SelectedAvatar::RemoteImage {
+                url: url.into(),
+                cache_key: "test-untrusted".into(),
+            };
+            let err = fetch_with_origins(
+                &untrusted,
+                None,
+                &BlossomHttpTransport::new(false),
+                Some(origins.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert!(!retryable(&err));
+            assert!(matches!(err, AppError::UnsafeMediaFetch(_)));
+        }
 
         let start = url::Url::parse("https://blossom.primal.net/avatar.png").unwrap();
         for allowed_location in [
             "/cdn/avatar.png",
             "https://blossom.primal.net/other.png",
             "https://blossom.divine.video/avatar.png",
+            // The host blossom.primal.net redirects every picture to (mdk#5254).
+            "https://r2a.primal.net/uploads2/a/b/avatar.png",
         ] {
             assert!(
                 super::super::blossom::validate_profile_image_redirect_with_origins(
@@ -365,11 +373,33 @@ mod tests {
                 "trusted redirect target must be accepted: {allowed_location}"
             );
         }
+        // A private suffix can serve unrelated tenants. A hop within one
+        // tenant must not authorize the next hop to a different tenant.
+        let tenant = url::Url::parse("https://a.github.io/avatar.png").unwrap();
+        let tenant_origins = [tenant.origin().ascii_serialization()];
+        let sibling = super::super::blossom::validate_profile_image_redirect_with_origins(
+            &tenant,
+            "https://cdn.a.github.io/avatar.png",
+            Some(&tenant_origins),
+        )
+        .unwrap();
+        assert!(matches!(
+            super::super::blossom::validate_profile_image_redirect_with_origins(
+                &sibling,
+                "https://b.github.io/avatar.png",
+                Some(&tenant_origins),
+            ),
+            Err(AppError::UnsafeMediaFetch(_))
+        ));
+
         for rejected_location in [
             "https://evil.example/avatar.png",
             "https://blossom.primal.net.evil.example/avatar.png",
-            "https://cdn.blossom.primal.net/avatar.png",
+            "https://r2a.primal.net.evil.example/avatar.png",
+            "https://notprimal.net/avatar.png",
             "https://blossom.primal.net:8443/avatar.png",
+            "https://r2a.primal.net:8443/avatar.png",
+            "http://r2a.primal.net/avatar.png",
         ] {
             let err = super::super::blossom::validate_profile_image_redirect_with_origins(
                 &start,
@@ -380,7 +410,7 @@ mod tests {
             assert!(!retryable(&err));
             assert!(
                 matches!(err, AppError::UnsafeMediaFetch(_)),
-                "cross-origin redirect must fail with UnsafeMediaFetch for {rejected_location}: {err:?}"
+                "out-of-policy redirect must fail with UnsafeMediaFetch for {rejected_location}: {err:?}"
             );
         }
     }
