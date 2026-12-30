@@ -1410,6 +1410,24 @@ impl Marmot {
             .await?)
     }
 
+    /// Explicitly request trusted device-group sibling chat healing for
+    /// `group_id_hex`. Broadcasts a read-only probe inside the account's
+    /// trusted device group and returns the updated `GroupRecoveryStatusFfi`
+    /// (including `sibling_recovery`). Idempotent while an unexpired episode is
+    /// already in flight; re-read `group_recovery_status` on `GroupStateUpdated`.
+    pub async fn request_sibling_chat_resync(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+    ) -> Result<crate::conversions::GroupRecoveryStatusFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .request_sibling_chat_resync(&account_ref, &group_id)
+            .await?
+            .into())
+    }
+
     /// List incoming invites whose external ratchet tree is hosted only outside
     /// the deployment's media servers and therefore await explicit user consent
     /// before any external host is contacted. Refresh on
@@ -2791,5 +2809,123 @@ mod tests {
 
         kit.runtime.shutdown_and_close().await.unwrap();
         peer_runtime.shutdown_and_close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_sibling_chat_resync_validates_variable_length_group_id_and_routes_to_runtime()
+    {
+        use cgka_traits::TransportEndpoint;
+        use marmot_app::{AccountSetupRequest, MarmotApp};
+
+        let relay = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("mock relay");
+        let relay_url = relay.url().await.to_string();
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let app = MarmotApp::with_relays_and_config(
+            root.path(),
+            vec![relay_url.clone()],
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let kit = Marmot {
+            runtime: app.runtime(),
+            app,
+        };
+        let alice_hex = kit
+            .runtime
+            .create_identity(AccountSetupRequest {
+                default_relays: vec![TransportEndpoint(relay_url.clone())],
+                bootstrap_relays: vec![TransportEndpoint(relay_url.clone())],
+                discovery_relays: vec![TransportEndpoint(relay_url.clone())],
+                publish_missing_relay_lists: true,
+                publish_initial_key_package: true,
+                ..AccountSetupRequest::default()
+            })
+            .await
+            .expect("create alice")
+            .account
+            .account_id_hex;
+
+        // Invalid and empty hex fail at the binding boundary before reaching
+        // the account worker.
+        assert!(matches!(
+            kit.request_sibling_chat_resync(alice_hex.clone(), String::new())
+                .await,
+            Err(MarmotKitError::InvalidHex { .. })
+        ));
+        assert!(matches!(
+            kit.request_sibling_chat_resync(alice_hex.clone(), "zz".to_owned())
+                .await,
+            Err(MarmotKitError::InvalidHex { .. })
+        ));
+
+        // A real 16-byte OpenMLS group id passes variable-length MLS GroupId
+        // decoding (not rejected by any 32-byte route-id check) and reaches
+        // marmot-app::request_sibling_chat_resync.
+        let group_id_hex = kit
+            .create_group(
+                alice_hex.clone(),
+                "sibling-resync-binding".to_owned(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("create group")
+            .group_id_hex
+            .expect("group id");
+        assert_eq!(
+            group_id_hex.len(),
+            32,
+            "OpenMLS group id must be 16 bytes (32 hex chars), not a 32-byte route id"
+        );
+
+        let before = kit
+            .group_recovery_status(alice_hex.clone(), group_id_hex.clone())
+            .await
+            .expect("initial recovery status");
+        assert_eq!(before.sibling_recovery, None);
+
+        // Single-device account without a linked trusted device group receives
+        // the runtime's Refused { code: "not_trusted_device_group" }.
+        let err = kit
+            .request_sibling_chat_resync(alice_hex.clone(), group_id_hex.clone())
+            .await
+            .expect_err("account without a trusted device group must refuse sibling resync");
+        assert!(
+            matches!(
+                &err,
+                MarmotKitError::Refused { code } if code == "not_trusted_device_group"
+            ),
+            "expected Refused(not_trusted_device_group), got {err:?}"
+        );
+
+        kit.runtime.shutdown_and_close().await.unwrap();
+
+        // With device groups disabled, the same 16-byte group id fails with
+        // Refused { code: "roster_unsupported" }.
+        let disabled_app = MarmotApp::with_relays_and_config(
+            root.path(),
+            vec![relay_url],
+            marmot_app::MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_device_groups(false),
+        );
+        let disabled_kit = Marmot {
+            runtime: disabled_app.runtime(),
+            app: disabled_app,
+        };
+        let disabled_err = disabled_kit
+            .request_sibling_chat_resync(alice_hex, group_id_hex)
+            .await
+            .expect_err("device-groups-disabled runtime must refuse sibling resync");
+        assert!(
+            matches!(
+                &disabled_err,
+                MarmotKitError::Refused { code } if code == "roster_unsupported"
+            ),
+            "expected Refused(roster_unsupported), got {disabled_err:?}"
+        );
+        disabled_kit.runtime.shutdown_and_close().await.unwrap();
     }
 }

@@ -990,6 +990,7 @@ fn whitenoise_command_surface_names_are_present() {
         "acknowledge-disband-failure",
         "management",
         "recovery-status",
+        "resync-from-device",
         "confirm-rejoin",
         "decline-rejoin",
         "quarantined",
@@ -8687,6 +8688,216 @@ fn groups_recovery_quarantine_welcome_and_management_inspection_have_stable_cont
 }
 
 #[test]
+fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() {
+    use nostr::prelude::{Keys, ToBech32};
+
+    // 1. Single-device account without a linked trusted device group:
+    // `recovery-status` omits `sibling_recovery`, and `resync-from-device`
+    // rejects with `roster_unsupported` (WN_DEVICE_GROUPS=0) or
+    // `not_trusted_device_group` (default) across both one-shot and daemon.
+    let single_home = tempfile::tempdir().expect("tempdir");
+    let (alice, _bob, created) = create_pair_group(single_home.path(), "groups", "sibling-resync");
+    let group_id = created["group_id"].as_str().expect("group id");
+    let alice_cli = cli(single_home.path()).account(&alice);
+
+    let before = alice_cli.run(&["groups", "recovery-status", group_id]);
+    assert!(before.get("sibling_recovery").is_none());
+    let before_plain = run_plain(
+        single_home.path(),
+        &["--account", &alice, "groups", "recovery-status", group_id],
+    );
+    assert!(!before_plain.contains("sibling_recovery"));
+
+    let disabled_output = wn(single_home.path())
+        .env("WN_DEVICE_GROUPS", "0")
+        .args([
+            "--account",
+            &alice,
+            "groups",
+            "resync-from-device",
+            group_id,
+        ])
+        .output()
+        .expect("wn resync-from-device with device groups disabled");
+    let disabled = checked_json(disabled_output, &["groups", "resync-from-device"], false);
+    assert_eq!(disabled["code"], "roster_unsupported");
+
+    let no_dg = alice_cli.error(&["groups", "resync-from-device", group_id]);
+    assert_eq!(no_dg["code"], "not_trusted_device_group");
+
+    // 2. Two linked devices sharing a trusted device group: `resync-from-device`
+    // succeeds through `wnd`, surfaces `sibling_recovery` in JSON and human
+    // output, and persists it for `recovery-status` (both daemon and one-shot).
+    let homes = [
+        tempfile::tempdir().expect("home 0"),
+        tempfile::tempdir().expect("home 1"),
+    ];
+    let sockets = homes
+        .each_ref()
+        .map(|home| home.path().join("dev").join("wnd.sock"));
+    let relay = TestRelay::new();
+    let daemons: Vec<_> = homes
+        .iter()
+        .zip(&sockets)
+        .map(|(home, socket)| {
+            DaemonGuard::start(socket, |wnd| {
+                wnd.arg("--home")
+                    .arg(home.path())
+                    .arg("--secret-store")
+                    .arg("file")
+                    .arg("--discovery-relays")
+                    .arg(relay.url())
+                    .arg("--default-account-relays")
+                    .arg(relay.url())
+                    .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+                    .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
+            })
+        })
+        .collect();
+
+    let keys = Keys::generate();
+    let nsec = zeroize::Zeroizing::new(keys.secret_key().to_bech32().expect("nsec"));
+    let mut accounts = Vec::new();
+    for (home, socket) in homes.iter().zip(&sockets) {
+        let mut command = wn(home.path());
+        command.arg("--socket").arg(socket);
+        let account = run_json_with_stdin_command(command, &["login", "--nsec-stdin"], &nsec);
+        accounts.push(
+            account["account_id"]
+                .as_str()
+                .expect("account id")
+                .to_owned(),
+        );
+    }
+    assert_eq!(accounts[0], accounts[1]);
+
+    let sock0 = sockets[0].to_str().expect("sock0");
+    let sock1 = sockets[1].to_str().expect("sock1");
+    let dev0 = cli(homes[0].path()).socket(sock0).account(&accounts[0]);
+    let dev1 = cli(homes[1].path()).socket(sock1).account(&accounts[1]);
+
+    // Link device 1 to device 0 so both share a trusted device group.
+    dev1.run(&["devices", "link", "start"]);
+    let prompt_id = wait_for_device_link("device link comparing", || {
+        let status0 = dev0.run(&["devices", "link", "status"]);
+        let status1 = dev1.run(&["devices", "link", "status"]);
+        let prompt_id = status0["prompts"].as_array().and_then(|prompts| {
+            prompts
+                .iter()
+                .find(|p| p["state"] == "comparing")
+                .and_then(|p| p["prompt_id"].as_str())
+        })?;
+        (status1["new_device"]["state"] == "comparing").then(|| Value::String(prompt_id.to_owned()))
+    })
+    .as_str()
+    .expect("prompt id string")
+    .to_owned();
+    dev0.run(&[
+        "devices",
+        "link",
+        "approve",
+        &prompt_id,
+        "--label",
+        "sibling-test",
+    ]);
+    dev1.run(&["devices", "link", "confirm-match"]);
+    wait_for_device_link("device link linked", || {
+        let status0 = dev0.run(&["devices", "link", "status"]);
+        let status1 = dev1.run(&["devices", "link", "status"]);
+        (status1["new_device"]["state"] == "linked"
+            && status0["prompts"].as_array().is_some_and(|ps| {
+                ps.iter()
+                    .any(|p| p["prompt_id"] == prompt_id && p["state"] == "linked")
+            }))
+        .then_some(status1)
+    });
+
+    // Create a 16-byte MLS chat on device 0 and invoke `resync-from-device`.
+    let chat = dev0.run(&["groups", "create", "linked-sibling-resync"]);
+    let chat_id = chat["group_id"].as_str().expect("chat group_id");
+    assert_eq!(chat_id.len(), 32, "OpenMLS group id must be 16 bytes");
+
+    let missing_group = "ab".repeat(16);
+    let unknown = dev0.error(&["groups", "resync-from-device", &missing_group]);
+    assert_eq!(unknown["code"], "engine_error");
+    assert_eq!(unknown["message"], "record not found");
+
+    let resynced = dev0.run(&["groups", "resync-from-device", chat_id]);
+    assert_eq!(resynced["group_id"], chat_id);
+    assert_eq!(resynced["sibling_recovery"]["trigger"], "manual");
+    assert!(
+        matches!(
+            resynced["sibling_recovery"]["state"].as_str(),
+            Some("probing" | "already_converged" | "no_healthy_sibling")
+        ),
+        "unexpected sibling_recovery state: {}",
+        resynced["sibling_recovery"]
+    );
+    assert_eq!(
+        resynced["sibling_recovery"]["confirmed_missing_own_message_ids"],
+        serde_json::json!([])
+    );
+    assert_eq!(resynced["sibling_recovery"]["delivery_unverified"], false);
+    assert_eq!(resynced["sibling_recovery"]["requires_admin_resync"], false);
+
+    let daemon_status = dev0.run(&["groups", "recovery-status", chat_id]);
+    assert_eq!(daemon_status["sibling_recovery"]["trigger"], "manual");
+
+    let daemon_plain_output = wn_plain(homes[0].path())
+        .args([
+            "--socket",
+            sock0,
+            "--account",
+            &accounts[0],
+            "groups",
+            "recovery-status",
+            chat_id,
+        ])
+        .output()
+        .expect("daemon plain recovery-status");
+    assert!(
+        daemon_plain_output.status.success(),
+        "daemon plain recovery-status failed:\n{}",
+        command_output_summary(&daemon_plain_output)
+    );
+    let daemon_plain = String::from_utf8(daemon_plain_output.stdout).expect("plain stdout UTF-8");
+    assert!(
+        daemon_plain.contains("sibling_recovery state=") && daemon_plain.contains("trigger=manual"),
+        "expected sibling_recovery summary in daemon plain output, got:\n{daemon_plain}"
+    );
+    assert!(daemon_plain.contains("delivery_unverified=false requires_admin_resync=false"));
+
+    for daemon in daemons {
+        stop_owned_test_daemon(daemon);
+    }
+
+    // One-shot `wn groups recovery-status` after daemon stop still reads the
+    // durable sibling_recovery episode in both JSON and plain output.
+    let one_shot_status = cli(homes[0].path())
+        .relay(relay.url())
+        .account(&accounts[0])
+        .run(&["groups", "recovery-status", chat_id]);
+    assert_eq!(one_shot_status["sibling_recovery"]["trigger"], "manual");
+    let one_shot_plain = run_plain(
+        homes[0].path(),
+        &[
+            "--relay",
+            relay.url(),
+            "--account",
+            &accounts[0],
+            "groups",
+            "recovery-status",
+            chat_id,
+        ],
+    );
+    assert!(
+        one_shot_plain.contains("sibling_recovery state=")
+            && one_shot_plain.contains("trigger=manual"),
+        "expected sibling_recovery summary in one-shot plain output, got:\n{one_shot_plain}"
+    );
+}
+
+#[test]
 fn groups_delete_local_removes_the_local_copy_without_leaving() {
     let home = tempfile::tempdir().expect("tempdir");
     let relay = TestRelay::new();
@@ -9005,6 +9216,17 @@ fn groups_add_members_can_assign_initial_admins_in_one_commit() {
     assert_eq!(recipient_admins, sorted_accounts([&alice, &carol]));
 }
 
+fn wait_for_device_link(what: &str, mut read: impl FnMut() -> Option<Value>) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(value) = read() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{what} did not advance");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// A local CLI/daemon regression, not D66's separate VM/device acceptance.
 /// Compile this owner without policy overrides so default device groups and
 /// production settlement, persistent SAS session and two confirmations run.
@@ -9059,15 +9281,8 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             )
         })
     }
-    fn wait(what: &str, mut read: impl FnMut() -> Option<Value>) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            if let Some(value) = read() {
-                return value;
-            }
-            assert!(Instant::now() < deadline, "{what} did not advance");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+    fn wait(what: &str, read: impl FnMut() -> Option<Value>) -> Value {
+        wait_for_device_link(what, read)
     }
 
     // Both defaults and opt-outs must survive CLI -> daemon -> actual roster.

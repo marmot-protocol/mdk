@@ -1936,6 +1936,89 @@ pub struct GroupRejoinInvitationFfi {
     pub local_state_token: String,
 }
 
+/// What initiated a trusted device-group sibling chat recovery episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SiblingChatRecoveryTriggerFfi {
+    Manual,
+    Unrecoverable,
+    Automatic,
+}
+
+impl From<marmot_app::SiblingChatRecoveryTrigger> for SiblingChatRecoveryTriggerFfi {
+    fn from(value: marmot_app::SiblingChatRecoveryTrigger) -> Self {
+        match value {
+            marmot_app::SiblingChatRecoveryTrigger::Manual => Self::Manual,
+            marmot_app::SiblingChatRecoveryTrigger::Unrecoverable => Self::Unrecoverable,
+            marmot_app::SiblingChatRecoveryTrigger::Automatic => Self::Automatic,
+        }
+    }
+}
+
+/// Current phase of a trusted device-group sibling chat recovery episode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SiblingChatRecoveryStateFfi {
+    Probing,
+    Granted,
+    AwaitingConfirmation,
+    Healed,
+    AlreadyConverged,
+    RequiresAdminResync,
+    NoHealthySibling,
+    FallbackNip59,
+    Failed,
+}
+
+impl From<marmot_app::SiblingChatRecoveryState> for SiblingChatRecoveryStateFfi {
+    fn from(value: marmot_app::SiblingChatRecoveryState) -> Self {
+        match value {
+            marmot_app::SiblingChatRecoveryState::Probing => Self::Probing,
+            marmot_app::SiblingChatRecoveryState::Granted => Self::Granted,
+            marmot_app::SiblingChatRecoveryState::AwaitingConfirmation => {
+                Self::AwaitingConfirmation
+            }
+            marmot_app::SiblingChatRecoveryState::Healed => Self::Healed,
+            marmot_app::SiblingChatRecoveryState::AlreadyConverged => Self::AlreadyConverged,
+            marmot_app::SiblingChatRecoveryState::RequiresAdminResync => Self::RequiresAdminResync,
+            marmot_app::SiblingChatRecoveryState::NoHealthySibling => Self::NoHealthySibling,
+            marmot_app::SiblingChatRecoveryState::FallbackNip59 => Self::FallbackNip59,
+            marmot_app::SiblingChatRecoveryState::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Live host-facing status of trusted device-group sibling chat healing for a
+/// group.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SiblingChatRecoveryStatusFfi {
+    pub state: SiblingChatRecoveryStateFfi,
+    pub trigger: SiblingChatRecoveryTriggerFfi,
+    pub started_at: u64,
+    pub updated_at: u64,
+    /// Own sent message ids definitively confirmed absent within the chosen
+    /// coordinator's covered history floor (preserved locally; never auto-resent).
+    pub confirmed_missing_own_message_ids: Vec<String>,
+    /// Presentation-only flag indicating some local own messages exceeded the
+    /// probe window or predated the coordinator's history floor.
+    pub delivery_unverified: bool,
+    /// True when no sibling has authority to heal this chat, directing the host
+    /// to admin re-sync.
+    pub requires_admin_resync: bool,
+}
+
+impl From<marmot_app::SiblingChatRecoveryStatus> for SiblingChatRecoveryStatusFfi {
+    fn from(value: marmot_app::SiblingChatRecoveryStatus) -> Self {
+        Self {
+            state: value.state.into(),
+            trigger: value.trigger.into(),
+            started_at: value.started_at,
+            updated_at: value.updated_at,
+            confirmed_missing_own_message_ids: value.confirmed_missing_own_message_ids,
+            delivery_unverified: value.delivery_unverified,
+            requires_admin_resync: value.requires_admin_resync,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct GroupRecoveryStatusFfi {
     pub group_id_hex: String,
@@ -1953,6 +2036,10 @@ pub struct GroupRecoveryStatusFfi {
     /// Ids of those occurrences, oldest first, for `dismiss_history_notice`.
     #[uniffi(default = [])]
     pub history_notice_ids: Vec<String>,
+    /// Live status of the latest trusted device-group sibling chat healing
+    /// episode, when one exists for this group.
+    #[uniffi(default = None)]
+    pub sibling_recovery: Option<SiblingChatRecoveryStatusFfi>,
 }
 
 impl From<marmot_app::GroupRecoveryStatus> for GroupRecoveryStatusFfi {
@@ -1974,6 +2061,7 @@ impl From<marmot_app::GroupRecoveryStatus> for GroupRecoveryStatusFfi {
                 .collect(),
             history_may_be_incomplete: value.history_may_be_incomplete,
             history_notice_ids: value.history_notice_ids,
+            sibling_recovery: value.sibling_recovery.map(Into::into),
         }
     }
 }
@@ -1981,6 +2069,110 @@ impl From<marmot_app::GroupRecoveryStatus> for GroupRecoveryStatusFfi {
 #[cfg(test)]
 mod group_state_tests {
     use super::*;
+
+    #[test]
+    fn group_recovery_status_ffi_preserves_sibling_recovery_variants_and_fields() {
+        for (native, expected) in [
+            (
+                marmot_app::SiblingChatRecoveryTrigger::Manual,
+                SiblingChatRecoveryTriggerFfi::Manual,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryTrigger::Unrecoverable,
+                SiblingChatRecoveryTriggerFfi::Unrecoverable,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryTrigger::Automatic,
+                SiblingChatRecoveryTriggerFfi::Automatic,
+            ),
+        ] {
+            assert_eq!(SiblingChatRecoveryTriggerFfi::from(native), expected);
+        }
+
+        for (native, expected) in [
+            (
+                marmot_app::SiblingChatRecoveryState::Probing,
+                SiblingChatRecoveryStateFfi::Probing,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::Granted,
+                SiblingChatRecoveryStateFfi::Granted,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::AwaitingConfirmation,
+                SiblingChatRecoveryStateFfi::AwaitingConfirmation,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::Healed,
+                SiblingChatRecoveryStateFfi::Healed,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::AlreadyConverged,
+                SiblingChatRecoveryStateFfi::AlreadyConverged,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::RequiresAdminResync,
+                SiblingChatRecoveryStateFfi::RequiresAdminResync,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::NoHealthySibling,
+                SiblingChatRecoveryStateFfi::NoHealthySibling,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::FallbackNip59,
+                SiblingChatRecoveryStateFfi::FallbackNip59,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::Failed,
+                SiblingChatRecoveryStateFfi::Failed,
+            ),
+        ] {
+            assert_eq!(SiblingChatRecoveryStateFfi::from(native), expected);
+        }
+
+        let absent = GroupRecoveryStatusFfi::from(marmot_app::GroupRecoveryStatus {
+            group_id_hex: "01".repeat(16),
+            automatic_recovery_failed: false,
+            pending_reinvites: 0,
+            failed_reinvites: 0,
+            rejoin_invitations: Vec::new(),
+            history_may_be_incomplete: false,
+            history_notice_ids: Vec::new(),
+            sibling_recovery: None,
+        });
+        assert_eq!(absent.sibling_recovery, None);
+
+        let present = GroupRecoveryStatusFfi::from(marmot_app::GroupRecoveryStatus {
+            group_id_hex: "02".repeat(16),
+            automatic_recovery_failed: true,
+            pending_reinvites: 1,
+            failed_reinvites: 2,
+            rejoin_invitations: Vec::new(),
+            history_may_be_incomplete: true,
+            history_notice_ids: vec!["notice-1".to_owned()],
+            sibling_recovery: Some(marmot_app::SiblingChatRecoveryStatus {
+                state: marmot_app::SiblingChatRecoveryState::AwaitingConfirmation,
+                trigger: marmot_app::SiblingChatRecoveryTrigger::Automatic,
+                started_at: 1_700_000_000,
+                updated_at: 1_700_000_045,
+                confirmed_missing_own_message_ids: vec!["aa".repeat(32), "bb".repeat(32)],
+                delivery_unverified: true,
+                requires_admin_resync: true,
+            }),
+        });
+        assert_eq!(
+            present.sibling_recovery,
+            Some(SiblingChatRecoveryStatusFfi {
+                state: SiblingChatRecoveryStateFfi::AwaitingConfirmation,
+                trigger: SiblingChatRecoveryTriggerFfi::Automatic,
+                started_at: 1_700_000_000,
+                updated_at: 1_700_000_045,
+                confirmed_missing_own_message_ids: vec!["aa".repeat(32), "bb".repeat(32)],
+                delivery_unverified: true,
+                requires_admin_resync: true,
+            })
+        );
+    }
 
     #[test]
     fn account_devices_activation_ffi_preserves_eligible_answer() {

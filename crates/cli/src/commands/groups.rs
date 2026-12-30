@@ -9,8 +9,8 @@ use marmot_account::AccountHome;
 use marmot_app::{
     AppCreateGroupOptions, AppDisbandRequest, AppError, AppGroupImageComponent,
     AppGroupLifecycleState, AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord,
-    AppInitialGroupImage, GroupCatchUpOutcome, MarmotApp, MarmotAppRuntime, PendingWelcomeDelivery,
-    SendSummary,
+    AppInitialGroupImage, GroupCatchUpOutcome, GroupRecoveryStatus, MarmotApp, MarmotAppRuntime,
+    PendingWelcomeDelivery, SendSummary, SiblingChatRecoveryState, SiblingChatRecoveryTrigger,
 };
 use serde_json::{Value, json};
 
@@ -1092,13 +1092,20 @@ async fn groups_command_once(
             json["group_id"] = json!(group_id_hex);
             insert_account_fields(&mut json, &account)?;
             Ok(CommandOutput {
-                plain: format!(
-                    "recovery group={group_id_hex} automatic_recovery_failed={} pending_reinvites={} failed_reinvites={} rejoin_invitations={}",
-                    status.automatic_recovery_failed,
-                    status.pending_reinvites,
-                    status.failed_reinvites,
-                    status.rejoin_invitations.len()
-                ),
+                plain: format_recovery_status_plain(&group_id_hex, &status),
+                json,
+            })
+        }
+        GroupsCommand::ResyncFromDevice { group_id } => {
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
+            let status = runtime
+                .request_sibling_chat_resync(&account.label, &group_id)
+                .await?;
+            let mut json = json!(status);
+            json["group_id"] = json!(group_id_hex);
+            insert_account_fields(&mut json, &account)?;
+            Ok(CommandOutput {
+                plain: format_recovery_status_plain(&group_id_hex, &status),
                 json,
             })
         }
@@ -1443,6 +1450,62 @@ fn parse_rejoin_token(value: &str) -> Result<Vec<u8>, WnError> {
         return Err(WnError::InvalidRejoinToken);
     }
     Ok(bytes)
+}
+
+fn sibling_recovery_state_label(state: SiblingChatRecoveryState) -> &'static str {
+    match state {
+        SiblingChatRecoveryState::Probing => "probing",
+        SiblingChatRecoveryState::Granted => "granted",
+        SiblingChatRecoveryState::AwaitingConfirmation => "awaiting_confirmation",
+        SiblingChatRecoveryState::Healed => "healed",
+        SiblingChatRecoveryState::AlreadyConverged => "already_converged",
+        SiblingChatRecoveryState::RequiresAdminResync => "requires_admin_resync",
+        SiblingChatRecoveryState::NoHealthySibling => "no_healthy_sibling",
+        SiblingChatRecoveryState::FallbackNip59 => "fallback_nip59",
+        SiblingChatRecoveryState::Failed => "failed",
+    }
+}
+
+fn sibling_recovery_trigger_label(trigger: SiblingChatRecoveryTrigger) -> &'static str {
+    match trigger {
+        SiblingChatRecoveryTrigger::Manual => "manual",
+        SiblingChatRecoveryTrigger::Unrecoverable => "unrecoverable",
+        SiblingChatRecoveryTrigger::Automatic => "automatic",
+    }
+}
+
+fn format_recovery_status_plain(group_id_hex: &str, status: &GroupRecoveryStatus) -> String {
+    let mut lines = vec![format!(
+        "recovery group={group_id_hex} automatic_recovery_failed={} pending_reinvites={} failed_reinvites={} rejoin_invitations={}",
+        status.automatic_recovery_failed,
+        status.pending_reinvites,
+        status.failed_reinvites,
+        status.rejoin_invitations.len()
+    )];
+    if let Some(sibling) = &status.sibling_recovery {
+        lines.push(format!(
+            "sibling_recovery state={} trigger={} started_at={} updated_at={} confirmed_missing_own_messages={} delivery_unverified={} requires_admin_resync={}",
+            sibling_recovery_state_label(sibling.state),
+            sibling_recovery_trigger_label(sibling.trigger),
+            sibling.started_at,
+            sibling.updated_at,
+            sibling.confirmed_missing_own_message_ids.len(),
+            sibling.delivery_unverified,
+            sibling.requires_admin_resync,
+        ));
+        if !sibling.confirmed_missing_own_message_ids.is_empty() {
+            let safe_ids: Vec<String> = sibling
+                .confirmed_missing_own_message_ids
+                .iter()
+                .map(|id| terminal_safe_text(id))
+                .collect();
+            lines.push(format!(
+                "confirmed_missing_own_message_ids={}",
+                safe_ids.join(",")
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 fn read_group_image_file(
@@ -2864,5 +2927,99 @@ mod tests {
                 ])
             );
         }
+    }
+
+    #[test]
+    fn format_recovery_status_plain_renders_sibling_recovery_and_sanitizes_ids() {
+        let group_id_hex = "01".repeat(16);
+        let base = GroupRecoveryStatus {
+            group_id_hex: group_id_hex.clone(),
+            automatic_recovery_failed: false,
+            pending_reinvites: 1,
+            failed_reinvites: 0,
+            rejoin_invitations: Vec::new(),
+            history_may_be_incomplete: false,
+            history_notice_ids: Vec::new(),
+            sibling_recovery: None,
+        };
+        assert_eq!(
+            format_recovery_status_plain(&group_id_hex, &base),
+            format!(
+                "recovery group={group_id_hex} automatic_recovery_failed=false pending_reinvites=1 failed_reinvites=0 rejoin_invitations=0"
+            )
+        );
+
+        for (state, expected) in [
+            (SiblingChatRecoveryState::Probing, "probing"),
+            (SiblingChatRecoveryState::Granted, "granted"),
+            (
+                SiblingChatRecoveryState::AwaitingConfirmation,
+                "awaiting_confirmation",
+            ),
+            (SiblingChatRecoveryState::Healed, "healed"),
+            (
+                SiblingChatRecoveryState::AlreadyConverged,
+                "already_converged",
+            ),
+            (
+                SiblingChatRecoveryState::RequiresAdminResync,
+                "requires_admin_resync",
+            ),
+            (
+                SiblingChatRecoveryState::NoHealthySibling,
+                "no_healthy_sibling",
+            ),
+            (SiblingChatRecoveryState::FallbackNip59, "fallback_nip59"),
+            (SiblingChatRecoveryState::Failed, "failed"),
+        ] {
+            assert_eq!(sibling_recovery_state_label(state), expected);
+        }
+        for (trigger, expected) in [
+            (SiblingChatRecoveryTrigger::Manual, "manual"),
+            (SiblingChatRecoveryTrigger::Unrecoverable, "unrecoverable"),
+            (SiblingChatRecoveryTrigger::Automatic, "automatic"),
+        ] {
+            assert_eq!(sibling_recovery_trigger_label(trigger), expected);
+        }
+
+        let with_sibling = GroupRecoveryStatus {
+            sibling_recovery: Some(marmot_app::SiblingChatRecoveryStatus {
+                state: SiblingChatRecoveryState::AwaitingConfirmation,
+                trigger: SiblingChatRecoveryTrigger::Automatic,
+                started_at: 1_700_000_000,
+                updated_at: 1_700_000_020,
+                confirmed_missing_own_message_ids: vec![
+                    "aa\x1b[31mbb\n\u{202e}".to_owned(),
+                    "cc".repeat(32),
+                ],
+                delivery_unverified: true,
+                requires_admin_resync: true,
+            }),
+            ..base
+        };
+        let rendered = format_recovery_status_plain(&group_id_hex, &with_sibling);
+        assert!(rendered.contains("sibling_recovery state=awaiting_confirmation trigger=automatic started_at=1700000000 updated_at=1700000020 confirmed_missing_own_messages=2 delivery_unverified=true requires_admin_resync=true"));
+        assert!(rendered.contains(&format!(
+            "confirmed_missing_own_message_ids=aa[31mbb,{}",
+            "cc".repeat(32)
+        )));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn resync_from_device_parses_and_runs_on_runtime() {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(["wn", "groups", "resync-from-device", &"ab".repeat(16)])
+                .expect("parse resync-from-device");
+        assert!(crate::commands::runs_on_runtime(&cli.command));
+        assert!(matches!(
+            cli.command,
+            crate::Command::Groups {
+                command: GroupsCommand::ResyncFromDevice { ref group_id },
+                ..
+            } if group_id == &"ab".repeat(16)
+        ));
     }
 }

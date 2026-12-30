@@ -13,6 +13,7 @@ use marmot_uniffi::conversions::{
     GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, InviteMembersResultFfi,
     InviteMembersWithPlanResultFfi, MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
     PendingExternalTreeInviteFfi, ReInitSuccessorStatusFfi, SelfMembershipFfi,
+    SiblingChatRecoveryStateFfi, SiblingChatRecoveryStatusFfi, SiblingChatRecoveryTriggerFfi,
 };
 use marmot_uniffi::conversions::{EncryptedMediaVersionFfi, SendAcceptDispositionFfi};
 
@@ -424,6 +425,23 @@ fn recovery_status_deep_free_preserves_all_fields() {
     let _guard = crate::memory::audit::test_lock();
     #[cfg(feature = "alloc-audit")]
     let start = crate::memory::audit::live_allocations();
+
+    let without_sibling: MarmotGroupRecoveryStatus = GroupRecoveryStatusFfi {
+        group_id_hex: "01".repeat(16),
+        automatic_recovery_failed: false,
+        pending_reinvites: 0,
+        failed_reinvites: 0,
+        rejoin_invitations: Vec::new(),
+        history_may_be_incomplete: false,
+        history_notice_ids: Vec::new(),
+        sibling_recovery: None,
+    }
+    .into();
+    assert!(without_sibling.sibling_recovery.is_null());
+    unsafe {
+        marmot_group_recovery_status_free(boxed(without_sibling));
+    }
+
     let mirror: MarmotGroupRecoveryStatus = GroupRecoveryStatusFfi {
         group_id_hex: "01".repeat(16),
         automatic_recovery_failed: true,
@@ -437,6 +455,15 @@ fn recovery_status_deep_free_preserves_all_fields() {
         }],
         history_may_be_incomplete: true,
         history_notice_ids: vec!["05".repeat(24)],
+        sibling_recovery: Some(SiblingChatRecoveryStatusFfi {
+            state: SiblingChatRecoveryStateFfi::AwaitingConfirmation,
+            trigger: SiblingChatRecoveryTriggerFfi::Automatic,
+            started_at: 1_700_000_000,
+            updated_at: 1_700_000_045,
+            confirmed_missing_own_message_ids: vec!["aa".repeat(32), "bb".repeat(32)],
+            delivery_unverified: true,
+            requires_admin_resync: true,
+        }),
     }
     .into();
     assert!(mirror.automatic_recovery_failed);
@@ -445,11 +472,193 @@ fn recovery_status_deep_free_preserves_all_fields() {
     assert_eq!(unsafe { (*mirror.rejoin_invitations).epoch }, 4);
     assert!(mirror.history_may_be_incomplete);
     assert_eq!(mirror.history_notice_ids_len, 1);
+    assert!(!mirror.sibling_recovery.is_null());
+    unsafe {
+        let sibling = &*mirror.sibling_recovery;
+        assert_eq!(
+            sibling.state,
+            MarmotSiblingChatRecoveryState::AwaitingConfirmation
+        );
+        assert_eq!(sibling.trigger, MarmotSiblingChatRecoveryTrigger::Automatic);
+        assert_eq!(sibling.started_at, 1_700_000_000);
+        assert_eq!(sibling.updated_at, 1_700_000_045);
+        assert_eq!(sibling.confirmed_missing_own_message_ids_len, 2);
+        let ids = std::slice::from_raw_parts(
+            sibling.confirmed_missing_own_message_ids,
+            sibling.confirmed_missing_own_message_ids_len,
+        );
+        assert_eq!(text(ids[0]), "aa".repeat(32));
+        assert_eq!(text(ids[1]), "bb".repeat(32));
+        assert!(sibling.delivery_unverified);
+        assert!(sibling.requires_admin_resync);
+    }
     unsafe {
         marmot_group_recovery_status_free(boxed(mirror));
+        marmot_group_recovery_status_free(std::ptr::null_mut());
     }
     #[cfg(feature = "alloc-audit")]
     assert_eq!(crate::memory::audit::live_allocations(), start);
+}
+
+#[test]
+fn sibling_chat_recovery_maps_every_variant_and_preflights_request_resync() {
+    use crate::secret_store::{MarmotSecretStore, MarmotSecretStoreStatus};
+    use std::ffi::{CString, c_char, c_void};
+
+    for (ffi, expected) in [
+        (
+            SiblingChatRecoveryTriggerFfi::Manual,
+            MarmotSiblingChatRecoveryTrigger::Manual,
+        ),
+        (
+            SiblingChatRecoveryTriggerFfi::Unrecoverable,
+            MarmotSiblingChatRecoveryTrigger::Unrecoverable,
+        ),
+        (
+            SiblingChatRecoveryTriggerFfi::Automatic,
+            MarmotSiblingChatRecoveryTrigger::Automatic,
+        ),
+    ] {
+        assert_eq!(MarmotSiblingChatRecoveryTrigger::from(ffi), expected);
+    }
+
+    for (ffi, expected) in [
+        (
+            SiblingChatRecoveryStateFfi::Probing,
+            MarmotSiblingChatRecoveryState::Probing,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::Granted,
+            MarmotSiblingChatRecoveryState::Granted,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::AwaitingConfirmation,
+            MarmotSiblingChatRecoveryState::AwaitingConfirmation,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::Healed,
+            MarmotSiblingChatRecoveryState::Healed,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::AlreadyConverged,
+            MarmotSiblingChatRecoveryState::AlreadyConverged,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::RequiresAdminResync,
+            MarmotSiblingChatRecoveryState::RequiresAdminResync,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::NoHealthySibling,
+            MarmotSiblingChatRecoveryState::NoHealthySibling,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::FallbackNip59,
+            MarmotSiblingChatRecoveryState::FallbackNip59,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::Failed,
+            MarmotSiblingChatRecoveryState::Failed,
+        ),
+    ] {
+        assert_eq!(MarmotSiblingChatRecoveryState::from(ffi), expected);
+    }
+
+    // NULL out-pointer fails at preflight.
+    let status = unsafe {
+        crate::commands::marmot_request_sibling_chat_resync(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, crate::MarmotStatus::NullPointer);
+
+    // Non-NULL out-pointer is cleared to NULL on preflight/client validation failure.
+    let mut out: *mut MarmotGroupRecoveryStatus = std::ptr::dangling_mut();
+    let status = unsafe {
+        crate::commands::marmot_request_sibling_chat_resync(
+            std::ptr::null(),
+            c"alice".as_ptr(),
+            c"0102".as_ptr(),
+            &raw mut out,
+        )
+    };
+    assert_eq!(status, crate::MarmotStatus::NullPointer);
+    assert!(out.is_null());
+
+    // Real client with an in-memory no-op secret store rejects empty and
+    // non-hex group_id_hex with InvalidHex and clears *out.
+    unsafe extern "C" fn has_none(_: *mut c_void, _: *const c_char, out: *mut u8) -> u32 {
+        unsafe { out.write(0) };
+        MarmotSecretStoreStatus::Ok as u32
+    }
+    unsafe extern "C" fn write_ok(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> u32 {
+        MarmotSecretStoreStatus::Ok as u32
+    }
+    unsafe extern "C" fn load_not_found(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *mut *mut c_char,
+    ) -> u32 {
+        MarmotSecretStoreStatus::NotFound as u32
+    }
+    unsafe extern "C" fn remove_ok(_: *mut c_void, _: *const c_char, _: *const c_char) -> u32 {
+        MarmotSecretStoreStatus::Ok as u32
+    }
+    unsafe extern "C" fn free_noop(_: *mut c_void, _: *mut c_char) {}
+    unsafe extern "C" fn destroy_noop(_: *mut c_void) {}
+
+    let store = MarmotSecretStore {
+        user_data: std::ptr::null_mut(),
+        has_secret_for_label: Some(has_none),
+        has_secret_for_account_id: Some(has_none),
+        write_secret: Some(write_ok),
+        load_secret: Some(load_not_found),
+        remove_secret: Some(remove_ok),
+        free_secret: Some(free_noop),
+        destroy: Some(destroy_noop),
+    };
+    let root = tempfile::tempdir().expect("tempdir");
+    let root_c = CString::new(root.path().to_str().expect("utf8 path")).unwrap();
+    let mut client: *mut crate::MarmotClient = std::ptr::null_mut();
+    let created = unsafe {
+        crate::marmot_client_new_with_secret_store(
+            root_c.as_ptr(),
+            std::ptr::null(),
+            0,
+            &raw const store,
+            crate::deployment::OwnedDeployment::white_noise().as_ptr(),
+            &raw mut client,
+        )
+    };
+    assert_eq!(created, crate::MarmotStatus::Ok);
+    assert!(!client.is_null());
+
+    for bad_group in [c"", c"not-hex"] {
+        let mut out: *mut MarmotGroupRecoveryStatus = std::ptr::dangling_mut();
+        let status = unsafe {
+            crate::commands::marmot_request_sibling_chat_resync(
+                client,
+                c"alice".as_ptr(),
+                bad_group.as_ptr(),
+                &raw mut out,
+            )
+        };
+        assert_eq!(status, crate::MarmotStatus::InvalidHex);
+        assert!(out.is_null());
+    }
+
+    unsafe {
+        crate::marmot_client_shutdown(client);
+        crate::marmot_client_free(client);
+    }
 }
 
 #[cfg(feature = "alloc-audit")]

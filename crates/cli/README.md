@@ -292,6 +292,7 @@ wn --account <npub-or-hex> groups disband <group-hex> --confirm
 wn --account <npub-or-hex> groups disband-status <group-hex>
 wn --account <npub-or-hex> groups acknowledge-disband-failure <group-hex>
 wn --account <npub-or-hex> groups recovery-status <group-hex>
+wn --account <npub-or-hex> groups resync-from-device <group-hex>
 wn --account <npub-or-hex> groups commit-delivery <group-hex>
 wn --account <npub-or-hex> groups pending-commit <group-hex>
 wn --account <npub-or-hex> groups changes-not-delivered <group-hex>
@@ -430,12 +431,20 @@ or `post_join_rotation_pending_retryable`); a pending post-join rotation does no
   (`self_membership: removed`) when the terminal commit lands; read both fields rather than inferring the end from one.
 
 **Recovery and rejoin.** Consent is branch-bound. `groups recovery-status` returns the durable snapshot
-(`automatic_recovery_failed`, `pending_reinvites`, `failed_reinvites`, and `rejoin_invitations` with each offer's
-`welcome_id_hex`, authenticated `welcomer_account_id_hex`, `epoch`, and `local_state_token`). `groups confirm-rejoin`
-needs the exact offer id and token from that snapshot plus `--confirm`, because it discards the current local copy;
-`groups accept` never stands in for rejoin authorization. `groups quarantined` lists stored groups that failed
-hydration with a `reason`, and `groups retry-hydrate` re-attempts one without discarding state (`recovered` is the
-engine outcome; an id that is not quarantined is `unknown_group`).
+(`automatic_recovery_failed`, `pending_reinvites`, `failed_reinvites`, `rejoin_invitations` with each offer's
+`welcome_id_hex`, authenticated `welcomer_account_id_hex`, `epoch`, and `local_state_token`, `history_may_be_incomplete`,
+`history_notice_ids`, and optional `sibling_recovery`). `groups resync-from-device <group-hex>` broadcasts a read-only
+probe inside the account's trusted device group to heal a lagging or forked chat from another linked device and returns
+that same `GroupRecoveryStatus` JSON envelope (idempotent while an unexpired `probing`, `granted`, or
+`awaiting_confirmation` episode is in flight; fails with `roster_unsupported`, `not_trusted_device_group`, or
+`device_group_forbidden` when device-group healing is unavailable or targets the device group itself). When present,
+`sibling_recovery` reports `state` (`probing`, `granted`, `awaiting_confirmation`, `healed`, `already_converged`,
+`requires_admin_resync`, `no_healthy_sibling`, `fallback_nip59`, or `failed`), `trigger` (`manual`, `unrecoverable`, or
+`automatic`), `started_at`, `updated_at`, `confirmed_missing_own_message_ids`, `delivery_unverified`, and
+`requires_admin_resync`. `groups confirm-rejoin` needs the exact offer id and token from that snapshot plus `--confirm`,
+because it discards the current local copy; `groups accept` never stands in for rejoin authorization. `groups quarantined`
+lists stored groups that failed hydration with a `reason`, and `groups retry-hydrate` re-attempts one without discarding
+state (`recovered` is the engine outcome; an id that is not quarantined is `unknown_group`).
 
 **Local deletion.** `groups delete-local --confirm` deletes only this device's local app data for a group (messages,
 timeline, chat row, cached media secrets) without an MLS leave, a disband, or archiving. MLS state stays intact and a
