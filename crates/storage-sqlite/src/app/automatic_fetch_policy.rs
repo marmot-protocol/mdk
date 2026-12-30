@@ -68,8 +68,10 @@ pub enum AutoFetchHostPolicy {
     /// servers; sender-chosen attachment locators are tried only on explicit tap.
     /// For `RemoteImage` avatars under `AllMembers`, arbitrary HTTPS hosts are
     /// allowed by default for accepted chats, members of accepted chats, Nostr
-    /// follows, the account's own picture, and explicitly tapped owners; pending
-    /// or ended stranger chats remain restricted to deployment-trusted origins.
+    /// follows, the account's own picture, trusted senders and explicitly tapped
+    /// owners. For other owners, the initial URL must match a deployment-trusted
+    /// origin. Each redirect must reach a trusted origin or keep the current
+    /// host's registrable domain, scheme and port.
     #[default]
     TrustedServersOnly = 0,
     /// Legacy/interop opt-in: automatic fetches may fall back to sender-chosen locators.

@@ -145,8 +145,9 @@ impl From<AutoFetchSenderAudienceFfi> for app::AutoFetchSenderAudience {
 /// media servers (sender-chosen locators require an explicit download), while
 /// `RemoteImage` avatars under `AllMembers` still auto-load from arbitrary HTTPS
 /// hosts for accepted chats, members of accepted chats, Nostr follows, own
-/// account, and previously tapped owners (pending/ended stranger chats remain
-/// restricted to deployment-trusted origins).
+/// account, trusted senders and previously tapped owners. For other owners the
+/// initial URL must match a deployment-trusted origin. Each redirect must reach
+/// a trusted origin or keep the current host's registrable domain, scheme and port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AutoFetchHostPolicyFfi {
     TrustedServersOnly,

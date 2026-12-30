@@ -194,7 +194,8 @@ enum RemoteImagePolicyVerdict {
     Allowed {
         /// True when the avatar was admitted only because its initial URL
         /// matched `trusted_origins` under `TrustedServersOnly`, so every HTTP
-        /// redirect hop must also stay within `trusted_origins`.
+        /// redirect must reach a trusted origin or stay on the redirecting
+        /// host's registrable domain with the same scheme and port.
         restrict_redirects_to_trusted_origins: bool,
     },
 }
@@ -421,9 +422,9 @@ impl AvatarAcquisition {
     pub fn is_explicit(&self) -> bool {
         self.explicit_request
     }
-    /// Whether HTTP redirects for this `RemoteImage` attempt must remain within
-    /// the deployment's trusted origins (true only when admitted solely via
-    /// `TrustedServersOnly` origin matching).
+    /// Whether this `RemoteImage` was admitted solely by matching a trusted
+    /// origin. Each redirect must then reach a trusted origin or stay on
+    /// the redirecting host's registrable domain, scheme and port.
     pub fn restrict_redirects_to_trusted_origins(&self) -> bool {
         self.restrict_redirects_to_trusted_origins
     }

@@ -1525,8 +1525,10 @@ opaque `target` values into `requestAvatarAssets`, then pass returned `reference
 Under the default automatic fetch policy (`AllMembers` + `TrustedServersOnly`), `RemoteImage` profile avatars
 auto-load from arbitrary HTTPS hosts (subject to dial safety) for accepted groups and DMs, members of any accepted
 chat, locally cached Nostr follows (`kind:3`), own account, `trusted_fetch_senders`, and previously approved avatar
-owners. Pending or ended chats from unfollowed strangers outside accepted chats remain restricted to deployment-trusted
-origins (`HeldForPolicy` otherwise). When a user explicitly taps a held avatar, call `requestExplicitAvatarAssets`
+owners. For pending or ended chats from other strangers, the initial URL must match a deployment-trusted origin
+(`HeldForPolicy` otherwise). Each redirect must reach a trusted origin or keep the redirecting host's registrable
+domain, scheme and port. This can contact a different host, including one run by a different operator on that domain.
+When a user explicitly taps a held avatar, call `requestExplicitAvatarAssets`
 instead of `requestAvatarAssets`: it bypasses automatic fetch policy holds for that fetch, queues durable acquisition
 into MDK's avatar cache, and persists per-account approval so future views and profile updates for that person load
 automatically under `AllMembers` without tapping again. `requestAvatarAssets`, `requestExplicitAvatarAssets`, and

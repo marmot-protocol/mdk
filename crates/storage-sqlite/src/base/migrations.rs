@@ -568,6 +568,8 @@ register_migrations! {
     mod migration_0273_sibling_recovery_runtime;
     #[path = "migrations/0274_sibling_recovery_phase2.rs"]
     mod migration_0274_sibling_recovery_phase2;
+    #[path = "migrations/0275_retry_blocked_profile_pictures.rs"]
+    mod migration_0275_retry_blocked_profile_pictures;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
@@ -5042,6 +5044,253 @@ mod poll_response_edge_tests {
             params![&g_reinit_hex],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_0275_requeues_only_refused_url_pictures() {
+        let mut conn = schema_at(274);
+        let url = br#"{"format":1,"value":{"RemoteImage":{"url":"https://a.example/p","cache_key":"k"}}}"#
+            .as_slice();
+        let group_image = serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "value": crate::SelectedAvatar::EncryptedGroupImage {
+                image: crate::ChatListAvatar {
+                    image_hash_hex: "cc".repeat(32),
+                    image_key_hex: "dd".repeat(32),
+                    image_nonce_hex: "ee".repeat(12),
+                    image_upload_key_hex: String::new(),
+                    media_type: Some("image/png".into()),
+                },
+                cache_key: "k".into(),
+            }
+        }))
+        .unwrap();
+        // Row 0 is a restricted URL refusal; row 1 is an unrestricted URL
+        // refusal; rows 2 and 3 are non-refused states; rows 4 and 5 are
+        // restricted refusals on an encrypted group image and malformed JSON
+        // (proving the descriptor guard). Only row 0 is deleted, while its
+        // `avatar_assets` row stays intact so a visible view can request it
+        // again without eager startup fetches.
+        type SeedRow<'a> = (&'a [u8], u8, Option<i64>, u32, bool);
+        type AcqRow = (Vec<u8>, u8, Option<i64>, u32, bool);
+        let rows: [SeedRow<'_>; 6] = [
+            (url, 4, None, 7, true),
+            (url, 4, None, 3, false),
+            (url, 0, Some(500), 0, false),
+            (url, 3, Some(900), 2, false),
+            (&group_image, 4, None, 1, true),
+            (b"not json", 4, None, 1, true),
+        ];
+        for (index, (descriptor, state, due, failures, restricted)) in rows.into_iter().enumerate()
+        {
+            let token = vec![index as u8; 16];
+            conn.execute(
+                "INSERT INTO avatar_assets(owner_key, source_key, token) VALUES (?1, 'source', ?2)",
+                params![format!("owner-{index}"), token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO avatar_acquisition(token, descriptor, state, due, failures, restricted_refusal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![token, descriptor, state, due, failures, restricted],
+            )
+            .unwrap();
+        }
+        run_through(&mut conn, 275).unwrap();
+        let after: Vec<AcqRow> = conn
+            .prepare("SELECT token, state, due, failures, restricted_refusal FROM avatar_acquisition ORDER BY token")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            after,
+            [
+                (vec![1_u8; 16], 4, None, 3, false),
+                (vec![2_u8; 16], 0, Some(500), 0, false),
+                (vec![3_u8; 16], 3, Some(900), 2, false),
+                (vec![4_u8; 16], 4, None, 1, true),
+                (vec![5_u8; 16], 4, None, 1, true),
+            ]
+        );
+        // `avatar_assets` row 0 remains intact so a fresh visible request can
+        // re-insert `avatar_acquisition` work under the updated redirect rule.
+        let remaining_assets: i64 = conn
+            .query_row("SELECT COUNT(*) FROM avatar_assets", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_assets, 6);
+    }
+
+    #[test]
+    fn migration_0275_clears_restricted_refusals_and_reacquires_on_visible_request() {
+        let avatar = crate::SelectedAvatar::RemoteImage {
+            url: "https://blossom.primal.net/p".into(),
+            cache_key: "k".into(),
+        };
+        let url_json = serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "value": avatar,
+        }))
+        .unwrap();
+
+        let conn = schema_at(274);
+        for (group, pending, membership) in [
+            ("pending-chat", 1, "member"),
+            ("blocked-pending-chat", 1, "member"),
+            ("left-chat", 0, "left"),
+        ] {
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at,
+                     pending_confirmation, self_membership)
+                 VALUES (?1, 'fixture', '', 7, ?2, ?3)",
+                params![group, pending, membership],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at,
+                     pending_confirmation, self_membership)
+                 VALUES (?1, 19, 7, ?2, ?3)",
+                params![group, pending, membership],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO blocked_pending_invites(group_id_hex)
+             VALUES ('blocked-pending-chat')",
+            [],
+        )
+        .unwrap();
+
+        let insert_refused = |conn: &Connection, owner_key: &str, token_byte: u8| {
+            let token = vec![token_byte; 16];
+            conn.execute(
+                "INSERT INTO avatar_assets(owner_key, source_key, token) VALUES (?1, 'k', ?2)",
+                params![owner_key, token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO avatar_acquisition(token, descriptor, state, due, failures, restricted_refusal)
+                 VALUES (?1, ?2, 4, NULL, 2, 1)",
+                params![token, url_json],
+            )
+            .unwrap();
+        };
+
+        let chat_owner = |conn: &Connection, group: &str| -> String {
+            conn.query_row(
+                "SELECT 'chat:' || lower(hex(presentation_row_epoch)) FROM chat_list_rows WHERE group_id_hex = ?1",
+                [group],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let pending_owner = chat_owner(&conn, "pending-chat");
+        let blocked_owner = chat_owner(&conn, "blocked-pending-chat");
+        let left_owner = chat_owner(&conn, "left-chat");
+
+        insert_refused(&conn, &pending_owner, 1);
+        insert_refused(&conn, &blocked_owner, 2);
+        insert_refused(&conn, "identity:chat:03:peer-evicted", 3);
+        insert_refused(&conn, &left_owner, 4);
+
+        // Open through SqliteAccountStorage so migration 0275 runs cleanly.
+        let store = crate::SqliteAccountStorage::from_connection_with_options(
+            conn,
+            crate::SqliteStorageOptions::default(),
+        )
+        .unwrap();
+        let app = store.app_storage();
+
+        // Zero rows remain in `avatar_acquisition` (no eager startup fetches),
+        // while all four `avatar_assets` rows stay intact.
+        {
+            let conn = store.lock().unwrap();
+            let remaining_acq: i64 = conn
+                .query_row("SELECT COUNT(*) FROM avatar_acquisition", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                remaining_acq, 0,
+                "migration 0275 must delete restricted URL refusals rather than requeuing them on startup"
+            );
+            let remaining_assets: i64 = conn
+                .query_row("SELECT COUNT(*) FROM avatar_assets", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(remaining_assets, 4, "avatar_assets rows must stay intact");
+        }
+        let filter = crate::AvatarWorkFilter {
+            acquire_public_avatars: true,
+            include_public: true,
+            host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+            trusted_origins: vec!["https://blossom.primal.net".to_owned()],
+            ..crate::AvatarWorkFilter::default()
+        };
+        assert!(
+            app.claim_avatar_acquisition_filtered(0, &filter)
+                .unwrap()
+                .is_none(),
+            "upgraded database must not trigger eager startup fetches for pending/blocked/left chats"
+        );
+
+        // Hidden blocked-inviter pending invite stays excluded from visible chat lists
+        // (and its deleted acquisition row was not requeued on startup).
+        {
+            let conn = store.lock().unwrap();
+            let visible: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM visible_chat_list_rows WHERE group_id_hex = 'blocked-pending-chat'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(visible, 0, "blocked pending invite must remain hidden");
+        }
+
+        // Visible pending invite cleanly re-inserts `state = 1` work on demand
+        // reusing its preserved `avatar_assets` token under restricted redirect
+        // policy once the host requests it.
+        let pending_ref = app
+            .request_avatar_acquisition(&pending_owner, &avatar, true)
+            .unwrap()
+            .expect("visible pending invite request must return its asset ref");
+        let job = app
+            .claim_avatar_acquisition_filtered(0, &filter)
+            .unwrap()
+            .expect("requested visible pending invite must be claimable after migration 0275");
+        assert_eq!(job.reference, pending_ref);
+        assert!(job.descriptor == avatar);
+        assert!(
+            job.restrict_redirects_to_trusted_origins(),
+            "pending invite avatar must still claim under restricted redirect policy"
+        );
+
+        // Reopening an ended chat also re-inserts `state = 1` work instead of
+        // remaining permanently stuck at `state = 4`.
+        let left_ref = app
+            .request_avatar_acquisition(&left_owner, &avatar, true)
+            .unwrap()
+            .expect("reopened ended chat request must return its asset ref");
+        let left_job = app
+            .claim_avatar_acquisition_filtered(0, &filter)
+            .unwrap()
+            .expect("reopened ended chat must be claimable after migration 0275");
+        assert_eq!(left_job.reference, left_ref);
+        assert!(left_job.descriptor == avatar);
+        assert!(
+            left_job.restrict_redirects_to_trusted_origins(),
+            "ended chat avatar must still claim under restricted redirect policy"
+        );
     }
 
     #[test]

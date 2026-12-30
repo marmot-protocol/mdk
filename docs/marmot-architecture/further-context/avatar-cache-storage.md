@@ -1,7 +1,7 @@
 ---
 title: "Avatar cache storage foundation"
 created: 2026-09-16
-updated: 2026-12-11
+updated: 2026-12-30
 status: implementation
 ---
 
@@ -125,13 +125,17 @@ budget. Integrity/decryption/image-admission failures also retry after backoff b
 later serve the correct bytes. After 16 consecutive failures, retryable work slows to one probe per 24 hours; failed
 probes retain that cadence until success or source replacement resets the budget. This avoids permanent loss after a
 long outage without returning to hourly attempts against a broken source. Unsafe-source policy failures block until
-source replacement. Same-source failures retain usable bytes.
+source replacement or a change that lifts the redirect restriction. Migration 0275 clears restricted-refusal URL
+acquisition rows (`restricted_refusal = 1`) while leaving `avatar_assets` intact so visible views request them again
+under the updated redirect rule without firing unsolicited startup fetches (mdk#5254). Same-source failures retain usable bytes.
 Repeated visible demand raises priority but does not defeat retry deadlines or create duplicate fetches.
 
-Fetches retain the existing public-address/DNS-pinning/redirect policy. Encrypted downloads verify the ciphertext
-hash and authenticated decryption with a streaming ceiling of 10 MiB plus the 16-byte tag; URL downloads cap at
-10 MiB. Both apply the existing PNG/JPEG/GIF/WebP header, declared encrypted MIME and dimension checks before atomic
-publication. These checks do not assert that every animation frame fully decodes. Image decoding/rendering remains
+Fetches retain the public-address and DNS-pinning checks. When a URL picture qualifies solely because it starts
+on a deployment-trusted origin, each redirect must reach a deployment-trusted origin or stay on the redirecting host's
+registrable domain, scheme and port. Encrypted downloads verify the ciphertext hash and authenticated decryption with a
+streaming ceiling of 10 MiB plus the 16-byte tag; URL downloads cap at 10 MiB. Both apply the existing PNG/JPEG/GIF/WebP
+header, declared encrypted MIME and dimension checks before atomic publication. These checks do not assert that every
+animation frame fully decodes. Image decoding/rendering remains
 client-owned. Malformed stored job envelopes become blocked so later jobs can progress.
 
 `bind_avatar_source` and `publish_avatar` now use the existing nestable transaction helper. Callers must propagate
