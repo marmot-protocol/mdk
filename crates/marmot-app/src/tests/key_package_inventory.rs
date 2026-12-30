@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cgka_engine::key_package::key_package_metadata;
 use cgka_traits::engine::KeyPackage;
@@ -706,38 +706,94 @@ fn is_mixed_retained_without_new_current(
     retained_previous && current_ref(entries).is_none()
 }
 
+enum InventorySeamState {
+    WaitingForHold,
+    Holding { release_at: Instant },
+    Released,
+    RotatedBeforeRelease,
+}
+
 struct InventorySeamHandshake {
     hook: Arc<dyn Fn() + Send + Sync>,
     entered: Arc<tokio::sync::Notify>,
-    release: Arc<(Mutex<bool>, Condvar)>,
+    released: Arc<tokio::sync::Notify>,
+    state: Arc<(Mutex<InventorySeamState>, Condvar)>,
 }
 
 fn inventory_seam_handshake() -> InventorySeamHandshake {
     let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let released = Arc::new(tokio::sync::Notify::new());
+    let state = Arc::new((
+        Mutex::new(InventorySeamState::WaitingForHold),
+        Condvar::new(),
+    ));
     let hook_entered = entered.clone();
-    let hook_release = release.clone();
+    let hook_released = released.clone();
+    let hook_state = state.clone();
     InventorySeamHandshake {
         hook: Arc::new(move || {
             hook_entered.notify_one();
-            let (lock, cvar) = &*hook_release;
-            let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            while !*released {
-                released = cvar
-                    .wait(released)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (lock, cvar) = &*hook_state;
+            let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                match *guard {
+                    InventorySeamState::WaitingForHold => {
+                        guard = cvar
+                            .wait(guard)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    InventorySeamState::Holding { release_at } => {
+                        let remaining = release_at.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            *guard = InventorySeamState::Released;
+                            break;
+                        }
+                        let (next, _) = cvar
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard = next;
+                    }
+                    InventorySeamState::Released | InventorySeamState::RotatedBeforeRelease => {
+                        break;
+                    }
+                }
             }
+            drop(guard);
+            hook_released.notify_one();
         }),
         entered,
-        release,
+        released,
+        state,
     }
 }
 
 impl InventorySeamHandshake {
+    fn start_hold(&self, duration: Duration) {
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*state, InventorySeamState::WaitingForHold) {
+            *state = InventorySeamState::Holding {
+                release_at: Instant::now() + duration,
+            };
+            cvar.notify_all();
+        }
+    }
+
     fn release_read(&self) {
-        let (lock, cvar) = &*self.release;
-        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
-        cvar.notify_one();
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(*state, InventorySeamState::RotatedBeforeRelease) {
+            *state = InventorySeamState::Released;
+        }
+        cvar.notify_all();
+    }
+
+    fn rotated_before_release(&self) -> bool {
+        let (lock, _) = &*self.state;
+        matches!(
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            InventorySeamState::RotatedBeforeRelease
+        )
     }
 }
 
@@ -1141,22 +1197,40 @@ async fn rotate_while_inventory_snapshot_is_held(
     seam: &InventorySeamHandshake,
 ) {
     let started = Arc::new(tokio::sync::Notify::new());
-    let mut rotate = tokio::spawn({
+    let seam_state = seam.state.clone();
+    let rotate = tokio::spawn({
         let runtime = runtime.clone();
         let account_id = account_id.to_owned();
         let started = started.clone();
         async move {
             started.notify_one();
-            runtime.rotate_key_package(&account_id).await
+            let result = runtime.rotate_key_package(&account_id).await;
+            let (lock, cvar) = &*seam_state;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(
+                *state,
+                InventorySeamState::WaitingForHold | InventorySeamState::Holding { .. }
+            ) {
+                *state = if result.is_ok() {
+                    InventorySeamState::RotatedBeforeRelease
+                } else {
+                    InventorySeamState::Released
+                };
+                cvar.notify_all();
+            }
+            result
         }
     });
     started.notified().await;
-    // The writer must remain blocked until ownership and lifecycle have both
-    // been read. Removing the real snapshot wrapper makes this assertion fail.
-    let blocked = tokio::time::timeout(Duration::from_secs(2), &mut rotate).await;
-    seam.release_read();
+    // Time the hold on the reader thread's OS condvar rather than a Tokio
+    // timer: the account worker blocks synchronously in SQLite while the
+    // snapshot is held, which can starve Tokio's timer driver under load.
+    // Removing the real snapshot wrapper makes `rotate` finish early and fail
+    // the assertion below.
+    seam.start_hold(Duration::from_secs(2));
+    seam.released.notified().await;
     assert!(
-        blocked.is_err(),
+        !seam.rotated_before_release(),
         "rotation crossed the held inventory snapshot"
     );
     tokio::time::timeout(Duration::from_secs(5), rotate)
