@@ -54,7 +54,7 @@ use openmls::prelude::{ProcessedMessageContent, Proposal};
 pub use openmls_traits::types::Ciphersuite;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tls_codec::Serialize as _;
 use web_time::Instant;
@@ -242,6 +242,17 @@ pub(crate) struct ScheduledSelfRemoveAutoCommit {
 
 type PendingValidationMarker = (GroupId, u64, Vec<u8>);
 
+// Publication can span many four-group hydration batches. Bound both the
+// number of outstanding answers and the allocations retained for each.
+const MAX_HYDRATED_READS: usize = 256;
+const MAX_HYDRATED_COMPONENT_BYTES: usize = 4096;
+
+struct HydratedRead {
+    generation: u64,
+    ciphersuite: Ciphersuite,
+    entries: Option<Vec<(AppComponentId, Vec<u8>)>>,
+}
+
 /// Coordinates authenticated group evolution, durable replay and native events
 /// over the caller-provided storage backend and transport peeler.
 pub struct Engine<S: StorageProvider> {
@@ -271,6 +282,7 @@ pub struct Engine<S: StorageProvider> {
     /// allocation, and fork-detection marker flows through this struct.
     pub(crate) epoch_manager: crate::epoch_manager::EpochManager,
     pub(crate) mls_group_cache: crate::mls_group_cache::MlsGroupCache,
+    hydrated_reads: Mutex<HashMap<GroupId, HydratedRead>>,
 
     pub(crate) events_buf: VecDeque<GroupEvent>,
     pub(crate) authority_recovery_cursor: Option<MessageId>,
@@ -931,6 +943,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             entropy: self.entropy,
             epoch_manager,
             mls_group_cache: crate::mls_group_cache::MlsGroupCache::default(),
+            hydrated_reads: Mutex::default(),
             events_buf: pending_application_events.into(),
             authority_recovery_cursor: None,
             authority_recovery_attempts: HashMap::new(),
@@ -1160,6 +1173,18 @@ impl<S: StorageProvider> Engine<S> {
     /// Live MLS ciphersuite for `group_id`.
     pub fn group_ciphersuite(&self, group_id: &GroupId) -> Result<Ciphersuite, EngineError> {
         self.ensure_group_live(group_id)?;
+        // Publication asks for components first, then the suite. Retire
+        // both here even when a caller reads the suite alone.
+        let hydrated = self
+            .hydrated_reads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(group_id);
+        if let Some(answer) = hydrated
+            && self.storage.mls_group_write_generation(group_id) == Some(answer.generation)
+        {
+            return Ok(answer.ciphersuite);
+        }
         self.with_mls_group(group_id, |group| Ok(group.ciphersuite()))
     }
 
@@ -3446,6 +3471,10 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         markers: Option<&mut Vec<PendingValidationMarker>>,
     ) -> Result<EpochId, GroupHydrationQuarantineReason> {
+        self.hydrated_reads
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(group_id);
         // Hydration and repair replace the live OpenMLS projection. Any
         // exporter-bearing candidate contexts from the prior projection are
         // stale even when the durable fingerprint later compares equal.
@@ -4098,6 +4127,34 @@ impl<S: StorageProvider> Engine<S> {
             self.schedule_pending_convergence_group(group_id);
         }
         self.unfinished_staging_cleanups.clear(group_id);
+
+        // Only successful batch hydration has a pre-load generation. Keep
+        // just the answer for the next publication, never the MLS secrets.
+        let pending = self
+            .hydrated_reads
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(generation) = generation
+            && pending.len() < MAX_HYDRATED_READS
+        {
+            let entries = crate::app_components::app_owned_component_entries_of_group(&mls_group);
+            let bytes = group_id.as_slice().len()
+                + entries.capacity() * size_of::<(AppComponentId, Vec<u8>)>()
+                + entries
+                    .iter()
+                    .map(|(_, data)| data.capacity())
+                    .sum::<usize>();
+            if bytes <= MAX_HYDRATED_COMPONENT_BYTES {
+                pending.insert(
+                    group_id.clone(),
+                    HydratedRead {
+                        generation,
+                        ciphersuite: mls_group.ciphersuite(),
+                        entries: Some(entries),
+                    },
+                );
+            }
+        }
         Ok(group.epoch)
     }
 
@@ -5285,6 +5342,10 @@ impl<S: StorageProvider> Engine<S> {
     /// without altering epoch metadata, quarantine flags, or queued events.
     pub(crate) fn clear_group_runtime_shadow_state(&mut self, group_id: &GroupId) {
         self.mls_group_cache.forget_group(group_id);
+        self.hydrated_reads
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(group_id);
         self.transport_group_id_index
             .retain(|_, mapped_group| mapped_group != group_id);
         self.route_backfill_pending.remove(group_id);
@@ -5575,7 +5636,21 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<(AppComponentId, Vec<u8>)>, EngineError> {
-        self.with_live_mls_group(group_id, |mls_group| {
+        self.ensure_group_live(group_id)?;
+        let hydrated = self
+            .hydrated_reads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(group_id)
+            .and_then(|answer| Some((answer.generation, answer.entries.take()?)));
+        // Compare with the sample from before the hydration load, so a
+        // recovery write, rollback or later commit also forces a fresh read.
+        if let Some((generation, entries)) = hydrated
+            && self.storage.mls_group_write_generation(group_id) == Some(generation)
+        {
+            return Ok(entries);
+        }
+        self.with_mls_group(group_id, |mls_group| {
             Ok(crate::app_components::app_owned_component_entries_of_group(
                 mls_group,
             ))

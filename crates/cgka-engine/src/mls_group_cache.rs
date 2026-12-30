@@ -305,6 +305,48 @@ mod tests {
         true
     }
 
+    #[test]
+    fn batch_hydration_serves_empty_components_once_and_observes_invalidation() {
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let mut creator = test_engine_with_storage(storage.clone());
+        let group_id = create_confirmed_group(&mut creator);
+        let suite = creator.group_ciphersuite(&group_id).unwrap();
+        drop(creator);
+        let mut engine = test_engine_with_storage(storage.clone());
+        engine.hydrate_stable_groups_from_storage().unwrap();
+        assert!(matches!(
+            engine.app_owned_components(&group_id),
+            Err(EngineError::GroupNotHydrated(id)) if id == group_id
+        ));
+        engine.ensure_hydrated_batch(std::slice::from_ref(&group_id))[0]
+            .as_ref()
+            .unwrap();
+        assert!(engine.app_owned_components(&group_id).unwrap().is_empty());
+        assert_eq!(engine.group_ciphersuite(&group_id).unwrap(), suite);
+        assert!(
+            !serves_cached(&engine, &group_id),
+            "publication reloaded MLS"
+        );
+        assert!(engine.app_owned_components(&group_id).unwrap().is_empty());
+        assert!(serves_cached(&engine, &group_id));
+
+        let mut reopened = test_engine_with_storage(storage.clone());
+        reopened.hydrate_stable_groups_from_storage().unwrap();
+        reopened.ensure_hydrated_batch(std::slice::from_ref(&group_id))[0]
+            .as_ref()
+            .unwrap();
+        let mls_id = openmls::group::GroupId::from_slice(group_id.as_slice());
+        OpenMlsStorageProvider::delete_group_state(storage.mls_storage(), &mls_id).unwrap();
+        assert!(matches!(
+            reopened.app_owned_components(&group_id),
+            Err(EngineError::UnknownGroup(id)) if id == group_id
+        ));
+        assert!(matches!(
+            reopened.group_ciphersuite(&group_id),
+            Err(EngineError::UnknownGroup(id)) if id == group_id
+        ));
+    }
+
     /// A write to one group's OpenMLS state makes that group's cached object
     /// stale and leaves every other group's cached object current.
     #[test]
