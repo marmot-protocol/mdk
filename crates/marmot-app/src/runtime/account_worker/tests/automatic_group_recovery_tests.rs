@@ -125,6 +125,10 @@ async fn app_retry_rearms_halted_job() {
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     runtime.drain_in_flight_work().await.unwrap();
+    // Pause background maintenance on Bob so the live worker does not
+    // immediately execute the rearmed `retry_at = now` attempt before we
+    // inspect the rearmed `Pending { attempts: 0 }` state after shutdown.
+    runtime.pause_maintenance(&bob.label).await.unwrap();
     let mut events = runtime.subscribe();
     let repair = runtime.repair_full_history(&bob.label).await.unwrap_err();
     assert!(matches!(

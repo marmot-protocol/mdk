@@ -725,6 +725,30 @@ impl<'a> TestCli<'a> {
     fn error(self, args: &[&str]) -> Value {
         json_output(&mut self.command(), args, false)
     }
+
+    #[track_caller]
+    fn poll_after_sync_until(
+        self,
+        args: &[&str],
+        timeout: Duration,
+        mut predicate: impl FnMut(&Value) -> bool,
+    ) -> Value {
+        let deadline = Instant::now() + timeout;
+        let mut last = Value::Null;
+        while Instant::now() < deadline {
+            let _ = try_run_json(self.command(), &["sync"]);
+            match try_run_json(self.command(), args) {
+                Ok(value) if predicate(&value) => return value,
+                Ok(value) => last = value,
+                Err(_) => {}
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        panic!(
+            "account <REDACTED_ACCOUNT> never satisfied {args:?}; {}",
+            json_value_summary("last", &last)
+        );
+    }
 }
 
 #[track_caller]
@@ -1107,8 +1131,12 @@ fn advance_peer_epoch(alice: TestCli<'_>, bob: TestCli<'_>, group_id: &str, name
     let before = bob.run(&["groups", "show", group_id]);
     let epoch = before["mls"]["epoch"].as_u64().expect("epoch");
     alice.run(&["groups", "rename", group_id, name]);
-    bob.run(&["sync"]);
-    let after = bob.run(&["groups", "show", group_id]);
+    // `wn sync` swallows `CoverageUnproven` incomplete sweeps, so poll until
+    // Bob observes the renamed epoch (matching `sync_until_joined` /
+    // `sync_until_message`).
+    let after = bob.poll_after_sync_until(&["groups", "show", group_id], POLL_TIMEOUT, |shown| {
+        shown["mls"]["epoch"].as_u64() == Some(epoch + 1)
+    });
     assert_eq!(after["mls"]["epoch"], epoch + 1);
 }
 
@@ -8230,24 +8258,11 @@ fn poll_after_sync_until(
     account: &str,
     args: &[&str],
     timeout: Duration,
-    mut predicate: impl FnMut(&Value) -> bool,
+    predicate: impl FnMut(&Value) -> bool,
 ) -> Value {
-    let deadline = Instant::now() + timeout;
-    let mut last = Value::Null;
-    let subject = cli(home).account(account);
-    while Instant::now() < deadline {
-        let _ = try_run_json(subject.command(), &["sync"]);
-        match try_run_json(subject.command(), args) {
-            Ok(value) if predicate(&value) => return value,
-            Ok(value) => last = value,
-            Err(_) => {}
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    panic!(
-        "account <REDACTED_ACCOUNT> never satisfied {args:?}; {}",
-        json_value_summary("last", &last)
-    );
+    cli(home)
+        .account(account)
+        .poll_after_sync_until(args, timeout, predicate)
 }
 
 #[test]
