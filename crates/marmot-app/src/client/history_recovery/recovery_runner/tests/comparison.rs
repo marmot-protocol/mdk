@@ -2443,3 +2443,305 @@ async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
         Some(full_due)
     );
 }
+
+/// mdk#5208: on an unpaused account with no outstanding debt and N due
+/// daily NIP-77 recheck routes on one relay (including when a conversation is
+/// open with `window: true`), background replanning reuses the survey's
+/// remaining recheck candidates instead of running a full account survey after
+/// every lane completion (2 surveys instead of N + 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_rechecks_reuse_planning_survey_across_8_and_24_due_routes() {
+    for (route_count, open_window) in [(8usize, false), (24usize, true)] {
+        let (account, clock, t0) = timed_account();
+        let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+        record_caps(&account.app, RELAY, caps(500, true), t0);
+        let mut routes = Vec::with_capacity(route_count);
+        let mut runner_routes = Vec::with_capacity(route_count);
+        for index in 0..route_count {
+            let route = group(0x40 + index as u8);
+            account.goal(&route, t0 - DAY);
+            account.live_boundary(&route, RELAY, t0 - DAY, t0 - 1);
+            account.rechecked(&route, RELAY, t0 - RUNNER_RECHECK_INTERVAL_SECS);
+            account.recheck_due(&route);
+            let mut rr = required(&route, &[RELAY]);
+            if open_window && index == 0 {
+                rr.window = true;
+            }
+            runner_routes.push(rr);
+            routes.push(route);
+        }
+        let host = TestHost::new(&account, &clock, runner_routes, &[&relay]);
+        for route in &routes {
+            host.tails.stand(route, RELAY, t0);
+        }
+        let (runner, handle) = runner(&host, test_policy());
+        let task = runner.spawn();
+
+        wait_until("all due rechecks complete", WAIT, || {
+            relay.comparisons().len() >= route_count
+        })
+        .await;
+        wait_until("final no-work survey settles", WAIT, || {
+            routes
+                .iter()
+                .all(|route| account.unit(route, RELAY).recheck.completed_at_seconds == Some(t0))
+        })
+        .await;
+
+        handle.shutdown();
+        let _ = task.await;
+
+        assert_eq!(
+            relay.comparisons().len(),
+            route_count,
+            "every due route ({route_count}) must complete its comparison once"
+        );
+        assert!(
+            host.surveys() <= 2,
+            "expected <= 2 full account surveys for {route_count} due rechecks (open_window={open_window}), got {}",
+            host.surveys()
+        );
+    }
+}
+
+/// mdk#5208: cached recheck planning must invalidate immediately WHILE
+/// candidates remain in the cache when (1) a recheck stages late events (so
+/// admission runs promptly before the rest of the burst), (2) new debt arrives
+/// during an active lane, (3) maintenance pauses mid-burst, or (4) relay
+/// connectivity changes mid-burst.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recheck_plan_cache_invalidates_on_staged_events_debt_pause_and_relay_change() {
+    // Case 1: first due route discovers a late event; the cache must drop so
+    // the fresh survey admits it BEFORE the remaining due routes finish.
+    {
+        let (account, clock, t0) = timed_account();
+        let first_route = group(0x70);
+        let late_event = every([0x70; 32], t0 - HOUR / 2, t0 - HOUR / 2 + 1, 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        let relay = ModelRelay::new(RELAY, caps(500, true))
+            .with_events(vec![late_event.clone()])
+            .build();
+        // Hold request 2 (comparison for route 1, after route 0's comparison
+        // [req 0] and fetch-by-id [req 1]) so we can verify admission happens
+        // immediately after route 0 finishes.
+        relay.gate.hold_from(2);
+        record_caps(&account.app, RELAY, caps(500, true), t0);
+        let mut routes = Vec::new();
+        let mut runner_routes = Vec::new();
+        for index in 0..4usize {
+            let route = if index == 0 {
+                first_route.clone()
+            } else {
+                group(0x70 + index as u8)
+            };
+            account.goal(&route, t0 - DAY);
+            account.live_boundary(&route, RELAY, t0 - DAY, t0 - 1);
+            account.rechecked(&route, RELAY, t0 - RUNNER_RECHECK_INTERVAL_SECS);
+            account.recheck_due(&route);
+            runner_routes.push(required(&route, &[RELAY]));
+            routes.push(route);
+        }
+        let host = TestHost::new(&account, &clock, runner_routes, &[&relay]);
+        for route in &routes {
+            host.tails.stand(route, RELAY, t0);
+        }
+        let (runner, handle) = runner(&host, test_policy());
+        let task = runner.spawn();
+
+        wait_until("second route comparison reaches gate", WAIT, || {
+            relay.gate.waiting() == 1
+        })
+        .await;
+        assert!(
+            host.surveys() >= 2,
+            "staging a late event on route 0 must invalidate the recheck cache and trigger a fresh survey before route 1 (surveys={})",
+            host.surveys()
+        );
+        assert_eq!(
+            account.admitted_events(),
+            1,
+            "late event discovered on route 0 must be admitted before remaining burst routes run"
+        );
+        relay.gate.open();
+        wait_until("all 4 routes complete", WAIT, || {
+            relay.comparisons().len() >= 4
+        })
+        .await;
+        handle.shutdown();
+        let _ = task.await;
+    }
+
+    // Helper for mid-burst invalidation cases: hold comparison #1 (second
+    // route) so 6 remaining routes sit in `CachedRecheckPlan`.
+    let setup_mid_burst = |base: u8| {
+        let (account, clock, t0) = timed_account();
+        let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+        // Request 0 is route 0's comparison; request 1 is route 1's comparison
+        // (picked from cache). Hold request 1 while routes 2..8 stay cached.
+        relay.gate.hold_from(1);
+        record_caps(&account.app, RELAY, caps(500, true), t0);
+        let mut routes = Vec::new();
+        let mut runner_routes = Vec::new();
+        for index in 0..8usize {
+            let route = group(base + index as u8);
+            account.goal(&route, t0 - DAY);
+            account.live_boundary(&route, RELAY, t0 - DAY, t0 - 1);
+            account.rechecked(&route, RELAY, t0 - RUNNER_RECHECK_INTERVAL_SECS);
+            account.recheck_due(&route);
+            runner_routes.push(required(&route, &[RELAY]));
+            routes.push(route);
+        }
+        let host = TestHost::new(&account, &clock, runner_routes, &[&relay]);
+        for route in &routes {
+            host.tails.stand(route, RELAY, t0);
+        }
+        (account, clock, t0, relay, routes, host)
+    };
+
+    // Case 2: new debt + wake mid-burst invalidates cached plan immediately.
+    {
+        let (account, _clock, t0, relay, routes, host) = setup_mid_burst(0x80);
+        let (runner, handle) = runner(&host, test_policy());
+        let task = runner.spawn();
+        wait_until("route 1 comparison held at gate", WAIT, || {
+            relay.gate.waiting() == 1
+        })
+        .await;
+        assert_eq!(host.surveys(), 1, "route 1 must have come from cache");
+
+        let debt_route = &routes[7];
+        account.goal(debt_route, t0 - 2 * DAY);
+        handle.wake_only();
+        // Fresh survey must run BEFORE the gated cached comparison finishes.
+        wait_until(
+            "fresh survey runs while route 1 is still held",
+            WAIT,
+            || host.surveys() >= 2,
+        )
+        .await;
+        assert!(
+            relay.comparisons().len() <= 2,
+            "fresh survey must precede remaining cached comparisons (got {})",
+            relay.comparisons().len()
+        );
+        relay.gate.open();
+        wait_until("fresh survey clears mid-burst debt", WAIT, || {
+            account.debt(debt_route, RELAY, t0 - 1).is_empty()
+        })
+        .await;
+        handle.shutdown();
+        let _ = task.await;
+    }
+
+    // Case 3: pause mid-burst invalidates cached plan and stops further
+    // quiet rechecks until resumed.
+    {
+        let (_account, _clock, _t0, relay, _routes, host) = setup_mid_burst(0x90);
+        let (runner, handle) = runner(&host, test_policy());
+        let task = runner.spawn();
+        wait_until("route 1 comparison held at gate", WAIT, || {
+            relay.gate.waiting() == 1
+        })
+        .await;
+        assert_eq!(host.surveys(), 1);
+
+        handle.set_paused(true);
+        relay.gate.open();
+        wait_until("pause triggers fresh survey", WAIT, || host.surveys() >= 2).await;
+        assert!(
+            relay.comparisons().len() <= 2,
+            "pausing mid-burst must stop remaining cached rechecks (got {} comparisons)",
+            relay.comparisons().len()
+        );
+        handle.shutdown();
+        let _ = task.await;
+    }
+
+    // Case 4: relay connection change mid-burst invalidates cached plan and
+    // triggers a fresh survey before remaining routes run.
+    {
+        let (_account, _clock, t0, relay, _routes, host) = setup_mid_burst(0xA0);
+        let (runner, handle) = runner(&host, test_policy());
+        let task = runner.spawn();
+        wait_until("route 1 comparison held at gate", WAIT, || {
+            relay.gate.waiting() == 1
+        })
+        .await;
+        assert_eq!(host.surveys(), 1);
+
+        host.connections
+            .send_replace(BTreeMap::from([(RELAY.to_owned(), t0 + 1)]));
+        // Fresh survey must run BEFORE the gated cached comparison finishes.
+        wait_until(
+            "relay connection change triggers fresh survey mid-burst",
+            WAIT,
+            || host.surveys() >= 2,
+        )
+        .await;
+        assert!(
+            relay.comparisons().len() <= 2,
+            "fresh survey must precede remaining cached comparisons (got {})",
+            relay.comparisons().len()
+        );
+        relay.gate.open();
+        wait_until(
+            "all 8 comparisons complete after reconnect survey",
+            WAIT,
+            || relay.comparisons().len() >= 8,
+        )
+        .await;
+        handle.shutdown();
+        let _ = task.await;
+    }
+
+    // Case 5: an incomplete recheck (cut short by compare_quantum, leaving
+    // `RecheckSettled::complete == false`) must invalidate the cached plan so
+    // any route pacing / demotion update is observed by a fresh survey before
+    // the next cached route starts.
+    {
+        let (account, clock, t0) = timed_account();
+        let relay = ModelRelay::new(RELAY, caps(500, true))
+            .comparing_slower_by(Duration::from_millis(200))
+            .build();
+        relay.gate.hold_from(1);
+        record_caps(&account.app, RELAY, caps(500, true), t0);
+        let mut routes = Vec::new();
+        let mut runner_routes = Vec::new();
+        for index in 0..4usize {
+            let route = group(0xB0 + index as u8);
+            account.goal(&route, t0 - DAY);
+            account.live_boundary(&route, RELAY, t0 - DAY, t0 - 1);
+            account.rechecked(&route, RELAY, t0 - RUNNER_RECHECK_INTERVAL_SECS);
+            account.recheck_due(&route);
+            runner_routes.push(required(&route, &[RELAY]));
+            routes.push(route);
+        }
+        let host = TestHost::new(&account, &clock, runner_routes, &[&relay]);
+        for route in &routes {
+            host.tails.stand(route, RELAY, t0);
+        }
+        let policy = RecoveryRunnerPolicy {
+            compare_quantum: Duration::from_millis(50),
+            ..test_policy()
+        };
+        let (runner, handle) = runner(&host, policy);
+        let task = runner.spawn();
+
+        wait_until(
+            "second comparison reaches gate after incomplete first recheck",
+            WAIT,
+            || relay.gate.waiting() == 1,
+        )
+        .await;
+        assert!(
+            host.surveys() >= 2,
+            "incomplete recheck (complete=false) must invalidate cached plan before next route (surveys={})",
+            host.surveys()
+        );
+        relay.gate.open();
+        handle.shutdown();
+        let _ = task.await;
+    }
+}

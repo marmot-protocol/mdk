@@ -1114,6 +1114,11 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   place from `sync()` and from `next_event()`'s loss branch; `sync()` then reads the live frames the pass released before returning, since no worker will. Debt-turn preparation is fallible: a route-goal/retirement write failure keeps the pending route
   changes and returns its storage error without running the debt read. The existing admission/survey local-failure
   backoff schedules its retry; never add an immediate self-wake or report a successful zero-debt survey on failure.
+  On an unpaused `AllDebt` survey with zero debt candidates and multiple due NIP-77 rechecks (`CachedRecheckPlan`,
+  mdk#5208), background replanning reuses the remaining recheck candidates in place for up to 60 seconds instead of
+  re-surveying the full account after every clean zero-staging recheck lane; any staged event, wake, hint, pause,
+  relay change, fence, explicit pass, or non-clean outcome invalidates the cache immediately so admission and debt
+  are never delayed.
   The worker never awaits a pass, the network or a credit. The host routes a fetched event through the
   adapter's installed subscriptions, which trail the routes a debt turn reads: a valid event that routes nowhere yet
   stops its slice uncovered as a local failure (`SinkStop::Unrouted`), and only an invalid one is dropped. Wake it

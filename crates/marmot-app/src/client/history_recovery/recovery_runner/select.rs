@@ -1471,7 +1471,7 @@ pub(super) fn pick_many(
     // A pending probe's unit is blocked until a debt turn arms it.
     let mut next_due = survey.probe_due;
     let mut all_eligible = Vec::new();
-    let rechecks = survey.rechecks;
+    let mut rechecks = survey.rechecks;
     let fenced = survey.fenced;
     let epoch_gap_groups = survey.epoch_gap_groups;
     for candidate in survey.candidates {
@@ -1498,7 +1498,7 @@ pub(super) fn pick_many(
     }
     if all_eligible.is_empty() {
         return pick_rechecks_many(
-            rechecks,
+            &mut rechecks,
             memory,
             now,
             new_round,
@@ -1639,8 +1639,8 @@ pub(super) fn pick_many(
     clippy::too_many_arguments,
     reason = "candidates, memory, clock and limits are separate pick inputs"
 )]
-fn pick_rechecks_many(
-    rechecks: Vec<Candidate>,
+pub(super) fn pick_rechecks_many(
+    rechecks: &mut Vec<Candidate>,
     memory: &mut Memory,
     now: u64,
     new_round: bool,
@@ -1649,27 +1649,7 @@ fn pick_rechecks_many(
     in_flight_groups: &BTreeSet<Vec<u8>>,
     max_lanes: usize,
 ) -> PickMany {
-    let mut eligible = Vec::new();
-    for candidate in rechecks {
-        if candidate.blocked
-            || !memory.compares(&candidate.key.relay)
-            || !new_round && memory.rechecks_served.contains(&candidate.key)
-        {
-            continue;
-        }
-        let held = memory.recheck_holds.until(&candidate.key);
-        let due = candidate
-            .due_at
-            .max(candidate.route_due_at)
-            .max(memory.cooldown_due(&candidate))
-            .max(held);
-        if due > now {
-            next_due = Some(next_due.map_or(due, |next| next.min(due)));
-            continue;
-        }
-        eligible.push(candidate);
-    }
-    eligible.sort_by(|left, right| {
+    rechecks.sort_by(|left, right| {
         (
             left.route_demoted,
             left.relay_unreachable_streak > 0,
@@ -1686,32 +1666,48 @@ fn pick_rechecks_many(
     let mut busy = excluded_relays.clone();
     let mut busy_groups = in_flight_groups.clone();
     let mut picked = Vec::with_capacity(max_lanes);
-    for chosen in eligible {
-        if picked.len() >= max_lanes {
-            break;
-        }
-        if chosen.route_demoted
-            && route_group_key(&chosen).is_some_and(|group| busy_groups.contains(&group))
+    let mut remaining = Vec::with_capacity(rechecks.len());
+    for candidate in rechecks.drain(..) {
+        if candidate.blocked
+            || !memory.compares(&candidate.key.relay)
+            || (!new_round && memory.rechecks_served.contains(&candidate.key))
         {
             continue;
         }
-        if !busy.insert(chosen.key.relay.clone()) {
+        let held = memory.recheck_holds.until(&candidate.key);
+        let due = candidate
+            .due_at
+            .max(candidate.route_due_at)
+            .max(memory.cooldown_due(&candidate))
+            .max(held);
+        if due > now {
+            next_due = Some(next_due.map_or(due, |next| next.min(due)));
+            remaining.push(candidate);
             continue;
         }
-        if chosen.route_demoted
-            && let Some(group) = route_group_key(&chosen)
+        if picked.len() >= max_lanes
+            || (candidate.route_demoted
+                && route_group_key(&candidate).is_some_and(|group| busy_groups.contains(&group)))
+            || !busy.insert(candidate.key.relay.clone())
+        {
+            remaining.push(candidate);
+            continue;
+        }
+        if candidate.route_demoted
+            && let Some(group) = route_group_key(&candidate)
         {
             busy_groups.insert(group);
         }
         if !new_round {
-            memory.rechecks_served.insert(chosen.key.clone());
+            memory.rechecks_served.insert(candidate.key.clone());
         }
         picked.push(PickedWork {
-            primary: chosen,
+            primary: candidate,
             batch_peers: Vec::new(),
             fenced: false,
         });
     }
+    *rechecks = remaining;
     PickMany::from_units(picked, next_due)
 }
 

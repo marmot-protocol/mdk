@@ -1433,6 +1433,7 @@ struct TestHost {
     client: Option<Arc<AppClient>>,
     relays: BTreeMap<&'static str, Arc<ModelRelay>>,
     debt_turns: AtomicUsize,
+    surveys: AtomicUsize,
     /// Optional gate holding `run_debt_turn` right before executing its closure.
     debt_turn_gate: Gate,
     debt_turn_calls: AtomicUsize,
@@ -1566,6 +1567,7 @@ impl TestHost {
                 .map(|relay| (relay.url, Arc::clone(relay)))
                 .collect(),
             debt_turns: AtomicUsize::new(0),
+            surveys: AtomicUsize::new(0),
             debt_turn_gate: Gate::new(),
             debt_turn_calls: AtomicUsize::new(0),
             begin_turn_gate: Gate::new(),
@@ -1597,6 +1599,10 @@ impl TestHost {
 
     fn debt_turns(&self) -> usize {
         self.debt_turns.load(Ordering::SeqCst)
+    }
+
+    fn surveys(&self) -> usize {
+        self.surveys.load(Ordering::SeqCst)
     }
 
     fn set_counts(&self, counts: Vec<LiveCount>) {
@@ -1993,6 +1999,7 @@ impl RunnerHost for TestHost {
     }
 
     fn surveyed(&self, catching_up: Arc<BTreeSet<Route>>) {
+        self.surveys.fetch_add(1, Ordering::SeqCst);
         *self.catching_up.lock().unwrap() = Some((*catching_up).clone());
     }
 
