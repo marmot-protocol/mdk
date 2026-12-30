@@ -1948,3 +1948,56 @@ mod admin_sign_out;
 #[cfg(feature = "test-policy-overrides")]
 #[path = "canonical_membership/rival_branch_leave.rs"]
 mod rival_branch_leave;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_welcome_repairs_missing_then_stale_projection_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_home, bob, relay, app) = alice_and_bob(&dir);
+    app.client("bob")
+        .await
+        .unwrap()
+        .publish_key_package()
+        .await
+        .unwrap();
+    let mut alice = app.client("alice").await.unwrap();
+    relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    let group = alice
+        .create_group("reconcile", &[&bob.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let notices = alice.take_pending_welcome_delivery_events();
+    let [failed] = notices.as_slice() else {
+        panic!("expected one failed Welcome");
+    };
+    drop(alice);
+    app.close_storage().unwrap();
+    drop(app);
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let mut alice = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    storage
+        .clear_pending_welcome_delivery(&failed.message_id_hex)
+        .unwrap();
+    let repaired = alice.pending_welcome_deliveries().unwrap();
+    assert_eq!(repaired.len(), 1);
+    assert_eq!(repaired[0].message_id_hex, failed.message_id_hex);
+    assert_eq!(repaired[0].recipient_hex, bob.account_id_hex);
+    assert_eq!(repaired[0].group_id_hex, hex::encode(group.as_slice()));
+    relay.allow_all_publish_kinds();
+    alice
+        .redeliver_welcome(&failed.message_id_hex)
+        .await
+        .unwrap();
+    storage
+        .record_pending_welcome_delivery(
+            &failed.message_id_hex,
+            &failed.group_id_hex,
+            &failed.recipient_hex,
+            failed.recorded_at,
+        )
+        .unwrap();
+    assert!(alice.pending_welcome_deliveries().unwrap().is_empty());
+}
