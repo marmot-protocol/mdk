@@ -337,6 +337,7 @@ pub(crate) struct EncryptedMediaUploadHttp {
     mirror_trusted_endpoints: Vec<AppBlobEndpoint>,
     allowed_locator_kinds: Vec<String>,
     allow_loopback_http: bool,
+    background_large_file_mirror: bool,
     transport: BlossomHttpTransport,
     storage: storage_sqlite::SqliteAccountStorage,
     media: crate::AccountMediaStore,
@@ -454,6 +455,7 @@ impl EncryptedMediaUploadHttp {
             mirror_trusted_endpoints: &self.mirror_trusted_endpoints,
             allowed_locator_kinds: &self.allowed_locator_kinds,
             allow_loopback_http: self.allow_loopback_http,
+            background_large_file_mirror: self.background_large_file_mirror,
         };
         let mut result = match self.request {
             crate::media::file_transfer::MediaUploadPayload::Files(sources, control) => {
@@ -691,6 +693,7 @@ pub(crate) struct StagedReupload {
     mirror_trusted_endpoints: Vec<AppBlobEndpoint>,
     allowed_locator_kinds: Vec<String>,
     allow_loopback_http: bool,
+    background_large_file_mirror: bool,
     server: Option<String>,
     transport: BlossomHttpTransport,
     storage: storage_sqlite::SqliteAccountStorage,
@@ -773,6 +776,7 @@ impl StagedReupload {
             mirror_trusted_endpoints: &self.mirror_trusted_endpoints,
             allowed_locator_kinds: &self.allowed_locator_kinds,
             allow_loopback_http: self.allow_loopback_http,
+            background_large_file_mirror: self.background_large_file_mirror,
         };
         let targets = crate::media::upload_targets(self.server.clone(), policy)?;
         let (storage, version, staged_tokens, read_cancel) = (
@@ -7853,6 +7857,7 @@ impl AppClient {
                 mirror_trusted_endpoints: upload_plan.mirror_trusted,
                 allowed_locator_kinds: policy.allowed_locator_kinds,
                 allow_loopback_http: allow_loopback,
+                background_large_file_mirror: self.app.inner.config.background_large_file_mirror,
                 transport: self.blossom_http_transport.clone(),
                 storage,
                 media,
@@ -8031,6 +8036,7 @@ impl AppClient {
             mirror_trusted_endpoints: upload_plan.mirror_trusted,
             allowed_locator_kinds: policy.allowed_locator_kinds,
             allow_loopback_http: self.app.allow_loopback_blob_endpoints(),
+            background_large_file_mirror: self.app.inner.config.background_large_file_mirror,
             server: finish.server.clone(),
             transport: self.blossom_http_transport.clone(),
             storage,

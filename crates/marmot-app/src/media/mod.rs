@@ -759,6 +759,7 @@ pub(crate) struct MediaOperationPolicy<'a> {
     pub(crate) mirror_trusted_endpoints: &'a [crate::AppBlobEndpoint],
     pub(crate) allowed_locator_kinds: &'a [String],
     pub(crate) allow_loopback_http: bool,
+    pub(crate) background_large_file_mirror: bool,
 }
 
 /// Encrypts and uploads an in-memory batch. A send stages each body in the
@@ -783,8 +784,12 @@ pub(crate) async fn upload_encrypted_media(
     }
     validate_media_upload_batch(&request.attachments)?;
     let targets = upload_targets(request.blossom_server, policy)?;
-    let mut mirrors =
-        mirror::MirrorBatch::new(transport, UploadRules::Bytes, policy.allow_loopback_http);
+    let mut mirrors = mirror::MirrorBatch::new(
+        transport,
+        UploadRules::Bytes,
+        policy.allow_loopback_http,
+        policy.background_large_file_mirror,
+    );
     let mut attachments = Vec::with_capacity(request.attachments.len());
     for attachment in request.attachments {
         attachments.push(

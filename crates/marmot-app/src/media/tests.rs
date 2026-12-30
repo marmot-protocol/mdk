@@ -890,6 +890,7 @@ async fn upload_v1(
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: allowed,
             allow_loopback_http: true,
+            background_large_file_mirror: false,
         },
         transport,
     )
@@ -912,6 +913,7 @@ pub(super) async fn upload_v2(
             mirror_trusted_endpoints: &[],
             allowed_locator_kinds: allowed,
             allow_loopback_http: true,
+            background_large_file_mirror: false,
         },
         &BlossomHttpTransport::new(true),
     )
@@ -2616,6 +2618,7 @@ async fn upload_encrypted_media_mirrors_exact_ciphertext_and_key_to_first_truste
             mirror_trusted_endpoints: &plan.mirror_trusted,
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
+            background_large_file_mirror: false,
         },
         &BlossomHttpTransport::new(true),
     )
@@ -2786,6 +2789,7 @@ async fn stalled_mirror_server_is_bounded_and_skipped_for_remaining_attachments_
             mirror_trusted_endpoints: &plan.mirror_trusted,
             allowed_locator_kinds: &allowed,
             allow_loopback_http: true,
+            background_large_file_mirror: false,
         },
         &transport,
     );
@@ -2981,6 +2985,7 @@ async fn stalled_mirrors_hit_fair_share_deadline_and_exhaust_30s_batch_budget() 
                 mirror_trusted_endpoints: &plan.mirror_trusted,
                 allowed_locator_kinds: &allowed,
                 allow_loopback_http: true,
+                background_large_file_mirror: false,
             },
             &transport,
         );

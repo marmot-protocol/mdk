@@ -135,6 +135,7 @@ pub(crate) struct MirrorBatch {
     transport: BlossomHttpTransport,
     rules: UploadRules,
     allow_loopback_http: bool,
+    background_large_file_mirror: bool,
 }
 
 impl MirrorBatch {
@@ -142,12 +143,14 @@ impl MirrorBatch {
         transport: &BlossomHttpTransport,
         rules: UploadRules,
         allow_loopback_http: bool,
+        background_large_file_mirror: bool,
     ) -> Self {
         Self {
             jobs: Vec::new(),
             transport: transport.clone(),
             rules,
             allow_loopback_http,
+            background_large_file_mirror,
         }
     }
 
@@ -198,7 +201,8 @@ impl MirrorBatch {
             .jobs
             .iter()
             .fold(0_u64, |sum, job| sum.saturating_add(job.body.len));
-        if self.rules == UploadRules::File
+        if self.background_large_file_mirror
+            && self.rules == UploadRules::File
             && bytes > FOREGROUND_MIRROR_MAX_BYTES
             && let Some(slot) = self.transport.background_mirror_slot()
         {

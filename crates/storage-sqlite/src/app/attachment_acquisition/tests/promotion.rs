@@ -2036,3 +2036,76 @@ fn terminal_non_404_untrusted_host_parks_immediately_even_for_new_message() {
         AttachmentTransferState::PolicyBlocked
     );
 }
+
+/// mdk#5255: when a delayed mirror lookup's lease expires on a running worker
+/// (without a process restart), `claim_attachment_acquisition` must settle and
+/// refund the interrupted lookup before checking the 4-attempt exhaustion bound
+/// so a row with 3 prior charged attempts can look again instead of turning
+/// into `RetryExhausted`.
+#[test]
+fn delayed_mirror_lookup_lease_reclaim_without_restart_at_three_attempts() {
+    let (store, app, asset) = requested("lease-reclaim-mirror-wait");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Initial claim temporarily bumps attempts & acquisition_attempts to 4.
+    let first_job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+
+    // Lease expires at t=90 while the worker is still running (no restart /
+    // no `resume_attachment_acquisitions`). Reclaiming at t=95 must refund the
+    // interrupted lookup first, claim a new attempt, and keep the wait marker.
+    let reclaimed = claim(&app, &asset, 95, 155);
+    assert_ne!(reclaimed.attempt, first_job.attempt);
+    assert_eq!(host_row(&store, &asset), (1, Some(155), 1, 4, 4));
+
+    // Settling a 404 miss within the window refunds the reclaimed lookup back to 3.
+    app.block_attachment_untrusted_host_with_wait(&reclaimed, 96, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (2, Some(182), 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "lease-reclaim-mirror-wait", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+}
+
+/// mdk#5255: the final delayed mirror lookup after the waiting window expires
+/// must also refund its acquisition attempt so it cannot spend slot four and
+/// block explicit tap readmission.
+#[test]
+fn final_delayed_mirror_lookup_after_window_refunds_attempt_for_tap_readmission() {
+    let (store, app, asset) = requested("final-mirror-lookup-refund");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim the final mirror lookup at t=400 (past the 300s waiting window from sent_at=10).
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // Final 404 miss parks in state 4 (`PolicyBlocked(UntrustedHost)`), but
+    // keeps the lookup free (`attempts=3, acquisition_attempts=3`).
+    app.block_attachment_untrusted_host_with_wait(&job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "final-mirror-lookup-refund", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+
+    // Explicit tap readmission succeeds because slot four was not spent.
+    assert!(app.promote_attachment_demand(&asset, 402).unwrap());
+    assert_eq!(
+        transfer(&app, "final-mirror-lookup-refund", true).state,
+        AttachmentTransferState::Queued
+    );
+}

@@ -618,6 +618,18 @@ impl SqliteAppStorage {
             if !matches_store(&conn, reference)? {
                 return Ok(None);
             }
+            // Settle an expired lease on an interrupted mirror lookup before
+            // checking exhaustion, matching `resume_attachment_acquisitions`.
+            conn.execute(
+                "UPDATE attachment_acquisition SET
+                    acquisition_attempts=max(0,acquisition_attempts-automatic_history),
+                    attempts=max(0,attempts-1),
+                    state=2,
+                    attempt=NULL
+                 WHERE token=?1 AND state=1 AND due<=?2 AND untrusted_host_blocked=1 AND body_completed=0",
+                params![reference.token, now],
+            )
+            .storage()?;
             // A completed body or exhausted budget must survive lease recovery.
             conn.execute("UPDATE attachment_acquisition SET state=4,due=NULL,attempt=NULL WHERE token=?1 AND due<=?2 AND state<>3 AND (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts>=4))", params![reference.token, now]).storage()?;
             let claimable: bool = conn

@@ -948,8 +948,14 @@ impl SqliteAppStorage {
                 )
                 .storage()?;
             } else {
+                // Keep even the final mirror lookup (after the waiting window
+                // closes) free of acquisition_attempts so it cannot spend slot
+                // four and block tap readmission.
+                let refund_trusted_copy_lookup = settlement.await_trusted_copy && !body_completed;
                 conn.execute(
                     "UPDATE attachment_acquisition SET
+                    acquisition_attempts=CASE WHEN ?5=1 THEN max(0,acquisition_attempts-automatic_history) ELSE acquisition_attempts END,
+                    attempts=CASE WHEN ?5=1 THEN max(0,attempts-1) ELSE attempts END,
                     state=4,
                     due=NULL,
                     attempt=NULL,
@@ -962,6 +968,7 @@ impl SqliteAppStorage {
                         job.attempt,
                         settlement.park_untrusted_host_blocked,
                         settlement.park_size_blocked_max,
+                        i64::from(refund_trusted_copy_lookup),
                     ],
                 )
                 .storage()?;
