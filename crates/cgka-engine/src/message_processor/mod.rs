@@ -3017,7 +3017,15 @@ impl<S: StorageProvider> Engine<S> {
             DeferredPeelExecution::Background { .. } => None,
         };
         use crate::engine_metrics::DeferredPeelMetricOutcome as Outcome;
-        let note = |engine: &mut Self, attempted, backlog, outcome| {
+        let tracked_backlog = |engine: &Self, page_len: usize| {
+            engine
+                .deferred_peel
+                .get(group_id)
+                .map_or(0, |state| state.deferred_rows)
+                .max(page_len)
+        };
+        let note = |engine: &mut Self, attempted, page_len, outcome| {
+            let backlog = tracked_backlog(engine, page_len);
             engine.note_foreground_deferred_phase(
                 sweep_started,
                 foreground_budget_ms,
@@ -3026,8 +3034,8 @@ impl<S: StorageProvider> Engine<S> {
                 outcome,
             );
         };
-        let exhausted = |engine: &mut Self, backlog| {
-            note(engine, 0, backlog, Outcome::BudgetExhausted);
+        let exhausted = |engine: &mut Self, page_len| {
+            note(engine, 0, page_len, Outcome::BudgetExhausted);
             DeferredPeelWorkResult {
                 status: DeferredPeelWorkStatus::BudgetExhausted,
                 progressed: 0,
@@ -3064,7 +3072,13 @@ impl<S: StorageProvider> Engine<S> {
                 .state(group_id)
                 .is_some_and(|state| !matches!(state, EpochState::Stable { .. }))
         {
-            note(self, 0, 0, Outcome::Completed);
+            self.note_foreground_deferred_phase(
+                sweep_started,
+                foreground_budget_ms,
+                0,
+                0,
+                Outcome::Completed,
+            );
             return Ok(DeferredPeelWorkResult::complete());
         }
 

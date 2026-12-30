@@ -6498,3 +6498,61 @@ fn residence_expiry_sweep_stays_pending_when_sibling_replaces_row_after_payload_
             .is_none()
     );
 }
+
+#[test]
+fn foreground_budget_exhaustion_after_paging_records_full_group_backlog() {
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, _storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "multi-page-backlog");
+    let first_page_rows = 64usize;
+    let second_page_rows = 36usize;
+    let total_rows = first_page_rows + second_page_rows;
+
+    // Ingest 64 rows and sweep once so page 1 is marked attempted under the
+    // current context, then ingest 36 more rows so a foreground sweep must
+    // page past page 1 onto the 36-row second page.
+    for index in 0..first_page_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("multi-page-backlog-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+    carol.retry_deferred_peels(&group_id).unwrap();
+    for index in first_page_rows..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("multi-page-backlog-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+
+    // With a 0 ms foreground budget, the sweep exhausts right after scanning
+    // page 1 (`deferred.len() == 64` or `36` < `total_rows == 100`) and must
+    // still record the full 100-row group backlog rather than the page size.
+    carol.set_foreground_deferred_peel_budget(0, 4);
+    assert!(matches!(
+        carol
+            .send(app_intent(&carol, &group_id, "queued foreground send"))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+
+    let snap = carol.engine_metrics();
+    assert!(
+        snap.foreground_deferred_backlog.sample_count() >= 1,
+        "foreground deferred sweep must record backlog metric"
+    );
+    assert!(
+        snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
+        "expected recorded foreground backlog >= {total_rows}, got {:?}",
+        snap.foreground_deferred_backlog
+    );
+}
