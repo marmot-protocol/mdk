@@ -41,9 +41,11 @@ not table references the test can see.
 - **One migration ledger:** both sides' migrations run in one strictly ordered registry (`base/migrations.rs`), and the
   legacy migration 9 reconcile adds a column to two app tables.
 - **Protocol cache epoch:** `cgka_openmls_write_epoch` tracks committed writes to the four protocol cache-backing
-  tables (`openmls_values`, `cgka_groups`, `cgka_group_snapshots`, `cgka_group_state_checkpoints`) and is cached by
-  `PRAGMA data_version`, so sibling app-table commits do not invalidate the engine's cached MLS groups or past peel
-  contexts (`protocol/provider.rs`, `mls_write_generation`).
+  tables (`openmls_values`, `cgka_groups`, `cgka_group_snapshots`, `cgka_group_state_checkpoints`) as well as
+  `PeelDeferred` inserts/overwrites in `cgka_messages` (for cross-connection deferred-peel cursor invalidation), and is
+  cached by `PRAGMA data_version`. Sibling app-table commits do not advance it, while sibling `PeelDeferred` writes
+  advance it and also invalidate sibling connections' cached MLS groups and past peel contexts (`protocol/provider.rs`,
+  `mls_write_generation`).
 
 Step 8 decides per table which store each lands in.
 

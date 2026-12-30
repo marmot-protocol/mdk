@@ -5978,7 +5978,7 @@ fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_
                 || (sql.contains("epoch > ?3") && sql.contains("LIMIT ?4"))
             {
                 METADATA_PAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
-            } else if sql.contains("SELECT id, group_id, epoch, storage_format")
+            } else if sql.contains("id, group_id, epoch, storage_format")
                 && sql.contains("ORDER BY insert_order")
                 && !sql.contains("LIMIT")
             {
@@ -6501,29 +6501,49 @@ fn residence_expiry_sweep_stays_pending_when_sibling_replaces_row_after_payload_
 
 #[test]
 fn foreground_budget_exhaustion_after_paging_records_full_group_backlog() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn advance_on_second_metadata_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            let count = PAGE_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 2
+                && let Some(clock) = CLOCK_HOOK.lock().unwrap().as_ref()
+            {
+                clock.advance_ms(50);
+            }
+        }
+    }
+
     let client = build_budgeted_client(b"carol");
-    let (mut alice, mut carol, _storage, _peeler, group_id, _commit2, _commit3) =
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
         carol_behind_two_epochs_with(client);
     let template = send_app(&mut alice, &group_id, "multi-page-backlog");
-    let first_page_rows = 64usize;
-    let second_page_rows = 36usize;
-    let total_rows = first_page_rows + second_page_rows;
-
-    // Ingest 64 rows and sweep once so page 1 is marked attempted under the
-    // current context, then ingest 36 more rows so a foreground sweep must
-    // page past page 1 onto the 36-row second page.
-    for index in 0..first_page_rows {
-        assert_deferred(
-            carol
-                .ingest(rewrap(
-                    template.clone(),
-                    format!("multi-page-backlog-{index}"),
-                ))
-                .unwrap(),
-        );
+    // Two full already-attempted pages (128 rows) plus 10 unattempted rows on
+    // page 3 (138 total), all on the same warm engine so tracked group usage
+    // (`deferred_rows`) is initialized and tested directly.
+    let attempted_rows = 128usize;
+    let unattempted_rows = 10usize;
+    let total_rows = attempted_rows + unattempted_rows;
+    let mut first_id = None;
+    for index in 0..attempted_rows {
+        let wrapped = rewrap(template.clone(), format!("multi-page-backlog-{index}"));
+        if first_id.is_none() {
+            first_id = Some(wrapped.id.clone());
+        }
+        assert_deferred(carol.ingest(wrapped).unwrap());
     }
+    // Sweep both full pages so rows 0..128 are marked attempted under the
+    // current context.
     carol.retry_deferred_peels(&group_id).unwrap();
-    for index in first_page_rows..total_rows {
+    carol.retry_deferred_peels(&group_id).unwrap();
+    for index in attempted_rows..total_rows {
         assert_deferred(
             carol
                 .ingest(rewrap(
@@ -6534,13 +6554,149 @@ fn foreground_budget_exhaustion_after_paging_records_full_group_backlog() {
         );
     }
 
-    // With a 0 ms foreground budget, the sweep exhausts right after scanning
-    // page 1 (`deferred.len() == 64` or `36` < `total_rows == 100`) and must
-    // still record the full 100-row group backlog rather than the page size.
-    carol.set_foreground_deferred_peel_budget(0, 4);
+    // Invalidate the saved `retry_continuation` on the SAME warm engine by
+    // bumping metadata generation without reopening, so `send` starts from
+    // page 1 (all attempted), advances into the paging loop for page 2 (all
+    // attempted), and hits the foreground timeout exit inside the paging loop
+    // before reading page 3 or attempting any row.
+    let row0 = storage.get_message(first_id.as_ref().unwrap()).unwrap();
+    storage.put_message(&row0).unwrap();
+
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    peeler.gated_attempts.store(0, Ordering::SeqCst);
+    PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(advance_on_second_metadata_page),
+        )
+        .unwrap();
+
+    carol.set_foreground_deferred_peel_budget(10, 4);
     assert!(matches!(
         carol
             .send(app_intent(&carol, &group_id, "queued foreground send"))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *CLOCK_HOOK.lock().unwrap() = None;
+
+    assert_eq!(
+        PAGE_QUERIES.load(Ordering::SeqCst),
+        2,
+        "foreground send must read page 1, enter the paging loop for page 2, and exit before page 3"
+    );
+    assert_eq!(
+        peeler.gated_attempts.load(Ordering::SeqCst),
+        0,
+        "foreground sweep must exit via paged timeout before attempting any row"
+    );
+    let snap = carol.engine_metrics();
+    assert!(
+        snap.foreground_deferred_backlog.sample_count() >= 1,
+        "foreground deferred sweep must record backlog metric"
+    );
+    assert!(
+        snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
+        "expected recorded foreground backlog >= {total_rows}, got {:?}",
+        snap.foreground_deferred_backlog
+    );
+}
+
+#[test]
+fn foreground_send_after_restart_records_full_group_backlog_before_any_new_row() {
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "restart-backlog");
+    let total_rows = 100usize;
+    for index in 0..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(template.clone(), format!("restart-backlog-{index}")))
+                .unwrap(),
+        );
+    }
+
+    // Reopen `carol` cleanly without ingesting any new row: tracked usage is
+    // uninitialized (`deferred_rows == 0`) and page 1 (64 rows) needs restart
+    // lifecycle rebasing (`NormalizationPending`). The foreground metric must
+    // still report the full 100-row group backlog, not 64.
+    drop(carol);
+    let mut carol = build_epoch_sealed_client_with_storage_and_peeler(
+        b"carol",
+        storage,
+        peeler.clone(),
+        peeler.clock.clone(),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+
+    assert!(matches!(
+        carol
+            .send(app_intent(
+                &carol,
+                &group_id,
+                "foreground send right after restart"
+            ))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+
+    let snap = carol.engine_metrics();
+    assert!(
+        snap.foreground_deferred_backlog.sample_count() >= 1,
+        "foreground deferred sweep after restart must record backlog metric"
+    );
+    assert!(
+        snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
+        "expected recorded foreground backlog >= {total_rows} after restart, got {:?}",
+        snap.foreground_deferred_backlog
+    );
+}
+
+#[test]
+fn foreground_send_after_restart_and_partial_background_retry_records_full_backlog() {
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "restart-partial-bg");
+    let total_rows = 100usize;
+    for index in 0..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("restart-partial-bg-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+
+    // Reopen `carol` so account usage is uninitialized, then run one partial
+    // background sweep that processes page 1 (64 rows) and populates partial
+    // `deferred_rows = 64` while `deferred_peel_account.counted` is still false.
+    drop(carol);
+    let mut carol = build_epoch_sealed_client_with_storage_and_peeler(
+        b"carol",
+        storage,
+        peeler.clone(),
+        peeler.clock.clone(),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
+
+    assert!(matches!(
+        carol
+            .send(app_intent(
+                &carol,
+                &group_id,
+                "foreground send after partial background retry"
+            ))
             .unwrap(),
         SendResult::Queued { .. }
     ));
@@ -6552,7 +6708,327 @@ fn foreground_budget_exhaustion_after_paging_records_full_group_backlog() {
     );
     assert!(
         snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
-        "expected recorded foreground backlog >= {total_rows}, got {:?}",
+        "expected recorded foreground backlog >= {total_rows} after partial background retry, got {:?}",
         snap.foreground_deferred_backlog
+    );
+}
+
+#[test]
+fn deferred_peel_cutoff_delay_bounds_metadata_io_across_draining_slices_and_idle() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static FULL_LIST_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+    fn trace_scheduler_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            if (sql.contains("epoch = ?3 AND insert_order > ?4") && sql.contains("LIMIT ?5"))
+                || (sql.contains("epoch > ?3") && sql.contains("LIMIT ?4"))
+            {
+                PAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("id, group_id, epoch, storage_format")
+                && sql.contains("ORDER BY insert_order")
+                && !sql.contains("LIMIT")
+            {
+                FULL_LIST_QUERIES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "cutoff-delay-bounded");
+    let backlog_size = 512usize;
+    for index in 0..backlog_size {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("cutoff-delay-bounded-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+
+    PAGE_QUERIES.store(0, Ordering::Relaxed);
+    FULL_LIST_QUERIES.store(0, Ordering::Relaxed);
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_scheduler_sql),
+        )
+        .unwrap();
+
+    // Alternate background draining slices with `deferred_peel_cutoff_delay_ms`,
+    // mirroring the account worker's `convergence_schedule_state` wake loop.
+    let slices = backlog_size.div_ceil(64);
+    for slice in 0..slices {
+        let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+        let delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+        if slice + 1 < slices {
+            assert_eq!(
+                delay,
+                Some(0),
+                "mid-drain readiness must stay immediately ready on slice {slice}"
+            );
+        } else {
+            assert!(
+                delay.is_some_and(|ms| ms > 0),
+                "settled group readiness must report positive residence delay, got {delay:?}"
+            );
+        }
+    }
+
+    // Repeated idle readiness checks must hit EOF in a single bounded probe
+    // using the saved continuation.
+    let before_idle_pages = PAGE_QUERIES.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        let delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+        assert!(delay.is_some_and(|ms| ms > 0));
+    }
+    let idle_pages = PAGE_QUERIES.load(Ordering::Relaxed) - before_idle_pages;
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+
+    assert_eq!(
+        FULL_LIST_QUERIES.load(Ordering::Relaxed),
+        0,
+        "draining + cutoff-delay scheduling must never issue full unpaged metadata scans"
+    );
+    assert!(
+        idle_pages <= 6,
+        "3 idle cutoff-delay checks should use at most 2 probes each via continuation, got {idle_pages}"
+    );
+    let total_pages = PAGE_QUERIES.load(Ordering::Relaxed);
+    assert!(
+        total_pages <= slices * 4 + 8,
+        "draining + cutoff-delay scheduling should stay linear in slices, got {total_pages} page queries for {slices} slices"
+    );
+}
+
+#[test]
+fn residence_expiry_releasing_all_rows_under_barrier_reschedules_and_clears_barrier() {
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+
+    let msg = send_app(&mut alice, &group_id, "barrier-residence-expiry");
+    let msg_id = msg.id.clone();
+    assert_deferred(carol.ingest(msg).unwrap());
+
+    // First sweep stamps `last_context_fingerprint = Some(context.full)`.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let _ = carol.drain_pending_convergence_groups();
+    let fingerprint = storage
+        .get_message(&msg_id)
+        .unwrap()
+        .deferred_peel
+        .unwrap()
+        .last_context_fingerprint
+        .unwrap();
+
+    // Arm a durable deferred-peel generation barrier, then expire the lone
+    // row's residence deadline so the residence-expiry fast path releases every
+    // listed row while the barrier is still armed.
+    storage
+        .put_deferred_peel_generation(&cgka_traits::storage::DeferredPeelGeneration {
+            group_id: group_id.clone(),
+            context_fingerprint: fingerprint,
+        })
+        .unwrap();
+    clock.advance_ms(30 * 24 * 60 * 60 * 1_000);
+
+    let released = carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(released, 1, "expired row must be released");
+    assert!(
+        carol.drain_pending_convergence_groups().contains(&group_id),
+        "releasing the final row under an active generation barrier must reschedule the group"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier remains armed until the follow-up empty sweep clears it"
+    );
+
+    // Follow-up sweep sees the empty backlog and clears the barrier cleanly.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "follow-up sweep must clear the generation barrier once no deferred rows remain"
+    );
+}
+
+#[test]
+fn background_paging_loops_honor_expired_deadline_without_scanning_to_eof() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static BG_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static BG_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn count_and_expire_on_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            let count = BG_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(clock) = BG_HOOK.lock().unwrap().as_ref()
+            {
+                // Advance past the background slice deadline right after page 1.
+                clock.advance_ms(60_000);
+            }
+        }
+    }
+
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "bg-deadline-bound");
+    // 5 full pages (320 rows) so an unbounded scan to EOF would issue >= 5 page queries.
+    let total_rows = 320usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for index in 0..total_rows {
+        let wrapped = rewrap(template.clone(), format!("bg-deadline-bound-{index}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    // Sweep all 5 pages so every row is normalized and marked attempted under
+    // the current context.
+    for _ in 0..8 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+
+    // 1. Normalization lookahead loop: clear `deferred_peel` on row 0 only
+    //    (so page 1 has 1 unnormalized row and pages 2..5 are already
+    //    normalized). Expiring the deadline after page 1 must stop the
+    //    lookahead immediately instead of scanning pages 2..5.
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel = None;
+    storage.put_message(&row0).unwrap();
+
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *BG_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_and_expire_on_page),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *BG_HOOK.lock().unwrap() = None;
+    let norm_pages = BG_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&norm_pages),
+        "normalization lookahead must read page 1 and honor expired background deadline (got {norm_pages} page queries for 5-page backlog)"
+    );
+
+    // 1b. Resumed normalization continuation: pages 2..5 are already normalized
+    //     (`to_persist` stays empty), so expiring the deadline right after the
+    //     first resumed page (page 2) must still stop via `read_any_page` and
+    //     advance the cursor rather than scanning pages 3..5 to EOF.
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *BG_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_and_expire_on_page),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *BG_HOOK.lock().unwrap() = None;
+    let resumed_norm_pages = BG_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&resumed_norm_pages),
+        "resumed normalization slice must honor expired deadline even when trailing pages need no writes (got {resumed_norm_pages} page queries)"
+    );
+
+    // 2. Already-attempted scan loop: after re-normalizing row 0 above, drop
+    //    continuation so the next background slice starts at page 1 (all
+    //    already normalized & attempted on pages 1..5) and expires after page
+    //    1. Saving the continuation at page 1's tail must stop the scan instead
+    //    of paging to EOF, and the following slice must resume past page 1.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let row0_again = storage.get_message(&ids[0]).unwrap();
+    storage.put_message(&row0_again).unwrap();
+
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *BG_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_and_expire_on_page),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *BG_HOOK.lock().unwrap() = None;
+    let scan_pages = BG_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&scan_pages),
+        "already-attempted background scan must read page 1 and honor expired deadline once continuation can be saved (got {scan_pages} page queries for 5-page backlog)"
+    );
+
+    // Follow-up slice without deadline expiration resumes from the saved
+    // continuation past page 1: its very first page query uses the same-epoch
+    // cursor (`epoch = ?3 AND insert_order > ?4`) rather than scanning from the
+    // start (`epoch > ?3`), and finishes the remaining 4 pages (pages 2..5)
+    // with exactly 4 cursor page queries instead of restarting from page 1.
+    static FIRST_QUERY_WAS_CURSOR_RESUME: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static CURSOR_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn record_resume_queries(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            let prev = BG_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst);
+            if sql.contains("epoch = ?3 AND insert_order > ?4") {
+                CURSOR_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst);
+                if prev == 0 {
+                    FIRST_QUERY_WAS_CURSOR_RESUME.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    CURSOR_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    FIRST_QUERY_WAS_CURSOR_RESUME.store(false, Ordering::SeqCst);
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(record_resume_queries),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let cursor_pages = CURSOR_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        FIRST_QUERY_WAS_CURSOR_RESUME.load(Ordering::SeqCst),
+        "follow-up slice must resume from saved cursor instead of restarting from page 1"
+    );
+    assert_eq!(
+        cursor_pages, 4,
+        "follow-up slice must read only remaining pages 2..5 via cursor (got {cursor_pages})"
     );
 }

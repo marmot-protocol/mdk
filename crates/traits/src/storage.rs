@@ -644,6 +644,13 @@ pub trait MessageStorage {
             .collect())
     }
 
+    /// Count of `PeelDeferred` messages stored for `group_id`.
+    /// Default fallback scans `list_deferred_message_metadata`; SQLite uses a
+    /// covering-index `COUNT(*)` without reading message payloads.
+    fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize> {
+        Ok(self.list_deferred_message_metadata(group_id)?.len())
+    }
+
     /// Bounded slice of deferred message metadata strictly after `after_cursor`
     /// `(epoch, insert_order)` (or from the beginning when `None`), ordered by
     /// `(epoch, insert_order)`, returning `((epoch, insert_order), metadata)`
@@ -686,6 +693,10 @@ pub trait MessageStorage {
     /// Returns `Ok(true)` when updated in place (promoting a legacy format-1
     /// row if needed), or `Ok(false)` when the row is missing, changed
     /// state/group, or was concurrently overwritten with a different lifecycle.
+    ///
+    /// Note: this default implementation is a non-atomic single-writer/test
+    /// fallback; concurrent backends (such as SQLite) must override it with an
+    /// atomic compare-and-swap transaction.
     fn update_deferred_peel_lifecycle(
         &self,
         id: &MessageId,
@@ -716,6 +727,10 @@ pub trait MessageStorage {
     /// `group_id`, `expected_epoch`, `expected_payload`, and
     /// `expected_previous` lifecycle. Returns `Ok(true)` when deleted and
     /// `Ok(false)` when absent or concurrently replaced.
+    ///
+    /// Note: this default implementation is a non-atomic single-writer/test
+    /// fallback; concurrent backends (such as SQLite) must override it with an
+    /// atomic compare-and-swap transaction.
     fn delete_deferred_peel_message_if_matches(
         &self,
         id: &MessageId,
@@ -1959,11 +1974,17 @@ pub trait DeferredPeelGenerationStorage {
     /// Remove a group's completed generation barrier.
     fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()>;
 
-    /// Atomically remove the deferred-peel generation barrier only when
-    /// `expected_generation` (if supplied) still matches and no `PeelDeferred`
-    /// row exists past `after_cursor` (or at all when `None`). Returns `true`
-    /// when the barrier was cleared and `false` when concurrent deferred work
-    /// landed in between.
+    /// Remove the deferred-peel generation barrier when `expected_generation`
+    /// (if supplied) still matches and no `PeelDeferred` row exists past
+    /// `after_cursor` (or at all when `None`). Returns `true` when the
+    /// barrier was cleared and `false` when concurrent deferred work landed
+    /// in between.
+    ///
+    /// The default implementation unconditionally deletes the barrier and
+    /// returns `Ok(true)`, which is only sound for single-writer backends that
+    /// never race concurrent `PeelDeferred` writes against sweep completion.
+    /// Multi-connection/concurrent backends must override this with an atomic
+    /// check-and-delete.
     fn delete_deferred_peel_generation_if_tail_empty(
         &self,
         group_id: &GroupId,

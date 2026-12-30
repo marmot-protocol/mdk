@@ -621,6 +621,19 @@ impl MessageStorage for SqliteAccountStorage {
         .collect()
     }
 
+    fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize> {
+        let state_i64 = message_state_to_i64(MessageState::PeelDeferred);
+        let conn = self.lock()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cgka_messages WHERE group_id = ?1 AND state = ?2",
+                params![group_id.as_slice(), state_i64],
+                |row| row.get(0),
+            )
+            .map_err(|e| StorageError::Backend(e.to_string()))?;
+        usize::try_from(count.max(0)).map_err(|e| StorageError::Backend(e.to_string()))
+    }
+
     fn list_deferred_message_metadata_page(
         &self,
         group_id: &GroupId,
@@ -922,11 +935,7 @@ impl MessageStorage for SqliteAccountStorage {
                 Ok(false)
             })
         };
-        if self.connection.is_current_thread_transaction_owner() {
-            write()
-        } else {
-            retry_on_busy(write)
-        }
+        self.retry_write(write)
     }
 
     fn delete_deferred_peel_message_if_matches(
@@ -1040,11 +1049,7 @@ impl MessageStorage for SqliteAccountStorage {
                 Ok(false)
             })
         };
-        if self.connection.is_current_thread_transaction_owner() {
-            write()
-        } else {
-            retry_on_busy(write)
-        }
+        self.retry_write(write)
     }
 
     fn list_messages_in_states(
@@ -3962,6 +3967,237 @@ mod tests {
             store.get_message(&mid(12)).unwrap().deferred_peel,
             Some(updated)
         );
+    }
+
+    #[test]
+    fn delete_deferred_peel_message_if_matches_guards_state_group_epoch_payload_and_legacy_format()
+    {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        store.put_group(&sample_group(gid(2), 0, 0)).unwrap();
+
+        let initial = DeferredPeelLifecycle {
+            clock_instance_id: 1,
+            first_observed_wall_ms: 100,
+            residence_deadline_wall_ms: 5_100,
+            residence_deadline_monotonic_ms: 5_000,
+            wall_high_water_ms: 100,
+            distinct_context_attempts: 0,
+            live_context_attempts: 0,
+            last_context_fingerprint: None,
+            last_live_context_fingerprint: None,
+        };
+        let mut stale = initial.clone();
+        stale.distinct_context_attempts = 1;
+
+        let mut record = MessageRecord {
+            id: mid(20),
+            group_id: gid(1),
+            epoch: EpochId(3),
+            state: MessageState::PeelDeferred,
+            payload: vec![0xAB; 256],
+            deferred_peel: Some(initial.clone()),
+        };
+        store.put_message(&record).unwrap();
+
+        // Wrong group, missing id, wrong epoch, wrong payload, or mismatched
+        // lifecycle must return false without deleting the row.
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(2),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(99),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(4),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    &[0xCD; 256],
+                    Some(&initial),
+                )
+                .unwrap(),
+            "in-place payload replacement must fail conditional delete"
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&stale),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(store.get_message(&mid(20)).is_ok());
+
+        // Matching format-2 row deletes cleanly without spuriously invalidating
+        // the active sweep's forward metadata cursor.
+        let gen_before = store.deferred_peel_metadata_generation().unwrap().unwrap();
+        assert!(
+            store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(matches!(
+            store.get_message(&mid(20)),
+            Err(StorageError::NotFound)
+        ));
+        assert_eq!(
+            store.deferred_peel_metadata_generation().unwrap().unwrap(),
+            gen_before
+        );
+
+        // Non-PeelDeferred row must never be deleted.
+        record.id = mid(21);
+        record.state = MessageState::Processed;
+        store.put_message(&record).unwrap();
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(21),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(store.get_message(&mid(21)).is_ok());
+
+        // Legacy storage_format = 1 row rejects mismatched epoch/payload/lifecycle
+        // and deletes cleanly when all guards match.
+        record.id = mid(22);
+        record.state = MessageState::PeelDeferred;
+        let serialized = crate::base::codec::serialize(&record).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_messages (id, group_id, epoch, state, storage_format, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    record.id.as_slice(),
+                    record.group_id.as_slice(),
+                    3i64,
+                    crate::message_state_to_i64(MessageState::PeelDeferred),
+                    serialized,
+                ],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(22),
+                    &gid(1),
+                    EpochId(3),
+                    &[0xCD; 256],
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(22),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&stale),
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(22),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(matches!(
+            store.get_message(&mid(22)),
+            Err(StorageError::NotFound)
+        ));
+
+        // Historical format-2 row whose stored JSON omits defaulted fields
+        // added later (pre-#1957) must delete via decoded CAS fallback.
+        record.id = mid(23);
+        store.put_message(&record).unwrap();
+        let pre_1957_json = br#"{"clock_instance_id":1,"first_observed_wall_ms":100,"residence_deadline_wall_ms":5100,"residence_deadline_monotonic_ms":5000,"wall_high_water_ms":100,"distinct_context_attempts":0,"last_context_fingerprint":null}"#;
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE cgka_messages SET deferred_peel = ?1 WHERE id = ?2",
+                params![pre_1957_json.as_slice(), mid(23).as_slice()],
+            )
+            .unwrap();
+        assert!(
+            store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(23),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap(),
+            "historical format-2 JSON missing defaulted fields must delete via decoded CAS fallback"
+        );
+        assert!(matches!(
+            store.get_message(&mid(23)),
+            Err(StorageError::NotFound)
+        ));
     }
 
     #[test]

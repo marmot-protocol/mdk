@@ -2584,6 +2584,13 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
             .collect())
     }
 
+    fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize> {
+        if self.lock_marmot().messages.entries.is_empty() {
+            return self.base.count_deferred_messages(group_id);
+        }
+        Ok(self.list_deferred_message_metadata(group_id)?.len())
+    }
+
     fn list_deferred_message_metadata_page(
         &self,
         group_id: &GroupId,
@@ -2654,15 +2661,6 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         expected_payload: &[u8],
         expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
     ) -> StorageResult<bool> {
-        if self.lock_marmot().messages.entries.is_empty() {
-            return self.base.delete_deferred_peel_message_if_matches(
-                id,
-                group_id,
-                expected_epoch,
-                expected_payload,
-                expected_previous,
-            );
-        }
         match self.get_message(id) {
             Ok(record)
                 if record.group_id == *group_id
@@ -3330,6 +3328,22 @@ impl<S: StorageProvider> DeferredPeelGenerationStorage for OverlayStorage<'_, S>
             .deferred_peel_generations
             .insert(group_id.clone(), None);
         Ok(())
+    }
+
+    fn delete_deferred_peel_generation_if_tail_empty(
+        &self,
+        group_id: &GroupId,
+        _expected_generation: Option<(u64, u64)>,
+        after_cursor: Option<(u64, u64)>,
+    ) -> StorageResult<bool> {
+        if !self
+            .list_deferred_message_metadata_page(group_id, after_cursor, 1)?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        self.delete_deferred_peel_generation(group_id)?;
+        Ok(true)
     }
 }
 
@@ -4244,5 +4258,104 @@ mod tests {
                 .is_empty()
         );
         assert!(base.has_stored_key_package_bundles().unwrap());
+    }
+
+    #[test]
+    fn overlay_delete_deferred_peel_message_if_matches_never_mutates_base() {
+        let base = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let group_id = GroupId::new(vec![0xAB; 32]);
+        let msg_id = MessageId::new(vec![0xCD; 32]);
+        base.put_group_keeping_roster(&cgka_traits::group::Group {
+            id: group_id.clone(),
+            name: "overlay-test".into(),
+            description: String::new(),
+            epoch: EpochId(2),
+            members: Vec::new(),
+            required_capabilities: cgka_traits::capabilities::GroupCapabilities::default(),
+            protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: EpochId(0),
+            local_copy_install_epoch: EpochId(0),
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
+        })
+        .unwrap();
+        let lifecycle = cgka_traits::message::DeferredPeelLifecycle {
+            first_observed_wall_ms: 1_000,
+            wall_high_water_ms: 1_000,
+            clock_instance_id: 1,
+            residence_deadline_monotonic_ms: 10_000,
+            residence_deadline_wall_ms: 11_000,
+            distinct_context_attempts: 0,
+            live_context_attempts: 0,
+            last_context_fingerprint: None,
+            last_live_context_fingerprint: None,
+        };
+        let record = cgka_traits::message::MessageRecord {
+            id: msg_id.clone(),
+            group_id: group_id.clone(),
+            epoch: EpochId(2),
+            payload: b"deferred-wire-body".to_vec(),
+            state: MessageState::PeelDeferred,
+            deferred_peel: Some(lifecycle.clone()),
+        };
+        base.put_message(&record).unwrap();
+        base.put_deferred_peel_generation(&cgka_traits::storage::DeferredPeelGeneration {
+            group_id: group_id.clone(),
+            context_fingerprint: [0x11; 32],
+        })
+        .unwrap();
+
+        // Empty overlay + read-only SQLite base must still succeed by staging
+        // an in-memory tombstone rather than mutating `base`.
+        let deleted = OverlayStorage::run_read_only(&base, |overlay| -> StorageResult<bool> {
+            assert!(
+                !overlay.delete_deferred_peel_generation_if_tail_empty(&group_id, None, None)?,
+                "generation barrier must stay armed while a PeelDeferred row remains"
+            );
+            let deleted = overlay.delete_deferred_peel_message_if_matches(
+                &msg_id,
+                &group_id,
+                EpochId(2),
+                b"deferred-wire-body",
+                Some(&lifecycle),
+            )?;
+            assert!(deleted, "matching base row must delete into overlay");
+            assert!(
+                matches!(overlay.get_message(&msg_id), Err(StorageError::NotFound)),
+                "overlay must hide tombstoned deferred row"
+            );
+            assert_eq!(
+                overlay.count_deferred_messages(&group_id)?,
+                0,
+                "overlay deferred count must reflect tombstoned row"
+            );
+            assert!(
+                overlay.delete_deferred_peel_generation_if_tail_empty(&group_id, None, None)?,
+                "generation barrier must clear in overlay once the last deferred row is tombstoned"
+            );
+            assert!(overlay.deferred_peel_generation(&group_id)?.is_none());
+            Ok(deleted)
+        })
+        .unwrap();
+        assert!(deleted);
+        assert_eq!(
+            base.get_message(&msg_id).unwrap().state,
+            MessageState::PeelDeferred,
+            "base storage must remain completely untouched"
+        );
+        assert_eq!(base.count_deferred_messages(&group_id).unwrap(), 1);
+        assert!(
+            base.deferred_peel_generation(&group_id).unwrap().is_some(),
+            "base generation barrier must remain untouched"
+        );
     }
 }

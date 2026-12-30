@@ -301,11 +301,7 @@ longer grows with stored history (mdk#2326). `MessageStorage::rollback_group_sta
 apply goes back to a retained anchor, restores canonical state only, even from a legacy full anchor, and leaves message,
 pending-event and queue rows untouched, so it does not grow with stored history either (mdk#2330).
 
-**Deferred recovery preparation.** `MessageStorage::list_deferred_message_metadata` preserves insertion order and exact
-encoded payload lengths while omitting payload blobs. The engine uses it for sweep preparation and readiness, then
-fetches full records only for selected attempts, retirement, or bounded lifecycle normalization. Legacy format-1 rows
-still need their record blob until bounded promotion converts them. The default trait implementation remains
-compatible with other backends.
+**Deferred recovery preparation.** `MessageStorage::list_deferred_message_metadata_page` streams bounded `(epoch, insert_order)` pages of payload-free deferred metadata so sweep preparation and readiness avoid full-backlog scans, while `list_deferred_message_metadata` preserves insertion order for full-backlog callers and `count_deferred_messages` answers backlog counts from the covering index. Full records are fetched only for selected attempts or retirement; lifecycle updates and retirement use conditional metadata-only CAS updates (`update_deferred_peel_lifecycle`, `delete_deferred_peel_message_if_matches`). Legacy format-1 rows still need their record blob until bounded promotion converts them. Default trait implementations remain compatible with other backends.
 
 ## Conversation reads
 

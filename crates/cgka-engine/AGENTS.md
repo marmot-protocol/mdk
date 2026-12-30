@@ -241,7 +241,9 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   exclusive transaction, and the cache is stamped before that transaction ends, so no other writer's generation is
   absorbed. Never persist this secret-bearing cache or extend epoch retention.
   Prepare an envelope once per ingest; reuse its prepared bytes across candidate keys.
-- Readiness queries all deferred rows via the storage state filter; never limit it to an already-attempted prefix.
+- Readiness checks deferred rows via bounded paged scans over the storage state filter, stopping at the first page
+  with unattempted or unnormalized work; an already-attempted prefix may be skipped via `retry_continuation` only
+  while the storage metadata generation, convergence clock instance, and context fingerprint all match.
 - `message_processor/application_replay.rs` spends the remaining allowance on retained canonical applications after
   selection and deferred peeling settle. Its signal is independent of branch ambiguity (no app-only pass, no
   foreground gate, no queued-intent fairness cost). MLS ratchet writes, disposition, and pending app output are atomic.

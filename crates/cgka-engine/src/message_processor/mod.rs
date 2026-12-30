@@ -437,6 +437,18 @@ pub(crate) struct DeferredPeelGroupState {
     /// (mdk#5205). Cleared on context/epoch invalidation, overwrite, or
     /// residence expiry.
     retry_continuation: Option<DeferredPeelRetryContinuation>,
+    /// Bounded, generation-scoped continuation for multi-slice restart/legacy
+    /// lifecycle normalization (mdk#5205). Avoids rescanning already-normalized
+    /// pages across slices and ensures slow-preparation slices finish
+    /// normalizing trailing pages before peeling.
+    normalization_continuation: Option<DeferredPeelNormalizationContinuation>,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredPeelNormalizationContinuation {
+    clock_instance_id: u64,
+    storage_generation: Option<(u64, u64)>,
+    after_order: (u64, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -3018,11 +3030,27 @@ impl<S: StorageProvider> Engine<S> {
         };
         use crate::engine_metrics::DeferredPeelMetricOutcome as Outcome;
         let tracked_backlog = |engine: &Self, page_len: usize| {
-            engine
+            let tracked = engine
                 .deferred_peel
                 .get(group_id)
-                .map_or(0, |state| state.deferred_rows)
-                .max(page_len)
+                .map_or(0, |state| state.deferred_rows);
+            let has_settled_continuation = engine
+                .deferred_peel
+                .get(group_id)
+                .is_some_and(|state| state.retry_continuation.is_some());
+            if foreground_budget_ms.is_some()
+                && !engine.deferred_peel_account.counted
+                && (page_len > 0 || has_settled_continuation)
+            {
+                engine
+                    .storage
+                    .count_deferred_messages(group_id)
+                    .unwrap_or(tracked)
+                    .max(tracked)
+                    .max(page_len)
+            } else {
+                tracked.max(page_len)
+            }
         };
         let note = |engine: &mut Self, attempted, page_len, outcome| {
             let backlog = tracked_backlog(engine, page_len);
@@ -3123,6 +3151,135 @@ impl<S: StorageProvider> Engine<S> {
             state.retry_continuation = None;
         }
 
+        // If a prior slice paused mid-normalization (for example, after restart
+        // rebasing or legacy migration on a >64-row backlog), resume directly
+        // at the saved normalization cursor so trailing pages normalize in O(1)
+        // per slice before any row is peeled.
+        let active_norm_cursor = self
+            .deferred_peel
+            .get(group_id)
+            .and_then(|state| state.normalization_continuation.as_ref())
+            .filter(|cont| {
+                cont.clock_instance_id == clock_id && storage_gen_before == cont.storage_generation
+            })
+            .map(|cont| cont.after_order);
+        if active_norm_cursor.is_none()
+            && let Some(state) = self.deferred_peel.get_mut(group_id)
+        {
+            state.normalization_continuation = None;
+        }
+        if let Some(mut norm_cursor) = active_norm_cursor {
+            let mut to_persist = Vec::new();
+            let mut normalization_pending = false;
+            let mut last_norm_page_len = 0usize;
+            let mut read_any_page = false;
+            while !normalization_pending && to_persist.len() < row_limit {
+                if execution.exhausted(self.monotonic.elapsed())
+                    && (!finish_one_background_row || !to_persist.is_empty() || read_any_page)
+                {
+                    normalization_pending = true;
+                    break;
+                }
+                let extra_page = self.storage.list_deferred_message_metadata_page(
+                    group_id,
+                    Some(norm_cursor),
+                    page_limit,
+                )?;
+                read_any_page = true;
+                if extra_page.is_empty() {
+                    break;
+                }
+                let extra_has_more = extra_page.len() > scan_page_rows;
+                let usable = extra_page.len().min(scan_page_rows);
+                last_norm_page_len = usable;
+                let page_tail = extra_page
+                    .get(usable.saturating_sub(1))
+                    .map(|(order, _)| *order);
+                let mut extra_deferred: Vec<DeferredMessageMetadata> = extra_page
+                    .into_iter()
+                    .take(usable)
+                    .map(|(_, m)| m)
+                    .collect();
+                let page_pending = self.collect_normalized_deferred_peel_lifecycles(
+                    &mut extra_deferred,
+                    now,
+                    row_limit,
+                    &mut to_persist,
+                );
+                if page_pending {
+                    normalization_pending = true;
+                    break;
+                }
+                if let Some(tail) = page_tail {
+                    norm_cursor = tail;
+                }
+                if !extra_has_more {
+                    break;
+                }
+                if to_persist.len() >= row_limit {
+                    normalization_pending = true;
+                    break;
+                }
+            }
+            let normalized_total = to_persist.len();
+            if !self.persist_normalized_deferred_peel_lifecycles(group_id, &to_persist)? {
+                if let Some(state) = self.deferred_peel.get_mut(group_id) {
+                    state.retry_continuation = None;
+                    state.normalization_continuation = None;
+                }
+                self.schedule_pending_convergence_group(group_id);
+                note(self, 0, last_norm_page_len, Outcome::NormalizationPending);
+                return Ok(DeferredPeelWorkResult {
+                    status: DeferredPeelWorkStatus::Pending,
+                    progressed: 0,
+                });
+            }
+            let normalization_rows = if matches!(
+                execution,
+                DeferredPeelExecution::Background {
+                    deadline: Some(_),
+                    ..
+                }
+            ) {
+                normalized_total
+            } else {
+                0
+            };
+            for _ in 0..normalization_rows {
+                execution.consume_row();
+            }
+            if normalization_rows > 0 {
+                finish_one_background_row = false;
+            }
+            if normalization_pending {
+                if self.storage.deferred_peel_metadata_generation()? == storage_gen_before {
+                    self.deferred_peel
+                        .entry(group_id.clone())
+                        .or_default()
+                        .normalization_continuation = Some(DeferredPeelNormalizationContinuation {
+                        clock_instance_id: clock_id,
+                        storage_generation: storage_gen_before,
+                        after_order: norm_cursor,
+                    });
+                } else if let Some(state) = self.deferred_peel.get_mut(group_id) {
+                    state.normalization_continuation = None;
+                }
+                self.schedule_pending_convergence_group(group_id);
+                note(self, 0, last_norm_page_len, Outcome::NormalizationPending);
+                return Ok(DeferredPeelWorkResult {
+                    status: DeferredPeelWorkStatus::Pending,
+                    progressed: 0,
+                });
+            }
+            if let Some(state) = self.deferred_peel.get_mut(group_id) {
+                state.normalization_continuation = None;
+            }
+            if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
+                return Ok(exhausted(self, last_norm_page_len));
+            }
+        }
+        let row_limit = execution.row_limit();
+
         // Prepare from a bounded page of metadata; payload reads belong only to
         // selected rows (mdk#5205). Truncate the 1-row lookahead BEFORE
         // normalization so a lookahead row is never normalized twice across
@@ -3147,12 +3304,7 @@ impl<S: StorageProvider> Engine<S> {
             "deferred-peel preparation"
         );
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-            let authoritative_backlog = self
-                .deferred_peel
-                .get(group_id)
-                .map_or(0, |state| state.deferred_rows)
-                .max(deferred.len());
-            return Ok(exhausted(self, authoritative_backlog));
+            return Ok(exhausted(self, deferred.len()));
         }
 
         // Collect the bounded normalization batch across pages first, then
@@ -3165,43 +3317,57 @@ impl<S: StorageProvider> Engine<S> {
             row_limit,
             &mut to_persist,
         );
-        if !normalization_pending
-            && !to_persist.is_empty()
-            && to_persist.len() < row_limit
-            && has_more_after_page
-        {
+        let mut norm_cursor_to_save: Option<(u64, u64)> = None;
+        if !normalization_pending && !to_persist.is_empty() && has_more_after_page {
             let mut norm_cursor = orders.last().copied();
-            while !normalization_pending && to_persist.len() < row_limit {
-                if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-                    normalization_pending = true;
-                    break;
-                }
-                let extra_page = self.storage.list_deferred_message_metadata_page(
-                    group_id,
-                    norm_cursor,
-                    page_limit,
-                )?;
-                if extra_page.is_empty() {
-                    break;
-                }
-                let extra_has_more = extra_page.len() > scan_page_rows;
-                let usable = extra_page.len().min(scan_page_rows);
-                norm_cursor = extra_page
-                    .get(usable.saturating_sub(1))
-                    .map(|(order, _)| *order);
-                let mut extra_deferred: Vec<DeferredMessageMetadata> = extra_page
-                    .into_iter()
-                    .take(usable)
-                    .map(|(_, m)| m)
-                    .collect();
-                normalization_pending = self.collect_normalized_deferred_peel_lifecycles(
-                    &mut extra_deferred,
-                    now,
-                    row_limit,
-                    &mut to_persist,
-                );
-                if !extra_has_more {
-                    break;
+            if to_persist.len() >= row_limit {
+                normalization_pending = true;
+                norm_cursor_to_save = norm_cursor;
+            } else {
+                while !normalization_pending && to_persist.len() < row_limit {
+                    if execution.exhausted(self.monotonic.elapsed()) {
+                        normalization_pending = true;
+                        norm_cursor_to_save = norm_cursor;
+                        break;
+                    }
+                    let extra_page = self.storage.list_deferred_message_metadata_page(
+                        group_id,
+                        norm_cursor,
+                        page_limit,
+                    )?;
+                    if extra_page.is_empty() {
+                        break;
+                    }
+                    let extra_has_more = extra_page.len() > scan_page_rows;
+                    let usable = extra_page.len().min(scan_page_rows);
+                    let page_tail = extra_page
+                        .get(usable.saturating_sub(1))
+                        .map(|(order, _)| *order);
+                    let mut extra_deferred: Vec<DeferredMessageMetadata> = extra_page
+                        .into_iter()
+                        .take(usable)
+                        .map(|(_, m)| m)
+                        .collect();
+                    let page_pending = self.collect_normalized_deferred_peel_lifecycles(
+                        &mut extra_deferred,
+                        now,
+                        row_limit,
+                        &mut to_persist,
+                    );
+                    if page_pending {
+                        normalization_pending = true;
+                        norm_cursor_to_save = norm_cursor;
+                        break;
+                    }
+                    norm_cursor = page_tail.or(norm_cursor);
+                    if !extra_has_more {
+                        break;
+                    }
+                    if to_persist.len() >= row_limit {
+                        normalization_pending = true;
+                        norm_cursor_to_save = norm_cursor;
+                        break;
+                    }
                 }
             }
         }
@@ -3213,6 +3379,7 @@ impl<S: StorageProvider> Engine<S> {
             // stale page metadata (mdk#5205/#5206).
             if let Some(state) = self.deferred_peel.get_mut(group_id) {
                 state.retry_continuation = None;
+                state.normalization_continuation = None;
             }
             self.schedule_pending_convergence_group(group_id);
             note(self, 0, deferred.len(), Outcome::NormalizationPending);
@@ -3232,7 +3399,7 @@ impl<S: StorageProvider> Engine<S> {
                 ..
             }
         ) {
-            normalized_total
+            to_persist.len()
         } else {
             0
         };
@@ -3248,6 +3415,18 @@ impl<S: StorageProvider> Engine<S> {
             // Legacy initialization and restart rebasing are durable writes,
             // so migrate them in the same bounded slices as peel attempts.
             // The pending edge keeps the scheduler advancing the backlog.
+            if let Some(after_order) = norm_cursor_to_save
+                && self.storage.deferred_peel_metadata_generation()? == storage_gen_before
+            {
+                self.deferred_peel
+                    .entry(group_id.clone())
+                    .or_default()
+                    .normalization_continuation = Some(DeferredPeelNormalizationContinuation {
+                    clock_instance_id: clock_id,
+                    storage_generation: storage_gen_before,
+                    after_order,
+                });
+            }
             self.schedule_pending_convergence_group(group_id);
             note(self, 0, deferred.len(), Outcome::NormalizationPending);
             return Ok(DeferredPeelWorkResult {
@@ -3257,18 +3436,9 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-            let authoritative_backlog = self
-                .deferred_peel
-                .get(group_id)
-                .map_or(0, |state| state.deferred_rows)
-                .max(deferred.len());
-            return Ok(exhausted(self, authoritative_backlog));
+            return Ok(exhausted(self, deferred.len()));
         }
         let row_limit = execution.row_limit();
-        if has_more_after_page {
-            orders.truncate(scan_page_rows);
-            deferred.truncate(scan_page_rows);
-        }
 
         // Residence expiry is independent of peel-context changes. Evict
         // already-expired rows immediately when they have already failed in the
@@ -3320,7 +3490,9 @@ impl<S: StorageProvider> Engine<S> {
                 }
             }
 
-            let incomplete = has_more_after_page || deferred.len() > released;
+            let incomplete = has_more_after_page
+                || deferred.len() > released
+                || (released > 0 && self.storage.deferred_peel_generation(group_id)?.is_some());
             if incomplete {
                 self.schedule_pending_convergence_group(group_id);
             }
@@ -3419,7 +3591,10 @@ impl<S: StorageProvider> Engine<S> {
                 note_residence_deadline(&mut earliest_residence_deadline_ms, record);
             }
             last_scanned_order = orders.last().copied().or(last_scanned_order);
-            if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
+            if execution.exhausted(self.monotonic.elapsed())
+                && (!finish_one_background_row
+                    || (last_scanned_order.is_some() && storage_gen_before.is_some()))
+            {
                 if !self
                     .persist_normalized_deferred_peel_lifecycles(group_id, &loop_norm_persist)?
                 {
@@ -3525,10 +3700,6 @@ impl<S: StorageProvider> Engine<S> {
                     progressed: 0,
                 });
             }
-            if has_more_after_page {
-                orders.truncate(scan_page_rows);
-                deferred.truncate(scan_page_rows);
-            }
             let expired_in_page: Vec<_> = deferred
                 .iter()
                 .filter(|row| {
@@ -3574,7 +3745,9 @@ impl<S: StorageProvider> Engine<S> {
                         released += 1;
                     }
                 }
-                let incomplete = has_more_after_page || deferred.len() > released;
+                let incomplete = has_more_after_page
+                    || deferred.len() > released
+                    || (released > 0 && self.storage.deferred_peel_generation(group_id)?.is_some());
                 if incomplete {
                     self.schedule_pending_convergence_group(group_id);
                 }
@@ -3661,12 +3834,7 @@ impl<S: StorageProvider> Engine<S> {
                         state.retry_continuation = None;
                     }
                     self.schedule_pending_convergence_group(group_id);
-                    let authoritative_backlog = self
-                        .deferred_peel
-                        .get(group_id)
-                        .map_or(0, |state| state.deferred_rows)
-                        .max(total);
-                    note(self, 0, authoritative_backlog, Outcome::Unchanged);
+                    note(self, 0, total, Outcome::Unchanged);
                     return Ok(DeferredPeelWorkResult {
                         status: DeferredPeelWorkStatus::Pending,
                         progressed: 0,
@@ -4045,8 +4213,8 @@ impl<S: StorageProvider> Engine<S> {
             .deferred_peel
             .get(group_id)
             .map_or(0, |state| state.deferred_rows) as u64;
-        let authoritative_backlog = (queue_depth as usize).max(total);
-        note_finished(self, attempted, authoritative_backlog, status);
+        note_finished(self, attempted, total, status);
+        let authoritative_backlog = tracked_backlog(self, total);
         tracing::info!(
             target: "cgka_engine::message_processor",
             method = "retry_deferred_peels",
@@ -4192,11 +4360,13 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(false);
         }
-        let mut deferred = self.storage.list_deferred_message_metadata(group_id)?;
-        if let Some(replacing_id) = replacing_message_id {
-            deferred.retain(|record| &record.id != replacing_id);
-        }
-        if deferred.is_empty() {
+        let probe_limit = if replacing_message_id.is_some() { 2 } else { 1 };
+        let has_any_deferred = self
+            .storage
+            .list_deferred_message_metadata_page(group_id, None, probe_limit)?
+            .into_iter()
+            .any(|(_, record)| replacing_message_id.is_none_or(|id| &record.id != id));
+        if !has_any_deferred {
             return Ok(false);
         }
         let mut edges = self.stored_convergence_commit_edges(group_id)?;
@@ -4207,12 +4377,43 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(false);
         }
         let context = self.deferred_peel_context_for_edges(group_id, &edges)?;
-        Ok(deferred.iter().any(|record| {
-            record
-                .deferred_peel
-                .as_ref()
-                .is_none_or(|lifecycle| lifecycle.last_context_fingerprint != Some(context.full))
-        }))
+        let storage_gen = self.storage.deferred_peel_metadata_generation()?;
+        let mut cursor = self
+            .deferred_peel
+            .get(group_id)
+            .and_then(|state| state.retry_continuation.as_ref())
+            .filter(|cont| {
+                storage_gen.is_some_and(|g| g == cont.storage_generation)
+                    && cont.context_fingerprint == context.full
+            })
+            .map(|cont| cont.after_order);
+        let page_rows = MAX_DEFERRED_ROWS_PER_SWEEP;
+        let page_limit = page_rows.saturating_add(1);
+        loop {
+            let mut page = self
+                .storage
+                .list_deferred_message_metadata_page(group_id, cursor, page_limit)?;
+            if page.is_empty() {
+                return Ok(false);
+            }
+            let has_more = page.len() > page_rows;
+            if has_more {
+                page.truncate(page_rows);
+            }
+            let last_order = page.last().map(|(order, _)| *order);
+            if page.into_iter().any(|(_, record)| {
+                replacing_message_id.is_none_or(|id| &record.id != id)
+                    && record.deferred_peel.as_ref().is_none_or(|lifecycle| {
+                        lifecycle.last_context_fingerprint != Some(context.full)
+                    })
+            }) {
+                return Ok(true);
+            }
+            if !has_more {
+                return Ok(false);
+            }
+            cursor = last_order;
+        }
     }
 
     /// Classify this group's convergence graph as contested or not, and
@@ -4414,45 +4615,130 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(None);
         }
         let now = self.convergence_now();
-        // Match the sweep's indexed state filter. Readiness must inspect all
-        // deferred metadata, but neither payloads nor processed history are needed.
-        let mut deferred = self.storage.list_deferred_message_metadata(group_id)?;
-        let normalization_pending = self.normalize_deferred_peel_lifecycles(
-            group_id,
-            &mut deferred,
-            now,
-            MAX_DEFERRED_ROWS_PER_SWEEP,
-        )?;
-        // A background advance may yield with raw rows that have never tried
-        // the new epoch or candidate graph. Their next wake is retry work,
-        // not residence expiry. Derive readiness from the durable per-row
-        // fingerprint so cancellation and reopen preserve the same decision.
-        // The app clamps ready wakes to 10 ms and backs off errors. Successful
-        // zero-row slices remain ready; they must not wait for residence expiry.
-        if !deferred.is_empty() {
-            let fingerprint = self.deferred_peel_context(group_id)?.full;
-            if deferred.iter().any(|record| {
+        let clock_id = self.convergence_clock_instance_id;
+        let storage_gen_before = self.storage.deferred_peel_metadata_generation()?;
+        let page_rows = MAX_DEFERRED_ROWS_PER_SWEEP;
+        let page_limit = page_rows.saturating_add(1);
+
+        // Reuse the saved continuation when neither storage nor peel context
+        // moved: during active draining this checks the next bounded page and
+        // returns `Some(0)` immediately; once settled it hits EOF in one probe
+        // without rescanning already-attempted rows (mdk#5205).
+        let saved_continuation = self
+            .deferred_peel
+            .get(group_id)
+            .and_then(|state| state.retry_continuation.clone());
+        let mut cursor: Option<(u64, u64)> = None;
+        let mut earliest_deadline_ms: Option<u64> = None;
+        let mut fingerprint: Option<[u8; 32]> = None;
+        let mut resumed_from_cursor = false;
+        if let Some(cont) = saved_continuation {
+            let gen_matches = storage_gen_before.is_some_and(|g| g == cont.storage_generation);
+            let clock_matches = cont.clock_instance_id == clock_id;
+            if gen_matches && clock_matches {
+                let fp = self.deferred_peel_context(group_id)?.full;
+                fingerprint = Some(fp);
+                if fp == cont.context_fingerprint {
+                    resumed_from_cursor = true;
+                    cursor = Some(cont.after_order);
+                    earliest_deadline_ms = cont.earliest_residence_deadline_ms;
+                }
+            }
+        }
+        if !resumed_from_cursor && let Some(state) = self.deferred_peel.get_mut(group_id) {
+            state.retry_continuation = None;
+        }
+
+        let mut to_persist = Vec::new();
+        let mut last_scanned_order = cursor;
+        loop {
+            let mut page = self.storage.list_deferred_message_metadata_page(
+                group_id,
+                last_scanned_order,
+                page_limit,
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            let has_more = page.len() > page_rows;
+            if has_more {
+                page.truncate(page_rows);
+            }
+            let page_last_order = page.last().map(|(order, _)| *order);
+            let mut deferred: Vec<DeferredMessageMetadata> =
+                page.drain(..).map(|(_, metadata)| metadata).collect();
+            let normalization_pending = self.collect_normalized_deferred_peel_lifecycles(
+                &mut deferred,
+                now,
+                MAX_DEFERRED_ROWS_PER_SWEEP,
+                &mut to_persist,
+            );
+            let fp = match fingerprint {
+                Some(fp) => fp,
+                None => {
+                    let fp = self.deferred_peel_context(group_id)?.full;
+                    fingerprint = Some(fp);
+                    fp
+                }
+            };
+            // A background advance may yield with raw rows that have never
+            // tried the new epoch or candidate graph. Their next wake is retry
+            // work, not residence expiry. Stop at the first page with
+            // unattempted or unnormalized work instead of scanning to EOF.
+            let has_unattempted = deferred.iter().any(|record| {
                 record
                     .deferred_peel
                     .as_ref()
-                    .is_none_or(|lifecycle| lifecycle.last_context_fingerprint != Some(fingerprint))
-            }) {
+                    .is_none_or(|lifecycle| lifecycle.last_context_fingerprint != Some(fp))
+            });
+            if normalization_pending || has_unattempted {
+                if !self.persist_normalized_deferred_peel_lifecycles(group_id, &to_persist)?
+                    && let Some(state) = self.deferred_peel.get_mut(group_id)
+                {
+                    state.retry_continuation = None;
+                }
                 return Ok(Some(0));
             }
+            for record in &deferred {
+                let deadline = record
+                    .deferred_peel
+                    .as_ref()
+                    .expect("deferred lifecycle normalized")
+                    .residence_deadline_monotonic_ms;
+                earliest_deadline_ms = Some(match earliest_deadline_ms {
+                    Some(current) => current.min(deadline),
+                    None => deadline,
+                });
+            }
+            last_scanned_order = page_last_order.or(last_scanned_order);
+            if !has_more {
+                break;
+            }
         }
-        let mut earliest = None;
-        for record in deferred {
-            let deadline = record
-                .deferred_peel
-                .as_ref()
-                .expect("deferred lifecycle normalized")
-                .residence_deadline_monotonic_ms;
-            let remaining = deadline.saturating_sub(now.monotonic_ms);
-            earliest = Some(earliest.map_or(remaining, |current: u64| current.min(remaining)));
+        let persisted_any = !to_persist.is_empty();
+        if !self.persist_normalized_deferred_peel_lifecycles(group_id, &to_persist)? {
+            if let Some(state) = self.deferred_peel.get_mut(group_id) {
+                state.retry_continuation = None;
+            }
+            return Ok(Some(0));
         }
-        // Finish a legacy/restart migration promptly. Each call persists at
-        // most one sweep-sized slice, avoiding an unbounded write burst.
-        Ok(normalization_pending.then_some(0).or(earliest))
+        if !persisted_any
+            && let (Some(fp), Some(after_order), Some(gen_token)) =
+                (fingerprint, last_scanned_order, storage_gen_before)
+            && self.storage.deferred_peel_metadata_generation()? == Some(gen_token)
+        {
+            self.deferred_peel
+                .entry(group_id.clone())
+                .or_default()
+                .retry_continuation = Some(DeferredPeelRetryContinuation {
+                context_fingerprint: fp,
+                clock_instance_id: clock_id,
+                storage_generation: gen_token,
+                after_order,
+                earliest_residence_deadline_ms: earliest_deadline_ms,
+            });
+        }
+        Ok(earliest_deadline_ms.map(|deadline| deadline.saturating_sub(now.monotonic_ms)))
     }
 
     /// Both halves of a deferred peel's context, from one storage walk.

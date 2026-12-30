@@ -272,10 +272,14 @@ impl SqliteAccountStorage {
     /// Tracks committed writes by other connections or processes to the
     /// protocol tables backing cached MLS groups, past peel contexts, and
     /// replay snapshots (`openmls_values`, `cgka_groups`,
-    /// `cgka_group_snapshots`, `cgka_group_state_checkpoints`) via
+    /// `cgka_group_snapshots`, `cgka_group_state_checkpoints`) plus
+    /// `PeelDeferred` `put_message` writes in `cgka_messages` (used to
+    /// invalidate cross-connection deferred-peel cursors) via
     /// `cgka_openmls_write_epoch`, cached by `PRAGMA data_version`. App-table
     /// writes on sibling connections advance `PRAGMA data_version` without
-    /// moving this epoch, avoiding cross-connection cache wipes. Each half
+    /// moving this epoch, avoiding cross-connection cache wipes; sibling
+    /// `PeelDeferred` writes advance this epoch and therefore also invalidate
+    /// sibling connections' cached MLS groups and peel contexts. Each half
     /// wraps at 2^32; a wrap between two reads of the same cache entry is not
     /// a realistic event.
     pub(crate) fn openmls_data_version(&self) -> StorageResult<u64> {

@@ -58,76 +58,80 @@ impl DeferredPeelGenerationStorage for SqliteAccountStorage {
         };
         let state_i64 =
             crate::message_state_to_i64(cgka_traits::message::MessageState::PeelDeferred);
-        self.connection.with_transaction(|| {
-            if let Some((expected_foreign, expected_overwrite)) = expected_generation {
-                let current_foreign = self.openmls_data_version()?;
-                let current_overwrite = self
-                    .deferred_peel_overwrite_gen
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                if current_foreign != expected_foreign || current_overwrite != expected_overwrite {
-                    return Ok(false);
+        self.retry_write(|| {
+            self.connection.with_transaction(|| {
+                if let Some((expected_foreign, expected_overwrite)) = expected_generation {
+                    let current_foreign = self.openmls_data_version()?;
+                    let current_overwrite = self
+                        .deferred_peel_overwrite_gen
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if current_foreign != expected_foreign
+                        || current_overwrite != expected_overwrite
+                    {
+                        return Ok(false);
+                    }
                 }
-            }
-            let conn = self.lock()?;
-            let has_tail: bool = match after_cursor_i64 {
-                None => conn
-                    .query_row_cached(
-                        "SELECT EXISTS(
+                let conn = self.lock()?;
+                let has_tail: bool = match after_cursor_i64 {
+                    None => conn
+                        .query_row_cached(
+                            "SELECT EXISTS(
                             SELECT 1 FROM cgka_messages
                             WHERE group_id = ?1 AND state = ?2
                         )",
-                        params![group_id.as_slice(), state_i64],
-                        |row| row.get(0),
-                    )
-                    .storage()?,
-                Some((after_epoch_i64, after_order_i64)) => {
-                    // Split same-epoch and later-epoch seeks so SQLite uses
-                    // `idx_cgka_messages_group_state_epoch (group_id=?, state=?, epoch=?, rowid>?)`
-                    // instead of scanning the entire retained epoch prefix.
-                    let has_same_epoch_tail: bool = conn
-                        .query_row_cached(
-                            "SELECT EXISTS(
+                            params![group_id.as_slice(), state_i64],
+                            |row| row.get(0),
+                        )
+                        .storage()?,
+                    Some((after_epoch_i64, after_order_i64)) => {
+                        // Split same-epoch and later-epoch seeks so SQLite uses
+                        // `idx_cgka_messages_group_state_epoch (group_id=?, state=?, epoch=?, rowid>?)`
+                        // instead of scanning the entire retained epoch prefix.
+                        let has_same_epoch_tail: bool = conn
+                            .query_row_cached(
+                                "SELECT EXISTS(
                                 SELECT 1 FROM cgka_messages
                                 WHERE group_id = ?1
                                   AND state = ?2
                                   AND epoch = ?3
                                   AND insert_order > ?4
                             )",
-                            params![
-                                group_id.as_slice(),
-                                state_i64,
-                                after_epoch_i64,
-                                after_order_i64,
-                            ],
-                            |row| row.get(0),
-                        )
-                        .storage()?;
-                    if has_same_epoch_tail {
-                        true
-                    } else {
-                        conn.query_row_cached(
-                            "SELECT EXISTS(
+                                params![
+                                    group_id.as_slice(),
+                                    state_i64,
+                                    after_epoch_i64,
+                                    after_order_i64,
+                                ],
+                                |row| row.get(0),
+                            )
+                            .storage()?;
+                        if has_same_epoch_tail {
+                            true
+                        } else {
+                            conn.query_row_cached(
+                                "SELECT EXISTS(
                                 SELECT 1 FROM cgka_messages
                                 WHERE group_id = ?1
                                   AND state = ?2
                                   AND epoch > ?3
                             )",
-                            params![group_id.as_slice(), state_i64, after_epoch_i64],
-                            |row| row.get(0),
-                        )
-                        .storage()?
+                                params![group_id.as_slice(), state_i64, after_epoch_i64],
+                                |row| row.get(0),
+                            )
+                            .storage()?
+                        }
                     }
+                };
+                if has_tail {
+                    return Ok(false);
                 }
-            };
-            if has_tail {
-                return Ok(false);
-            }
-            conn.execute_cached(
-                "DELETE FROM cgka_deferred_peel_generations WHERE group_id = ?1",
-                params![group_id.as_slice()],
-            )
-            .storage()?;
-            Ok(true)
+                conn.execute_cached(
+                    "DELETE FROM cgka_deferred_peel_generations WHERE group_id = ?1",
+                    params![group_id.as_slice()],
+                )
+                .storage()?;
+                Ok(true)
+            })
         })
     }
 }

@@ -1262,21 +1262,6 @@ impl<S: StorageProvider> Engine<S> {
         Ok(all_updated)
     }
 
-    pub(super) fn normalize_deferred_peel_lifecycles(
-        &self,
-        group_id: &GroupId,
-        records: &mut [DeferredMessageMetadata],
-        now: crate::convergence_clock::ConvergenceTime,
-        limit: usize,
-    ) -> Result<bool, EngineError> {
-        let mut to_persist = Vec::new();
-        let normalization_pending =
-            self.collect_normalized_deferred_peel_lifecycles(records, now, limit, &mut to_persist);
-        let all_updated =
-            self.persist_normalized_deferred_peel_lifecycles(group_id, &to_persist)?;
-        Ok(normalization_pending || !all_updated)
-    }
-
     pub(super) fn release_deferred_peel_row(
         &mut self,
         record: &MessageRecord,
