@@ -4137,6 +4137,36 @@ async fn resync_during_awaiting_confirmation_preserves_episode_and_undelivered_m
         "second resync during AwaitingConfirmation must not emit a duplicate Probe"
     );
 
+    // Fault-injection (Post-rebase R2): If the `cgka_welcomes` read fails
+    // during a second resync tap, the error MUST propagate instead of treating
+    // the live offer as gone, preserving the original episode and emitting zero
+    // Probe.
+    let phone_conn = account_database_for_fault_injection(&devices.phone_app);
+    phone_conn
+        .execute_batch("ALTER TABLE cgka_welcomes RENAME TO held_aside_welcomes")
+        .unwrap();
+    let resync_err = boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .expect_err("failed welcome read during resync must propagate instead of overwriting active episode");
+    assert!(
+        resync_err.to_string().contains("cgka_welcomes"),
+        "expected storage error naming cgka_welcomes, got: {resync_err}"
+    );
+    assert_eq!(
+        published_count(&devices.relay),
+        relay_count_before,
+        "failed welcome read during resync must not emit a duplicate Probe"
+    );
+    phone_conn
+        .execute_batch("ALTER TABLE held_aside_welcomes RENAME TO cgka_welcomes")
+        .unwrap();
+    let st_after_fault = devices.phone.group_recovery_status(&chat).unwrap();
+    assert_eq!(
+        st_after_fault.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::AwaitingConfirmation,
+        "original AwaitingConfirmation episode must remain intact after transient read failure"
+    );
+
     // Confirming the offer must still settle to `Healed` and mark the
     // confirmed-missing fork-local own message as undelivered (excluded from
     // future history exports).

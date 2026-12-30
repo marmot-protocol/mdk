@@ -381,9 +381,10 @@ impl AppClient {
     /// for `group_id`. Broadcasts a read-only `Probe` inside the trusted device
     /// group and returns the updated [`GroupRecoveryStatus`].
     ///
-    /// If an active unexpired `Probing` or `Granted` episode is already in
-    /// flight for `group_id`, this is idempotent and returns the current status
-    /// without issuing a duplicate probe or grant.
+    /// If an active unexpired `Probing`, `Granted`, or `AwaitingConfirmation`
+    /// (with a live stored rejoin offer) episode is already in flight for
+    /// `group_id`, this is idempotent and returns the current status without
+    /// issuing a duplicate probe or grant.
     pub async fn request_sibling_chat_resync(
         &mut self,
         group_id: &GroupId,
@@ -408,8 +409,8 @@ impl AppClient {
         group_id: &GroupId,
         trigger_kind: SiblingRecoveryTriggerKind,
     ) -> Result<bool, AppError> {
-        let _ = self.reconcile_installed_sibling_recovery_episodes();
-        let _ = self.retire_expired_sibling_recovery_offers();
+        self.reconcile_installed_sibling_recovery_episodes()?;
+        self.retire_expired_sibling_recovery_offers()?;
         let account = self.app.account_storage(&self.state.label)?;
         let storage = account.app_storage();
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -435,19 +436,21 @@ impl AppClient {
                 }
                 _ => existing.expires_at,
             };
-            let offer_still_live = existing.phase
-                != SiblingRecoveryEpisodePhase::AwaitingConfirmation
-                || existing
+            let offer_still_live =
+                if existing.phase != SiblingRecoveryEpisodePhase::AwaitingConfirmation {
+                    true
+                } else if let Some(expected) = existing
                     .pending_offer_welcome_id_hex
                     .as_deref()
                     .and_then(|hex_id| hex::decode(hex_id).ok())
                     .map(MessageId::new)
-                    .is_some_and(|expected| {
-                        cgka_traits::WelcomeStorage::list_welcomes(&account)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .any(|offer| offer.message_id == expected && offer.rejoin.is_some())
-                    });
+                {
+                    cgka_traits::WelcomeStorage::list_welcomes(&account)?
+                        .into_iter()
+                        .any(|offer| offer.message_id == expected && offer.rejoin.is_some())
+                } else {
+                    false
+                };
             if now < active_deadline && offer_still_live {
                 return Ok(false);
             }
@@ -1715,22 +1718,18 @@ impl AppClient {
                     // a corroborated sibling strictly ahead of our probed epoch
                     // may supersede `AlreadyConverged`. Never grant a stale or
                     // uncorroborated sibling on an older/losing fork over a
-                    // converged sibling.
-                    let eligible_candidates: Vec<ProbeCandidateRecord> =
-                        if episode.seen_already_converged {
-                            settle
-                                .candidates
-                                .iter()
-                                .filter(|candidate| {
-                                    candidate.corroborated_by_other_account
-                                        && candidate.source.epoch.0 > episode.local_epoch
-                                })
-                                .cloned()
-                                .collect()
-                        } else {
-                            settle.candidates.clone()
-                        };
-                    let Some(winner) = best_candidate(&eligible_candidates).cloned() else {
+                    // converged sibling. Since `best_candidate` already ranks
+                    // corroborated candidates first and then by descending
+                    // epoch, filtering its winner is equivalent without cloning
+                    // every candidate.
+                    let Some(winner) = best_candidate(&settle.candidates)
+                        .filter(|candidate| {
+                            !episode.seen_already_converged
+                                || (candidate.corroborated_by_other_account
+                                    && candidate.source.epoch.0 > episode.local_epoch)
+                        })
+                        .cloned()
+                    else {
                         self.close_empty_probe_episode(&storage, &group_id, &mut episode, now)?;
                         continue;
                     };
@@ -2262,17 +2261,18 @@ impl AppClient {
             // `AwaitingConfirmation`, without applying sibling delivery
             // evidence.
             let account = self.app.account_storage(&self.state.label)?;
-            let still_offered = episode
+            let still_offered = if let Some(expected) = episode
                 .pending_offer_welcome_id_hex
                 .as_deref()
                 .and_then(|hex_id| hex::decode(hex_id).ok())
                 .map(MessageId::new)
-                .is_some_and(|expected| {
-                    cgka_traits::WelcomeStorage::list_welcomes(&account)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .any(|offer| offer.message_id == expected && offer.rejoin.is_some())
-                });
+            {
+                cgka_traits::WelcomeStorage::list_welcomes(&account)?
+                    .into_iter()
+                    .any(|offer| offer.message_id == expected && offer.rejoin.is_some())
+            } else {
+                false
+            };
             if !still_offered {
                 let now = self.wall_now_seconds();
                 self.retire_superseded_awaiting_confirmation_episode(group_id, &mut episode, now)?;

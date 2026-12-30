@@ -549,7 +549,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - Coordinate trusted device-group sibling chat healing (`kind 479`, `mdk#5252`) in `client/sibling_recovery.rs`. Manual
   resync (`request_sibling_chat_resync`) and the `Unrecoverable` fast-path broadcast a read-only `Probe`, settle
   responses (4 s after the first corroborated reply, up to 20 s max, ranking `(corroborated > uncorroborated, highest
-  epoch, lowest DeviceSlotId)`), durably persist one self-signed `Grant` before sending (preventing duplicate grants on
+  epoch, lowest DeviceSlotId)`, with `already_converged` winning unless a corroborated sibling is strictly ahead of the
+  probed epoch), durably persist one self-signed `Grant` before sending (preventing duplicate grants on
   restart), enforce a durable 600 s per-`(group, target)` coordinator Commit cooldown and local epoch-gap check, reuse
   `SiblingWelcomeV4` + Policy A Blossom ratchet-tree upload/fetch, retire expired stored offers on startup and
   maintenance, queue scoped delta `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch once
