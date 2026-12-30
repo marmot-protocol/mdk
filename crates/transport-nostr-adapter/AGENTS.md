@@ -282,14 +282,13 @@ for reconnect/backoff and relay status mechanics.
   sweep's deadline cuts it first and a relay that never converges reads as no progress.
 - No NIP-67 hint proves a slice; only counting does. `more` splits, `auth` asks for authentication as an
   `auth-required:` refusal does (the finite request retries once after it; a slice still hinted stays owed), and
-  `finish` is never read. A reply retried after authentication joins two pages only when the unauthenticated attempt
-  received EVENT frames (`FiniteFetchOutcome::merged_pre_auth_page`, `first.raw_items > 0`), in which case it proves
-  nothing and the slice is asked once more, authenticated, so only that page counts (a relay that asks to
-  authenticate again stands as the `auth-required` refusal). When the pre-AUTH refusal or `auth`-hinted EOSE carried
-  zero EVENT frames, the retry ran with the full budget as one clean authenticated page and is accepted directly
-  without a third REQ. A misread `finish` would skip history while a misread `more` only costs requests. The
-  collector takes hints from nostr-sdk's typed EOSE (`RelayMessage::EndOfStoredEvents { hints }`). Do not add a
-  hint-based `SliceProof`.
+  `finish` is never read. History slice queries (`SdkSweepRelay::ask_page`) run their post-AUTH retry in
+  `AuthRetryMode::CleanFullBudget`, discarding any pre-AUTH EVENT frames (while keeping their `fetched_bytes` wire
+  accounting) and retrying on the full budget so one clean authenticated page proves or cuts the slice in 2 REQs
+  (mdk#5203); a relay that challenges that retry again stands as the `auth-required` refusal. Non-slice finite requests
+  keep `AuthRetryMode::MergeRemainingBudget`. A misread `finish` would skip
+  history while a misread `more` only costs requests. The collector takes hints from nostr-sdk's typed EOSE
+  (`RelayMessage::EndOfStoredEvents { hints }`). Do not add a hint-based `SliceProof`.
 - Every `SdkSweepRelay` REQ and every `read_back` request is a finite request (`src/finite_req.rs`), which
   `NostrSdkRelayClient::from_builder` installs under the builder's transport; a client built with `new` cannot make
   one: its sweep relays read as unreachable and `finite_requests()` returns `None`. A finite request's id starts with `ID_PREFIX`, which no SDK or adapter id does. Its REQ goes out through
@@ -327,7 +326,10 @@ for reconnect/backoff and relay status mechanics.
   collector ends (EOSE, CLOSED, a budget) charges nothing past that frame; one something else ends (cancellation,
   deadline, connection) charges every EVENT frame it was sent and did not read. An
   `auth-required:` refusal, or an EOSE carrying NIP-67 `auth`, is retried once under a new id after the client
-  authenticates; the retry spends what the first attempt left of the budget, and the reply keeps both attempts' events and counts. Authentication still
+  authenticates: non-slice requests (`AuthRetryMode::MergeRemainingBudget`) spend what the first attempt left of the
+  budget and keep both attempts' events and counts, whereas history slice queries (`AuthRetryMode::CleanFullBudget`)
+  discard pre-AUTH events and retry on the full budget as one clean authenticated page while still counting both
+  attempts' wire bytes in `fetched_bytes`. Authentication still
   under way at the deadline ends the request `TimedOut` (undecided), never as the refusal. The relay plane's own
   one-shot clients get finite requests through `FiniteRequests::install` (or `install_single_connection` for
   `reconnect(false)` pooled sockets, where the first connection close flips `is_single_connection_disconnected` and

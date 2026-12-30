@@ -154,10 +154,13 @@ pub struct FiniteReply {
     /// first one over the item budget included.
     pub raw_items: usize,
     /// The relay asked for authentication and the request was asked again
-    /// after it. When the refused or auth-hinted first attempt received EVENT
-    /// frames, the reply joins two attempts' pages; when the first attempt
-    /// received zero EVENT frames, the retry ran with the full budget as one
-    /// clean authenticated page.
+    /// after it. Non-slice requests (`fetch`, `fetch_until`, `fetch_watching`,
+    /// and exact-ID history fetches) keep pre-AUTH events and run the retry on
+    /// the remaining budget, joining both pages when the first attempt
+    /// received EVENT frames; history slice queries
+    /// (`AuthRetryMode::CleanFullBudget`) discard pre-AUTH events and run the
+    /// retry on the full budget as one clean authenticated page while still
+    /// metering both attempts' wire bytes in `fetched_bytes`.
     pub retried: bool,
     /// Valid copies read, duplicates and the first one over a budget
     /// included.
@@ -234,8 +237,19 @@ impl FiniteReply {
     }
 }
 
-/// One finite request's reply together with whether a post-AUTH retry joined
-/// EVENT frames from the unauthenticated attempt.
+/// How a finite request handles the post-AUTH retry after NIP-42 authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthRetryMode {
+    /// Keep pre-AUTH events and run the retry on the remaining item/byte
+    /// budget, merging both attempts into one reply.
+    MergeRemainingBudget,
+    /// Discard pre-AUTH events (retaining their `fetched_bytes` wire accounting)
+    /// and run the retry on the full budget as one clean authenticated page.
+    CleanFullBudget,
+}
+
+/// One finite request's reply together with its partial-reply flag and queue
+/// wait.
 #[derive(Debug)]
 pub(crate) struct FiniteFetchOutcome {
     pub(crate) reply: FiniteReply,
@@ -244,10 +258,6 @@ pub(crate) struct FiniteFetchOutcome {
     /// request may complete. An authentication that ran out of time after a
     /// complete page is not this.
     pub(crate) partial: bool,
-    /// `true` only when a post-AUTH retry ran and the first attempt received
-    /// at least one EVENT frame (`first.raw_items > 0`), meaning `reply` joins
-    /// two attempts' pages and ran its retry on a reduced leftover budget.
-    pub(crate) merged_pre_auth_page: bool,
     /// How long it waited for the queue budget.
     pub(crate) queued: Duration,
 }
@@ -1086,14 +1096,25 @@ impl FiniteRequests {
     ) -> FiniteReply {
         let mut auth = self.watch_auth(relay);
         let patience = Patience::until(deadline.min(Instant::now() + limits.timeout));
-        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, patience)
-            .await
-            .reply
+        self.fetch_watching_outcome(
+            relay,
+            filters,
+            limits,
+            cancel,
+            &mut auth,
+            patience,
+            AuthRetryMode::MergeRemainingBudget,
+        )
+        .await
+        .reply
     }
 
-    /// [`Self::fetch`] for history, returning [`FiniteFetchOutcome`] so a
-    /// caller can tell a clean zero-item post-AUTH retry from a reply that
-    /// merged pre-AUTH and post-AUTH pages.
+    /// [`Self::fetch`] for history, returning [`FiniteFetchOutcome`].
+    ///
+    /// History slice queries that require single-page coverage proof pass
+    /// [`AuthRetryMode::CleanFullBudget`] so a post-AUTH retry after nonzero
+    /// pre-AUTH events runs on the full budget as one clean authenticated page
+    /// instead of merging and forcing a third REQ (mdk#5203).
     ///
     /// `limits.timeout` bounds each wait for the relay, not the reply: every
     /// event kept restarts it, up to `total` in all, so a slow connection that
@@ -1110,12 +1131,12 @@ impl FiniteRequests {
         limits: FiniteLimits,
         total: Duration,
         cancel: &CancellationToken,
+        auth_retry: AuthRetryMode,
     ) -> FiniteFetchOutcome {
         if !self.drained(relay, limits.timeout, cancel).await {
             return FiniteFetchOutcome {
                 reply: FiniteReply::ended(FiniteEnd::Busy),
                 partial: false,
-                merged_pre_auth_page: false,
                 queued: Duration::ZERO,
             };
         }
@@ -1127,8 +1148,10 @@ impl FiniteRequests {
             wait: now + limits.timeout,
             renewal: Some((limits.timeout, now + total.max(limits.timeout))),
         };
-        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, patience)
-            .await
+        self.fetch_watching_outcome(
+            relay, filters, limits, cancel, &mut auth, patience, auth_retry,
+        )
+        .await
     }
 
     /// Wait up to `wait` for the rest of `relay`'s cut history replies. False
@@ -1200,11 +1223,23 @@ impl FiniteRequests {
         auth: &mut Option<AuthWatch>,
     ) -> FiniteReply {
         let patience = Patience::until(Instant::now() + limits.timeout);
-        self.fetch_watching_outcome(relay, filters, limits, cancel, auth, patience)
-            .await
-            .reply
+        self.fetch_watching_outcome(
+            relay,
+            filters,
+            limits,
+            cancel,
+            auth,
+            patience,
+            AuthRetryMode::MergeRemainingBudget,
+        )
+        .await
+        .reply
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal finite-request helper threading patience, auth watch, and retry mode"
+    )]
     async fn fetch_watching_outcome(
         &self,
         relay: &Relay,
@@ -1213,6 +1248,7 @@ impl FiniteRequests {
         cancel: &CancellationToken,
         auth: &mut Option<AuthWatch>,
         mut patience: Patience,
+        auth_retry: AuthRetryMode,
     ) -> FiniteFetchOutcome {
         // Admission, wire execution and any NIP-42 retry share this patience.
         let mut queued = Duration::ZERO;
@@ -1222,7 +1258,6 @@ impl FiniteRequests {
         let mut outcome = FiniteFetchOutcome {
             reply,
             partial,
-            merged_pre_auth_page: false,
             queued,
         };
         let first = &outcome.reply;
@@ -1249,21 +1284,47 @@ impl FiniteRequests {
         )
         .await
         {
-            Ok(()) => {
-                // The retry spends what the refused attempt left of the budget.
-                let left = FiniteLimits {
-                    max_items: limits.max_items.saturating_sub(first.raw_items),
-                    max_event_bytes: limits.max_event_bytes.saturating_sub(first.event_bytes),
-                    ..limits
-                };
-                let (retry, partial) = self
-                    .request(relay, &filters, left, &mut patience, &mut queued, cancel)
-                    .await;
-                outcome.partial = partial;
-                outcome.queued = queued;
-                outcome.merged_pre_auth_page = first.raw_items > 0;
-                outcome.reply = outcome.reply.then(retry);
-            }
+            Ok(()) => match auth_retry {
+                AuthRetryMode::MergeRemainingBudget => {
+                    // The retry spends what the refused attempt left of the budget.
+                    let left = FiniteLimits {
+                        max_items: limits.max_items.saturating_sub(first.raw_items),
+                        max_event_bytes: limits.max_event_bytes.saturating_sub(first.event_bytes),
+                        ..limits
+                    };
+                    let (retry, partial) = self
+                        .request(relay, &filters, left, &mut patience, &mut queued, cancel)
+                        .await;
+                    outcome.partial = partial;
+                    outcome.queued = queued;
+                    outcome.reply = outcome.reply.then(retry);
+                }
+                AuthRetryMode::CleanFullBudget => {
+                    // Discard the unauthenticated page before retrying on the full
+                    // budget so the post-AUTH reply stands alone as one clean page,
+                    // while preserving wire-byte accounting from the first attempt.
+                    let first_fetched_bytes = outcome.reply.fetched_bytes;
+                    let first_req_sent = outcome.reply.req_sent;
+                    let first_kept_bytes = outcome.reply.kept_event_bytes;
+                    outcome.reply.events.clear();
+                    if let Some(shared) = &self.1
+                        && first_kept_bytes > 0
+                    {
+                        shared
+                            .kept_left
+                            .fetch_add(first_kept_bytes, Ordering::Relaxed);
+                    }
+                    let (mut retry, partial) = self
+                        .request(relay, &filters, limits, &mut patience, &mut queued, cancel)
+                        .await;
+                    retry.retried = true;
+                    retry.fetched_bytes = retry.fetched_bytes.saturating_add(first_fetched_bytes);
+                    retry.req_sent = first_req_sent || retry.req_sent;
+                    outcome.partial = partial;
+                    outcome.queued = queued;
+                    outcome.reply = retry;
+                }
+            },
             // The refusal stands unless the wait was cut while undecided.
             Err(None) => {}
             Err(Some(end)) => outcome.reply.end = end,
@@ -2628,7 +2689,14 @@ mod tests {
         for _ in 0..3 {
             let notes = vec![Filter::new().kind(Kind::TextNote)];
             let outcome = finite
-                .fetch_history(&relay, notes, history, wait, &cancel)
+                .fetch_history(
+                    &relay,
+                    notes,
+                    history,
+                    wait,
+                    &cancel,
+                    AuthRetryMode::MergeRemainingBudget,
+                )
                 .await;
             ends.push((outcome.reply.end, outcome.partial));
         }
@@ -2681,7 +2749,14 @@ mod tests {
         let cancel = CancellationToken::new();
         let notes = || vec![Filter::new().kind(Kind::TextNote)];
         let cut = finite
-            .fetch_history(&relay, notes(), history, wait, &cancel)
+            .fetch_history(
+                &relay,
+                notes(),
+                history,
+                wait,
+                &cancel,
+                AuthRetryMode::MergeRemainingBudget,
+            )
             .await;
         assert_eq!(
             (cut.reply.end, cut.partial),
@@ -2689,8 +2764,14 @@ mod tests {
             "the relay's reply is cut"
         );
 
-        let mut waiting =
-            std::pin::pin!(finite.fetch_history(&relay, notes(), history, wait, &cancel));
+        let mut waiting = std::pin::pin!(finite.fetch_history(
+            &relay,
+            notes(),
+            history,
+            wait,
+            &cancel,
+            AuthRetryMode::MergeRemainingBudget,
+        ));
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         finite.begin_shutdown();
         let ended = waiting.await.reply.end;
@@ -3287,6 +3368,7 @@ mod tests {
                     limits(max_items, 1 << 20),
                     Duration::ZERO,
                     &CancellationToken::new(),
+                    AuthRetryMode::MergeRemainingBudget,
                 )
                 .await;
             let reply = outcome.reply;
@@ -3295,8 +3377,48 @@ mod tests {
             assert_eq!(reply.events, kept, "{case}");
             assert_eq!(reply.raw_items, 2, "{case}");
             assert!(reply.retried, "{case}");
-            assert!(outcome.merged_pre_auth_page, "{case}");
             assert!(!reply.auth, "{case}: the retry's reply holds nothing back");
+            client.shutdown().await;
+            server.abort();
+        }
+    }
+
+    /// With `AuthRetryMode::CleanFullBudget`, a post-AUTH retry discards the
+    /// pre-AUTH page, runs on the full item and byte budgets, keeps only the
+    /// authenticated page's counts/retained bytes, and still meters both
+    /// attempts' wire bytes in `fetched_bytes` (mdk#5203).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clean_auth_retry_uses_full_budget_and_meters_both_attempts() {
+        let keys = Keys::generate();
+        let [a, b] = ["a", "b"].map(|content| note(&keys, content));
+        let a_bytes = a.as_json().len();
+        let b_bytes = b.as_json().len();
+        for asks in [AuthAsk::Refusal, AuthAsk::Hint] {
+            let (url, server) = refusing_relay(asks, a.clone(), b.clone()).await;
+            let (finite, client) = client_on(Some(Keys::generate()), &url).await;
+            let relay = client.relay(&url).await.unwrap().unwrap();
+            // Budget fits only `b` (1 item, exact `b_bytes`): a reduced-budget
+            // retry would hit ItemLimit/ByteLimit, while CleanFullBudget succeeds.
+            let outcome = finite
+                .fetch_history(
+                    &relay,
+                    vec![Filter::new().kind(Kind::TextNote)],
+                    limits(1, b_bytes),
+                    Duration::ZERO,
+                    &CancellationToken::new(),
+                    AuthRetryMode::CleanFullBudget,
+                )
+                .await;
+            let reply = outcome.reply;
+            assert_eq!(reply.end, FiniteEnd::Eose, "{asks:?}");
+            assert_eq!(reply.events, vec![b.clone()], "{asks:?}");
+            assert_eq!(reply.raw_items, 1, "{asks:?}");
+            assert_eq!(reply.received_items, 1, "{asks:?}");
+            assert_eq!(reply.event_bytes, b_bytes, "{asks:?}");
+            assert_eq!(reply.kept_event_bytes, b_bytes, "{asks:?}");
+            assert_eq!(reply.fetched_bytes, (a_bytes + b_bytes) as u64, "{asks:?}");
+            assert!(reply.retried, "{asks:?}");
+            assert!(!reply.auth, "{asks:?}");
             client.shutdown().await;
             server.abort();
         }
@@ -3420,12 +3542,12 @@ mod tests {
                 limits(10, 1 << 20),
                 Duration::ZERO,
                 &cancel,
+                AuthRetryMode::MergeRemainingBudget,
             )
             .await;
         assert_eq!(outcome.reply.end, FiniteEnd::Eose);
         assert_eq!(outcome.reply.events, vec![stored]);
         assert!(outcome.reply.retried);
-        assert!(!outcome.merged_pre_auth_page);
         client.shutdown().await;
 
         let (finite, client) = client_on(None, &url).await;
@@ -3606,7 +3728,14 @@ mod tests {
             async move {
                 let notes = vec![Filter::new().kind(Kind::TextNote)];
                 finite
-                    .fetch_history(&sdk_relay, notes, history, wait, &cancel)
+                    .fetch_history(
+                        &sdk_relay,
+                        notes,
+                        history,
+                        wait,
+                        &cancel,
+                        AuthRetryMode::MergeRemainingBudget,
+                    )
                     .await
             }
         });

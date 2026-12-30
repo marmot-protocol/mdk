@@ -952,11 +952,11 @@ async fn authenticating_sweep(
     (sdk, relay)
 }
 
-/// A slice retried after authentication carries two pages: the one the
-/// relay answered while holding events back, and the authenticated one
-/// (mdk#3689). Counting them as one would teach a relay with no published
-/// cap one larger than it is, and the next clamped page would then pass as
-/// complete. Only a fresh authenticated page proves, so no slice is covered
+/// Counting pre-AUTH events together with the authenticated retry would teach
+/// a relay with no published cap one larger than it is, and the next clamped
+/// page would then pass as complete (mdk#3689). Because history slices discard
+/// pre-AUTH events and retry on the full budget as one clean authenticated
+/// page (mdk#5203), only that authenticated page counts, no slice is covered
 /// without every event in it, and the cap learned is the relay's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slice_retried_after_authentication_proves_nothing() {
@@ -1010,9 +1010,9 @@ async fn a_slice_retried_after_authentication_proves_nothing() {
 /// A one-second slice cannot split, so a reply retried after authentication
 /// there must not fall through to NIP-77 (mdk#3689): on a relay without it,
 /// that records a second the relay cannot prove while the authenticated
-/// relay would answer it. A fresh authenticated page proves it by count,
-/// also when the retry ran out of what the first attempt left of the budget:
-/// a relay that sent the whole second before asking to authenticate.
+/// relay would answer it. Running the post-AUTH retry on the full budget as
+/// one clean authenticated page (mdk#5203) proves it by count even when the
+/// relay sent the whole second before asking to authenticate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_one_second_slice_retried_after_authentication_is_proven() {
     let keys = Keys::generate();
@@ -1048,18 +1048,17 @@ async fn a_one_second_slice_retried_after_authentication_is_proven() {
     }
 }
 
-/// A relay that challenges the fresh ask again leaves its retry on what that
-/// ask's first attempt left of the budget, so the retry's cut proves nothing
-/// either: the slice stands as an `auth-required` refusal and stays owed,
-/// rather than a second the relay cannot prove (mdk#3689).
+/// A relay that challenges the clean authenticated retry again stands as an
+/// `auth-required` refusal and leaves the slice owed, rather than retrying a
+/// second time or recording a second the relay cannot prove (mdk#3689, mdk#5203).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_ask_challenged_again_stands_as_a_refusal() {
     let keys = Keys::generate();
     let stored = (0..6)
         .map(|n| group_event(&keys, GROUP, T0 + 10, n))
         .collect::<Vec<_>>();
-    // REQ 1 and the fresh ask (REQ 3) are challenged; each retry is cut.
-    let (url, server) = auth_gated_clamping_relay(stored, &[1, 3], 6, 500).await;
+    // REQ 1 and the clean authenticated retry (REQ 2) are both challenged.
+    let (url, server) = auth_gated_clamping_relay(stored, &[1, 2], 6, 500).await;
     let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
     let store = MemoryStore::default();
     let mut sink = Sink::default();
@@ -1172,6 +1171,339 @@ async fn zero_item_auth_retry_does_not_discard_page_or_issue_third_req() {
             expected_bytes,
             "{case}: page bytes must be fetched and metered once"
         );
+        sdk.shutdown().await;
+        server.abort();
+    }
+}
+
+/// A slice receiving nonzero pre-AUTH events followed by `CLOSED auth-required:`
+/// or a NIP-67 `EOSE ["auth"]` hint must retry once with the full budget as a
+/// clean authenticated page (2 REQs total, not 3), metering all wire EVENT
+/// bytes read across both attempts for both single-route and batched slices
+/// (mdk#5203).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nonzero_pre_auth_slice_retry_completes_in_two_reqs_with_clean_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let group_a = GROUP;
+    let group_b = [0x22; 32];
+
+    for (case, use_closed_refusal, batched) in [
+        ("single_closed_auth_required", true, false),
+        ("single_eose_auth_hint", false, false),
+        ("batched_closed_auth_required", true, true),
+        ("batched_eose_auth_hint", false, true),
+    ] {
+        let keys = Keys::generate();
+        let stored = (0..6)
+            .map(|n| {
+                let group = if batched && n % 2 == 1 {
+                    group_b
+                } else {
+                    group_a
+                };
+                group_event(&keys, group, T0 + 10 + n as u64, n)
+            })
+            .collect::<Vec<_>>();
+        let pre_auth_events: Vec<Event> = stored.iter().take(2).cloned().collect();
+        let expected_bytes: u64 = pre_auth_events
+            .iter()
+            .chain(stored.iter())
+            .map(|e| e.as_json().len() as u64)
+            .sum();
+
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let sent_events = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let sent_events_server = sent_events.clone();
+        let pre_auth_server = pre_auth_events.clone();
+        let all_events_server = stored.clone();
+
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let mut frames = pre_auth_server
+                    .iter()
+                    .map(|event| serde_json::json!(["EVENT", id, event]))
+                    .collect::<Vec<_>>();
+                sent_events_server.fetch_add(frames.len(), Ordering::SeqCst);
+                frames.push(serde_json::json!(["AUTH", "challenge-1"]));
+                frames.push(if use_closed_refusal {
+                    serde_json::json!(["CLOSED", id, "auth-required: sign in"])
+                } else {
+                    serde_json::json!(["EOSE", id, ["auth"]])
+                });
+                frames
+            } else {
+                let mut frames = all_events_server
+                    .iter()
+                    .rev()
+                    .map(|event| serde_json::json!(["EVENT", id, event]))
+                    .collect::<Vec<_>>();
+                sent_events_server.fetch_add(frames.len(), Ordering::SeqCst);
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
+            }
+        })
+        .await;
+
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        if batched {
+            let reply = relay
+                .fetch_group_batch_slice(GroupBatchSliceQuery {
+                    nostr_group_ids: vec![group_a, group_b],
+                    since: T0,
+                    until: T0 + 100,
+                    limit: Some(10),
+                })
+                .await
+                .expect("SdkSweepRelay supports group batching");
+            let SliceReply::Answered {
+                events,
+                received,
+                more,
+            } = reply
+            else {
+                panic!("{case}: expected Answered, got {reply:?}");
+            };
+            assert_eq!(received, 6, "{case}");
+            assert!(!more, "{case}");
+            assert_eq!(event_ids(&events), event_ids(&stored), "{case}");
+        } else {
+            let mut sink = Sink::default();
+            let report = sink
+                .sweep(
+                    &relay,
+                    SweepRange {
+                        since: T0,
+                        until: T0 + 100,
+                    },
+                    &MemoryStore::default(),
+                )
+                .await;
+            assert_eq!(report.end, SweepEnd::Finished, "{case}: {report:?}");
+            assert!(
+                matches!(
+                    report.covered.as_slice(),
+                    [slice] if matches!(slice.proof, SliceProof::BelowCap { received: 6, cap: 10 })
+                ),
+                "{case}: {report:?}"
+            );
+            assert_eq!(event_ids(&sink.events), event_ids(&stored), "{case}");
+        }
+
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            2,
+            "{case}: expected 1 challenged REQ + 1 clean authenticated retry, no 3rd REQ"
+        );
+        assert_eq!(
+            sent_events.load(Ordering::SeqCst),
+            8,
+            "{case}: expected 2 pre-AUTH + 6 post-AUTH EVENT frames, not a third-REQ refetch"
+        );
+        assert_eq!(
+            relay.take_fetched_bytes(),
+            expected_bytes,
+            "{case}: fetched_bytes must meter pre-AUTH and clean post-AUTH wire bytes once"
+        );
+        sdk.shutdown().await;
+        server.abort();
+    }
+}
+
+/// On a nonzero pre-AUTH slice retry, the clean authenticated retry runs on the
+/// full item and byte budgets and preserves cut limits and NIP-67 `more` hints
+/// without issuing a third REQ (mdk#5203).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nonzero_pre_auth_slice_retry_enforces_full_budget_cut_and_more_hint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let keys = Keys::generate();
+    let stored = (0..6)
+        .map(|n| group_event(&keys, GROUP, T0 + 10 + n as u64, n))
+        .collect::<Vec<_>>();
+    let pre_auth: Vec<Event> = stored.iter().take(2).cloned().collect();
+    let post_auth_bytes: usize = stored.iter().map(|e| e.as_json().len()).sum();
+
+    // 1. ItemLimit cut on the clean full-budget retry (cap=4 => max_items=5,
+    //    relay sends 6 events after AUTH): cuts in 2 REQs and returns more=true.
+    {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let pre = pre_auth.clone();
+        let all = stored.clone();
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let mut frames = pre
+                    .iter()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["AUTH", "challenge-cut"]));
+                frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+                frames
+            } else {
+                let mut frames = all
+                    .iter()
+                    .rev()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(4)).await;
+        let reply = relay
+            .fetch_slice(SliceQuery {
+                route: SweepRoute::Group {
+                    nostr_group_id: GROUP,
+                },
+                since: T0,
+                until: T0 + 100,
+                limit: Some(4),
+            })
+            .await;
+        assert!(
+            matches!(
+                reply,
+                SliceReply::Answered {
+                    ref events,
+                    received: usize::MAX,
+                    more: true
+                } if events.is_empty()
+            ),
+            "expected ItemLimit cut to map to Answered(received=MAX, more=true), got {reply:?}"
+        );
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 2. Byte budget fits the 6 post-AUTH events alone, not pre-AUTH + post-AUTH:
+    //    clean full-budget retry succeeds in 2 REQs instead of cutting.
+    //    When the post-AUTH page itself exceeds the byte budget (post_auth_bytes - 1),
+    //    it cuts cleanly in 2 REQs with `received: usize::MAX, more: true`.
+    for (byte_budget, expect_cut) in [(post_auth_bytes, false), (post_auth_bytes - 1, true)] {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let pre = pre_auth.clone();
+        let all = stored.clone();
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let mut frames = pre
+                    .iter()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["AUTH", "challenge-bytes"]));
+                frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+                frames
+            } else {
+                let mut frames = all
+                    .iter()
+                    .rev()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let relay = relay.with_reply_max_bytes(byte_budget);
+        let reply = relay
+            .fetch_slice(SliceQuery {
+                route: SweepRoute::Group {
+                    nostr_group_id: GROUP,
+                },
+                since: T0,
+                until: T0 + 100,
+                limit: Some(10),
+            })
+            .await;
+        if expect_cut {
+            assert!(
+                matches!(
+                    reply,
+                    SliceReply::Answered {
+                        ref events,
+                        received: usize::MAX,
+                        more: true
+                    } if events.is_empty()
+                ),
+                "expected ByteLimit cut to map to Answered(received=MAX, more=true), got {reply:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    reply,
+                    SliceReply::Answered {
+                        ref events,
+                        received: 6,
+                        more: false
+                    } if event_ids(events) == event_ids(&stored)
+                ),
+                "clean retry should have full byte budget, got {reply:?}"
+            );
+        }
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 3. NIP-67 `more` hint on the clean post-AUTH retry surfaces `more: true`
+    //    in 2 REQs without a third REQ.
+    {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let pre = pre_auth;
+        let all = stored.clone();
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let mut frames = pre
+                    .iter()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["AUTH", "challenge-more"]));
+                frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+                frames
+            } else {
+                let mut frames = all
+                    .iter()
+                    .rev()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id, ["more"]]));
+                frames
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice(SliceQuery {
+                route: SweepRoute::Group {
+                    nostr_group_id: GROUP,
+                },
+                since: T0,
+                until: T0 + 100,
+                limit: Some(10),
+            })
+            .await;
+        assert!(
+            matches!(
+                reply,
+                SliceReply::Answered {
+                    ref events,
+                    received: 6,
+                    more: true
+                } if event_ids(events) == event_ids(&stored)
+            ),
+            "expected more=true from clean retry, got {reply:?}"
+        );
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
         sdk.shutdown().await;
         server.abort();
     }
