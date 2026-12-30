@@ -923,7 +923,7 @@ pub(crate) enum GroupsCommand {
     },
     #[command(
         name = "resync-from-device",
-        about = "Request trusted device-group sibling chat resync for a group from another linked device"
+        about = "Request trusted device-group sibling chat resync from another linked device (requires wnd)"
     )]
     ResyncFromDevice {
         #[arg(help = "Group id to resync")]

@@ -505,6 +505,11 @@ fn sibling_chat_recovery_maps_every_variant_and_preflights_request_resync() {
     use crate::secret_store::{MarmotSecretStore, MarmotSecretStoreStatus};
     use std::ffi::{CString, c_char, c_void};
 
+    // Client creation allocates through the process-wide alloc-audit counter;
+    // hold the shared test lock for the entire client lifecycle so parallel
+    // allocation-audited tests do not observe transient allocations.
+    let _guard = crate::memory::audit::test_lock();
+
     for (ffi, expected) in [
         (
             SiblingChatRecoveryTriggerFfi::Manual,

@@ -14,7 +14,7 @@ use marmot_app::{
 };
 use serde_json::{Value, json};
 
-use crate::commands::CommandContext;
+use crate::commands::{CommandContext, RuntimeHost};
 use crate::{
     CommandOutput, GroupCommand, GroupsCommand, MaintenancePolicySetting, WnError,
     ensure_signing_capable, ensure_signing_ready, group_json, group_list_plain, group_show_output,
@@ -1097,6 +1097,9 @@ async fn groups_command_once(
             })
         }
         GroupsCommand::ResyncFromDevice { group_id } => {
+            if matches!(ctx.host, RuntimeHost::OneShot) {
+                return Err(WnError::GroupResyncRequiresDaemon);
+            }
             let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let status = runtime
                 .request_sibling_chat_resync(&account.label, &group_id)
@@ -3008,18 +3011,21 @@ mod tests {
     }
 
     #[test]
-    fn resync_from_device_parses_and_runs_on_runtime() {
-        use clap::Parser;
-        let cli =
-            crate::Cli::try_parse_from(["wn", "groups", "resync-from-device", &"ab".repeat(16)])
-                .expect("parse resync-from-device");
-        assert!(crate::commands::runs_on_runtime(&cli.command));
-        assert!(matches!(
-            cli.command,
-            crate::Command::Groups {
-                command: GroupsCommand::ResyncFromDevice { ref group_id },
-                ..
-            } if group_id == &"ab".repeat(16)
-        ));
+    fn group_resync_requires_daemon_renders_command_specific_error() {
+        let resync = crate::wn_error_json(&WnError::GroupResyncRequiresDaemon);
+        let devices = crate::wn_error_json(&WnError::DevicesRequireDaemon);
+        assert_eq!(resync["code"], "daemon_required");
+        assert!(
+            resync["message"]
+                .as_str()
+                .is_some_and(|msg| msg.starts_with("groups resync-from-device")),
+            "expected resync-specific message, got: {resync}"
+        );
+        assert_ne!(resync["message"], devices["message"]);
+        assert!(
+            resync["repair"]["start"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("wn daemon start"))
+        );
     }
 }

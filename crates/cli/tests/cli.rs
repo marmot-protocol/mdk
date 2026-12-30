@@ -8691,10 +8691,19 @@ fn groups_recovery_quarantine_welcome_and_management_inspection_have_stable_cont
 fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() {
     use nostr::prelude::{Keys, ToBech32};
 
-    // 1. Single-device account without a linked trusted device group:
-    // `recovery-status` omits `sibling_recovery`, and `resync-from-device`
-    // rejects with `roster_unsupported` (WN_DEVICE_GROUPS=0) or
-    // `not_trusted_device_group` (default) across both one-shot and daemon.
+    fn configure_settlement(command: &mut Command) -> &mut Command {
+        if cfg!(feature = "test-policy-overrides") {
+            command.env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
+        } else {
+            command.env_remove("WN_DEV_SETTLEMENT_QUIESCENCE_MS")
+        }
+    }
+
+    // 1. Single-device account without a running daemon or linked trusted
+    // device group: `recovery-status` omits `sibling_recovery`, one-shot
+    // `resync-from-device` fails with `daemon_required`, and daemon-backed
+    // `resync-from-device` rejects with `roster_unsupported` (WN_DEVICE_GROUPS=0)
+    // or `not_trusted_device_group` (before any device link).
     let single_home = tempfile::tempdir().expect("tempdir");
     let (alice, _bob, created) = create_pair_group(single_home.path(), "groups", "sibling-resync");
     let group_id = created["group_id"].as_str().expect("group id");
@@ -8708,22 +8717,41 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
     );
     assert!(!before_plain.contains("sibling_recovery"));
 
-    let disabled_output = wn(single_home.path())
-        .env("WN_DEVICE_GROUPS", "0")
-        .args([
-            "--account",
-            &alice,
-            "groups",
-            "resync-from-device",
-            group_id,
-        ])
-        .output()
-        .expect("wn resync-from-device with device groups disabled");
-    let disabled = checked_json(disabled_output, &["groups", "resync-from-device"], false);
-    assert_eq!(disabled["code"], "roster_unsupported");
+    let one_shot_refused = alice_cli.error(&["groups", "resync-from-device", group_id]);
+    assert_eq!(one_shot_refused["code"], "daemon_required");
+    assert!(
+        one_shot_refused["repair"]["start"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("wn daemon start"))
+    );
 
-    let no_dg = alice_cli.error(&["groups", "resync-from-device", group_id]);
+    let disabled_socket = single_home.path().join("disabled-dev").join("wnd.sock");
+    let disabled_daemon = DaemonGuard::start(&disabled_socket, |wnd| {
+        configure_settlement(
+            local_daemon(wnd, single_home.path(), test_relay_url()).env("WN_DEVICE_GROUPS", "0"),
+        )
+    });
+    let disabled_sock_arg = disabled_socket.to_str().expect("disabled socket");
+    wait_for_daemon_worker_startup(single_home.path(), disabled_sock_arg, &alice);
+    let disabled = cli(single_home.path())
+        .socket(disabled_sock_arg)
+        .account(&alice)
+        .error(&["groups", "resync-from-device", group_id]);
+    assert_eq!(disabled["code"], "roster_unsupported");
+    stop_owned_test_daemon(disabled_daemon);
+
+    let single_socket = single_home.path().join("single-dev").join("wnd.sock");
+    let single_daemon = DaemonGuard::start(&single_socket, |wnd| {
+        configure_settlement(local_daemon(wnd, single_home.path(), test_relay_url()))
+    });
+    let single_sock_arg = single_socket.to_str().expect("single socket");
+    wait_for_daemon_worker_startup(single_home.path(), single_sock_arg, &alice);
+    let no_dg = cli(single_home.path())
+        .socket(single_sock_arg)
+        .account(&alice)
+        .error(&["groups", "resync-from-device", group_id]);
     assert_eq!(no_dg["code"], "not_trusted_device_group");
+    stop_owned_test_daemon(single_daemon);
 
     // 2. Two linked devices sharing a trusted device group: `resync-from-device`
     // succeeds through `wnd`, surfaces `sibling_recovery` in JSON and human
@@ -8741,16 +8769,17 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
         .zip(&sockets)
         .map(|(home, socket)| {
             DaemonGuard::start(socket, |wnd| {
-                wnd.arg("--home")
-                    .arg(home.path())
-                    .arg("--secret-store")
-                    .arg("file")
-                    .arg("--discovery-relays")
-                    .arg(relay.url())
-                    .arg("--default-account-relays")
-                    .arg(relay.url())
-                    .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-                    .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
+                configure_settlement(
+                    wnd.arg("--home")
+                        .arg(home.path())
+                        .arg("--secret-store")
+                        .arg("file")
+                        .arg("--discovery-relays")
+                        .arg(relay.url())
+                        .arg("--default-account-relays")
+                        .arg(relay.url())
+                        .env("WN_ALLOW_LOOPBACK_RELAYS", "1"),
+                )
             })
         })
         .collect();

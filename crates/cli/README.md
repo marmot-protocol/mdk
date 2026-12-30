@@ -433,11 +433,14 @@ or `post_join_rotation_pending_retryable`); a pending post-join rotation does no
 **Recovery and rejoin.** Consent is branch-bound. `groups recovery-status` returns the durable snapshot
 (`automatic_recovery_failed`, `pending_reinvites`, `failed_reinvites`, `rejoin_invitations` with each offer's
 `welcome_id_hex`, authenticated `welcomer_account_id_hex`, `epoch`, and `local_state_token`, `history_may_be_incomplete`,
-`history_notice_ids`, and optional `sibling_recovery`). `groups resync-from-device <group-hex>` broadcasts a read-only
-probe inside the account's trusted device group to heal a lagging or forked chat from another linked device and returns
-that same `GroupRecoveryStatus` JSON envelope (idempotent while an unexpired `probing`, `granted`, or
-`awaiting_confirmation` episode is in flight; fails with `roster_unsupported`, `not_trusted_device_group`, or
-`device_group_forbidden` when device-group healing is unavailable or targets the device group itself). When present,
+`history_notice_ids`, and optional `sibling_recovery`). `groups resync-from-device <group-hex>` requires a running
+`wnd` daemon (fails with `daemon_required` in one-shot mode because the probe/grant/Welcome exchange finishes
+asynchronously in the daemon's account worker): it attempts to broadcast a read-only probe inside the account's trusted
+device group to heal a lagging or forked chat from another linked device and returns that same `GroupRecoveryStatus`
+JSON envelope (idempotent while an unexpired `probing`, `granted`, or `awaiting_confirmation` episode is in flight;
+check `sibling_recovery.state` on success because it may already report `no_healthy_sibling` or `failed`; fails with
+`roster_unsupported`, `not_trusted_device_group`, `device_group_forbidden`, or `sender_not_tagged` when device-group
+healing is unavailable, targets the device group itself, or this device's leaf is not yet tagged). When present,
 `sibling_recovery` reports `state` (`probing`, `granted`, `awaiting_confirmation`, `healed`, `already_converged`,
 `requires_admin_resync`, `no_healthy_sibling`, `fallback_nip59`, or `failed`), `trigger` (`manual`, `unrecoverable`, or
 `automatic`), `started_at`, `updated_at`, `confirmed_missing_own_message_ids`, `delivery_unverified`, and
