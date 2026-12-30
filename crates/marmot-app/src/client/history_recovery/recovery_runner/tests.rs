@@ -746,6 +746,11 @@ impl Gate {
         self.hold_from.store(index, Ordering::SeqCst);
     }
 
+    fn release_to(&self, index: usize) {
+        self.hold_from.store(index, Ordering::SeqCst);
+        self.opened.notify_waiters();
+    }
+
     fn open(&self) {
         self.hold_from.store(usize::MAX, Ordering::SeqCst);
         self.opened.notify_waiters();

@@ -631,6 +631,10 @@ struct Signals {
     /// so coalesced EOSE+`CLOSED` sequences between two surveys still renew
     /// the affected unit's window and refresh paused status.
     ended_live_tails: Arc<Mutex<EndedLiveTails>>,
+    /// Generation counter incremented whenever a comparison lane commits newly
+    /// staged events so concurrent clean completions on other relays
+    /// invalidate `cached_rechecks` immediately and run admission (mdk#5208).
+    staged_events: Arc<AtomicU64>,
     /// Generation counter incremented only by explicit
     /// [`RecoveryRunnerHandle::bump`] calls so routine non-window wakes (live
     /// EOSE fence tickets, single-relay reconnects, route changes) wake the
@@ -658,6 +662,7 @@ impl Signals {
         Self {
             reconnected: Mutex::default(),
             late_findings: AtomicU64::new(0),
+            staged_events: Arc::new(AtomicU64::new(0)),
             connectivity_restored,
             ended_live_tails,
             renew_windows: AtomicU64::new(0),
@@ -722,6 +727,25 @@ impl Heard {
         latest
     }
 
+    /// Non-blocking check for whether any silent cooling relay has been heard
+    /// from since its recorded failure second. Clears `silent` when true so
+    /// subsequent polls wait for the next survey to repopulate it.
+    fn has_spoken(&mut self) -> bool {
+        if self.silent.is_empty() {
+            return false;
+        }
+        let latest = self.latest();
+        if self
+            .silent
+            .iter()
+            .any(|(relay, failed_at)| latest.get(relay) > Some(failed_at))
+        {
+            self.silent.clear();
+            return true;
+        }
+        false
+    }
+
     /// Resolves once a silent relay is heard from, and then not again before
     /// the next survey; or never once its pool is gone.
     async fn spoke(heard: &mut Option<Self>) {
@@ -729,13 +753,7 @@ impl Heard {
             let Some(open) = heard.as_mut().filter(|open| !open.silent.is_empty()) else {
                 return std::future::pending().await;
             };
-            let latest = open.latest();
-            if open
-                .silent
-                .iter()
-                .any(|(relay, failed_at)| latest.get(relay) > Some(failed_at))
-            {
-                open.silent.clear();
+            if open.has_spoken() {
                 return;
             }
             if open.feed.changed().await.is_err() {
@@ -1149,17 +1167,16 @@ const MAX_CACHED_RECHECK_PLAN_AGE_SECS: u64 = 60;
 struct CachedRecheckPlan {
     rechecks: Vec<Candidate>,
     probe_due: Option<u64>,
-    paused_until: Option<u64>,
     /// Raw watch-channel hints captured before `prepare_pick` merges
     /// `survey.held_frames` and `survey.window`, so an open conversation
     /// (`survey.window`) does not defeat cache reuse.
     raw_hints: PriorityHints,
     surveyed_at: u64,
     admission_due: Option<u64>,
-    wake_scope: WakeScope,
     wake_gen: u64,
     connectivity_gen: u64,
     renew_windows_gen: u64,
+    staged_events_gen: u64,
     fence_due: Option<u64>,
 }
 
@@ -1412,6 +1429,9 @@ struct PreparedPick {
     /// Wake generation snapshotted BEFORE the async survey turn so any wake
     /// arriving during the survey invalidates cached recheck reuse (mdk#5208).
     wake_gen: u64,
+    /// Staged-events generation snapshotted BEFORE admission/survey so any
+    /// concurrent lane staging events invalidates cached recheck reuse.
+    staged_events_gen: u64,
     raw_hints: PriorityHints,
     hints: PriorityHints,
     admission_due: Option<u64>,
@@ -2232,8 +2252,15 @@ impl<H: RunnerHost> LaneContext<H> {
             async move {
                 match &plan.compare {
                     Some(compared) => {
-                        let (report, facts) =
-                            compare::run(host, compared, deadline, &preempt, &policy).await;
+                        let (report, facts) = compare::run(
+                            host,
+                            compared,
+                            deadline,
+                            &preempt,
+                            &policy,
+                            Some(Arc::clone(&self.signals.staged_events)),
+                        )
+                        .await;
                         (report, Some(facts))
                     }
                     None => {
@@ -2683,7 +2710,17 @@ impl<H: RunnerHost> LaneContext<H> {
         let (report, facts) =
             run_preemptible(&req.cancel, req.pass.as_ref(), pause_preempt, |preempt| {
                 let compare = &plan.compare;
-                async move { compare::run(&*self.host, compare, deadline, &preempt, &policy).await }
+                async move {
+                    compare::run(
+                        &*self.host,
+                        compare,
+                        deadline,
+                        &preempt,
+                        &policy,
+                        Some(Arc::clone(&self.signals.staged_events)),
+                    )
+                    .await
+                }
             })
             .await;
         let report = preempted_by_transport_stop(&*self.host, report);
@@ -3112,6 +3149,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         in_flight: &mut InFlightLanes,
     ) -> bool {
         let keep_recheck_cache = !outcome.would_not_compare
+            && !outcome.meta.heard_retry
+            && outcome.meta.probe_since.is_none()
             && matches!(
                 &outcome.result,
                 LaneResult::Ran { settled, .. }
@@ -3120,6 +3159,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             unit.candidate.recheck
                                 && unit.recheck_complete
                                 && !unit.recheck_caps_rearmed
+                                && unit.candidate.relay_cooldown.is_none()
+                                && unit.candidate.relay_unreachable_streak == 0
+                                && !unit.candidate.route_demoted
                                 && unit
                                     .report
                                     .as_ref()
@@ -3463,6 +3505,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         pass: Option<&PassBound>,
     ) -> Result<PreparedPick, PrepareExit> {
         let wake_gen = *self.wake.borrow();
+        let staged_events_gen = self.signals.staged_events.load(Ordering::Acquire);
         let raw_hints = self.hints.borrow().clone();
         let admission::Drained {
             due: admission_due,
@@ -3749,6 +3792,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             survey,
             stored_cooldowns,
             wake_gen,
+            staged_events_gen,
             raw_hints,
             hints,
             admission_due,
@@ -3791,16 +3835,20 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     ) -> Option<PrepareExit> {
         self.cached_rechecks.as_ref()?;
         self.note_reconnects();
+        if self.heard.as_mut().is_some_and(Heard::has_spoken) {
+            self.cached_rechecks = None;
+            return None;
+        }
         let plan = self.cached_rechecks.as_ref()?;
         let now = self.host.now_seconds();
         let current_scope = self.effective_wake_scope(None);
         let connectivity_gen = self.signals.connectivity_restored.load(Ordering::Acquire);
         let renew_windows_gen = self.signals.renew_windows.load(Ordering::Acquire);
+        let staged_events_gen = self.signals.staged_events.load(Ordering::Acquire);
         let current_fence_due = self.host.next_fence_expiration();
         let still_valid = !self.cancel.is_cancelled()
             && !*self.paused.borrow()
             && current_scope == WakeScope::AllDebt
-            && current_scope == plan.wake_scope
             && *self.wake.borrow() == plan.wake_gen
             && !self.wake.has_changed().unwrap_or(false)
             && *self.hints.borrow() == plan.raw_hints
@@ -3808,6 +3856,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             && now.saturating_sub(plan.surveyed_at) <= MAX_CACHED_RECHECK_PLAN_AGE_SECS
             && connectivity_gen == plan.connectivity_gen
             && renew_windows_gen == plan.renew_windows_gen
+            && staged_events_gen == plan.staged_events_gen
             && self.reconnected().is_empty()
             && self.survey_failures == 0
             && self.reconnect_failures == 0
@@ -3822,8 +3871,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             && current_fence_due == plan.fence_due
             && plan.fence_due.is_none_or(|due| now < due)
             && plan.admission_due.is_none_or(|due| now < due)
-            && plan.probe_due.is_none_or(|due| now < due)
-            && plan.paused_until.is_none_or(|until| now >= until);
+            && plan.probe_due.is_none_or(|due| now < due);
         if !still_valid {
             self.cached_rechecks = None;
             return None;
@@ -3887,6 +3935,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let PreparedPick {
             mut survey,
             wake_gen,
+            staged_events_gen,
             raw_hints,
             hints,
             admission_due,
@@ -3913,20 +3962,19 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let can_cache_rechecks = wake_scope == WakeScope::AllDebt
             && survey.candidates.is_empty()
             && !survey.rechecks.is_empty()
+            && survey.paused_until.is_none()
             && self.survey_failures == 0
             && self.reconnect_failures == 0
             && !self.admission.is_backing_off(now)
             && self.pending_ended_tail_routes.is_empty()
             && !self.pending_ended_tail_all
-            && self.pending_capture_status_routes.is_empty()
-            && survey.paused_until.is_none_or(|until| now >= until);
+            && self.pending_capture_status_routes.is_empty();
         let in_flight_groups = in_flight.group_keys();
         let (picked, next_due) = if can_cache_rechecks {
             survey
                 .rechecks
                 .retain(|candidate| !in_flight.unit_keys.contains(&candidate.key));
             let probe_due = survey.probe_due;
-            let paused_until = survey.paused_until;
             match select::pick_rechecks_many(
                 &mut survey.rechecks,
                 &mut self.memory,
@@ -3942,14 +3990,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         self.cached_rechecks = Some(CachedRecheckPlan {
                             rechecks: survey.rechecks,
                             probe_due,
-                            paused_until,
                             raw_hints,
                             surveyed_at: now,
                             admission_due,
-                            wake_scope,
                             wake_gen,
                             connectivity_gen: self.seen_connectivity_restored,
                             renew_windows_gen: self.seen_renew_windows,
+                            staged_events_gen,
                             fence_due: self.host.next_fence_expiration(),
                         });
                     }

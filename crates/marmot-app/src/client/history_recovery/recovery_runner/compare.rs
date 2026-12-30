@@ -278,6 +278,11 @@ struct CompareStage<'a, H> {
     late: u64,
     /// Events newly staged, for the audit.
     staged_events: u64,
+    /// Shared runner counter bumped inside the `scoped_turn` closure
+    /// immediately after a staging commit writes nonzero events, so a
+    /// concurrent clean lane on another relay invalidates cached rechecks
+    /// before starting another comparison (mdk#5208).
+    staged_events_gen: Option<std::sync::Arc<AtomicU64>>,
     /// Bytes charged to staged batches.
     staged_bytes: u64,
     /// Bytes of batches that never reached storage, for settlement.
@@ -324,10 +329,11 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
         } else {
             fetched_bytes
         };
+        let staged_events_gen = self.staged_events_gen.clone();
         let staged = self
             .host
             .scoped_turn(routes, move |turn| {
-                stage(
+                let staged = stage(
                     turn,
                     &key,
                     &deliveries,
@@ -336,7 +342,13 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
                     &covered_ranges,
                     proof,
                     mark,
-                )
+                )?;
+                if staged.events > 0
+                    && let Some(counter) = staged_events_gen.as_ref()
+                {
+                    counter.fetch_add(1, Ordering::Release);
+                }
+                Ok(staged)
             })
             .await;
         let stop = match staged {
@@ -440,6 +452,7 @@ pub(super) async fn run<H: RunnerHost>(
     deadline: Instant,
     cancel: &CancellationToken,
     policy: &RecoveryRunnerPolicy,
+    staged_events_gen: Option<std::sync::Arc<AtomicU64>>,
 ) -> (QuantumReport, CompareFacts) {
     let mut report = QuantumReport {
         end: SweepEnd::Finished,
@@ -493,6 +506,7 @@ pub(super) async fn run<H: RunnerHost>(
         newly_covered_seconds: 0,
         late: 0,
         staged_events: 0,
+        staged_events_gen,
         staged_bytes: 0,
         unstaged_bytes: 0,
         stop: None,
