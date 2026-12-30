@@ -951,6 +951,10 @@ impl OutgoingUploads {
 
     /// Releases every upload not owned by an admitted message.
     pub(crate) async fn release(mut self) {
+        // Cancel any still-armed background mirror immediately before awaiting
+        // SQLite cleanup so a database lock cannot delay cancellation. Callers
+        // that want the mirror to continue call `let_mirror_go()` first.
+        drop(self.mirror.take());
         let tokens = std::mem::take(&mut self.tokens);
         let Some((storage, media)) = self.handles.take() else {
             return;

@@ -170,6 +170,75 @@ async fn pre_admission_send_failure_cancels_background_mirror() {
     );
 }
 
+/// `OutgoingUploads::release` cancels an armed background mirror immediately
+/// before awaiting SQLite cleanup, even when cleanup is blocked on a database
+/// lock with staged upload rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_cancels_background_mirror_before_waiting_on_sqlite_lock() {
+    let dir = upload_home();
+    let app = offline_app(&dir);
+    let (client, group) = upload_group(&app, "mirror-cancel-lock").await;
+    drop(client);
+
+    let bytes = b"staged payload waiting on sqlite lock";
+    let staging = crate::media::outgoing::SendStaging::open(&app, "alice", &group, 3).unwrap();
+    let mut uploads = crate::media::outgoing::OutgoingUploads::new(app.clone(), "alice".into());
+    staging
+        .stage(uploads.tokens_mut(), bytes.len() as u64, |media, target| {
+            crate::media::outgoing::stage_body(
+                media,
+                target,
+                &mut &bytes[..],
+                bytes.len() as u64,
+                &|| false,
+            )
+        })
+        .unwrap();
+    let token = uploads.tokens()[0].clone();
+    let stop = Arc::new(crate::MediaFileTransferControl::default());
+    uploads.set_mirror(Some(
+        crate::media::mirror::BackgroundMirror::from_control_for_test(stop.clone()),
+    ));
+
+    let storage = app.account_storage("alice").unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+    let holder_storage = storage.clone();
+    let holder = std::thread::spawn(move || {
+        use cgka_traits::storage::StorageProvider;
+        holder_storage
+            .with_transaction(|_| {
+                let _ = entered_tx.send(());
+                let _ = unlock_rx.recv();
+                Ok::<(), cgka_traits::StorageError>(())
+            })
+            .unwrap();
+    });
+    entered_rx.await.unwrap();
+
+    let release = uploads.release();
+    tokio::pin!(release);
+    assert!(
+        futures::poll!(&mut release).is_pending(),
+        "SQLite cleanup must block while the database write transaction is held"
+    );
+    assert!(
+        stop.is_cancelled(),
+        "background mirror must be cancelled before awaiting SQLite cleanup"
+    );
+    unlock_tx.send(()).unwrap();
+    holder.join().unwrap();
+    release.await;
+    assert!(
+        storage
+            .app_storage()
+            .attachment_upload_file(&token)
+            .unwrap()
+            .is_none(),
+        "staged upload row must be released once the database lock frees"
+    );
+}
+
 /// Rows in `table` of the fixture database.
 fn count(connection: &rusqlite::Connection, table: &str) -> i64 {
     connection
