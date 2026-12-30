@@ -640,13 +640,13 @@ pub(super) fn held_frames_for_turn(turn: &DebtTurn<'_>) -> BTreeSet<TransportRec
     let held_groups: BTreeSet<&[u8]> = turn
         .routes
         .iter()
-        .filter(|route| turn.live_held_frames.contains(&route.route))
+        .filter(|route| turn.live_held_frames.contains_key(&route.route))
         .filter_map(|route| route.group_id.as_deref())
         .collect();
     turn.routes
         .iter()
         .filter(|route| {
-            turn.live_held_frames.contains(&route.route)
+            turn.live_held_frames.contains_key(&route.route)
                 || route
                     .group_id
                     .as_deref()
@@ -2201,6 +2201,7 @@ pub(super) fn begin_catch_up_unit(
 mod tests {
     use super::*;
     use crate::client::history_recovery::recovery_runner::tails::LiveTailRead;
+    use crate::client::history_recovery::recovery_runner::tests::one_held_frame;
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::cell::Cell;
     use storage_sqlite::{
@@ -2325,7 +2326,7 @@ mod tests {
                 now: NOW,
                 tails: &tails,
                 live_counts: &[],
-                live_held_frames: held,
+                live_held_frames: &one_held_frame(held),
                 audit: &noop_audit,
                 audits: false,
                 repair_until: None,
@@ -2542,7 +2543,7 @@ mod tests {
                 now,
                 tails: &tails,
                 live_counts: &[],
-                live_held_frames: &empty_held,
+                live_held_frames: &one_held_frame(&empty_held),
                 audit: &noop_audit,
                 audits: false,
                 repair_until: None,
@@ -2697,7 +2698,7 @@ mod tests {
                 now: NOW,
                 tails: &tails,
                 live_counts: &[],
-                live_held_frames: held_frames,
+                live_held_frames: &one_held_frame(held_frames),
                 audit: &noop_audit,
                 audits: false,
                 repair_until: None,
@@ -2881,7 +2882,7 @@ mod tests {
                 now: NOW,
                 tails: &tails,
                 live_counts: &[],
-                live_held_frames: &held_set,
+                live_held_frames: &one_held_frame(&held_set),
                 audit: &noop_audit,
                 audits: false,
                 repair_until: None,
@@ -3045,7 +3046,7 @@ mod tests {
                 now: NOW,
                 tails: &tails,
                 live_counts: &[],
-                live_held_frames: &held_set,
+                live_held_frames: &one_held_frame(&held_set),
                 audit: &noop_audit,
                 audits: false,
                 repair_until: None,
