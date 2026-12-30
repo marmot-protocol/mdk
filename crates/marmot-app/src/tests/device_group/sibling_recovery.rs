@@ -4069,3 +4069,320 @@ async fn post_accept_commit_confirm_failure_hits_uncertain_post_publish_and_pres
         "scoped delta history after UncertainPostPublish confirmation must deliver missed message to Phone"
     );
 }
+
+/// Regression (Post-rebase R1 #1): Requesting a second resync while an
+/// unexpired `AwaitingConfirmation` episode with a live rejoin offer is active
+/// must be idempotent (preserving `grant_confirmed_missing_json` and
+/// `pending_offer_welcome_id_hex`), so confirming the offer still settles to
+/// `Healed` and marks confirmed-missing fork-local own messages undelivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resync_during_awaiting_confirmation_preserves_episode_and_undelivered_marking_on_confirm()
+{
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, mut phone_cursor, _) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    // Phone sends a fork-local own message while partitioned from Laptop.
+    let fork_msg_id = send_chat(&mut devices.phone, &chat, "fork-local-before-second-tap").await;
+    let mut laptop_cursor = published_count(&devices.relay);
+
+    // Bob advances canonical branch (seen by Laptop).
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("awaiting-idempotent-v2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    // First resync lands in `AwaitingConfirmation` with `fork_msg_id`
+    // confirmed missing.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        drive_recovery_round_partitioned(
+            &mut devices.phone,
+            &mut phone_cursor,
+            &mut devices.laptop,
+            &mut laptop_cursor,
+            &devices.relay,
+            &chat_h,
+        )
+        .await;
+    }
+    let st_before = devices.phone.group_recovery_status(&chat).unwrap();
+    assert_eq!(
+        st_before.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::AwaitingConfirmation
+    );
+    assert_eq!(st_before.rejoin_invitations.len(), 1);
+    let offer = st_before.rejoin_invitations[0].clone();
+
+    // User taps resync a SECOND time while `AwaitingConfirmation` is active:
+    // must NOT overwrite the episode or issue a new probe!
+    let relay_count_before = published_count(&devices.relay);
+    let st_after_second_tap = boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    assert_eq!(
+        st_after_second_tap.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::AwaitingConfirmation,
+        "second resync during AwaitingConfirmation must preserve AwaitingConfirmation"
+    );
+    assert_eq!(
+        published_count(&devices.relay),
+        relay_count_before,
+        "second resync during AwaitingConfirmation must not emit a duplicate Probe"
+    );
+
+    // Confirming the offer must still settle to `Healed` and mark the
+    // confirmed-missing fork-local own message as undelivered (excluded from
+    // future history exports).
+    let w_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
+    let tok = hex::decode(&offer.local_state_token).unwrap();
+    let confirmed = boxed(|| devices.phone.confirm_group_rejoin(&w_id, &tok))
+        .await
+        .unwrap();
+    assert_eq!(
+        confirmed.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::Healed,
+        "confirming live offer after second resync tap must settle episode to Healed"
+    );
+    let tl = timeline_for(&devices.phone_app, "alice", &chat);
+    let msg = tl
+        .iter()
+        .find(|m| m.message_id_hex == fork_msg_id)
+        .expect("fork-local message preserved in timeline");
+    assert_eq!(
+        msg.invalidation_status.as_deref(),
+        Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON),
+        "fork-local own message must still be marked undelivered after second resync tap"
+    );
+}
+
+/// Regression (Post-rebase R1 #2): When one healthy sibling replies
+/// `already_converged` and a second sibling on a stale/losing uncorroborated
+/// branch replies eligible, the requester MUST resolve to `AlreadyConverged`
+/// with zero `Grant` and zero `RecoverMembers` commit instead of replacing its
+/// healthy copy with the stale sibling's fork.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn already_converged_reply_beats_stale_uncorroborated_sibling_in_mixed_reply() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg) = tagging_devices_with_clock(Some(clock.clone())).await;
+
+    // Link a 3rd device (`tablet`) for Alice into the same trusted device group.
+    let alice_hex = account_id_hex(&devices.phone_app);
+    let alice_secret = devices
+        .phone_app
+        .account_home()
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let tablet_dir = tempfile::tempdir().unwrap();
+    let tablet_home = AccountHome::open(tablet_dir.path());
+    tablet_home.import_account("alice", &alice_secret).unwrap();
+    crate::tests::share_account_pq_key(&devices.phone_app.account_home(), &tablet_home, "alice");
+    let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
+        .with_session_clock_for_test(clock.clone());
+    remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
+
+    let mut bob = setup_peer_bob(
+        &devices.relay,
+        Some(clock.clone()),
+        &[&devices.phone_app, &devices.laptop_app, &tablet_app],
+    )
+    .await;
+    let mut tablet = boxed(|| tablet_app.client("alice")).await.unwrap();
+    let tablet_kp = boxed(|| published_key_package(&mut tablet, &devices.relay)).await;
+    let tablet_meta = marmot_session::key_package_metadata(&tablet_kp).unwrap();
+    let tablet_slot = slot_of(&tablet);
+    let phone_sender_key = devices
+        .phone
+        .runtime
+        .own_signature_key_for_ciphersuite(tablet_meta.ciphersuite)
+        .unwrap();
+    tablet
+        .dev_record_confirmed_device_link(ConfirmedDeviceLink {
+            key_package_event_id_hex: hex::encode(
+                tablet_kp.source.as_ref().unwrap().event_id.as_slice(),
+            ),
+            key_package_ref_hex: tablet_meta.key_package_ref_hex.clone(),
+            device_group_id: dg.clone(),
+            welcome_sender_key: phone_sender_key,
+        })
+        .unwrap();
+    let roster_update = encode_device_roster_update_v1(
+        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+            tablet_slot,
+            DeviceEntryV1 {
+                label: "Tablet".into(),
+                client: String::new(),
+                platform: String::new(),
+                status: DeviceStatusV1::Active,
+                settings: DeviceSettingsV1 {
+                    add_to_all_chats: true,
+                    bring_history: true,
+                    keep_while_inactive: false,
+                },
+                announced_key_package: Some(hex::decode(&tablet_meta.key_package_ref_hex).unwrap()),
+                tag_signature_key: Some(tablet_meta.leaf_signature_key.clone()),
+                history_key: None,
+                linked_by: Some(slot_of(&devices.phone)),
+                linked_at: clock.now().0,
+                rename_id: Some([0x88; 16]),
+            },
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut phone_cursor = published_count(&devices.relay);
+    let mut laptop_cursor = published_count(&devices.relay);
+    let link_effects = boxed(|| {
+        devices.phone.runtime.send(SendIntent::LinkDevice {
+            group_id: dg.clone(),
+            key_package: tablet_kp,
+            roster_update,
+            deliver_until: cgka_traits::Timestamp(u64::MAX),
+        })
+    })
+    .await
+    .unwrap();
+    devices
+        .phone
+        .observe_drained_session_events(&link_effects)
+        .await
+        .unwrap();
+
+    let mut tablet_cursor = 0;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+    boxed(|| tablet.sync()).await.unwrap();
+    boxed(|| tablet.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    for _ in 0..4 {
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| tablet.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    }
+
+    let chat = create_chat_with_admin_bob(
+        &mut devices.laptop,
+        "mixed-converged-chat",
+        &bob.account_id_hex,
+    )
+    .await;
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    for _ in 0..4 {
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| tablet.run_due_maintenance()).await.unwrap();
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    }
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    // Bob advances canonical tip and BOTH Phone and Laptop receive it.
+    // Tablet is partitioned from `chat` and commits on its own stale fork!
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("canonical-v2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    // Skip chat events on Tablet and have Tablet author a stale-fork commit.
+    boxed(|| deliver_excluding_group(&mut tablet, &devices.relay, &mut tablet_cursor, &chat_h))
+        .await;
+    boxed(|| tablet.update_group_profile(&chat, Some("tablet-stale-fork"), None))
+        .await
+        .unwrap();
+    let canonical_epoch = devices.phone.runtime.group_record(&chat).unwrap().epoch;
+    let chat_events_before = count_group_events_since(&devices.relay, 0, &chat_h);
+
+    // Phone requests resync: Laptop replies `already_converged`, Tablet replies
+    // eligible on its stale uncorroborated branch.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.laptop,
+            &devices.relay,
+            &mut laptop_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| deliver_excluding_group(&mut tablet, &devices.relay, &mut tablet_cursor, &chat_h))
+        .await;
+    boxed(|| tablet.run_due_maintenance()).await.unwrap();
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    // Let Tablet process any follow-up (there must be ZERO Grant!).
+    boxed(|| deliver_excluding_group(&mut tablet, &devices.relay, &mut tablet_cursor, &chat_h))
+        .await;
+    boxed(|| tablet.run_due_maintenance()).await.unwrap();
+
+    let status = devices.phone.group_recovery_status(&chat).unwrap();
+    let sr = status.sibling_recovery.as_ref().unwrap();
+    assert_eq!(
+        sr.state,
+        SiblingChatRecoveryState::AlreadyConverged,
+        "already_converged sibling must win over stale uncorroborated sibling"
+    );
+    assert!(
+        status.rejoin_invitations.is_empty(),
+        "no rejoin offer may be created from the stale sibling"
+    );
+    assert_eq!(
+        count_group_events_since(&devices.relay, 0, &chat_h),
+        chat_events_before,
+        "zero RecoverMembers commits may be emitted when AlreadyConverged"
+    );
+    assert_eq!(
+        devices.phone.runtime.group_record(&chat).unwrap().epoch,
+        canonical_epoch
+    );
+    let phone_ep = devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .sibling_recovery_episode(&hex::encode(chat.as_slice()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        phone_ep.grant_coordinator_slot.is_none(),
+        "zero Grant may be issued when AlreadyConverged"
+    );
+}

@@ -408,25 +408,47 @@ impl AppClient {
         group_id: &GroupId,
         trigger_kind: SiblingRecoveryTriggerKind,
     ) -> Result<bool, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let _ = self.reconcile_installed_sibling_recovery_episodes();
+        let _ = self.retire_expired_sibling_recovery_offers();
+        let account = self.app.account_storage(&self.state.label)?;
+        let storage = account.app_storage();
         let group_id_hex = hex::encode(group_id.as_slice());
         let now = self.wall_now_seconds();
 
-        // Never start a duplicate episode while an unexpired `Probing` or
-        // `Granted` episode is already active for this chat.
+        // Never start a duplicate episode while an unexpired `Probing`,
+        // `Granted`, or `AwaitingConfirmation` (with a live stored rejoin
+        // offer) episode is already active for this chat. This upholds
+        // `SiblingRecovery.tla`'s `StartEpisode` precondition and preserves
+        // confirmed-missing fork evidence until the user confirms or declines.
         if let Some(existing) = storage.sibling_recovery_episode(&group_id_hex)?
             && matches!(
                 existing.phase,
-                SiblingRecoveryEpisodePhase::Probing | SiblingRecoveryEpisodePhase::Granted
+                SiblingRecoveryEpisodePhase::Probing
+                    | SiblingRecoveryEpisodePhase::Granted
+                    | SiblingRecoveryEpisodePhase::AwaitingConfirmation
             )
         {
             let active_deadline = match existing.phase {
-                SiblingRecoveryEpisodePhase::Granted => {
+                SiblingRecoveryEpisodePhase::Granted
+                | SiblingRecoveryEpisodePhase::AwaitingConfirmation => {
                     existing.grant_expires_at.unwrap_or(existing.expires_at)
                 }
                 _ => existing.expires_at,
             };
-            if now < active_deadline {
+            let offer_still_live = existing.phase
+                != SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                || existing
+                    .pending_offer_welcome_id_hex
+                    .as_deref()
+                    .and_then(|hex_id| hex::decode(hex_id).ok())
+                    .map(MessageId::new)
+                    .is_some_and(|expected| {
+                        cgka_traits::WelcomeStorage::list_welcomes(&account)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .any(|offer| offer.message_id == expected && offer.rejoin.is_some())
+                    });
+            if now < active_deadline && offer_still_live {
                 return Ok(false);
             }
         }
@@ -1688,7 +1710,27 @@ impl AppClient {
                         continue;
                     }
 
-                    let Some(winner) = best_candidate(&settle.candidates).cloned() else {
+                    // When a sibling has already confirmed `already_converged`
+                    // (matching our settled epoch and authenticator hash), only
+                    // a corroborated sibling strictly ahead of our probed epoch
+                    // may supersede `AlreadyConverged`. Never grant a stale or
+                    // uncorroborated sibling on an older/losing fork over a
+                    // converged sibling.
+                    let eligible_candidates: Vec<ProbeCandidateRecord> =
+                        if episode.seen_already_converged {
+                            settle
+                                .candidates
+                                .iter()
+                                .filter(|candidate| {
+                                    candidate.corroborated_by_other_account
+                                        && candidate.source.epoch.0 > episode.local_epoch
+                                })
+                                .cloned()
+                                .collect()
+                        } else {
+                            settle.candidates.clone()
+                        };
+                    let Some(winner) = best_candidate(&eligible_candidates).cloned() else {
                         self.close_empty_probe_episode(&storage, &group_id, &mut episode, now)?;
                         continue;
                     };
