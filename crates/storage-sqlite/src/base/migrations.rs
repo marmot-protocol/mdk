@@ -5065,8 +5065,9 @@ mod poll_response_edge_tests {
             }
         }))
         .unwrap();
-        // The first refusal was restricted, the second unrestricted. Idle
-        // and retry work, encrypted images and malformed rows must not move.
+        // The first refusal was restricted, the second unrestricted. Only the
+        // restricted URL refusal moves; unrestricted refusals, idle/retry work,
+        // encrypted images, and malformed rows must not move.
         let rows: [(&[u8], u8, Option<i64>, u32); 6] = [
             (url, 4, None, 7),
             (url, 4, None, 3),
@@ -5101,12 +5102,167 @@ mod poll_response_edge_tests {
             after,
             [
                 (1, Some(0), 0, false),
-                (1, Some(0), 0, false),
+                (4, None, 3, false),
                 (0, Some(500), 0, false),
                 (3, Some(900), 2, false),
                 (4, None, 1, false),
                 (4, None, 1, false),
             ]
+        );
+    }
+
+    #[test]
+    fn migration_0275_does_not_revive_orphaned_identity_or_held_chat_avatars() {
+        let mut conn = schema_at(274);
+        let url = br#"{"format":1,"value":{"RemoteImage":{"url":"https://blossom.primal.net/p","cache_key":"k"}}}"#
+            .as_slice();
+
+        for (group, pending, membership) in [
+            ("active-chat", 0, "member"),
+            ("pending-chat", 1, "member"),
+            ("left-chat", 0, "left"),
+            ("removed-chat", 0, "removed"),
+            ("device-removed-chat", 0, "device_removed"),
+        ] {
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at,
+                     pending_confirmation, self_membership)
+                 VALUES (?1, 'fixture', '', 7, ?2, ?3)",
+                params![group, pending, membership],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at,
+                     pending_confirmation, self_membership)
+                 VALUES (?1, 19, 7, ?2, ?3)",
+                params![group, pending, membership],
+            )
+            .unwrap();
+        }
+
+        let insert_refused = |conn: &Connection, owner_key: &str, token_byte: u8| {
+            let token = vec![token_byte; 16];
+            conn.execute(
+                "INSERT INTO avatar_assets(owner_key, source_key, token) VALUES (?1, 'source', ?2)",
+                params![owner_key, token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO avatar_acquisition(token, descriptor, state, due, failures, restricted_refusal)
+                 VALUES (?1, ?2, 4, NULL, 2, 1)",
+                params![token, url],
+            )
+            .unwrap();
+        };
+
+        // 1: live identity in active chat (registered in avatar_identity_demand) -> MUST requeue.
+        let live_identity = "identity:chat:01:peer-active";
+        insert_refused(&conn, live_identity, 1);
+        conn.execute(
+            "INSERT INTO avatar_identity_demand(owner_key, group_id_hex, member_id_hex, profile_epoch, profile_revision, accessed)
+             VALUES (?1, 'active-chat', 'peer-active', zeroblob(16), 1, 10)",
+            [live_identity],
+        )
+        .unwrap();
+
+        // 2: evicted identity (no avatar_identity_demand row after cap eviction / leave / delete) -> MUST stay parked.
+        insert_refused(&conn, "identity:chat:02:peer-evicted", 2);
+
+        // 3..=6: identities still registered under pending / left / removed / device_removed chats -> MUST stay parked.
+        for (token_byte, group) in [
+            (3_u8, "pending-chat"),
+            (4, "left-chat"),
+            (5, "removed-chat"),
+            (6, "device-removed-chat"),
+        ] {
+            let owner_key = format!("identity:chat:{token_byte:02}:peer");
+            insert_refused(&conn, &owner_key, token_byte);
+            conn.execute(
+                "INSERT INTO avatar_identity_demand(owner_key, group_id_hex, member_id_hex, profile_epoch, profile_revision, accessed)
+                 VALUES (?1, ?2, 'peer', zeroblob(16), 1, 10)",
+                params![owner_key, group],
+            )
+            .unwrap();
+        }
+
+        // 7: live chat:* avatar for active chat -> MUST requeue.
+        let active_chat_owner: String = conn
+            .query_row(
+                "SELECT 'chat:' || lower(hex(presentation_row_epoch)) FROM chat_list_rows WHERE group_id_hex = 'active-chat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        insert_refused(&conn, &active_chat_owner, 7);
+
+        // 8: orphaned chat:* avatar whose chat_list_rows row was deleted -> MUST stay parked.
+        insert_refused(&conn, "chat:deadbeefdeadbeefdeadbeefdeadbeef", 8);
+
+        // 9: held chat:* avatar for left chat -> MUST stay parked.
+        let left_chat_owner: String = conn
+            .query_row(
+                "SELECT 'chat:' || lower(hex(presentation_row_epoch)) FROM chat_list_rows WHERE group_id_hex = 'left-chat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        insert_refused(&conn, &left_chat_owner, 9);
+
+        run_through(&mut conn, 275).unwrap();
+
+        let state_for = |token_byte: u8| -> (u8, Option<i64>, u32, bool) {
+            conn.query_row(
+                "SELECT state, due, failures, restricted_refusal FROM avatar_acquisition WHERE token = ?1",
+                [vec![token_byte; 16]],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            state_for(1),
+            (1, Some(0), 0, false),
+            "live identity must requeue"
+        );
+        assert_eq!(
+            state_for(2),
+            (4, None, 2, true),
+            "evicted identity must stay parked"
+        );
+        assert_eq!(
+            state_for(3),
+            (4, None, 2, true),
+            "pending-chat identity must stay parked"
+        );
+        assert_eq!(
+            state_for(4),
+            (4, None, 2, true),
+            "left-chat identity must stay parked"
+        );
+        assert_eq!(
+            state_for(5),
+            (4, None, 2, true),
+            "removed-chat identity must stay parked"
+        );
+        assert_eq!(
+            state_for(6),
+            (4, None, 2, true),
+            "device-removed-chat identity must stay parked"
+        );
+        assert_eq!(
+            state_for(7),
+            (1, Some(0), 0, false),
+            "active chat avatar must requeue"
+        );
+        assert_eq!(
+            state_for(8),
+            (4, None, 2, true),
+            "deleted chat avatar must stay parked"
+        );
+        assert_eq!(
+            state_for(9),
+            (4, None, 2, true),
+            "left chat avatar must stay parked"
         );
     }
 
