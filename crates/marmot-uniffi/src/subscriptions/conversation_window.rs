@@ -62,6 +62,8 @@ pub struct ConversationWindowSubscription {
     commands: marmot_app::ConversationWindowHandle,
     receiver: Mutex<Option<WindowReceiver>>,
     closed: watch::Sender<bool>,
+    #[cfg(test)]
+    blocking_conversions_started: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl ConversationWindowSubscription {
     pub(crate) async fn open(
@@ -70,12 +72,15 @@ impl ConversationWindowSubscription {
         Self::open_with_cache(
             inner,
             Arc::new(StdMutex::new(ConversationConversionCache::default())),
+            #[cfg(test)]
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         )
         .await
     }
     async fn open_with_cache(
         inner: marmot_app::RuntimeConversationWindowSubscription,
         conversion_cache: Arc<StdMutex<ConversationConversionCache>>,
+        #[cfg(test)] blocking_conversions_started: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<Arc<Self>, MarmotKitError> {
         let generation = inner.snapshot.revision.generation.clone();
         let commands = inner.window_handle();
@@ -100,8 +105,12 @@ impl ConversationWindowSubscription {
         }
         let mut close_on_cancel = CloseHandleOnDrop(Some(commands.clone()));
         let cache = Arc::clone(&conversion_cache);
+        #[cfg(test)]
+        let started = Arc::clone(&blocking_conversions_started);
         let mut handle = AbortOnDrop(tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            #[cfg(test)]
+            started.fetch_add(1, std::sync::atomic::Ordering::Release);
             let converted = cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -129,15 +138,20 @@ impl ConversationWindowSubscription {
                 terminated: false,
             })),
             closed: watch::channel(false).0,
+            #[cfg(test)]
+            blocking_conversions_started,
         }))
     }
     fn spawn_conversion(
         cache: Arc<StdMutex<ConversationConversionCache>>,
         permit: tokio::sync::OwnedSemaphorePermit,
         snapshot: marmot_app::ConversationWindowSnapshot,
+        #[cfg(test)] blocking_conversions_started: Arc<std::sync::atomic::AtomicUsize>,
     ) -> tokio::task::JoinHandle<ConversationWindowSnapshotFfi> {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            #[cfg(test)]
+            blocking_conversions_started.fetch_add(1, std::sync::atomic::Ordering::Release);
             cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -148,12 +162,19 @@ impl ConversationWindowSubscription {
         cache: Arc<StdMutex<ConversationConversionCache>>,
         permits: Arc<tokio::sync::Semaphore>,
         snapshot: marmot_app::ConversationWindowSnapshot,
+        #[cfg(test)] blocking_conversions_started: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<ConversationWindowSnapshotFfi, MarmotKitError> {
         let permit = permits
             .acquire_owned()
             .await
             .map_err(|_| MarmotKitError::ConversationWindowClosed)?;
-        let mut handle = AbortOnDrop(Self::spawn_conversion(cache, permit, snapshot));
+        let mut handle = AbortOnDrop(Self::spawn_conversion(
+            cache,
+            permit,
+            snapshot,
+            #[cfg(test)]
+            blocking_conversions_started,
+        ));
         (&mut handle.0)
             .await
             .map_err(|error| MarmotKitError::Runtime {
@@ -203,6 +224,8 @@ impl ConversationWindowSubscription {
                         Arc::clone(&self.conversion_cache),
                         Arc::clone(&self.conversion_permits),
                         snapshot,
+                        #[cfg(test)]
+                        Arc::clone(&self.blocking_conversions_started),
                     ) => converted,
                 }
             }) => result,
@@ -268,6 +291,8 @@ impl ConversationWindowSubscription {
                                         Arc::clone(&self.conversion_cache),
                                         permit,
                                         *snapshot,
+                                        #[cfg(test)]
+                                        Arc::clone(&self.blocking_conversions_started),
                                     ),
                                 )));
                                 None
@@ -569,6 +594,7 @@ mod tests {
                 Arc::clone(&cache),
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 cancel_snapshot,
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ));
             let waker = futures::task::noop_waker();
             let mut cx = std::task::Context::from_waker(&waker);
@@ -1124,16 +1150,23 @@ mod tests {
                 .unwrap()
         });
         let open_cache = Arc::new(StdMutex::new(ConversationConversionCache::default()));
+        let open_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let open_guard = open_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let open_cache_task = Arc::clone(&open_cache);
+        let open_started_task = Arc::clone(&open_started);
         let open_task = rt.spawn(async move {
-            ConversationWindowSubscription::open_with_cache(alice_inner, open_cache_task).await
+            ConversationWindowSubscription::open_with_cache(
+                alice_inner,
+                open_cache_task,
+                open_started_task,
+            )
+            .await
         });
         rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
-                while Arc::strong_count(&open_cache) < 3 {
+                while open_started.load(std::sync::atomic::Ordering::Acquire) < 1 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1555,6 +1588,9 @@ mod tests {
             .conversion_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let baseline_conversions = window
+            .blocking_conversions_started
+            .load(std::sync::atomic::Ordering::Acquire);
         let window_next = Arc::clone(&window);
         let next_task = rt.spawn(async move { window_next.next().await });
         // Drive the overlapping-cancel assertions on `rt` behind OS wall-clock
@@ -1572,9 +1608,16 @@ mod tests {
         });
         let send_result = sent_rx.recv_timeout(Duration::from_secs(10));
         let entered_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Wait until the `spawn_blocking` closure is actively running on a
+        // blocking thread (not merely queued with an incremented `Arc` count),
+        // so `cancel()`'s `AbortOnDrop` cannot abort it before it starts.
         let entered_conversion = if send_result.as_ref().is_ok_and(Result::is_ok) {
             loop {
-                if Arc::strong_count(&window.conversion_cache) >= 2 {
+                if window
+                    .blocking_conversions_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > baseline_conversions
+                {
                     break true;
                 }
                 if std::time::Instant::now() >= entered_deadline {
@@ -1697,20 +1740,23 @@ mod tests {
         let native_handle = inner.window_handle();
         let revision = inner.snapshot.revision.clone();
         let conversion_cache = Arc::new(StdMutex::new(ConversationConversionCache::default()));
+        let blocking_conversions_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cache_guard = conversion_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let cache_for_open = Arc::clone(&conversion_cache);
+        let started_for_open = Arc::clone(&blocking_conversions_started);
         let open_task = rt.spawn(async move {
-            ConversationWindowSubscription::open_with_cache(inner, cache_for_open).await
+            ConversationWindowSubscription::open_with_cache(inner, cache_for_open, started_for_open)
+                .await
         });
 
-        // Wait until `open_with_cache` has spawned the blocking conversion
-        // (`conversion_cache` held by test + `open_with_cache` + blocking closure).
+        // Wait until `open_with_cache`'s blocking conversion closure is actively
+        // running on a blocking thread (not merely queued).
         let entered_deadline = std::time::Instant::now() + Duration::from_secs(10);
         let entered_conversion = loop {
-            if Arc::strong_count(&conversion_cache) >= 3 {
+            if blocking_conversions_started.load(std::sync::atomic::Ordering::Acquire) >= 1 {
                 break true;
             }
             if std::time::Instant::now() >= entered_deadline {
