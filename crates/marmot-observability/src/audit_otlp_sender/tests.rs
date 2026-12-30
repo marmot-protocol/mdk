@@ -343,11 +343,15 @@ async fn mismatched_destination_never_dials_or_advances_the_source_cursor() {
     };
     assert_eq!(outcome, AuditOtlpSendResult::Blocked { http_status: None });
     assert_eq!(outcome.for_finish(), None);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), listener.accept())
-            .await
-            .is_err()
+    let std_listener = listener.into_std().unwrap();
+    assert_eq!(
+        std_listener
+            .accept()
+            .expect_err("a mismatched destination must not queue a connection")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
     );
+    let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
 
     let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
     let replay = prepare_batch(&mut owner);

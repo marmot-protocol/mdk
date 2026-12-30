@@ -247,18 +247,6 @@
     "crates/marmot-forensics/src/local_delivery.rs": {
       "sleep": 2
     },
-    "crates/marmot-observability/src/audit_otlp_sender/tests.rs": {
-      "short_timeout": 1
-    },
-    "crates/marmot-observability/src/collector_host_safety/tests.rs": {
-      "short_timeout": 1
-    },
-    "crates/marmot-observability/src/product_analytics/tests.rs": {
-      "short_timeout": 2
-    },
-    "crates/marmot-observability/src/relay_telemetry_export.rs": {
-      "short_timeout": 1
-    },
     "crates/marmot-session/tests/session/runtime/frozen_fanout.rs": {
       "short_timeout": 1
     },

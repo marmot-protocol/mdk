@@ -284,25 +284,30 @@ async fn connect_timeout_bounds_a_stalled_tls_handshake() {
         let pending_at = request_started + CONNECT_TIMEOUT - Duration::from_millis(10);
         tokio::time::advance(pending_at.saturating_duration_since(tokio::time::Instant::now()))
             .await;
-        if tokio::time::timeout(Duration::from_millis(1), &mut request)
+        let completed_early = tokio::time::timeout(Duration::from_millis(1), &mut request)
             .await
-            .is_ok()
-        {
-            release.send(()).unwrap();
-            collector.await.unwrap();
-            tokio::time::resume();
-            panic!("connect timeout must retain its configured budget after ClientHello");
-        }
-        tokio::time::advance(
-            (hello_observed + Duration::from_secs(11))
-                .saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .await;
-        let error = tokio::time::timeout(Duration::from_millis(1), &mut request)
-            .await
-            .expect("connect timeout must fire before the thirty-second request deadline")
-            .unwrap()
-            .unwrap_err();
+            .is_ok();
+        let error = if completed_early {
+            None
+        } else {
+            tokio::time::advance(
+                (hello_observed + Duration::from_secs(11))
+                    .saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+            Some(
+                tokio::time::timeout(Duration::from_millis(1), &mut request)
+                    .await
+                    .expect("connect timeout must fire before the thirty-second request deadline")
+                    .unwrap()
+                    .unwrap_err(),
+            )
+        };
+        release.send(()).unwrap();
+        collector.await.unwrap();
+        tokio::time::resume();
+        let error =
+            error.expect("connect timeout must retain its configured budget after ClientHello");
         assert!(
             error.is_timeout(),
             "expected a real reqwest timeout: {error:?}"
@@ -311,9 +316,6 @@ async fn connect_timeout_bounds_a_stalled_tls_handshake() {
             error.is_connect(),
             "the timeout must be in connection setup"
         );
-        release.send(()).unwrap();
-        collector.await.unwrap();
-        tokio::time::resume();
     };
     tokio::select! {
         () = operation => {},

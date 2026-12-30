@@ -669,12 +669,22 @@ async fn stock_wire_batch_preserves_prefix_and_never_contains_diagnostic_identit
     crate::collector_host_safety::hand_in_direct_http_builder();
     let (listener, c, _clock) = configured_loopback_collector("/prefix").await;
     c.activity(ProductAnalyticsActivity::Foreground);
-    c.flush().await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), listener.accept())
-            .await
-            .is_err()
+    tokio::select! {
+        () = c.flush() => {}
+        accepted = listener.accept() => {
+            accepted.unwrap();
+            panic!("unconsented flush must not connect");
+        }
+    }
+    let std_listener = listener.into_std().unwrap();
+    assert_eq!(
+        std_listener
+            .accept()
+            .expect_err("unconsented flush must not queue a connection")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
     );
+    let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
     grant(&c);
     c.activity(ProductAnalyticsActivity::Foreground);
     for _ in 0..5 {
@@ -2339,9 +2349,10 @@ async fn delivery_worker_replaces_connectivity_samples_from_actual_sdk_health() 
         );
     }
     collector.revoke_memory();
-    tokio::time::timeout(Duration::from_secs(1), &mut worker)
-        .await
-        .unwrap();
+    tokio::time::pause();
+    let shutdown = tokio::time::timeout(Duration::from_secs(1), &mut worker).await;
+    tokio::time::resume();
+    shutdown.expect("revoking memory must stop the delivery worker promptly");
     plane.shutdown().await;
     for relay in relays {
         relay.shutdown();
