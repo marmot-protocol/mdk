@@ -138,6 +138,10 @@ struct PolicyBlockSettlement {
     park_untrusted_host_blocked: bool,
     /// Look again shortly, while the message is new, before parking for good.
     await_trusted_copy: bool,
+    /// Refund an in-flight delayed mirror lookup (`untrusted_host_blocked = 1`
+    /// while `state = 1`) before deciding requeue vs park, so a mid-flight tap
+    /// or window-expiry miss never spends an acquisition attempt.
+    refund_delayed_mirror_lookup: bool,
 }
 
 impl SqliteAppStorage {
@@ -648,7 +652,7 @@ impl SqliteAppStorage {
                 .execute(
                     &format!(
                         "UPDATE attachment_acquisition AS q SET
-                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=0,size_blocked_max=NULL,
+                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=CASE WHEN state=1 THEN untrusted_host_blocked ELSE 0 END,size_blocked_max=NULL,
                     state=CASE WHEN state IN (4,5) OR (state=2 AND untrusted_host_blocked=1) THEN 0 ELSE state END,
                     due=CASE WHEN state IN (4,5) OR (state=2 AND untrusted_host_blocked=1) THEN max(?2,retry_not_before) ELSE due END
                     WHERE token=?1 AND explicit_request=0 AND cancelled=0
@@ -851,13 +855,15 @@ impl SqliteAppStorage {
                 explicit_request,
                 automatic_history,
                 permission_paused,
+                untrusted_host_blocked,
                 body_completed,
+                attempts,
                 acquisition_attempts,
                 network_attempts,
                 sent_at,
             )) = conn
                 .query_row(
-                    "SELECT explicit_request,automatic_history,permission_paused,body_completed,acquisition_attempts,network_attempts,
+                    "SELECT explicit_request,automatic_history,permission_paused,untrusted_host_blocked,body_completed,attempts,acquisition_attempts,network_attempts,
                      (SELECT recorded_at FROM app_events e WHERE e.group_id_hex=q.group_id_hex AND e.message_id_hex=q.message_id_hex)
                      FROM attachment_acquisition q WHERE token=?1 AND state=1 AND attempt=?2",
                     params![job.reference.token, job.attempt],
@@ -867,9 +873,11 @@ impl SqliteAppStorage {
                             r.get::<_, bool>(1)?,
                             r.get::<_, bool>(2)?,
                             r.get::<_, bool>(3)?,
-                            nonnegative(r, 4)?,
+                            r.get::<_, bool>(4)?,
                             nonnegative(r, 5)?,
                             nonnegative(r, 6)?,
+                            nonnegative(r, 7)?,
+                            nonnegative(r, 8)?,
                         ))
                     },
                 )
@@ -879,17 +887,27 @@ impl SqliteAppStorage {
                 return Ok(());
             };
             let settlement = policy(&conn, explicit_request)?;
-            let refund_claim = !explicit_request
+            let refund_delayed_lookup =
+                settlement.refund_delayed_mirror_lookup && untrusted_host_blocked && !body_completed;
+            let refund_permission_pause = !refund_delayed_lookup
+                && !explicit_request
                 && settlement.automatic_requeue_allowed
                 && permission_paused
                 && !body_completed
                 && automatic_history
                 && network_attempts < 64
                 && acquisition_attempts.saturating_sub(1) < 4;
-            let effective_acquisitions = if refund_claim {
+            let effective_acquisitions = if refund_delayed_lookup {
+                acquisition_attempts.saturating_sub(u64::from(automatic_history))
+            } else if refund_permission_pause {
                 acquisition_attempts.saturating_sub(1)
             } else {
                 acquisition_attempts
+            };
+            let effective_attempts = if refund_delayed_lookup {
+                attempts.saturating_sub(1)
+            } else {
+                attempts
             };
             let budget_remains =
                 !automatic_history || (effective_acquisitions < 4 && network_attempts < 64);
@@ -932,8 +950,9 @@ impl SqliteAppStorage {
                 conn.execute(
                     "UPDATE attachment_acquisition SET
                     acquisition_attempts=?3,
+                    attempts=?4,
                     state=0,
-                    due=max(?4,retry_not_before),
+                    due=max(?5,retry_not_before),
                     attempt=NULL,
                     permission_paused=0,
                     untrusted_host_blocked=0,
@@ -943,32 +962,32 @@ impl SqliteAppStorage {
                         job.reference.token,
                         job.attempt,
                         u64_to_i64(effective_acquisitions)?,
+                        u64_to_i64(effective_attempts)?,
                         u64_to_i64(now)?,
                     ],
                 )
                 .storage()?;
             } else {
-                // Keep even the final mirror lookup (after the waiting window
-                // closes) free of acquisition_attempts so it cannot spend slot
-                // four and block tap readmission.
-                let refund_trusted_copy_lookup = settlement.await_trusted_copy && !body_completed;
+                // Refund a delayed mirror lookup even when the waiting window
+                // closes, while leaving ordinary (non-delayed) claims charged.
                 conn.execute(
                     "UPDATE attachment_acquisition SET
-                    acquisition_attempts=CASE WHEN ?5=1 THEN max(0,acquisition_attempts-automatic_history) ELSE acquisition_attempts END,
-                    attempts=CASE WHEN ?5=1 THEN max(0,attempts-1) ELSE attempts END,
+                    acquisition_attempts=?3,
+                    attempts=?4,
                     state=4,
                     due=NULL,
                     attempt=NULL,
                     permission_paused=0,
-                    untrusted_host_blocked=?3,
-                    size_blocked_max=?4
+                    untrusted_host_blocked=?5,
+                    size_blocked_max=?6
                     WHERE token=?1 AND state=1 AND attempt=?2",
                     params![
                         job.reference.token,
                         job.attempt,
+                        u64_to_i64(effective_acquisitions)?,
+                        u64_to_i64(effective_attempts)?,
                         settlement.park_untrusted_host_blocked,
                         settlement.park_size_blocked_max,
-                        i64::from(refund_trusted_copy_lookup),
                     ],
                 )
                 .storage()?;
@@ -1021,6 +1040,7 @@ impl SqliteAppStorage {
                 park_size_blocked_max,
                 park_untrusted_host_blocked: false,
                 await_trusted_copy: false,
+                refund_delayed_mirror_lookup: false,
             })
         })
     }
@@ -1080,6 +1100,7 @@ impl SqliteAppStorage {
                 park_untrusted_host_blocked: !(explicit_request || allow_sender_locators),
                 await_trusted_copy: allow_mirror_wait
                     && !(explicit_request || allow_sender_locators),
+                refund_delayed_mirror_lookup: allow_mirror_wait,
             })
         })
     }

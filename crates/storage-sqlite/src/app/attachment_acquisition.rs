@@ -485,7 +485,8 @@ impl SqliteAppStorage {
         self.lock()?.execute("UPDATE attachment_acquisition SET
             acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END),
             attempts=max(0,attempts-CASE WHEN untrusted_host_blocked=1 AND body_completed=0 THEN 1 ELSE 0 END),
-            state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 THEN 2 ELSE 0 END,
+            state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 THEN 5 WHEN untrusted_host_blocked=1 AND explicit_request=0 THEN 2 ELSE 0 END,
+            untrusted_host_blocked=CASE WHEN untrusted_host_blocked=1 AND explicit_request=0 THEN 1 ELSE 0 END,
             due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR untrusted_host_blocked=1) AND body_completed=0 THEN automatic_history ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE ?1 END,
             attempt=NULL
             WHERE token IN (SELECT token FROM attachment_acquisition WHERE state=1 ORDER BY token LIMIT ?2)",
@@ -624,7 +625,8 @@ impl SqliteAppStorage {
                 "UPDATE attachment_acquisition SET
                     acquisition_attempts=max(0,acquisition_attempts-automatic_history),
                     attempts=max(0,attempts-1),
-                    state=2,
+                    state=CASE WHEN explicit_request=0 THEN 2 ELSE 0 END,
+                    untrusted_host_blocked=CASE WHEN explicit_request=0 THEN 1 ELSE 0 END,
                     attempt=NULL
                  WHERE token=?1 AND state=1 AND due<=?2 AND untrusted_host_blocked=1 AND body_completed=0",
                 params![reference.token, now],

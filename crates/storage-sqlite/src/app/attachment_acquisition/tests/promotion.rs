@@ -81,10 +81,7 @@ fn new_message_looks_again_for_a_trusted_copy_before_parking() {
         }
         let job = claim(&app, &asset, now, now + 60);
         app.block_attachment_untrusted_host(&job, now).unwrap();
-        assert_eq!(
-            host_row(&store, &asset),
-            (4, None, 1, 1, i64::from(host_managed))
-        );
+        assert_eq!(host_row(&store, &asset), (4, None, 1, 0, 0));
     }
 }
 
@@ -2107,5 +2104,95 @@ fn final_delayed_mirror_lookup_after_window_refunds_attempt_for_tap_readmission(
     assert_eq!(
         transfer(&app, "final-mirror-lookup-refund", true).state,
         AttachmentTransferState::Queued
+    );
+}
+
+/// mdk#5255: a user tap arriving while a delayed mirror lookup is in flight
+/// (at 3 prior charged attempts) must preserve the lookup's identity through
+/// settlement so a 404 refunds the lookup and requeues the explicit request
+/// onto sender locators instead of exhausting slot four.
+#[test]
+fn tap_during_delayed_mirror_lookup_at_three_attempts_requeues_instead_of_exhausting() {
+    let (store, app, asset) = requested("tap-during-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim the delayed mirror lookup while the window is closing (t=400).
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // User taps while the trusted-only GET is still in flight.
+    assert!(app.promote_attachment_demand(&asset, 401).unwrap());
+    // The live claim keeps `untrusted_host_blocked=1` until settlement while
+    // projecting as Downloading (not PolicyBlocked).
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    assert_eq!(
+        transfer(&app, "tap-during-mirror-lookup", true).state,
+        AttachmentTransferState::Downloading
+    );
+
+    // The in-flight trusted-only GET settles with 404: refund the delayed
+    // lookup back to 3 and requeue immediately for explicit sender-locator fetch.
+    app.block_attachment_untrusted_host_with_wait(&job, 402, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (0, Some(402), 0, 3, 3));
+    assert_eq!(
+        transfer(&app, "tap-during-mirror-lookup", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}
+
+/// mdk#5255: an ordinary (non-delayed) fourth acquisition on an old message
+/// that never entered mirror wait must keep its charge on a trusted 404 and
+/// remain `RetryExhausted` even if the host policy switches to
+/// `AllowSenderLocators`.
+#[test]
+fn ordinary_fourth_acquisition_on_old_message_stays_exhausted_on_trusted_404() {
+    let (store, app, asset) = requested("ordinary-fourth-old-404");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=0, due=400, untrusted_host_blocked=0, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim ordinary 4th acquisition well past the 300s waiting window.
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 0, 4, 4));
+
+    // Trusted 404 must NOT refund an ordinary acquisition that never entered
+    // mirror wait.
+    app.block_attachment_untrusted_host_with_wait(&job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 4, 4));
+    assert_eq!(
+        transfer(&app, "ordinary-fourth-old-404", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+
+    // Switching to AllowSenderLocators must NOT reopen the exhausted row.
+    app.set_automatic_fetch_policy(
+        &crate::AutomaticFetchPolicy {
+            host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+            ..crate::AutomaticFetchPolicy::default()
+        },
+        402,
+    )
+    .unwrap();
+    assert_eq!(
+        app.resume_untrusted_host_attachments(402).unwrap(),
+        0,
+        "ordinary exhausted fourth attempt must not reopen on policy switch"
+    );
+    assert_eq!(
+        transfer(&app, "ordinary-fourth-old-404", true).state,
+        AttachmentTransferState::RetryExhausted
     );
 }

@@ -1,3 +1,8 @@
+### Breaking changes
+
+- Added `pub background_large_file_mirror: bool` (default `false`) to the exhaustive `MarmotAppConfig` struct; struct
+  literals must set it or use `..Default::default()` (`#5255`).
+
 ### Added
 
 - Added `MarmotAppConfig::background_large_file_mirror` (default `false`) and
