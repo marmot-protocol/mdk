@@ -3,11 +3,11 @@ use cgka_traits::storage::{StorageError, StorageResult};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "android", test))]
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::ThreadId;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -312,7 +312,60 @@ pub struct CloseableConnection {
     /// Read-only companion WAL connections skip the closing WAL truncate: only
     /// the read-write owner checkpoints once the read-only companion closes.
     skip_checkpoint_on_close: bool,
+    /// Per-database-file leaf lock that serializes SQLite closes for the same
+    /// file (`CloseableConnection::close` and `Drop`). Without it, two
+    /// connections closing concurrently both fail SQLite's non-blocking
+    /// `sqlite3WalClose` `SQLITE_LOCK_EXCLUSIVE` attempt on the database file
+    /// and leave `-wal`/`-shm` uncheckpointed on disk after every handle is
+    /// gone (mdk#5311). `None` for in-memory and temporary databases.
+    close_lock: Option<Arc<Mutex<()>>>,
     hooks: OnceLock<ConnectionHooks>,
+}
+
+/// What identifies a database file. On Unix, its device and inode via
+/// `stat(2)` (opening no file descriptor, so POSIX locks are undisturbed), so
+/// every path to one file (a hard link, a symlink, another spelling of the
+/// name) shares one entry. Elsewhere, its canonical path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FileKey {
+    #[cfg(unix)]
+    Inode {
+        device: u64,
+        inode: u64,
+    },
+    Path(PathBuf),
+}
+
+impl FileKey {
+    pub(crate) fn of(path: &Path) -> Self {
+        // `metadata` stats the path; it opens no descriptor, so it cannot
+        // drop this process's POSIX locks on the database.
+        #[cfg(unix)]
+        if let Ok(metadata) = std::fs::metadata(path) {
+            use std::os::unix::fs::MetadataExt;
+            return Self::Inode {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            };
+        }
+        Self::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    }
+}
+
+static CLOSE_LOCKS: LazyLock<Mutex<HashMap<FileKey, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn close_lock_for_connection(connection: &rusqlite::Connection) -> Option<Arc<Mutex<()>>> {
+    let path = connection.path().filter(|path| !path.is_empty())?;
+    let key = FileKey::of(Path::new(path));
+    let mut locks = lock_unpoisoned(&CLOSE_LOCKS);
+    if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+        return Some(existing);
+    }
+    locks.retain(|_, entry| entry.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Some(lock)
 }
 
 impl fmt::Debug for CloseableConnection {
@@ -378,12 +431,14 @@ impl CloseableConnection {
         closed_detail: &'static str,
         skip_checkpoint_on_close: bool,
     ) -> Self {
+        let close_lock = close_lock_for_connection(&connection);
         Self {
             slot: Mutex::new(Some(connection)),
             closed: AtomicBool::new(false),
             released: Arc::default(),
             closed_detail,
             skip_checkpoint_on_close,
+            close_lock,
             hooks: OnceLock::new(),
         }
     }
@@ -490,7 +545,12 @@ impl CloseableConnection {
         let Some(connection) = slot.take() else {
             return Ok(());
         };
-        let result = Self::close_taken(connection, self.hooks.get(), self.skip_checkpoint_on_close);
+        let result = Self::close_taken(
+            connection,
+            self.hooks.get(),
+            self.skip_checkpoint_on_close,
+            self.close_lock.as_deref(),
+        );
         self.released.mark();
         result
     }
@@ -508,17 +568,23 @@ impl CloseableConnection {
         mut connection: rusqlite::Connection,
         hooks: Option<&ConnectionHooks>,
         skip_checkpoint_on_close: bool,
+        close_lock: Option<&Mutex<()>>,
     ) -> StorageResult<()> {
         if !skip_checkpoint_on_close {
-            // TRUNCATE folds the WAL back into the main database and resets the
-            // file to zero length, so the next open starts from a clean sidecar
-            // rather than replaying this session's log. A failure is not fatal.
-            // Noted first: it moves every other connection's `data_version`, and
-            // so may the rollback of a transaction the close finds open, which
-            // fires no rollback hook (we clear hooks before closing).
+            // Noted before TRUNCATE: TRUNCATE moves every other connection's
+            // `data_version`, and so may the rollback of a transaction the
+            // close finds open, which fires no rollback hook (we clear hooks
+            // before closing).
             if let Some(hooks) = hooks {
                 (hooks.hookless_move)(HooklessMove::WalTruncate);
             }
+            // TRUNCATE folds the WAL back into the main database and resets the
+            // file to zero length, so the next open starts from a clean sidecar
+            // rather than replaying this session's log. A failure is not fatal.
+            // Run before acquiring `close_lock` so a peer connection closing or
+            // dropping an uncommitted write transaction can roll back and
+            // release SQLite's write lock instead of waiting out this
+            // checkpoint's busy timeout.
             if let Err(error) = checkpoint_truncate(&connection) {
                 tracing::debug!(
                     target: "storage_sqlite::base::connection",
@@ -530,6 +596,10 @@ impl CloseableConnection {
         }
 
         clear_hooks_before_close(&mut connection);
+        // Serialize only the final SQLite close per database file so concurrent
+        // closes/drops cannot both fail `sqlite3WalClose`'s non-blocking
+        // `SQLITE_LOCK_EXCLUSIVE` attempt on the database file (mdk#5311).
+        let _close_guard = close_lock.map(lock_unpoisoned);
         match connection.close() {
             Ok(()) => Ok(()),
             Err((connection, error)) => {
@@ -2238,26 +2308,31 @@ impl CloseableConnection {
 
 impl Drop for CloseableConnection {
     fn drop(&mut self) {
-        let mut connection = self
+        let connection = self
             .slot
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let (Some(hooks), Some(connection)) = (self.hooks.get(), connection.as_ref())
-            && !connection.is_autocommit()
-        {
-            (hooks.hookless_move)(HooklessMove::Rollback);
+        if let Some(mut connection) = connection {
+            if let Some(hooks) = self.hooks.get()
+                && !connection.is_autocommit()
+            {
+                (hooks.hookless_move)(HooklessMove::Rollback);
+            }
+            // Clear clientdata hooks before closing so SQLite does not destroy
+            // `rollback_hook` closure data ahead of `sqlite3RollbackAll`.
+            clear_hooks_before_close(&mut connection);
+            // Serialize file-backed closes under `close_lock` so two concurrent
+            // drops/closes do not both fail `sqlite3WalClose`'s non-blocking
+            // `SQLITE_LOCK_EXCLUSIVE` attempt on the database file and leave
+            // `-wal`/`-shm` behind (mdk#5311).
+            let _close_guard = self.close_lock.as_deref().map(lock_unpoisoned);
+            // Close before marking, so a closer that is waiting returns only once
+            // the database file is closed, and a registration
+            // ([`WeakSharedConnection::is_alive`]) reads as gone only after the
+            // note above.
+            drop(connection);
         }
-        // Clear clientdata hooks before closing so SQLite does not destroy
-        // `rollback_hook` closure data ahead of `sqlite3RollbackAll`.
-        if let Some(connection) = connection.as_mut() {
-            clear_hooks_before_close(connection);
-        }
-        // Close before marking, so a closer that is waiting returns only once
-        // the database file is closed, and a registration
-        // ([`WeakSharedConnection::is_alive`]) reads as gone only after the
-        // note above.
-        drop(connection);
         self.released.mark();
     }
 }
@@ -3840,6 +3915,153 @@ mod tests {
             !wal.exists(),
             "dropping the last handle closes the database"
         );
+    }
+
+    /// Regression for mdk#5311: closing one connection (`close_storage`) while
+    /// another connection to the same WAL database drops on a second thread
+    /// (an idle worker exiting on `begin_shutdown`) must not race
+    /// `sqlite3WalClose`'s non-blocking `SQLITE_LOCK_EXCLUSIVE` attempt on the
+    /// database file and leave `-wal`/`-shm` behind after every connection has
+    /// closed.
+    #[test]
+    fn concurrent_close_and_drop_of_wal_connections_unlinks_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent-close.sqlite");
+        let key = SqlCipherKey::raw([0x46; 32]);
+        let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+        let shm = std::path::PathBuf::from(format!("{}-shm", path.display()));
+
+        let seed = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        seed.lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE concurrent_close_probe (id INTEGER);")
+            .unwrap();
+        seed.close().unwrap();
+
+        for iteration in 0..40_i64 {
+            let app_conn = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+            app_conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO concurrent_close_probe VALUES (?1)",
+                    [iteration],
+                )
+                .unwrap();
+            let engine_conn = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+            let count: i64 = engine_conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM concurrent_close_probe", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, iteration + 1);
+            assert!(wal.exists() && shm.exists());
+
+            // Cover all four pairings: drop/drop, close/close, close/drop, drop/close.
+            let close_app = matches!(iteration % 4, 1 | 2);
+            let close_engine = matches!(iteration % 4, 1 | 3);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let worker_barrier = Arc::clone(&barrier);
+            let worker = std::thread::spawn(move || {
+                worker_barrier.wait();
+                if close_engine {
+                    engine_conn.close().expect("explicit close must succeed");
+                } else {
+                    drop(engine_conn);
+                }
+            });
+            barrier.wait();
+            if close_app {
+                app_conn.close().expect("explicit close must succeed");
+            } else {
+                drop(app_conn);
+            }
+            worker.join().unwrap();
+
+            assert!(
+                !wal.exists(),
+                "iteration {iteration}: -wal outlived concurrent close and drop"
+            );
+            assert!(
+                !shm.exists(),
+                "iteration {iteration}: -shm outlived concurrent close and drop"
+            );
+        }
+    }
+
+    /// Regression: closing connection A while connection B holds an uncommitted
+    /// write transaction and is then dropped must not serialize B's rollback
+    /// behind A's `wal_checkpoint(TRUNCATE)` busy timeout.
+    #[test]
+    fn close_while_peer_drops_uncommitted_write_transaction_is_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("close-uncommitted-peer.sqlite");
+        let key = SqlCipherKey::raw([0x47; 32]);
+        let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+        let shm = std::path::PathBuf::from(format!("{}-shm", path.display()));
+
+        let conn_a = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        conn_a
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE close_busy_probe (id INTEGER);")
+            .unwrap();
+        let conn_b = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        // Hold a WAL write lock on `conn_b` with an open transaction while
+        // dropping its `ConnectionGuard`, matching a worker interrupted mid-tx.
+        conn_b
+            .lock()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO close_busy_probe VALUES (1);")
+            .unwrap();
+
+        thread_local! {
+            static CHECKPOINT_BUSY: std::cell::OnceCell<mpsc::Sender<mpsc::Sender<()>>> =
+                const { std::cell::OnceCell::new() };
+        }
+        let (entered_checkpoint_tx, entered_checkpoint_rx) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            CHECKPOINT_BUSY.with(|slot| slot.set(entered_checkpoint_tx).unwrap());
+            conn_a
+                .lock()
+                .unwrap()
+                .busy_handler(Some(|retries| {
+                    if retries > 0 {
+                        return false;
+                    }
+                    CHECKPOINT_BUSY.with(|slot| {
+                        let (resume_tx, resume_rx) = mpsc::channel();
+                        if slot.get().is_some_and(|tx| tx.send(resume_tx).is_ok()) {
+                            return resume_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+                        }
+                        false
+                    })
+                }))
+                .unwrap();
+            conn_a.close()
+        });
+
+        let resume_checkpoint_tx = entered_checkpoint_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("conn_a's closing checkpoint must hit conn_b's write lock");
+        let drop_started = std::time::Instant::now();
+        // Dropping `conn_b` must complete while `conn_a` is parked inside its
+        // closing checkpoint without waiting on `close_lock`.
+        drop(conn_b);
+        let _ = resume_checkpoint_tx.send(());
+        closer
+            .join()
+            .unwrap()
+            .expect("conn_a close must succeed after conn_b drops");
+        let elapsed = drop_started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "dropping peer with open write transaction waited on closing checkpoint ({elapsed:?})"
+        );
+        assert!(!wal.exists(), "-wal should be unlinked after both close");
+        assert!(!shm.exists(), "-shm should be unlinked after both close");
     }
 
     #[test]

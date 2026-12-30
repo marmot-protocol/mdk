@@ -62,7 +62,7 @@ use crate::app::account_projection::GROUP_STANDING_COLUMNS;
 use crate::base::codec::message_state_to_i64;
 use crate::base::connection::CachedSql;
 use crate::base::connection::{
-    ConnectionHooks, HooklessMove, SharedConnection, WeakSharedConnection,
+    ConnectionHooks, FileKey, HooklessMove, SharedConnection, WeakSharedConnection,
 };
 use crate::protocol::openmls_storage::{key_package_label, ratchet_labels};
 use cgka_traits::message::MessageState;
@@ -72,7 +72,9 @@ use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-support"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
@@ -157,35 +159,6 @@ fn declared_path(path: &Path) -> PathBuf {
 #[cfg(any(test, feature = "test-support"))]
 fn has_uncounted_writer(path: Option<&Path>) -> bool {
     path.is_some_and(|path| lock(&UNCOUNTED_WRITERS).contains(path))
-}
-
-/// What identifies a database file. On Unix, its device and inode, so every
-/// path to one file (a hard link, a symlink, another spelling of the name)
-/// shares one count. Elsewhere, its canonical path.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum FileKey {
-    #[cfg(unix)]
-    Inode {
-        device: u64,
-        inode: u64,
-    },
-    Path(PathBuf),
-}
-
-impl FileKey {
-    fn of(path: &Path) -> Self {
-        // `metadata` stats the path; it opens no descriptor, so it cannot
-        // drop this process's POSIX locks on the database.
-        #[cfg(unix)]
-        if let Ok(metadata) = std::fs::metadata(path) {
-            use std::os::unix::fs::MetadataExt;
-            return Self::Inode {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            };
-        }
-        Self::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
-    }
 }
 
 #[derive(Default)]
