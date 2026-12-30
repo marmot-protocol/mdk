@@ -125,8 +125,9 @@ budget. Integrity/decryption/image-admission failures also retry after backoff b
 later serve the correct bytes. After 16 consecutive failures, retryable work slows to one probe per 24 hours; failed
 probes retain that cadence until success or source replacement resets the budget. This avoids permanent loss after a
 long outage without returning to hourly attempts against a broken source. Unsafe-source policy failures block until
-source replacement or a change that lifts the redirect restriction. Migration 0275 retries refused URL images
-once under the updated redirect rule (mdk#5254). Same-source failures retain usable bytes.
+source replacement or a change that lifts the redirect restriction. Migration 0275 clears restricted-refusal URL
+acquisition rows (`restricted_refusal = 1`) while leaving `avatar_assets` intact so visible views request them again
+under the updated redirect rule without firing unsolicited startup fetches (mdk#5254). Same-source failures retain usable bytes.
 Repeated visible demand raises priority but does not defeat retry deadlines or create duplicate fetches.
 
 Fetches retain the public-address and DNS-pinning checks. When a URL picture qualifies solely because it starts

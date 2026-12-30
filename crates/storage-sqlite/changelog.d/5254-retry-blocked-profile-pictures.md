@@ -1,7 +1,7 @@
 ### Breaking changes
 
-- Once an account database upgrades to migration 0275, older builds that only support migrations through 0274 or earlier refuse to open it.
+- Account schema migration `0275_retry_blocked_profile_pictures` bumps the account schema version from 274 to 275; older builds supporting only schema versions through 274 refuse to open the upgraded database (`#5254`).
 
 ### Fixed
 
-- Account schema migration `0275_retry_blocked_profile_pictures` queues permanently refused profile pictures recorded under restricted fetch (`restricted_refusal = 1`) for live, non-left/non-removed owners for one more try, so pictures refused because of a server's redirect to its own storage host load after the update without reviving orphaned or unrelated unrestricted refusals (`#5254`).
+- Account schema migration `0275_retry_blocked_profile_pictures` clears permanently refused profile-picture acquisition rows recorded under restricted fetch (`restricted_refusal = 1`) while leaving `avatar_assets` intact, so visible pending invites and reopened ended chats re-request them cleanly under the updated redirect rule without firing unsolicited startup fetches for hidden, evicted, or unviewed rows (`#5254`).
