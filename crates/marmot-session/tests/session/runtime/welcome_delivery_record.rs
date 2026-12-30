@@ -2030,3 +2030,125 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
         "quorum-met Welcome secondary retries must emit zero publish_failure audit rows, got: {publish_failure_rows:?}"
     );
 }
+
+/// mdk#5185: when every inbox relay terminally refuses a Welcome (zero
+/// accepted), scheduled maintenance retires the refused relay across reopen,
+/// still runs the below-quorum route-refresh branch, and delivers cleanly once
+/// a newly discovered inbox relay appears without re-attempting the refused
+/// relay.
+#[tokio::test]
+async fn all_terminal_rejected_welcome_retires_old_relay_across_reopen_and_delivers_on_new_route() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("mdk 5185 all terminal rejected reopen key");
+    let wall = Arc::new(TestWallClock::new(300_000));
+    let mut bob = AccountDeviceSession::open(
+        mock_session_config(
+            dir.path().join("bob.sqlite"),
+            &key,
+            b"bob",
+            Arc::new(MockSealer),
+        )
+        .protocol_profile(ProtocolProfile::Current),
+    )
+    .unwrap();
+    let bob_id = bob.self_id();
+    let bob_kp = sourced_key_package(&mut bob, 0x52).await;
+
+    let refused_ep = TransportEndpoint("wss://refused-only.example/".into());
+    let new_ep = TransportEndpoint("wss://new-discovered.example/".into());
+    let alice_path = dir.path().join("alice.sqlite");
+
+    let adapter = RecordingAdapter::default();
+    adapter.accept_only_endpoints(vec![
+        TransportEndpoint("wss://alice-inbox.example/".into()),
+        new_ep.clone(),
+    ]);
+
+    let initial_routing = pow_routing(bob_id.clone(), vec![refused_ep.clone()]).required_acks(1);
+    let alice_session = AccountDeviceSession::open(
+        mock_session_config(&alice_path, &key, b"alice", Arc::new(MockSealer))
+            .protocol_profile(ProtocolProfile::Current),
+    )
+    .unwrap();
+    let mut runtime = fanout_runtime(alice_session, adapter.clone(), initial_routing, wall.clone());
+    let (group_id, _effects) = runtime
+        .create_group(group_request("all-refused reopen test", vec![bob_kp]))
+        .await
+        .unwrap();
+
+    let count_attempts = |ep: &TransportEndpoint| {
+        adapter
+            .publishes()
+            .into_iter()
+            .filter(|req| {
+                matches!(req.message.envelope, TransportEnvelope::Welcome { .. })
+                    && req.target.endpoints().contains(ep)
+            })
+            .count()
+    };
+    assert_eq!(count_attempts(&refused_ep), 1);
+
+    // Advance past backoff and run maintenance: refused relay must NOT be
+    // retried, while the all-targets-failed branch keeps route refresh active.
+    wall.set(wall.now().0 + 120);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        count_attempts(&refused_ep),
+        1,
+        "scheduled maintenance must not retry terminally refused relay"
+    );
+
+    // Reopen session/runtime with the same refused route: startup and
+    // maintenance must still skip the terminally refused relay.
+    drop(runtime);
+    let reopened_session = AccountDeviceSession::open(
+        mock_session_config(&alice_path, &key, b"alice", Arc::new(MockSealer))
+            .protocol_profile(ProtocolProfile::Current),
+    )
+    .unwrap();
+    let mut runtime = fanout_runtime(
+        reopened_session,
+        adapter.clone(),
+        pow_routing(bob_id.clone(), vec![refused_ep.clone()]).required_acks(1),
+        wall.clone(),
+    );
+    wall.set(wall.now().0 + 600);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        count_attempts(&refused_ep),
+        1,
+        "reopened runtime must keep terminally refused relay retired"
+    );
+
+    // Route refresh discovers `new_ep` alongside `refused_ep`: maintenance
+    // delivers to `new_ep` and settles the Welcome without ever re-attempting
+    // `refused_ep`.
+    drop(runtime);
+    let refreshed_session = AccountDeviceSession::open(
+        mock_session_config(&alice_path, &key, b"alice", Arc::new(MockSealer))
+            .protocol_profile(ProtocolProfile::Current),
+    )
+    .unwrap();
+    let mut runtime = fanout_runtime(
+        refreshed_session,
+        adapter.clone(),
+        pow_routing(bob_id.clone(), vec![refused_ep.clone(), new_ep.clone()]).required_acks(1),
+        wall.clone(),
+    );
+    wall.set(wall.now().0 + 600);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        count_attempts(&new_ep),
+        1,
+        "newly discovered inbox relay must receive the Welcome"
+    );
+    assert_eq!(
+        count_attempts(&refused_ep),
+        1,
+        "old terminally refused relay must remain retired when delivering to new route"
+    );
+    let outcomes = runtime
+        .welcome_delivery_outcomes(Some(&group_id), Some(&bob_id))
+        .unwrap();
+    assert_eq!(outcomes[0][0].state, WelcomeDeliveryState::RelayAccepted);
+}

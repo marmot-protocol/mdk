@@ -1980,9 +1980,11 @@ fn welcome_all_targets_failed(fanout: &DurableTransportFanout) -> bool {
 }
 
 /// Whether `failure` is a terminal relay rejection (`TerminalRejected`, e.g.
-/// `invalid:`, `too-large:`, `blocked:`) that will never succeed by resending
-/// the same signed event, excluding retryable categories (`pow:`,
-/// `rate-limited:`, `auth-required:`) (mdk#5185).
+/// `invalid:`, `too-large:`, `blocked:`) that scheduled maintenance should
+/// stop retrying automatically, excluding retryable categories (`pow:`,
+/// `rate-limited:`, `auth-required:`). Manual `redeliver_welcome` or a newly
+/// discovered inbox relay route can still recover if relay policy changes
+/// (mdk#5185).
 pub(super) fn is_terminal_rejected_failure(failure: &TransportEndpointFailure) -> bool {
     failure.kind == TransportEndpointFailureKind::TerminalRejected
         && failure.required_pow_difficulty.is_none()
