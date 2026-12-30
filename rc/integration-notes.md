@@ -1,23 +1,26 @@
-# MDK 0.25.0 → 0.26.0-rc.1 Integration Guide
+# MDK 0.25.0 → 0.26.0-rc.2 Integration Guide
 
 ## Scope and provenance
 
 - **Baseline:** `v0.25.0` (`cf2cf675c4a39ceabaa182be62ccf134a731a0dd`)
-- **Target:** `0.26.0-rc.1` (`70ccdbd304c0880f04a88f08982974a2f4b3c8dd`)
+- **Target:** `0.26.0-rc.2` (`765e273844ea85c8d5568813fb62a35ef720749e`)
 - **Classified SemVer impact:** `minor`
 
 ## Impact triggers
 
 - UniFFI breaking ABI changes (1): changed UniFFI type `MarmotKitError`
-- SQLite storage migrations (1): migrations.rs
+- SQLite storage migrations (4): migrations.rs, 0270_group_other_account_activity.rs, 0271_group_local_mutations.rs, baseline.sql
 - Pending changelog.d fragment contains `### Breaking changes`
-- Commit trailer `Release-Impact: minor` (1): 3f8a074ab (feat(marmot-app,bindings,cli): add bounded single-group catch-up before GroupCatchingUp (#2283) (#5100))
+- Commit trailer `Release-Impact: minor` (2): 3f8a074ab (feat(marmot-app,bindings,cli): add bounded single-group catch-up before GroupCatchingUp (#2283) (#5100)), 765e27384 (feat(cgka-engine): add Phase 1 sibling device-group healing engine & traits (#5282))
 
 ## Storage migrations (required upgrade coordination)
 
 This release advances the SQLite account schema. Downgrade across these migrations is unsupported; update all processes opening the account database together:
 
 - `crates/storage-sqlite/src/base/migrations.rs`
+- `crates/storage-sqlite/src/base/migrations/0270_group_other_account_activity.rs`
+- `crates/storage-sqlite/src/base/migrations/0271_group_local_mutations.rs`
+- `crates/storage-sqlite/src/base/migrations/baseline.sql`
 
 ## Summary of changes
 
@@ -30,6 +33,22 @@ This release advances the SQLite account schema. Downgrade across these migratio
   (`#5091`).
 - `storage-sqlite`: `mark_push_registration_share_attempted` and `mark_push_registration_removal_attempted` return
   whether the attempt is the first since the share or removal was last queued, in place of `()` (`#5101`).
+- `cgka-engine`: canonicalization takes finished branches only. `CanonicalizationInput` has `candidates`, a list of
+  `MaterializedCandidate`, in place of `candidate_branches`, and `canonicalize` replaces
+  `canonicalize_with_materialized_candidates`. `PeeledMessageKind::Commit` is gone: a commit reaches the decision as
+  part of the branch it leads to, and is dropped with a branch that is too old even when no other one wins (mdk#5144).
+- `cgka-traits`: a storage backend no longer implements `CapabilityStorage`, `ConvergencePolicyStorage`,
+  `GroupStorage::delete_transport_group_route`, `MessageStorage::release_message_for_replay_without_stall_evidence`,
+  `MessageStorage::delete_pending_application_events`, `DisbandCandidateStorage::disband_candidate`,
+  `ConvergencePassStorage::list_convergence_passes` and
+  `RatchetTreeCustodyStorage::condemn_group_ratchet_tree_blobs`. Only tests used them. `GroupStateImage` has no
+  `convergence_policy` any more (mdk#5144).
+- `cgka-engine`: `Engine::set_group_convergence_policy` is gone; the policy of `Engine::set_convergence_policy` holds
+  for every group. Canonicalization no longer takes and returns the messages that wait to be sent: gone are
+  `OutboundIntent`, the `outbound_intents` of `CanonicalizationInput`, `OpenMlsCanonicalizationBatch` and
+  `canonicalize_stored_openmls_messages`, and `queued_outbound_intents` and `publishable_outbound_messages` in the
+  result. So are the `CanonicalizationError` variants that nothing ever returned: `UnsupportedPolicy`,
+  `MlsValidationFailed`, `OutboundIntentStale` and `StorageUnavailable` (mdk#5144).
 - `cgka-traits`: `CreateGroupOptions` says how to create a group: its ciphersuite, app components that it does not
   require of members, the account's other devices, and an id chosen beforehand (`ChosenGroup`), which can carry what a
   device link asks for (`FoundingLink`). The trait method `CgkaEngine::create_group_with_optional_app_components` is gone
@@ -43,17 +62,32 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `marmot-session`: `AccountDeviceRuntime` checks the size of a new group's Welcomes before it creates the group, and
   gives them the proof of work that their relays ask for before it sends them. `create_group` and the group of a device
   link did neither; `create_group_with_audit_context`, which did both, is gone (mdk#4936).
+- `cgka-traits`: a storage backend has to offer real transactions and savepoints, and has to load a past state of a group
+  into memory. `StorageProvider::with_transaction`, `with_read_snapshot`, `with_savepoint`, `after_commit`,
+  `past_peel_context_generation`, `group_replay_state_fingerprint`, `load_group_state_snapshot_readonly`,
+  `load_group_state_checkpoint_readonly`, `list_snapshots_with_prefixes` and
+  `MessageStorage::rollback_group_state_to_snapshot` have no default any more, and the four that could answer "not
+  supported" with `None` no longer can. `with_savepoint` takes the place of `with_group_savepoint`. Gone are
+  `has_atomic_group_savepoints`, `supports_readonly_overlay`, `is_memory_overlay`,
+  `rollback_group_state_keeping_live_records`, and the functions `with_group_snapshot_rollback` and
+  `rollback_group_state_and_put_back_live_records` (mdk#5144).
+- `cgka-engine`: the module `snapshot_guard` is gone. The engine reads a past state of a group in memory and no longer
+  writes it into the database first (mdk#5144).
 - `cgka-engine` and `marmot-session`: the methods for outbound ratchet trees and the invitations that wait for them moved
   from `Engine`, `AccountDeviceSession` and `AccountDeviceRuntime` to `RatchetTreeCustody`, which each of the three lends
   with `ratchet_tree_custody()`. They have shorter names there, such as `attach_locators` for
   `attach_staged_ratchet_tree_locators`, and they fail with `EngineError`. `condemn_ratchet_tree_blob_by_commit`, which
   nothing called, is gone. On the session and the runtime, `set_ratchet_tree_custody_policy` needs the `test-support`
   feature (mdk#4936).
+- `cgka-traits`: added `StoredMessagePayload::StagedSiblingRecoveryWelcome`,
+  `StoredMessagePayload::OutboundSiblingRecoveryWelcome`, and
+  `PrivateKeyPackageKind::SiblingRecovery` to those exhaustive enums (`mdk#5252`).
 - Removed the 19 methods of `AccountManager` for linked devices, sign-ins and peer keys, such as `linked_devices` and
   `answer_sign_in`. Call the method of the same name on `MarmotAppRuntime`, which takes the same arguments and gives the
   same answer. The bindings do not change (mdk#4936).
 - Removed `AccountManager::repair_full_history`. Call the method of the same name on `MarmotAppRuntime`, which takes the
   same argument and gives the same answer. The bindings do not change (mdk#4936).
+- Removed `AppEventReplayCursor` and `StoredAppMessageRecord::replay_cursor`. Only the message subscriptions of `marmot-app` used them, and those now recover by insertion position.
 
 ### Added
 
@@ -62,6 +96,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   itself as soon as a relay the group uses answers, so that nobody needs to send it again (`#5101`).
 - `cgka-engine`: `has_queued_intent_awaiting_preparation` says whether a new send to a group would join the queue behind
   another one (`#5101`).
+- `cgka-traits`, `storage-sqlite`, and `cgka-engine`: added Phase 1 engine protocol types, bounded JSON codecs (`KIND_SIBLING_RECOVERY = 479`), coordinator probe evaluation, `RecoverMembers` staging, and durable owed delivery (`owed_sibling_recovery_welcomes`), durable other-account activity tracking (`cgka_group_other_account_activity`, migration `0270`), durable fail-closed `authored_group_mutation` tracking (`cgka_group_local_mutations`, migration `0271`), and hybrid-consent requester Welcome admission for sibling device-group healing while keeping unsolicited `kind 461` sibling Welcomes held on usable copies (`mdk#5252`).
 - Added `MarmotAppRuntime::catch_up_group`, `GroupCatchUpOutcome` (`NotBehind`, `CaughtUp`, `StillBehind`, `TimedOut`, `Cancelled`), `DEFAULT_GROUP_CATCH_UP_BUDGET` (5 s), `MAX_GROUP_CATCH_UP_BUDGET` (30 s), and `RecoveryRunner` single-group `CatchUpGroup` preemption so callers can run a bounded, backoff-bypassing targeted catch-up for one group's current and retained routes before refusing or prompting on `AppError::GroupCatchingUp` (`#2283`).
 - `MarmotAppRuntime::repair_full_history_reporting` is `repair_full_history` that also returns what the repair applied, as
   a `SyncSummary` or, when it failed or stayed incomplete, inside the `SyncFailure` (mdk#4936).
@@ -75,10 +110,14 @@ This release advances the SQLite account schema. Downgrade across these migratio
   It returns the root's id and the kinds and authors of the root and parent as `ThreadReplyContextFfi`, or nothing when
   the parent or root is unavailable.
 - Added `SqliteAccountStorage::set_storage_work_observer` (`StorageWorkSignal`, `StorageWorkObserver`) to emit coalesced post-commit wakeups outside SQLite locks whenever `attachment_worker_demand` rows are inserted/updated or `media_files` / `attachment_partial` rows are deleted, with zero notifications on rolled-back transactions or savepoints (`#2923`, `#3265`).
+- Added `SqliteAppStorage::live_app_messages_after_insert_order`. It reads the messages stored after a position and leaves out history that was imported from another device or a backup.
 
 ### Changed
 
 - `wn groups` / `wn group` now run one bounded `catch_up_group` and retry the group change once on `GroupCatchingUp` when the group catches up before failing or applying `--accept-stale` (`#2283`).
+- When the database fails at the moment of going back to a past state of a group, the operation fails and can be tried
+  again. MDK used to switch to a way that wrote the past state into the database, which could lock the group until the
+  account was opened again (mdk#5144).
 - `wn groups` and `wn group` now run one bounded `catch_up_group` and retry the group change once when a command hits `group_catching_up` and the group catches up, before failing or applying `--accept-stale` (`#2283`).
 - Commands that `wnd` runs on its own app runtime read through the databases that the daemon already has open. Until now each of them opened the databases again first, which took most of the time of a quick one such as `wn groups list`. Commands that do not use that runtime, such as `wn whoami`, still open them (mdk#4936).
 - While `wnd` runs, `wn sync` compares the last 30 days with the account's relays, for up to a minute, instead of
@@ -90,37 +129,82 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ### Fixed
 
 - When catching up on missed history, comparing what the app holds with a relay no longer waits five seconds if the relay is offline or drops the connection: the attempt ends at once and is retried later. A relay that is still connecting gets up to five seconds to finish. A slow comparison that keeps making progress may now run for up to seven and a half seconds instead of being cut at five (`#4966`).
+- A relay that publishes no information document (NIP-11) and drops its connection just before the app asks it about a crowded second of missed history is now treated as unreachable for that attempt. It used to count as an answer that brought nothing, and enough of those paused fetching that history from the relay for an hour (`#4966`).
 - Fixed bounded single-group `catch_up_group` edge cases: sub-bound remaining untried siblings against waiting cut relays so a hung cooling relay cannot starve a slow healthy relay's retry, propagate caller cancellation and deadlines into optional convergence settlement and relay size-limit warmup (`warm_size_check_limits`), keep route refresh scoped to the target group so unrelated groups' retained routes are untouched, use the bounded repair ceiling when deciding continued-visit refreshes with an older standing live tail, avoid double-counting per-group admission holds on retained ingest failures, and propagate `Ok(GroupCatchUpOutcome::Cancelled)` as shutdown in `wn groups` instead of acknowledging stale state (`#5128`).
+- `cgka-engine`: Keep unconsumed standalone proposals (such as `SelfRemove`) retained in `ConvergenceDeferred` while their source epoch remains within the retained anchor window, and buffer in-horizon past-epoch proposals into convergence instead of rejecting them as `Stale` (`Failed`). Previously, advancing past a proposal's epoch on one branch retired the proposal before a competing deeper branch committing it arrived, permanently preventing convergence onto the winning branch. Also keep higher-epoch candidate commits deferred rather than dropping them as invalid while an earlier-epoch commit is still waiting on a missing proposal.
+- The audit row of a message that only an earlier epoch's state could open names in `error_kind` what the first attempt
+  failed with: `decrypt_failed` or `stale_epoch`. Until now that was lost on the way into the audit log.
 - `wn groups` and `wn group` now propagate `GroupCatchUpOutcome::Cancelled` during runtime shutdown as `runtime_stopping` instead of acknowledging stale state or retrying under `--accept-stale` (`#5128`).
 - While `wnd` runs, `wn login --relay` and `wn create-identity --relay` set the account up on the relay they name, as they do without a daemon. The daemon used its own relays instead and did not say so. Without `--relay` nothing changes (mdk#4936).
 - A remote-signer login through `wnd` without relay options publishes the daemon's account relays in the account's relay lists. It published the daemon's first discovery relay (mdk#4936).
 - `wn accounts create <npub> --default-relays` fails with `public_account_cannot_sign` while `wnd` runs too. The daemon added the account and ignored the relays, which nobody can publish for an account that cannot sign (mdk#4936).
 - `wnd` refuses to start when another daemon already serves its home, also on a socket of its own. Until now both ran the same accounts on the same files, and the second one replaced the first one's recorded socket, so `wn` without `--socket` no longer found the first.
 - `wn media download` no longer fetches an attachment from a group whose invitation you have not answered; it fails without contacting the media server. Run `wn groups accept` first.
+- `wn messages search --limit N` and `wn messages search-all --limit N` return the newest matches. They returned the oldest.
+- `wn groups relays` names every relay of the group. It showed only the first.
+- `wn relays health --check` without `wnd` works although another account cannot start, for example because its database is damaged.
+- `wn daemon status` says `daemon not running` only when nobody listens on the socket. It said so too when it could not reach a running `wnd`, and now fails then. It also fails when `wnd` does not answer within a minute, instead of waiting without end. For a stopped daemon with `--socket`, it shows the home, pid file and log of the selected home, no longer of the socket's folder.
+- A command that reaches `wnd` at its connection limit fails with `server_busy`. It could fail with a connection error instead, on Linux nearly always.
 - While `wnd` runs, whoever subscribes to the daemon hears of the messages and invitations that `wn sync` finds. It used
   a second session beside the daemon's own, told nobody, and restarted the account in the daemon afterwards (mdk#4936).
 - Wired post-commit storage-work notifications from account SQLite storage into each account worker's wake loop so automatic attachment downloads in existing chats and imported history wake `AttachmentPass` immediately, and off-pass `media_files` / `attachment_partial` deletions (`clear_avatar_cache`, clearing file-backed drafts, partial-only deletes) wake `Housekeeping` and `AttachmentPass` without relying on the 15 s watchdog (`#2923`, `#3265`).
+- Resumed onboarding respects the account's current relay restriction for lookups, approved repairs, automatic inbox
+  retries and the destination preview. Onboarding also keeps implicit public indexers out of cached bootstrap routes
+  used for later publications (mdk#4955).
 - Catching up no longer waits longer than it needs to. After a relay's history reply was cut short, each check for new messages waited a full 250 ms, or 750 ms at first, until that relay reconnected, instead of about 100 ms; and new messages that had to wait, for older history or for a relay that was still answering, kept a check running for as long as they arrived. Missed history is still fetched as before (`#4967`).
 - A durably submitted message no longer waits while the account shares push tokens, its own or those of other members, with chats whose relays do not answer: the push pass gives way to it and carries on later. Push gossip that is still unsent also goes out after the other unsent messages of its chat, and no longer holds them back (`#5091`).
 - While a push-token share or removal waits for a chat's relays, a retry adds no further copy of it; each retry used to
   add one. Once the outbox has delivered what waited, the device sends the share or removal once more, for the chat as it
   is by then. If a relay stops answering while the device stays connected, a changed token can reach the chat up to an
   hour after the relay answers again, because the outbox waits up to that long between its attempts (`#5101`).
+- A block-list subscription stays open when reading the list fails, and delivers the change once a read succeeds. It
+  used to end as if the runtime had stopped.
+- A login with a host signer that fails no longer leaves the signer registered for an account that the rollback removed or
+  made public-only again.
+- `reset_incomplete_account_setup` cleans up all that removing an account does. A host that followed the account's setup did
+  not see its update stream end.
+- Removing an account that is deleted, but leaves a secret behind that could not be deleted, still fails, but no longer
+  keeps the account's host signer and the update stream of its setup.
+- When the 15 second limit cuts off a KeyPackage catch-up, the messages and group changes that it has already saved are
+  announced. The ones from before the current step could stay unannounced until the app read its storage again.
 - Linking a device checks, as other new groups do, whether the new device's relays take an event as large as its
   invitation, and does the proof of work they ask for before it sends one. An invitation that is too large ends the link
   at once and no longer leaves a device group that the new device cannot join (mdk#4936).
+- A relay that puts its refusal behind `error:`, as in `ERROR: restricted: members only`, counts as refusing. The inbox
+  relay check now reports that it refused the account's login, and the user directory no longer treats a relay that asks
+  for a login as one that sends it updates.
+- Changing a group's picture asks for an audit upload, like every other group change.
+- A KeyPackage deletion that MDK sends by itself, such as at sign-out, asks the account's signer for one signature
+  instead of one per relay.
+- A message subscription that fell behind now gets the messages that arrived since it opened, and no others. With `limit` 0 it got every stored message as new. With any other limit it could miss a message that was written before the newest one it started from but arrived later. `wn messages subscribe` uses it.
+- `pause_maintenance` also holds back what a linked device still owes the account's device group: taking over the backups
+  from a device that is gone, removing a device, and making a lost rename again. Each could send a commit from an app in
+  the background. They run after `resume_maintenance` now, as the other device-group work does. Removing a device
+  yourself still works during a pause.
 - `download_media` no longer fetches an attachment while the chat is a pending invitation; it fails with `MediaUnfetchable` and contacts no server. Accept the invitation, then retry. This covers direct downloads only; the automatic and explicit download queue is unchanged.
 - A full-history repair that compared its whole window with every required relay no longer counts as a failure: it
   publishes no `AccountError` event, and the performance and usage measurements record a success. It still returns
   `BelowRetentionWindow`, because older history stays unsearched (mdk#4936).
+- After a save with a clock that was far ahead, later saves of the profile, the follow list, the relay lists and backups
+  are dated by the corrected clock once relays refused one of that date. They were dated after it, so relays refused
+  them too until that time had passed. A date that a relay is known to have accepted, or that no relay answered, is still
+  kept.
+- When an account cannot start, `MarmotAppRuntime::start` still starts what belongs to the whole runtime before it
+  returns that account's error: relay telemetry, usage diagnostics, the clean-up of old audit files and the first
+  directory sync.
+- Skipped unfinished setup, signed-out, and non-signing accounts during background block-list reconciliation and live mute-list event ingestion so background directory sync no longer creates `session.sqlite` for pre-local-ready or inactive accounts.
 - `marmot_download_media` no longer fetches an attachment while the chat is a pending invitation; it returns `MARMOT_STATUS_MEDIA_UNFETCHABLE` and contacts no server. Offer the download once the user accepts.
 - `download_media` no longer fetches an attachment while the chat is a pending invitation; it fails with `MediaUnfetchable` and contacts no server. Offer the download once the user accepts. This covers direct downloads only; the transfer controls are unchanged.
 - The display text of `MediaUnfetchable` no longer blames the locator policy for every refusal. It is now `media cannot be fetched: {details}`, and `details` names the reason.
 
+### Security
+
+- On Unix, `wn daemon start` now requires `wnd.log` to be a regular file at mode `0600` and refuses a symlink or non-regular file in its place (ancestor symlinks in `--logs-dir` remain allowed).
+
 ## Binding surface delta
 
 - **Baseline:** `v0.25.0` (`cf2cf675c4a39ceabaa182be62ccf134a731a0dd`)
-- **Target:** `70ccdbd304c0880f04a88f08982974a2f4b3c8dd` (classified `minor`, target `0.26.0`)
+- **Target:** `765e273844ea85c8d5568813fb62a35ef720749e` (classified `minor`, target `0.26.0`)
 
 ## UniFFI (`marmot-uniffi`)
 
@@ -156,3 +240,6 @@ This release advances the SQLite account schema. Downgrade across these migratio
 Downgrade across these migrations is unsupported. Upgrade all processes sharing an account database together and keep a pre-upgrade backup/export.
 
 - `crates/storage-sqlite/src/base/migrations.rs`
+- `crates/storage-sqlite/src/base/migrations/0270_group_other_account_activity.rs`
+- `crates/storage-sqlite/src/base/migrations/0271_group_local_mutations.rs`
+- `crates/storage-sqlite/src/base/migrations/baseline.sql`

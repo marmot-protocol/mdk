@@ -43,10 +43,13 @@
   "impact": "minor",
   "schema": 1,
   "storage_migrations": [
-    "crates/storage-sqlite/src/base/migrations.rs"
+    "crates/storage-sqlite/src/base/migrations.rs",
+    "crates/storage-sqlite/src/base/migrations/0270_group_other_account_activity.rs",
+    "crates/storage-sqlite/src/base/migrations/0271_group_local_mutations.rs",
+    "crates/storage-sqlite/src/base/migrations/baseline.sql"
   ],
   "target_base_version": "0.26.0",
-  "target_sha": "70ccdbd304c0880f04a88f08982974a2f4b3c8dd",
+  "target_sha": "765e273844ea85c8d5568813fb62a35ef720749e",
   "uniffi": {
     "breaking": [
       "changed UniFFI type `MarmotKitError`"
