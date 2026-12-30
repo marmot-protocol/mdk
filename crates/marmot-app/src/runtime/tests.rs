@@ -12555,3 +12555,129 @@ async fn shutdown_closes_and_drains_conversation_window_acquire_tasks() {
         .expect("shutdown task should not panic");
     assert!(done_rx.try_recv().is_ok());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_real_moderation_retry_and_unlink_spawns_even_while_report_work_lock_is_held()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec!["wss://relay.example".into()],
+        crate::MarmotAppConfig::white_noise(),
+    );
+    let recipient = nostr::prelude::Keys::generate().public_key().to_hex();
+    let reported = nostr::prelude::Keys::generate().public_key().to_hex();
+    app.set_moderation_report_config(Some(crate::ModerationReportConfig {
+        recipient_pubkey: recipient,
+        relays: vec!["wss://reports.example.com".into()],
+    }))
+    .unwrap();
+    struct OfflineModerationPublisher;
+
+    #[async_trait::async_trait]
+    impl transport_nostr_adapter::NostrRelayClient for OfflineModerationPublisher {
+        async fn subscribe(
+            &self,
+            _subscription: transport_nostr_adapter::NostrSubscription,
+        ) -> Result<(), cgka_traits::TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn unsubscribe(
+            &self,
+            _subscription: transport_nostr_adapter::NostrSubscription,
+        ) -> Result<(), cgka_traits::TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn unsubscribe_account(
+            &self,
+            _account_id: &cgka_traits::MemberId,
+            _replacements: &[transport_nostr_adapter::NostrSubscription],
+        ) -> Result<(), cgka_traits::TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn publish_event(
+            &self,
+            _endpoints: &[cgka_traits::TransportEndpoint],
+            _event: &transport_nostr_peeler::NostrTransportEvent,
+            _required_acks: usize,
+        ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
+        {
+            Ok(transport_nostr_adapter::NostrPublishOutcome::default())
+        }
+    }
+
+    // OfflineModerationPublisher returns zero acknowledgements, so
+    // submit_moderation_report stages a real pending report in SQLite.
+    app.install_moderation_report_publisher_for_test(Arc::new(OfflineModerationPublisher));
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let outcome = runtime
+        .submit_moderation_report(
+            "alice",
+            &reported,
+            crate::ReportReason::Spam,
+            "queued for retry",
+            crate::ModerationReportOrigin::Report,
+        )
+        .await
+        .unwrap();
+    assert_ne!(outcome.status, crate::ModerationReportStatus::Published);
+    assert!(app.has_pending_moderation_reports("alice"));
+
+    // Hold the per-account moderation `work` lock (as a pending submission
+    // awaiting an external signer would), then trigger the real background
+    // retry and unlink spawn paths.
+    let slot = app.account_context("alice").moderation_reports.clone();
+    let _work_guard = slot.lock_work_for_test().await;
+    runtime.spawn_moderation_report_retries();
+    let (unlinked_tx, unlinked_rx) = oneshot::channel();
+    runtime.accounts.deactivate_when_unlinked(
+        account.account_id_hex.clone(),
+        account.label.clone(),
+        unlinked_rx,
+    );
+
+    let mod_abort = {
+        let tasks = runtime
+            .moderation_retry_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            tasks.handles.len(),
+            1,
+            "spawn_moderation_report_retries must track its spawned retry task"
+        );
+        tasks.handles[0].abort_handle()
+    };
+    let unlink_abort = {
+        let tasks = runtime
+            .accounts
+            .unlink_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            tasks.handles.len(),
+            1,
+            "deactivate_when_unlinked must track its spawned unlink task"
+        );
+        tasks.handles[0].abort_handle()
+    };
+    assert!(!mod_abort.is_finished());
+    assert!(!unlink_abort.is_finished());
+
+    // Dropping the worker's unlinked sender mirrors worker exit during shutdown;
+    // `_work_guard` stays held across the entire shutdown call to prove the
+    // moderation retry breaks out of `slot.work.lock()` on `runtime_stopping`.
+    drop(unlinked_tx);
+    timeout(Duration::from_secs(5), runtime.shutdown())
+        .await
+        .expect("shutdown must not hang while moderation report work lock is held");
+    assert!(mod_abort.is_finished());
+    assert!(unlink_abort.is_finished());
+    drop(_work_guard);
+}

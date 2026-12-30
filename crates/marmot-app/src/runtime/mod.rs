@@ -608,7 +608,7 @@ impl<'a> AccountLifecycleFences<'a> {
     }
 }
 
-pub(super) struct TrackedRuntimeTasks {
+struct TrackedRuntimeTasks {
     accepting: bool,
     handles: Vec<JoinHandle<()>>,
 }
@@ -621,7 +621,7 @@ impl TrackedRuntimeTasks {
         }
     }
 
-    pub(super) fn spawn(
+    fn spawn(
         slot: &StdMutex<Self>,
         task: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> bool {
