@@ -289,7 +289,7 @@ def merge_intervals(intervals: list[tuple[float, float]]) -> tuple[list[tuple[fl
 
 def compute_target_stats(samples: list[tuple[float, int]]) -> dict[str, Any]:
     """Compute start/end/peak/growth MiB, lifetime seconds, and trapezoidal GiB-hours."""
-    valid = sorted(
+    raw_valid = sorted(
         (
             (float(ts), int(size_bytes))
             for ts, size_bytes in samples
@@ -297,6 +297,12 @@ def compute_target_stats(samples: list[tuple[float, int]]) -> dict[str, Any]:
         ),
         key=lambda item: item[0],
     )
+    # Deduplicate identical `(ts, size_bytes)` observations so recording one measurement in
+    # multiple journals cannot fabricate a second sample (`target_growth_mib: 0`).
+    valid: list[tuple[float, int]] = []
+    for pair in raw_valid:
+        if not valid or valid[-1] != pair:
+            valid.append(pair)
     if not valid:
         return {
             "target_start_mib": None,
@@ -1368,7 +1374,35 @@ def compare_reports(
     b_cohorts = baseline_report.get("cohorts") or {}
     c_cohorts = current_report.get("cohorts") or {}
     overlapping_cohorts = sorted(set(b_cohorts) & set(c_cohorts))
-    disjoint_cohorts = bool(b_cohorts and c_cohorts and not overlapping_cohorts)
+
+    by_cohort: dict[str, Any] = {}
+    for label in overlapping_cohorts:
+        by_cohort[label] = compare_cohort_summaries(
+            b_cohorts[label],
+            c_cohorts[label],
+            cohort_label=label,
+            target_reduction_pct=target_reduction_pct,
+            regression_threshold_pct=regression_threshold_pct,
+            min_samples=min_samples,
+        )
+
+    single_identical_cohort = (
+        len(b_cohorts) == 1 and len(c_cohorts) == 1 and set(b_cohorts) == set(c_cohorts)
+    )
+
+    def _has_comparable_cohort_metric(metric_name: str, *, require_v2: bool = False) -> bool:
+        if not (b_cohorts and c_cohorts):
+            return True
+        for label in overlapping_cohorts:
+            if label == "unspecified / c=? / unknown" and (require_v2 or not single_identical_cohort):
+                continue
+            bm = (b_cohorts[label].get("v2_total_secs") if (require_v2 and metric_name == "total_secs")
+                  else (b_cohorts[label].get("metrics") or {}).get(metric_name)) or {}
+            cm = (c_cohorts[label].get("v2_total_secs") if (require_v2 and metric_name == "total_secs")
+                  else (c_cohorts[label].get("metrics") or {}).get(metric_name)) or {}
+            if int(bm.get("measured") or 0) >= min_samples and int(cm.get("measured") or 0) >= min_samples:
+                return True
+        return False
 
     overall_cmp = compare_cohort_summaries(
         baseline_report.get("overall") or {},
@@ -1378,33 +1412,42 @@ def compare_reports(
         regression_threshold_pct=regression_threshold_pct,
         min_samples=min_samples,
     )
-    if disjoint_cohorts:
-        # Never claim a target speedup or regression when baseline and current contain
-        # completely disjoint workload/concurrency/cache cohorts (e.g. `wide` vs `docs-scripts`).
-        overall_cmp["incomparable_cohorts"] = True
-        for key in ("elapsed", "cpu"):
-            overall_cmp["target_assessment"][key]["status"] = "insufficient_data"
-            overall_cmp["target_assessment"][key]["delta_pct"] = None
-        overall_cmp["regressions"] = []
-        overall_cmp["cost_shifts"] = []
+    if b_cohorts and c_cohorts:
+        # Gate each overall verdict and regression on at least one overlapping cohort having
+        # >= `min_samples` measured on both sides, so untagged PRs or 1-PR overlaps never
+        # let disjoint workloads (`wide` vs `docs-scripts`) claim a speedup or regression.
+        incomparable_any = False
+        for key, req_v2 in (("elapsed", True), ("cpu", False)):
+            item = overall_cmp["target_assessment"][key]
+            if item["status"] != "insufficient_data" and not _has_comparable_cohort_metric(
+                item["metric"], require_v2=req_v2
+            ):
+                item["status"] = "insufficient_data"
+                item["delta_pct"] = None
+                incomparable_any = True
+        filtered_regs = [
+            r for r in overall_cmp["regressions"] if _has_comparable_cohort_metric(r["metric"])
+        ]
+        if len(filtered_regs) != len(overall_cmp["regressions"]):
+            incomparable_any = True
+        overall_cmp["regressions"] = filtered_regs
+        filtered_shifts = []
+        for s in overall_cmp["cost_shifts"]:
+            imp = [x for x in s["improved"] if _has_comparable_cohort_metric(x["metric"])]
+            reg = [x for x in s["regressed"] if _has_comparable_cohort_metric(x["metric"])]
+            if imp and reg:
+                filtered_shifts.append({**s, "improved": imp, "regressed": reg})
+            else:
+                incomparable_any = True
+        overall_cmp["cost_shifts"] = filtered_shifts
+        if incomparable_any or not overlapping_cohorts:
+            overall_cmp["incomparable_cohorts"] = True
 
-    by_cohort: dict[str, Any] = {}
-    single_identical_cohort = (
-        len(b_cohorts) == 1 and len(c_cohorts) == 1 and set(b_cohorts) == set(c_cohorts)
-    )
     all_regressions: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["regressions"])
     all_cost_shifts: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["cost_shifts"])
 
     for label in overlapping_cohorts:
-        cmp = compare_cohort_summaries(
-            b_cohorts[label],
-            c_cohorts[label],
-            cohort_label=label,
-            target_reduction_pct=target_reduction_pct,
-            regression_threshold_pct=regression_threshold_pct,
-            min_samples=min_samples,
-        )
-        by_cohort[label] = cmp
+        cmp = by_cohort[label]
         all_regressions.extend(cmp["regressions"])
         all_cost_shifts.extend(cmp["cost_shifts"])
 

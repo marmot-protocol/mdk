@@ -365,22 +365,30 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(cmp_mixed["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
         self.assertFalse(any(r["metric"] == "total_secs" for r in cmp_mixed["regressions"]))
 
-        # Disjoint workloads (`wide` vs `docs-scripts`) MUST NOT claim a target speedup or regression!
+        # Disjoint workloads (`wide` vs `docs-scripts`) MUST NOT claim a target speedup or regression,
+        # even when both windows also contain untagged (`None`) PRs, legacy v1 PRs, or a 1-PR overlapping cohort!
+        legacy_v1_filler = [{"tier": "0a", "build_secs": 100.0, "test_secs": 200.0} for _ in range(3)]
         wide_base = [
             {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
-             "total_secs": 3000.0, "spent_cpu_secs": 9000.0}
+             "total_secs": 3000.0, "spent_cpu_secs": 9000.0, "build_secs": 900.0}
             for _ in range(5)
-        ]
+        ] + [None, {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 500.0, "spent_cpu_secs": 1500.0}] + legacy_v1_filler
         docs_cur = [
             {"schema": 2, "tier": "0a", "workload": "docs-scripts", "concurrency": 1, "cache_state": "warm",
-             "total_secs": 300.0, "spent_cpu_secs": 100.0}
+             "total_secs": 300.0, "spent_cpu_secs": 100.0, "build_secs": 20.0}
             for _ in range(5)
-        ]
+        ] + [None, {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 490.0, "spent_cpu_secs": 1480.0}] + legacy_v1_filler
         cmp_disjoint = wm.compare_reports(wm.summarize_by_cohort(wide_base), wm.summarize_by_cohort(docs_cur))
         self.assertTrue(cmp_disjoint["overall"].get("incomparable_cohorts"))
         self.assertEqual(cmp_disjoint["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
         self.assertEqual(cmp_disjoint["overall"]["target_assessment"]["cpu"]["status"], "insufficient_data")
         self.assertEqual(cmp_disjoint["regressions"], [])
+        self.assertEqual(cmp_disjoint["cost_shifts"], [])
+        # Reversed direction (docs-scripts -> wide) must also suppress false overall regressions!
+        cmp_disjoint_rev = wm.compare_reports(wm.summarize_by_cohort(docs_cur), wm.summarize_by_cohort(wide_base))
+        self.assertTrue(cmp_disjoint_rev["overall"].get("incomparable_cohorts"))
+        self.assertEqual(cmp_disjoint_rev["regressions"], [])
+        self.assertEqual(cmp_disjoint_rev["cost_shifts"], [])
 
         # Switching memory metric from `maxrss` to `pss` MUST NOT flag a fake `peak_mem_mib` regression!
         mrss_base = [

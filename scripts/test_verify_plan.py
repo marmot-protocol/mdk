@@ -1296,6 +1296,77 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         wait_log.write_text("verify-lock (dependents-nextest): all 4 slot(s) at /tmp/l busy; waiting...\n", encoding="utf-8")
         self.assertEqual(verify_plan._scan_log_queue_secs(wait_log), (None, True))
 
+        # Single `record --phase merge --target-mib 250` followed by `metrics` MUST keep growth/lifetime/GiB-hours None.
+        single_t_state = self.tmp / "single-target-state"
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(
+                verify_plan.main(["record", "--root", str(self.repo), "--task", "t-1s", "--state-dir", str(single_t_state),
+                                  "--phase", "merge", "--target-mib", "250"]),
+                0,
+            )
+        buf_1s = io.StringIO()
+        with mock.patch("sys.stdout", buf_1s):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(self.repo), "--task", "t-1s", "--state-dir", str(single_t_state), "--json"]),
+                0,
+            )
+        res_1s = json.loads(buf_1s.getvalue())["resources"]
+        self.assertEqual(res_1s["target_peak_mib"], 250.0)
+        self.assertIsNone(res_1s["target_growth_mib"])
+        self.assertIsNone(res_1s["target_lifetime_secs"])
+        self.assertIsNone(res_1s["target_gib_hours"])
+
+        # Real runner cancellation mid-slot-wait (`waiting...` + SIGTERM before `acquired slot`)
+        # MUST propagate `queue_unmeasured=True` so `queue_secs` and `active_secs` stay omitted.
+        wait_state = self.tmp / "mid-wait-state"
+        wait_ready = self.tmp / "mid-wait.ready"
+        wait_step_code = (
+            "import pathlib, signal, sys\n"
+            "print('verify-lock (dependents-nextest): all 4 slot(s) at /tmp/l busy; waiting...', file=sys.stderr, flush=True)\n"
+            f"pathlib.Path({str(wait_ready)!r}).write_text('1')\n"
+            "signal.pause()\n"
+        )
+        wait_steps = [{"step_id": "dependents-nextest", "phase": "test", "rule": "t", "reason": "r",
+                       "command": [sys.executable, "-c", wait_step_code]}]
+        harness_wait = (
+            "import pathlib, sys\nfrom unittest import mock\n"
+            f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\nimport verify_plan\n"
+            f"repo, state_dir, steps = pathlib.Path({str(self.repo)!r}), pathlib.Path({str(wait_state)!r}), {wait_steps!r}\n"
+            "fake_plan = {'schema_version': verify_plan.SCHEMA_VERSION, 'base_ref': 'base-ref', 'full': False, 'workload': 'app', "
+            "'files': verify_plan.git_changed_files(repo, 'base-ref'), 'raw_changed_crates': ['marmot-app'], "
+            "'direct_test_crates': ['marmot-app'], 'reverse_dependent_check_crates': [], 'needs_c_host_tools': False, "
+            "'touches_core_stack': True, 'indicated_test_owners': [], 'path_drift': None, 'steps': steps, "
+            "'additional_gates_not_run': [], 'judgments': []}\n"
+            "with mock.patch.object(verify_plan, 'cargo_metadata_no_deps', return_value={}), "
+            "mock.patch.object(verify_plan, 'build_plan', return_value=fake_plan), "
+            "mock.patch.object(verify_plan, 'compute_tools_fingerprint', return_value='tools-v1'):\n"
+            "  sys.exit(verify_plan.execute_plan(root=repo, base='base-ref', full=False, task_id='t-mw', "
+            "state_dir=state_dir, resume=False, require_clean=True, wait_running=False, emit_json=False))\n"
+        )
+        with subprocess.Popen([sys.executable, "-c", harness_wait], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 10.0
+                while not wait_ready.is_file():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                os.kill(proc.pid, signal.SIGTERM)
+                proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        buf_mw = io.StringIO()
+        with mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"), mock.patch("sys.stdout", buf_mw):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(self.repo), "--task", "t-mw", "--state-dir", str(wait_state), "--json"]),
+                0,
+            )
+        mw_sum = json.loads(buf_mw.getvalue())
+        self.assertIsNone(mw_sum["timing"]["queue_secs"])
+        self.assertIsNone(mw_sum["timing"]["active_secs"])
+        self.assertNotIn("queue_secs", mw_sum["mdk_metrics"])
+        self.assertNotIn("active_secs", mw_sum["mdk_metrics"])
+
         # Non-boundary `review` with duration succeeds and records a complete interval.
         buf_rev = io.StringIO()
         with mock.patch("sys.stdout", buf_rev):

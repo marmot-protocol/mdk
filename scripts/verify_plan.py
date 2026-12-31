@@ -1177,7 +1177,10 @@ def _load_all_attempts(state_dir: Path) -> list[dict[str, Any]]:
         if aid is None and (rec.get("step_id"), rec.get("started_at")) in seen_keys:
             continue
         if inspected["effective_status"] in ("interrupted", "failed", "uncertain", "succeeded"):
-            attempts.append({**rec, "status": inspected["effective_status"]})
+            entry = {**rec, "status": inspected["effective_status"]}
+            if entry["status"] == "interrupted" and entry.get("wall_secs") is None:
+                entry["queue_unmeasured"] = True
+            attempts.append(entry)
     return attempts
 
 
@@ -1388,6 +1391,8 @@ def execute_plan(
                         "attempt_id": prior_aid,
                         "status": "interrupted",
                         "cleanup_confirmed": False,
+                        "queue_secs": None,
+                        "queue_unmeasured": True,
                         "uncertain_reason": prior_rec.get("uncertain_reason")
                         or "prior runner exited abnormally before writing completion record",
                     }
@@ -1816,9 +1821,6 @@ def cmd_record(args: argparse.Namespace) -> int:
         "recorded_at": _utc_now(),
     }
     _append_private_jsonl(state_dir / "events.jsonl", event)
-    if target_bytes is not None:
-        sample_ts = e_epoch if e_epoch is not None else now_epoch
-        _append_private_jsonl(state_dir / "target_samples.jsonl", {"ts": round(sample_ts, 3), "bytes": target_bytes, "tag": args.phase})
     if args.json:
         print(json.dumps(event, indent=2, sort_keys=True))
     else:
