@@ -9,16 +9,28 @@
       "  itself as soon as a relay the group uses answers, so that nobody needs to send it again (`#5101`).",
       "- `cgka-engine`: `has_queued_intent_awaiting_preparation` says whether a new send to a group would join the queue behind",
       "  another one (`#5101`).",
+      "- `SweepSink::admit_partial` takes the events of such a reply, and of one the call itself cut. Its default drops them. `narrowed_width` says how wide the next request should be (`#5118`).",
+      "- `marmot-uniffi`, `marmot-c`, and `wn-cli`: exposed trusted device-group sibling chat healing across the bindings and CLI (`Marmot::request_sibling_chat_resync`, `SiblingChatRecoveryStatusFfi`, `SiblingChatRecoveryStateFfi`, `SiblingChatRecoveryTriggerFfi`; `marmot_request_sibling_chat_resync`, `MarmotSiblingChatRecoveryStatus`, `MarmotSiblingChatRecoveryState`, `MarmotSiblingChatRecoveryTrigger`; and `wn groups resync-from-device <group-hex>` plus `sibling_recovery` output in `wn groups recovery-status`) (`#5252`).",
+      "- `marmot-app`, `storage-sqlite`, and `marmot-forensics`: Phase 2 automatic sibling device-group healing (`KIND_SIBLING_RECOVERY = 479`) triggered after a chat's Gen-3 epoch gap parks as `NeedsDeepRepair` plus a durable randomized 30\u2013180 s jitter delay surfaced via `worker_due.rs` (alongside `AwaitingConfirmation` offer expiry deadlines; disabled under `CursorPersistence::Frozen` / `MaintenancePasses::Frozen` and on the device group itself), bounded by an A21 finite durable episode budget (`MAX_AUTOMATIC_EPISODES = 2` per `(group_id, stalled_epoch, local_state_token)`, zero restart rearm, stopping cleanly on `AlreadyConverged` or when a user declines an automatic or manual sibling-recovery offer for that stalled state, while manual `request_sibling_chat_resync` remains available), plus a durable rolling-window per-group coordinator Commit rate cap complementing the 600 s per-`(group, target)` cooldown and preserving Phase 1 hybrid install consent (`#5252`).",
+      "- `marmot-app`, `marmot-session`, `storage-sqlite`, and `marmot-forensics`: Phase 1 trusted device-group sibling chat healing (`KIND_SIBLING_RECOVERY = 479`), including `MarmotAppRuntime::request_sibling_chat_resync`, `SiblingChatRecoveryStatus` on `GroupRecoveryStatus`, `Probe` -> settle window -> single-winner self-signed `Grant` -> atomic `RecoverMembers` Commit -> `RecoveryWelcome` (with Policy A `SiblingWelcomeV4` Blossom ratchet-tree upload/fetch and hybrid auto-install vs `confirm_group_rejoin`), `Unrecoverable` fast-path with `#2672` NIP-59 fallback, scoped delta `KIND_HISTORY_DELIVERY` catch-up on heal confirmation, fork-local `sibling_recovery_fork_undelivered` marking for confirmed-missing own messages (excluded from future history exports), durable crash/restart recovery state, and privacy-safe v5 `sibling_recovery_changed` audit events (`#5252`).",
+      "- `MarmotAppRuntime::request_explicit_avatar_assets`, `Marmot::request_explicit_avatar_assets` (UniFFI), and `marmot_request_explicit_avatar_assets` (C ABI): explicit user-tap avatar loading for up to 16 opaque targets that bypasses `HeldForPolicy` for the tapped fetch, queues durable acquisition into MDK's avatar cache, and persists per-account approval (`approved_avatar_owners` and `user_approved`) so future views and profile updates for that person load automatically under `AllMembers` without tapping again. Later periodic refreshes still honor `Restricted`/network rules and `TrustedOnly`, and blocked accounts (`HeldForBlockedAccount`) and `disable_public_avatar_acquisition` remain strictly enforced.",
       "- `cgka-traits`, `storage-sqlite`, and `cgka-engine`: added Phase 1 engine protocol types, bounded JSON codecs (`KIND_SIBLING_RECOVERY = 479`), coordinator probe evaluation, `RecoverMembers` staging, and durable owed delivery (`owed_sibling_recovery_welcomes`), durable other-account activity tracking (`cgka_group_other_account_activity`, migration `0270`), durable fail-closed `authored_group_mutation` tracking (`cgka_group_local_mutations`, migration `0271`), and hybrid-consent requester Welcome admission for sibling device-group healing while keeping unsolicited `kind 461` sibling Welcomes held on usable copies (`mdk#5252`).",
+      "- `Engine::ensure_hydrated_batch` returns a result for each group in order. Background session hydration uses it to commit up to four validated tree markers together, reducing durable commits on first open. Storage providers can opt in through `MemberValidationCacheStorage::try_put_validated_tree_markers`. The default skips this optional write.",
+      "- `Engine::unhydrated_group_count()` reports how many groups still need hydration without copying their IDs. Background session hydration uses it to track progress while resuming the preferred chat order between batches.",
+      "- Added `wn groups resync-from-device <group-hex>` (daemon-required via `wnd`, failing with `daemon_required` in one-shot mode) to trigger trusted device-group sibling chat healing, and surfaced `sibling_recovery` in `wn groups recovery-status` human-readable and `--json` output (`#5252`).",
       "- Added `MarmotAppRuntime::catch_up_group`, `GroupCatchUpOutcome` (`NotBehind`, `CaughtUp`, `StillBehind`, `TimedOut`, `Cancelled`), `DEFAULT_GROUP_CATCH_UP_BUDGET` (5 s), `MAX_GROUP_CATCH_UP_BUDGET` (30 s), and `RecoveryRunner` single-group `CatchUpGroup` preemption so callers can run a bounded, backoff-bypassing targeted catch-up for one group's current and retained routes before refusing or prompting on `AppError::GroupCatchingUp` (`#2283`).",
+      "- The v5 audit log records when a group's new messages are held back behind missing history: how many, how old the oldest is, which relay the history is owed from, until when that relay is left alone and when the hold ends (`recovery_runner_held`, `#4908`). It holds no message content. An audit receiver that does not know this kind refuses the batch that holds it, so update the receiver before shipping an app with this version.",
       "- `MarmotAppRuntime::repair_full_history_reporting` is `repair_full_history` that also returns what the repair applied, as",
       "  a `SyncSummary` or, when it failed or stayed incomplete, inside the `SyncFailure` (mdk#4936).",
       "- `MarmotAppRuntime::thread_reply_context` returns the root and parent that a thread reply to a message would name, from",
       "  local storage only. It returns `None` when the parent or root is unavailable.",
       "- Exported `marmot_catch_up_group` and `MarmotGroupCatchUpOutcome` (`NotBehind`, `CaughtUp`, `StillBehind`, `TimedOut`, `Cancelled`) in the C ABI for bounded single-group history catch-up (`#2283`). Rebuild against the regenerated `marmot.h` and matching library to call it.",
+      "- Exported `marmot_request_sibling_chat_resync` along with `MarmotSiblingChatRecoveryStatus`, `MarmotSiblingChatRecoveryState`, and `MarmotSiblingChatRecoveryTrigger` for trusted device-group sibling chat healing (`#5252`).",
+      "- `marmot_request_explicit_avatar_assets`: C ABI wrapper for explicit user-tap avatar loading that bypasses `HeldForPolicy`, queues durable cache acquisition, and persists owner approval. Free the returned list with `marmot_avatar_asset_list_free`. Requires matching `marmot.h` and library.",
       "- `marmot_thread_reply_context` writes the root and parent of a possible thread reply as `MarmotThreadReplyContext`, or",
       "  NULL with `MARMOT_STATUS_OK` when the parent or root is unavailable. Free it with `marmot_thread_reply_context_free`.",
       "- Exported `Marmot::catch_up_group(account_ref, group_id_hex, max_wait_ms)` and `GroupCatchUpOutcomeFfi` (`NotBehind`, `CaughtUp`, `StillBehind`, `TimedOut`, `Cancelled`) so hosts can run a bounded single-group catch-up before prompting to call `acknowledge_group_catching_up` (`#2283`).",
+      "- Exported `Marmot::request_sibling_chat_resync(account_ref, group_id_hex)` along with `SiblingChatRecoveryStatusFfi`, `SiblingChatRecoveryStateFfi`, and `SiblingChatRecoveryTriggerFfi` for trusted device-group sibling chat healing (`#5252`).",
       "- `thread_reply_context` checks from local storage whether a thread reply to a message can be placed, before any upload.",
       "  It returns the root's id and the kinds and authors of the root and parent as `ThreadReplyContextFfi`, or nothing when",
       "  the parent or root is unavailable.",
@@ -26,6 +38,8 @@
       "- Added `SqliteAppStorage::live_app_messages_after_insert_order`. It reads the messages stored after a position and leaves out history that was imported from another device or a backup."
     ],
     "Breaking changes": [
+      "- `marmot_forensics::AuditEventKind` adds `RecoveryRunnerHeld` for the new v5 `recovery_runner_held` row. The enum is",
+      "  not `#[non_exhaustive]`, so exhaustive matches add an arm (`#4908`).",
       "- `cgka-traits` and `marmot-session`: `SendResult::ApplicationMessage`, `OutboundApplicationMessage` and",
       "  `PublishWork::ApplicationMessage` gain `gives_way: bool`. The engine sets it for push-token gossip, which goes out after",
       "  the other messages its group owes. Rust code that builds one of them must set the field (`false` keeps the order as it",
@@ -33,6 +47,15 @@
       "  (`#5091`).",
       "- `storage-sqlite`: `mark_push_registration_share_attempted` and `mark_push_registration_removal_attempted` return",
       "  whether the attempt is the first since the share or removal was last queued, in place of `()` (`#5101`).",
+      "- `transport-nostr-adapter`'s history sweep and comparison say when a request ran out of time while its events were still arriving. `SliceReply`, `SecondReply` and `IdsReply` gain `Partial`, `SweepEnd` and `CompareEnd` gain `PartialReply`, and `CompareReply` gains `Busy`: exhaustive matches need the new variants. `SweepPolicy` gains `slow_answer`, `ComparePolicy` gains `first_width`, `CompareReport` gains `next_width`, and `SweepStats` and `CompareStats` gain `partial_replies`: struct literals need the new fields (`#5118`).",
+      "- `marmot-uniffi` and `marmot-c`: `GroupRecoveryStatusFfi` appends `sibling_recovery: Option<SiblingChatRecoveryStatusFfi>` (defaulting to `None` in UniFFI), and the C ABI layout of `MarmotGroupRecoveryStatus` appends `struct MarmotSiblingChatRecoveryStatus *sibling_recovery` (released by `marmot_group_recovery_status_free`). Regenerate bindings/headers and use matching libraries (`#5252`).",
+      "- `marmot-app`: `SiblingChatRecoveryTrigger` gains the `Automatic` variant (`\"automatic\"` in JSON) for Phase 2 automatic pull-on-`NeedsDeepRepair` sibling chat recovery. Exhaustive matches on `SiblingChatRecoveryTrigger` must handle `Automatic` (`#5252`).",
+      "- `marmot-forensics`: `SiblingRecoveryTrigger` gains `Automatic` (`\"automatic\"`) and `SiblingRecoveryReason` gains `GroupCommitRateCap` (`\"group_commit_rate_cap\"`) and `AutomaticBudgetExhausted` (`\"automatic_budget_exhausted\"`) in both Rust and `audit-log-event.v5.schema.json`. Exhaustive matches on those enums must handle the new variants, and downstream `whitenoise-data` v5 receivers must repin the updated schema before clients emitting these rows ship (`#5252`).",
+      "- `storage-sqlite`: `SiblingRecoveryTriggerKind` gains `Automatic` (`\"automatic\"`), and migration `0274_sibling_recovery_phase2` widens `sibling_recovery_episodes.trigger_kind` and adds `sibling_recovery_auto_state` and `sibling_recovery_group_commits` (`#5252`).",
+      "- `marmot-app`: `GroupRecoveryStatus` gains `sibling_recovery: Option<SiblingChatRecoveryStatus>` (defaulting to `None` in JSON and omitted when absent). Rust code constructing `GroupRecoveryStatus` or pattern-matching all of its fields must account for the new field (`#5252`).",
+      "- `storage-sqlite`: `OwedHistoryDelivery` gains `from_epoch: Option<u64>` and `from_timestamp: Option<u64>` for scoped delta history deliveries (`#5252`).",
+      "- Added account-database schema migration `0272_explicit_avatar_approvals` (`approved_avatar_owners`, `avatar_acquisition.explicit_request`, `avatar_acquisition.user_approved`, `avatar_acquisition.restricted_refusal`, `cgka_committed_roster_members_member_idx`, `chat_presentation_members_member_idx`, `avatar_approved_owner_blocked` trigger, and one-time requeue of `Blocked` `RemoteImage` rows), advancing schema version to 272; older binaries refuse upgraded account databases with `UnsupportedSchemaVersion`.",
+      "- `storage_sqlite::AvatarWorkFilter` gains `acquire_public_avatars: bool` and `followed_accounts: HashSet<String>`; callers constructing struct literals must set the new fields (or use `..AvatarWorkFilter::default()`).",
       "- `cgka-engine`: canonicalization takes finished branches only. `CanonicalizationInput` has `candidates`, a list of",
       "  `MaterializedCandidate`, in place of `candidate_branches`, and `canonicalize` replaces",
       "  `canonicalize_with_materialized_candidates`. `PeeledMessageKind::Commit` is gone: a commit reaches the decision as",
@@ -87,20 +110,28 @@
       "  same answer. The bindings do not change (mdk#4936).",
       "- Removed `AccountManager::repair_full_history`. Call the method of the same name on `MarmotAppRuntime`, which takes the",
       "  same argument and gives the same answer. The bindings do not change (mdk#4936).",
+      "- `MarmotGroupRecoveryStatus` appends `struct MarmotSiblingChatRecoveryStatus *sibling_recovery` (NULL when absent, released by `marmot_group_recovery_status_free`). Rebuild against the regenerated `marmot.h` and matching library (`#5252`).",
+      "- `GroupRecoveryStatusFfi` appends `sibling_recovery: Option<SiblingChatRecoveryStatusFfi>` (`#[uniffi(default = None)]`). Regenerate bindings and pair them with the matching native library (`#5252`).",
+      "- `RecoveryUnitOutcome` gains `Narrowed`: the relay answered without covering anything, and the next request asks for less: at most half the span, or only the events this one did not bring. The attempt stays charged, but it is not a no-progress strike and waits out no backoff. Exhaustive matches need the new variant (`#5118`).",
+      "- Account schema migration `0275_retry_blocked_profile_pictures` bumps the account schema version from 274 to 275; older builds supporting only schema versions through 274 refuse to open the upgraded database (`#5254`).",
       "- Removed `AppEventReplayCursor` and `StoredAppMessageRecord::replay_cursor`. Only the message subscriptions of `marmot-app` used them, and those now recover by insertion position."
     ],
     "Changed": [
       "- `wn groups` / `wn group` now run one bounded `catch_up_group` and retry the group change once on `GroupCatchingUp` when the group catches up before failing or applying `--accept-stale` (`#2283`).",
+      "- Under the default automatic fetch policy (`AllMembers` + `TrustedServersOnly`), `RemoteImage` profile avatars now automatically load from arbitrary HTTPS hosts (subject to dial safety) for accepted groups and DMs, members of any accepted chat (including 3+ member groups via committed rosters), locally cached Nostr follows (`kind:3`), and previously tapped avatar owners (`approved_avatar_owners`). Pending or ended chats from unfollowed strangers outside accepted chats remain gated to deployment-trusted origins (`HeldForPolicy` otherwise), `TrustedOnly` sender audience and `Restricted`/network rules remain enforced for automatic fetches, and encrypted attachment host policy remains `TrustedServersOnly`.",
       "- When the database fails at the moment of going back to a past state of a group, the operation fails and can be tried",
       "  again. MDK used to switch to a way that wrote the past state into the database, which could lock the group until the",
       "  account was opened again (mdk#5144).",
+      "- Reduce storage reads when opening accounts with many groups by reusing ciphersuites and small application component results from batch hydration during read-state publication.",
+      "- Reduce startup reads for small groups by reusing validated push and admin data during token cleanup and group projection.",
       "- `wn groups` and `wn group` now run one bounded `catch_up_group` and retry the group change once when a command hits `group_catching_up` and the group catches up, before failing or applying `--accept-stale` (`#2283`).",
       "- Commands that `wnd` runs on its own app runtime read through the databases that the daemon already has open. Until now each of them opened the databases again first, which took most of the time of a quick one such as `wn groups list`. Commands that do not use that runtime, such as `wn whoami`, still open them (mdk#4936).",
       "- While `wnd` runs, `wn sync` compares the last 30 days with the account's relays, for up to a minute, instead of",
       "  reading everything they keep. If a minute is not enough, it fails with the code `full_history_repair_deadline` and",
       "  what it found so far: run it again. Only relays that support NIP-77 can compare. From the others it reads what the",
       "  daemon has not read yet of the account's groups, but no invitation that it missed. To read everything again, stop the",
-      "  daemon first. Without a daemon nothing changes (mdk#4936)."
+      "  daemon first. Without a daemon nothing changes (mdk#4936).",
+      "- Opening an account with many groups for the first time saves its initial history recovery records in batches, reducing the time spent waiting for disk writes."
     ],
     "Fixed": [
       "- When catching up on missed history, comparing what the app holds with a relay no longer waits five seconds if the relay is offline or drops the connection: the attempt ends at once and is retried later. A relay that is still connecting gets up to five seconds to finish. A slow comparison that keeps making progress may now run for up to seven and a half seconds instead of being cut at five (`#4966`).",
@@ -132,6 +163,8 @@
       "  add one. Once the outbox has delivered what waited, the device sends the share or removal once more, for the chat as it",
       "  is by then. If a relay stops answering while the device stays connected, a changed token can reach the chat up to an",
       "  hour after the relay answers again, because the outbox waits up to that long between its attempts (`#5101`).",
+      "- Missed messages now load on slow connections. A history request was cut after 5 seconds even while messages were still arriving, what had arrived was thrown away, and the relay was put on hold for up to an hour after three of them. A request now goes on while messages keep coming, up to 7.5 seconds; what arrived is kept, and the next request is smaller. Time spent waiting for the app's other requests no longer counts against a relay (`#5118`).",
+      "- When a picture qualifies for automatic fetching solely because its URL matches a deployment-trusted origin, a redirect can now stay on the same registrable domain, scheme and port. This lets `blossom.primal.net` redirect to `r2a.primal.net`. In this case a redirect to a different domain still requires a deployment-trusted destination (`#5254`).",
       "- A block-list subscription stays open when reading the list fails, and delivers the change once a read succeeds. It",
       "  used to end as if the runtime had stopped.",
       "- A login with a host signer that fails no longer leaves the signer registered for an account that the rollback removed or",
@@ -170,9 +203,14 @@
       "- Skipped unfinished setup, signed-out, and non-signing accounts during background block-list reconciliation and live mute-list event ingestion so background directory sync no longer creates `session.sqlite` for pre-local-ready or inactive accounts.",
       "- `marmot_download_media` no longer fetches an attachment while the chat is a pending invitation; it returns `MARMOT_STATUS_MEDIA_UNFETCHABLE` and contacts no server. Offer the download once the user accepts.",
       "- `download_media` no longer fetches an attachment while the chat is a pending invitation; it fails with `MediaUnfetchable` and contacts no server. Offer the download once the user accepts. This covers direct downloads only; the transfer controls are unchanged.",
-      "- The display text of `MediaUnfetchable` no longer blames the locator policy for every refusal. It is now `media cannot be fetched: {details}`, and `details` names the reason."
+      "- The display text of `MediaUnfetchable` no longer blames the locator policy for every refusal. It is now `media cannot be fetched: {details}`, and `details` names the reason.",
+      "- Account schema migration `0275_retry_blocked_profile_pictures` clears permanently refused profile-picture acquisition rows recorded under restricted fetch (`restricted_refusal = 1`) while leaving `avatar_assets` intact, so visible pending invites and reopened ended chats re-request them cleanly under the updated redirect rule without firing unsolicited startup fetches for hidden, evicted, or unviewed rows (`#5254`).",
+      "- Serialized `CloseableConnection` closes per database file across `close()` and `Drop` so concurrent closes of the same WAL database no longer both lose SQLite's non-blocking WAL cleanup lock and leave `-wal`/`-shm` sidecars behind (`#5311`)."
     ],
     "Security": [
+      "- On Linux and BSD, the account key store now requires zbus 6.10 or later",
+      "  to prevent malformed D-Bus messages from interrupting access to stored",
+      "  keys (RUSTSEC-2026-0740).",
       "- On Unix, `wn daemon start` now requires `wnd.log` to be a regular file at mode `0600` and refuses a symlink or non-regular file in its place (ancestor symlinks in `--logs-dir` remain allowed)."
     ]
   },
@@ -711,13 +749,178 @@
       "release_impact": "minor",
       "sha": "765e27384",
       "subject": "feat(cgka-engine): add Phase 1 sibling device-group healing engine & traits (#5282)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "b199aad1c",
+      "subject": "Require zbus 6.10 for the Linux and BSD account key store (#5288)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "2ccad0750",
+      "subject": "perf(storage-sqlite): skip writes for unchanged transport routes (#5283)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "a6431708c",
+      "subject": "feat(marmot-app,storage-sqlite,bindings): auto-load accepted/follow avatars and persist explicit taps (#5289)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "76adf1d15",
+      "subject": "feat(marmot-app): implement Phase 1 sibling device-group healing runtime (#5294)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "02a76367c",
+      "subject": "perf(marmot-app): index convergence deadlines in BTreeSet and skip unchanged timer resets (#5296)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "c6a355132",
+      "subject": "perf(marmot-forensics): reuse bounded 4 KiB read-ahead buffer across audit batch records (#5297)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "725ab6eda",
+      "subject": "Add Phase 2 automatic NeedsDeepRepair sibling healing and per-group Commit rate cap (#5298)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "beee9d33e",
+      "subject": "feat(bindings,cli): expose sibling device-group chat healing (Wave 2B) (#5300)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "be9c9911c",
+      "subject": "fix(fs-private): allow ensure_private_dir on existing mode 0300 directories (#5287)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "e6ea481f7",
+      "subject": "refactor(marmot-app): deduplicate sibling recovery state transitions and carrier extraction (#5302)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "b74283bfe",
+      "subject": "refactor(cgka-engine): deduplicate stored sibling-recovery Welcome route resolution and offer scans (#5303)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "86f27ac82",
+      "subject": "perf(cgka-engine): batch validation markers during background hydration (#5285)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "252a6bfea",
+      "subject": "test(marmot-app): time inventory snapshot hold on OS condvar (#5286) (#5307)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "09132a435",
+      "subject": "test(marmot-observability): remove real-time short timeouts and clear timing ratchet (#5308)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "b4b58ff0d",
+      "subject": "perf(marmot-app): batch first-open history recovery records (#5310)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "8a59eb563",
+      "subject": "perf(marmot-session): index open maintenance obligations once per pass (#5207) (#5290)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "7ea947428",
+      "subject": "perf(marmot-app): skip timer ticks for due startup hydration (#5312)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "0e33b0f0e",
+      "subject": "fix(marmot-session): retire terminal-rejected Welcome fanout targets (#5185) (#5291)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "c6dd77b52",
+      "subject": "fix(marmot-app,nostr-adapter): keep loading history on slow connections (#5222)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "fc2d8055d",
+      "subject": "perf(cgka-engine): reuse batch hydration reads for publication (#5313)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "b635b57a1",
+      "subject": "perf(marmot-session): resume background hydration between batches (#5314)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "a5df1c204",
+      "subject": "Record held live messages in the v5 audit log (#4958)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "9d04f6d27",
+      "subject": "refactor(transport-nostr-adapter): own ReplaySupervisor and sync rollback tasks (#5315)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "b0dcf3335",
+      "subject": "storage-sqlite: serialize file-backed WAL closes per database file (#5316)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "55e006e12",
+      "subject": "refactor(marmot-app): own remaining detached runtime and open tasks (#5317)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "35ef44672",
+      "subject": "fix(marmot-app,storage-sqlite): load profile pictures from blossom.primal.net (#5264)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "805eb7da3",
+      "subject": "simulator: pause background maintenance across final convergence checks (#5318)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "40515ed3d",
+      "subject": "Show Canary step failures and distinguish advisory reviews in the morning digest (#5319)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "2a0254ce8",
+      "subject": "test: synchronize recovery, window cancellation and peer epoch checks (#5320)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "be1687598",
+      "subject": "test(simulator): wait for Bob's pending invite before observing the group (#5321)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "c610ad79f",
+      "subject": "perf(cgka-engine): reuse hydration for push cleanup and group projection (#5322)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "e5ce435a0",
+      "subject": "Skip settled Welcome payloads when the repair index is empty (#5324)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "019889c27",
+      "subject": "perf(marmot-app): reuse recheck survey across clean lane completions (#5292)"
     }
   ],
   "computed_impact": "minor",
   "impact": "minor",
   "layers": {
     "changelog_fragments": {
-      "fragment_count": 52,
+      "fragment_count": 74,
       "impact": "minor",
       "sections": [
         "Breaking changes",
@@ -729,17 +932,17 @@
     },
     "commit_trailers": {
       "impact": "minor",
-      "minor_count": 2,
+      "minor_count": 9,
       "missing_count": 42,
-      "patch_count": 11,
-      "total_commits": 107
+      "patch_count": 18,
+      "total_commits": 140
     },
     "mechanical_abi": {
-      "c_additive_count": 5,
-      "c_breaking_count": 0,
+      "c_additive_count": 10,
+      "c_breaking_count": 1,
       "impact": "minor",
-      "uniffi_additive_count": 4,
-      "uniffi_breaking_count": 1
+      "uniffi_additive_count": 9,
+      "uniffi_breaking_count": 2
     },
     "storage_migrations": {
       "code_changed": true,
@@ -748,17 +951,22 @@
         "crates/storage-sqlite/src/base/migrations.rs",
         "crates/storage-sqlite/src/base/migrations/0270_group_other_account_activity.rs",
         "crates/storage-sqlite/src/base/migrations/0271_group_local_mutations.rs",
+        "crates/storage-sqlite/src/base/migrations/0272_explicit_avatar_approvals.rs",
+        "crates/storage-sqlite/src/base/migrations/0273_sibling_recovery_runtime.rs",
+        "crates/storage-sqlite/src/base/migrations/0274_sibling_recovery_phase2.rs",
+        "crates/storage-sqlite/src/base/migrations/0275_retry_blocked_profile_pictures.rs",
         "crates/storage-sqlite/src/base/migrations/baseline.sql"
       ]
     }
   },
   "schema": 1,
   "target_base_version": "0.26.0",
-  "target_sha": "765e273844ea85c8d5568813fb62a35ef720749e",
+  "target_sha": "019889c2795b8a66b5365591c5188362134eb956",
   "triggers": [
-    "UniFFI breaking ABI changes (1): changed UniFFI type `MarmotKitError`",
-    "SQLite storage migrations (4): migrations.rs, 0270_group_other_account_activity.rs, 0271_group_local_mutations.rs, baseline.sql",
+    "UniFFI breaking ABI changes (2): changed UniFFI type `GroupRecoveryStatusFfi`, changed UniFFI type `MarmotKitError`",
+    "C ABI breaking changes (1): changed C type `MarmotGroupRecoveryStatus`",
+    "SQLite storage migrations (8): migrations.rs, 0270_group_other_account_activity.rs, 0271_group_local_mutations.rs, 0272_explicit_avatar_approvals.rs, 0273_sibling_recovery_runtime.rs",
     "Pending changelog.d fragment contains `### Breaking changes`",
-    "Commit trailer `Release-Impact: minor` (2): 3f8a074ab (feat(marmot-app,bindings,cli): add bounded single-group catch-up before GroupCatchingUp (#2283) (#5100)), 765e27384 (feat(cgka-engine): add Phase 1 sibling device-group healing engine & traits (#5282))"
+    "Commit trailer `Release-Impact: minor` (9): 3f8a074ab (feat(marmot-app,bindings,cli): add bounded single-group catch-up before GroupCatchingUp (#2283) (#5100)), 765e27384 (feat(cgka-engine): add Phase 1 sibling device-group healing engine & traits (#5282)), a6431708c (feat(marmot-app,storage-sqlite,bindings): auto-load accepted/follow avatars and persist explicit taps (#5289))"
   ]
 }
