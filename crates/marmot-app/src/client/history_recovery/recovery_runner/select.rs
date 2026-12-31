@@ -315,6 +315,14 @@ impl Memory {
         self.local.active_keys(now)
     }
 
+    pub(super) fn active_relay_waits(&self, now: Instant) -> BTreeSet<String> {
+        self.relay_waits
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .map(|(relay, _)| relay.clone())
+            .collect()
+    }
+
     /// Hold `relay` back until `until` to finish a rate-limit wait carried
     /// across partial-progress settlement.
     pub(super) fn hold_relay_until(&mut self, relay: &str, until: Instant) {
@@ -629,13 +637,14 @@ pub(super) type BackgroundWindows = BTreeMap<Option<Vec<u8>>, BTreeMap<UnitKey, 
 
 /// Current durable visits, the first observation of each unit without a
 /// standing tail during this background drain, the last observed un-cover mark
-/// for route-scoped loss/receipt renewals, and unit keys currently held back by
-/// in-memory local-failure backoff.
+/// for route-scoped loss/receipt renewals, and unit keys or relays currently
+/// held back by in-memory local-failure backoff or carried rate-limit waits.
 pub(super) struct BackgroundSurvey<'a> {
     pub(super) visit_ends: &'a BTreeMap<Vec<u8>, u64>,
     pub(super) windows: &'a mut BackgroundWindows,
     pub(super) uncover_mark: &'a mut Option<RecoveryCoverageMark>,
     pub(super) local_holds: &'a BTreeSet<UnitKey>,
+    pub(super) relay_waits: &'a BTreeSet<String>,
     pub(super) maintenance_paused: bool,
     pub(super) status_refresh: &'a BTreeSet<TransportReconciliationRoute>,
 }
@@ -1383,8 +1392,9 @@ pub(super) fn survey_with_pre_armed<'t>(
     // `pick_many` runs with `new_round = true`) discard `rechecks` whenever
     // the account is paused or an in-scope required debt unit is immediately
     // eligible. Keep this predicate a strict subset of `pick_many`'s
-    // eligibility test (including `local_holds` from `Memory::local` so a
-    // repeatedly locally failing debt unit cannot starve unrelated rechecks).
+    // eligibility test (including `local_holds` from `Memory::local` and
+    // `relay_waits` from `Memory::relay_waits` so held or waiting debt cannot
+    // starve unrelated rechecks).
     // Foreground passes (`background.is_none()`, `new_round = false`) and
     // direct callers still compute `rechecks` unless paused because
     // `memory.served` can exhaust debt candidates into `pick_rechecks_many`.
@@ -1398,6 +1408,7 @@ pub(super) fn survey_with_pre_armed<'t>(
                     && candidate.route_due_at <= now
                     && candidate.relay_cooldown.is_none()
                     && !bg.local_holds.contains(&candidate.key)
+                    && !bg.relay_waits.contains(&candidate.key.relay)
                     && (wake_scope == WakeScope::AllDebt || in_held_scope(&candidate.key.route))
             })
         });
@@ -2449,6 +2460,7 @@ mod tests {
                     windows: &mut windows,
                     uncover_mark: &mut uncover_mark,
                     local_holds: &empty_holds,
+                    relay_waits: &BTreeSet::new(),
                     maintenance_paused: false,
                     status_refresh: &BTreeSet::new(),
                 }),
@@ -2637,6 +2649,7 @@ mod tests {
 
         let mut run_survey = |memory: &Memory, now| {
             let local_holds = memory.active_local_holds(now);
+            let relay_waits = memory.active_relay_waits(Instant::now());
             let turn = DebtTurn {
                 app: &app,
                 routes: &routes,
@@ -2663,6 +2676,7 @@ mod tests {
                     windows: &mut windows,
                     uncover_mark: &mut uncover_mark,
                     local_holds: &local_holds,
+                    relay_waits: &relay_waits,
                     maintenance_paused: false,
                     status_refresh: &BTreeSet::new(),
                 }),
@@ -2723,6 +2737,41 @@ mod tests {
                 }
             }
             now = hold_until;
+        }
+
+        // After the local hold expires, holding the debt relay in `relay_waits`
+        // must likewise keep unrelated due rechecks on other relays eligible.
+        assert!(memory.active_local_holds(now).is_empty());
+        memory.hold_relay_until(RELAY_B, Instant::now() + Duration::from_secs(60));
+        let surveyed = run_survey(&memory, now);
+        assert_eq!(
+            surveyed.rechecks.len(),
+            1,
+            "relay-waiting debt must not skip unrelated due rechecks"
+        );
+        let empty_groups = BTreeSet::new();
+        match pick_many(
+            surveyed,
+            &mut memory,
+            &hints,
+            now,
+            true,
+            &excluded,
+            &empty_groups,
+            policy.max_concurrent_relay_lanes,
+            policy.max_quiet_sweep_batch_routes,
+        ) {
+            PickMany::Units { units, .. } => {
+                assert_eq!(units.len(), 1);
+                assert!(units[0].primary.recheck);
+                assert_eq!(units[0].primary.key.route, recheck_route);
+                assert_eq!(units[0].primary.key.relay, RELAY_A);
+            }
+            PickMany::Idle { next_due, .. } => {
+                panic!(
+                    "unrelated recheck starved while debt relay was waiting (next_due={next_due:?})"
+                );
+            }
         }
     }
 
@@ -2824,6 +2873,7 @@ mod tests {
                     windows,
                     uncover_mark: &mut uncover_mark,
                     local_holds: &empty_holds,
+                    relay_waits: &BTreeSet::new(),
                     maintenance_paused: true,
                     status_refresh: &BTreeSet::new(),
                 }),
@@ -3014,6 +3064,7 @@ mod tests {
                     windows: &mut measure_windows,
                     uncover_mark: &mut uncover_mark,
                     local_holds: &empty_holds,
+                    relay_waits: &BTreeSet::new(),
                     maintenance_paused: true,
                     status_refresh: &BTreeSet::new(),
                 }),

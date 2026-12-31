@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use cgka_traits::TransportDelivery;
 use cgka_traits::storage::StorageResult;
 use cgka_traits::transport_adapter::TransportEndpointRejectionCategory;
+use marmot_forensics::RecoveryRunnerFetchEnd;
 use nostr::prelude::{Event, Kind};
 use storage_sqlite::{
     RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRoutePacingUpdate,
@@ -49,6 +50,7 @@ use transport_nostr_adapter::sweep::{
     narrowed_width, run_sweep, slice_count_proof,
 };
 
+use super::audit;
 use super::select::{BegunBatchEntry, SweepPlan};
 use super::{RecoveryRunnerPolicy, RunnerHost, SettlementEscalation, UnitKey, WorkerTurn};
 
@@ -520,7 +522,7 @@ pub(super) struct BatchRouteStage {
     /// batch's first reply was partial, else [`SweepEnd::Finished`].
     pub(super) end: SweepEnd,
     /// How the last relay call naming this route ended, for the fetch audit.
-    pub(super) audit_end: SweepEnd,
+    pub(super) audit_end: RecoveryRunnerFetchEnd,
     /// Local stop reason when a reply could not be routed (`SinkStop::Unrouted`).
     pub(super) stop: Option<SinkStop>,
     /// The last reply over a window this route owed was a partial one.
@@ -782,7 +784,7 @@ struct BatchMember {
     /// As [`BatchRouteStage::end`], [`BatchRouteStage::audit_end`],
     /// [`BatchRouteStage::stop`], and [`BatchRouteStage::partial`].
     end: SweepEnd,
-    audit_end: SweepEnd,
+    audit_end: RecoveryRunnerFetchEnd,
     stop: Option<SinkStop>,
     partial: bool,
 }
@@ -851,13 +853,13 @@ impl BatchMember {
                 self.deliveries = None;
                 self.stop = Some(SinkStop::Unrouted);
                 self.end = SweepEnd::SinkFailed;
-                self.audit_end = SweepEnd::SinkFailed;
+                self.audit_end = RecoveryRunnerFetchEnd::SinkFailed;
                 self.remaining.clear();
             }
             None => {
                 self.stop = Some(SinkStop::Unrouted);
                 self.end = SweepEnd::SinkFailed;
-                self.audit_end = SweepEnd::SinkFailed;
+                self.audit_end = RecoveryRunnerFetchEnd::SinkFailed;
                 return false;
             }
         }
@@ -1047,7 +1049,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             requests: 0,
             answers: 0,
             end: SweepEnd::Finished,
-            audit_end: SweepEnd::Finished,
+            audit_end: RecoveryRunnerFetchEnd::Finished,
             stop: None,
             partial: false,
         });
@@ -1137,11 +1139,11 @@ pub(super) async fn run_batch<H: RunnerHost>(
                     member.fetched_bytes = member.fetched_bytes.saturating_add(share);
                     if !first {
                         member.uncovered_bytes = member.uncovered_bytes.saturating_add(share);
-                        if window.since == window.until {
-                            member.audit_end = SweepEnd::SaturatedSecond {
-                                second: window.since,
-                            };
-                        }
+                        member.audit_end = if window.since == window.until {
+                            RecoveryRunnerFetchEnd::SaturatedSecond
+                        } else {
+                            RecoveryRunnerFetchEnd::SaturatedWindow
+                        };
                     }
                 }
                 if !first {
@@ -1195,7 +1197,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             BatchReply::Unsupported => break,
             BatchReply::Closed(reason) => {
                 for &index in &asked {
-                    members[index].audit_end = SweepEnd::Refused(reason);
+                    members[index].audit_end = RecoveryRunnerFetchEnd::Refused;
                 }
                 if asked.len() >= 2 && reason.0 != Some(TransportEndpointRejectionCategory::Blocked)
                 {
@@ -1205,7 +1207,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             }
             BatchReply::Failed { end, .. } => {
                 for &index in &asked {
-                    members[index].audit_end = end;
+                    members[index].audit_end = audit::sweep_end(end);
                 }
                 // Settling earlier progress clears the relay's cooldown, so
                 // wait out the configured backoff within the quantum cap and
@@ -1260,7 +1262,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 member.delta = narrowed.min(member.delta);
                 if member.stop.is_none() {
                     let partial_end = cut.unwrap_or(SweepEnd::PartialReply);
-                    member.audit_end = partial_end;
+                    member.audit_end = audit::sweep_end(partial_end);
                     if first {
                         member.end = partial_end;
                     }
@@ -1292,7 +1294,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             () = cancel.cancelled() => {
                 for member in &mut members {
                     if !member.remaining.is_empty() {
-                        member.audit_end = SweepEnd::Cancelled;
+                        member.audit_end = RecoveryRunnerFetchEnd::Cancelled;
                     }
                 }
                 break;
@@ -1300,7 +1302,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             () = tokio::time::sleep_until(deadline) => {
                 for member in &mut members {
                     if !member.remaining.is_empty() {
-                        member.audit_end = SweepEnd::DeadlineReached;
+                        member.audit_end = RecoveryRunnerFetchEnd::Deadline;
                     }
                 }
                 break;
@@ -1886,7 +1888,7 @@ mod tests {
             requests: 1,
             answers: 1,
             end: SweepEnd::Finished,
-            audit_end: SweepEnd::Finished,
+            audit_end: RecoveryRunnerFetchEnd::Finished,
             stop: None,
             partial: false,
             deliveries: Some(Vec::new()),

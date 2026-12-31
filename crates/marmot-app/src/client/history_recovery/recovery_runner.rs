@@ -1983,7 +1983,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 {
                     let finish = |end| FetchAuditFinish {
                         audit: fetch_audit,
-                        end: audit::sweep_end(end),
+                        end,
                         duration_ms,
                         late_findings: 0,
                         raced,
@@ -1991,7 +1991,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     let (report, outcome) = match outcomes.next() {
                         Some(Ok((report, outcome, after, escalation))) => {
                             let audit_end = if report.end == SweepEnd::SinkFailed {
-                                SweepEnd::SinkFailed
+                                marmot_forensics::RecoveryRunnerFetchEnd::SinkFailed
                             } else {
                                 staged_input.audit_end
                             };
@@ -2019,7 +2019,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 &entry.plan.key,
                                 &fallback_for(&staged_input),
                                 None,
-                                finish(SweepEnd::SinkFailed),
+                                finish(marmot_forensics::RecoveryRunnerFetchEnd::SinkFailed),
                             );
                             (None, RecoveryUnitOutcome::LocalFailure)
                         }
@@ -3573,8 +3573,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let background = pass.is_none();
         let base_scope = policy.effective_wake_scope(pass);
         let paused = self.paused.clone();
-        let local_holds =
-            background.then(|| self.memory.active_local_holds(self.host.now_seconds()));
+        let background_holds = background.then(|| {
+            (
+                self.memory.active_local_holds(self.host.now_seconds()),
+                self.memory.active_relay_waits(Instant::now()),
+            )
+        });
         let held_hints = self.hints.borrow().held.clone();
         let paused_catching_up_held = self.paused_catching_up_held.clone();
         let known_catching_up = Arc::clone(&self.known_catching_up);
@@ -3713,16 +3717,17 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     wake_scope,
                     Some(&held_hints),
                     pre_armed_held_frames,
-                    local_holds
-                        .as_ref()
-                        .map(|local_holds| select::BackgroundSurvey {
+                    background_holds.as_ref().map(|(local_holds, relay_waits)| {
+                        select::BackgroundSurvey {
                             visit_ends: &visits.visit_ends,
                             windows: &mut windows,
                             uncover_mark: &mut uncover_mark,
                             local_holds,
+                            relay_waits,
                             maintenance_paused,
                             status_refresh: &status_refresh,
-                        }),
+                        }
+                    }),
                 )?;
                 let mut open_holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
                 if turn.audits {

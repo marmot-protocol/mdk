@@ -371,6 +371,8 @@ async fn a_later_request_that_fails_takes_nothing_back() {
     enum Fault {
         /// Chat 1 has more in the recent window than the relay returns.
         Saturated,
+        /// Chat 1 overflows a single-second later window.
+        SaturatedSecond,
         Partial,
         Closed,
         RateLimited,
@@ -378,6 +380,7 @@ async fn a_later_request_that_fails_takes_nothing_back() {
     }
     for fault in [
         Fault::Saturated,
+        Fault::SaturatedSecond,
         Fault::Partial,
         Fault::Closed,
         Fault::RateLimited,
@@ -386,12 +389,25 @@ async fn a_later_request_that_fails_takes_nothing_back() {
         let gaps = TwoGaps::new(3);
         let old = event([2; 32], gaps.floor + HOUR);
         let old_bytes = old.as_json().len() as u64;
-        let recent = spread([1; 32], gaps.recent(), gaps.t0, 30);
+        let expected_gap = if matches!(fault, Fault::SaturatedSecond) {
+            range(gaps.t0 - 1, gaps.t0 - 1)
+        } else {
+            range(gaps.recent(), gaps.t0 - 1)
+        };
+        let recent = if matches!(fault, Fault::SaturatedSecond) {
+            for route in &gaps.routes {
+                gaps.account
+                    .live_boundary(route, RELAY, gaps.recent(), gaps.t0 - 2);
+            }
+            (0..30).map(|_| event([1; 32], gaps.t0 - 1)).collect()
+        } else {
+            spread([1; 32], gaps.recent(), gaps.t0, 30)
+        };
         let relay = ModelRelay::new(RELAY, caps(20, false))
             .with_events(std::iter::once(old).chain(recent).collect())
             .with_group_batching();
         let relay = match fault {
-            Fault::Saturated => relay.build(),
+            Fault::Saturated | Fault::SaturatedSecond => relay.build(),
             Fault::Partial => relay.carrying(12).build(),
             Fault::Closed => relay
                 .closing_batch_requests(1..2, "unsupported: multi-#h filter")
@@ -417,7 +433,7 @@ async fn a_later_request_that_fails_takes_nothing_back() {
         let took = started.elapsed();
         assert_eq!(relay.batch_queries().len(), 2);
         for route in &gaps.routes {
-            assert_eq!(gaps.debt(route), [range(gaps.recent(), gaps.t0 - 1)]);
+            assert_eq!(gaps.debt(route), [expected_gap]);
             assert_eq!(gaps.account.unit(route, RELAY).no_progress, 0);
             let schedule = gaps.account.schedule(route, &policy.unit, gaps.clock.now());
             assert_eq!(schedule.pacing.slow_streak, 0);
@@ -430,7 +446,8 @@ async fn a_later_request_that_fails_takes_nothing_back() {
         assert_eq!(gaps.account.staged_events(&gaps.routes[2]), 0);
         let audits = fetched_audits(&host);
         let expected_end = match fault {
-            Fault::Saturated => RecoveryRunnerFetchEnd::Finished,
+            Fault::Saturated => RecoveryRunnerFetchEnd::SaturatedWindow,
+            Fault::SaturatedSecond => RecoveryRunnerFetchEnd::SaturatedSecond,
             Fault::Partial => RecoveryRunnerFetchEnd::TimedOut,
             Fault::Closed => RecoveryRunnerFetchEnd::Refused,
             Fault::RateLimited => RecoveryRunnerFetchEnd::RateLimited,
@@ -448,7 +465,7 @@ async fn a_later_request_that_fails_takes_nothing_back() {
             .slice_width_seconds
             .unwrap();
         match fault {
-            Fault::Saturated => {
+            Fault::Saturated | Fault::SaturatedSecond => {
                 assert_eq!(kept, 0);
                 assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
                 let next = relay.batch_queries();
@@ -460,7 +477,12 @@ async fn a_later_request_that_fails_takes_nothing_back() {
                 assert!(gaps.debt(&gaps.routes[2]).is_empty());
                 assert!(relay.queries().is_empty());
 
-                assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+                let expected_solo = if matches!(fault, Fault::SaturatedSecond) {
+                    Outcome::NoProgress
+                } else {
+                    Outcome::Advanced
+                };
+                assert_eq!(ran(runner.step().await).outcome, expected_solo);
                 assert_eq!(
                     relay.batch_queries().len(),
                     3,
@@ -474,7 +496,11 @@ async fn a_later_request_that_fails_takes_nothing_back() {
                             nostr_group_id: [1; 32],
                         }
                 }));
-                assert!(gaps.debt(&gaps.routes[0]).is_empty());
+                if matches!(fault, Fault::SaturatedSecond) {
+                    assert_eq!(gaps.debt(&gaps.routes[0]), [expected_gap]);
+                } else {
+                    assert!(gaps.debt(&gaps.routes[0]).is_empty());
+                }
             }
             Fault::Partial => {
                 assert_eq!(kept, 12);
