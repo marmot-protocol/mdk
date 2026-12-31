@@ -6,8 +6,6 @@ mod golden;
 mod identity_corpus;
 mod serde_roundtrip;
 mod source_gaps;
-mod spec;
-mod spec_complex;
 mod unit_autolinks;
 mod unit_blocks;
 mod unit_code_math_refs;

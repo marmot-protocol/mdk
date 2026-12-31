@@ -23,7 +23,7 @@ Markdown parser and typed AST for app message rendering. For the human overview,
 - `src/nostr.rs` — BIP-173 bech32 validation, NIP-19 shape recognition, sensitive key detection, and link destination classification.
 - `src/entities.rs` — named and numeric HTML entity decoding.
 - `src/tables.rs` — static `[u8; 256]` ASCII lookup tables, byte helpers, and label normalization.
-- `tests/golden/` — `*.md` inputs with `*.json` expected ASTs; `tests/unit_*.rs`, `tests/spec*.rs` — focused coverage.
+- `tests/golden/` — `*.md` inputs with `*.json` expected ASTs; `tests/markdown/` — focused unit, golden, serde, and regression suites.
 
 ## Verification
 

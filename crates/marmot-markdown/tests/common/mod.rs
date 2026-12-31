@@ -2,8 +2,6 @@
 //!
 //! `markdown/main.rs` declares this module once for every test module.
 
-pub mod render;
-
 use marmot_markdown::{
     Alignment, Block, CodeBlockKind, Inline, ListItem, ListKind, NostrEntity, NostrHrp, TableCell,
     classify_link_destination, parse,

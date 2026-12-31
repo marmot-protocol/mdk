@@ -1,16 +1,49 @@
 //! Reviewer-required disclosure regressions (fallback, multiline, bounds).
 
-use marmot_markdown::{Block, Inline, parse};
+use marmot_markdown::{Block, Inline, TimestampStyle, parse};
 
 use crate::common;
-use common::{code, list_items, paragraph, quote_parts, render::collect_text, t};
+use common::{code, list_items, paragraph, quote_parts, t};
+
+fn collect_text(inlines: &[Inline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(s) | Inline::Code(s) | Inline::Math(s) => out.push_str(s),
+            Inline::Emph(c)
+            | Inline::Strong(c)
+            | Inline::Strikethrough(c)
+            | Inline::Link { children: c, .. }
+            | Inline::Image { alt: c, .. } => collect_text(c, out),
+            Inline::SoftBreak | Inline::HardBreak => out.push('\n'),
+            Inline::Autolink { url, .. } => out.push_str(url),
+            Inline::NostrMention(e) | Inline::NostrUri(e) => out.push_str(&e.bech32),
+            Inline::Timestamp {
+                unix_seconds,
+                style,
+            } => {
+                let suffix = match style {
+                    TimestampStyle::ShortTime => 't',
+                    TimestampStyle::LongTime => 'T',
+                    TimestampStyle::ShortDate => 'd',
+                    TimestampStyle::LongDate => 'D',
+                    TimestampStyle::ShortDateTime => 'f',
+                    TimestampStyle::LongDateTime => 'F',
+                    TimestampStyle::CompactDateTime => 's',
+                    TimestampStyle::CompactDateTimeSeconds => 'S',
+                    TimestampStyle::Relative => 'R',
+                };
+                out.push_str(&format!("<t:{unix_seconds}:{suffix}>"));
+            }
+        }
+    }
+}
 
 fn texts(doc: &marmot_markdown::Document) -> String {
     fn walk_blocks(blocks: &[Block], out: &mut String) {
         for block in blocks {
             match block {
                 Block::Paragraph { inlines } | Block::Heading { inlines, .. } => {
-                    collect_text(inlines, out, '\n');
+                    collect_text(inlines, out);
                 }
                 Block::BlockQuote { blocks, .. } => walk_blocks(blocks, out),
                 Block::List { items, .. } => {
@@ -19,7 +52,7 @@ fn texts(doc: &marmot_markdown::Document) -> String {
                     }
                 }
                 Block::Details { summary, body, .. } => {
-                    collect_text(summary, out, '\n');
+                    collect_text(summary, out);
                     walk_blocks(body, out);
                 }
                 Block::CodeBlock { content, .. } | Block::MathBlock { content } => {
@@ -27,7 +60,7 @@ fn texts(doc: &marmot_markdown::Document) -> String {
                 }
                 Block::Table { header, rows, .. } => {
                     for cell in header.iter().chain(rows.iter().flatten()) {
-                        collect_text(&cell.inlines, out, '\n');
+                        collect_text(&cell.inlines, out);
                     }
                 }
                 Block::ThematicBreak => {}
@@ -146,7 +179,7 @@ fn summary_accepts_three_consecutive_lines() {
             .any(|inline| matches!(inline, Inline::Strong(_)))
     );
     let mut text = String::new();
-    collect_text(summary, &mut text, '\n');
+    collect_text(summary, &mut text);
     assert!(text.contains("More"));
     assert_eq!(body, &[paragraph("body")]);
 }
