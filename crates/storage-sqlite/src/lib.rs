@@ -173,7 +173,9 @@ pub use app::recovery_coverage::{
     RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageProved, RecoveryCoverageRange,
     RecoveryCoverageSlice,
 };
-pub use app::recovery_epoch_gap::{RecoveryEpochGap, RecoveryEpochGapRetry, RecoveryEpochGapScope};
+pub use app::recovery_epoch_gap::{
+    RecoveryEpochGap, RecoveryEpochGapOpenSince, RecoveryEpochGapRetry, RecoveryEpochGapScope,
+};
 pub use app::recovery_staging::{
     RecoveryStaged, RecoveryStagedSlice, RecoveryStagedUsage, StagedRecoveryEvent,
     StagedRecoveryEvents, StagedRecoverySettlement,

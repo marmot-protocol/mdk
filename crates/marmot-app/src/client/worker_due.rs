@@ -288,21 +288,38 @@ impl AppClient {
 
     /// Each live group whose due self-update the epoch-gap hold holds now,
     /// with the second that hold ends: 24 h after the gap opened (mdk#2258).
-    /// Also whether a group could not be read now, such as one not yet
-    /// hydrated, which leaves the others' due times standing and counts as
-    /// owed.
+    /// Also whether a live group with an active-window epoch gap could not be
+    /// read now, such as one not yet hydrated, which leaves the others' due
+    /// times standing and counts as owed.
     pub(crate) fn epoch_gap_hold_ends(&self) -> Result<EpochGapHolds, super::AppError> {
+        let gaps = self.app_storage()?.epoch_gap_recovery_open_sinces()?;
+        if gaps.is_empty() {
+            return Ok(EpochGapHolds {
+                held: Vec::new(),
+                group_unread: false,
+            });
+        }
         let now_ms = super::recovery::wall_now_ms()?;
+        let mut live_groups: Option<std::collections::HashSet<cgka_traits::GroupId>> = None;
         let mut held = Vec::new();
         let mut group_unread = false;
-        for group_id in self.runtime.live_group_ids()? {
+        for gap in gaps {
+            let Some(until_secs) = epoch_gap_hold_until_secs(gap.opened_at_ms, now_ms) else {
+                continue;
+            };
+            let live = match live_groups.as_ref() {
+                Some(live) => live,
+                None => live_groups.insert(self.runtime.live_group_ids()?.into_iter().collect()),
+            };
+            let group_id = cgka_traits::GroupId::new(gap.group_id);
+            if !live.contains(&group_id) {
+                continue;
+            }
             let Ok(record) = self.runtime.group_record(&group_id) else {
                 group_unread = true;
                 continue;
             };
-            if let Some(since) = self.epoch_gap_open_since(&group_id, record.epoch)?
-                && let Some(until_secs) = epoch_gap_hold_until_secs(since, now_ms)
-            {
+            if gap.stalled_epoch >= record.epoch.0 {
                 held.push((group_id, cgka_traits::Timestamp(until_secs)));
             }
         }

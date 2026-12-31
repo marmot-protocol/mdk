@@ -627,3 +627,114 @@ fn uncover_for_catch_up_preserves_visit_budget_and_schedule_only_for_target_grou
             .unwrap()
     );
 }
+
+#[test]
+fn epoch_gap_recovery_open_sinces_matches_point_reads_and_orders_by_group_id() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+
+    // Empty table fast path.
+    assert!(app.epoch_gap_recovery_open_sinces().unwrap().is_empty());
+
+    // Arm three groups in non-sorted group_id order: one active, one parked
+    // (`exhausted = 1`), and one user-retired (`retired = 1`).
+    let active_group = [0x03u8; 16];
+    let parked_group = [0x01u8; 16];
+    let retired_group = [0x02u8; 16];
+    for (group, epoch) in [
+        (active_group, 5u64),
+        (parked_group, 7u64),
+        (retired_group, 9u64),
+    ] {
+        app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group),
+            stalled_epoch: epoch,
+        }])
+        .unwrap();
+    }
+
+    // Park `parked_group`.
+    let parked_ticket = app
+        .recovery_epoch_gap(&parked_group)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        app.begin_recovery_epoch_gap_retry(
+            parked_ticket,
+            &[(TransportReconciliationRoute::Group([1; 32]), 100)],
+            1_000,
+        )
+        .unwrap()
+    );
+    assert!(
+        app.finish_recovery_epoch_gap_retry(parked_ticket, 1, 1_010, 30, true)
+            .unwrap()
+    );
+
+    // Park and retire `retired_group`.
+    let retired_ticket = app
+        .recovery_epoch_gap(&retired_group)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        app.begin_recovery_epoch_gap_retry(
+            retired_ticket,
+            &[(TransportReconciliationRoute::Group([2; 32]), 100)],
+            1_000,
+        )
+        .unwrap()
+    );
+    assert!(
+        app.finish_recovery_epoch_gap_retry(retired_ticket, 1, 1_010, 30, true)
+            .unwrap()
+    );
+    let retired_parked = app
+        .recovery_epoch_gap(&retired_group)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        app.retire_parked_recovery_obligation(
+            retired_parked.id,
+            retired_parked.revision,
+            1_020_000,
+        )
+        .unwrap()
+    );
+
+    let bulk = app.epoch_gap_recovery_open_sinces().unwrap();
+    let expected: Vec<RecoveryEpochGapOpenSince> = [
+        (parked_group, 7u64),
+        (retired_group, 9u64),
+        (active_group, 5u64),
+    ]
+    .into_iter()
+    .map(|(group, stalled_epoch)| RecoveryEpochGapOpenSince {
+        group_id: group.to_vec(),
+        stalled_epoch,
+        opened_at_ms: app
+            .epoch_gap_recovery_open_since(&group, stalled_epoch)
+            .unwrap()
+            .expect("point query reports open_since for active, parked, and retired gaps"),
+    })
+    .collect();
+    assert_eq!(bulk.len(), expected.len());
+    assert!(
+        bulk == expected,
+        "bulk read must match point reads in group_id order"
+    );
+
+    // Clearing one intent removes only that group from the bulk read.
+    app.clear_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+        group_id_hex: hex::encode(retired_group),
+        stalled_epoch: 9,
+    }])
+    .unwrap();
+    let after_clear = app.epoch_gap_recovery_open_sinces().unwrap();
+    assert!(
+        after_clear == vec![expected[0].clone(), expected[2].clone()],
+        "cleared gap must disappear from bulk open-since read"
+    );
+}
