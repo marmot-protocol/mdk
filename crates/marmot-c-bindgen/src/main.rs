@@ -15,6 +15,7 @@ mod owners;
 mod records;
 mod status;
 mod subscriptions;
+mod surface;
 mod unions;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,8 +35,14 @@ use uniffi_bindgen::{ComponentInterface, EmptyCrateConfigSupplier, library_mode}
 /// binding-generation errors.
 const METADATA_UNUSABLE_EXIT_CODE: u8 = 3;
 
+/// Distinct exit code when `--extract-surface` encounters a construct that
+/// requires compiling the full `marmot-uniffi` crate rather than the smaller
+/// surface stub.
+const SURFACE_FALLBACK_EXIT_CODE: u8 = 4;
+
 enum RunError {
     MetadataUnusable(anyhow::Error),
+    SurfaceFallback(String),
     Generation(anyhow::Error),
 }
 
@@ -53,11 +60,26 @@ where
     S: Into<String>,
 {
     let mut args = args.into_iter().map(Into::into);
-    let library = args
+    let first = args
         .next()
         .context("expected the host marmot-uniffi library path")
         .map_err(RunError::Generation)?;
-    let ci = load_component_interface(&library).map_err(RunError::MetadataUnusable)?;
+    if first == "--extract-surface" {
+        let crate_dir = args
+            .next()
+            .context("expected the marmot-uniffi crate directory")
+            .map_err(RunError::Generation)?;
+        let source =
+            surface::extract_surface(std::path::Path::new(&crate_dir)).map_err(
+                |err| match err {
+                    surface::SurfaceError::Fallback(reason) => RunError::SurfaceFallback(reason),
+                    surface::SurfaceError::Io(err) => RunError::Generation(err),
+                },
+            )?;
+        print!("{source}");
+        return Ok(());
+    }
+    let ci = load_component_interface(&first).map_err(RunError::MetadataUnusable)?;
     generate_from_ci(&ci, args).map_err(RunError::Generation)
 }
 
@@ -106,6 +128,10 @@ fn exit_code_for_result(result: std::result::Result<(), RunError>) -> ExitCode {
         Err(RunError::MetadataUnusable(err)) => {
             eprintln!("Error: {err:?}");
             ExitCode::from(METADATA_UNUSABLE_EXIT_CODE)
+        }
+        Err(RunError::SurfaceFallback(reason)) => {
+            eprintln!("Surface fallback: {reason}");
+            ExitCode::from(SURFACE_FALLBACK_EXIT_CODE)
         }
         Err(RunError::Generation(err)) => {
             eprintln!("Error: {err:?}");

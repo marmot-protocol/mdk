@@ -19,6 +19,9 @@ Usage:
     scripts/check_c_binding_parity.py --list                 # print the current gap
     scripts/check_c_binding_parity.py --print-dir            # print the generated Rust directory
     scripts/check_c_binding_parity.py --prepare-generated FILE  # prebuild generated Rust modules and write env JSON
+    scripts/check_c_binding_parity.py --verify-surface-equivalence  # prove audited surface stub matches full host library byte-for-byte
+    scripts/check_c_binding_parity.py --write-surface-audit  # verify equivalence against full host library and write surface-audit.json
+    scripts/check_c_binding_parity.py --disable-surface-audit REASON  # mark surface-audit.json inactive when sources require full host build
     scripts/check_c_binding_parity.py --write-expanded FILE  # write expanded marmot-c source for cbindgen
 """
 
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 import hashlib
@@ -51,7 +55,25 @@ REPO = Path(__file__).resolve().parent.parent
 UNIFFI_SRC = REPO / "crates" / "marmot-uniffi" / "src"
 C_SRC = REPO / "crates" / "marmot-c" / "src"
 PREBUILT_GENERATED_DIR_ENV = "MARMOT_C_PREBUILT_GENERATED_DIR"
+DISABLE_SURFACE_STUB_ENV = "MARMOT_C_DISABLE_SURFACE_STUB"
+SURFACE_AUDIT_REL = Path("crates/marmot-c/surface-audit.json")
+_SURFACE_AUDIT_SCHEMA_VERSION = 1
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 FALLBACK_EXIT_CODE = 3
+SURFACE_FALLBACK_EXIT_CODE = 4
+_CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+_UNIFFI_FAMILY_CRATES = frozenset({
+    "uniffi",
+    "uniffi_bindgen",
+    "uniffi_build",
+    "uniffi_checksum_derive",
+    "uniffi_core",
+    "uniffi_internal_macros",
+    "uniffi_macros",
+    "uniffi_meta",
+    "uniffi_pipeline",
+    "uniffi_udl",
+})
 _INCLUDE_RE = re.compile(r'include!\(\s*concat!\(\s*env!\(\s*"OUT_DIR"\s*\)\s*,\s*"/src/([^"]+)"\s*\)\s*\)\s*;')
 
 
@@ -571,16 +593,737 @@ def _run_bindgen(library: str, binary: str, *, abi: str | None = None) -> list[s
     return modules
 
 
+def _format_one_module(source: str) -> bytes:
+    return subprocess.check_output(
+        ["rustfmt", "--edition", "2024", "--emit", "stdout"],
+        cwd=REPO,
+        input=source,
+        encoding="utf-8",
+    ).encode()
+
+
 def _format_modules(modules: Sequence[str]) -> list[bytes]:
-    return [
-        subprocess.check_output(
-            ["rustfmt", "--edition", "2024", "--emit", "stdout"],
-            cwd=REPO,
-            input=source,
-            encoding="utf-8",
-        ).encode()
-        for source in modules
-    ]
+    if len(modules) <= 1:
+        return [_format_one_module(source) for source in modules]
+    workers = min(4, len(modules))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(executor.map(_format_one_module, modules))
+
+
+def _write_if_changed(path: Path, data: bytes) -> bool:
+    """Write `data` to `path` atomically only when its contents differ."""
+    try:
+        if path.is_file() and path.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+        tmp_path.replace(path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return True
+
+
+def _dep_is_plain_default(spec: object) -> bool:
+    """True when a Cargo dependency spec adds no custom features, git, path, or default-features=false."""
+    if isinstance(spec, str):
+        return True
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("default-features") is False or spec.get("default_features") is False:
+        return False
+    if spec.get("features") or spec.get("git") or spec.get("path") or spec.get("package"):
+        return False
+    return True
+
+
+def _lock_dep_name_version(entry: str) -> tuple[str, str | None]:
+    parts = entry.split()
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    return parts[0], None
+
+
+def _surface_crate_spec(repo: Path) -> tuple[str, str, str] | None:
+    """Verify Cargo manifests and Cargo.lock allow compiling the UniFFI surface stub.
+
+    Returns `(pkg_version, edition, uniffi_version)` only when:
+    - `MARMOT_C_DISABLE_SURFACE_STUB` is not enabled,
+    - `crates/marmot-uniffi` has `[lib].name == "marmot_uniffi"`, empty default features,
+      no `build.rs` or `.udl` files, plain `uniffi` and `marmot-uniffi-macros` dependencies,
+    - `crates/marmot-uniffi-macros` has no `build.rs`,
+    - in `Cargo.lock`, no transitive dependency of `marmot-uniffi` outside the `uniffi*`
+      family itself depends on any `uniffi*` crate (proving no dependency crate emits
+      `UNIFFI_META_*` symbols), and
+    - `uniffi` and every transitive dependency of `uniffi` and `marmot-uniffi-macros`
+      comes from crates.io (so `[patch.crates-io]` or git overrides never diverge).
+    Returns `None` on any uncertainty so callers fall back to the full host build.
+    """
+    if os.environ.get(DISABLE_SURFACE_STUB_ENV, "").strip().lower() in ("1", "true", "yes"):
+        return None
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        return None
+
+    uniffi_dir = repo / "crates" / "marmot-uniffi"
+    uniffi_toml = uniffi_dir / "Cargo.toml"
+    ws_toml = repo / "Cargo.toml"
+    ws_lock = repo / "Cargo.lock"
+    macros_dir = repo / "crates" / "marmot-uniffi-macros"
+    macros_toml = macros_dir / "Cargo.toml"
+    if (
+        (uniffi_dir / "build.rs").exists()
+        or (macros_dir / "build.rs").exists()
+        or not uniffi_toml.is_file()
+        or not ws_toml.is_file()
+        or not ws_lock.is_file()
+        or not macros_toml.is_file()
+    ):
+        return None
+    for root, dirs, filenames in os.walk(uniffi_dir):
+        dirs[:] = [d for d in dirs if d != "target"]
+        if any(name.endswith(".udl") for name in filenames):
+            return None
+
+    try:
+        uniffi_manifest = tomllib.loads(uniffi_toml.read_text(encoding="utf-8"))
+        macros_manifest = tomllib.loads(macros_toml.read_text(encoding="utf-8"))
+        ws_manifest = tomllib.loads(ws_toml.read_text(encoding="utf-8"))
+        lock_data = tomllib.loads(ws_lock.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+
+    pkg = uniffi_manifest.get("package", {})
+    ws_pkg = ws_manifest.get("workspace", {}).get("package", {})
+    if pkg.get("name") != "marmot-uniffi":
+        return None
+    lib = uniffi_manifest.get("lib", {})
+    if lib.get("name", "marmot_uniffi") != "marmot_uniffi":
+        return None
+
+    features = uniffi_manifest.get("features", {})
+    if isinstance(features, dict) and features.get("default"):
+        return None
+
+    deps = uniffi_manifest.get("dependencies", {})
+    ws_deps = ws_manifest.get("workspace", {}).get("dependencies", {})
+    if not isinstance(deps, dict):
+        return None
+
+    uniffi_dep = deps.get("uniffi")
+    if not _dep_is_plain_default(uniffi_dep):
+        return None
+    if isinstance(uniffi_dep, dict) and uniffi_dep.get("workspace") is True:
+        if not _dep_is_plain_default(ws_deps.get("uniffi")):
+            return None
+
+    macros_dep = deps.get("marmot-uniffi-macros")
+    if not isinstance(macros_dep, dict) or macros_dep.get("workspace") is not True:
+        return None
+    if macros_dep.get("features") or macros_dep.get("default-features") is False:
+        return None
+    ws_macros_dep = ws_deps.get("marmot-uniffi-macros")
+    if not isinstance(ws_macros_dep, dict) or ws_macros_dep.get("path") != "crates/marmot-uniffi-macros":
+        return None
+
+    version = pkg.get("version")
+    if isinstance(version, dict) and version.get("workspace") is True:
+        version = ws_pkg.get("version")
+    edition = pkg.get("edition")
+    if isinstance(edition, dict) and edition.get("workspace") is True:
+        edition = ws_pkg.get("edition")
+    if not isinstance(version, str) or not isinstance(edition, str):
+        return None
+
+    packages = lock_data.get("package")
+    if not isinstance(packages, list):
+        return None
+    by_name: dict[str, list[dict]] = {}
+    for entry in packages:
+        name = entry.get("name")
+        if isinstance(name, str):
+            by_name.setdefault(name, []).append(entry)
+
+    def resolve_pkg(name: str, ver: str | None) -> dict | None:
+        cands = by_name.get(name, [])
+        if ver is not None:
+            for c in cands:
+                if c.get("version") == ver:
+                    return c
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        return None
+
+    root_pkgs = [p for p in by_name.get("marmot-uniffi", []) if "source" not in p]
+    if len(root_pkgs) != 1:
+        return None
+    root_pkg = root_pkgs[0]
+
+    def walk_deps(start: dict) -> list[dict] | None:
+        visited: dict[tuple[str, str], dict] = {}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            key = (cur["name"], cur.get("version", ""))
+            if key in visited:
+                continue
+            visited[key] = cur
+            for dep_str in cur.get("dependencies", []):
+                dname, dver = _lock_dep_name_version(dep_str)
+                dep_pkg = resolve_pkg(dname, dver)
+                if dep_pkg is None:
+                    return None
+                stack.append(dep_pkg)
+        return list(visited.values())
+
+    all_uniffi_deps = walk_deps(root_pkg)
+    if all_uniffi_deps is None:
+        return None
+
+    uniffi_pkg: dict | None = None
+    macros_pkg: dict | None = None
+    for p in all_uniffi_deps:
+        pname = p["name"]
+        if pname == "marmot-uniffi":
+            continue
+        if pname == "uniffi":
+            if uniffi_pkg is not None:
+                return None
+            uniffi_pkg = p
+            continue
+        if pname == "marmot-uniffi-macros":
+            macros_pkg = p
+        if pname in _UNIFFI_FAMILY_CRATES:
+            if p.get("source") != _CRATES_IO_SOURCE:
+                return None
+            continue
+        # No non-uniffi dependency of marmot-uniffi may depend on any uniffi* crate.
+        for dep_str in p.get("dependencies", []):
+            dname, _ = _lock_dep_name_version(dep_str)
+            if dname in _UNIFFI_FAMILY_CRATES:
+                return None
+
+    if uniffi_pkg is None or macros_pkg is None:
+        return None
+    if uniffi_pkg.get("source") != _CRATES_IO_SOURCE:
+        return None
+    uniffi_version = uniffi_pkg.get("version")
+    if not isinstance(uniffi_version, str):
+        return None
+
+    # Every transitive normal/build dependency of `uniffi` and `marmot-uniffi-macros` must
+    # come from crates.io (skipping `marmot-uniffi-macros` dev-dependencies such as
+    # `workspace-hack`, which Cargo does not compile when building a path dependency),
+    # so no workspace `[patch.crates-io]` or git override is silently bypassed.
+    macros_direct_deps = set()
+    for section in ("dependencies", "build-dependencies"):
+        sec = macros_manifest.get(section)
+        if isinstance(sec, dict):
+            for dep_key, dep_spec in sec.items():
+                pkg_name = dep_spec.get("package", dep_key) if isinstance(dep_spec, dict) else dep_key
+                macros_direct_deps.add(pkg_name)
+
+    seeds: list[dict] = [uniffi_pkg]
+    for dep_str in macros_pkg.get("dependencies", []):
+        dname, dver = _lock_dep_name_version(dep_str)
+        if dname in macros_direct_deps:
+            dep_pkg = resolve_pkg(dname, dver)
+            if dep_pkg is None:
+                return None
+            seeds.append(dep_pkg)
+
+    for seed in seeds:
+        transitive = walk_deps(seed)
+        if transitive is None:
+            return None
+        for p in transitive:
+            if p.get("source") != _CRATES_IO_SOURCE:
+                return None
+
+    return version, edition, uniffi_version
+
+
+def _collect_surface_audit_files(repo: Path) -> dict[str, str] | None:
+    """Hash every file in the audited UniFFI surface input set, or return None on uncertainty.
+
+    Covers:
+    - `crates/marmot-uniffi/Cargo.toml` and every file under `crates/marmot-uniffi/src/`
+    - `crates/marmot-uniffi-macros/Cargo.toml` and every file under `crates/marmot-uniffi-macros/src/`
+    - `crates/marmot-c-bindgen/src/surface.rs`
+    Rejects symlinks, missing inputs, `build.rs`, or `.udl` files.
+    """
+    if (
+        (repo / "crates" / "marmot-uniffi" / "build.rs").exists()
+        or (repo / "crates" / "marmot-uniffi-macros" / "build.rs").exists()
+    ):
+        return None
+    single_files = (
+        Path("crates/marmot-uniffi/Cargo.toml"),
+        Path("crates/marmot-uniffi-macros/Cargo.toml"),
+        Path("crates/marmot-c-bindgen/src/surface.rs"),
+    )
+    walk_dirs = (
+        Path("crates/marmot-uniffi/src"),
+        Path("crates/marmot-uniffi-macros/src"),
+    )
+    digests: dict[str, str] = {}
+    for rel in single_files:
+        full = repo / rel
+        if full.is_symlink() or not full.is_file():
+            return None
+        try:
+            digests[rel.as_posix()] = hashlib.sha256(full.read_bytes()).hexdigest()
+        except OSError:
+            return None
+    for rel_dir in walk_dirs:
+        base = repo / rel_dir
+        if base.is_symlink() or not base.is_dir():
+            return None
+        for root, dirs, filenames in os.walk(base, followlinks=False):
+            root_path = Path(root)
+            for dname in dirs:
+                if (root_path / dname).is_symlink():
+                    return None
+            dirs.sort()
+            for fname in sorted(filenames):
+                fpath = root_path / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    return None
+                rel = fpath.relative_to(repo).as_posix()
+                try:
+                    digests[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                except OSError:
+                    return None
+    return dict(sorted(digests.items()))
+
+
+def _validate_surface_audit_data(data: object) -> tuple[bool, str, dict[str, str]]:
+    """Validate parsed `crates/marmot-c/surface-audit.json` schema.
+
+    Returns `(active, detail, files)`:
+    - When `active` is True: `detail` is `uniffi_version` and `files` is the
+      verified `{posix_rel_path: sha256}` map.
+    - When `active` is False: `detail` is the human-readable `reason` why the
+      surface stub is intentionally disabled, and `files` is empty.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("surface-audit.json must be a JSON object")
+    schema = data.get("schema_version")
+    if isinstance(schema, bool) or schema != _SURFACE_AUDIT_SCHEMA_VERSION:
+        raise ValueError(
+            f"unsupported surface-audit.json schema_version {schema!r} "
+            f"(expected {_SURFACE_AUDIT_SCHEMA_VERSION})"
+        )
+    active = data.get("active")
+    if not isinstance(active, bool):
+        raise ValueError("surface-audit.json active must be a boolean")
+    if not active:
+        expected_keys = {"schema_version", "active", "reason"}
+        if set(data.keys()) != expected_keys:
+            raise ValueError(
+                f"inactive surface-audit.json keys must be {sorted(expected_keys)}, got {sorted(data.keys())}"
+            )
+        reason = data["reason"]
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("inactive surface-audit.json reason must be a non-empty string")
+        return False, reason.strip(), {}
+
+    expected_keys = {"schema_version", "active", "uniffi_version", "files"}
+    if set(data.keys()) != expected_keys:
+        raise ValueError(
+            f"active surface-audit.json keys must be {sorted(expected_keys)}, got {sorted(data.keys())}"
+        )
+    uniffi_version = data["uniffi_version"]
+    if not isinstance(uniffi_version, str) or not uniffi_version.strip():
+        raise ValueError("surface-audit.json uniffi_version must be a non-empty string")
+    files = data["files"]
+    if not isinstance(files, dict) or not files:
+        raise ValueError("surface-audit.json files must be a non-empty object")
+    validated: dict[str, str] = {}
+    for rel, digest in files.items():
+        if (
+            not isinstance(rel, str)
+            or not rel
+            or rel.startswith("/")
+            or ".." in Path(rel).parts
+        ):
+            raise ValueError(f"invalid relative path in surface-audit.json: {rel!r}")
+        if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
+            raise ValueError(f"invalid sha256 digest for {rel} in surface-audit.json")
+        validated[rel] = digest
+    return True, uniffi_version, validated
+
+
+def _check_surface_audit(repo: Path, uniffi_version: str | None) -> str | None:
+    """Return None when every audited surface input matches `surface-audit.json` byte-for-byte.
+
+    Returns a short diagnostic string describing the first mismatch (or disabled
+    reason) otherwise. When `uniffi_version` is None (for example, static checks
+    on Python 3.10 without `tomllib`), file hashes are still verified.
+    """
+    audit_path = repo / SURFACE_AUDIT_REL
+    if not audit_path.is_file():
+        return f"{SURFACE_AUDIT_REL.as_posix()} is missing"
+    try:
+        raw = json.loads(audit_path.read_text(encoding="utf-8"))
+        active, detail, audited_files = _validate_surface_audit_data(raw)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return f"{SURFACE_AUDIT_REL.as_posix()} is unreadable or invalid ({exc})"
+    if not active:
+        return f"{SURFACE_AUDIT_REL.as_posix()} is disabled ({detail})"
+    if uniffi_version is not None and detail != uniffi_version:
+        return f"uniffi version {uniffi_version} differs from audited {detail}"
+    actual_files = _collect_surface_audit_files(repo)
+    if actual_files is None:
+        return "surface input tree could not be content-verified"
+    extra = sorted(actual_files.keys() - audited_files.keys())
+    if extra:
+        return f"{extra[0]} is not in {SURFACE_AUDIT_REL.as_posix()}"
+    missing = sorted(audited_files.keys() - actual_files.keys())
+    if missing:
+        return f"{missing[0]} is missing from workspace compared to {SURFACE_AUDIT_REL.as_posix()}"
+    for rel, actual_sha in actual_files.items():
+        if audited_files[rel] != actual_sha:
+            return f"{rel} differs from {SURFACE_AUDIT_REL.as_posix()}"
+    return None
+
+
+def _rustflags_contain_cfg(flags: object) -> bool:
+    if isinstance(flags, str):
+        tokens = flags.split()
+    elif isinstance(flags, list) and all(isinstance(item, str) for item in flags):
+        tokens = flags
+    else:
+        return False
+    return any(tok == "--cfg" or tok.startswith("--cfg=") for tok in tokens)
+
+
+def _host_rustflags_have_cfg(cwd: Path, env: dict[str, str], host: str) -> bool:
+    """True when host or conditional target rustflags or Cargo config rustflags pass `--cfg`."""
+    host_key = f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUSTFLAGS"
+    if _rustflags_contain_cfg(env.get(host_key, "")):
+        return True
+    configs = _cargo_config_dicts(cwd, env)
+    if configs is None:
+        return True
+    for cfg in configs:
+        build = cfg.get("build")
+        if isinstance(build, dict) and _rustflags_contain_cfg(build.get("rustflags")):
+            return True
+        targets = cfg.get("target")
+        if isinstance(targets, dict):
+            for spec, tbl in targets.items():
+                if not isinstance(tbl, dict):
+                    continue
+                if (spec == host or spec.startswith("cfg(")) and _rustflags_contain_cfg(
+                    tbl.get("rustflags")
+                ):
+                    return True
+    return False
+
+
+def _build_bindgen_tool(
+    *,
+    cargo: str = "cargo",
+    isolated_cache: Path | None = None,
+    host: str | None = None,
+    private_target_dir: Path | None = None,
+    shared_build_dir: Path | None = None,
+) -> str:
+    """Build only the host `marmot-c-bindgen` executable.
+
+    Intentionally omits `-p workspace-hack` (unlike `build_host_tools`):
+    `workspace-hack` pulls `openmls`, `nostr`, `tokio`, and other runtime crates
+    into the build (~85 extra CPU-s cold), whereas `marmot-c-bindgen` alone is
+    ~15 small crates. The fallback path (`build_host_tools`) still includes
+    `workspace-hack` because it already builds `marmot-uniffi`'s full graph.
+    """
+    if host is None:
+        host = _host_triple()
+    env = _clean_cargo_env(
+        isolated_cache=isolated_cache,
+        host=host,
+        private_target_dir=private_target_dir,
+        shared_build_dir=shared_build_dir,
+    )
+    cmd = [cargo, "build", "--locked", "--message-format=json-render-diagnostics"]
+    if isolated_cache is not None:
+        cmd.extend(["--target", host, "-p", "marmot-c-bindgen"])
+    else:
+        if _configured_build_target(REPO, env) is not None:
+            cmd.extend(["--target", host])
+        cmd.extend(["-p", "marmot-c-bindgen"])
+    result = subprocess.run(
+        cmd,
+        cwd=REPO,
+        check=True,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+        env=env,
+        close_fds=False,
+    )
+    binary = None
+    for line in result.stdout.splitlines():
+        artifact = json.loads(line)
+        if artifact.get("reason") != "compiler-artifact":
+            continue
+        if artifact["target"]["name"] == "marmot-c-bindgen":
+            binary = artifact["executable"]
+    if not binary:
+        raise HostArtifactUnusableError(
+            "Cargo succeeded but did not produce the host marmot-c-bindgen executable"
+        )
+    return binary
+
+
+@contextmanager
+def _surface_lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        locked = False
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            locked = True
+            yield
+        finally:
+            if locked:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _build_and_generate_via_surface_stub(
+    *,
+    cargo: str,
+    abi: str,
+    target_dir: Path,
+    build_dir: Path,
+    isolated_cache: Path | None = None,
+    host: str | None = None,
+    require_audit: bool = True,
+) -> list[bytes] | None:
+    """Compile the audited UniFFI surface stub `.rlib` and generate C modules.
+
+    Eligibility requires:
+    - POSIX `fcntl` locking,
+    - `_surface_crate_spec(REPO)` proving no `build.rs`/`.udl`, empty default
+      features, crates.io-only `uniffi` & `marmot-uniffi-macros` dependency
+      trees, and zero non-`uniffi*` transitive deps depending on `uniffi*`,
+    - no host `--cfg` rustflags, and
+    - when `require_audit` is True (all normal runs), an exact byte-for-byte
+      content match against `crates/marmot-c/surface-audit.json` covering
+      `crates/marmot-uniffi/{Cargo.toml,src/**}`,
+      `crates/marmot-uniffi-macros/{Cargo.toml,src/**}`, and
+      `crates/marmot-c-bindgen/src/surface.rs`.
+
+    Returns formatted modules on success, or `None` on any mismatch or stub
+    extraction/build/probe failure so callers fall back to the full host
+    `marmot-uniffi` build. Ordinary generator errors (bindgen exit 1) and
+    `marmot-c-bindgen` compile errors propagate immediately without fallback.
+    """
+    if fcntl is None:
+        # Without cross-process `fcntl` locking (e.g. Windows), skip the shared
+        # surface-crate directory and fall back to the full host build so
+        # concurrent checkouts cannot race on `surface/crate/`.
+        print(
+            "note: surface stub skipped (fcntl file locking unavailable); falling back to full host build",
+            file=sys.stderr,
+        )
+        return None
+    spec = _surface_crate_spec(REPO)
+    if spec is None:
+        if os.environ.get(DISABLE_SURFACE_STUB_ENV, "").strip().lower() not in ("1", "true", "yes"):
+            print(
+                "note: surface stub skipped (workspace manifests or Cargo.lock did not satisfy self-containment checks); falling back to full host build",
+                file=sys.stderr,
+            )
+        return None
+    pkg_version, edition, uniffi_version = spec
+    if host is None:
+        host = _host_triple()
+    if _host_rustflags_have_cfg(REPO, os.environ, host):
+        print(
+            "note: surface stub skipped (host rustflags pass --cfg or Cargo config could not be read); falling back to full host build",
+            file=sys.stderr,
+        )
+        return None
+    if require_audit:
+        mismatch = _check_surface_audit(REPO, uniffi_version)
+        if mismatch is not None:
+            print(
+                f"note: surface stub skipped ({mismatch}; run `just c-surface-audit-write` after auditing); falling back to full host build",
+                file=sys.stderr,
+            )
+            return None
+
+    host_root = isolated_cache if isolated_cache is not None else (target_dir / "marmot-c-host")
+    host_root.mkdir(parents=True, exist_ok=True)
+
+    priv_ctx = (
+        tempfile.TemporaryDirectory(prefix=".target-", dir=host_root)
+        if isolated_cache is None
+        else None
+    )
+    try:
+        priv_target = Path(priv_ctx.name) if priv_ctx is not None else None
+        try:
+            binary = _build_bindgen_tool(
+                cargo=cargo,
+                isolated_cache=isolated_cache,
+                host=host,
+                private_target_dir=priv_target,
+                shared_build_dir=None if isolated_cache is not None else build_dir,
+            )
+        except HostArtifactUnusableError as exc:
+            print(f"note: surface stub skipped ({exc}); falling back to full host build", file=sys.stderr)
+            return None
+
+        try:
+            extract = subprocess.run(
+                [binary, "--extract-surface", str(REPO / "crates" / "marmot-uniffi")],
+                cwd=REPO,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            print(
+                f"note: surface stub extractor could not be executed ({exc}); falling back to full host build",
+                file=sys.stderr,
+            )
+            return None
+        if extract.returncode != 0:
+            reason = extract.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            detail = reason[-1] if reason else f"exit {extract.returncode}"
+            print(f"note: surface stub skipped ({detail}); falling back to full host build", file=sys.stderr)
+            return None
+        surface_rs = extract.stdout
+
+        surface_root = host_root / "surface"
+        crate_dir = surface_root / "crate"
+        stub_target = surface_root / "target"
+        macros_path = json.dumps(str((REPO / "crates" / "marmot-uniffi-macros").resolve()))
+        manifest_text = (
+            "[workspace]\n\n"
+            "[package]\n"
+            'name = "marmot-uniffi"\n'
+            f"version = {json.dumps(pkg_version)}\n"
+            f"edition = {json.dumps(edition)}\n\n"
+            "[lib]\n"
+            'name = "marmot_uniffi"\n'
+            'crate-type = ["rlib"]\n\n'
+            "[dependencies]\n"
+            f"uniffi = {json.dumps('=' + uniffi_version)}\n"
+            f"marmot-uniffi-macros = {{ path = {macros_path} }}\n\n"
+            "[profile.dev]\n"
+            "debug = 0\n"
+            "incremental = false\n\n"
+            '[profile.dev.package."*"]\n'
+            "debug = 0\n"
+            "opt-level = 1\n"
+        ).encode("utf-8")
+
+        with _surface_lock(surface_root / ".surface.lock"):
+            _write_if_changed(crate_dir / "Cargo.toml", manifest_text)
+            _write_if_changed(crate_dir / "src" / "lib.rs", surface_rs)
+
+            ws_lock_bytes = (REPO / "Cargo.lock").read_bytes()
+            ws_lock_sha = hashlib.sha256(ws_lock_bytes).hexdigest().encode("ascii")
+            stamp_path = surface_root / "cargo.lock.sha256"
+            lock_path = crate_dir / "Cargo.lock"
+            # Invalidate any existing stamp before rewriting Cargo.lock so an
+            # interrupted update from A -> B cannot leave B's lockfile beside
+            # A's stamp when returning to A.
+            stamp_matches = stamp_path.is_file() and stamp_path.read_bytes() == ws_lock_sha
+            if not lock_path.is_file() or not stamp_matches:
+                if stamp_path.exists():
+                    stamp_path.unlink()
+                _write_if_changed(lock_path, ws_lock_bytes)
+                _write_if_changed(stamp_path, ws_lock_sha)
+
+            stub_env = _clean_cargo_env(
+                isolated_cache=stub_target,
+                host=host,
+            )
+            stub_cmd = [
+                cargo,
+                "build",
+                "--offline",
+                "--manifest-path",
+                str(crate_dir / "Cargo.toml"),
+                "--message-format=json-render-diagnostics",
+            ]
+            if isolated_cache is not None or _configured_build_target(REPO, stub_env) is not None:
+                stub_cmd.extend(["--target", host])
+
+            stub_res = subprocess.run(
+                stub_cmd,
+                cwd=REPO,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                env=stub_env,
+                close_fds=False,
+            )
+            if stub_res.returncode != 0:
+                stderr_tail = [
+                    line for line in stub_res.stderr.strip().splitlines() if line.strip()
+                ][-5:]
+                detail = "; ".join(stderr_tail) if stderr_tail else "no stderr"
+                print(
+                    f"note: surface stub build exited {stub_res.returncode} ({detail}); "
+                    "falling back to full host build",
+                    file=sys.stderr,
+                )
+                return None
+
+            rlib = None
+            for line in stub_res.stdout.splitlines():
+                artifact = json.loads(line)
+                if artifact.get("reason") != "compiler-artifact":
+                    continue
+                if artifact["target"]["name"] == "marmot_uniffi":
+                    rlib = next((p for p in artifact["filenames"] if p.endswith(".rlib")), None)
+            if not rlib:
+                print(
+                    "note: surface stub build produced no rlib; falling back to full host build",
+                    file=sys.stderr,
+                )
+                return None
+
+            try:
+                raw_modules = _run_bindgen(rlib, binary, abi=abi)
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode == FALLBACK_EXIT_CODE:
+                    print(
+                        f"note: surface stub UniFFI metadata probe failed ({exc}); falling back to full host build",
+                        file=sys.stderr,
+                    )
+                    return None
+                raise
+            except OSError as exc:
+                print(
+                    f"note: surface stub bindgen could not be executed ({exc}); falling back to full host build",
+                    file=sys.stderr,
+                )
+                return None
+    finally:
+        if priv_ctx is not None:
+            priv_ctx.cleanup()
+
+    return _format_modules(raw_modules)
 
 
 def build_host_tools(
@@ -640,17 +1383,8 @@ def build_host_tools(
     return library, binary
 
 
-def _build_and_generate_main_target(*, cargo: str = "cargo") -> tuple[list[bytes], Path]:
-    """Build host tools into a private target dir sharing the main build dir, run bindgen, and format.
-
-    Keeping `CARGO_TARGET_DIR` private to this invocation while pointing
-    `CARGO_BUILD_BUILD_DIR` at Cargo's main build directory reuses warmed
-    dependencies without letting a concurrent checkout overwrite the finished
-    library or generator between Cargo releasing its lock and `marmot-c-bindgen`
-    reading them.
-    """
-    abi = published_abi()
-    target_dir, build_dir = _cargo_dirs(cargo)
+def _build_and_generate_full_host_target(*, cargo: str = "cargo", abi: str, target_dir: Path, build_dir: Path) -> list[bytes]:
+    """Build full host `marmot-uniffi` + `marmot-c-bindgen`, run bindgen, and format."""
     host_root = target_dir / "marmot-c-host"
     host_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".target-", dir=host_root) as priv_dir:
@@ -677,7 +1411,176 @@ def _build_and_generate_main_target(*, cargo: str = "cargo") -> tuple[list[bytes
             raise HostArtifactUnusableError(
                 f"main-target host marmot-c-bindgen could not be executed ({exc})"
             ) from exc
-    return _format_modules(raw_modules), target_dir
+    return _format_modules(raw_modules)
+
+
+def _build_and_generate_main_target(*, cargo: str = "cargo") -> tuple[list[bytes], Path]:
+    """Build host tools into a private target dir sharing the main build dir, run bindgen, and format.
+
+    Prefers the verified UniFFI surface stub `.rlib` when eligible, falling back
+    automatically to the full host `marmot-uniffi` library build on any
+    uncertainty. Keeping `CARGO_TARGET_DIR` private to this invocation while
+    pointing `CARGO_BUILD_BUILD_DIR` at Cargo's main build directory reuses
+    warmed dependencies without letting a concurrent checkout overwrite the
+    finished library or generator between Cargo releasing its lock and
+    `marmot-c-bindgen` reading them.
+    """
+    abi = published_abi()
+    target_dir, build_dir = _cargo_dirs(cargo)
+    stub_modules = _build_and_generate_via_surface_stub(
+        cargo=cargo,
+        abi=abi,
+        target_dir=target_dir,
+        build_dir=build_dir,
+        isolated_cache=None,
+    )
+    if stub_modules is not None:
+        return stub_modules, target_dir
+    return _build_and_generate_full_host_target(
+        cargo=cargo, abi=abi, target_dir=target_dir, build_dir=build_dir
+    ), target_dir
+
+
+def verify_surface_equivalence(*, cargo: str = "cargo", require_active: bool = False) -> int:
+    """Prove the audited surface stub matches the full host library byte-for-byte.
+
+    When `crates/marmot-c/surface-audit.json` matches the workspace, builds both
+    the surface stub and the full host `marmot-uniffi` library and fails if the
+    stub falls back or diverges by a single byte. When the audit manifest is
+    stale or inactive (for example, after an un-audited `marmot-uniffi` edit),
+    verifies that the fast path declines and falls back cleanly unless
+    `require_active=True` is set.
+    """
+    abi = published_abi()
+    target_dir, build_dir = _cargo_dirs(cargo)
+    spec = _surface_crate_spec(REPO)
+    audit_mismatch = (
+        "workspace manifests or Cargo.lock did not satisfy self-containment checks"
+        if spec is None
+        else _check_surface_audit(REPO, spec[2])
+    )
+    if audit_mismatch is not None:
+        stub_modules = _build_and_generate_via_surface_stub(
+            cargo=cargo,
+            abi=abi,
+            target_dir=target_dir,
+            build_dir=build_dir,
+            isolated_cache=None,
+            require_audit=True,
+        )
+        if stub_modules is not None:
+            raise ValueError(
+                f"surface stub unexpectedly activated despite audit mismatch ({audit_mismatch})"
+            )
+        if require_active:
+            raise ValueError(
+                f"audited surface manifest is inactive ({audit_mismatch}); run `just c-surface-audit-write`"
+            )
+        print(
+            f"c-binding surface equivalence: audited surface manifest inactive ({audit_mismatch}); "
+            "verified surface stub declined (full-host fallback selected)"
+        )
+        return 0
+    # Build the full host library first so Cargo populates CARGO_HOME with every
+    # locked crate before the `--offline` surface stub build runs on a fresh cache.
+    full_modules = _build_and_generate_full_host_target(
+        cargo=cargo, abi=abi, target_dir=target_dir, build_dir=build_dir
+    )
+    stub_modules = _build_and_generate_via_surface_stub(
+        cargo=cargo,
+        abi=abi,
+        target_dir=target_dir,
+        build_dir=build_dir,
+        isolated_cache=None,
+        require_audit=True,
+    )
+    if stub_modules is None:
+        raise ValueError(
+            "surface stub fell back despite matching surface-audit.json; cannot verify equivalence"
+        )
+    mismatches = [
+        (name, len(stub_data), len(full_data))
+        for name, stub_data, full_data in zip(OUTPUTS, stub_modules, full_modules, strict=True)
+        if stub_data != full_data
+    ]
+    if mismatches:
+        details = ", ".join(f"{name} (stub={s}B, full={f}B)" for name, s, f in mismatches)
+        raise ValueError(f"surface stub output diverged from full host library: {details}")
+    digest = _generated_modules_digest(stub_modules)
+    print(f"c-binding surface equivalence: all {len(OUTPUTS)} modules byte-for-byte identical ({digest[:12]})")
+    return 0
+
+
+def write_surface_audit(*, cargo: str = "cargo") -> int:
+    """Prove stub-vs-full equivalence on the current tree and write `surface-audit.json`."""
+    spec = _surface_crate_spec(REPO)
+    if spec is None:
+        raise ValueError(
+            "workspace manifests or Cargo.lock do not satisfy surface stub self-containment checks"
+        )
+    _, _, uniffi_version = spec
+    files = _collect_surface_audit_files(REPO)
+    if files is None:
+        raise ValueError("could not hash surface input tree cleanly (missing files, symlinks, or build.rs)")
+    abi = published_abi()
+    target_dir, build_dir = _cargo_dirs(cargo)
+    # Build the full host library first so Cargo populates CARGO_HOME with every
+    # locked crate before the `--offline` surface stub build runs on a fresh cache.
+    full_modules = _build_and_generate_full_host_target(
+        cargo=cargo, abi=abi, target_dir=target_dir, build_dir=build_dir
+    )
+    stub_modules = _build_and_generate_via_surface_stub(
+        cargo=cargo,
+        abi=abi,
+        target_dir=target_dir,
+        build_dir=build_dir,
+        isolated_cache=None,
+        require_audit=False,
+    )
+    if stub_modules is None:
+        raise ValueError(
+            "surface stub fell back on the current marmot-uniffi sources; refusing to write surface-audit.json"
+        )
+    mismatches = [
+        (name, len(stub_data), len(full_data))
+        for name, stub_data, full_data in zip(OUTPUTS, stub_modules, full_modules, strict=True)
+        if stub_data != full_data
+    ]
+    if mismatches:
+        details = ", ".join(f"{name} (stub={s}B, full={f}B)" for name, s, f in mismatches)
+        raise ValueError(
+            f"surface stub output diverged from full host library ({details}); refusing to write surface-audit.json"
+        )
+    payload = {
+        "schema_version": _SURFACE_AUDIT_SCHEMA_VERSION,
+        "active": True,
+        "uniffi_version": uniffi_version,
+        "files": files,
+    }
+    _validate_surface_audit_data(payload)
+    _atomic_write_text(REPO / SURFACE_AUDIT_REL, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    digest = _generated_modules_digest(stub_modules)
+    print(
+        f"wrote {SURFACE_AUDIT_REL.as_posix()} ({len(files)} audited files, "
+        f"uniffi {uniffi_version}, verified {len(OUTPUTS)} modules {digest[:12]})"
+    )
+    return 0
+
+
+def disable_surface_audit(reason: str) -> int:
+    """Explicitly mark `surface-audit.json` inactive when sources require the full host build."""
+    cleaned = reason.strip()
+    if not cleaned:
+        raise ValueError("reason for disabling surface-audit.json must be non-empty")
+    payload = {
+        "schema_version": _SURFACE_AUDIT_SCHEMA_VERSION,
+        "active": False,
+        "reason": cleaned,
+    }
+    _validate_surface_audit_data(payload)
+    _atomic_write_text(REPO / SURFACE_AUDIT_REL, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    print(f"disabled {SURFACE_AUDIT_REL.as_posix()} ({cleaned})")
+    return 0
 
 
 def prepare_generated(output_path: Path) -> dict[str, str]:
@@ -698,10 +1601,12 @@ def _generate_modules(*, build: bool = False) -> list[bytes]:
                 print(f"cargo::rerun-if-changed={prebuilt_dir / name}")
         return [(prebuilt_dir / name).read_bytes() for name in OUTPUTS]
     if build:
+        # Direct `cargo build -p marmot-c` without `MARMOT_C_PREBUILT_GENERATED_DIR`
+        # stays authoritative and builds the full host `marmot-uniffi` library.
+        abi = published_abi()
         cargo, host = os.environ["CARGO"], os.environ["HOST"]
         target_dir, _ = _cargo_dirs(cargo)
         cache = target_dir / "marmot-c-host"
-        abi = published_abi()
         library, binary = build_host_tools(cargo=cargo, isolated_cache=cache, host=host)
         return _format_modules(_run_bindgen(library, binary, abi=abi))
     try:
@@ -998,6 +1903,43 @@ def inputs() -> None:
     if stale:
         raise ValueError(f"generated C modules belong in OUT_DIR, not src: {stale}")
     published_abi()
+    audit_path = REPO / SURFACE_AUDIT_REL
+    if not audit_path.is_file():
+        raise ValueError(
+            f"missing {SURFACE_AUDIT_REL.as_posix()}; run `just c-surface-audit-write` "
+            'or `just c-surface-audit-disable "<reason>"`'
+        )
+    try:
+        raw = json.loads(audit_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid {SURFACE_AUDIT_REL.as_posix()}: {exc}") from exc
+    active, _, _ = _validate_surface_audit_data(raw)
+    if not active:
+        return
+    try:
+        import tomllib as _tomllib
+    except ModuleNotFoundError:
+        _tomllib = None
+    spec = _surface_crate_spec(REPO)
+    stub_disabled = os.environ.get(DISABLE_SURFACE_STUB_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if spec is None and _tomllib is not None and not stub_disabled:
+        raise ValueError(
+            f"{SURFACE_AUDIT_REL.as_posix()} is marked active, but workspace manifests or Cargo.lock "
+            "do not satisfy surface stub self-containment checks. "
+            'Run `just c-surface-audit-disable "<reason>"` if this change intentionally requires the full host build.'
+        )
+    uniffi_version = spec[2] if spec is not None else None
+    mismatch = _check_surface_audit(REPO, uniffi_version)
+    if mismatch is not None:
+        raise ValueError(
+            f"{SURFACE_AUDIT_REL.as_posix()} is out of date ({mismatch}). "
+            "Run `just c-surface-audit-write` to verify equivalence and refresh it, "
+            'or `just c-surface-audit-disable "<reason>"` if this change intentionally requires the full host build.'
+        )
 
 
 def main() -> int:
@@ -1013,12 +1955,32 @@ def main() -> int:
         help="prebuild and snapshot generated marmot-c Rust modules and write env JSON",
     )
     mode.add_argument(
+        "--verify-surface-equivalence",
+        action="store_true",
+        help="compare generated modules from the audited surface stub against the full host marmot-uniffi library",
+    )
+    mode.add_argument(
+        "--write-surface-audit",
+        action="store_true",
+        help="prove stub-vs-full equivalence on the current tree and write crates/marmot-c/surface-audit.json",
+    )
+    mode.add_argument(
+        "--disable-surface-audit",
+        metavar="REASON",
+        help="mark crates/marmot-c/surface-audit.json inactive when sources intentionally require the full host build",
+    )
+    mode.add_argument(
         "--write-expanded",
         metavar="RS_PATH",
         type=Path,
-        help="generate bindings and write expanded marmot-c Rust source for cbindgen",
+        help="generate bindings and write expanded marmot-c source for cbindgen",
     )
     mode.add_argument("--build", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--require-active",
+        action="store_true",
+        help="with --verify-surface-equivalence, fail if surface-audit.json is inactive or stale",
+    )
     args = parser.parse_args()
     try:
         if args.build:
@@ -1030,6 +1992,12 @@ def main() -> int:
         if args.prepare_generated is not None:
             prepare_generated(args.prepare_generated)
             return 0
+        if args.verify_surface_equivalence:
+            return verify_surface_equivalence(require_active=args.require_active)
+        if args.write_surface_audit:
+            return write_surface_audit()
+        if args.disable_surface_audit is not None:
+            return disable_surface_audit(args.disable_surface_audit)
         if args.print_dir:
             print(generated_src())
             return 0

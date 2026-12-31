@@ -891,6 +891,23 @@ jobs:
           APP_PERFORMANCE_TELEMETRY: "1"
         run: ./crates/marmot-c/c-smoke.sh --debug gcc
 
+      - name: Verify UniFFI surface stub matches full host library
+        env:
+          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
+          BASE_SHA: ${{ needs.changes.outputs.pr_base }}
+        run: |
+          set -euo pipefail
+          if [[ "$CI_MODE" != "fast" ]]; then
+            python3 scripts/check_c_binding_parity.py --verify-surface-equivalence
+          elif [[ -n "${BASE_SHA:-}" ]] && git diff --name-only "$BASE_SHA" "$GITHUB_SHA" -- \
+            crates/marmot-c/surface-audit.json \
+            crates/marmot-uniffi/Cargo.toml \
+            crates/marmot-uniffi/src \
+            crates/marmot-uniffi-macros \
+            crates/marmot-c-bindgen/src/surface.rs | grep -q .; then
+            python3 scripts/check_c_binding_parity.py --verify-surface-equivalence
+          fi
+
       - name: Upload runner diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

@@ -590,6 +590,16 @@ c-header:
 c-abi-write: c-header
     python3 scripts/classify_release_impact.py --c-abi write
 
+# Verify the UniFFI surface stub matches the full host library byte-for-byte
+# and refresh crates/marmot-c/surface-audit.json.
+c-surface-audit-write:
+    python3 scripts/check_c_binding_parity.py --write-surface-audit
+
+# Mark crates/marmot-c/surface-audit.json inactive when marmot-uniffi
+# intentionally introduces a construct that requires the full host build.
+c-surface-audit-disable reason:
+    python3 scripts/check_c_binding_parity.py --disable-surface-audit {{quote(reason)}}
+
 # Build marmot-c, compile the RC upgrade driver, and compile+run the C smoke test (valgrind when available).
 c-smoke: c-header
     python3 scripts/rc-upgrade/test_rc_upgrade.py

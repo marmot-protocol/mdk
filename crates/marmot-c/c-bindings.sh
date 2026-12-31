@@ -46,6 +46,9 @@ cd "$WORKSPACE_DIR"
 
 HOST_TOOLS_DIR="$(mktemp -d)"
 trap 'rm -rf "$HOST_TOOLS_DIR"' EXIT
+# Packaged release libraries always generate from the authoritative full host marmot-uniffi build.
+unset MARMOT_C_PREBUILT_GENERATED_DIR
+export MARMOT_C_DISABLE_SURFACE_STUB=1
 # shellcheck source=crates/marmot-c/c-host-tools.sh
 source "$CRATE_DIR/c-host-tools.sh"
 export_marmot_c_host_tools "$WORKSPACE_DIR" "$HOST_TOOLS_DIR"
