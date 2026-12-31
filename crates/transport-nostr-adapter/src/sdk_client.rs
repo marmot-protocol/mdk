@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::pin::Pin;
 #[cfg(test)]
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU8, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
@@ -101,10 +101,13 @@ const SDK_RELAY_BATCH_MAX_IN_FLIGHT: usize = 4;
 /// Only idle WRITE-only sockets count toward this per-client cache bound.
 const SDK_PUBLISH_RELAY_IDLE_LIMIT: usize = 16;
 /// Keep healthy idle WRITE-only publish relays warm across sparse mobile send
-/// cadences (10 minutes). Unhealthy / disconnected relays are still evicted
-/// within 1s by `evict_idle`, and total idle sockets stay bounded by
+/// cadences (10 minutes). Unhealthy / disconnected relays wake expiration
+/// promptly on SDK status transitions, and total idle sockets stay bounded by
 /// `SDK_PUBLISH_RELAY_IDLE_LIMIT`.
 const SDK_PUBLISH_RELAY_IDLE_WAIT: Duration = Duration::from_secs(600);
+/// Retry delay when a publish-relay removal fails or an overdue entry survives
+/// an eviction pass.
+const SDK_PUBLISH_RELAY_RETRY_WAIT: Duration = Duration::from_secs(1);
 /// Concurrent NIP-77 comparisons allowed per canonical relay on one SDK pool.
 const SDK_NEG_CONCURRENT_SESSIONS: usize = 8;
 
@@ -736,6 +739,9 @@ impl RelayObservations {
                     ) {
                         observations.status(&relay, monitor_id);
                     }
+                }
+                if let Some(observations) = weak.upgrade() {
+                    observations.status(&relay, monitor_id);
                 }
             }))
         };
@@ -1416,6 +1422,9 @@ struct PublishRelayCache {
     client: Client,
     frontier: Arc<SdkNotificationFrontier>,
     lifecycle: Mutex<PublishRelayState>,
+    wake: watch::Sender<u64>,
+    #[cfg(test)]
+    expiration_passes: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -1566,49 +1575,89 @@ impl PublishRelayCache {
         }
     }
 
+    fn next_expiration(
+        state: &PublishRelayState,
+        now: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        let mut earliest: Option<tokio::time::Instant> = None;
+        for (endpoint, entry) in &state.relays {
+            if entry.leases != 0 || state.subscribed(endpoint) {
+                continue;
+            }
+            if entry.discard {
+                return Some(now + SDK_PUBLISH_RELAY_RETRY_WAIT);
+            }
+            if let Some(since) = entry.idle_since {
+                let deadline = since + SDK_PUBLISH_RELAY_IDLE_WAIT;
+                if deadline <= now {
+                    return Some(now + SDK_PUBLISH_RELAY_RETRY_WAIT);
+                }
+                earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        earliest
+    }
+
     fn start_expiration(self: &Arc<Self>, state: &mut PublishRelayState) {
-        if state.shutdown
-            || state
-                .expiration_task
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
+        if state.shutdown {
+            return;
+        }
+        if state
+            .expiration_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
         {
+            self.wake.send_modify(|generation| {
+                *generation = generation.wrapping_add(1);
+            });
             return;
         }
         let cache = Arc::downgrade(self);
+        let mut liveness = self.frontier.observations.changes.subscribe();
+        let mut wake = self.wake.subscribe();
         state.expiration_task = Some(tokio::spawn(async move {
             loop {
                 let next = {
                     let Some(cache) = cache.upgrade() else {
                         return;
                     };
+                    #[cfg(test)]
+                    cache.expiration_passes.fetch_add(1, Ordering::Relaxed);
                     let mut state = cache.lifecycle.lock().await;
                     if state.shutdown {
                         state.expiration_task = None;
                         return;
                     }
+                    // Snapshot both change channels before inspecting cache
+                    // state and relay status in `evict_idle` so any concurrent
+                    // disconnect or cache mutation wakes the wait below without
+                    // a lost edge.
+                    liveness.borrow_and_update();
+                    wake.borrow_and_update();
                     cache.evict_idle(&mut state).await;
-                    let next = state
-                        .relays
-                        .values()
-                        .filter_map(|entry| entry.idle_since)
-                        .map(|since| since + SDK_PUBLISH_RELAY_IDLE_WAIT)
-                        .min();
-                    let Some(next) = next else {
+                    let Some(next) = Self::next_expiration(&state, tokio::time::Instant::now())
+                    else {
                         state.expiration_task = None;
                         return;
                     };
-                    // Recheck at most a second after interrupted final-release
-                    // cleanup or an idle disconnect. The weak task owns neither
-                    // client nor signer nor lifecycle lock while sleeping.
-                    let now = tokio::time::Instant::now();
-                    if next <= now {
-                        now + Duration::from_secs(1)
-                    } else {
-                        next.min(now + Duration::from_secs(1))
-                    }
+                    next
                 };
-                tokio::time::sleep_until(next).await;
+                // The weak task owns neither client nor signer nor lifecycle
+                // lock while sleeping until expiry, a relay status transition,
+                // or a publish-cache lifecycle wake.
+                tokio::select! {
+                    () = tokio::time::sleep_until(next) => {}
+                    changed = liveness.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    changed = wake.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         }));
     }
@@ -1993,6 +2042,9 @@ impl NostrSdkRelayClient {
                 client: client.clone(),
                 frontier: frontier.clone(),
                 lifecycle: Mutex::new(PublishRelayState::default()),
+                wake: watch::channel(0).0,
+                #[cfg(test)]
+                expiration_passes: AtomicUsize::new(0),
             }),
             client,
             signer: None,
@@ -2379,6 +2431,7 @@ impl NostrSdkRelayClient {
         if candidates.is_empty() {
             return 0;
         }
+        self.publish_relay_cache.start_expiration(&mut state);
         self.publish_relay_cache.evict_idle(&mut state).await;
         candidates
             .into_iter()
@@ -10082,6 +10135,396 @@ mod tests {
             cache.upgrade().is_none(),
             "the sleeping timer must not own the SDK client"
         );
+    }
+
+    async fn wait_for_expiration_passes(sdk: &NostrSdkRelayClient, min_passes: usize) {
+        for _ in 0..200 {
+            if sdk
+                .publish_relay_cache
+                .expiration_passes
+                .load(Ordering::Relaxed)
+                >= min_passes
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sdk.publish_relay_cache
+                .expiration_passes
+                .load(Ordering::Relaxed)
+                >= min_passes,
+            "expiration loop must have completed at least {min_passes} pass(es)"
+        );
+        // Let the expiration task release `lifecycle` and enter its `select!`.
+        let _ = sdk.publish_relay_cache.lifecycle.lock().await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[test]
+    fn next_expiration_handles_retry_leased_and_subscribed_entries() {
+        let now = tokio::time::Instant::now();
+        let active_url = RelayUrl::parse("wss://active.example").unwrap();
+        let subscribed_url = RelayUrl::parse("wss://subscribed.example").unwrap();
+        let later_url = RelayUrl::parse("wss://later.example").unwrap();
+        let earlier_url = RelayUrl::parse("wss://earlier.example").unwrap();
+
+        let mut state = PublishRelayState::default();
+        // Leased and subscribed entries are ignored even when marked discard.
+        state.relays.insert(
+            active_url,
+            PublishRelayEntry {
+                leases: 1,
+                idle_since: None,
+                discard: true,
+            },
+        );
+        state
+            .subscriptions
+            .entry(SubscriptionId::new("sub"))
+            .or_default()
+            .insert(subscribed_url.clone());
+        state.relays.insert(
+            subscribed_url,
+            PublishRelayEntry {
+                leases: 0,
+                idle_since: Some(now),
+                discard: true,
+            },
+        );
+        assert_eq!(PublishRelayCache::next_expiration(&state, now), None);
+
+        // Earliest unleased, unsubscribed idle deadline wins.
+        let later_since = now + Duration::from_secs(30);
+        let earlier_since = now + Duration::from_secs(5);
+        state.relays.insert(
+            later_url,
+            PublishRelayEntry {
+                leases: 0,
+                idle_since: Some(later_since),
+                discard: false,
+            },
+        );
+        state.relays.insert(
+            earlier_url.clone(),
+            PublishRelayEntry {
+                leases: 0,
+                idle_since: Some(earlier_since),
+                discard: false,
+            },
+        );
+        assert_eq!(
+            PublishRelayCache::next_expiration(&state, now),
+            Some(earlier_since + SDK_PUBLISH_RELAY_IDLE_WAIT)
+        );
+
+        // An overdue entry surviving eviction retries after SDK_PUBLISH_RELAY_RETRY_WAIT.
+        let overdue_now = earlier_since + SDK_PUBLISH_RELAY_IDLE_WAIT;
+        assert_eq!(
+            PublishRelayCache::next_expiration(&state, overdue_now),
+            Some(overdue_now + SDK_PUBLISH_RELAY_RETRY_WAIT)
+        );
+
+        // A discard entry surviving eviction also retries after SDK_PUBLISH_RELAY_RETRY_WAIT.
+        state.relays.get_mut(&earlier_url).unwrap().discard = true;
+        assert_eq!(
+            PublishRelayCache::next_expiration(&state, now),
+            Some(now + SDK_PUBLISH_RELAY_RETRY_WAIT)
+        );
+    }
+
+    #[tokio::test]
+    async fn healthy_idle_publish_relay_sleeps_to_expiry_without_polling() {
+        let (sdk, _endpoint) = idle_writer().await;
+        wait_for_expiration_passes(&sdk, 1).await;
+        tokio::time::pause();
+        let baseline = sdk
+            .publish_relay_cache
+            .expiration_passes
+            .load(Ordering::Relaxed);
+        assert!(
+            baseline >= 1,
+            "expiration loop must have armed before the idle window starts"
+        );
+
+        let idle_secs = SDK_PUBLISH_RELAY_IDLE_WAIT.as_secs();
+        for _ in 0..idle_secs.saturating_sub(1) {
+            advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            sdk.relay_health().await.connected,
+            1,
+            "healthy write-only relay must remain warm until its idle deadline"
+        );
+        let before_expiry = sdk
+            .publish_relay_cache
+            .expiration_passes
+            .load(Ordering::Relaxed)
+            - baseline;
+        assert!(
+            before_expiry <= 1,
+            "healthy idle publish relay must not poll while waiting for expiry (saw {before_expiry} passes)"
+        );
+
+        advance(Duration::from_secs(2)).await;
+        yield_until_idle(&sdk).await;
+        assert_eq!(
+            sdk.relay_health().await.total_relays,
+            0,
+            "healthy write-only relay must evict once the idle deadline passes"
+        );
+        let total_passes = sdk
+            .publish_relay_cache
+            .expiration_passes
+            .load(Ordering::Relaxed)
+            - baseline;
+        assert!(
+            total_passes <= 2,
+            "healthy idle publish relay must wake only for expiry across the full idle window (saw {total_passes} passes)"
+        );
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unhealthy_idle_publish_relay_wakes_and_evicts_before_idle_deadline() {
+        // 1. Local disconnect (`RelayStatus::Terminated`) with a paused clock
+        // and zero time advanced must wake expiration via the SDK status feed.
+        let (sdk, endpoint) = idle_writer().await;
+        wait_for_expiration_passes(&sdk, 1).await;
+        tokio::time::pause();
+
+        sdk.client()
+            .disconnect_relay(endpoint.as_str())
+            .await
+            .unwrap();
+        yield_until_idle(&sdk).await;
+        assert_eq!(
+            sdk.relay_health().await.total_relays,
+            0,
+            "local disconnect must wake expiration and evict ahead of the idle deadline"
+        );
+        sdk.shutdown().await;
+
+        // 2. Remote peer socket close (`RelayStatus::Disconnected`) must also
+        // wake expiration and evict well ahead of the 600s idle deadline.
+        tokio::time::resume();
+        let (listener, remote_endpoint) = listen().await;
+        let close_socket = Arc::new(tokio::sync::Notify::new());
+        let server_close = close_socket.clone();
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(message)) = socket.next().await {
+                let Some(value) = json_frame(message) else {
+                    continue;
+                };
+                if value[0] == "EVENT" {
+                    let ok = serde_json::json!(["OK", value[1]["id"], true, ""]);
+                    let _ = socket.send(ok.to_string().into()).await;
+                    break;
+                }
+            }
+            server_close.notified().await;
+            let _ = socket.close(None).await;
+            drop(socket);
+        });
+
+        let remote_sdk = NostrSdkRelayClient::new(Client::builder().build());
+        publish_group_event(&remote_sdk, &remote_endpoint)
+            .await
+            .unwrap();
+        wait_for_expiration_passes(&remote_sdk, 1).await;
+        let mut liveness = remote_sdk.liveness_changes();
+        close_socket.notify_one();
+
+        timeout(Duration::from_secs(5), async {
+            while remote_sdk.relay_health().await.total_relays != 0 {
+                liveness
+                    .changed()
+                    .await
+                    .expect("liveness channel must stay open while client is alive");
+            }
+        })
+        .await
+        .expect("remote socket close must wake expiration and evict before the 600s idle deadline");
+
+        server.abort();
+        remote_sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_release_wakes_existing_expiration_task() {
+        // Keep one healthy idle relay so the expiration task is already armed
+        // and sleeping toward its 600s deadline when a second release is aborted.
+        let (sdk, warm_endpoint) = idle_writer().await;
+        wait_for_expiration_passes(&sdk, 1).await;
+
+        let (other_endpoint, _, _) = counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
+        let other_url = RelayUrl::parse(other_endpoint.as_str()).unwrap();
+        let mut lease = ScopedPublishRelayLease::new(sdk.clone());
+        lease.retain(&other_url).await.unwrap();
+        sdk.connect_publish_relay(
+            other_url.clone(),
+            tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT,
+        )
+        .await
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        sdk.client().add_relay(stalled.clone()).await.unwrap();
+        let client = sdk.client().clone();
+        let connect = tokio::spawn(async move {
+            client
+                .try_connect_relay(stalled)
+                .timeout(Duration::from_secs(30))
+                .await
+        });
+        let (_stream, _) = listener.accept().await.unwrap();
+
+        // Mark the second relay for discard on release (cancelled = true) while
+        // the SDK pool write lock is stalled by the handshake above, then abort
+        // the release before it can call `remove_relay`.
+        let release_sdk = sdk.clone();
+        let release = tokio::spawn(async move {
+            let mut endpoints = lease.endpoints.split_off(0);
+            release_sdk
+                .release_publish_relay(&mut endpoints, true)
+                .await;
+        });
+        for _ in 0..100 {
+            if sdk
+                .publish_release_attempts
+                .lock()
+                .await
+                .contains_key(&other_url)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!release.is_finished());
+        release.abort();
+        assert!(release.await.unwrap_err().is_cancelled());
+        connect.abort();
+        let _ = connect.await;
+
+        assert_relay_removed(&sdk, &other_endpoint).await;
+        assert!(
+            sdk.client()
+                .relay(warm_endpoint.as_str())
+                .await
+                .unwrap()
+                .is_some(),
+            "unrelated warm healthy write-only relay must remain cached"
+        );
+        sdk.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connectivity_restored_evicts_idle_and_reschedules_next_publish() {
+        let (sdk, idle_endpoint) = idle_writer().await;
+        wait_for_expiration_passes(&sdk, 1).await;
+        let (leased_endpoint, _, _) =
+            counting_publish_relay(Arc::new(AtomicBool::new(false))).await;
+        let leased_url = RelayUrl::parse(leased_endpoint.as_str()).unwrap();
+        let mut active_lease = ScopedPublishRelayLease::new(sdk.clone());
+        active_lease.retain(&leased_url).await.unwrap();
+        sdk.connect_publish_relay(
+            leased_url,
+            tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT,
+        )
+        .await
+        .unwrap();
+
+        let evicted = sdk.evict_idle_publish_relays().await;
+        assert_eq!(evicted, 1);
+        assert!(
+            sdk.client()
+                .relay(idle_endpoint.as_str())
+                .await
+                .unwrap()
+                .is_none(),
+            "ConnectivityRestored must evict idle write-only relays"
+        );
+        assert!(
+            sdk.client()
+                .relay(leased_endpoint.as_str())
+                .await
+                .unwrap()
+                .is_some(),
+            "ConnectivityRestored must preserve actively leased publish relays"
+        );
+
+        // The existing expiration task must notice no idle entries remain and exit.
+        for _ in 0..200 {
+            if sdk
+                .publish_relay_cache
+                .lifecycle
+                .lock()
+                .await
+                .expiration_task
+                .is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sdk.publish_relay_cache
+                .lifecycle
+                .lock()
+                .await
+                .expiration_task
+                .is_none(),
+            "expiration task must exit once ConnectivityRestored clears idle relays"
+        );
+
+        // A subsequent publish to the evicted relay must dial fresh and arm
+        // bounded idle expiration without 1-second polling.
+        let passes_before_republish = sdk
+            .publish_relay_cache
+            .expiration_passes
+            .load(Ordering::Relaxed);
+        publish_group_event(&sdk, &idle_endpoint).await.unwrap();
+        wait_for_expiration_passes(&sdk, passes_before_republish + 1).await;
+        tokio::time::pause();
+        let baseline = sdk
+            .publish_relay_cache
+            .expiration_passes
+            .load(Ordering::Relaxed);
+        let idle_secs = SDK_PUBLISH_RELAY_IDLE_WAIT.as_secs();
+        for _ in 0..idle_secs.saturating_sub(1) {
+            advance(Duration::from_secs(1)).await;
+        }
+        assert!(
+            sdk.client()
+                .relay(idle_endpoint.as_str())
+                .await
+                .unwrap()
+                .is_some(),
+            "re-published relay must stay warm until its new idle deadline"
+        );
+        advance(Duration::from_secs(2)).await;
+        assert_relay_removed(&sdk, &idle_endpoint).await;
+        let passes = sdk
+            .publish_relay_cache
+            .expiration_passes
+            .load(Ordering::Relaxed)
+            - baseline;
+        assert!(
+            passes <= 2,
+            "post-ConnectivityRestored expiration must not poll every second (saw {passes} passes)"
+        );
+
+        active_lease.release().await;
+        sdk.shutdown().await;
     }
 
     #[test]
