@@ -418,7 +418,7 @@ cancellation, retry deadlines, progress, budgets and their opaque reference.
 | State | Automatic request behavior |
 | --- | --- |
 | Not previously requested and allowed | Queues one job; `newly_queued=true`. |
-| PolicyBlocked / Paused | Blocked by automatic fetch policy (`policy_block_reason`: `NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, or `Disabled`). Explicit tap (`requestExplicitAttachment`) overrides automatic category, network, sender-audience, host-policy, and automatic size-cap (`SizeLimit`) blocks below the 900 MiB hard ceiling without resetting retry budgets. An automatic-history size-cap (`SizeLimit`) or untrusted-host (`UntrustedHost`) block whose acquisition (4) or network (64) attempts are exhausted projects `RetryExhausted` (not `PolicyBlocked`) and is not promoted; use explicit Retry for it. |
+| PolicyBlocked / Paused | Blocked by automatic fetch policy (`policy_block_reason`: `NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, or `Disabled`). Explicit tap (`requestExplicitAttachment`) overrides automatic category, network, sender-audience, host-policy, and automatic size-cap (`SizeLimit`) blocks below the 900 MiB hard ceiling without resetting retry budgets. An automatic-history size-cap (`SizeLimit`) or untrusted-host (`UntrustedHost`) block whose acquisition (4) or network (64) attempts are exhausted projects `RetryExhausted` (not `PolicyBlocked`) and is not promoted; use explicit Retry for it. With permission restored, a repeat `requestAutomaticAttachment` call requeues a parked, eligible job, preserves its retry deadline, returns `newly_queued=true`, and wakes the worker once. When an existing attempt holds a live lease, a repeated request leaves the lease in place and returns `newly_queued=false`. The returned status reflects current permission and transfer progress. Once the lease expires, the permission-resume pass can requeue eligible unfinished work. |
 | Queued / downloading / RetryScheduled | Returns existing work without restarting it. |
 | Ready | Uses retained verified local bytes. |
 | PreviouslyAcquiredUnavailable | Previously published bytes are gone; no automatic reacquisition. |
@@ -434,10 +434,12 @@ at most 64 network attempts per source/request cycle**. The network ceiling is a
 separate bound: transport retries, redirects, range restarts, failed DNS/host setup
 and fallback each spend one. A transient 503 retry therefore does not by itself
 consume a whole acquisition attempt. A claim that fails before networking still
-spends an acquisition attempt. Permission/policy interruptions refund the interrupted
-claim exactly once, preserve backoff and retain ciphertext; actual network attempts
-are never refunded. Thus four network changes cannot spend the acquisition budget,
-while pathological reconnection loops remain bounded by actual network activity.
+spends an acquisition attempt. For a qualifying permission or policy interruption
+before body completion, the worker refunds the acquisition attempt once when it
+records a retry or when the next worker reclaims the abandoned attempt at startup.
+Qualifying interruptions preserve backoff and retained ciphertext. Expiry of an
+unsettled paused lease in the permission-resume pass keeps the charge. Network
+attempts remain charged.
 
 Checkpoint progress, recomposition, repeated demand and process restart never
 replenish these budgets. A deliberate explicit Retry/download-again starts a new

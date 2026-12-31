@@ -2221,10 +2221,10 @@ fn automatic_permission_flaps_preserve_partial_and_do_not_spend_claim_budget() {
         );
         assert_eq!(partial_usage(&store), 6);
         assert_eq!(
-            automatic_request(&app, "one", true).0.unwrap().state,
+            automatic_request(&app, "one", false).0.unwrap().state,
             AttachmentTransferState::Paused
         );
-        assert!(!automatic_request(&app, "one", true).1);
+        assert!(!automatic_request(&app, "one", false).1);
         assert!(candidates(&app, now + 1000, true).is_empty());
         assert_eq!(
             app.resume_permitted_attachments(now + 2, [false; 4])
@@ -2470,6 +2470,91 @@ fn attachment_terminal_failure_clears_permission_pause() {
             assert_eq!(app.resume_permitted_attachments(40, [true; 4]).unwrap(), 0);
             assert!(app.due_attachment_acquisitions(40, 64).unwrap().is_empty());
         }
+    }
+}
+
+/// Attempts paused while running that never record a result stay charged and
+/// wait out the retry delay of their pause, so they cannot restart in a loop.
+#[test]
+fn an_expired_paused_lease_keeps_its_retry_delay_and_its_charge() {
+    let (_store, app, asset) = requested_automatically("one");
+    let mut now = 12;
+    for attempt in 1..=4 {
+        claim(&app, &asset, now, now + 10);
+        app.pause_automatic_attachments(now + 9).unwrap();
+        let (lease_over, retry_at) = (now + 10, now + 9 + 15);
+        assert_eq!(
+            app.resume_permitted_attachments(lease_over - 1, [true; 4])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            app.resume_permitted_attachments(lease_over, [false; 4])
+                .unwrap(),
+            0
+        );
+        let exhausted = attempt == 4;
+        assert_eq!(
+            app.resume_permitted_attachments(lease_over, [true; 4])
+                .unwrap(),
+            usize::from(!exhausted)
+        );
+        assert_eq!(due(&app, &asset), (!exhausted).then_some(retry_at));
+        now = retry_at;
+    }
+    assert_eq!(
+        acquisition_status(&app, &asset).state,
+        AttachmentAcquisitionState::Blocked
+    );
+    assert_transfer(&app, "one", true, AttachmentTransferState::RetryExhausted);
+    assert!(candidates(&app, now, true).is_empty());
+}
+
+#[test]
+fn permission_resume_settles_spent_network_budgets_and_completed_bodies() {
+    for parked in [false, true] {
+        let (store, app, exhausted) = requested_automatically("exhausted");
+        final_automatic_attempt(&app, &exhausted);
+        seed(&store, "completed");
+        let completed = automatic_asset(&app, "completed");
+        let completed_job = claim(&app, &completed, 12, 100);
+        app.pause_automatic_attachments(13).unwrap();
+        assert!(
+            app.mark_attachment_body_completed(&completed_job, 14)
+                .unwrap()
+        );
+
+        assert_eq!(app.resume_permitted_attachments(99, [true; 4]).unwrap(), 0);
+        // Preparation can park the expired leases before permission returns.
+        if parked {
+            for asset in [&exhausted, &completed] {
+                assert!(
+                    app.prepare_attachment_acquisition(asset, 100)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(app.resume_permitted_attachments(100, [true; 4]).unwrap(), 0);
+        assert!(candidates(&app, 100, true).is_empty());
+        for asset in [&exhausted, &completed] {
+            let status = acquisition_status(&app, asset);
+            assert_eq!(status.state, AttachmentAcquisitionState::Blocked);
+            assert_eq!(status.due, None);
+            assert!(!app.park_attachment_admission(asset, 1024, 100).unwrap());
+        }
+        assert_transfer(
+            &app,
+            "exhausted",
+            true,
+            AttachmentTransferState::RetryExhausted,
+        );
+        assert_transfer(
+            &app,
+            "completed",
+            true,
+            AttachmentTransferState::CompletedUnretained,
+        );
     }
 }
 
