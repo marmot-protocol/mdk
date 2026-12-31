@@ -24,26 +24,35 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
     ]
 
     safety_mutations = [
+        # 1. D72 structural isolation (kind 461)
         (
             "461-replaces-usable",
             [
                 (
-                    '    /\\ IF copyState \\in {"unrecoverable", "removed"}',
-                    '    /\\ IF copyState \\in {"usable", "unrecoverable", "removed"}',
+                    '    /\\ IF copyState \\in {"unrecoverable", "removed"} /\\ localGate = "none"',
+                    '    /\\ IF copyState \\in {"usable", "unrecoverable", "removed"} /\\ localGate = "none"',
                 )
             ],
             "NoUnsolicitedUsableReplace",
         ),
+        # 2. Matching grant binding, single-use, KP expiry & chat signer preservation
         (
             "grant-skip-group-check",
             [
                 (
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"\n"
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
                     "    /\\ grp = TargetGroup\n"
-                    "    /\\ grp = grantGroup[grantSlot]",
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"",
+                    "    /\\ reqId = activeGrantEp",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
+                    "    /\\ reqId = activeGrantEp",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
@@ -52,40 +61,21 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "grant-skip-req-id-check",
             [
                 (
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"\n"
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
                     "    /\\ grp = TargetGroup\n"
-                    "    /\\ grp = grantGroup[grantSlot]\n"
-                    "    /\\ reqId = grantReqId[grantSlot]\n"
-                    "    /\\ tok = grantToken[grantSlot]",
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ coordSlot = activeGrantCoord",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
                     "    /\\ grp = TargetGroup\n"
-                    "    /\\ grp = grantGroup[grantSlot]\n"
-                    "    /\\ tok = grantToken[grantSlot]",
-                )
-            ],
-            "UsableReplaceRequiresMatchingGrant",
-        ),
-        (
-            "grant-skip-token-check",
-            [
-                (
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"\n"
-                    "    /\\ grp = TargetGroup\n"
-                    "    /\\ grp = grantGroup[grantSlot]\n"
-                    "    /\\ reqId = grantReqId[grantSlot]\n"
-                    "    /\\ tok = grantToken[grantSlot]\n"
-                    "    /\\ tok = localStateToken\n"
-                    "    /\\ coordSlot = grantSlot",
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"\n"
-                    "    /\\ grp = TargetGroup\n"
-                    "    /\\ grp = grantGroup[grantSlot]\n"
-                    "    /\\ reqId = grantReqId[grantSlot]\n"
-                    "    /\\ tok = grantToken[grantSlot]\n"
-                    "    /\\ coordSlot = grantSlot",
+                    "    /\\ coordSlot = activeGrantCoord",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
@@ -94,11 +84,23 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "grant-skip-coord-slot-check",
             [
                 (
-                    "    /\\ tok = localStateToken\n"
-                    "    /\\ coordSlot = grantSlot\n"
-                    "    /\\ kpRef = grantKpRef[grantSlot]",
-                    "    /\\ tok = localStateToken\n"
-                    "    /\\ kpRef = grantKpRef[grantSlot]",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
+                    "    /\\ grp = TargetGroup\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ coordSlot = activeGrantCoord\n"
+                    "    /\\ kpRef = activeGrantId",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
+                    "    /\\ grp = TargetGroup\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ kpRef = activeGrantId",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
@@ -107,25 +109,69 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "grant-skip-kp-ref-check",
             [
                 (
-                    "    /\\ tok = localStateToken\n"
-                    "    /\\ coordSlot = grantSlot\n"
-                    "    /\\ kpRef = grantKpRef[grantSlot]\n"
-                    "    /\\ <<reqId, grantSlot, kpRef>> \\notin consumedGrants",
-                    "    /\\ tok = localStateToken\n"
-                    "    /\\ coordSlot = grantSlot\n"
-                    "    /\\ <<reqId, grantSlot, kpRef>> \\notin consumedGrants",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
+                    "    /\\ grp = TargetGroup\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ coordSlot = activeGrantCoord\n"
+                    "    /\\ kpRef = activeGrantId\n"
+                    "    /\\ kpRef \\in livePrivKeys",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
+                    "    /\\ grp = TargetGroup\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ coordSlot = activeGrantCoord",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
         ),
         (
-            "grant-allow-expired",
+            "grant-allow-reinit-psk",
             [
                 (
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"",
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] \\in {\"live\", \"expired\"}",
+                    "    /\\ kpRef \\notin consumedGrants\n"
+                    "    /\\ ~reinitPsk\n"
+                    "    /\\ ~wrongSigner\n\n"
+                    "(* Specification oracle",
+                    "    /\\ kpRef \\notin consumedGrants\n"
+                    "    /\\ ~wrongSigner\n\n"
+                    "(* Specification oracle",
+                )
+            ],
+            "UsableReplaceRequiresMatchingGrant",
+        ),
+        (
+            "grant-allow-wrong-signer",
+            [
+                (
+                    "    /\\ kpRef \\notin consumedGrants\n"
+                    "    /\\ ~reinitPsk\n"
+                    "    /\\ ~wrongSigner\n\n"
+                    "(* Specification oracle",
+                    "    /\\ kpRef \\notin consumedGrants\n"
+                    "    /\\ ~reinitPsk\n\n"
+                    "(* Specification oracle",
+                )
+            ],
+            "UsableReplaceRequiresMatchingGrant",
+        ),
+        (
+            "grant-allow-kp-expired",
+            [
+                (
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ leafRemoved # \"unrelated\"",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
@@ -134,65 +180,60 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "grant-allow-replay",
             [
                 (
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] = \"live\"\n"
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
                     "    /\\ grp = TargetGroup\n"
-                    "    /\\ grp = grantGroup[grantSlot]\n"
-                    "    /\\ reqId = grantReqId[grantSlot]\n"
-                    "    /\\ tok = grantToken[grantSlot]\n"
-                    "    /\\ tok = localStateToken\n"
-                    "    /\\ coordSlot = grantSlot\n"
-                    "    /\\ kpRef = grantKpRef[grantSlot]\n"
-                    "    /\\ <<reqId, grantSlot, kpRef>> \\notin consumedGrants",
-                    "GrantMatchesWelcome(grantSlot, grp, reqId, tok, coordSlot, kpRef) ==\n"
-                    "    /\\ grantState[grantSlot] \\in {\"live\", \"consumed\"}\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ coordSlot = activeGrantCoord\n"
+                    "    /\\ kpRef = activeGrantId\n"
+                    "    /\\ kpRef \\in livePrivKeys\n"
+                    "    /\\ kpRef \\notin supersededGrants\n"
+                    "    /\\ kpRef \\notin consumedGrants",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
                     "    /\\ grp = TargetGroup\n"
-                    "    /\\ grp = grantGroup[grantSlot]\n"
-                    "    /\\ reqId = grantReqId[grantSlot]\n"
-                    "    /\\ tok = grantToken[grantSlot]\n"
-                    "    /\\ tok = localStateToken\n"
-                    "    /\\ coordSlot = grantSlot\n"
-                    "    /\\ kpRef = grantKpRef[grantSlot]",
+                    "    /\\ (kpRef \\in consumedGrants \\/ (activeGrantId # 0 /\\ reqId = activeGrantEp /\\ coordSlot = activeGrantCoord /\\ kpRef = activeGrantId /\\ kpRef \\in livePrivKeys /\\ kpRef \\notin supersededGrants))",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
         ),
         (
-            "confirm-stale-branch",
+            "confirm-kp-expired-install",
             [
                 (
-                    "UserConfirm ==\n"
+                    "UserConfirmInstall ==\n"
                     "    /\\ Live\n"
-                    "    /\\ epPhase = \"pending_confirm\"\n"
-                    "    /\\ ~pendingOfferExpired\n"
-                    "    /\\ pendingOfferToken = localStateToken",
-                    "UserConfirm ==\n"
+                    "    /\\ epPhase = \"pending_install_confirm\"\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired",
+                    "UserConfirmInstall ==\n"
                     "    /\\ Live\n"
-                    "    /\\ epPhase = \"pending_confirm\"\n"
-                    "    /\\ ~pendingOfferExpired",
+                    "    /\\ epPhase = \"pending_install_confirm\"\n"
+                    "    /\\ activeGrantId # 0",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
         ),
         (
-            "confirm-expired-offer",
+            "confirm-stale-install-baseline",
             [
                 (
-                    "UserConfirm ==\n"
-                    "    /\\ Live\n"
-                    "    /\\ epPhase = \"pending_confirm\"\n"
-                    "    /\\ ~pendingOfferExpired\n"
-                    "    /\\ pendingOfferToken = localStateToken",
-                    "UserConfirm ==\n"
-                    "    /\\ Live\n"
-                    "    /\\ epPhase = \"pending_confirm\"\n"
-                    "    /\\ pendingOfferToken = localStateToken",
+                    "    /\\ activeGrantId \\notin consumedGrants\n"
+                    "    /\\ pendingInstallBaseline = localBaseline\n"
+                    "    /\\ ApplyInstall(activeGrantId)",
+                    "    /\\ activeGrantId \\notin consumedGrants\n"
+                    "    /\\ ApplyInstall(activeGrantId)",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
         ),
         (
-            "restart-resets-offer-expiry",
+            "restart-clears-kp-expiry",
             [
                 (
                     "Restart ==\n"
@@ -200,27 +241,152 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ crashed' = FALSE\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
-                    "    /\\ sawExpiredOfferRestarted' =\n"
-                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
-                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
                     "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
                     "Restart ==\n"
                     "    /\\ crashed\n"
                     "    /\\ crashed' = FALSE\n"
-                    "    /\\ pendingOfferExpired' = FALSE\n"
+                    "    /\\ activeGrantKpExpired' = FALSE\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
-                    "    /\\ sawExpiredOfferRestarted' =\n"
-                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
-                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
-                    "    /\\ UNCHANGED <<reqVars, grantState, grantGroup, grantReqId, grantToken, grantKpRef,\n"
-                    "                   pendingOfferValid, pendingOfferSlot, pendingOfferToken, netSibVars,",
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantStagingExpired,\n"
+                    "                   liveGrantSlots, livePrivKeys, retainedPairs,\n"
+                    "                   supersededGrants, consumedGrants,\n"
+                    "                   welcomeHeld, pendingInstallValid, pendingInstallBaseline,\n"
+                    "                   netSibVars,",
                 )
             ],
             "UsableReplaceRequiresMatchingGrant",
         ),
         (
-            "restart-loses-local-token",
+            "discard-grant-deletes-chat-signer",
+            [
+                (
+                    "             ELSE /\\ UNCHANGED <<copyState, chatSignerAlive, localGate, gateOutcome>>\n"
+                    "                  /\\ epPhase' = IF attemptsUsed = MaxEpisodes \\/ localGate # \"none\"\n"
+                    "                                THEN \"exhausted\" ELSE \"idle\"\n"
+                    "                  /\\ wasExhausted' = (wasExhausted \\/ (attemptsUsed = MaxEpisodes))\n"
+                    "                  /\\ sawGateOutcomeAUnchanged' =",
+                    "             ELSE /\\ chatSignerAlive' = IF activeGrantReuseSigner THEN FALSE ELSE chatSignerAlive\n"
+                    "                  /\\ UNCHANGED <<copyState, localGate, gateOutcome>>\n"
+                    "                  /\\ epPhase' = IF attemptsUsed = MaxEpisodes \\/ localGate # \"none\"\n"
+                    "                                THEN \"exhausted\" ELSE \"idle\"\n"
+                    "                  /\\ wasExhausted' = (wasExhausted \\/ (attemptsUsed = MaxEpisodes))\n"
+                    "                  /\\ sawGateOutcomeAUnchanged' =",
+                )
+            ],
+            "UsableReplaceRequiresMatchingGrant",
+        ),
+        # 3. Pre-grant consent & probe-time baseline continuity
+        (
+            "auto-grant-uncorroborated",
+            [
+                (
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ IF copyState = \"usable\"\n"
+                    "       THEN /\\ SibOfferAhead(s)\n"
+                    "            /\\ OfferReportedCorrob(s)\n"
+                    "            /\\ localClean",
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ IF copyState = \"usable\"\n"
+                    "       THEN /\\ SibOfferAhead(s)\n"
+                    "            /\\ localClean",
+                )
+            ],
+            "PreGrantConsentEnforced",
+        ),
+        (
+            "auto-grant-not-ahead",
+            [
+                (
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ IF copyState = \"usable\"\n"
+                    "       THEN /\\ SibOfferAhead(s)\n"
+                    "            /\\ OfferReportedCorrob(s)\n"
+                    "            /\\ localClean",
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ IF copyState = \"usable\"\n"
+                    "       THEN /\\ OfferReportedCorrob(s)\n"
+                    "            /\\ localClean",
+                )
+            ],
+            "PreGrantConsentEnforced",
+        ),
+        (
+            "auto-grant-unclean-local",
+            [
+                (
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ IF copyState = \"usable\"\n"
+                    "       THEN /\\ SibOfferAhead(s)\n"
+                    "            /\\ OfferReportedCorrob(s)\n"
+                    "            /\\ localClean",
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ IF copyState = \"usable\"\n"
+                    "       THEN /\\ SibOfferAhead(s)\n"
+                    "            /\\ OfferReportedCorrob(s)",
+                )
+            ],
+            "PreGrantConsentEnforced",
+        ),
+        (
+            "auto-grant-broken-baseline",
+            [
+                (
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ IF copyState = \"usable\"",
+                    "CanAutoGrant(s) ==\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved = \"none\"\n"
+                    "    /\\ IF copyState = \"usable\"",
+                )
+            ],
+            "PreGrantConsentEnforced",
+        ),
+        (
+            "confirm-expired-pre-grant-offer",
+            [
+                (
+                    "UserConfirmGrant(reuseSigner) ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"awaiting_grant_confirm\"\n"
+                    "    /\\ chosenOfferSlot \\in Siblings\n"
+                    "    /\\ ~chosenOfferExpired",
+                    "UserConfirmGrant(reuseSigner) ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"awaiting_grant_confirm\"\n"
+                    "    /\\ chosenOfferSlot \\in Siblings",
+                )
+            ],
+            "PreGrantConsentEnforced",
+        ),
+        (
+            "restart-clears-pre-grant-expiry",
             [
                 (
                     "Restart ==\n"
@@ -228,149 +394,604 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ crashed' = FALSE\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
-                    "    /\\ sawExpiredOfferRestarted' =\n"
-                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
-                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
                     "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
                     "Restart ==\n"
                     "    /\\ crashed\n"
                     "    /\\ crashed' = FALSE\n"
-                    "    /\\ localStateToken' = 1\n"
+                    "    /\\ chosenOfferExpired' = FALSE\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
-                    "    /\\ sawExpiredOfferRestarted' =\n"
-                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
-                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
-                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, forkStatus, episode, attemptsUsed, epPhase, grantVars, netSibVars,",
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, livePrivKeys, retainedPairs,\n"
+                    "                   supersededGrants, consumedGrants,\n"
+                    "                   welcomeHeld, pendingInstallValid, pendingInstallBaseline,\n"
+                    "                   netSibVars,",
                 )
             ],
-            "UsableReplaceRequiresMatchingGrant",
+            "PreGrantConsentEnforced",
         ),
+        # 4. Installation consent, baseline continuity, corroboration downgrade, cancellation & retained pair
+        (
+            "reset-baseline-on-grant",
+            [
+                (
+                    "    /\\ SignAndSendGrant(chosenOfferSlot, FALSE, reuseSigner)\n"
+                    "    /\\ badPreGrantAuto' = (badPreGrantAuto \\/ chosenOfferExpiredLatch)\n"
+                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,\n"
+                    "                   localBaseline, probeBaseline, probeCopyState,",
+                    "    /\\ SignAndSendGrant(chosenOfferSlot, FALSE, reuseSigner)\n"
+                    "    /\\ probeBaseline' = localBaseline\n"
+                    "    /\\ badPreGrantAuto' = (badPreGrantAuto \\/ chosenOfferExpiredLatch)\n"
+                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,\n"
+                    "                   localBaseline, probeCopyState,",
+                )
+            ],
+            "InstallConsentAndDowngradeEnforced",
+        ),
+        (
+            "reset-baseline-on-restart",
+            [
+                (
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ localBaseline' = 1\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,\n"
+                    "                   probeBaseline, probeCopyState,\n"
+                    "                   episode, attemptsUsed, epPhase,\n"
+                    "                   leafRemoved, localGate, gateOutcome,\n"
+                    "                   chatReopenedActive, postJoinSelfUpdate,\n"
+                    "                   grantVars, netSibVars,",
+                )
+            ],
+            "InstallConsentAndDowngradeEnforced",
+        ),
+        (
+            "auto-install-ignores-baseline-break",
+            [
+                (
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ localGate = \"none\"",
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ localGate = \"none\"",
+                )
+            ],
+            "InstallConsentAndDowngradeEnforced",
+        ),
+        (
+            "welcome-downgrade-auto-installs",
+            [
+                (
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved # \"retained_covered\"\n"
+                    "    /\\ ~CorrobDowngraded(welCorrob)",
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved # \"retained_covered\"",
+                )
+            ],
+            "InstallConsentAndDowngradeEnforced",
+        ),
+        (
+            "cancel-allows-auto-install",
+            [
+                (
+                    "(* Implementation guard for automatic installation (#574). *)\n"
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ localBaseline = probeBaseline",
+                    "(* Implementation guard for automatic installation (#574). *)\n"
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ localBaseline = probeBaseline",
+                )
+            ],
+            "InstallConsentAndDowngradeEnforced",
+        ),
+        (
+            "retained-pair-auto-installs",
+            [
+                (
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ leafRemoved # \"retained_covered\"\n"
+                    "    /\\ ~CorrobDowngraded(welCorrob)",
+                    "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ localBaseline = probeBaseline\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ ~CorrobDowngraded(welCorrob)",
+                )
+            ],
+            "InstallConsentAndDowngradeEnforced",
+        ),
+        # 5. Coordinator actual-parent recheck, context requirement, staging expiry & durable refusal
+        (
+            "coord-stage-after-corrob-loss",
+            [
+                (
+                    "    /\\ sibHasLeaf[s]\n"
+                    "    /\\ ~(coordCtxProbeUsable[s] /\\ coordCtxOfferCorrob[s] /\\ ~sibActualCorrob[s])\n"
+                    "    /\\ committedGrants' = committedGrants \\cup {gId}",
+                    "    /\\ sibHasLeaf[s]\n"
+                    "    /\\ committedGrants' = committedGrants \\cup {gId}",
+                )
+            ],
+            "CoordinatorRecheckAndRefusalDurable",
+        ),
+        (
+            "coord-stage-without-context",
+            [
+                (
+                    "    /\\ GrantStagingOpen(gId)\n"
+                    "    /\\ coordCtxEp[s] = ep\n"
+                    "    /\\ coordRefusedEp[s] # ep",
+                    "    /\\ GrantStagingOpen(gId)\n"
+                    "    /\\ coordRefusedEp[s] # ep",
+                )
+            ],
+            "CoordinatorRecheckAndRefusalDurable",
+        ),
+        (
+            "coord-replay-revives-refusal",
+            [
+                (
+                    "    /\\ coordCtxEp[s] = ep\n"
+                    "    /\\ coordRefusedEp[s] # ep\n"
+                    "    /\\ ~SibConvergedWithProbe(s, coordCtxProbeUsable[s])",
+                    "    /\\ coordCtxEp[s] = ep\n"
+                    "    /\\ ~SibConvergedWithProbe(s, coordCtxProbeUsable[s])",
+                )
+            ],
+            "CoordinatorRecheckAndRefusalDurable",
+        ),
+        (
+            "coord-restart-loses-refusal",
+            [
+                (
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ coordRefusedEp' = [s \\in Siblings |-> 0]\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ UNCHANGED <<reqVars, grantVars,\n"
+                    "                   sibKind, sibHasLeaf, sibActualCorrob, sibOffer, settleClosed,\n"
+                    "                   coordCtxEp, coordCtxProbeUsable, coordCtxOfferCorrob,\n"
+                    "                   wireGrants, committedGrants, emittedWelcomes, receivedWelcomes,",
+                )
+            ],
+            "CoordinatorRecheckAndRefusalDurable",
+        ),
+        (
+            "coord-stage-after-grant-expiry",
+            [
+                (
+                    "    /\\ GrantStagingOpen(gId)\n"
+                    "    /\\ coordCtxEp[s] = ep\n"
+                    "    /\\ coordRefusedEp[s] # ep",
+                    "    /\\ gId = activeGrantId\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ coordCtxEp[s] = ep\n"
+                    "    /\\ coordRefusedEp[s] # ep",
+                )
+            ],
+            "CoordinatorRecheckAndRefusalDurable",
+        ),
+        # 6. Timeout supersession & retained public pairs
+        (
+            "supersede-before-staging-expiry",
+            [
+                (
+                    "    /\\ ~epKillUsed\n"
+                    "    /\\ activeGrantStagingExpired\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved = \"none\"",
+                    "    /\\ ~epKillUsed\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved = \"none\"",
+                )
+            ],
+            "SupersessionSafety",
+        ),
+        (
+            "silent-supersede-reused-signer",
+            [
+                (
+                    "    /\\ coordRefusedEp[newCoord] # episode\n"
+                    "    /\\ activeGrantReuseSigner => userConfirmed",
+                    "    /\\ coordRefusedEp[newCoord] # episode",
+                )
+            ],
+            "SupersessionSafety",
+        ),
+        (
+            "supersede-drops-retained-pairs",
+            [
+                (
+                    "       IN IF mustRetain /\\ ~retainOk\n"
+                    "          THEN /\\ sawRefusedSupersedeNoRetain' =",
+                    "       IN IF FALSE\n"
+                    "          THEN /\\ sawRefusedSupersedeNoRetain' =",
+                ),
+                (
+                    "                  /\\ retainedPairs' = nextRetained\n",
+                    "                  /\\ retainedPairs' = IF retainOk THEN nextRetained ELSE {}\n",
+                ),
+            ],
+            "SupersessionSafety",
+        ),
+        (
+            "supersede-keeps-old-priv-keys",
+            [
+                (
+                    "                  /\\ livePrivKeys' = (livePrivKeys \\ {activeGrantId}) \\cup {newId}",
+                    "                  /\\ livePrivKeys' = livePrivKeys \\cup {newId}",
+                )
+            ],
+            "SupersessionSafety",
+        ),
+        (
+            "install-superseded-welcome",
+            [
+                (
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
+                    "    /\\ grp = TargetGroup\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ coordSlot = activeGrantCoord\n"
+                    "    /\\ kpRef = activeGrantId\n"
+                    "    /\\ kpRef \\in livePrivKeys\n"
+                    "    /\\ kpRef \\notin supersededGrants",
+                    "GrantMatchesWelcome(grp, reqId, coordSlot, kpRef, reinitPsk, wrongSigner) ==\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ leafRemoved # \"unrelated\"\n"
+                    "    /\\ copyState # \"removed\"\n"
+                    "    /\\ grp = TargetGroup\n"
+                    "    /\\ reqId = activeGrantEp\n"
+                    "    /\\ (kpRef \\in supersededGrants \\/ (coordSlot = activeGrantCoord /\\ kpRef = activeGrantId /\\ kpRef \\in livePrivKeys))",
+                )
+            ],
+            "SupersessionSafety",
+        ),
+        # 7. Cancellation key retention, staging expiry key retention & unrelated removal
+        (
+            "cancel-deletes-priv-keys",
+            [
+                (
+                    "CancelGrant ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ episode = 1\n"
+                    "    /\\ epPhase = \"granted\"\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ supersedeUsed = 0\n"
+                    "    /\\ ~welcomeHeld\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ faultCount < MaxFaults\n"
+                    "    /\\ activeGrantCancelled' = TRUE\n"
+                    "    /\\ faultCount' = faultCount + 1\n"
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner,\n"
+                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, livePrivKeys, retainedPairs,",
+                    "CancelGrant ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ episode = 1\n"
+                    "    /\\ epPhase = \"granted\"\n"
+                    "    /\\ activeGrantId # 0\n"
+                    "    /\\ localGate = \"none\"\n"
+                    "    /\\ supersedeUsed = 0\n"
+                    "    /\\ ~welcomeHeld\n"
+                    "    /\\ ~activeGrantCancelled\n"
+                    "    /\\ ~activeGrantKpExpired\n"
+                    "    /\\ faultCount < MaxFaults\n"
+                    "    /\\ activeGrantCancelled' = TRUE\n"
+                    "    /\\ livePrivKeys' = livePrivKeys \\ {activeGrantId}\n"
+                    "    /\\ faultCount' = faultCount + 1\n"
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner,\n"
+                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, retainedPairs,",
+                )
+            ],
+            "CommitFirstAndRemovalSafety",
+        ),
+        (
+            "staging-expiry-deletes-priv-keys",
+            [
+                (
+                    "    /\\ activeGrantStagingExpired' = TRUE\n"
+                    "    /\\ faultCount' = IF faultCount < MaxFaults THEN faultCount + 1 ELSE faultCount\n"
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, livePrivKeys, retainedPairs,",
+                    "    /\\ activeGrantStagingExpired' = TRUE\n"
+                    "    /\\ livePrivKeys' = livePrivKeys \\ {activeGrantId}\n"
+                    "    /\\ faultCount' = IF faultCount < MaxFaults THEN faultCount + 1 ELSE faultCount\n"
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, retainedPairs,",
+                )
+            ],
+            "CommitFirstAndRemovalSafety",
+        ),
+        (
+            "unrelated-removal-keeps-grant",
+            [
+                (
+                    "    /\\ epPhase' = \"exhausted\"\n"
+                    "    /\\ activeGrantId' = 0\n"
+                    "    /\\ activeGrantCoord' = 0\n"
+                    "    /\\ activeGrantEp' = 0\n"
+                    "    /\\ liveGrantSlots' = {}\n"
+                    "    /\\ livePrivKeys' = {}\n"
+                    "    /\\ retainedPairs' = {}",
+                    "    /\\ epPhase' = \"exhausted\"\n"
+                    "    /\\ UNCHANGED <<activeGrantId, activeGrantCoord, activeGrantEp, liveGrantSlots, livePrivKeys, retainedPairs>>",
+                )
+            ],
+            "CommitFirstAndRemovalSafety",
+        ),
+        # 8. Withdrawn held carrier vs post-install withdrawal
+        (
+            "withdraw-held-discards-grant",
+            [
+                (
+                    "WithdrawHeldWelcome ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"granted\"\n"
+                    "    /\\ welcomeHeld\n"
+                    "    /\\ welcomeHeld' = FALSE\n"
+                    "    /\\ badWithdrawnCarrier' =\n"
+                    "          (badWithdrawnCarrier \\/ (activeGrantId = 0) \\/ ~(activeGrantId \\in livePrivKeys))\n"
+                    "    /\\ sawHeldWelcomeWithdrawn' =\n"
+                    "          IF TrackWitnesses THEN TRUE ELSE sawHeldWelcomeWithdrawn\n"
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, livePrivKeys, retainedPairs,",
+                    "WithdrawHeldWelcome ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"granted\"\n"
+                    "    /\\ welcomeHeld\n"
+                    "    /\\ welcomeHeld' = FALSE\n"
+                    "    /\\ activeGrantId' = 0\n"
+                    "    /\\ livePrivKeys' = {}\n"
+                    "    /\\ badWithdrawnCarrier' = TRUE\n"
+                    "    /\\ sawHeldWelcomeWithdrawn' =\n"
+                    "          IF TrackWitnesses THEN TRUE ELSE sawHeldWelcomeWithdrawn\n"
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, retainedPairs,",
+                )
+            ],
+            "WithdrawnCarrierSafety",
+        ),
+        (
+            "withdraw-undoes-install",
+            [
+                (
+                    "WithdrawAfterInstall ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"healed\"\n"
+                    "    /\\ sawWithdrawAfterInstallStood' =\n"
+                    "          IF TrackWitnesses THEN TRUE ELSE sawWithdrawAfterInstallStood\n"
+                    "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars, monitorVars,",
+                    "WithdrawAfterInstall ==\n"
+                    "    /\\ Live\n"
+                    "    /\\ epPhase = \"healed\"\n"
+                    "    /\\ epPhase' = \"idle\"\n"
+                    "    /\\ sawWithdrawAfterInstallStood' =\n"
+                    "          IF TrackWitnesses THEN TRUE ELSE sawWithdrawAfterInstallStood\n"
+                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,\n"
+                    "                   localBaseline, probeBaseline, probeCopyState,\n"
+                    "                   episode, attemptsUsed, leafRemoved, localGate, gateOutcome,\n"
+                    "                   chatReopenedActive, postJoinSelfUpdate,\n"
+                    "                   grantVars, netSibVars, monitorVars,",
+                )
+            ],
+            "WithdrawnCarrierSafety",
+        ),
+        # 9. Post-grant Disbanding / Leaving / Reinitializing gate outcomes (a), (b), (c)
+        (
+            "gate-outcome-a-clears-gate",
+            [
+                (
+                    "             ELSE /\\ UNCHANGED <<copyState, chatSignerAlive, localGate, gateOutcome>>\n"
+                    "                  /\\ epPhase' = IF attemptsUsed = MaxEpisodes \\/ localGate # \"none\"\n"
+                    "                                THEN \"exhausted\" ELSE \"idle\"\n"
+                    "                  /\\ wasExhausted' = (wasExhausted \\/ (attemptsUsed = MaxEpisodes))\n"
+                    "                  /\\ sawGateOutcomeAUnchanged' =",
+                    "             ELSE /\\ localGate' = \"none\"\n"
+                    "                  /\\ UNCHANGED <<copyState, chatSignerAlive, gateOutcome>>\n"
+                    "                  /\\ epPhase' = IF attemptsUsed = MaxEpisodes \\/ localGate # \"none\"\n"
+                    "                                THEN \"exhausted\" ELSE \"idle\"\n"
+                    "                  /\\ wasExhausted' = (wasExhausted \\/ (attemptsUsed = MaxEpisodes))\n"
+                    "                  /\\ sawGateOutcomeAUnchanged' =",
+                )
+            ],
+            "PostGrantGateOutcomesSafe",
+        ),
+        (
+            "gate-outcome-b-reopens-chat",
+            [
+                (
+                    "    /\\ IF localGate = \"disbanding\"\n"
+                    "       THEN /\\ gateOutcome' = \"preserved_disbanding\"\n"
+                    "            /\\ chatReopenedActive' = FALSE\n"
+                    "            /\\ postJoinSelfUpdate' = FALSE",
+                    "    /\\ IF localGate = \"disbanding\"\n"
+                    "       THEN /\\ gateOutcome' = \"preserved_disbanding\"\n"
+                    "            /\\ chatReopenedActive' = TRUE\n"
+                    "            /\\ postJoinSelfUpdate' = TRUE",
+                )
+            ],
+            "PostGrantGateOutcomesSafe",
+        ),
+        (
+            "gate-outcome-b-keeps-reinit",
+            [
+                (
+                    "       ELSE IF localGate = \"reinitializing\"\n"
+                    "       THEN /\\ gateOutcome' = \"reinit_cleared\"\n"
+                    "            /\\ localGate' = \"none\"\n"
+                    "            /\\ chatReopenedActive' = TRUE\n"
+                    "            /\\ postJoinSelfUpdate' = TRUE",
+                    "       ELSE IF localGate = \"reinitializing\"\n"
+                    "       THEN /\\ gateOutcome' = \"reinit_cleared\"\n"
+                    "            /\\ UNCHANGED localGate\n"
+                    "            /\\ chatReopenedActive' = TRUE\n"
+                    "            /\\ postJoinSelfUpdate' = TRUE",
+                )
+            ],
+            "PostGrantGateOutcomesSafe",
+        ),
+        (
+            "gate-outcome-c-keeps-disband-leaving",
+            [
+                (
+                    "                  /\\ gateOutcome' =\n"
+                    "                        IF localGate = \"disbanding\" THEN \"disband_failed\"\n"
+                    "                        ELSE IF localGate = \"leaving\" THEN \"leave_ended\"\n"
+                    "                        ELSE gateOutcome\n"
+                    "                  /\\ localGate' = \"none\"\n"
+                    "                  /\\ wasExhausted' = TRUE\n"
+                    "                  /\\ sawGateOutcomeCDisbandFailed' =",
+                    "                  /\\ UNCHANGED <<localGate, gateOutcome>>\n"
+                    "                  /\\ wasExhausted' = TRUE\n"
+                    "                  /\\ sawGateOutcomeCDisbandFailed' =",
+                )
+            ],
+            "PostGrantGateOutcomesSafe",
+        ),
+        # 10. Single-winner selection & commit uniqueness
         (
             "racing-grants",
             [
                 (
-                    "IssueGrant(s) ==\n"
+                    "AutoIssueGrant(s, reuseSigner) ==\n"
                     "    /\\ Live\n"
                     "    /\\ epPhase = \"probing\"\n"
                     "    /\\ settleClosed\n"
-                    "    /\\ BestCandidate(s)\n"
-                    "    /\\ ~(\\E other \\in Siblings : grantState[other] = \"live\")",
-                    "IssueGrant(s) ==\n"
+                    "    /\\ BestOffer(s)\n"
+                    "    /\\ activeGrantId = 0\n"
+                    "    /\\ liveGrantSlots = {}",
+                    "AutoIssueGrant(s, reuseSigner) ==\n"
                     "    /\\ Live\n"
                     "    /\\ epPhase \\in {\"probing\", \"granted\"}\n"
-                    "    /\\ settleClosed\n"
-                    "    /\\ s \\in EligibleResponders\n"
-                    "    /\\ grantState[s] # \"live\"",
+                    "    /\\ (epPhase = \"probing\" => (settleClosed /\\ BestOffer(s)))\n"
+                    "    /\\ s \\notin liveGrantSlots",
                 )
             ],
             "AtMostOneLiveGrant",
         ),
         (
-            "duplicate-commit-same-coord",
+            "duplicate-commit-same-grant",
             [
                 (
-                    "CoordinatorCommit(ep, s, tok) ==\n"
+                    "CoordinatorCommit(gId, ep, s) ==\n"
                     "    /\\ SibOnline(s)\n"
-                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
-                    "    /\\ <<ep, s>> \\notin committedRecovers\n"
-                    "    /\\ ~SibConvergedWithProbe(s)\n"
-                    "    /\\ sibHasLeaf[s]",
-                    "CoordinatorCommit(ep, s, tok) ==\n"
+                    "    /\\ <<gId, ep, s>> \\in wireGrants\n"
+                    "    /\\ gId \\notin committedGrants",
+                    "CoordinatorCommit(gId, ep, s) ==\n"
                     "    /\\ SibOnline(s)\n"
-                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
-                    "    /\\ commitsInEp[ep] < 2\n"
-                    "    /\\ ~SibConvergedWithProbe(s)\n"
-                    "    /\\ sibHasLeaf[s]",
+                    "    /\\ <<gId, ep, s>> \\in wireGrants\n"
+                    "    /\\ commitsPerGrant[gId] < 2",
                 )
             ],
             "AtMostOneLiveGrant",
         ),
+        # 11. Already-converged spam guard
         (
             "commit-when-converged",
             [
                 (
-                    "            IF SibConvergedWithProbe(s) THEN \"already_converged\"\n"
-                    "            ELSE IF ~sibHasLeaf[s] THEN \"ineligible\"\n"
-                    "            ELSE \"eligible\"",
-                    "            IF ~sibHasLeaf[s] THEN \"ineligible\"\n"
-                    "            ELSE \"eligible\"",
+                    "               IF ~sibHasLeaf[s] THEN \"ineligible\"\n"
+                    "               ELSE IF SibConvergedWithProbe(s, isUsable) THEN \"already_converged\"\n"
+                    "               ELSE \"eligible\"",
+                    "               IF ~sibHasLeaf[s] THEN \"ineligible\"\n"
+                    "               ELSE \"eligible\"",
                 ),
                 (
-                    "CoordinatorCommit(ep, s, tok) ==\n"
-                    "    /\\ SibOnline(s)\n"
-                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
-                    "    /\\ <<ep, s>> \\notin committedRecovers\n"
-                    "    /\\ ~SibConvergedWithProbe(s)\n"
+                    "    /\\ coordRefusedEp[s] # ep\n"
+                    "    /\\ ~SibConvergedWithProbe(s, coordCtxProbeUsable[s])\n"
                     "    /\\ sibHasLeaf[s]",
-                    "CoordinatorCommit(ep, s, tok) ==\n"
-                    "    /\\ SibOnline(s)\n"
-                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
-                    "    /\\ <<ep, s>> \\notin committedRecovers\n"
+                    "    /\\ coordRefusedEp[s] # ep\n"
                     "    /\\ sibHasLeaf[s]",
                 ),
             ],
             "NoCommitWhenConverged",
         ),
-        (
-            "auto-install-uncorroborated",
-            [
-                (
-                    "CanAutoInstallUsable(s) == SibCorroborated(s) /\\ CleanFork",
-                    "CanAutoInstallUsable(s) == CleanFork",
-                )
-            ],
-            "AutoInstallRequiresCorroboratedAndCleanFork",
-        ),
-        (
-            "auto-install-truncated",
-            [
-                (
-                    "CleanFork == ~Truncated /\\ SiblingHistoryCovers /\\ ~HasMissingOwnMsgs",
-                    "CleanFork == SiblingHistoryCovers /\\ ~HasMissingOwnMsgs",
-                )
-            ],
-            "AutoInstallRequiresCorroboratedAndCleanFork",
-        ),
-        (
-            "auto-install-history-gap",
-            [
-                (
-                    "CleanFork == ~Truncated /\\ SiblingHistoryCovers /\\ ~HasMissingOwnMsgs",
-                    "CleanFork == ~Truncated /\\ ~HasMissingOwnMsgs",
-                )
-            ],
-            "AutoInstallRequiresCorroboratedAndCleanFork",
-        ),
-        (
-            "auto-install-missing-own",
-            [
-                (
-                    "CleanFork == ~Truncated /\\ SiblingHistoryCovers /\\ ~HasMissingOwnMsgs",
-                    "CleanFork == ~Truncated /\\ SiblingHistoryCovers",
-                )
-            ],
-            "AutoInstallRequiresCorroboratedAndCleanFork",
-        ),
+        # 12. No resurrection of removed leaf (TOCTOU)
         (
             "commit-without-leaf-toctou",
             [
                 (
-                    "CoordinatorCommit(ep, s, tok) ==\n"
-                    "    /\\ SibOnline(s)\n"
-                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
-                    "    /\\ <<ep, s>> \\notin committedRecovers\n"
-                    "    /\\ ~SibConvergedWithProbe(s)\n"
-                    "    /\\ sibHasLeaf[s]",
-                    "CoordinatorCommit(ep, s, tok) ==\n"
-                    "    /\\ SibOnline(s)\n"
-                    "    /\\ <<ep, s, tok>> \\in wireGrants\n"
-                    "    /\\ <<ep, s>> \\notin committedRecovers\n"
-                    "    /\\ ~SibConvergedWithProbe(s)",
+                    "    /\\ ~SibConvergedWithProbe(s, coordCtxProbeUsable[s])\n"
+                    "    /\\ sibHasLeaf[s]\n"
+                    "    /\\ ~(coordCtxProbeUsable[s] /\\ coordCtxOfferCorrob[s] /\\ ~sibActualCorrob[s])",
+                    "    /\\ ~SibConvergedWithProbe(s, coordCtxProbeUsable[s])\n"
+                    "    /\\ ~(coordCtxProbeUsable[s] /\\ coordCtxOfferCorrob[s] /\\ ~sibActualCorrob[s])",
                 )
             ],
             "NoResurrectRemovedLeaf",
         ),
+        # 13. Crash/restart durability: budget & grant deduplication
         (
             "restart-rearms-budget",
             [
@@ -380,9 +1001,6 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ crashed' = FALSE\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
-                    "    /\\ sawExpiredOfferRestarted' =\n"
-                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
-                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
                     "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
                     "Restart ==\n"
                     "    /\\ crashed\n"
@@ -391,10 +1009,11 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ epPhase' = IF epPhase = \"exhausted\" THEN \"idle\" ELSE epPhase\n"
                     "    /\\ sawExhaustedRestart' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
-                    "    /\\ sawExpiredOfferRestarted' =\n"
-                    "          IF TrackWitnesses /\\ epPhase = \"pending_confirm\" /\\ pendingOfferExpired\n"
-                    "          THEN TRUE ELSE sawExpiredOfferRestarted\n"
-                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus, episode, grantVars, netSibVars,",
+                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,\n"
+                    "                   localBaseline, probeBaseline, probeCopyState, episode,\n"
+                    "                   leafRemoved, localGate, gateOutcome,\n"
+                    "                   chatReopenedActive, postJoinSelfUpdate,\n"
+                    "                   grantVars, netSibVars,",
                 )
             ],
             "NoBudgetRearmOnRestart",
@@ -406,31 +1025,38 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "Crash ==\n"
                     "    /\\ Live\n"
                     "    /\\ ~crashUsed\n"
-                    "    /\\ epPhase \\in {\"probing\", \"granted\", \"pending_confirm\", \"exhausted\"}\n"
+                    "    /\\ epPhase \\in {\"probing\", \"awaiting_grant_confirm\", \"granted\", \"pending_install_confirm\", \"exhausted\"}\n"
                     "    /\\ crashed' = TRUE\n"
                     "    /\\ crashUsed' = TRUE\n"
-                    "    /\\ sibProbeReply' = [s \\in Siblings |-> \"none\"]\n"
+                    "    /\\ sibOffer' = [s \\in Siblings |-> \"none\"]\n"
                     "    /\\ settleClosed' = FALSE\n"
                     "    /\\ sawCrashedInGranted' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"granted\" THEN TRUE ELSE sawCrashedInGranted\n"
-                    "    /\\ UNCHANGED <<reqVars, grantVars, sibKind, sibHasLeaf, wireGrants,",
+                    "    /\\ UNCHANGED <<reqVars, grantVars,",
                     "Crash ==\n"
                     "    /\\ Live\n"
                     "    /\\ ~crashUsed\n"
-                    "    /\\ epPhase \\in {\"probing\", \"granted\", \"pending_confirm\", \"exhausted\"}\n"
+                    "    /\\ epPhase \\in {\"probing\", \"awaiting_grant_confirm\", \"granted\", \"pending_install_confirm\", \"exhausted\"}\n"
                     "    /\\ crashed' = TRUE\n"
                     "    /\\ crashUsed' = TRUE\n"
                     "    /\\ epPhase' = IF epPhase = \"granted\" THEN \"probing\" ELSE epPhase\n"
-                    "    /\\ grantState' = IF epPhase = \"granted\" THEN [s \\in Siblings |-> \"none\"] ELSE grantState\n"
-                    "    /\\ sibProbeReply' = [s \\in Siblings |-> \"none\"]\n"
+                    "    /\\ activeGrantId' = IF epPhase = \"granted\" THEN 0 ELSE activeGrantId\n"
+                    "    /\\ liveGrantSlots' = IF epPhase = \"granted\" THEN {} ELSE liveGrantSlots\n"
+                    "    /\\ sibOffer' = [s \\in Siblings |-> \"none\"]\n"
                     "    /\\ settleClosed' = FALSE\n"
                     "    /\\ sawCrashedInGranted' =\n"
                     "          IF TrackWitnesses /\\ epPhase = \"granted\" THEN TRUE ELSE sawCrashedInGranted\n"
-                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localStateToken, forkStatus, episode, attemptsUsed,\n"
-                    "                   grantGroup, grantReqId, grantToken, grantKpRef,\n"
-                    "                   pendingOfferValid, pendingOfferSlot, pendingOfferToken,\n"
-                    "                   pendingOfferExpired,\n"
-                    "                   sibKind, sibHasLeaf, wireGrants,",
+                    "    /\\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,\n"
+                    "                   localBaseline, probeBaseline, probeCopyState, episode, attemptsUsed,\n"
+                    "                   leafRemoved, localGate, gateOutcome,\n"
+                    "                   chatReopenedActive, postJoinSelfUpdate,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
+                    "                   livePrivKeys, retainedPairs, supersededGrants, consumedGrants,\n"
+                    "                   welcomeHeld, pendingInstallValid, pendingInstallBaseline,",
                 )
             ],
             "NoDuplicateGrantAfterCrash",
@@ -451,46 +1077,40 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
     liveness_mutations = [
         (
             "drop-commit-fairness",
-            [
-                (
-                    "    /\\ WF_vars(AnyCoordinatorCommit)\n",
-                    "",
-                )
-            ],
+            [("    /\\ WF_vars(AnyCoordinatorCommit)\n", "")],
             "EventuallyHealsOrAwaitsConfirm",
         ),
         (
-            "drop-stale-grant-retire-fairness",
-            [
-                (
-                    "    /\\ WF_vars(AnyRetireStaleGrant)\n",
-                    "",
-                )
-            ],
+            "drop-retire-refused-fairness",
+            [("    /\\ WF_vars(RetireRefusedGrant)\n", "")],
             "EventuallyHealsOrAwaitsConfirm",
         ),
         (
-            "drop-stale-offer-retire-fairness",
-            [
-                (
-                    "    /\\ WF_vars(RetireStalePendingOffer)\n",
-                    "",
-                )
-            ],
+            "drop-withdraw-held-fairness",
+            [("    /\\ WF_vars(WithdrawHeldWelcome)\n", "")],
+            "EventuallyHealsOrAwaitsConfirm",
+        ),
+        (
+            "drop-retire-expired-fairness",
+            [("    /\\ WF_vars(RetireExpiredOrStaleGrant)\n", "")],
             "StalePendingOfferEventuallyRetires",
         ),
         (
             "ignore-corroboration-ranking",
             [
                 (
-                    "BestCandidate(s) ==\n"
-                    "    /\\ s \\in EligibleResponders\n"
-                    "    /\\ IF CorrobResponders # {}\n"
-                    "       THEN s \\in CorrobResponders /\\ (\\A other \\in CorrobResponders : s <= other)\n"
-                    "       ELSE (\\A other \\in EligibleResponders : s <= other)",
-                    "BestCandidate(s) ==\n"
-                    "    /\\ s \\in EligibleResponders\n"
-                    "    /\\ (\\A other \\in EligibleResponders : s <= other)",
+                    "BestOffer(s) ==\n"
+                    "    /\\ s \\in EligibleOffers\n"
+                    "    /\\ IF CorrobAheadOffers # {}\n"
+                    "       THEN s \\in CorrobAheadOffers /\\ (\\A o \\in CorrobAheadOffers : s <= o)\n"
+                    "       ELSE IF CorrobOffers # {}\n"
+                    "       THEN s \\in CorrobOffers /\\ (\\A o \\in CorrobOffers : s <= o)\n"
+                    "       ELSE IF AheadOffers # {}\n"
+                    "       THEN s \\in AheadOffers /\\ (\\A o \\in AheadOffers : s <= o)\n"
+                    "       ELSE (\\A o \\in EligibleOffers : s <= o)",
+                    "BestOffer(s) ==\n"
+                    "    /\\ s \\in EligibleOffers\n"
+                    "    /\\ (\\A o \\in EligibleOffers : s <= o)",
                 )
             ],
             "CleanCorroboratedEventuallyHeals",
@@ -512,19 +1132,42 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ("usable-auto-heal", "NoUsableAutoHeal"),
         ("two-sibling-race-single-winner", "NoTwoSibRaceHeal"),
         ("corroborated-beats-uncorroborated", "NoCorrobBeatUncorrob"),
-        ("uncorroborated-pending-confirm", "NoUncorrobConfirm"),
-        ("fork-local-pending-confirm", "NoForkLocalConfirm"),
         ("already-converged-spam", "NoAlreadyConvergedSpam"),
+        ("unrecoverable-quiet-chat-heals", "NoUnrecoverableQuietHeal"),
         ("461-held-on-usable", "No461HeldUsable"),
         ("461-installs-on-unrecoverable", "No461InstalledUnrecoverable"),
         ("461-installs-on-removed", "No461InstalledRemoved"),
-        ("unrecoverable-479-fast-path", "NoUnrecoverable479FastPath"),
-        ("branch-move-refuses-stale-then-heals", "NoBranchMoveRefuseThenHeal"),
-        ("grant-expire-refuses-stale-then-heals", "NoExpireRefuseThenHeal"),
+        ("pre-grant-confirm-uncorroborated", "NoPreGrantConfirmUncorrob"),
+        ("pre-grant-confirm-not-ahead", "NoPreGrantConfirmNotAhead"),
+        ("pre-grant-confirm-unclean-local", "NoPreGrantConfirmUnclean"),
+        ("pre-grant-blocked-by-intervening-commit", "NoPreGrantBlockedByInterveningCommit"),
+        ("pre-grant-blocked-by-same-epoch-send", "NoPreGrantBlockedBySameEpochSend"),
+        ("post-grant-baseline-break-confirms", "NoPostGrantBaselineBreakConfirm"),
+        ("post-grant-same-epoch-send-confirms", "NoPostGrantSameEpochSendConfirm"),
+        ("coord-switch-downgrade-refused", "NoCoordSwitchDowngradeRefused"),
+        ("coord-lost-context-refused", "NoCoordLostContextRefused"),
+        ("coord-refusal-survives-replay", "NoCoordRefusalSurvivesReplay"),
+        ("welcome-downgrade-auto-confirms", "NoWelcomeDowngradeAutoConfirm"),
+        ("welcome-downgrade-pre-confirmed", "NoWelcomeDowngradePreConfirm"),
+        ("welcome-downgrade-commit-first", "NoWelcomeDowngradeCommitFirst"),
+        ("cancel-keeps-keys-and-confirms", "NoCancelKeepsKeysAndConfirms"),
+        ("staging-expiry-allows-install", "NoStagingExpireAllowsInstall"),
+        ("chained-supersede-retained-commit-install", "NoChainedSupersedeRetainedCommitInstall"),
+        ("refused-supersede-no-retain", "NoRefusedSupersedeNoRetain"),
+        ("commit-first-auto-heal", "NoCommitFirstAutoHeal"),
+        ("unrelated-removal-discards", "NoUnrelatedRemovalDiscards"),
+        ("held-welcome-withdrawn", "NoHeldWelcomeWithdrawn"),
+        ("withdrawn-then-resend-healed", "NoWithdrawnThenResendHealed"),
+        ("withdraw-after-install-stood", "NoWithdrawAfterInstallStood"),
+        ("gate-outcome-a-unchanged", "NoGateOutcomeAUnchanged"),
+        ("gate-outcome-b-disband-preserved", "NoGateOutcomeBDisbandPreserved"),
+        ("gate-outcome-b-leave-preserved", "NoGateOutcomeBLeavePreserved"),
+        ("gate-outcome-b-reinit-cleared", "NoGateOutcomeBReinitCleared"),
+        ("gate-outcome-c-disband-failed", "NoGateOutcomeCDisbandFailed"),
+        ("gate-outcome-c-leave-ended", "NoGateOutcomeCLeaveEnded"),
         ("toctou-leaf-removal-blocks-commit", "NoToctouLeafRefuse"),
         ("crash-during-granted-heals", "NoCrashGrantedHeal"),
         ("exhausted-survives-restart", "NoExhaustedRestart"),
-        ("expired-offer-survives-restart", "NoExpiredOfferRetiredAfterRestart"),
         ("offline-sibling-still-heals", "NoOfflineSibStillHeals"),
     ]
     for name, prop in witnesses:
@@ -543,15 +1186,16 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
 if __name__ == "__main__":
     run_suite(
         "SiblingRecovery",
-        "Check bounded sibling device-group healing safety, liveness and sensitivity.",
+        "Check bounded sibling chat recovery (marmot#574) safety, liveness and sensitivity.",
         build_cases,
         default_timeout=600,
         extra_tlc_args=("-lncheck", "final"),
         temporal_cases={
             "unfair",
             "mutant-drop-commit-fairness",
-            "mutant-drop-stale-grant-retire-fairness",
-            "mutant-drop-stale-offer-retire-fairness",
+            "mutant-drop-retire-refused-fairness",
+            "mutant-drop-withdraw-held-fairness",
+            "mutant-drop-retire-expired-fairness",
             "mutant-ignore-corroboration-ranking",
         },
     )
