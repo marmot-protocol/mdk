@@ -3113,6 +3113,267 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertEqual(tree5.read_remote_status(), "green")
             self.assertEqual(len(gh5.prs), 1)
 
+    def test_multi_target_unreproducible_meltdown_alerts_and_commits_once(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo, origin = _init_repo(tmp, with_bare_origin=True)
+            assert origin is not None
+            c0 = _commit_file(repo, "app.txt", "good\n", "c0")
+            c1 = _commit_file(repo, "app.txt", "bad1\n", "c1")
+            c2 = _commit_file(repo, "app.txt", "bad2\n", "c2")
+            _git(repo, "push", "origin", "master")
+            _seed_tree_state(tmp, origin, state="green")
+
+            tree_ctrl = TreeStateController(repo, dry_run=False, sign_commits=False)
+            alerter = MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True)
+            state = AgentState()
+            targets = [
+                {"id": 101, "name": "MarmotKit Release Profile / Build Apple candidate input (macos)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
+                {"id": 102, "name": "MarmotKit Release Profile / Build Android candidate input (kotlin)", "conclusion": "failure", "steps": [{"name": "Build one Android candidate input", "conclusion": "failure"}]},
+                {"id": 103, "name": "MarmotKit Release Profile / Build Apple candidate input (swift)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
+                {"id": 104, "name": "MarmotKit Release Profile / Build Apple candidate input (ios-device)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
+            ]
+            gh = StubGitHub(
+                author="dev",
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 800, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/800", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 799, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/799", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={800: targets},
+            )
+            ctrl = BisectController(
+                repo=repo,
+                state=state,
+                github=gh,
+                alerter=alerter,
+                tree_state=tree_ctrl,
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts",
+            )
+
+            # Attempt 1: requests one rerun, zero tree-state updates, zero MELTDOWN alerts.
+            ctrl.poll_once(hosted_workflows=("canary.yml",), fetch_remote=False)
+            self.assertEqual(len(gh.reruns), 1)
+            self.assertEqual(tree_ctrl.read_remote_status(), "green")
+            self.assertEqual(len(alerter.sent), 0)
+            self.assertEqual(_git(origin, "rev-list", "--count", "tree-state"), "1")
+
+            # Attempt 2 on the same commit c1 across all 4 targets: freezes ONCE (1 commit, 1 alert).
+            gh.runs_by_workflow["canary.yml"].insert(
+                0,
+                {"id": 800, "run_attempt": 2, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/800", "updated_at": "2026-12-31T11:57:00Z"},
+            )
+            ctrl.poll_once(hosted_workflows=("canary.yml",), fetch_remote=False)
+            self.assertEqual(tree_ctrl.read_remote_status(), "red")
+            self.assertEqual(_git(origin, "rev-list", "--count", "tree-state"), "2")
+            self.assertEqual(len(alerter.sent), 1)
+            self.assertIn("MELTDOWN", alerter.sent[0]["message"])
+            self.assertIn("fail:hosted_canary:800:2", state.seen_runs)
+
+            # Another failed run on the SAME c1 must not push another tree-state commit or alert again.
+            gh.runs_by_workflow["canary.yml"].insert(
+                0,
+                {"id": 801, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/801", "updated_at": "2026-12-31T12:10:00Z"},
+            )
+            gh.failed_jobs_by_run[801] = targets[:2]
+            ctrl.poll_once(hosted_workflows=("canary.yml",), fetch_remote=False)
+            self.assertEqual(_git(origin, "rev-list", "--count", "tree-state"), "2")
+            self.assertEqual(len(alerter.sent), 1)
+
+            # A failed run on a NEWER strict descendant c2 advances tip_sha ONCE (1 commit, 1 alert across 2 targets).
+            gh.runs_by_workflow["canary.yml"].insert(
+                0,
+                {"id": 802, "run_attempt": 1, "conclusion": "failure", "head_sha": c2, "html_url": "https://example.com/802", "updated_at": "2026-12-31T12:20:00Z"},
+            )
+            gh.failed_jobs_by_run[802] = targets[:2]
+            ctrl.poll_once(hosted_workflows=("canary.yml",), fetch_remote=False)
+            self.assertEqual(_git(origin, "rev-list", "--count", "tree-state"), "3")
+            self.assertEqual(len(alerter.sent), 2)
+            self.assertEqual(state.active_incidents["hosted_canary"].tip_sha, c2)
+
+            # Under an operator manual freeze, multiple targets on the same (source, tip_sha) alert at most once.
+            tree_ctrl.set_state("red", reason="operator freeze", incidents={}, allow_manual_override=True)
+            alerter_manual = MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True)
+            ctrl.alerter = alerter_manual
+            gh.runs_by_workflow["canary.yml"].insert(
+                0,
+                {"id": 803, "run_attempt": 1, "conclusion": "failure", "head_sha": c2, "html_url": "https://example.com/803", "updated_at": "2026-12-31T12:30:00Z"},
+            )
+            gh.failed_jobs_by_run[803] = targets
+            ctrl.poll_once(hosted_workflows=("canary.yml",), fetch_remote=False)
+            self.assertEqual(len(alerter_manual.sent), 1)
+            self.assertIn("manual freeze preserved", alerter_manual.sent[0]["message"])
+
+    def test_reproducible_linux_job_runs_before_unreproducible_targets_and_suppresses_false_meltdown(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo, origin = _init_repo(tmp, with_bare_origin=True)
+            assert origin is not None
+            c0 = _commit_file(repo, "app.txt", "good\n", "c0")
+            c1 = _commit_file(repo, "app.txt", "bad\n", "c1")
+            c2 = _commit_file(repo, "app.txt", "good\n", "c2 fix")
+            _git(repo, "push", "origin", "master")
+            _seed_tree_state(tmp, origin, state="green")
+
+            mixed_jobs = [
+                {"id": 101, "name": "MarmotKit Release Profile / Build Apple candidate input (macos)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
+                {"id": 102, "name": "MarmotKit Release Profile / Build Android candidate input (kotlin)", "conclusion": "failure", "steps": [{"name": "Build one Android candidate input", "conclusion": "failure"}]},
+                {"id": 900, "name": "Full cross-platform CI (6 shards) / Rust check and clippy", "conclusion": "failure", "steps": [{"name": "Run clippy", "conclusion": "failure"}]},
+            ]
+
+            def eval_app_txt(wt: Path, _cmd: tuple[str, ...]) -> tuple[RunVerdict, str]:
+                return (
+                    RunVerdict.PASS if (wt / "app.txt").read_text(encoding="utf-8").strip() == "good" else RunVerdict.FAIL,
+                    "",
+                )
+
+            # 1. Master already healed (c2): higher-ID reproducible clippy runs BEFORE lower-ID Apple/Android jobs,
+            # confirms already_healed, and suppresses unreproducible fallout (no rerun, no counter bump, no meltdown).
+            gh1 = StubGitHub(
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 900, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/900", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={900: mixed_jobs},
+            )
+            state1 = AgentState()
+            tree1 = TreeStateController(repo, dry_run=False, sign_commits=False)
+            alerter1 = MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True)
+            ctrl1 = BisectController(
+                repo=repo,
+                state=state1,
+                github=gh1,
+                alerter=alerter1,
+                tree_state=tree1,
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts1",
+                run_in_wt=eval_app_txt,
+            )
+            res1 = ctrl1.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res1["actions"][0]["job"], "Full cross-platform CI (6 shards) / Rust check and clippy")
+            self.assertEqual(res1["actions"][0]["bucket"], "deterministic_regression")
+            self.assertEqual(res1["actions"][1]["result"], "superseded_by_deterministic_regression")
+            self.assertEqual(res1["actions"][2]["result"], "superseded_by_deterministic_regression")
+            self.assertEqual(gh1.reruns, [])
+            self.assertEqual(state1.consecutive_unreproducible_reds.get("hosted_canary", 0), 0)
+            self.assertEqual(tree1.read_remote_status(), "green")
+            self.assertEqual(alerter1.sent, [])
+            self.assertIn("fail:hosted_canary:900:1", state1.seen_runs)
+
+            # 2. Reproducible job defers on budget exhaustion -> unreproducible siblings also defer
+            # instead of racing ahead to increment counters or trigger a Culprit: unknown freeze.
+            budget_clock = {"t": 100.0}
+
+            def exhaust_budget(_wt: Path, _cmd: tuple[str, ...]) -> tuple[RunVerdict, str]:
+                budget_clock["t"] = 250.0
+                return RunVerdict.INCONCLUSIVE, "bisect wall-clock budget exceeded"
+
+            gh2 = StubGitHub(
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 901, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/901", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={901: mixed_jobs},
+            )
+            state2 = AgentState()
+            ctrl2 = BisectController(
+                repo=repo,
+                state=state2,
+                github=gh2,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=TreeStateController(repo, dry_run=True, sign_commits=False),
+                dry_run=False,
+                sign_commits=False,
+                bisect_budget_secs=60,
+                now_fn=lambda: budget_clock["t"],
+                worktree_root=tmp / "wts2",
+                run_in_wt=exhaust_budget,
+            )
+            res2 = ctrl2.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res2["actions"][1]["result"], "deferred_for_reproducible_job")
+            self.assertEqual(res2["actions"][2]["result"], "deferred_for_reproducible_job")
+            self.assertEqual(gh2.reruns, [])
+            self.assertEqual(state2.consecutive_unreproducible_reds.get("hosted_canary", 0), 0)
+            self.assertNotIn("fail:hosted_canary:901:1", state2.seen_runs)
+
+            # 3. Linux job is a KNOWN_FLAKE (not a deterministic regression) -> unreproducible macOS
+            # job MUST NOT be suppressed and still gets handled normally.
+            gh3 = StubGitHub(
+                open_issues=[{"number": 77, "title": "Flaky: cgka-engine::net::known_flake", "body": ""}],
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 902, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/902", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={
+                    902: [
+                        {"id": 101, "name": "MarmotKit Release Profile / Build Apple candidate input (macos)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
+                        {"id": 900, "name": "Full cross-platform CI (6 shards) / Rust tests (4/6)", "conclusion": "failure", "steps": [{"name": "Run workspace tests", "conclusion": "failure"}]},
+                    ]
+                },
+                logs_by_job={900: "  FAIL [ 0.40s] cgka-engine::net known_flake\n"},
+            )
+            state3 = AgentState()
+            ctrl3 = BisectController(
+                repo=repo,
+                state=state3,
+                github=gh3,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=TreeStateController(repo, dry_run=True, sign_commits=False),
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts3",
+                run_in_wt=lambda _wt, _cmd: (RunVerdict.PASS, ""),
+            )
+            res3 = ctrl3.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual([a["bucket"] for a in res3["actions"]], ["known_flake", "unreproducible"])
+            self.assertEqual(state3.consecutive_unreproducible_reds.get("hosted_canary", 0), 1)
+
+            # 4. Master is STILL broken at c1 -> reproducible clippy opens 1 clean revert PR and
+            # suppresses lower-ID Apple/Android jobs (no rerun, no counter bump, tree stays green).
+            _git(repo, "reset", "--hard", c1)
+            _git(repo, "push", "--force", "origin", "master")
+            gh4 = StubGitHub(
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 903, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/903", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={903: mixed_jobs},
+            )
+            state4 = AgentState()
+            tree4 = TreeStateController(repo, dry_run=False, sign_commits=False)
+            ctrl4 = BisectController(
+                repo=repo,
+                state=state4,
+                github=gh4,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=tree4,
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts4",
+                run_in_wt=eval_app_txt,
+            )
+            res4 = ctrl4.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res4["actions"][0]["culprit"], c1)
+            self.assertEqual(res4["actions"][1]["result"], "superseded_by_deterministic_regression")
+            self.assertEqual(res4["actions"][2]["result"], "superseded_by_deterministic_regression")
+            self.assertEqual(len(gh4.prs), 1)
+            self.assertEqual(gh4.reruns, [])
+            self.assertEqual(state4.consecutive_unreproducible_reds.get("hosted_canary", 0), 0)
+            self.assertEqual(tree4.read_remote_status(), "green")
+
+
 
 
 # ---------------------------------------------------------------------------

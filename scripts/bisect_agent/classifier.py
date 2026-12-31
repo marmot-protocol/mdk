@@ -277,6 +277,23 @@ def is_nextest_replayable_hosted_job(failed_job: str, failed_step: str = "") -> 
     return nextest_replay_profile_for_hosted_job(failed_job, failed_step) is not None
 
 
+def hosted_job_replay_priority(failed_job: str, failed_step: str = "") -> int:
+    """Order hosted failed jobs so locally reproducible Linux jobs run before unreproducible targets.
+
+    Returns:
+      - 0: exact step mapped in `HOSTED_STEP_COMMANDS` (always locally reproducible, including compile breaks)
+      - 1: allowlisted Linux nextest job (locally reproducible when a nextest failure is parsed)
+      - 2: non-Linux or unmapped job (falls back to Bucket 5 / UNREPRODUCIBLE)
+    """
+    if is_non_linux_job(failed_job):
+        return 2
+    if failed_step and failed_step in HOSTED_STEP_COMMANDS:
+        return 0
+    if is_nextest_replayable_hosted_job(failed_job, failed_step):
+        return 1
+    return 2
+
+
 def normalize_log_text(log_text: str) -> str:
     """Strip ANSI escape codes, `gh run view --log` job/step prefixes, and GHA timestamps."""
     lines: list[str] = []
