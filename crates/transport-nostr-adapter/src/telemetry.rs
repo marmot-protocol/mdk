@@ -125,7 +125,7 @@ impl RelayIndexRegistry {
 /// Serializing the inner [`Url`] discards [`RelayUrl`]'s presentation-only
 /// `has_trailing_slash` flag while preserving real path distinctions such as
 /// `/foo` versus `/foo/`, matching [`RelayUrl`]'s `Eq`/`Hash` identity.
-fn relay_index_key(endpoint: &TransportEndpoint) -> TransportEndpoint {
+pub(crate) fn relay_index_key(endpoint: &TransportEndpoint) -> TransportEndpoint {
     RelayUrl::parse(endpoint.as_str())
         .map(|relay_url| TransportEndpoint(Url::from(relay_url).to_string()))
         .unwrap_or_else(|_| endpoint.clone())
