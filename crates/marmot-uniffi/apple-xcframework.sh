@@ -85,13 +85,15 @@ source "$TOOL_DIR/binding-features.sh"
 # matter where this script was invoked from.
 cd "$WORKSPACE_DIR"
 
+HOT_CRATES_CONFIG="$TOOL_DIR/marmotkit-hot-crates.toml"
+
 build_target() {
   local target="$1"
   if [[ "$APPLE_PLATFORM" == "macos" ]]; then
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$MACOS_ARCHIVE_RUSTFLAGS" \
-      cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+      cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   else
-    cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   fi
 }
 
@@ -106,7 +108,7 @@ if [[ "$MODE" == generate ]]; then
   rm -rf "$BUILD_DIR/swift"
   mkdir -p "$BUILD_DIR/swift"
   echo "==> Building host dylib (used for binding generation)"
-  cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Swift bindings"
   cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
@@ -125,7 +127,7 @@ if [[ "$MODE" == all ]]; then
   rustup target add "${TARGETS[@]}"
 
   echo "==> Building host dylib (used for binding generation)"
-  cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   for target in "${TARGETS[@]}"; do
     echo "==> Building target ($target)"

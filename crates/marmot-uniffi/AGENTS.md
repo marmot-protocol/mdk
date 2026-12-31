@@ -37,7 +37,8 @@ Expose `marmot-app` behavior through bindings, following [MDK's host boundary](.
   `validate-swift-package-macos.sh` (backed by shared `apple-*.sh` helpers), and `validate-android-artifact.py`.
 - Own `apple-privacy.py`, `apple-privacy/`, `validate-apple-privacy.py`, `validate-apple-archive.py`,
   and `test-apple-privacy.py` for SDK declarations and resource delivery into Apple app archives.
-- Own `marmotkit-release-profile.env`, the canonical Rust release profile for distributable MarmotKit artifacts.
+- Own `marmotkit-release-profile.env` and `marmotkit-hot-crates.toml`, the canonical Rust release profile and
+  builder-owned hot-crate `opt-level = 3` overrides for distributable MarmotKit artifacts.
 - Own `release-profile-json.py`, `release-profile-archive.py`, and `test-release-profile.py` for provenance JSON
   and native-archive bitcode checks.
 - Keep exact-head candidate packaging in `bindings-profile.yml` (`workflow_dispatch`).

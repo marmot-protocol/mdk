@@ -415,6 +415,7 @@ jobs:
       # workspace ThinLTO/single-CGU linking: Cargo builds every [[bin]] in
       # cgka-conformance-simulator alongside `--test`, which exceeded the 30m
       # cold-build budget on ubuntu-latest (#4156).
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       MDK_APP_JOURNEY_ARTIFACTS: ${{ github.workspace }}/target/public-app-catchup-evidence

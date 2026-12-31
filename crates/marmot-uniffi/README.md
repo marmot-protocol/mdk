@@ -2896,11 +2896,16 @@ framework already initialized `ndk-context`, do not call `initialize` again.
 ## Release profile
 
 Standard MarmotKit release builds use the workspace `[profile.release]` together with
-`marmotkit-release-profile.env`: `lto=thin`, `codegen-units=1`, `opt-level=s` (with hot
-SQLCipher, OpenMLS/HPKE, and cryptographic primitive crates pinned to `opt-level=3` in
-`Cargo.toml`), `debug=0`, `panic=abort`, and `strip=none`. Default unwind tables
-(`.eh_frame`) remain enabled so platform crash reporters symbolicate aborts against dSYMs
-or unstripped symbols.
+`marmotkit-release-profile.env` and `marmotkit-hot-crates.toml`: `lto=thin`,
+`codegen-units=1`, `opt-level=s` (with hot SQLCipher, OpenMLS/HPKE, and cryptographic
+primitive crates pinned to `opt-level=3` via both `Cargo.toml` and builder-passed
+`--config marmotkit-hot-crates.toml`), `debug=0`, `panic=abort`, and `strip=none`.
+Because packaged MarmotKit builds use `panic=abort`, any Rust panic terminates the host
+process immediately instead of unwinding across UniFFI; unexpected exceptions thrown by
+host `SecretStore` or `ExternalAccountSignerFfi` callbacks are mapped to
+`MarmotKitError::Runtime` rather than panicking. Default unwind tables (`.eh_frame` on
+64-bit and x86 targets; `.ARM.exidx` on 32-bit ARM) remain enabled so platform crash
+reporters symbolicate aborts against dSYMs or unstripped symbols.
 
 Packaging scripts request only the single native crate type each platform ships
 (`--crate-type cdylib` for host bindgen and Android, `--crate-type staticlib` for Apple)

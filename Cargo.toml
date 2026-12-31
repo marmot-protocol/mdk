@@ -259,7 +259,9 @@ strip = "none"
 
 # Hot SQLCipher, OpenMLS/HPKE, and cryptographic primitive crates stay at
 # `opt-level = 3` (~+1.5 MiB total) so size optimization does not regress MLS
-# messaging, PQ ML-KEM/ML-DSA, or SQLite query latency.
+# messaging, PQ ML-KEM/ML-DSA, or SQLite query latency. Keep this table in
+# exact parity with `crates/marmot-uniffi/marmotkit-hot-crates.toml` (enforced
+# by `crates/marmot-uniffi/test-release-profile.py`).
 [profile.release.package]
 libsqlite3-sys = { opt-level = 3 }
 openmls = { opt-level = 3 }
@@ -277,11 +279,17 @@ x25519-dalek = { opt-level = 3 }
 p256 = { opt-level = 3 }
 p384 = { opt-level = 3 }
 k256 = { opt-level = 3 }
+elliptic-curve = { opt-level = 3 }
+primeorder = { opt-level = 3 }
+primefield = { opt-level = 3 }
+crypto-bigint = { opt-level = 3 }
 chacha20 = { opt-level = 3 }
 chacha20poly1305 = { opt-level = 3 }
 poly1305 = { opt-level = 3 }
 aes = { opt-level = 3 }
 aes-gcm = { opt-level = 3 }
+ghash = { opt-level = 3 }
+polyval = { opt-level = 3 }
 sha2 = { opt-level = 3 }
 sha3 = { opt-level = 3 }
 keccak = { opt-level = 3 }
@@ -291,6 +299,7 @@ hmac = { opt-level = 3 }
 scrypt = { opt-level = 3 }
 pbkdf2 = { opt-level = 3 }
 ml-dsa = { opt-level = 3 }
+ml-kem = { opt-level = 3 }
 module-lattice = { opt-level = 3 }
 ctutils = { opt-level = 3 }
 core-models = { opt-level = 3 }
@@ -311,6 +320,7 @@ libcrux-ml-kem = { opt-level = 3 }
 libcrux-p256 = { opt-level = 3 }
 libcrux-p384 = { opt-level = 3 }
 libcrux-platform = { opt-level = 3 }
+libcrux-poly1305 = { opt-level = 3 }
 libcrux-secrets = { opt-level = 3 }
 libcrux-sha2 = { opt-level = 3 }
 libcrux-sha3 = { opt-level = 3 }

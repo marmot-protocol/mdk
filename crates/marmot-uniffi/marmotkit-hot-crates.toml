@@ -1,0 +1,69 @@
+# Builder-owned per-package `opt-level = 3` overrides passed via
+# `cargo --config` by MarmotKit packaging scripts, so snapshots and RC
+# promotions of older source commits keep hot SQLCipher, OpenMLS/HPKE, and
+# cryptographic crates at `opt-level = 3` even if the packaged `Cargo.toml`
+# predates these overrides.
+# Keep this table in exact parity with the root workspace `Cargo.toml`
+# (enforced by `crates/marmot-uniffi/test-release-profile.py`).
+[profile.release.package]
+libsqlite3-sys = { opt-level = 3 }
+openmls = { opt-level = 3 }
+openmls_libcrux_crypto = { opt-level = 3 }
+openmls_rust_crypto = { opt-level = 3 }
+hpke-rs = { opt-level = 3 }
+hpke-rs-libcrux = { opt-level = 3 }
+hpke-rs-rust-crypto = { opt-level = 3 }
+ring = { opt-level = 3 }
+secp256k1 = { opt-level = 3 }
+secp256k1-sys = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+x25519-dalek = { opt-level = 3 }
+p256 = { opt-level = 3 }
+p384 = { opt-level = 3 }
+k256 = { opt-level = 3 }
+elliptic-curve = { opt-level = 3 }
+primeorder = { opt-level = 3 }
+primefield = { opt-level = 3 }
+crypto-bigint = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+chacha20poly1305 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
+aes = { opt-level = 3 }
+aes-gcm = { opt-level = 3 }
+ghash = { opt-level = 3 }
+polyval = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+sha3 = { opt-level = 3 }
+keccak = { opt-level = 3 }
+shake = { opt-level = 3 }
+hkdf = { opt-level = 3 }
+hmac = { opt-level = 3 }
+scrypt = { opt-level = 3 }
+pbkdf2 = { opt-level = 3 }
+ml-dsa = { opt-level = 3 }
+ml-kem = { opt-level = 3 }
+module-lattice = { opt-level = 3 }
+ctutils = { opt-level = 3 }
+core-models = { opt-level = 3 }
+libcrux-aead = { opt-level = 3 }
+libcrux-aes = { opt-level = 3 }
+libcrux-chacha20poly1305 = { opt-level = 3 }
+libcrux-curve25519 = { opt-level = 3 }
+libcrux-ecdsa = { opt-level = 3 }
+libcrux-ed25519 = { opt-level = 3 }
+libcrux-hacl-rs = { opt-level = 3 }
+libcrux-hkdf = { opt-level = 3 }
+libcrux-hmac = { opt-level = 3 }
+libcrux-hmac-drbg = { opt-level = 3 }
+libcrux-intrinsics = { opt-level = 3 }
+libcrux-kem = { opt-level = 3 }
+libcrux-ml-dsa = { opt-level = 3 }
+libcrux-ml-kem = { opt-level = 3 }
+libcrux-p256 = { opt-level = 3 }
+libcrux-p384 = { opt-level = 3 }
+libcrux-platform = { opt-level = 3 }
+libcrux-poly1305 = { opt-level = 3 }
+libcrux-secrets = { opt-level = 3 }
+libcrux-sha2 = { opt-level = 3 }
+libcrux-sha3 = { opt-level = 3 }

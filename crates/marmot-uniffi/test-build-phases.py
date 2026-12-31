@@ -96,7 +96,7 @@ elif name == "cargo":
 elif name == "xcodebuild":
     pathlib.Path(args[args.index("-output") + 1]).mkdir(parents=True)
 elif name == "llvm-readelf":
-    print(".text .dynsym")
+    print(".text .dynsym .eh_frame .ARM.exidx")
 elif name == "git":
     if args[0] == "rev-parse":
         print("a" * 40)

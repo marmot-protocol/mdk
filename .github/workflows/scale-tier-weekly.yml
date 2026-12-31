@@ -33,6 +33,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   # Match public-app-catchup (#4156): opt-level=3 without ThinLTO/single-CGU
   # linking so cold release builds of simulator binaries stay inside runner budgets.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"

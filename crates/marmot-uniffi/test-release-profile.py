@@ -245,8 +245,20 @@ class ReleaseProfileTests(unittest.TestCase):
         # Root [profile.release] keeps default unwind for marmot-c and release tests.
         self.assertNotIn("panic", release)
         hot_packages = release.get("package", {})
-        for pkg in ("libsqlite3-sys", "openmls", "ring", "libcrux-ml-kem", "libcrux-ml-dsa", "ml-dsa"):
-            self.assertEqual(hot_packages.get(pkg, {}).get("opt-level"), 3, pkg)
+        hot_file = tomllib.loads((HERE / "marmotkit-hot-crates.toml").read_text())
+        builder_hot = hot_file["profile"]["release"]["package"]
+        self.assertEqual(hot_packages, builder_hot)
+        self.assertGreaterEqual(len(hot_packages), 60)
+        lock_packages = {pkg["name"] for pkg in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]}
+        for pkg, spec in hot_packages.items():
+            self.assertEqual(spec, {"opt-level": 3}, pkg)
+            self.assertIn(pkg, lock_packages, f"unknown package in hot-crate pins: {pkg}")
+        for required in (
+            "libsqlite3-sys", "openmls", "ring", "libcrux-ml-kem", "libcrux-ml-dsa",
+            "libcrux-poly1305", "ml-dsa", "ml-kem", "ghash", "polyval",
+            "crypto-bigint", "primefield", "primeorder", "elliptic-curve",
+        ):
+            self.assertIn(required, hot_packages)
         env = env_file_values(HERE / "marmotkit-release-profile.env")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_OPT_LEVEL"], "s")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_LTO"], "thin")
@@ -279,11 +291,28 @@ class ReleaseProfileTests(unittest.TestCase):
             + (HERE / "apple-xcframework.sh").read_text()
         )
         self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", apple)
-        self.assertNotIn("-C embed-bitcode=no\n", apple)
+        apple_code_lines = [
+            line for line in apple.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertFalse(
+            any("embed-bitcode=no" in line for line in apple_code_lines),
+            "Apple scripts must not pass -C embed-bitcode=no alongside real thin LTO",
+        )
         self.assertNotIn("CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS", apple)
         self.assertIn("release-profile-archive.py\" --sanitize", apple)
         self.assertNotIn("whitelist", apple.lower())
         self.assertIn("Do not skip", apple)
+
+    def test_c_bindings_use_thin_lto_crate_types_and_strip_policy(self):
+        c_dir = ROOT / "crates/marmot-c"
+        for name in ("c-bindings.sh", "c-smoke.sh"):
+            text = (c_dir / name).read_text()
+            with self.subTest(script=name):
+                self.assertIn("--crate-type cdylib,staticlib ", text)
+                self.assertNotIn("--crate-type cdylib,staticlib,lib", text)
+                self.assertIn("export CARGO_PROFILE_RELEASE_STRIP=none", text)
+                self.assertIn("export CARGO_PROFILE_RELEASE_STRIP=debuginfo", text)
 
     def test_serializers_type_false_and_thin_lto(self):
         env = env_file_values(HERE / "marmotkit-release-profile.env")
@@ -500,7 +529,11 @@ class ReleaseProfileTests(unittest.TestCase):
             write_executable(ndk / name, "#!/bin/sh\nexit 0\n")
         write_executable(
             ndk / "llvm-readelf",
-            "#!/bin/sh\necho 'There are 4 section headers'\n",
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *armeabi-v7a*) echo 'There are 4 section headers .text .ARM.exidx' ;;\n"
+            "  *) echo 'There are 4 section headers .text .eh_frame' ;;\n"
+            "esac\n",
         )
         android_fixtures = load("android_artifact_fixtures", HERE / "test-android-artifact.py")
         elf_dir = self.root / "android-elf"
@@ -549,9 +582,12 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertEqual(len(generate), 1)
         self.assertNotIn("max-page-size", json.dumps(host[0]["target_rustflags"]))
         self.assertFalse(host[0]["rustflags"])
+        hot_config = str(HERE / "marmotkit-hot-crates.toml")
         for row in host + android:
-            # Drop `lib` from --crate-type so Cargo runs real thin LTO.
+            # Drop `lib` from --crate-type so Cargo runs real thin LTO, and
+            # pass the builder-owned hot-crate overrides even on older sources.
             self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib")
+            self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
         for row in android:
             self.assertEqual(row["argv"][0], "rustc")
             triple = row["argv"][row["argv"].index("--target") + 1]
@@ -570,6 +606,19 @@ class ReleaseProfileTests(unittest.TestCase):
                 self.assertNotIn("max-page-size", json.dumps(row))
                 self.assertFalse(row["rustflags"])
         self.assertTrue((crate / "output/android/kotlin/dev/ipf/marmotkit/marmot_uniffi.kt").is_file())
+        # Verify missing unwind tables fail validation for both 64-bit (.eh_frame) and 32-bit ARM (.ARM.exidx).
+        for abi, expected_section in (("arm64-v8a", ".eh_frame"), ("armeabi-v7a", ".ARM.exidx")):
+            with self.subTest(abi=abi, expected_section=expected_section):
+                write_executable(ndk / "llvm-readelf", "#!/bin/sh\necho 'There are 4 section headers .text'\n")
+                failed = subprocess.run(
+                    [str(HERE / "kotlin-bindings.sh"), "native"],
+                    env=env | {"ANDROID_ABIS": abi},
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(f"missing {expected_section} unwind section", failed.stderr)
 
     def test_kotlin_generation_is_required(self):
         log = self.root / "cargo.jsonl"
@@ -731,11 +780,14 @@ class ReleaseProfileTests(unittest.TestCase):
         host_builds = [row for row in builds if "--target" not in row["argv"]]
         self.assertEqual(len(target_builds), len(extras["targets"]))
         self.assertGreaterEqual(len(host_builds), 1)
+        hot_config = str(HERE / "marmotkit-hot-crates.toml")
         for row in host_builds:
             self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib")
+            self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
         for row in target_builds:
             # Drop `lib` so Cargo applies real thin LTO and omits -C embed-bitcode=no.
             self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "staticlib")
+            self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
             triple = row["argv"][row["argv"].index("--target") + 1]
             self.assertNotIn("embed-bitcode=no", row["ios_rustflags"] or "")
             self.assertNotIn("embed-bitcode=no", row["ios_sim_rustflags"] or "")

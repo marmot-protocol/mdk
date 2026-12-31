@@ -292,7 +292,9 @@ Notes:
   `cgka-traits` is built at opt-level 1 too, because tests spend much of their time in it. To step through it, pass
   `--config 'profile.dev.package.cgka-traits.opt-level=0'`.
 - **Bindings libraries.** Test builds skip the bindings' staticlibs (and `marmot-c`'s cdylib); `marmot-uniffi` keeps
-  its cdylib for the Swift smokes. Packaging scripts request `cargo rustc --lib --crate-type cdylib,staticlib,lib`.
+  its cdylib for the Swift smokes. Release packaging scripts request only the native crate types each target ships
+  (`cdylib` for Android/host bindgen, `staticlib` for Apple, `cdylib,staticlib` for `marmot-c`), omitting `lib` so
+  Cargo applies thin LTO.
 - **Workspace-hack.** Every crate takes the generated [`workspace-hack`](crates/workspace-hack/README.md) as a
   dev-dependency, so test builds of any subset of the workspace reuse the same third-party artifacts; library and
   release builds of selected packages (`-p`) are unaffected (a `--workspace` build without tests compiles the hack

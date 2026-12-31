@@ -188,8 +188,9 @@ configure_android_toolchain() {
 
 validate_stripped_android_library() {
   local library="$1"
+  local abi="$2"
   local readelf="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
-  local sections
+  local sections unwind_section
 
   if [[ ! -x "$readelf" ]]; then
     echo "error: Android llvm-readelf not found or not executable: $readelf" >&2
@@ -199,6 +200,19 @@ validate_stripped_android_library() {
   sections="$("$readelf" --sections "$library")"
   if grep -Eq '[.]debug_|[.]symtab' <<< "$sections"; then
     echo "error: Android JNI library contains debug or static symbol sections: $library" >&2
+    return 1
+  fi
+
+  # Packaged MarmotKit builds use panic=abort, so require target unwind tables
+  # to remain present for crash-reporter stack unwinding (.ARM.exidx on 32-bit
+  # ARM; .eh_frame on 64-bit ARM and x86/x86_64).
+  if [[ "$abi" == "armeabi-v7a" ]]; then
+    unwind_section=".ARM.exidx"
+  else
+    unwind_section=".eh_frame"
+  fi
+  if ! grep -Fq "$unwind_section" <<< "$sections"; then
+    echo "error: Android JNI library missing $unwind_section unwind section: $library" >&2
     return 1
   fi
 }
@@ -215,6 +229,8 @@ if [[ "$MODE" == all ]]; then
   rm -rf "$OUT_DIR"
 fi
 
+HOT_CRATES_CONFIG="$TOOL_DIR/marmotkit-hot-crates.toml"
+
 if [[ "$MODE" != native ]]; then
   rm -rf "$KOTLIN_OUT_DIR"
   mkdir -p "$KOTLIN_OUT_DIR"
@@ -222,7 +238,7 @@ if [[ "$MODE" != native ]]; then
   # The host dylib must keep its symbol table: uniffi-bindgen's library mode
   # reads the uniffi metadata through it. Strip only the Android target builds
   # below, never this host build.
-  RUSTFLAGS="" cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  RUSTFLAGS="" cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Kotlin bindings"
   RUSTFLAGS="" cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
@@ -259,7 +275,7 @@ for abi in $ANDROID_ABIS; do
   # Cargo's selected rustflags source and do not replace build.rustflags or
   # target rustflags.
   (
-    cargo_cmd=(cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib)
+    cargo_cmd=(cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib)
     if ((${#FEATURE_ARGS[@]})); then
       cargo_cmd+=("${FEATURE_ARGS[@]}")
     fi
@@ -277,7 +293,7 @@ for abi in $ANDROID_ABIS; do
   mkdir -p "$JNI_OUT_DIR/$abi"
   cp "$TARGET_DIR/$target/release/lib${LIB_BASENAME}.so" "$JNI_OUT_DIR/$abi/"
   copied="$JNI_OUT_DIR/$abi/lib${LIB_BASENAME}.so"
-  validate_stripped_android_library "$copied"
+  validate_stripped_android_library "$copied" "$abi"
   python3 "$TOOL_DIR/validate-android-artifact.py" library --abi "$abi" "$copied"
 done
 
