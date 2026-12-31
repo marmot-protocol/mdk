@@ -644,6 +644,117 @@ pub trait MessageStorage {
             .collect())
     }
 
+    /// Count of `PeelDeferred` messages stored for `group_id`.
+    /// Default fallback scans `list_deferred_message_metadata`; SQLite uses a
+    /// covering-index `COUNT(*)` without reading message payloads.
+    fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize> {
+        Ok(self.list_deferred_message_metadata(group_id)?.len())
+    }
+
+    /// Bounded slice of deferred message metadata strictly after `after_cursor`
+    /// `(epoch, insert_order)` (or from the beginning when `None`), ordered by
+    /// `(epoch, insert_order)`, returning `((epoch, insert_order), metadata)`
+    /// pairs up to `limit` rows (mdk#5205).
+    fn list_deferred_message_metadata_page(
+        &self,
+        group_id: &GroupId,
+        after_cursor: Option<(u64, u64)>,
+        limit: usize,
+    ) -> StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut indexed: Vec<((u64, u64), DeferredMessageMetadata)> = self
+            .list_deferred_message_metadata(group_id)?
+            .into_iter()
+            .enumerate()
+            .map(|(idx, record)| ((record.epoch.0, (idx as u64).saturating_add(1)), record))
+            .collect();
+        indexed.sort_by_key(|(cursor, _)| *cursor);
+        Ok(indexed
+            .into_iter()
+            .filter(|(cursor, _)| after_cursor.is_none_or(|after| *cursor > after))
+            .take(limit)
+            .collect())
+    }
+
+    /// Generation token that changes whenever deferred message metadata could
+    /// have been overwritten in-place or modified by another connection,
+    /// without moving on append-only new arrivals or lifecycle-only updates
+    /// (mdk#5205). `None` means the backend cannot guarantee cursor stability
+    /// across slices.
+    fn deferred_peel_metadata_generation(&self) -> StorageResult<Option<(u64, u64)>> {
+        Ok(None)
+    }
+
+    /// Compare-and-swap only the `deferred_peel` lifecycle metadata for an
+    /// existing `PeelDeferred` row belonging to `group_id` when its stored
+    /// lifecycle still equals `expected_previous` (mdk#5206).
+    /// Returns `Ok(true)` when updated in place (promoting a legacy format-1
+    /// row if needed), or `Ok(false)` when the row is missing, changed
+    /// state/group, or was concurrently overwritten with a different lifecycle.
+    ///
+    /// Note: this default implementation is a non-atomic single-writer/test
+    /// fallback; concurrent backends (such as SQLite) must override it with an
+    /// atomic compare-and-swap transaction.
+    fn update_deferred_peel_lifecycle(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: Option<&[u8]>,
+        expected_previous: Option<&crate::message::DeferredPeelLifecycle>,
+        lifecycle: &crate::message::DeferredPeelLifecycle,
+    ) -> StorageResult<bool> {
+        match self.get_message(id) {
+            Ok(mut record)
+                if record.group_id == *group_id
+                    && record.state == MessageState::PeelDeferred
+                    && record.epoch == expected_epoch
+                    && expected_payload.is_none_or(|p| record.payload.as_slice() == p)
+                    && record.deferred_peel.as_ref() == expected_previous =>
+            {
+                record.deferred_peel = Some(lifecycle.clone());
+                self.put_message(&record)?;
+                Ok(true)
+            }
+            Ok(_) | Err(StorageError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically delete a `PeelDeferred` row only if it still matches
+    /// `group_id`, `expected_epoch`, `expected_payload`, and
+    /// `expected_previous` lifecycle. Returns `Ok(true)` when deleted and
+    /// `Ok(false)` when absent or concurrently replaced.
+    ///
+    /// Note: this default implementation is a non-atomic single-writer/test
+    /// fallback; concurrent backends (such as SQLite) must override it with an
+    /// atomic compare-and-swap transaction.
+    fn delete_deferred_peel_message_if_matches(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: &[u8],
+        expected_previous: Option<&crate::message::DeferredPeelLifecycle>,
+    ) -> StorageResult<bool> {
+        match self.get_message(id) {
+            Ok(record)
+                if record.group_id == *group_id
+                    && record.state == MessageState::PeelDeferred
+                    && record.epoch == expected_epoch
+                    && record.payload.as_slice() == expected_payload
+                    && record.deferred_peel.as_ref() == expected_previous =>
+            {
+                self.delete_message(id)?;
+                Ok(true)
+            }
+            Ok(_) | Err(StorageError::NotFound) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Persist authenticated app-visible output until its app projection has
     /// committed. Implementations accept `MessageReceived` and `GroupJoined`,
     /// keyed by their source message or Welcome id, and reject other events.
@@ -1862,6 +1973,27 @@ pub trait DeferredPeelGenerationStorage {
     ) -> StorageResult<()>;
     /// Remove a group's completed generation barrier.
     fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()>;
+
+    /// Remove the deferred-peel generation barrier when `expected_generation`
+    /// (if supplied) still matches and no `PeelDeferred` row exists past
+    /// `after_cursor` (or at all when `None`). Returns `true` when the
+    /// barrier was cleared and `false` when concurrent deferred work landed
+    /// in between.
+    ///
+    /// The default implementation unconditionally deletes the barrier and
+    /// returns `Ok(true)`, which is only sound for single-writer backends that
+    /// never race concurrent `PeelDeferred` writes against sweep completion.
+    /// Multi-connection/concurrent backends must override this with an atomic
+    /// check-and-delete.
+    fn delete_deferred_peel_generation_if_tail_empty(
+        &self,
+        group_id: &GroupId,
+        _expected_generation: Option<(u64, u64)>,
+        _after_cursor: Option<(u64, u64)>,
+    ) -> StorageResult<bool> {
+        self.delete_deferred_peel_generation(group_id)?;
+        Ok(true)
+    }
 }
 
 // ── RatchetTreeCustodyStorage ────────────────────────────────────────────────

@@ -1190,17 +1190,23 @@ impl<S: StorageProvider> Engine<S> {
     /// Normalize legacy/restarted lifecycle rows and persist at most one
     /// sweep-sized slice. Returns whether additional normalized rows remain
     /// to be persisted by a later scheduler tick.
-    pub(super) fn normalize_deferred_peel_lifecycles(
+    pub(super) fn collect_normalized_deferred_peel_lifecycles(
         &self,
         records: &mut [DeferredMessageMetadata],
         now: crate::convergence_clock::ConvergenceTime,
         limit: usize,
-    ) -> Result<bool, EngineError> {
-        let mut to_persist = Vec::new();
+        to_persist: &mut Vec<(
+            MessageId,
+            EpochId,
+            Option<cgka_traits::message::DeferredPeelLifecycle>,
+            cgka_traits::message::DeferredPeelLifecycle,
+        )>,
+    ) -> bool {
         let mut normalization_pending = false;
         for record in records {
+            let previous = record.deferred_peel.clone();
             let (lifecycle, changed) = normalized_deferred_peel_lifecycle(
-                record.deferred_peel.as_ref(),
+                previous.as_ref(),
                 now,
                 self.convergence_clock_instance_id,
                 self.deferred_peel_residence_ms,
@@ -1208,28 +1214,52 @@ impl<S: StorageProvider> Engine<S> {
             record.deferred_peel = Some(lifecycle.clone());
             if changed {
                 if to_persist.len() < limit {
-                    to_persist.push((record.id.clone(), lifecycle));
+                    to_persist.push((record.id.clone(), record.epoch, previous, lifecycle));
                 } else {
                     normalization_pending = true;
                 }
             }
         }
-        if !to_persist.is_empty() {
-            // Persist the whole normalization slice inside one transaction so
-            // post-restart rebasing executes a single commit instead of up to
-            // `limit` separate autocommit fsyncs on the foreground send path.
-            self.storage.with_transaction(|storage| {
-                for (id, lifecycle) in &to_persist {
-                    // Load only this bounded normalization slice, preserving
-                    // payloads and all unrelated row fields on the rewrite.
-                    let mut stored = storage.get_message(id)?;
-                    stored.deferred_peel = Some(lifecycle.clone());
-                    storage.put_message(&stored)?;
-                }
-                Ok::<(), EngineError>(())
-            })?;
+        normalization_pending
+    }
+
+    pub(super) fn persist_normalized_deferred_peel_lifecycles(
+        &self,
+        group_id: &GroupId,
+        to_persist: &[(
+            MessageId,
+            EpochId,
+            Option<cgka_traits::message::DeferredPeelLifecycle>,
+            cgka_traits::message::DeferredPeelLifecycle,
+        )],
+    ) -> Result<bool, EngineError> {
+        if to_persist.is_empty() {
+            return Ok(true);
         }
-        Ok(normalization_pending)
+        // Persist the whole normalization slice inside one transaction so
+        // post-restart rebasing executes a single commit instead of up to
+        // `limit` separate autocommit fsyncs on the foreground send path.
+        // Each row uses optimistic CAS against `previous` and `epoch` so a
+        // concurrent overwrite is never clobbered by stale normalized metadata
+        // (mdk#5206).
+        let mut all_updated = true;
+        self.storage.with_transaction(|storage| {
+            for (id, epoch, previous, lifecycle) in to_persist {
+                let updated = storage.update_deferred_peel_lifecycle(
+                    id,
+                    group_id,
+                    *epoch,
+                    None,
+                    previous.as_ref(),
+                    lifecycle,
+                )?;
+                if !updated {
+                    all_updated = false;
+                }
+            }
+            Ok::<(), EngineError>(())
+        })?;
+        Ok(all_updated)
     }
 
     pub(super) fn release_deferred_peel_row(
@@ -1237,7 +1267,7 @@ impl<S: StorageProvider> Engine<S> {
         record: &MessageRecord,
         resource: InboundResourceLimit,
         disposition: crate::message_disposition::MessageDisposition,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         // Traffic older than this copy's Welcome is recorded under
         // `PredatesLocalCopy` and does not emit `TransportObjectResourceRefused`,
         // because this copy's epochs begin at the commit that minted its Welcome.
@@ -1275,7 +1305,15 @@ impl<S: StorageProvider> Engine<S> {
                 .max(self.convergence_now().wall_ms)
                 .saturating_sub(lifecycle.first_observed_wall_ms)
         });
-        self.storage.delete_message(&record.id)?;
+        if !self.storage.delete_deferred_peel_message_if_matches(
+            &record.id,
+            &record.group_id,
+            record.epoch,
+            record.payload.as_slice(),
+            record.deferred_peel.as_ref(),
+        )? {
+            return Ok(false);
+        }
         let release_reason = released_as.tag();
         tracing::info!(
             target: "cgka_engine::message_processor",
@@ -1304,7 +1342,7 @@ impl<S: StorageProvider> Engine<S> {
                 });
         }
         self.note_peel_deferred_row_retired(record);
-        Ok(())
+        Ok(true)
     }
 
     /// Whether a released deferred row's envelope predates the Welcome that

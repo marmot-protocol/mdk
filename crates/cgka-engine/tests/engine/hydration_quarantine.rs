@@ -779,6 +779,7 @@ impl GroupStorage for FlakyGroupRecordStorage {
 
 impl MessageStorage for FlakyGroupRecordStorage {
     forward_message_records!();
+    forward_message_records!(deferred_metadata);
     forward_sqlite! {
         fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
         fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
@@ -795,10 +796,6 @@ impl MessageStorage for FlakyGroupRecordStorage {
             states: &[MessageState],
             at_or_after_epoch: EpochId,
         ) -> StorageResult<Vec<MessageRecord>>;
-        fn list_deferred_message_metadata(
-            &self,
-            group_id: &GroupId,
-        ) -> StorageResult<Vec<cgka_traits::message::DeferredMessageMetadata>>;
         fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
     }
 

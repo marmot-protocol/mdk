@@ -301,11 +301,7 @@ longer grows with stored history (mdk#2326). `MessageStorage::rollback_group_sta
 apply goes back to a retained anchor, restores canonical state only, even from a legacy full anchor, and leaves message,
 pending-event and queue rows untouched, so it does not grow with stored history either (mdk#2330).
 
-**Deferred recovery preparation.** `MessageStorage::list_deferred_message_metadata` preserves insertion order and exact
-encoded payload lengths while omitting payload blobs. The engine uses it for sweep preparation and readiness, then
-fetches full records only for selected attempts, retirement, or bounded lifecycle normalization. Legacy format-1 rows
-still need their record blob until bounded promotion converts them. The default trait implementation remains
-compatible with other backends.
+**Deferred recovery preparation.** `MessageStorage::list_deferred_message_metadata_page` streams bounded `(epoch, insert_order)` pages of payload-free deferred metadata so sweep preparation and readiness avoid full-backlog scans, while `list_deferred_message_metadata` preserves insertion order for full-backlog callers and `count_deferred_messages` answers backlog counts from the covering index. Full records are fetched only for selected attempts or retirement; lifecycle updates and retirement use conditional metadata-only CAS updates (`update_deferred_peel_lifecycle`, `delete_deferred_peel_message_if_matches`). Legacy format-1 rows still need their record blob until bounded promotion converts them. Default trait implementations remain compatible with other backends.
 
 ## Conversation reads
 
@@ -512,8 +508,9 @@ persisted lifecycle fields, alternates query order, and writes ten warmed sample
 private JSON file. Reported blob bytes count full-record values materialized in Rust, excluding SQLite pages, metadata
 values, and filesystem cache. It measures storage enumeration, not retained MLS context construction or scheduler
 wake pressure, and asserts no timing threshold. A 2026-09-06 local run with 4,096 processed plus 2,048 deferred rows
-took about 29.8 ms for the full-row query versus 15.1 ms for metadata, avoiding 8 MiB of payload copies per query. The
-query still enumerates all deferred metadata so an unattempted row beyond a previously attempted prefix stays visible.
+took about 29.8 ms for the full-row query versus 15.1 ms for metadata, avoiding 8 MiB of payload copies per query. This
+benchmark measures the full-list `list_deferred_message_metadata` query; live deferred-peel sweeps now paginate bounded
+slices through `list_deferred_message_metadata_page` and track progress via cursor and generation checks.
 
 
 Media upgrades 0104 and 0105 preserve existing payload pages during account open. Retained legacy bodies gain a sentinel length column with validation/accounting on mutation; they retain the legacy byte-array bound, while larger files use the chunk tables. Already-upgraded stores keep their compatible physical layout. Partial upgrades replace only parent metadata: the migration runner suspends connection-local foreign-key enforcement before BEGIN, validates the affected parent/child references before commit, and restores the original setting on success, rollback and unwind. Checkpoint chunks are preserved in place; no migration ledger is relabeled. Optional encrypted-open observation reports fixed phases and schema numbers without paths, SQL, keys or user data.

@@ -3,7 +3,7 @@ use crate::base::connection::CachedSql;
 use crate::base::connection::retry_on_busy;
 use crate::{
     SqliteAccountStorage, SqliteResultExt, deserialize, epoch_to_i64, i64_to_u64,
-    message_state_from_i64, message_state_to_i64, serialize, unix_now_seconds_i64,
+    message_state_from_i64, message_state_to_i64, serialize, u64_to_i64, unix_now_seconds_i64,
 };
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::message::{
@@ -27,6 +27,26 @@ const MESSAGE_FORMAT_PROMOTION_BATCH_MAX: usize = 256;
 
 const MESSAGE_COLUMNS: &str =
     "id, group_id, epoch, state, storage_format, record, payload, deferred_peel";
+
+const DEFERRED_MESSAGE_METADATA_SAME_EPOCH_SQL: &str =
+    "SELECT insert_order, id, group_id, epoch, storage_format,
+                    CASE WHEN storage_format = 1 THEN record END,
+                    CASE WHEN typeof(payload) = 'blob' THEN length(payload) END,
+                    deferred_peel
+             FROM cgka_messages
+             WHERE group_id = ?1 AND state = ?2 AND epoch = ?3 AND insert_order > ?4
+             ORDER BY insert_order
+             LIMIT ?5";
+
+const DEFERRED_MESSAGE_METADATA_NEXT_EPOCH_SQL: &str =
+    "SELECT insert_order, id, group_id, epoch, storage_format,
+                    CASE WHEN storage_format = 1 THEN record END,
+                    CASE WHEN typeof(payload) = 'blob' THEN length(payload) END,
+                    deferred_peel
+             FROM cgka_messages
+             WHERE group_id = ?1 AND state = ?2 AND epoch > ?3
+             ORDER BY epoch, insert_order
+             LIMIT ?4";
 
 // `openmls_content` values: what a row's payload carries, derived on every
 // write so convergence listings can filter in SQL (`OpenMlsContentFilter`).
@@ -338,6 +358,58 @@ impl MessageStorage for SqliteAccountStorage {
             };
             return self.retry_write(write);
         }
+        if record.state == MessageState::PeelDeferred {
+            let write = || {
+                self.connection.with_transaction(|| {
+                    let conn = self.lock()?;
+                    self.connection.note_cgka_message_write();
+                    let existed: bool = conn
+                        .query_row_cached(
+                            "SELECT EXISTS(SELECT 1 FROM cgka_messages WHERE id = ?1)",
+                            params![record.id.as_slice()],
+                            |row| row.get(0),
+                        )
+                        .storage()?;
+                    let returned_order = put_message_returning_order_on_connection(&conn, record)?;
+                    // Always advance `cgka_openmls_write_epoch` for PeelDeferred
+                    // writes so any sibling connection (even freshly opened)
+                    // observes the write via `openmls_data_version()`, while
+                    // this connection's TEMP trigger subtracts its own bump so
+                    // in-order local appends do not invalidate its own cursor.
+                    conn.execute_cached(
+                        "UPDATE cgka_openmls_write_epoch SET generation = generation + 1 WHERE singleton = 1",
+                        [],
+                    )
+                    .storage()?;
+                    let previous_highest = self
+                        .highest_deferred_insert_order
+                        .fetch_max(returned_order, std::sync::atomic::Ordering::Relaxed);
+                    let backdated_in_group = {
+                        let mut by_group = self
+                            .highest_deferred_epoch_by_group
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let entry = by_group.entry(record.group_id.clone());
+                        let backdated = match &entry {
+                            std::collections::hash_map::Entry::Occupied(occ) => {
+                                record.epoch.0 < *occ.get()
+                            }
+                            std::collections::hash_map::Entry::Vacant(_) => false,
+                        };
+                        entry
+                            .and_modify(|max_epoch| *max_epoch = (*max_epoch).max(record.epoch.0))
+                            .or_insert(record.epoch.0);
+                        backdated
+                    };
+                    if existed || returned_order <= previous_highest || backdated_in_group {
+                        self.deferred_peel_overwrite_gen
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+            };
+            return self.retry_write(write);
+        }
         let write = || {
             let conn = self.lock()?;
             self.connection.note_cgka_message_write();
@@ -436,7 +508,23 @@ impl MessageStorage for SqliteAccountStorage {
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
         self.with_immediate_write(|conn| {
             self.connection.note_cgka_message_write();
-            update_message_state_on_connection(conn, id, new_state)
+            if let Some((order, group_id, epoch)) =
+                update_message_state_on_connection(conn, id, new_state)?
+            {
+                self.highest_deferred_insert_order
+                    .fetch_max(order, std::sync::atomic::Ordering::Relaxed);
+                let mut by_group = self
+                    .highest_deferred_epoch_by_group
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                by_group
+                    .entry(group_id)
+                    .and_modify(|max_epoch| *max_epoch = (*max_epoch).max(epoch))
+                    .or_insert(epoch);
+                self.deferred_peel_overwrite_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
         })
     }
 
@@ -478,17 +566,18 @@ impl MessageStorage for SqliteAccountStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<DeferredMessageMetadata>> {
+        // Full listing preserves documented `insert_order` order (used by
+        // history recovery id limits in `engine.rs`), distinct from the
+        // epoch-ordered cursor pagination of `list_deferred_message_metadata_page`.
         let conn = self.lock()?;
-        // length(BLOB) reads its size without copying it into Rust. Legacy
-        // format 1 has no independent metadata, so only those rows need the
-        // record blob; they promote through the existing bounded migration.
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, group_id, epoch, storage_format,
                     CASE WHEN storage_format = 1 THEN record END,
                     CASE WHEN typeof(payload) = 'blob' THEN length(payload) END,
                     deferred_peel
-             FROM cgka_messages WHERE group_id = ?1 AND state = ?2 AND epoch >= 0
+             FROM cgka_messages
+             WHERE group_id = ?1 AND state = ?2 AND epoch >= 0
              ORDER BY insert_order",
             )
             .storage()?;
@@ -496,7 +585,7 @@ impl MessageStorage for SqliteAccountStorage {
             .query_map(
                 params![
                     group_id.as_slice(),
-                    message_state_to_i64(MessageState::PeelDeferred)
+                    message_state_to_i64(MessageState::PeelDeferred),
                 ],
                 |row| {
                     Ok((
@@ -547,6 +636,443 @@ impl MessageStorage for SqliteAccountStorage {
             }
         })
         .collect()
+    }
+
+    fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize> {
+        let state_i64 = message_state_to_i64(MessageState::PeelDeferred);
+        let conn = self.lock()?;
+        let count: i64 = conn
+            .query_row_cached(
+                "SELECT COUNT(*) FROM cgka_messages WHERE group_id = ?1 AND state = ?2",
+                params![group_id.as_slice(), state_i64],
+                |row| row.get(0),
+            )
+            .storage()?;
+        usize::try_from(count.max(0)).map_err(|e| StorageError::Backend(e.to_string()))
+    }
+
+    fn list_deferred_message_metadata_page(
+        &self,
+        group_id: &GroupId,
+        after_cursor: Option<(u64, u64)>,
+        limit: usize,
+    ) -> StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let state_i64 = message_state_to_i64(MessageState::PeelDeferred);
+        let conn = self.lock()?;
+        let decode_row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<Vec<u8>>>(7)?,
+            ))
+        };
+        let mut raw_rows = Vec::new();
+        let next_epoch_bound: i64 = match after_cursor {
+            Some((after_epoch, after_order)) => {
+                let after_epoch_i64 = u64_to_i64(after_epoch)?;
+                let after_order_i64 = i64::try_from(after_order).unwrap_or(i64::MAX);
+                let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+                // Equality on `epoch` lets SQLite seek directly to
+                // `(group_id, state, epoch, rowid > ?)` in
+                // `idx_cgka_messages_group_state_epoch` with zero within-epoch
+                // prefix scan (mdk#5205).
+                let mut same_stmt = conn
+                    .prepare_cached(DEFERRED_MESSAGE_METADATA_SAME_EPOCH_SQL)
+                    .storage()?;
+                for row in same_stmt
+                    .query_map(
+                        params![
+                            group_id.as_slice(),
+                            state_i64,
+                            after_epoch_i64,
+                            after_order_i64,
+                            limit_i64,
+                        ],
+                        decode_row,
+                    )
+                    .storage()?
+                {
+                    raw_rows.push(row.storage()?);
+                }
+                after_epoch_i64
+            }
+            None => -1,
+        };
+        if raw_rows.len() < limit {
+            let remaining_i64 = i64::try_from(limit - raw_rows.len()).unwrap_or(i64::MAX);
+            let mut next_stmt = conn
+                .prepare_cached(DEFERRED_MESSAGE_METADATA_NEXT_EPOCH_SQL)
+                .storage()?;
+            for row in next_stmt
+                .query_map(
+                    params![
+                        group_id.as_slice(),
+                        state_i64,
+                        next_epoch_bound,
+                        remaining_i64
+                    ],
+                    decode_row,
+                )
+                .storage()?
+            {
+                raw_rows.push(row.storage()?);
+            }
+        }
+        let mut max_order = 0u64;
+        let mut max_epoch: Option<u64> = None;
+        let mut result = Vec::with_capacity(raw_rows.len());
+        for (insert_order, id, group_id, epoch, format, record, payload_len, lifecycle) in raw_rows
+        {
+            let order = i64_to_u64(insert_order)?;
+            max_order = max_order.max(order);
+            let metadata = match format {
+                1 => {
+                    let record = record.ok_or_else(|| {
+                        StorageError::Serialization(
+                            "legacy message row is missing its record blob".into(),
+                        )
+                    })?;
+                    DeferredMessageMetadata::from(deserialize::<MessageRecord>(&record)?)
+                }
+                NORMALIZED_MESSAGE_STORAGE_FORMAT => DeferredMessageMetadata {
+                    id: MessageId::new(id),
+                    group_id: GroupId::new(group_id),
+                    epoch: EpochId(i64_to_u64(epoch)?),
+                    payload_len: usize::try_from(payload_len.ok_or_else(|| {
+                        StorageError::Serialization(
+                            "normalized message row is missing its payload blob".into(),
+                        )
+                    })?)
+                    .map_err(|_| {
+                        StorageError::Serialization("invalid deferred payload length".into())
+                    })?,
+                    deferred_peel: lifecycle
+                        .as_deref()
+                        .map(deserialize::<DeferredPeelLifecycle>)
+                        .transpose()?,
+                },
+                version => {
+                    return Err(StorageError::Serialization(format!(
+                        "unsupported message storage format {version}"
+                    )));
+                }
+            };
+            max_epoch = Some(max_epoch.map_or(metadata.epoch.0, |m| m.max(metadata.epoch.0)));
+            result.push(((metadata.epoch.0, order), metadata));
+        }
+        if max_order > 0 {
+            self.highest_deferred_insert_order
+                .fetch_max(max_order, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(observed_max_epoch) = max_epoch {
+            let mut by_group = self
+                .highest_deferred_epoch_by_group
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            by_group
+                .entry(group_id.clone())
+                .and_modify(|e| *e = (*e).max(observed_max_epoch))
+                .or_insert(observed_max_epoch);
+        }
+        Ok(result)
+    }
+
+    fn deferred_peel_metadata_generation(&self) -> StorageResult<Option<(u64, u64)>> {
+        // Use `openmls_data_version()` rather than raw `PRAGMA data_version` so
+        // app-table projection/read-state commits on `marmot-app`'s sibling
+        // connection never invalidate the engine's deferred-peel cursor (mdk#5205).
+        let protocol_foreign_version = self.openmls_data_version()?;
+        let overwrite_gen = self
+            .deferred_peel_overwrite_gen
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Ok(Some((protocol_foreign_version, overwrite_gen)))
+    }
+
+    fn update_deferred_peel_lifecycle(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: Option<&[u8]>,
+        expected_previous: Option<&DeferredPeelLifecycle>,
+        lifecycle: &DeferredPeelLifecycle,
+    ) -> StorageResult<bool> {
+        let expected_epoch_i64 = epoch_to_i64(expected_epoch)?;
+        let expected_encoded = expected_previous.map(serialize).transpose()?;
+        let encoded = serialize(lifecycle)?;
+        let write = || {
+            let conn = self.lock()?;
+            let updated = if let Some(payload) = expected_payload {
+                conn.execute_cached(
+                    "UPDATE cgka_messages
+                     SET deferred_peel = ?1
+                     WHERE id = ?2
+                       AND group_id = ?3
+                       AND state = ?4
+                       AND storage_format = ?5
+                       AND epoch = ?6
+                       AND payload = ?7
+                       AND deferred_peel IS ?8",
+                    params![
+                        encoded,
+                        id.as_slice(),
+                        group_id.as_slice(),
+                        message_state_to_i64(MessageState::PeelDeferred),
+                        NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                        expected_epoch_i64,
+                        payload,
+                        expected_encoded,
+                    ],
+                )
+                .storage()?
+            } else {
+                conn.execute_cached(
+                    "UPDATE cgka_messages
+                     SET deferred_peel = ?1
+                     WHERE id = ?2
+                       AND group_id = ?3
+                       AND state = ?4
+                       AND storage_format = ?5
+                       AND epoch = ?6
+                       AND deferred_peel IS ?7",
+                    params![
+                        encoded,
+                        id.as_slice(),
+                        group_id.as_slice(),
+                        message_state_to_i64(MessageState::PeelDeferred),
+                        NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                        expected_epoch_i64,
+                        expected_encoded,
+                    ],
+                )
+                .storage()?
+            };
+            if updated > 0 {
+                self.connection.note_cgka_message_write();
+                return Ok(true);
+            }
+            drop(conn);
+            // Slow fallback inside an immediate transaction (atomic across
+            // sibling connections): handles (a) historical format-2 rows whose
+            // stored JSON bytes omit newly added defaulted fields (e.g.
+            // pre-#1957 `live_context_attempts`), and (b) legacy format-1 row
+            // promotion. Both verify decoded `expected_previous`, `epoch`, and
+            // optional `payload` atomically.
+            self.connection.with_transaction(|| {
+                type StoredDeferredCasRow = (i64, i64, Option<Vec<u8>>, Option<Vec<u8>>);
+                let conn = self.lock()?;
+                let existing: Option<StoredDeferredCasRow> = conn
+                    .query_row_cached(
+                        "SELECT storage_format, epoch, payload, deferred_peel FROM cgka_messages
+                         WHERE id = ?1 AND group_id = ?2 AND state = ?3",
+                        params![
+                            id.as_slice(),
+                            group_id.as_slice(),
+                            message_state_to_i64(MessageState::PeelDeferred),
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()
+                    .storage()?;
+                let Some((storage_format, stored_epoch, stored_payload, stored_bytes)) = existing
+                else {
+                    return Ok(false);
+                };
+                if storage_format == NORMALIZED_MESSAGE_STORAGE_FORMAT {
+                    if stored_epoch != expected_epoch_i64
+                        || expected_payload.is_some_and(|p| stored_payload.as_deref() != Some(p))
+                    {
+                        return Ok(false);
+                    }
+                    let stored_lifecycle: Option<DeferredPeelLifecycle> = stored_bytes
+                        .as_deref()
+                        .map(deserialize)
+                        .transpose()?;
+                    if stored_lifecycle.as_ref() != expected_previous {
+                        return Ok(false);
+                    }
+                    self.connection.note_cgka_message_write();
+                    let changed = conn
+                        .execute_cached(
+                            "UPDATE cgka_messages
+                             SET deferred_peel = ?1
+                             WHERE id = ?2
+                               AND group_id = ?3
+                               AND state = ?4
+                               AND storage_format = ?5
+                               AND epoch = ?6
+                               AND deferred_peel IS ?7",
+                            params![
+                                encoded,
+                                id.as_slice(),
+                                group_id.as_slice(),
+                                message_state_to_i64(MessageState::PeelDeferred),
+                                NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                                expected_epoch_i64,
+                                stored_bytes,
+                            ],
+                        )
+                        .storage()?;
+                    return Ok(changed > 0);
+                }
+                if storage_format == 1 {
+                    let columns = conn
+                        .query_row_cached(
+                            &format!(
+                                "SELECT {MESSAGE_COLUMNS} FROM cgka_messages
+                                 WHERE id = ?1 AND group_id = ?2 AND state = ?3 AND storage_format = 1"
+                            ),
+                            params![
+                                id.as_slice(),
+                                group_id.as_slice(),
+                                message_state_to_i64(MessageState::PeelDeferred),
+                            ],
+                            message_columns,
+                        )
+                        .optional()
+                        .storage()?;
+                    if let Some(columns) = columns {
+                        let mut record = decode_message_columns(columns)?;
+                        if record.epoch == expected_epoch
+                            && expected_payload.is_none_or(|p| record.payload.as_slice() == p)
+                            && record.deferred_peel.as_ref() == expected_previous
+                        {
+                            record.deferred_peel = Some(lifecycle.clone());
+                            self.connection.note_cgka_message_write();
+                            put_message_on_connection(&conn, None, &record)?;
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            })
+        };
+        self.retry_write(write)
+    }
+
+    fn delete_deferred_peel_message_if_matches(
+        &self,
+        id: &MessageId,
+        group_id: &GroupId,
+        expected_epoch: EpochId,
+        expected_payload: &[u8],
+        expected_previous: Option<&DeferredPeelLifecycle>,
+    ) -> StorageResult<bool> {
+        let expected_epoch_i64 = epoch_to_i64(expected_epoch)?;
+        let expected_encoded = expected_previous.map(serialize).transpose()?;
+        let write = || {
+            self.connection.with_transaction(|| {
+                type StoredDeferredCasRow = (i64, i64, Option<Vec<u8>>, Option<Vec<u8>>);
+                let conn = self.lock()?;
+                let deleted = conn
+                    .execute_cached(
+                        "DELETE FROM cgka_messages
+                         WHERE id = ?1
+                           AND group_id = ?2
+                           AND state = ?3
+                           AND storage_format = ?4
+                           AND epoch = ?5
+                           AND payload = ?6
+                           AND deferred_peel IS ?7",
+                        params![
+                            id.as_slice(),
+                            group_id.as_slice(),
+                            message_state_to_i64(MessageState::PeelDeferred),
+                            NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                            expected_epoch_i64,
+                            expected_payload,
+                            expected_encoded,
+                        ],
+                    )
+                    .storage()?;
+                if deleted > 0 {
+                    self.connection.note_cgka_message_write();
+                    return Ok(true);
+                }
+                let existing: Option<StoredDeferredCasRow> = conn
+                    .query_row_cached(
+                        "SELECT storage_format, epoch, payload, deferred_peel FROM cgka_messages
+                         WHERE id = ?1 AND group_id = ?2 AND state = ?3",
+                        params![
+                            id.as_slice(),
+                            group_id.as_slice(),
+                            message_state_to_i64(MessageState::PeelDeferred),
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()
+                    .storage()?;
+                let Some((storage_format, stored_epoch, stored_payload, stored_bytes)) = existing
+                else {
+                    return Ok(false);
+                };
+                if storage_format == NORMALIZED_MESSAGE_STORAGE_FORMAT {
+                    if stored_epoch != expected_epoch_i64
+                        || stored_payload.as_deref() != Some(expected_payload)
+                    {
+                        return Ok(false);
+                    }
+                    let stored_lifecycle: Option<DeferredPeelLifecycle> = stored_bytes
+                        .as_deref()
+                        .map(deserialize)
+                        .transpose()?;
+                    if stored_lifecycle.as_ref() != expected_previous {
+                        return Ok(false);
+                    }
+                    self.connection.note_cgka_message_write();
+                    let removed = conn
+                        .execute_cached(
+                            "DELETE FROM cgka_messages WHERE id = ?1 AND group_id = ?2",
+                            params![id.as_slice(), group_id.as_slice()],
+                        )
+                        .storage()?;
+                    return Ok(removed > 0);
+                }
+                if storage_format == 1 {
+                    let columns = conn
+                        .query_row_cached(
+                            &format!(
+                                "SELECT {MESSAGE_COLUMNS} FROM cgka_messages
+                                 WHERE id = ?1 AND group_id = ?2 AND state = ?3 AND storage_format = 1"
+                            ),
+                            params![
+                                id.as_slice(),
+                                group_id.as_slice(),
+                                message_state_to_i64(MessageState::PeelDeferred),
+                            ],
+                            message_columns,
+                        )
+                        .optional()
+                        .storage()?;
+                    if let Some(columns) = columns {
+                        let record = decode_message_columns(columns)?;
+                        if record.epoch == expected_epoch
+                            && record.payload.as_slice() == expected_payload
+                            && record.deferred_peel.as_ref() == expected_previous
+                        {
+                            self.connection.note_cgka_message_write();
+                            let removed = conn
+                                .execute_cached(
+                                    "DELETE FROM cgka_messages WHERE id = ?1 AND group_id = ?2",
+                                    params![id.as_slice(), group_id.as_slice()],
+                                )
+                                .storage()?;
+                            return Ok(removed > 0);
+                        }
+                    }
+                }
+                Ok(false)
+            })
+        };
+        self.retry_write(write)
     }
 
     fn list_messages_in_states(
@@ -1078,62 +1604,120 @@ pub(super) fn ordered_messages_on_connection(
     Ok(orders.into_iter().zip(records).collect())
 }
 
+pub(super) fn put_message_returning_order_on_connection(
+    conn: &rusqlite::Connection,
+    record: &MessageRecord,
+) -> StorageResult<u64> {
+    put_message_inner_on_connection(conn, None, record, true)?
+        .ok_or_else(|| StorageError::Backend("message upsert did not return insert_order".into()))
+}
+
 pub(super) fn put_message_on_connection(
     conn: &rusqlite::Connection,
     insert_order: Option<i64>,
     record: &MessageRecord,
 ) -> StorageResult<()> {
+    let _ = put_message_inner_on_connection(conn, insert_order, record, false)?;
+    Ok(())
+}
+
+fn put_message_inner_on_connection(
+    conn: &rusqlite::Connection,
+    insert_order: Option<i64>,
+    record: &MessageRecord,
+    return_order: bool,
+) -> StorageResult<Option<u64>> {
     let deferred_peel = record.deferred_peel.as_ref().map(serialize).transpose()?;
     let (openmls_content, openmls_epoch) = openmls_content_columns(&record.payload);
     match insert_order {
-        None => conn.execute_cached(
-            "INSERT INTO cgka_messages (
-                 id, group_id, epoch, state, storage_format, record, payload, deferred_peel,
-                 openmls_content, openmls_epoch
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                group_id = excluded.group_id,
-                epoch = excluded.epoch,
-                state = excluded.state,
-                storage_format = excluded.storage_format,
-                record = NULL,
-                payload = excluded.payload,
-                deferred_peel = excluded.deferred_peel,
-                openmls_content = excluded.openmls_content,
-                openmls_epoch = excluded.openmls_epoch",
-            params![
-                record.id.as_slice(),
-                record.group_id.as_slice(),
-                epoch_to_i64(record.epoch)?,
-                message_state_to_i64(record.state),
-                NORMALIZED_MESSAGE_STORAGE_FORMAT,
-                &record.payload,
-                deferred_peel,
-                openmls_content,
-                openmls_epoch,
-            ],
-        ),
-        Some(insert_order) => conn.execute_cached(
-            "INSERT INTO cgka_messages (
-                 insert_order, id, group_id, epoch, state, storage_format,
-                 record, payload, deferred_peel, openmls_content, openmls_epoch
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)",
-            params![
-                insert_order,
-                record.id.as_slice(),
-                record.group_id.as_slice(),
-                epoch_to_i64(record.epoch)?,
-                message_state_to_i64(record.state),
-                NORMALIZED_MESSAGE_STORAGE_FORMAT,
-                &record.payload,
-                deferred_peel,
-                openmls_content,
-                openmls_epoch,
-            ],
-        ),
+        None if return_order => {
+            let order: i64 = conn
+                .query_row_cached(
+                    "INSERT INTO cgka_messages (
+                         id, group_id, epoch, state, storage_format, record, payload, deferred_peel,
+                         openmls_content, openmls_epoch
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                        group_id = excluded.group_id,
+                        epoch = excluded.epoch,
+                        state = excluded.state,
+                        storage_format = excluded.storage_format,
+                        record = NULL,
+                        payload = excluded.payload,
+                        deferred_peel = excluded.deferred_peel,
+                        openmls_content = excluded.openmls_content,
+                        openmls_epoch = excluded.openmls_epoch
+                     RETURNING insert_order",
+                    params![
+                        record.id.as_slice(),
+                        record.group_id.as_slice(),
+                        epoch_to_i64(record.epoch)?,
+                        message_state_to_i64(record.state),
+                        NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                        &record.payload,
+                        deferred_peel,
+                        openmls_content,
+                        openmls_epoch,
+                    ],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            Ok(Some(i64_to_u64(order)?))
+        }
+        None => {
+            conn.execute_cached(
+                "INSERT INTO cgka_messages (
+                     id, group_id, epoch, state, storage_format, record, payload, deferred_peel,
+                     openmls_content, openmls_epoch
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    group_id = excluded.group_id,
+                    epoch = excluded.epoch,
+                    state = excluded.state,
+                    storage_format = excluded.storage_format,
+                    record = NULL,
+                    payload = excluded.payload,
+                    deferred_peel = excluded.deferred_peel,
+                    openmls_content = excluded.openmls_content,
+                    openmls_epoch = excluded.openmls_epoch",
+                params![
+                    record.id.as_slice(),
+                    record.group_id.as_slice(),
+                    epoch_to_i64(record.epoch)?,
+                    message_state_to_i64(record.state),
+                    NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                    &record.payload,
+                    deferred_peel,
+                    openmls_content,
+                    openmls_epoch,
+                ],
+            )
+            .storage()?;
+            Ok(None)
+        }
+        Some(insert_order) => {
+            conn.execute_cached(
+                "INSERT INTO cgka_messages (
+                     insert_order, id, group_id, epoch, state, storage_format,
+                     record, payload, deferred_peel, openmls_content, openmls_epoch
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10)",
+                params![
+                    insert_order,
+                    record.id.as_slice(),
+                    record.group_id.as_slice(),
+                    epoch_to_i64(record.epoch)?,
+                    message_state_to_i64(record.state),
+                    NORMALIZED_MESSAGE_STORAGE_FORMAT,
+                    &record.payload,
+                    deferred_peel,
+                    openmls_content,
+                    openmls_epoch,
+                ],
+            )
+            .storage()?;
+            Ok(None)
+        }
     }
-    .storage()?;
-    Ok(())
 }
 
 /// `(openmls_content, openmls_epoch)` for a stored payload: the content type
@@ -1423,40 +2007,69 @@ fn state_query_params(
 /// Update normalized rows without reading or rewriting their payload. A legacy
 /// row is decoded once and promoted atomically so subsequent state flips use
 /// the scalar fast path.
+///
+/// Returns `Some((insert_order, group_id, epoch))` when a non-deferred row
+/// transitioned into [`MessageState::PeelDeferred`] so the caller can also
+/// advance its local deferred-peel cursor invalidation generation.
 fn update_message_state_on_connection(
     conn: &rusqlite::Connection,
     id: &MessageId,
     new_state: MessageState,
-) -> StorageResult<()> {
-    let (storage_format, openmls_content): (i64, i64) = conn
+) -> StorageResult<Option<(u64, GroupId, u64)>> {
+    type StateUpdateRow = (i64, Vec<u8>, i64, i64, i64, i64);
+    let (insert_order, group_id, epoch, previous_state, storage_format, openmls_content) = conn
         .query_row_cached(
-            "SELECT storage_format, openmls_content FROM cgka_messages WHERE id = ?1",
+            "SELECT insert_order, group_id, epoch, state, storage_format, openmls_content
+             FROM cgka_messages WHERE id = ?1",
             params![id.as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| -> rusqlite::Result<StateUpdateRow> {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )
         .optional()
         .storage()?
         .ok_or(StorageError::NotFound)?;
-    let (changed, maybe_welcome) = if storage_format == NORMALIZED_MESSAGE_STORAGE_FORMAT {
+    let deferred_state_i64 = message_state_to_i64(MessageState::PeelDeferred);
+    let (changed, maybe_welcome, introduced_deferred) = if storage_format
+        == NORMALIZED_MESSAGE_STORAGE_FORMAT
+    {
         let changed = conn
             .execute_cached(
                 "UPDATE cgka_messages
-                 SET state = ?1,
-                     deferred_peel = CASE WHEN ?1 = ?2 THEN deferred_peel ELSE NULL END
-                 WHERE id = ?3",
+                     SET state = ?1,
+                         deferred_peel = CASE WHEN ?1 = ?2 THEN deferred_peel ELSE NULL END
+                     WHERE id = ?3",
                 params![
                     message_state_to_i64(new_state),
-                    message_state_to_i64(MessageState::PeelDeferred),
+                    deferred_state_i64,
                     id.as_slice(),
                 ],
             )
             .storage()?;
+        let introduced =
+            if new_state == MessageState::PeelDeferred && previous_state != deferred_state_i64 {
+                Some((
+                    i64_to_u64(insert_order)?,
+                    GroupId::new(group_id),
+                    i64_to_u64(epoch)?,
+                ))
+            } else {
+                None
+            };
         (
             changed,
             matches!(
                 openmls_content,
                 OPENMLS_CONTENT_NONE | OPENMLS_CONTENT_PENDING
             ),
+            introduced,
         )
     } else if storage_format == 1 {
         let columns = conn
@@ -1467,13 +2080,19 @@ fn update_message_state_on_connection(
             )
             .storage()?;
         let mut record = decode_message_columns(columns)?;
+        let was_deferred = record.state == MessageState::PeelDeferred;
         record.state = new_state;
         if new_state != MessageState::PeelDeferred {
             record.deferred_peel = None;
         }
         let maybe_welcome = openmls_content_columns(&record.payload).0 == OPENMLS_CONTENT_NONE;
         put_message_on_connection(conn, None, &record)?;
-        (1, maybe_welcome)
+        let introduced = if new_state == MessageState::PeelDeferred && !was_deferred {
+            Some((i64_to_u64(insert_order)?, record.group_id, record.epoch.0))
+        } else {
+            None
+        };
+        (1, maybe_welcome, introduced)
     } else {
         return Err(StorageError::Serialization(format!(
             "unsupported message storage format {storage_format}"
@@ -1482,10 +2101,20 @@ fn update_message_state_on_connection(
     if changed == 0 {
         return Err(StorageError::NotFound);
     }
+    if introduced_deferred.is_some() {
+        // Advance `cgka_openmls_write_epoch` in the same transaction so
+        // sibling connections invalidate any settled deferred-peel cursor
+        // and atomic tail check when a row transitions into `PeelDeferred`.
+        conn.execute_cached(
+            "UPDATE cgka_openmls_write_epoch SET generation = generation + 1 WHERE singleton = 1",
+            [],
+        )
+        .storage()?;
+    }
     if new_state == MessageState::Processed && maybe_welcome {
         super::maintenance::compact_completed_welcome_fanout_on_connection(conn, id)?;
     }
-    Ok(())
+    Ok(introduced_deferred)
 }
 
 /// Delete a protocol message and its not-yet-acknowledged application event on
@@ -3065,5 +3694,1016 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(ids, vec![mid(1)]);
+    }
+
+    #[test]
+    fn deferred_metadata_page_paginates_and_tracks_overwrite_generation() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+
+        let make_deferred = |n: u8| MessageRecord {
+            id: mid(n),
+            group_id: gid(1),
+            epoch: EpochId(0),
+            state: MessageState::PeelDeferred,
+            payload: vec![n; 64],
+            deferred_peel: Some(DeferredPeelLifecycle {
+                clock_instance_id: 7,
+                first_observed_wall_ms: 1_000,
+                residence_deadline_wall_ms: 11_000,
+                residence_deadline_monotonic_ms: 10_000 + u64::from(n),
+                wall_high_water_ms: 1_000,
+                distinct_context_attempts: 0,
+                live_context_attempts: 0,
+                last_context_fingerprint: None,
+                last_live_context_fingerprint: None,
+            }),
+        };
+
+        // Interleave a Processed row to verify state filtering.
+        store.put_message(&make_deferred(1)).unwrap();
+        store
+            .put_message(&sample_message(mid(99), gid(1), 0))
+            .unwrap();
+        store.put_message(&make_deferred(2)).unwrap();
+        store.put_message(&make_deferred(3)).unwrap();
+
+        let page1 = store
+            .list_deferred_message_metadata_page(&gid(1), None, 2)
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].1.id, mid(1));
+        assert_eq!(page1[1].1.id, mid(2));
+        assert!(page1[1].0 > page1[0].0);
+
+        let gen_before_append = store.deferred_peel_metadata_generation().unwrap().unwrap();
+        // Appending a brand-new deferred row does NOT bump overwrite_gen.
+        store.put_message(&make_deferred(4)).unwrap();
+        assert_eq!(
+            store.deferred_peel_metadata_generation().unwrap().unwrap(),
+            gen_before_append
+        );
+
+        let page2 = store
+            .list_deferred_message_metadata_page(&gid(1), Some(page1[1].0), 10)
+            .unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].1.id, mid(3));
+        assert_eq!(page2[1].1.id, mid(4));
+
+        // Overwriting an earlier deferred row in place bumps overwrite_gen so
+        // any active cursor resets to the beginning.
+        store.put_message(&make_deferred(1)).unwrap();
+        assert_ne!(
+            store.deferred_peel_metadata_generation().unwrap().unwrap(),
+            gen_before_append
+        );
+
+        // Unrelated app-table writes on a sibling connection (e.g. `marmot-app`
+        // committing app rows) bump raw `PRAGMA data_version` without bumping
+        // `openmls_data_version()`, so they must NOT invalidate the cursor.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sibling-app-write.db");
+        let key = crate::SqlCipherKey::raw([0x77; 32]);
+        let primary = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let sibling = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        primary.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        primary.put_message(&make_deferred(1)).unwrap();
+        let gen_before_sibling_app = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        sibling
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_unrelated_scratch (k INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO app_unrelated_scratch (k, v) VALUES (1, 'tick');",
+            )
+            .unwrap();
+        assert_eq!(
+            primary
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            gen_before_sibling_app,
+            "sibling connection app-table commit must not invalidate deferred-peel cursor"
+        );
+        // Conversely, overwriting an existing deferred row on a sibling
+        // connection MUST change the primary connection's generation token so
+        // an active cursor resets instead of skipping the overwritten row.
+        sibling.put_message(&make_deferred(1)).unwrap();
+        assert_ne!(
+            primary
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            gen_before_sibling_app,
+            "sibling connection deferred-row overwrite must invalidate deferred-peel cursor"
+        );
+    }
+
+    #[test]
+    fn update_deferred_peel_lifecycle_guards_state_group_and_legacy_format() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        store.put_group(&sample_group(gid(2), 0, 0)).unwrap();
+
+        let initial = DeferredPeelLifecycle {
+            clock_instance_id: 1,
+            first_observed_wall_ms: 100,
+            residence_deadline_wall_ms: 5_100,
+            residence_deadline_monotonic_ms: 5_000,
+            wall_high_water_ms: 100,
+            distinct_context_attempts: 0,
+            live_context_attempts: 0,
+            last_context_fingerprint: None,
+            last_live_context_fingerprint: None,
+        };
+        let mut record = MessageRecord {
+            id: mid(10),
+            group_id: gid(1),
+            epoch: EpochId(3),
+            state: MessageState::PeelDeferred,
+            payload: vec![0xAB; 256],
+            deferred_peel: Some(initial.clone()),
+        };
+        store.put_message(&record).unwrap();
+
+        let mut updated = initial.clone();
+        updated.distinct_context_attempts = 1;
+        updated.last_context_fingerprint = Some([0x55; 32]);
+
+        // Wrong group, missing id, wrong epoch, wrong payload, or stale
+        // expected_previous must return false.
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(2),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(99),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(4),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(&[0xCD; 256]),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap(),
+            "in-place payload replacement with same lifecycle must fail CAS"
+        );
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    None,
+                    &updated,
+                )
+                .unwrap()
+        );
+
+        // Matching normalized PeelDeferred row updates lifecycle only.
+        assert!(
+            store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap()
+        );
+        let reloaded = store.get_message(&mid(10)).unwrap();
+        assert_eq!(reloaded.payload, record.payload);
+        assert_eq!(reloaded.epoch, record.epoch);
+        assert_eq!(reloaded.deferred_peel, Some(updated.clone()));
+
+        // A stale CAS attempt (passing `initial` after the row moved to
+        // `updated`, simulating a concurrent overwrite) must fail without
+        // clobbering the newer lifecycle.
+        let mut stale_write = initial.clone();
+        stale_write.distinct_context_attempts = 9;
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &stale_write,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_message(&mid(10)).unwrap().deferred_peel,
+            Some(updated.clone())
+        );
+
+        // Non-PeelDeferred row returns false.
+        store
+            .update_message_state(&mid(10), MessageState::Processed)
+            .unwrap();
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(10),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&updated),
+                    &updated,
+                )
+                .unwrap()
+        );
+
+        // Legacy storage_format = 1 row rejects a stale CAS and promotes
+        // cleanly when `expected_previous` matches.
+        record.id = mid(11);
+        let serialized = crate::base::codec::serialize(&record).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_messages (id, group_id, epoch, state, storage_format, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    record.id.as_slice(),
+                    record.group_id.as_slice(),
+                    3i64,
+                    crate::message_state_to_i64(MessageState::PeelDeferred),
+                    serialized,
+                ],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .update_deferred_peel_lifecycle(
+                    &mid(11),
+                    &gid(1),
+                    EpochId(3),
+                    None,
+                    None,
+                    &updated,
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .update_deferred_peel_lifecycle(
+                    &mid(11),
+                    &gid(1),
+                    EpochId(3),
+                    Some(record.payload.as_slice()),
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_message(&mid(11)).unwrap().deferred_peel,
+            Some(updated.clone())
+        );
+
+        // Historical format-2 row whose stored JSON omits defaulted fields
+        // added later (pre-#1957 `live_context_attempts` /
+        // `last_live_context_fingerprint`) must still match decoded
+        // `expected_previous` and update cleanly.
+        record.id = mid(12);
+        store.put_message(&record).unwrap();
+        let pre_1957_json = br#"{"clock_instance_id":1,"first_observed_wall_ms":100,"residence_deadline_wall_ms":5100,"residence_deadline_monotonic_ms":5000,"wall_high_water_ms":100,"distinct_context_attempts":0,"last_context_fingerprint":null}"#;
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE cgka_messages SET deferred_peel = ?1 WHERE id = ?2",
+                params![pre_1957_json.as_slice(), mid(12).as_slice()],
+            )
+            .unwrap();
+        assert!(
+            store
+                .update_deferred_peel_lifecycle(
+                    &mid(12),
+                    &gid(1),
+                    EpochId(3),
+                    None,
+                    Some(&initial),
+                    &updated,
+                )
+                .unwrap(),
+            "historical format-2 JSON missing defaulted fields must update via decoded CAS fallback"
+        );
+        assert_eq!(
+            store.get_message(&mid(12)).unwrap().deferred_peel,
+            Some(updated)
+        );
+    }
+
+    #[test]
+    fn delete_deferred_peel_message_if_matches_guards_state_group_epoch_payload_and_legacy_format()
+    {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        store.put_group(&sample_group(gid(2), 0, 0)).unwrap();
+
+        let initial = DeferredPeelLifecycle {
+            clock_instance_id: 1,
+            first_observed_wall_ms: 100,
+            residence_deadline_wall_ms: 5_100,
+            residence_deadline_monotonic_ms: 5_000,
+            wall_high_water_ms: 100,
+            distinct_context_attempts: 0,
+            live_context_attempts: 0,
+            last_context_fingerprint: None,
+            last_live_context_fingerprint: None,
+        };
+        let mut stale = initial.clone();
+        stale.distinct_context_attempts = 1;
+
+        let mut record = MessageRecord {
+            id: mid(20),
+            group_id: gid(1),
+            epoch: EpochId(3),
+            state: MessageState::PeelDeferred,
+            payload: vec![0xAB; 256],
+            deferred_peel: Some(initial.clone()),
+        };
+        store.put_message(&record).unwrap();
+
+        // Wrong group, missing id, wrong epoch, wrong payload, or mismatched
+        // lifecycle must return false without deleting the row.
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(2),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(99),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(4),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    &[0xCD; 256],
+                    Some(&initial),
+                )
+                .unwrap(),
+            "in-place payload replacement must fail conditional delete"
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&stale),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    None,
+                )
+                .unwrap()
+        );
+        assert!(store.get_message(&mid(20)).is_ok());
+
+        // Matching format-2 row deletes cleanly without spuriously invalidating
+        // the active sweep's forward metadata cursor.
+        let gen_before = store.deferred_peel_metadata_generation().unwrap().unwrap();
+        assert!(
+            store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(20),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(matches!(
+            store.get_message(&mid(20)),
+            Err(StorageError::NotFound)
+        ));
+        assert_eq!(
+            store.deferred_peel_metadata_generation().unwrap().unwrap(),
+            gen_before
+        );
+
+        // Non-PeelDeferred row must never be deleted.
+        record.id = mid(21);
+        record.state = MessageState::Processed;
+        store.put_message(&record).unwrap();
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(21),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(store.get_message(&mid(21)).is_ok());
+
+        // Legacy storage_format = 1 row rejects mismatched epoch/payload/lifecycle
+        // and deletes cleanly when all guards match.
+        record.id = mid(22);
+        record.state = MessageState::PeelDeferred;
+        let serialized = crate::base::codec::serialize(&record).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_messages (id, group_id, epoch, state, storage_format, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    record.id.as_slice(),
+                    record.group_id.as_slice(),
+                    3i64,
+                    crate::message_state_to_i64(MessageState::PeelDeferred),
+                    serialized,
+                ],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(22),
+                    &gid(1),
+                    EpochId(3),
+                    &[0xCD; 256],
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(22),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&stale),
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(22),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap()
+        );
+        assert!(matches!(
+            store.get_message(&mid(22)),
+            Err(StorageError::NotFound)
+        ));
+
+        // Historical format-2 row whose stored JSON omits defaulted fields
+        // added later (pre-#1957) must delete via decoded CAS fallback.
+        record.id = mid(23);
+        store.put_message(&record).unwrap();
+        let pre_1957_json = br#"{"clock_instance_id":1,"first_observed_wall_ms":100,"residence_deadline_wall_ms":5100,"residence_deadline_monotonic_ms":5000,"wall_high_water_ms":100,"distinct_context_attempts":0,"last_context_fingerprint":null}"#;
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE cgka_messages SET deferred_peel = ?1 WHERE id = ?2",
+                params![pre_1957_json.as_slice(), mid(23).as_slice()],
+            )
+            .unwrap();
+        assert!(
+            store
+                .delete_deferred_peel_message_if_matches(
+                    &mid(23),
+                    &gid(1),
+                    EpochId(3),
+                    record.payload.as_slice(),
+                    Some(&initial),
+                )
+                .unwrap(),
+            "historical format-2 JSON missing defaulted fields must delete via decoded CAS fallback"
+        );
+        assert!(matches!(
+            store.get_message(&mid(23)),
+            Err(StorageError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn deferred_message_metadata_page_is_bounded_independent_of_backlog_size() {
+        use rusqlite::StatementStatus;
+
+        let measure = |backlog_rows: usize| -> (Vec<String>, i32, i32, i32, i32) {
+            let store = SqliteAccountStorage::in_memory().unwrap();
+            store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+            for i in 0..backlog_rows {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                let mut msg = sample_message(MessageId::new(id.to_vec()), gid(1), (i / 32) as u64);
+                msg.state = MessageState::PeelDeferred;
+                store.put_message(&msg).unwrap();
+            }
+            let conn = store.lock().unwrap();
+            let explain_sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::DEFERRED_MESSAGE_METADATA_NEXT_EPOCH_SQL
+            );
+            let mut explain_stmt = conn.prepare(&explain_sql).unwrap();
+            let plan: Vec<String> = explain_stmt
+                .query_map(
+                    params![
+                        gid(1).as_slice(),
+                        crate::message_state_to_i64(MessageState::PeelDeferred),
+                        -1i64,
+                        65i64,
+                    ],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+
+            let run_page = |after_epoch: i64| -> (usize, i32, i32) {
+                let mut stmt = conn
+                    .prepare(super::DEFERRED_MESSAGE_METADATA_NEXT_EPOCH_SQL)
+                    .unwrap();
+                let count = stmt
+                    .query_map(
+                        params![
+                            gid(1).as_slice(),
+                            crate::message_state_to_i64(MessageState::PeelDeferred),
+                            after_epoch,
+                            65i64,
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                    .count();
+                (
+                    count,
+                    stmt.get_status(StatementStatus::VmStep),
+                    stmt.get_status(StatementStatus::Sort),
+                )
+            };
+
+            let (first_count, first_steps, first_sorts) = run_page(-1);
+            assert_eq!(first_count, 65);
+            let (mid_count, mid_steps, mid_sorts) = run_page(4);
+            assert_eq!(mid_count, 65);
+            let (end_count, end_steps, end_sorts) = run_page(i64::MAX / 2);
+            assert_eq!(end_count, 0);
+            (
+                plan,
+                first_steps,
+                mid_steps,
+                end_steps,
+                first_sorts + mid_sorts + end_sorts,
+            )
+        };
+
+        let (plan_512, first_512, mid_512, end_512, sorts_512) = measure(512);
+        let (plan_1024, first_1024, mid_1024, end_1024, sorts_1024) = measure(1024);
+
+        assert_eq!(sorts_512, 0, "page query must never sort");
+        assert_eq!(sorts_1024, 0, "page query must never sort");
+        let joined = plan_1024.join(" | ");
+        assert!(
+            joined.contains("idx_cgka_messages_group_state_epoch"),
+            "expected idx_cgka_messages_group_state_epoch seek, got: {joined}"
+        );
+        assert!(
+            !joined.contains("LIST SUBQUERY") && !joined.contains("TEMP B-TREE"),
+            "page query must not materialize backlog or temp B-tree: {joined}"
+        );
+        assert_eq!(plan_512, plan_1024);
+        assert!(
+            (first_1024 - first_512).abs() <= 64,
+            "first-page VM steps scaled with backlog: 512={first_512}, 1024={first_1024}"
+        );
+        assert!(
+            (mid_1024 - mid_512).abs() <= 64,
+            "mid-page VM steps scaled with backlog: 512={mid_512}, 1024={mid_1024}"
+        );
+        assert!(
+            (end_1024 - end_512).abs() <= 64,
+            "empty end-page VM steps scaled with backlog: 512={end_512}, 1024={end_1024}"
+        );
+
+        // Inserting an earlier-epoch deferred row invalidates the metadata
+        // generation even AFTER the higher-epoch row has been retired.
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        let mut high = sample_message(mid(1), gid(1), 5);
+        high.state = MessageState::PeelDeferred;
+        store.put_message(&high).unwrap();
+        // Retire the higher-epoch row before the backdated arrival lands.
+        store
+            .update_message_state(&mid(1), MessageState::Processed)
+            .unwrap();
+        let gen_before = store.deferred_peel_metadata_generation().unwrap().unwrap();
+        let mut earlier = sample_message(mid(2), gid(1), 3);
+        earlier.state = MessageState::PeelDeferred;
+        store.put_message(&earlier).unwrap();
+        assert_ne!(
+            store.deferred_peel_metadata_generation().unwrap().unwrap(),
+            gen_before,
+            "earlier-epoch deferred arrival must invalidate active cursor generation even after higher-epoch row retired"
+        );
+
+        // Full listing (`list_deferred_message_metadata`) preserves documented
+        // insertion order across interleaved epochs.
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        for (id_byte, epoch) in [(1u8, 5u64), (2, 2), (3, 8)] {
+            let mut msg = sample_message(mid(id_byte), gid(1), epoch);
+            msg.state = MessageState::PeelDeferred;
+            store.put_message(&msg).unwrap();
+        }
+        let full_epochs: Vec<u64> = store
+            .list_deferred_message_metadata(&gid(1))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.epoch.0)
+            .collect();
+        assert_eq!(full_epochs, vec![5, 2, 8]);
+
+        // Same-epoch equality seek (`DEFERRED_MESSAGE_METADATA_SAME_EPOCH_SQL`)
+        // stays O(log N + limit) across different depths (0 vs 200 vs 800) in
+        // a 1,024-row single-epoch backlog with zero within-epoch prefix scan.
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        for i in 0..1024usize {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            let mut msg = sample_message(MessageId::new(id.to_vec()), gid(1), 7);
+            msg.state = MessageState::PeelDeferred;
+            store.put_message(&msg).unwrap();
+        }
+        let conn = store.lock().unwrap();
+        let same_plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::DEFERRED_MESSAGE_METADATA_SAME_EPOCH_SQL
+            ))
+            .unwrap()
+            .query_map(
+                params![
+                    gid(1).as_slice(),
+                    crate::message_state_to_i64(MessageState::PeelDeferred),
+                    7i64,
+                    800i64,
+                    65i64,
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let same_joined = same_plan.join(" | ");
+        assert!(
+            same_joined.contains("idx_cgka_messages_group_state_epoch")
+                && same_joined.contains("rowid>?"),
+            "expected direct (group_id, state, epoch, rowid>?) seek, got: {same_joined}"
+        );
+        let run_same_epoch = |after_order: i64| -> (usize, i32) {
+            let mut stmt = conn
+                .prepare(super::DEFERRED_MESSAGE_METADATA_SAME_EPOCH_SQL)
+                .unwrap();
+            let count = stmt
+                .query_map(
+                    params![
+                        gid(1).as_slice(),
+                        crate::message_state_to_i64(MessageState::PeelDeferred),
+                        7i64,
+                        after_order,
+                        65i64,
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                .count();
+            assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+            (count, stmt.get_status(StatementStatus::VmStep))
+        };
+        let (c0, s0) = run_same_epoch(0);
+        let (c200, s200) = run_same_epoch(200);
+        let (c800, s800) = run_same_epoch(800);
+        assert_eq!((c0, c200, c800), (65, 65, 65));
+        assert!(
+            (s200 - s0).abs() <= 64 && (s800 - s0).abs() <= 64,
+            "same-epoch VM steps scaled with cursor depth: d0={s0}, d200={s200}, d800={s800}"
+        );
+    }
+
+    #[test]
+    fn update_message_state_to_peel_deferred_invalidates_local_and_sibling_cursors() {
+        use cgka_traits::storage::{DeferredPeelGeneration, DeferredPeelGenerationStorage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-state-deferred-gen.db");
+        let key = crate::SqlCipherKey::raw([0x78; 32]);
+        let primary = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let sibling = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        primary.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+
+        // Older non-deferred rows (format-2 and legacy format-1) inserted
+        // strictly before the settled deferred row.
+        for (id_byte, epoch) in [(1u8, 2u64), (2, 2), (5, 2)] {
+            let mut row = sample_message(mid(id_byte), gid(1), epoch);
+            row.state = MessageState::Processed;
+            primary.put_message(&row).unwrap();
+        }
+        let mut legacy_row = sample_message(mid(4), gid(1), 1);
+        legacy_row.state = MessageState::Processed;
+        let legacy_blob = crate::base::codec::serialize(&legacy_row).unwrap();
+        primary
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_messages (id, group_id, epoch, state, storage_format, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    legacy_row.id.as_slice(),
+                    legacy_row.group_id.as_slice(),
+                    1i64,
+                    crate::message_state_to_i64(MessageState::Processed),
+                    legacy_blob,
+                ],
+            )
+            .unwrap();
+
+        let mut newer_deferred = sample_message(mid(3), gid(1), 5);
+        newer_deferred.state = MessageState::PeelDeferred;
+        primary.put_message(&newer_deferred).unwrap();
+
+        // Settle cursor past `mid(3)` (epoch 5) and arm the generation barrier.
+        let page = primary
+            .list_deferred_message_metadata_page(&gid(1), None, 64)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        let settled_cursor = page[0].0;
+        primary
+            .put_deferred_peel_generation(&DeferredPeelGeneration {
+                group_id: gid(1),
+                context_fingerprint: [0x21; 32],
+            })
+            .unwrap();
+
+        // 1. Original connection transitions older `mid(1)` into PeelDeferred:
+        //    both local and sibling generations must advance and block the
+        //    atomic tail check against the previously settled cursor.
+        let primary_gen_0 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_0 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        primary
+            .update_message_state(&mid(1), MessageState::PeelDeferred)
+            .unwrap();
+        let primary_gen_1 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_1 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            primary_gen_1, primary_gen_0,
+            "local transition into PeelDeferred must invalidate local cursor generation"
+        );
+        assert_ne!(
+            sibling_gen_1, sibling_gen_0,
+            "local transition into PeelDeferred must invalidate sibling cursor generation"
+        );
+        assert!(
+            !primary
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(primary_gen_0),
+                    Some(settled_cursor),
+                )
+                .unwrap(),
+            "stale primary generation must not clear barrier after older row became PeelDeferred"
+        );
+        assert!(
+            !sibling
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(sibling_gen_0),
+                    Some(settled_cursor),
+                )
+                .unwrap(),
+            "stale sibling generation must not clear barrier after older row became PeelDeferred"
+        );
+        assert!(primary.deferred_peel_generation(&gid(1)).unwrap().is_some());
+
+        // No-op `PeelDeferred -> PeelDeferred` and `NotFound` must not bump.
+        primary
+            .update_message_state(&mid(1), MessageState::PeelDeferred)
+            .unwrap();
+        assert!(matches!(
+            primary.update_message_state(&mid(99), MessageState::PeelDeferred),
+            Err(StorageError::NotFound)
+        ));
+        assert_eq!(
+            primary
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            primary_gen_1
+        );
+        assert_eq!(
+            sibling
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            sibling_gen_1
+        );
+
+        // 2. Sibling connection transitions older `mid(2)` into PeelDeferred:
+        //    both original and sibling generations must advance and block the
+        //    atomic tail check.
+        sibling
+            .update_message_state(&mid(2), MessageState::PeelDeferred)
+            .unwrap();
+        let primary_gen_2 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_2 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            primary_gen_2, primary_gen_1,
+            "sibling transition into PeelDeferred must invalidate original connection cursor generation"
+        );
+        assert_ne!(
+            sibling_gen_2, sibling_gen_1,
+            "sibling transition into PeelDeferred must invalidate sibling's own cursor generation"
+        );
+        assert!(
+            !primary
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(primary_gen_1),
+                    Some(settled_cursor),
+                )
+                .unwrap()
+        );
+        assert!(
+            !sibling
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(sibling_gen_1),
+                    Some(settled_cursor),
+                )
+                .unwrap()
+        );
+
+        // 3. Legacy storage_format = 1 row transitioned into PeelDeferred also
+        //    invalidates both connections.
+        primary
+            .update_message_state(&mid(4), MessageState::PeelDeferred)
+            .unwrap();
+        let primary_gen_3 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_3 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        assert_ne!(primary_gen_3, primary_gen_2);
+        assert_ne!(sibling_gen_3, sibling_gen_2);
+
+        // 4. Rolling back a transaction that transitions `mid(5)` into
+        //    PeelDeferred must roll back the durable epoch bump too.
+        let rollback: StorageResult<()> = primary.with_transaction(|tx| {
+            tx.update_message_state(&mid(5), MessageState::PeelDeferred)?;
+            Err(StorageError::Backend("abort transition".into()))
+        });
+        assert!(
+            matches!(&rollback, Err(StorageError::Backend(message)) if message == "abort transition"),
+            "{rollback:?}"
+        );
+        assert_eq!(
+            primary.get_message(&mid(5)).unwrap().state,
+            MessageState::Processed
+        );
+        assert_eq!(
+            sibling
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            sibling_gen_3,
+            "rolled-back PeelDeferred transition must not advance sibling generation"
+        );
+
+        // 5. Retiring a row out of PeelDeferred must NOT bump either generation.
+        let primary_gen_before_retire = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        primary
+            .update_message_state(&mid(1), MessageState::Processed)
+            .unwrap();
+        assert_eq!(
+            primary
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            primary_gen_before_retire
+        );
+        assert_eq!(
+            sibling
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            sibling_gen_3
+        );
     }
 }

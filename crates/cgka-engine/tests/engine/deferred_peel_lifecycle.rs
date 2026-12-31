@@ -5960,3 +5960,3117 @@ fn capacity_refused_smaller_same_id_redelivery_is_admitted_normally() {
         MessageState::PeelDeferred
     );
 }
+
+#[test]
+fn deferred_peel_retry_slices_bound_metadata_and_payload_io_across_restarts_and_arrivals() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static METADATA_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static FULL_LIST_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static GET_MESSAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static PUT_MESSAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static LIFECYCLE_UPDATE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+    fn trace_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            if (sql.contains("epoch = ?3 AND insert_order > ?4") && sql.contains("LIMIT ?5"))
+                || (sql.contains("epoch > ?3") && sql.contains("LIMIT ?4"))
+            {
+                METADATA_PAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("id, group_id, epoch, storage_format")
+                && sql.contains("ORDER BY insert_order")
+                && !sql.contains("LIMIT")
+            {
+                FULL_LIST_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("FROM cgka_messages WHERE id = ?1") {
+                GET_MESSAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("INSERT INTO cgka_messages") {
+                PUT_MESSAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("UPDATE cgka_messages") && sql.contains("SET deferred_peel = ?1")
+            {
+                LIFECYCLE_UPDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    for backlog_size in [512usize, 1_024usize] {
+        let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+            carol_behind_two_epochs();
+        let template = send_app(&mut alice, &group_id, "bounded-io-opaque-row");
+        let mut ids = Vec::with_capacity(backlog_size);
+        for index in 0..backlog_size {
+            let wrapped = rewrap(
+                template.clone(),
+                format!("bounded-io-{backlog_size}-{index}"),
+            );
+            assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+            ids.push(wrapped.id);
+        }
+
+        METADATA_PAGE_QUERIES.store(0, Ordering::Relaxed);
+        FULL_LIST_QUERIES.store(0, Ordering::Relaxed);
+        GET_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
+        PUT_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
+        LIFECYCLE_UPDATE_QUERIES.store(0, Ordering::Relaxed);
+        storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_sql))
+            .unwrap();
+
+        let slices = backlog_size.div_ceil(64);
+        for slice in 0..slices {
+            assert!(
+                carol
+                    .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000 + slice as u64)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+
+        let page_queries = METADATA_PAGE_QUERIES.load(Ordering::Relaxed);
+        let full_list_queries = FULL_LIST_QUERIES.load(Ordering::Relaxed);
+        let get_queries = GET_MESSAGE_QUERIES.load(Ordering::Relaxed);
+        let put_queries = PUT_MESSAGE_QUERIES.load(Ordering::Relaxed);
+        let lifecycle_updates = LIFECYCLE_UPDATE_QUERIES.load(Ordering::Relaxed);
+
+        // #5205: one bounded page query per slice plus one LIMIT 1 tail check
+        // on the final slice (instead of 2 full-backlog scans per slice), and
+        // at most one post-sweep wake-delay check (never O(slices) full scans).
+        assert!(
+            full_list_queries <= 1,
+            "expected <= 1 full-list query across {slices} slices for {backlog_size} rows, got {full_list_queries}"
+        );
+        // #5205: one bounded same-epoch page query per slice plus at most two
+        // next-epoch probes on the final slice and LIMIT 1 tail check (instead
+        // of 2 full-backlog scans per slice).
+        assert!(
+            page_queries <= slices + 4,
+            "expected <= {} bounded metadata queries for {backlog_size} rows, got {page_queries}",
+            slices + 4
+        );
+        // #5206: exactly 1 full-body read per row (down from 5) and 0 broad
+        // upserts (down from N), using guarded lifecycle-only updates instead.
+        assert_eq!(
+            get_queries, backlog_size,
+            "expected 1 full-body read per row for {backlog_size} rows, got {get_queries}"
+        );
+        assert_eq!(
+            put_queries, 0,
+            "expected 0 broad put_message upserts for lifecycle-only retries, got {put_queries}"
+        );
+        assert_eq!(
+            lifecycle_updates, backlog_size,
+            "expected 1 guarded lifecycle-only update per row, got {lifecycle_updates}"
+        );
+
+        for id in &ids {
+            let row = storage.get_message(id).unwrap();
+            assert_eq!(row.state, MessageState::PeelDeferred);
+            assert_eq!(row.deferred_peel.unwrap().distinct_context_attempts, 1);
+        }
+        assert!(
+            storage
+                .deferred_peel_generation(&group_id)
+                .unwrap()
+                .is_none(),
+            "generation barrier must clear once all {backlog_size} rows are attempted"
+        );
+    }
+
+    // Restart + new arrivals while a scheduled remainder is pending: every
+    // older row and newly arrived row is attempted once, and the generation
+    // completes cleanly.
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "restart-and-arrival");
+    let mut ids = Vec::new();
+    for index in 0..96 {
+        let wrapped = rewrap(template.clone(), format!("restart-initial-{index}"));
+        assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+        ids.push(wrapped.id);
+    }
+    // Run one 64-row slice, leaving 32 rows pending.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 2_000_000)
+        .unwrap();
+    // Arrive 16 new rows while the remainder is pending.
+    for index in 0..16 {
+        let wrapped = rewrap(template.clone(), format!("restart-arrival-{index}"));
+        assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+        ids.push(wrapped.id);
+    }
+    // Reopen a fresh engine on the same storage (simulated restart).
+    drop(carol);
+    let mut reopened = build_without_quiescence(
+        legacy_builder(b"carol", storage.clone()).peeler(Box::new(peeler)),
+    );
+    reopened.hydrate_all_stored_groups().unwrap();
+    for step in 0..4 {
+        reopened
+            .converge_and_drain_queued_outbound_intents(&group_id, 2_000_100 + step)
+            .unwrap();
+    }
+    for (idx, id) in ids.iter().enumerate() {
+        let row = storage.get_message(id).unwrap();
+        assert_eq!(row.state, MessageState::PeelDeferred);
+        assert_eq!(
+            row.deferred_peel.unwrap().distinct_context_attempts,
+            1,
+            "row {idx}/{} must be attempted once after restart",
+            ids.len()
+        );
+    }
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear once remainder and new arrivals finish"
+    );
+
+    // Mid-slice overwrite invalidation: overwriting an already-scanned row via
+    // `put_message` resets `retry_continuation` so the overwritten row is
+    // re-evaluated rather than skipped.
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "mid-slice-overwrite");
+    let mut ids = Vec::new();
+    for index in 0..96 {
+        let wrapped = rewrap(template.clone(), format!("overwrite-row-{index}"));
+        assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+        ids.push(wrapped.id);
+    }
+    // Slice 1 scans rows 0..64 and parks a continuation cursor after row 63.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 3_000_000)
+        .unwrap();
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+    // Overwrite row 0 with a reset lifecycle (0 attempts, no fingerprint) as
+    // if replaced in place while the continuation cursor is past it.
+    let mut reset_row = storage.get_message(&ids[0]).unwrap();
+    let mut reset_lc = reset_row.deferred_peel.clone().unwrap();
+    reset_lc.distinct_context_attempts = 0;
+    reset_lc.last_context_fingerprint = None;
+    reset_row.deferred_peel = Some(reset_lc);
+    storage.put_message(&reset_row).unwrap();
+    // Subsequent drains must detect the overwrite generation change, reset the
+    // cursor, and re-attempt row 0 along with rows 64..96.
+    for step in 0..3 {
+        carol
+            .converge_and_drain_queued_outbound_intents(&group_id, 3_000_010 + step)
+            .unwrap();
+    }
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .unwrap()
+            .distinct_context_attempts,
+        1,
+        "overwritten earlier row must be re-evaluated after cursor invalidation"
+    );
+
+    // Drained empty backlog: once all deferred rows are peeled, a follow-up
+    // drain issues zero deferred metadata page queries.
+    let (mut alice, mut carol, storage, _peeler, group_id, commit2, commit3) =
+        carol_behind_two_epochs();
+    let wrapped = send_app(&mut alice, &group_id, "drain-to-empty");
+    assert_deferred(carol.ingest(wrapped.clone()).unwrap());
+    // Catch Carol up to Alice's epoch so the deferred row peels and empties the
+    // deferred backlog.
+    carol.ingest(commit2).unwrap();
+    carol.ingest(commit3).unwrap();
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 4_000_000)
+        .unwrap();
+    assert_eq!(
+        storage.get_message(&wrapped.id).unwrap().state,
+        MessageState::Processed
+    );
+    METADATA_PAGE_QUERIES.store(0, Ordering::Relaxed);
+    GET_MESSAGE_QUERIES.store(0, Ordering::Relaxed);
+    storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_sql))
+        .unwrap();
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 4_000_001)
+        .unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(
+        METADATA_PAGE_QUERIES.load(Ordering::Relaxed) <= 1,
+        "second drain after emptying deferred backlog must do at most one empty-check probe"
+    );
+    assert_eq!(
+        GET_MESSAGE_QUERIES.load(Ordering::Relaxed),
+        0,
+        "second drain after emptying deferred backlog must read zero message bodies"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn normalization_cas_miss_preserves_concurrent_replacement_and_rescans() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use storage_sqlite::SqlCipherKey;
+
+    struct HookState {
+        fired: bool,
+        sibling: SqliteAccountStorage,
+        replacement: MessageRecord,
+    }
+
+    static HOOK: Mutex<Option<HookState>> = Mutex::new(None);
+
+    fn trace_replace_on_metadata_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Profile(stmt, _) = event
+            && stmt
+                .sql()
+                .contains("SELECT insert_order, id, group_id, epoch, storage_format")
+        {
+            let mut guard = HOOK.lock().unwrap();
+            if let Some(state) = guard.as_mut()
+                && !state.fired
+            {
+                state.fired = true;
+                state.sibling.put_message(&state.replacement).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("cas-miss-normalize.sqlite");
+    let key = SqlCipherKey::raw([0x63; 32]);
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+
+    let msg = send_app(&mut alice, &group_id, "cas-miss-expired-row");
+    let msg_id = msg.id.clone();
+    assert_deferred(carol.ingest(msg).unwrap());
+    // Sweep once so the row has `last_context_fingerprint = Some(...)`.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_100)
+        .unwrap();
+    let before_restart = storage.get_message(&msg_id).unwrap();
+    assert_eq!(
+        before_restart
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+
+    // Restart Carol (new `clock_instance_id`) well past the row's residence
+    // deadline so normalization sees it as expired.
+    drop(carol);
+    storage.close().unwrap();
+    drop(storage);
+
+    let expired_wall = 1_700_000_000_000 + 30 * 24 * 60 * 60 * 1_000;
+    let restarted_clock = ManualConvergenceClock::new(5_000_000, expired_wall);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let mut carol = build_without_quiescence(
+        legacy_builder(b"carol", storage.clone())
+            .peeler(Box::new(peeler))
+            .convergence_clock(Arc::new(restarted_clock)),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+
+    // Prepare a fresh, non-expired replacement written by the sibling right
+    // after primary reads the stale metadata page and before normalization CAS.
+    let mut replacement = before_restart;
+    replacement.deferred_peel = Some(cgka_traits::message::DeferredPeelLifecycle {
+        clock_instance_id: 999_999,
+        first_observed_wall_ms: expired_wall,
+        residence_deadline_wall_ms: expired_wall + 7 * 24 * 60 * 60 * 1_000,
+        residence_deadline_monotonic_ms: 5_000_000 + 7 * 24 * 60 * 60 * 1_000,
+        wall_high_water_ms: expired_wall,
+        distinct_context_attempts: 0,
+        live_context_attempts: 0,
+        last_context_fingerprint: None,
+        last_live_context_fingerprint: None,
+    });
+
+    *HOOK.lock().unwrap() = Some(HookState {
+        fired: false,
+        sibling,
+        replacement: replacement.clone(),
+    });
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(trace_replace_on_metadata_read),
+        )
+        .unwrap();
+
+    // `converge_and_drain_queued_outbound_intents` loops on Pending: pass 1
+    // hits the normalization CAS miss and returns Pending without releasing
+    // the replacement row; pass 2 rescans fresh metadata and attempts the
+    // replacement once.
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 5_000_100)
+        .unwrap();
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = HOOK.lock().unwrap().take().unwrap().fired;
+    assert!(
+        fired,
+        "sibling overwrite hook must have fired during metadata read"
+    );
+
+    let survived = storage
+        .get_message(&msg_id)
+        .expect("replacement row must survive normalization CAS miss instead of being released");
+    assert_eq!(survived.state, MessageState::PeelDeferred);
+    assert_eq!(
+        survived
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1,
+        "rescan after normalization CAS miss must preserve and attempt the replacement row once"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn residence_expiry_sweep_stays_pending_when_sibling_replaces_row_after_payload_read() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use storage_sqlite::SqlCipherKey;
+
+    struct HookState {
+        fired: bool,
+        sibling: SqliteAccountStorage,
+        replacement: MessageRecord,
+    }
+
+    static HOOK: Mutex<Option<HookState>> = Mutex::new(None);
+
+    fn trace_replace_after_payload_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Profile(stmt, _) = event
+            && stmt.sql().contains("FROM cgka_messages WHERE id = ?1")
+        {
+            let mut guard = HOOK.lock().unwrap();
+            if let Some(state) = guard.as_mut()
+                && !state.fired
+            {
+                state.fired = true;
+                state.sibling.put_message(&state.replacement).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("residence-expiry-sibling-replace.sqlite");
+    let key = SqlCipherKey::raw([0x64; 32]);
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+
+    let msg = send_app(&mut alice, &group_id, "residence-expiry-replaced-row");
+    let msg_id = msg.id.clone();
+    assert_deferred(carol.ingest(msg).unwrap());
+
+    // First sweep stamps `last_context_fingerprint = Some(context.full)`.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let _ = carol.drain_pending_convergence_groups();
+    let stamped = storage.get_message(&msg_id).unwrap();
+    let stamped_lifecycle = stamped.deferred_peel.as_ref().unwrap().clone();
+    assert_eq!(stamped_lifecycle.distinct_context_attempts, 1);
+
+    // Advance past the residence deadline on the same clock instance so the
+    // fast-path residence-expiry sweep selects this row for release.
+    let delta_ms = 30 * 24 * 60 * 60 * 1_000;
+    clock.advance_ms(delta_ms);
+    let expired_mono = 1_000_000 + delta_ms;
+    let expired_wall = 1_700_000_000_000 + delta_ms;
+
+    let mut replacement = stamped;
+    replacement.deferred_peel = Some(cgka_traits::message::DeferredPeelLifecycle {
+        clock_instance_id: stamped_lifecycle.clock_instance_id,
+        first_observed_wall_ms: expired_wall,
+        residence_deadline_wall_ms: expired_wall + 7 * 24 * 60 * 60 * 1_000,
+        residence_deadline_monotonic_ms: expired_mono + 7 * 24 * 60 * 60 * 1_000,
+        wall_high_water_ms: expired_wall,
+        distinct_context_attempts: 0,
+        live_context_attempts: 0,
+        last_context_fingerprint: None,
+        last_live_context_fingerprint: None,
+    });
+
+    *HOOK.lock().unwrap() = Some(HookState {
+        fired: false,
+        sibling,
+        replacement: replacement.clone(),
+    });
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(trace_replace_after_payload_read),
+        )
+        .unwrap();
+
+    let progressed = carol.retry_deferred_peels(&group_id).unwrap();
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = HOOK.lock().unwrap().take().unwrap().fired;
+    assert!(
+        fired,
+        "sibling overwrite hook must have fired after payload read"
+    );
+
+    assert_eq!(
+        progressed, 0,
+        "failed conditional delete must not be counted as released"
+    );
+    assert!(
+        carol.drain_pending_convergence_groups().contains(&group_id),
+        "residence-expiry sweep must schedule another pass when conditional delete preserves a sibling replacement"
+    );
+
+    let survived = storage
+        .get_message(&msg_id)
+        .expect("replacement row must survive residence-expiry CAS miss");
+    assert_eq!(survived.state, MessageState::PeelDeferred);
+    assert_eq!(
+        survived
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        0
+    );
+
+    // Follow-up pass retries the preserved replacement row cleanly.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let retried = storage.get_message(&msg_id).unwrap();
+    assert_eq!(
+        retried
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn foreground_budget_exhaustion_after_paging_records_full_group_backlog() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn advance_on_second_metadata_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            let count = PAGE_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 2
+                && let Some(clock) = CLOCK_HOOK.lock().unwrap().as_ref()
+            {
+                clock.advance_ms(50);
+            }
+        }
+    }
+
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "multi-page-backlog");
+    // Two full already-attempted pages (128 rows) plus 10 unattempted rows on
+    // page 3 (138 total), all on the same warm engine so tracked group usage
+    // (`deferred_rows`) is initialized and tested directly.
+    let attempted_rows = 128usize;
+    let unattempted_rows = 10usize;
+    let total_rows = attempted_rows + unattempted_rows;
+    let mut first_id = None;
+    for index in 0..attempted_rows {
+        let wrapped = rewrap(template.clone(), format!("multi-page-backlog-{index}"));
+        if first_id.is_none() {
+            first_id = Some(wrapped.id.clone());
+        }
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    // Sweep both full pages so rows 0..128 are marked attempted under the
+    // current context.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
+    for index in attempted_rows..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("multi-page-backlog-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+
+    // Invalidate the saved `retry_continuation` on the SAME warm engine by
+    // bumping metadata generation without reopening, so `send` starts from
+    // page 1 (all attempted), advances into the paging loop for page 2 (all
+    // attempted), and hits the foreground timeout exit inside the paging loop
+    // before reading page 3 or attempting any row.
+    let row0 = storage.get_message(first_id.as_ref().unwrap()).unwrap();
+    storage.put_message(&row0).unwrap();
+
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    peeler.gated_attempts.store(0, Ordering::SeqCst);
+    PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(advance_on_second_metadata_page),
+        )
+        .unwrap();
+
+    carol.set_foreground_deferred_peel_budget(10, 4);
+    assert!(matches!(
+        carol
+            .send(app_intent(&carol, &group_id, "queued foreground send"))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *CLOCK_HOOK.lock().unwrap() = None;
+
+    assert_eq!(
+        PAGE_QUERIES.load(Ordering::SeqCst),
+        2,
+        "foreground send must read page 1, enter the paging loop for page 2, and exit before page 3"
+    );
+    assert_eq!(
+        peeler.gated_attempts.load(Ordering::SeqCst),
+        0,
+        "foreground sweep must exit via paged timeout before attempting any row"
+    );
+    let snap = carol.engine_metrics();
+    assert!(
+        snap.foreground_deferred_backlog.sample_count() >= 1,
+        "foreground deferred sweep must record backlog metric"
+    );
+    assert!(
+        snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
+        "expected recorded foreground backlog >= {total_rows}, got {:?}",
+        snap.foreground_deferred_backlog
+    );
+}
+
+#[test]
+fn foreground_send_after_restart_records_full_group_backlog_before_any_new_row() {
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "restart-backlog");
+    let total_rows = 100usize;
+    for index in 0..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(template.clone(), format!("restart-backlog-{index}")))
+                .unwrap(),
+        );
+    }
+
+    // Reopen `carol` cleanly without ingesting any new row: tracked usage is
+    // uninitialized (`deferred_rows == 0`) and page 1 (64 rows) needs restart
+    // lifecycle rebasing (`NormalizationPending`). The foreground metric must
+    // still report the full 100-row group backlog, not 64.
+    drop(carol);
+    let mut carol = build_epoch_sealed_client_with_storage_and_peeler(
+        b"carol",
+        storage,
+        peeler.clone(),
+        peeler.clock.clone(),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+
+    assert!(matches!(
+        carol
+            .send(app_intent(
+                &carol,
+                &group_id,
+                "foreground send right after restart"
+            ))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+
+    let snap = carol.engine_metrics();
+    assert!(
+        snap.foreground_deferred_backlog.sample_count() >= 1,
+        "foreground deferred sweep after restart must record backlog metric"
+    );
+    assert!(
+        snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
+        "expected recorded foreground backlog >= {total_rows} after restart, got {:?}",
+        snap.foreground_deferred_backlog
+    );
+}
+
+#[test]
+fn foreground_send_after_restart_and_partial_background_retry_records_full_backlog() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RESUME_CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static RESUME_CURSOR_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static RESUME_INITIAL_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn expire_on_resumed_norm_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql.contains("LIMIT")
+        {
+            if sql.contains("epoch = ?3 AND insert_order > ?4") {
+                let count = RESUME_CURSOR_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 1
+                    && let Some(clock) = RESUME_CLOCK_HOOK.lock().unwrap().as_ref()
+                {
+                    clock.advance_ms(50);
+                }
+            } else if sql.contains("epoch > ?3") {
+                RESUME_INITIAL_QUERIES.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "restart-partial-bg");
+    let total_rows = 140usize;
+    for index in 0..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("restart-partial-bg-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+
+    // Reopen `carol` so account usage is uninitialized, then run one partial
+    // background sweep that normalizes page 1 (64 rows) and saves a
+    // `normalization_continuation` at page 1's tail while
+    // `deferred_peel_account.counted` is still false.
+    drop(carol);
+    let mut carol = build_epoch_sealed_client_with_storage_and_peeler(
+        b"carol",
+        storage.clone(),
+        peeler.clone(),
+        peeler.clock.clone(),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
+
+    // Advance the manual clock past the 10 ms foreground budget on the resumed
+    // normalization page so `send` must return `BudgetExhausted` immediately
+    // (no extra convergence pass), preserve the cursor, and still record the
+    // full 140-row backlog.
+    RESUME_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    RESUME_INITIAL_QUERIES.store(0, Ordering::SeqCst);
+    *RESUME_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_resumed_norm_page),
+        )
+        .unwrap();
+    carol.set_foreground_deferred_peel_budget(10, 4);
+    assert!(matches!(
+        carol
+            .send(app_intent(
+                &carol,
+                &group_id,
+                "foreground send after partial background retry"
+            ))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+    assert_eq!(
+        RESUME_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "foreground send must resume from the saved cursor and stop after one page"
+    );
+    assert_eq!(
+        RESUME_INITIAL_QUERIES.load(Ordering::SeqCst),
+        0,
+        "foreground send must not restart from page 1"
+    );
+
+    // A follow-up retry slice must still resume via the preserved cursor rather
+    // than rescanning from page 1.
+    *RESUME_CLOCK_HOOK.lock().unwrap() = None;
+    RESUME_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    RESUME_INITIAL_QUERIES.store(0, Ordering::SeqCst);
+    carol.retry_deferred_peels(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(
+        RESUME_CURSOR_QUERIES.load(Ordering::SeqCst) >= 1,
+        "follow-up retry must resume from the cursor preserved across foreground timeout"
+    );
+
+    let snap = carol.engine_metrics();
+    assert_eq!(
+        snap.foreground_deferred_backlog.sample_count(),
+        1,
+        "foreground deferred sweep must run exactly one pass before yielding"
+    );
+    assert_eq!(
+        snap.foreground_deferred_budget_exhausted, 1,
+        "expired foreground normalization must record BudgetExhausted"
+    );
+    assert_eq!(
+        snap.foreground_deferred_normalization_pending, 0,
+        "expired foreground normalization must not report NormalizationPending"
+    );
+    assert!(
+        snap.foreground_deferred_backlog.approx_percentile(1.0) >= Some(total_rows as u64),
+        "expected recorded foreground backlog >= {total_rows} after partial background retry, got {:?}",
+        snap.foreground_deferred_backlog
+    );
+}
+
+#[test]
+fn foreground_send_already_attempted_loop_normalization_timeout_returns_budget_exhausted() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LOOP_CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static LOOP_CURSOR_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn expire_on_second_page_cursor_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql.contains("epoch = ?3 AND insert_order > ?4")
+            && sql.contains("LIMIT")
+        {
+            let count = LOOP_CURSOR_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(clock) = LOOP_CLOCK_HOOK.lock().unwrap().as_ref()
+            {
+                clock.advance_ms(50);
+            }
+        }
+    }
+
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "loop-norm-timeout");
+    // Page 1 (64 rows) will be attempted and normalized; page 2 (20 rows) will
+    // be left unnormalized across a restart with no normalization continuation.
+    let total_rows = 84usize;
+    for index in 0..total_rows {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("loop-norm-timeout-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+    // Attempt page 1 (64 rows) so page 1 has the current peel context
+    // fingerprint, while page 2 remains unattempted.
+    carol.retry_deferred_peels(&group_id).unwrap();
+
+    // Reopen `carol` cleanly so all rows need restart rebasing, then run
+    // `deferred_peel_cutoff_delay_ms` which normalizes page 1 (64 rows) without
+    // setting `normalization_continuation`. Page 1 is now normalized + already
+    // attempted; page 2 still has 20 unnormalized rows (> foreground row limit 4).
+    drop(carol);
+    let mut carol = build_epoch_sealed_client_with_storage_and_peeler(
+        b"carol",
+        storage.clone(),
+        peeler.clone(),
+        peeler.clock.clone(),
+    );
+    carol.hydrate_all_stored_groups().unwrap();
+    let _ = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+
+    // Expire the 10 ms foreground budget when the already-attempted paging loop
+    // reads page 2. `send` must return `BudgetExhausted` on that single pass
+    // instead of returning `Pending` and starting a second convergence pass.
+    LOOP_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    *LOOP_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_second_page_cursor_read),
+        )
+        .unwrap();
+    carol.set_foreground_deferred_peel_budget(10, 4);
+    assert!(matches!(
+        carol
+            .send(app_intent(
+                &carol,
+                &group_id,
+                "foreground send hitting already-attempted loop normalization timeout"
+            ))
+            .unwrap(),
+        SendResult::Queued { .. }
+    ));
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *LOOP_CLOCK_HOOK.lock().unwrap() = None;
+
+    assert_eq!(
+        LOOP_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "already-attempted paging loop must stop after the expired page-2 read with no extra pass"
+    );
+    let snap = carol.engine_metrics();
+    assert_eq!(
+        snap.foreground_deferred_backlog.sample_count(),
+        1,
+        "foreground deferred sweep must run exactly one pass"
+    );
+    assert_eq!(
+        snap.foreground_deferred_budget_exhausted, 1,
+        "expired already-attempted loop normalization must record BudgetExhausted"
+    );
+    assert_eq!(
+        snap.foreground_deferred_normalization_pending, 0,
+        "expired already-attempted loop normalization must not record NormalizationPending"
+    );
+}
+
+#[test]
+fn deferred_peel_cutoff_delay_bounds_metadata_io_across_draining_slices_and_idle() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    static FULL_LIST_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+    fn trace_scheduler_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            if (sql.contains("epoch = ?3 AND insert_order > ?4") && sql.contains("LIMIT ?5"))
+                || (sql.contains("epoch > ?3") && sql.contains("LIMIT ?4"))
+            {
+                PAGE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            } else if sql.contains("id, group_id, epoch, storage_format")
+                && sql.contains("ORDER BY insert_order")
+                && !sql.contains("LIMIT")
+            {
+                FULL_LIST_QUERIES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "cutoff-delay-bounded");
+    let backlog_size = 512usize;
+    for index in 0..backlog_size {
+        assert_deferred(
+            carol
+                .ingest(rewrap(
+                    template.clone(),
+                    format!("cutoff-delay-bounded-{index}"),
+                ))
+                .unwrap(),
+        );
+    }
+
+    PAGE_QUERIES.store(0, Ordering::Relaxed);
+    FULL_LIST_QUERIES.store(0, Ordering::Relaxed);
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_scheduler_sql),
+        )
+        .unwrap();
+
+    // Alternate background draining slices with `deferred_peel_cutoff_delay_ms`,
+    // mirroring the account worker's `convergence_schedule_state` wake loop.
+    let slices = backlog_size.div_ceil(64);
+    for slice in 0..slices {
+        let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+        let delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+        if slice + 1 < slices {
+            assert_eq!(
+                delay,
+                Some(0),
+                "mid-drain readiness must stay immediately ready on slice {slice}"
+            );
+        } else {
+            assert!(
+                delay.is_some_and(|ms| ms > 0),
+                "settled group readiness must report positive residence delay, got {delay:?}"
+            );
+        }
+    }
+
+    // Repeated idle readiness checks must hit EOF in a single bounded probe
+    // using the saved continuation.
+    let before_idle_pages = PAGE_QUERIES.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        let delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+        assert!(delay.is_some_and(|ms| ms > 0));
+    }
+    let idle_pages = PAGE_QUERIES.load(Ordering::Relaxed) - before_idle_pages;
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+
+    assert_eq!(
+        FULL_LIST_QUERIES.load(Ordering::Relaxed),
+        0,
+        "draining + cutoff-delay scheduling must never issue full unpaged metadata scans"
+    );
+    assert!(
+        idle_pages <= 6,
+        "3 idle cutoff-delay checks should use at most 2 probes each via continuation, got {idle_pages}"
+    );
+    let total_pages = PAGE_QUERIES.load(Ordering::Relaxed);
+    assert!(
+        total_pages <= slices * 4 + 8,
+        "draining + cutoff-delay scheduling should stay linear in slices, got {total_pages} page queries for {slices} slices"
+    );
+}
+
+#[test]
+fn residence_expiry_releasing_all_rows_under_barrier_reschedules_and_clears_barrier() {
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+
+    let msg = send_app(&mut alice, &group_id, "barrier-residence-expiry");
+    let msg_id = msg.id.clone();
+    assert_deferred(carol.ingest(msg).unwrap());
+
+    // First sweep stamps `last_context_fingerprint = Some(context.full)`.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let _ = carol.drain_pending_convergence_groups();
+    let fingerprint = storage
+        .get_message(&msg_id)
+        .unwrap()
+        .deferred_peel
+        .unwrap()
+        .last_context_fingerprint
+        .unwrap();
+
+    // Arm a durable deferred-peel generation barrier, then expire the lone
+    // row's residence deadline so the residence-expiry fast path releases every
+    // listed row while the barrier is still armed.
+    storage
+        .put_deferred_peel_generation(&cgka_traits::storage::DeferredPeelGeneration {
+            group_id: group_id.clone(),
+            context_fingerprint: fingerprint,
+        })
+        .unwrap();
+    clock.advance_ms(30 * 24 * 60 * 60 * 1_000);
+
+    let released = carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(released, 1, "expired row must be released");
+    assert!(
+        carol.drain_pending_convergence_groups().contains(&group_id),
+        "releasing the final row under an active generation barrier must reschedule the group"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier remains armed until the follow-up empty sweep clears it"
+    );
+
+    // Follow-up sweep sees the empty backlog and clears the barrier cleanly.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "follow-up sweep must clear the generation barrier once no deferred rows remain"
+    );
+}
+
+#[test]
+fn background_paging_loops_honor_expired_deadline_without_scanning_to_eof() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static BG_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static BG_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn count_and_expire_on_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            let count = BG_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(clock) = BG_HOOK.lock().unwrap().as_ref()
+            {
+                // Advance past the background slice deadline right after page 1.
+                clock.advance_ms(60_000);
+            }
+        }
+    }
+
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "bg-deadline-bound");
+    // 5 full pages (320 rows) so an unbounded scan to EOF would issue >= 5 page queries.
+    let total_rows = 320usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for index in 0..total_rows {
+        let wrapped = rewrap(template.clone(), format!("bg-deadline-bound-{index}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    // Sweep all 5 pages so every row is normalized and marked attempted under
+    // the current context.
+    for _ in 0..8 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+
+    // 1. Normalization lookahead loop: clear `deferred_peel` on row 0 only
+    //    (so page 1 has 1 unnormalized row and pages 2..5 are already
+    //    normalized). Expiring the deadline after page 1 must stop the
+    //    lookahead immediately instead of scanning pages 2..5.
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel = None;
+    storage.put_message(&row0).unwrap();
+
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *BG_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_and_expire_on_page),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *BG_HOOK.lock().unwrap() = None;
+    let norm_pages = BG_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&norm_pages),
+        "normalization lookahead must read page 1 and honor expired background deadline (got {norm_pages} page queries for 5-page backlog)"
+    );
+
+    // 1b. Resumed normalization continuation: pages 2..5 are already normalized
+    //     (`to_persist` stays empty), so expiring the deadline right after the
+    //     first resumed page (page 2) must still stop via `read_any_page` and
+    //     advance the cursor rather than scanning pages 3..5 to EOF.
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *BG_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_and_expire_on_page),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *BG_HOOK.lock().unwrap() = None;
+    let resumed_norm_pages = BG_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&resumed_norm_pages),
+        "resumed normalization slice must honor expired deadline even when trailing pages need no writes (got {resumed_norm_pages} page queries)"
+    );
+
+    // 2. Already-attempted scan loop: after re-normalizing row 0 above, drop
+    //    continuation so the next background slice starts at page 1 (all
+    //    already normalized & attempted on pages 1..5) and expires after page
+    //    1. Saving the continuation at page 1's tail must stop the scan instead
+    //    of paging to EOF, and the following slice must resume past page 1.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let row0_again = storage.get_message(&ids[0]).unwrap();
+    storage.put_message(&row0_again).unwrap();
+
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    *BG_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_and_expire_on_page),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *BG_HOOK.lock().unwrap() = None;
+    let scan_pages = BG_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&scan_pages),
+        "already-attempted background scan must read page 1 and honor expired deadline once continuation can be saved (got {scan_pages} page queries for 5-page backlog)"
+    );
+
+    // Follow-up slice without deadline expiration resumes from the saved
+    // continuation past page 1: its very first page query uses the same-epoch
+    // cursor (`epoch = ?3 AND insert_order > ?4`) rather than scanning from the
+    // start (`epoch > ?3`), and finishes the remaining 4 pages (pages 2..5)
+    // with exactly 4 cursor page queries instead of restarting from page 1.
+    static FIRST_QUERY_WAS_CURSOR_RESUME: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static CURSOR_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn record_resume_queries(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            let prev = BG_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst);
+            if sql.contains("epoch = ?3 AND insert_order > ?4") {
+                CURSOR_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst);
+                if prev == 0 {
+                    FIRST_QUERY_WAS_CURSOR_RESUME.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    BG_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    CURSOR_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    FIRST_QUERY_WAS_CURSOR_RESUME.store(false, Ordering::SeqCst);
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(record_resume_queries),
+        )
+        .unwrap();
+    let _ = carol.advance_convergence_inputs(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let cursor_pages = CURSOR_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        FIRST_QUERY_WAS_CURSOR_RESUME.load(Ordering::SeqCst),
+        "follow-up slice must resume from saved cursor instead of restarting from page 1"
+    );
+    assert_eq!(
+        cursor_pages, 4,
+        "follow-up slice must read only remaining pages 2..5 via cursor (got {cursor_pages})"
+    );
+}
+
+#[test]
+fn deferred_peel_sweep_handles_concurrent_sibling_delete_and_transition() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use storage_sqlite::SqlCipherKey;
+
+    struct SiblingMutationHook {
+        fired: bool,
+        sibling: SqliteAccountStorage,
+        processed_row: MessageRecord,
+        deleted_id: MessageId,
+    }
+
+    static HOOK: Mutex<Option<SiblingMutationHook>> = Mutex::new(None);
+
+    fn mutate_after_metadata_page_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Profile(stmt, _) = event
+            && stmt.sql().contains("epoch > ?3")
+            && stmt.sql().contains("LIMIT")
+        {
+            let mut guard = HOOK.lock().unwrap();
+            if let Some(state) = guard.as_mut()
+                && !state.fired
+            {
+                state.fired = true;
+                state.sibling.put_message(&state.processed_row).unwrap();
+                state.sibling.delete_message(&state.deleted_id).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("concurrent-sibling-sweep.sqlite");
+    let key = SqlCipherKey::raw([0x65; 32]);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let carol_peeler = CountingEpochGatePeeler::default();
+    let carol_client = build_without_quiescence(
+        legacy_builder(b"carol", storage.clone()).peeler(Box::new(carol_peeler.clone())),
+    );
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with((carol_client, storage, carol_peeler));
+
+    let template = send_app(&mut alice, &group_id, "sibling-race");
+    let msg_processed = rewrap(template.clone(), "sibling-transitioned-processed");
+    let msg_deleted = rewrap(template.clone(), "sibling-deleted");
+    let msg_surviving = rewrap(template, "surviving-deferred");
+    for msg in [&msg_processed, &msg_deleted, &msg_surviving] {
+        assert_deferred(carol.ingest(msg.clone()).unwrap());
+    }
+
+    let mut processed_row = storage.get_message(&msg_processed.id).unwrap();
+    processed_row.state = MessageState::Processed;
+    processed_row.deferred_peel = None;
+
+    *HOOK.lock().unwrap() = Some(SiblingMutationHook {
+        fired: false,
+        sibling,
+        processed_row,
+        deleted_id: msg_deleted.id.clone(),
+    });
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(mutate_after_metadata_page_read),
+        )
+        .unwrap();
+
+    // Must not abort with StorageError::NotFound or panic on deferred_peel == None.
+    carol.retry_deferred_peels(&group_id).unwrap();
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = HOOK.lock().unwrap().take().unwrap().fired;
+    assert!(fired, "sibling mutation hook must have fired");
+
+    let after_processed = storage.get_message(&msg_processed.id).unwrap();
+    assert_eq!(after_processed.state, MessageState::Processed);
+    assert_eq!(after_processed.deferred_peel, None);
+    assert!(matches!(
+        storage.get_message(&msg_deleted.id),
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(
+        storage
+            .get_message(&msg_surviving.id)
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1,
+        "surviving deferred row must still be attempted in the same sweep"
+    );
+    assert!(
+        carol.drain_pending_convergence_groups().contains(&group_id),
+        "concurrent metadata change must schedule a follow-up sweep"
+    );
+
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "follow-up sweep must settle and clear the generation barrier"
+    );
+}
+
+#[test]
+fn deferred_peel_sweep_skips_reingest_when_sibling_consumes_final_allowance() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use storage_sqlite::SqlCipherKey;
+
+    struct SiblingAttemptHook {
+        fired: bool,
+        sibling: SqliteAccountStorage,
+        target_id: MessageId,
+        expected_budget: u32,
+        context_fp: [u8; 32],
+    }
+
+    static HOOK: Mutex<Option<SiblingAttemptHook>> = Mutex::new(None);
+
+    fn sibling_completes_attempt_after_page_read(event: TraceEvent<'_>) {
+        if let TraceEvent::Profile(stmt, _) = event
+            && stmt.sql().contains("epoch > ?3")
+            && stmt.sql().contains("LIMIT")
+        {
+            let mut guard = HOOK.lock().unwrap();
+            if let Some(state) = guard.as_mut()
+                && !state.fired
+            {
+                state.fired = true;
+                let mut record = state.sibling.get_message(&state.target_id).unwrap();
+                let mut lc = record.deferred_peel.clone().unwrap();
+                lc.distinct_context_attempts = state.expected_budget;
+                lc.live_context_attempts = state.expected_budget;
+                lc.last_context_fingerprint = Some(state.context_fp);
+                lc.last_live_context_fingerprint = Some(state.context_fp);
+                record.deferred_peel = Some(lc);
+                state.sibling.put_message(&record).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("sibling-final-allowance.sqlite");
+    let key = SqlCipherKey::raw([0x66; 32]);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let carol_peeler = CountingEpochGatePeeler::default();
+    let carol_client = build_without_quiescence(
+        legacy_builder(b"carol", storage.clone()).peeler(Box::new(carol_peeler.clone())),
+    );
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with((carol_client, storage, carol_peeler));
+    carol.set_deferred_peel_retry_budget(2);
+
+    let template = send_app(&mut alice, &group_id, "sibling-final-budget");
+    let msg = rewrap(template, "sibling-final-budget-row");
+    assert_deferred(carol.ingest(msg.clone()).unwrap());
+
+    // First sweep consumes attempt 1 of 2 and records the initial context
+    // fingerprint; advance the context so the next sweep selects the row with
+    // `live_context_attempts == 1` (one attempt remaining).
+    carol.retry_deferred_peels(&group_id).unwrap();
+    let first_fp = storage
+        .get_message(&msg.id)
+        .unwrap()
+        .deferred_peel
+        .unwrap()
+        .last_context_fingerprint
+        .unwrap();
+
+    // Create a genuinely new context by advancing alice one commit and
+    // delivering a different context fingerprint to carol, OR reset the stored
+    // fingerprint to None while leaving live_context_attempts == 1 so the sweep
+    // treats the current context as unattempted for this row.
+    let mut pre = storage.get_message(&msg.id).unwrap();
+    let mut pre_lc = pre.deferred_peel.clone().unwrap();
+    assert_eq!(pre_lc.live_context_attempts, 1);
+    pre_lc.last_context_fingerprint = None;
+    pre_lc.last_live_context_fingerprint = None;
+    pre.deferred_peel = Some(pre_lc);
+    storage.put_message(&pre).unwrap();
+
+    *HOOK.lock().unwrap() = Some(SiblingAttemptHook {
+        fired: false,
+        sibling,
+        target_id: msg.id.clone(),
+        expected_budget: 2,
+        context_fp: first_fp,
+    });
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(sibling_completes_attempt_after_page_read),
+        )
+        .unwrap();
+
+    carol.retry_deferred_peels(&group_id).unwrap();
+
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    let fired = HOOK.lock().unwrap().take().unwrap().fired;
+    assert!(fired, "sibling attempt hook must have fired");
+
+    // The sibling consumed attempt 2/2 for `first_fp` between the page read
+    // and payload reread. This sweep must treat the lifecycle mismatch as a
+    // CAS miss rather than reingesting and deleting the row as over budget.
+    let survived = storage.get_message(&msg.id).expect(
+        "row must survive when sibling already consumed the final allowance for this context",
+    );
+    assert_eq!(survived.state, MessageState::PeelDeferred);
+    let survived_lc = survived.deferred_peel.unwrap();
+    assert_eq!(survived_lc.live_context_attempts, 2);
+    assert_eq!(survived_lc.last_context_fingerprint, Some(first_fp));
+
+    // A follow-up sweep under the same context must still keep the row alive
+    // (already attempted in `first_fp`) until a genuinely new context arrives.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(
+        storage.get_message(&msg.id).unwrap().state,
+        MessageState::PeelDeferred
+    );
+}
+
+mod no_generation_storage {
+    use cgka_traits::group::Group;
+    use cgka_traits::message::{MessageRecord, MessageState};
+    use cgka_traits::storage::{
+        CommittedMembers, DisbandCandidate, DisbandCandidateStorage, DisbandRequest,
+        DisbandRequestStorage, DisbandTombstoneStorage, GroupStateCheckpointRef, GroupStorage,
+        KeyPackageBundleStorage, LeaveRequest, LeaveRequestStorage, MessageStorage,
+        OpenMlsContentFilter, OutboundIntentStorage, QueuedOutboundIntent, StorageError,
+        StorageProvider, StorageResult, StoredKeyPackageBundle,
+    };
+    use cgka_traits::types::{Backend, EpochId, GroupId, MessageId};
+    use storage_sqlite::SqliteAccountStorage;
+
+    #[derive(Clone)]
+    pub struct NoGenerationStorage {
+        pub inner: SqliteAccountStorage,
+    }
+
+    type FaultStorage = NoGenerationStorage;
+    include!("../support/sqlite_forward.rs");
+
+    impl GroupStorage for NoGenerationStorage {
+        forward_group_records!();
+        forward_sqlite! {
+            fn put_group_with_roster(
+                &self,
+                group: &Group,
+                committed: &CommittedMembers,
+            ) -> StorageResult<()>;
+            fn put_group_keeping_roster(&self, group: &Group) -> StorageResult<()>;
+            fn get_group(&self, id: &GroupId) -> StorageResult<Group>;
+            fn list_group_records(&self) -> StorageResult<Vec<Group>>;
+        }
+    }
+
+    impl MessageStorage for NoGenerationStorage {
+        forward_message_records!(deferred_metadata);
+        forward_sqlite! {
+            fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord>;
+            fn get_messages(
+                &self,
+                ids: &[MessageId],
+            ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>>;
+            fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
+            fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn update_message_state(
+                &self,
+                id: &MessageId,
+                new_state: MessageState,
+            ) -> StorageResult<()>;
+            fn list_messages(
+                &self,
+                group_id: &GroupId,
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn has_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<bool>;
+            fn list_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn list_openmls_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+                filter: OpenMlsContentFilter,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn load_group_hydration_messages(
+                &self,
+                group_id: &GroupId,
+                scan_floor: EpochId,
+                ceiling: EpochId,
+            ) -> StorageResult<cgka_traits::storage::HydrationMessages>;
+            fn visit_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+                visitor: &mut dyn FnMut(MessageRecord) -> bool,
+            ) -> StorageResult<()>;
+            fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize>;
+            fn update_deferred_peel_lifecycle(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: Option<&[u8]>,
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+                lifecycle: &cgka_traits::message::DeferredPeelLifecycle,
+            ) -> StorageResult<bool>;
+            fn delete_deferred_peel_message_if_matches(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: &[u8],
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+            ) -> StorageResult<bool>;
+            fn put_pending_application_event(
+                &self,
+                event: &cgka_traits::engine::GroupEvent,
+            ) -> StorageResult<()>;
+            fn list_pending_application_events(
+                &self,
+            ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>>;
+            fn pending_application_authority_batch(
+                &self,
+                after: Option<&MessageId>,
+                limit: usize,
+            ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>>;
+            fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()>;
+            fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool>;
+            fn put_processed_transport_id(
+                &self,
+                group_id: &GroupId,
+                transport_id: &MessageId,
+            ) -> StorageResult<()>;
+            fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool>;
+            fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn create_group_state_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>>;
+            fn group_snapshot_fingerprint(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<Option<[u8; 32]>>;
+            fn rollback_group_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn rollback_group_state_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn create_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint: &GroupStateCheckpointRef,
+            ) -> StorageResult<()>;
+            fn restore_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint_id: &str,
+            ) -> StorageResult<()>;
+            fn list_group_state_checkpoints(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<GroupStateCheckpointRef>>;
+            fn release_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint_id: &str,
+            ) -> StorageResult<()>;
+        }
+
+        fn deferred_peel_metadata_generation(&self) -> StorageResult<Option<(u64, u64)>> {
+            Ok(None)
+        }
+    }
+
+    impl OutboundIntentStorage for NoGenerationStorage {
+        forward_intent_records!();
+        forward_intent_records!(writes);
+        forward_sqlite! {
+            fn list_queued_outbound_intents(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<QueuedOutboundIntent>>;
+        }
+    }
+
+    impl LeaveRequestStorage for NoGenerationStorage {
+        forward_sqlite! {
+            fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()>;
+            fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>>;
+            fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandRequestStorage for NoGenerationStorage {
+        forward_sqlite! {
+            fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()>;
+            fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>>;
+            fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandCandidateStorage for NoGenerationStorage {
+        forward_disband_candidates!();
+        forward_sqlite! {
+            fn list_disband_candidates(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<DisbandCandidate>>;
+        }
+    }
+
+    impl DisbandTombstoneStorage for NoGenerationStorage {
+        forward_disband_tombstones!();
+        forward_sqlite! {
+            fn disband_tombstone(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Option<cgka_traits::DisbandTombstone>>;
+            fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl KeyPackageBundleStorage for NoGenerationStorage {
+        forward_key_package_keys!();
+
+        fn stored_key_package_bundles<
+            B: openmls_traits::storage::traits::KeyPackage<
+                    { openmls_traits::storage::CURRENT_VERSION },
+                >,
+        >(
+            &self,
+        ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
+            self.inner.stored_key_package_bundles()
+        }
+    }
+
+    impl StorageProvider for NoGenerationStorage {
+        type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
+
+        forward_provider!();
+        forward_provider!(snapshot_loader);
+        forward_provider!(transactions);
+        forward_sqlite! {
+            fn maintenance_storage(
+                &self,
+            ) -> Option<&dyn cgka_traits::storage::MaintenanceStorage>;
+            fn private_key_package_storage(
+                &self,
+            ) -> Option<&dyn cgka_traits::storage::PrivateKeyPackageStorage>;
+        }
+    }
+}
+
+#[test]
+fn non_generation_backend_does_not_falsely_exhaust_budget_after_attempting_all_rows() {
+    use no_generation_storage::NoGenerationStorage;
+
+    let mut alice = build_client(b"alice");
+    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_storage = NoGenerationStorage {
+        inner: inner.clone(),
+    };
+    let carol_peeler = CountingEpochGatePeeler::default();
+    let mut carol = EngineBuilder::new(carol_storage)
+        .legacy_compatibility_profile()
+        .identity(pad32(b"carol"))
+        .account_identity_proof_signer(proof_signer(b"carol"))
+        .peeler(Box::new(carol_peeler))
+        .build()
+        .unwrap();
+    carol
+        .set_convergence_policy(CanonicalizationPolicy {
+            settlement_quiescence_ms: 0,
+            ..CanonicalizationPolicy::default()
+        })
+        .expect("convergence policy accepted");
+    let mut david = build_client(b"david");
+    let mut eve = build_client(b"eve");
+
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let (group_id, welcomes) =
+        create_owned_group(&mut alice, "non-gen-deferred-peel", vec![carol_kp]);
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    carol.drain_events();
+
+    let david_kp = david.fresh_key_package().unwrap();
+    let (_, pending) = evolution(alice.send(invite(&group_id, david_kp)).unwrap());
+    alice.confirm_published(pending).unwrap();
+
+    let eve_kp = eve.fresh_key_package().unwrap();
+    let (_, pending) = evolution(alice.send(invite(&group_id, eve_kp)).unwrap());
+    alice.confirm_published(pending).unwrap();
+
+    let template = send_app(&mut alice, &group_id, "non-gen-deferred");
+    let mut ids = Vec::new();
+    for idx in 0..2 {
+        let wrapped = rewrap(template.clone(), format!("non-gen-row-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+
+    // All 2 rows fit within `MAX_FOREGROUND_DEFERRED_ROWS` (4), so foreground
+    // `send()` must complete the sweep and send directly rather than falsely
+    // returning `SendResult::Queued` due to `deferred_peel_metadata_generation() == None`.
+    let send_result = carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&carol, "direct send on non-generation backend"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap();
+    assert!(
+        matches!(send_result, SendResult::ApplicationMessage { .. }),
+        "foreground send after attempting all deferred rows must not queue: got {send_result:?}"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        0
+    );
+    for id in &ids {
+        assert_eq!(
+            inner
+                .get_message(id)
+                .unwrap()
+                .deferred_peel
+                .as_ref()
+                .unwrap()
+                .distinct_context_attempts,
+            1
+        );
+    }
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_none(),
+        "generation barrier must clear once every deferred row was attempted"
+    );
+
+    // When >MAX_FOREGROUND_DEFERRED_ROWS (5 > 4) unattempted rows are present,
+    // foreground `send()` legitimately queues after 4 attempts, and a single
+    // background drain sweeps the remaining row and drains the queued message.
+    for idx in 2..7 {
+        let wrapped = rewrap(template.clone(), format!("non-gen-row-{idx}"));
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    let queued = carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&carol, "queued send on non-generation backend"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap();
+    assert!(
+        matches!(queued, SendResult::Queued { .. }),
+        "foreground send with >4 deferred rows must queue: got {queued:?}"
+    );
+    let drained = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(
+        matches!(drained.as_slice(), [SendResult::ApplicationMessage { .. }]),
+        "background drain on non-generation backend must settle and drain queued send: got {drained:?}"
+    );
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_none(),
+        "generation barrier must clear after background drain on non-generation backend"
+    );
+}
+
+#[test]
+fn foreground_send_completes_when_only_first_page_needs_work_and_tail_pages_attempted() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FINAL_PAGE_CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static FINAL_PAGE_CURSOR_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn expire_on_final_tail_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql.contains("epoch = ?3 AND insert_order > ?4")
+            && sql.contains("LIMIT")
+        {
+            let count = FINAL_PAGE_CURSOR_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(clock) = FINAL_PAGE_CLOCK_HOOK.lock().unwrap().as_ref()
+            {
+                clock.advance_ms(50);
+            }
+        }
+    }
+
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "fg-first-page-only");
+
+    // Retain > 64 deferred rows (2 pages: 64 + 16) and sweep them once so
+    // every row is normalized and marked attempted in the current context.
+    let total_rows = 80usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let wrapped = rewrap(template.clone(), format!("fg-first-page-only-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    for _ in 0..2 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "initial sweep must clear generation barrier once all 80 rows are attempted"
+    );
+
+    // Make only row 0 on page 1 need a retry in the unchanged context while
+    // every row on page 2 remains already attempted.
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .last_context_fingerprint = None;
+    storage.put_message(&row0).unwrap();
+
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    carol.set_foreground_deferred_peel_budget(1_000, 4);
+    let send_result = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "direct send when only page 1 needs work",
+        ))
+        .unwrap();
+    assert!(
+        matches!(send_result, SendResult::ApplicationMessage { .. }),
+        "foreground send must complete directly when only page 1 needs work and trailing pages are already attempted: got {send_result:?}"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        0,
+        "foreground send must not record ForegroundBudgetExhausted when trailing pages need no work"
+    );
+    assert_eq!(
+        peeler.gated_attempts(),
+        1,
+        "only the single unattempted row on page 1 must be peeled"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear once trailing pages are verified already attempted"
+    );
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        2
+    );
+    assert_eq!(
+        storage
+            .get_message(&ids[79])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+
+    // Exact row-limit boundary: when exactly `row_limit` (4) rows on page 1
+    // need work and every remaining row on pages 1 and 2 is already attempted,
+    // foreground send must still run the tail scan (not bail on `attempted ==
+    // row_limit`) and complete directly without queueing.
+    for target in &ids[0..4] {
+        let mut row = storage.get_message(target).unwrap();
+        row.deferred_peel
+            .as_mut()
+            .expect("lifecycle present")
+            .last_context_fingerprint = None;
+        storage.put_message(&row).unwrap();
+    }
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    let exact_limit_send = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "direct send when exact row_limit on page 1 needs work",
+        ))
+        .unwrap();
+    assert!(
+        matches!(exact_limit_send, SendResult::ApplicationMessage { .. }),
+        "foreground send must complete directly when exactly row_limit rows on page 1 need work and trailing pages are already attempted: got {exact_limit_send:?}"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        0,
+        "foreground send at exact row_limit with attempted tail must not record ForegroundBudgetExhausted"
+    );
+    assert_eq!(
+        peeler.gated_attempts(),
+        4,
+        "exact row_limit (4) rows on page 1 must be peeled"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear once trailing pages are verified already attempted at exact row_limit"
+    );
+
+    // Negative check: when page 2 also contains an unattempted row, foreground
+    // must stop at page 2, keep the generation barrier armed, and queue the
+    // send rather than skipping page 2's work.
+    for target in [&ids[0], &ids[70]] {
+        let mut row = storage.get_message(target).unwrap();
+        row.deferred_peel
+            .as_mut()
+            .expect("lifecycle present")
+            .last_context_fingerprint = None;
+        storage.put_message(&row).unwrap();
+    }
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    let queued = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "queued send when page 2 also has unattempted work",
+        ))
+        .unwrap();
+    assert!(
+        matches!(queued, SendResult::Queued { .. }),
+        "foreground send must defer when page 2 still has unattempted work: got {queued:?}"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must stay armed while page 2 has unattempted work"
+    );
+    let drained = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(
+        matches!(drained.as_slice(), [SendResult::ApplicationMessage { .. }]),
+        "background drain must finish page 2 and drain queued send: got {drained:?}"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear after background drain finishes page 2"
+    );
+
+    // Deadline expiry during the final tail-scan page read: even when every
+    // row on page 2 is already attempted, advancing the manual clock past the
+    // foreground budget while reading that final metadata page must keep the
+    // durable generation barrier armed, record `ForegroundBudgetExhausted`,
+    // and queue the intent instead of preparing wire bytes.
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .last_context_fingerprint = None;
+    storage.put_message(&row0).unwrap();
+
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    carol.set_foreground_deferred_peel_budget(10, 4);
+    let queued_before = storage
+        .list_queued_outbound_intents(&group_id)
+        .unwrap()
+        .len();
+    let budget_exhausted_before = carol.engine_metrics().foreground_deferred_budget_exhausted;
+    FINAL_PAGE_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_final_tail_page),
+        )
+        .unwrap();
+    let expired_tail_send = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "queued send when budget expires during final tail page read",
+        ))
+        .unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = None;
+
+    let SendResult::Queued {
+        intent_id: tail_intent_id,
+        ..
+    } = expired_tail_send
+    else {
+        panic!(
+            "foreground send must queue when budget expires during the final tail metadata page read: got {expired_tail_send:?}"
+        );
+    };
+    assert_eq!(
+        FINAL_PAGE_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "sweep must stop after the expired final tail page read without running a follow-up tail probe"
+    );
+    assert_eq!(
+        peeler.gated_attempts(),
+        1,
+        "only row 0 on page 1 must be peeled before the tail scan runs"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        budget_exhausted_before + 1,
+        "expiring during the final tail metadata page read must record ForegroundBudgetExhausted"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must remain armed when budget expires during the final tail page read"
+    );
+    let queued_after_tail = storage.list_queued_outbound_intents(&group_id).unwrap();
+    assert_eq!(
+        queued_after_tail.len(),
+        queued_before + 1,
+        "expired foreground send must be durably queued"
+    );
+    assert!(
+        queued_after_tail
+            .iter()
+            .any(|intent| intent.id == tail_intent_id),
+        "expired foreground send intent_id must be present in queued outbound intents"
+    );
+
+    // Same invariant on the all-already-attempted paging path (`!any_unattempted`):
+    // all 80 rows are now attempted while the barrier remains armed; bump the
+    // metadata generation so the foreground sweep rescans from page 1 and
+    // expires the budget during page 2's read before completion work.
+    let row0 = storage.get_message(&ids[0]).unwrap();
+    storage.put_message(&row0).unwrap();
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    let budget_exhausted_before_all_attempted =
+        carol.engine_metrics().foreground_deferred_budget_exhausted;
+    FINAL_PAGE_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_final_tail_page),
+        )
+        .unwrap();
+    let expired_all_attempted_send = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "queued send when budget expires on final already-attempted page read",
+        ))
+        .unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = None;
+
+    let SendResult::Queued {
+        intent_id: all_attempted_intent_id,
+        ..
+    } = expired_all_attempted_send
+    else {
+        panic!(
+            "foreground send must queue when budget expires on the final already-attempted page read: got {expired_all_attempted_send:?}"
+        );
+    };
+    assert_eq!(
+        FINAL_PAGE_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "already-attempted paging path must stop after the expired final page read"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        budget_exhausted_before_all_attempted + 1,
+        "expiring on the final already-attempted page read must record ForegroundBudgetExhausted"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must remain armed when budget expires on the final already-attempted page read"
+    );
+    let queued_after_all_attempted = storage.list_queued_outbound_intents(&group_id).unwrap();
+    assert_eq!(
+        queued_after_all_attempted.len(),
+        queued_before + 2,
+        "second expired foreground send must also be durably queued"
+    );
+    assert!(
+        queued_after_all_attempted
+            .iter()
+            .any(|intent| intent.id == all_attempted_intent_id),
+        "second expired foreground send intent_id must be present in queued outbound intents"
+    );
+
+    let drained_after_expiry = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(
+        matches!(
+            drained_after_expiry.as_slice(),
+            [
+                SendResult::ApplicationMessage { .. },
+                SendResult::ApplicationMessage { .. }
+            ]
+        ),
+        "background drain must finish the armed generation and drain both queued sends: got {drained_after_expiry:?}"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear after background drain completes"
+    );
+}
+
+#[test]
+fn deferred_peel_cutoff_delay_saves_continuation_after_rebasing_attempted_backlog() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static REBASE_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn count_page_queries(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            REBASE_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    carol.set_deferred_peel_residence_ms(10_000);
+
+    // 4 pages (200 rows) all attempted in the unchanged context.
+    let template = send_app(&mut alice, &group_id, "cutoff-rebase-cont");
+    let total_rows = 200usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let wrapped = rewrap(template.clone(), format!("cutoff-rebase-cont-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    for _ in 0..4 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+
+    // Mark only row 0 as needing clock rebasing while preserving its current
+    // `last_context_fingerprint`.
+    let current_clock_id = storage
+        .get_message(&ids[1])
+        .unwrap()
+        .deferred_peel
+        .as_ref()
+        .unwrap()
+        .clock_instance_id;
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .clock_instance_id = current_clock_id.wrapping_add(1);
+    storage.put_message(&row0).unwrap();
+
+    clock.advance_ms(500);
+    let first_delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    assert!(
+        first_delay.is_some_and(|ms| ms > 0),
+        "rebasing an already-attempted row must preserve positive remaining delay, got {first_delay:?}"
+    );
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .clock_instance_id,
+        current_clock_id,
+        "readiness call must persist the rebased clock instance id"
+    );
+
+    // The next readiness call must reuse the saved continuation and hit EOF in
+    // at most 2 seek probes rather than rescanning all 4 attempted pages.
+    REBASE_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_page_queries))
+        .unwrap();
+    let second_delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert_eq!(second_delay, first_delay);
+    let second_queries = REBASE_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        second_queries <= 2,
+        "follow-up readiness call after rebasing must hit EOF via saved continuation (got {second_queries} page queries for 4-page backlog)"
+    );
+}
+
+mod default_pagination_storage {
+    use cgka_traits::group::Group;
+    use cgka_traits::message::{MessageRecord, MessageState};
+    use cgka_traits::storage::{
+        CommittedMembers, DeferredPeelGenerationStorage, DisbandCandidate, DisbandCandidateStorage,
+        DisbandRequest, DisbandRequestStorage, DisbandTombstoneStorage, GroupStateCheckpointRef,
+        GroupStorage, KeyPackageBundleStorage, LeaveRequest, LeaveRequestStorage, MessageStorage,
+        OpenMlsContentFilter, OutboundIntentStorage, QueuedOutboundIntent, StorageError,
+        StorageProvider, StorageResult, StoredKeyPackageBundle,
+    };
+    use cgka_traits::types::{Backend, EpochId, GroupId, MessageId};
+    use std::ops::Deref;
+    use storage_sqlite::SqliteAccountStorage;
+
+    /// Delegates SQLite storage while preserving the trait's default
+    /// `delete_deferred_peel_generation_if_tail_empty` so cursor coordinate
+    /// systems match the trait's default index-based
+    /// `list_deferred_message_metadata_page`.
+    #[derive(Clone)]
+    pub struct DefaultTailDeleteSqlite(pub SqliteAccountStorage);
+
+    impl Deref for DefaultTailDeleteSqlite {
+        type Target = SqliteAccountStorage;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl DefaultTailDeleteSqlite {
+        pub fn delete_deferred_peel_generation_if_tail_empty(
+            &self,
+            group_id: &GroupId,
+            _expected_generation: Option<(u64, u64)>,
+            _after_cursor: Option<(u64, u64)>,
+        ) -> StorageResult<bool> {
+            self.0.delete_deferred_peel_generation(group_id)?;
+            Ok(true)
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct DefaultPaginationStorage {
+        pub inner: DefaultTailDeleteSqlite,
+    }
+
+    type FaultStorage = DefaultPaginationStorage;
+    include!("../support/sqlite_forward.rs");
+
+    impl GroupStorage for DefaultPaginationStorage {
+        forward_group_records!();
+        forward_sqlite! {
+            fn put_group_with_roster(
+                &self,
+                group: &Group,
+                committed: &CommittedMembers,
+            ) -> StorageResult<()>;
+            fn put_group_keeping_roster(&self, group: &Group) -> StorageResult<()>;
+            fn get_group(&self, id: &GroupId) -> StorageResult<Group>;
+            fn list_group_records(&self) -> StorageResult<Vec<Group>>;
+        }
+    }
+
+    impl MessageStorage for DefaultPaginationStorage {
+        // Deliberately do NOT override `list_deferred_message_metadata_page` or
+        // `deferred_peel_metadata_generation` so this backend exercises the
+        // actual trait defaults in `crates/traits/src/storage.rs`.
+        forward_message_records!(deferred_metadata_unpaged);
+        forward_sqlite! {
+            fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord>;
+            fn get_messages(
+                &self,
+                ids: &[MessageId],
+            ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>>;
+            fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
+            fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn update_message_state(
+                &self,
+                id: &MessageId,
+                new_state: MessageState,
+            ) -> StorageResult<()>;
+            fn list_messages(
+                &self,
+                group_id: &GroupId,
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn has_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<bool>;
+            fn list_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn list_openmls_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+                filter: OpenMlsContentFilter,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn load_group_hydration_messages(
+                &self,
+                group_id: &GroupId,
+                scan_floor: EpochId,
+                ceiling: EpochId,
+            ) -> StorageResult<cgka_traits::storage::HydrationMessages>;
+            fn visit_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+                visitor: &mut dyn FnMut(MessageRecord) -> bool,
+            ) -> StorageResult<()>;
+            fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize>;
+            fn update_deferred_peel_lifecycle(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: Option<&[u8]>,
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+                lifecycle: &cgka_traits::message::DeferredPeelLifecycle,
+            ) -> StorageResult<bool>;
+            fn delete_deferred_peel_message_if_matches(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: &[u8],
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+            ) -> StorageResult<bool>;
+            fn put_pending_application_event(
+                &self,
+                event: &cgka_traits::engine::GroupEvent,
+            ) -> StorageResult<()>;
+            fn list_pending_application_events(
+                &self,
+            ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>>;
+            fn pending_application_authority_batch(
+                &self,
+                after: Option<&MessageId>,
+                limit: usize,
+            ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>>;
+            fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()>;
+            fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool>;
+            fn put_processed_transport_id(
+                &self,
+                group_id: &GroupId,
+                transport_id: &MessageId,
+            ) -> StorageResult<()>;
+            fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool>;
+            fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn create_group_state_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>>;
+            fn group_snapshot_fingerprint(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<Option<[u8; 32]>>;
+            fn rollback_group_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn rollback_group_state_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn create_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint: &GroupStateCheckpointRef,
+            ) -> StorageResult<()>;
+            fn restore_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint_id: &str,
+            ) -> StorageResult<()>;
+            fn list_group_state_checkpoints(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<GroupStateCheckpointRef>>;
+            fn release_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint_id: &str,
+            ) -> StorageResult<()>;
+        }
+    }
+
+    impl OutboundIntentStorage for DefaultPaginationStorage {
+        forward_intent_records!();
+        forward_intent_records!(writes);
+        forward_sqlite! {
+            fn list_queued_outbound_intents(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<QueuedOutboundIntent>>;
+        }
+    }
+
+    impl LeaveRequestStorage for DefaultPaginationStorage {
+        forward_sqlite! {
+            fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()>;
+            fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>>;
+            fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandRequestStorage for DefaultPaginationStorage {
+        forward_sqlite! {
+            fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()>;
+            fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>>;
+            fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandCandidateStorage for DefaultPaginationStorage {
+        forward_disband_candidates!();
+        forward_sqlite! {
+            fn list_disband_candidates(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<DisbandCandidate>>;
+        }
+    }
+
+    impl DisbandTombstoneStorage for DefaultPaginationStorage {
+        forward_disband_tombstones!();
+        forward_sqlite! {
+            fn disband_tombstone(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Option<cgka_traits::DisbandTombstone>>;
+            fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl KeyPackageBundleStorage for DefaultPaginationStorage {
+        forward_key_package_keys!();
+
+        fn stored_key_package_bundles<
+            B: openmls_traits::storage::traits::KeyPackage<
+                    { openmls_traits::storage::CURRENT_VERSION },
+                >,
+        >(
+            &self,
+        ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
+            self.inner.stored_key_package_bundles()
+        }
+    }
+
+    impl StorageProvider for DefaultPaginationStorage {
+        type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
+
+        forward_provider!();
+        forward_provider!(snapshot_loader);
+        forward_provider!(transactions);
+        forward_sqlite! {
+            fn maintenance_storage(
+                &self,
+            ) -> Option<&dyn cgka_traits::storage::MaintenanceStorage>;
+            fn private_key_package_storage(
+                &self,
+            ) -> Option<&dyn cgka_traits::storage::PrivateKeyPackageStorage>;
+        }
+    }
+}
+
+#[test]
+fn default_pagination_tail_scan_does_not_skip_shifted_row_after_cutoff_deletion() {
+    use default_pagination_storage::{DefaultPaginationStorage, DefaultTailDeleteSqlite};
+
+    let mut alice = build_client(b"alice");
+    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_storage = DefaultPaginationStorage {
+        inner: DefaultTailDeleteSqlite(inner.clone()),
+    };
+    assert!(
+        carol_storage
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .is_none(),
+        "default pagination backend must report no stable metadata generation"
+    );
+    let carol_peeler = CountingEpochGatePeeler::default();
+    let mut carol = EngineBuilder::new(carol_storage.clone())
+        .legacy_compatibility_profile()
+        .identity(pad32(b"carol"))
+        .account_identity_proof_signer(proof_signer(b"carol"))
+        .peeler(Box::new(carol_peeler))
+        .build()
+        .unwrap();
+    carol
+        .set_convergence_policy(CanonicalizationPolicy {
+            settlement_quiescence_ms: 0,
+            ..CanonicalizationPolicy::default()
+        })
+        .expect("convergence policy accepted");
+    carol.set_deferred_peel_retry_budget(1);
+
+    let mut david = build_client(b"david");
+    let mut eve = build_client(b"eve");
+
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let (group_id, welcomes) =
+        create_owned_group(&mut alice, "default-pagination-shift", vec![carol_kp]);
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    carol.drain_events();
+
+    let david_kp = david.fresh_key_package().unwrap();
+    let (_, pending) = evolution(alice.send(invite(&group_id, david_kp)).unwrap());
+    alice.confirm_published(pending).unwrap();
+
+    let eve_kp = eve.fresh_key_package().unwrap();
+    let (_, pending) = evolution(alice.send(invite(&group_id, eve_kp)).unwrap());
+    alice.confirm_published(pending).unwrap();
+
+    // Retain 65 same-epoch deferred rows and sweep them once so every row is
+    // normalized and attempted in the current context (`live_context_attempts == 1`).
+    let template = send_app(&mut alice, &group_id, "default-pagination-shift");
+    let mut ids = Vec::with_capacity(65);
+    for idx in 0..65 {
+        let wrapped = rewrap(template.clone(), format!("default-pagination-row-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    for _ in 0..2 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_none(),
+        "initial sweep must clear generation barrier once all 65 rows are attempted"
+    );
+
+    // Confirm the wrapper actually uses the trait's default 1-based index
+    // pagination (`(epoch, 1..=65)`).
+    let default_page = carol_storage
+        .list_deferred_message_metadata_page(&group_id, None, 65)
+        .unwrap();
+    assert_eq!(default_page.len(), 65);
+    assert_eq!(default_page[64].0.1, 65);
+
+    // Row 0 reaches its retry cutoff (`live_context_attempts == 1 >= budget 1`)
+    // and will be deleted on the foreground slice; rows 1..=63 stay attempted;
+    // row 64 (position 65) needs work and shifts to position 64 once row 0 is
+    // deleted.
+    let mut row0 = inner.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .last_context_fingerprint = None;
+    inner.put_message(&row0).unwrap();
+
+    let mut row64 = inner.get_message(&ids[64]).unwrap();
+    let row64_lc = row64
+        .deferred_peel
+        .as_mut()
+        .expect("row 64 lifecycle present");
+    row64_lc.last_context_fingerprint = None;
+    row64_lc.live_context_attempts = 0;
+    inner.put_message(&row64).unwrap();
+
+    // Foreground send deletes row 0, shifting row 64 from index 65 to 64. The
+    // restarted completion check from `None` must detect unattempted row 64,
+    // keep the generation barrier armed, and queue the send instead of
+    // clearing the barrier on a shifted cursor EOF.
+    let queued = carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&carol, "must wait for shifted row 65"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap();
+    assert!(
+        matches!(inner.get_message(&ids[0]), Err(StorageError::NotFound)),
+        "row 0 must have been released at its retry cutoff"
+    );
+    assert!(
+        matches!(queued, SendResult::Queued { .. }),
+        "foreground send must queue while shifted row 65 still needs work: got {queued:?}"
+    );
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_some(),
+        "generation barrier must stay armed while shifted row 65 remains unattempted"
+    );
+    assert_eq!(
+        inner
+            .get_message(&ids[64])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1,
+        "row 65 must remain unattempted in this sweep until background drain runs"
+    );
+
+    // Background drain processes the shifted row 65, clears the barrier, and
+    // drains the queued send.
+    let drained = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(
+        matches!(drained.as_slice(), [SendResult::ApplicationMessage { .. }]),
+        "background drain must finish shifted row 65 and drain queued send: got {drained:?}"
+    );
+    assert_eq!(
+        inner
+            .get_message(&ids[64])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        2,
+        "shifted row 65 must be attempted rather than skipped"
+    );
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_none(),
+        "generation barrier must clear after shifted row 65 is attempted"
+    );
+}
+
+#[test]
+fn update_message_state_to_peel_deferred_reopens_settled_cursor_on_local_and_sibling_connections() {
+    use storage_sqlite::SqlCipherKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("update-state-reopens-cursor.sqlite");
+    let key = SqlCipherKey::raw([0x67; 32]);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    carol.set_deferred_peel_residence_ms(10_000);
+
+    let template = send_app(&mut alice, &group_id, "update-state-reopen");
+    let older_local = rewrap(template.clone(), "older-local");
+    let older_sibling = rewrap(template.clone(), "older-sibling");
+    let newer_deferred = rewrap(template, "newer-deferred");
+
+    // Ingest older rows first so their `insert_order` strictly precedes
+    // `newer_deferred`, then move them out of `PeelDeferred` before settling
+    // the deferred-peel cursor on `newer_deferred`.
+    assert_deferred(carol.ingest(older_local.clone()).unwrap());
+    storage
+        .update_message_state(&older_local.id, MessageState::Processed)
+        .unwrap();
+    assert_deferred(carol.ingest(older_sibling.clone()).unwrap());
+    storage
+        .update_message_state(&older_sibling.id, MessageState::Processed)
+        .unwrap();
+    assert_deferred(carol.ingest(newer_deferred.clone()).unwrap());
+
+    // Settle the cursor past `newer_deferred` under an unchanged peel context.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+    let settled_delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    assert!(
+        settled_delay.is_some_and(|ms| ms > 0),
+        "cursor must be settled with positive delay before state transitions: got {settled_delay:?}"
+    );
+    assert!(
+        storage
+            .get_message(&older_local.id)
+            .unwrap()
+            .deferred_peel
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_message(&older_sibling.id)
+            .unwrap()
+            .deferred_peel
+            .is_none()
+    );
+
+    // 1. Original connection transitions older `older_local` into PeelDeferred:
+    //    both readiness and retry must see it rather than skipping behind the
+    //    settled cursor.
+    storage
+        .update_message_state(&older_local.id, MessageState::PeelDeferred)
+        .unwrap();
+    assert_eq!(
+        carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "readiness must report immediate work after local update_message_state -> PeelDeferred"
+    );
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(
+        storage
+            .get_message(&older_local.id)
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .expect("older_local must be normalized and attempted")
+            .distinct_context_attempts,
+        1
+    );
+    assert!(
+        carol
+            .deferred_peel_cutoff_delay_ms(&group_id)
+            .unwrap()
+            .is_some_and(|ms| ms > 0),
+        "cursor must settle again after older_local is attempted"
+    );
+
+    // 2. Sibling connection transitions older `older_sibling` into
+    //    PeelDeferred: the original engine's readiness and retry must still
+    //    invalidate its settled cursor and process `older_sibling`.
+    sibling
+        .update_message_state(&older_sibling.id, MessageState::PeelDeferred)
+        .unwrap();
+    assert_eq!(
+        carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "readiness must report immediate work after sibling update_message_state -> PeelDeferred"
+    );
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(
+        storage
+            .get_message(&older_sibling.id)
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .expect("older_sibling must be normalized and attempted")
+            .distinct_context_attempts,
+        1
+    );
+    assert!(
+        carol
+            .deferred_peel_cutoff_delay_ms(&group_id)
+            .unwrap()
+            .is_some_and(|ms| ms > 0),
+        "cursor must settle cleanly after older_sibling is attempted"
+    );
+}
+
+#[test]
+fn background_budget_exhaustion_before_attempted_page_schedules_immediate_completion_pass() {
+    use cgka_traits::message::StoredMessagePayload;
+
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut supported_components: Vec<_> = default_group_components().into_iter().collect();
+    supported_components.push(NOSTR_ROUTING_COMPONENT_ID);
+    let mut incumbent = build_without_quiescence(
+        legacy_builder(b"candidate-cache-incumbent", storage.clone())
+            .supported_app_components(supported_components)
+            .peeler(Box::new(EpochSealedPeeler))
+            .convergence_clock(Arc::new(clock)),
+    );
+    incumbent.set_deferred_peel_residence_ms(10_000);
+
+    let (mut rival, _rival_storage) = build_epoch_sealed_client(b"candidate-cache-rival");
+    let (mut david, _david_storage) = build_epoch_sealed_client(b"candidate-cache-david");
+    let (mut eve, _eve_storage) = build_epoch_sealed_client(b"candidate-cache-eve");
+
+    let rival_kp = rival.fresh_key_package().unwrap();
+    let routing = NostrRoutingV1::new([0x43; 32], vec!["wss://relay.example".into()]).unwrap();
+    let (group_id, welcomes) = create_legacy_group(
+        &mut incumbent,
+        "bg-budget-attempted-tail",
+        vec![rival_kp],
+        vec![rival.self_id()],
+        vec![AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: encode_nostr_routing_v1(&routing).unwrap(),
+        }],
+    );
+    join_raw(&mut rival, welcome_for(&welcomes, b"candidate-cache-rival")).unwrap();
+
+    let david_kp = david.fresh_key_package().unwrap();
+    let (_incumbent_commit, incumbent_welcomes) =
+        invite_with_welcomes(&mut incumbent, &group_id, david_kp);
+    join_raw(
+        &mut david,
+        welcome_for(&incumbent_welcomes, b"candidate-cache-david"),
+    )
+    .unwrap();
+
+    let eve_kp = eve.fresh_key_package().unwrap();
+    let rival_root = commit_and_confirm(&mut rival, invite(&group_id, eve_kp));
+    assert!(matches!(
+        incumbent.ingest(rival_root).unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+
+    // `recovered_app` is readable on incumbent's adopted epoch-2 branch,
+    // while `future_template` (rival epoch 3) stays undecryptable under both
+    // live and rival epoch-2 contexts.
+    let recovered_text = "recovered-behind-generation-barrier";
+    let recovered_app = send_app(&mut david, &group_id, recovered_text);
+    let expected_payload = app_payload_for(&david, recovered_text);
+    let expected_sender = david.self_id();
+    let _rival_epoch3 = self_update(&mut rival, &group_id);
+    let future_template = send_app(&mut rival, &group_id, "undecryptable-epoch-3");
+
+    // Retain 80 undecryptable rows (page 1 = 64 rows, page 2 = 16 rows) and
+    // sweep them once so every row is normalized and stamped with the
+    // current contested peel context fingerprint.
+    let total_rows = 80usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let wrapped = rewrap(future_template.clone(), format!("bg-budget-tail-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(incumbent.ingest(wrapped).unwrap());
+    }
+    for _ in 0..2 {
+        incumbent.retry_deferred_peels(&group_id).unwrap();
+    }
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "initial sweep must clear generation barrier once all 80 rows are attempted"
+    );
+    let attempted_fp = storage
+        .get_message(&ids[64])
+        .unwrap()
+        .deferred_peel
+        .as_ref()
+        .expect("page 2 row lifecycle present")
+        .last_context_fingerprint
+        .expect("page 2 row must have current context fingerprint");
+
+    // Make page 1 (all 64 rows) unattempted — placing the recoverable
+    // application message at row 0 and 63 undecryptable rows behind it —
+    // while every row on page 2 remains already attempted under `attempted_fp`.
+    let recovered_wrapper = rewrap(recovered_app, ids[0].as_slice().to_vec());
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.payload = StoredMessagePayload::raw_transport(recovered_wrapper)
+        .encode()
+        .unwrap();
+    let row0_lc = row0
+        .deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present");
+    row0_lc.last_context_fingerprint = None;
+    row0_lc.distinct_context_attempts = 0;
+    row0_lc.live_context_attempts = 0;
+    storage.put_message(&row0).unwrap();
+    for id in &ids[1..64] {
+        let mut row = storage.get_message(id).unwrap();
+        row.deferred_peel
+            .as_mut()
+            .expect("page 1 row lifecycle present")
+            .last_context_fingerprint = None;
+        storage.put_message(&row).unwrap();
+    }
+
+    // Verify exact page layout: 64 unattempted rows on page 1 immediately
+    // followed by an already-attempted page 2.
+    let page1 = storage
+        .list_deferred_message_metadata_page(&group_id, None, 65)
+        .unwrap();
+    assert_eq!(page1.len(), 65);
+    assert_eq!(page1[0].1.id, ids[0]);
+    assert!(page1[..64].iter().all(|(_, meta)| {
+        meta.deferred_peel
+            .as_ref()
+            .and_then(|lc| lc.last_context_fingerprint)
+            .is_none()
+    }));
+    assert_eq!(
+        page1[64]
+            .1
+            .deferred_peel
+            .as_ref()
+            .and_then(|lc| lc.last_context_fingerprint),
+        Some(attempted_fp)
+    );
+
+    // Run one background sweep: it spends all 64 units of its budget on
+    // page 1 (recovering row 0 into convergence behind the active barrier
+    // and attempting rows 1..64), stopping right before already-attempted
+    // page 2.
+    incumbent.drain_events();
+    let settled = incumbent.advance_convergence_inputs(&group_id).unwrap();
+    assert!(
+        !settled,
+        "background sweep spending its 64-row budget before page 2 must yield pending"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must remain active while page 2 has not been verified"
+    );
+    assert!(
+        !incumbent
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, GroupEvent::MessageReceived { .. })),
+        "recovered message must stay hidden while the generation barrier is active"
+    );
+    for id in &ids[1..64] {
+        let lc = storage
+            .get_message(id)
+            .unwrap()
+            .deferred_peel
+            .expect("page 1 row lifecycle present");
+        assert_eq!(lc.last_context_fingerprint, Some(attempted_fp));
+        assert_eq!(lc.distinct_context_attempts, 2);
+    }
+    for id in &ids[64..total_rows] {
+        let lc = storage
+            .get_message(id)
+            .unwrap()
+            .deferred_peel
+            .expect("page 2 row lifecycle present");
+        assert_eq!(lc.last_context_fingerprint, Some(attempted_fp));
+        assert_eq!(lc.distinct_context_attempts, 1);
+    }
+    let _ = incumbent.drain_pending_convergence_groups();
+
+    // Even though no unattempted retries remain on page 2, the readiness
+    // check must schedule an immediate completion pass (`Some(0)`) instead
+    // of sleeping until the 10s residence deadline, while leaving the atomic
+    // barrier release to the sweep itself.
+    assert_eq!(
+        incumbent.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "active generation with only already-attempted trailing rows must schedule an immediate completion pass"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "readiness check must keep the generation barrier armed for the sweep's atomic tail check"
+    );
+
+    // Running the scheduled completion pass atomically clears the barrier
+    // and resumes delivery of the recovered message without re-peeling the
+    // already-attempted tail page.
+    let completed = incumbent.advance_convergence_inputs(&group_id).unwrap();
+    assert!(
+        completed,
+        "scheduled completion pass must settle the group and deliver recovered messages"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "completion pass must clear the generation barrier"
+    );
+    let delivered = incumbent.drain_events();
+    assert!(
+        delivered.iter().any(|event| matches!(
+            event,
+            GroupEvent::MessageReceived {
+                group_id: ev_gid,
+                sender,
+                payload,
+                ..
+            } if ev_gid == &group_id
+                && sender == &expected_sender
+                && payload == &expected_payload
+        )),
+        "recovered message must be delivered once the generation barrier clears: got {delivered:?}"
+    );
+    for id in &ids[64..total_rows] {
+        assert_eq!(
+            storage
+                .get_message(id)
+                .unwrap()
+                .deferred_peel
+                .as_ref()
+                .expect("page 2 row lifecycle present")
+                .distinct_context_attempts,
+            1,
+            "already-attempted page 2 must not be redundantly re-peeled"
+        );
+    }
+
+    // Once the barrier is cleared, readiness must return the positive
+    // residence deadline rather than spinning.
+    let settled_delay = incumbent.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    assert!(
+        settled_delay.is_some_and(|ms| ms > 0),
+        "settled readiness must return positive residence delay after barrier clears: got {settled_delay:?}"
+    );
+}

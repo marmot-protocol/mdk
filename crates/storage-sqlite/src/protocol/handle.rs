@@ -34,6 +34,17 @@ pub struct SqliteAccountStorage {
     /// A KeyPackage lifecycle read reuses the value here while its record is
     /// the same.
     pub(crate) last_key_package_lifecycles: Arc<Mutex<LastKeyPackageLifecycles>>,
+    /// Bumped when `put_message` overwrites/backdates a `PeelDeferred` row or
+    /// `update_message_state` transitions a row into `PeelDeferred` so bounded
+    /// deferred-peel cursors reset (mdk#5205).
+    pub(crate) deferred_peel_overwrite_gen: Arc<AtomicU64>,
+    /// Highest `insert_order` observed for `PeelDeferred` rows on this handle.
+    pub(crate) highest_deferred_insert_order: Arc<AtomicU64>,
+    /// Highest `epoch` observed per group for `PeelDeferred` rows on this
+    /// handle. Scoped per group and outlives retired rows so backdated
+    /// arrivals invalidate cursors even after higher-epoch rows retire.
+    pub(crate) highest_deferred_epoch_by_group:
+        Arc<Mutex<HashMap<cgka_traits::types::GroupId, u64>>>,
 }
 
 /// Each ciphersuite's KeyPackage lifecycle record as last read, and its
@@ -76,6 +87,9 @@ impl SqliteAccountStorage {
             group_writes,
             openmls,
             last_key_package_lifecycles: Default::default(),
+            deferred_peel_overwrite_gen: Arc::new(AtomicU64::new(0)),
+            highest_deferred_insert_order: Arc::new(AtomicU64::new(0)),
+            highest_deferred_epoch_by_group: Arc::new(Mutex::new(HashMap::new())),
             draft_commit_observer: Default::default(),
             storage_work,
             migrations_applied: opened.migrations_applied,
