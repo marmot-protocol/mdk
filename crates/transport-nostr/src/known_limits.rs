@@ -98,6 +98,16 @@ pub trait RelayEventLimits: Send + Sync {
     /// runtime `TooLarge` refusal (strictly smaller than the rejected event).
     fn note_max_event_bytes(&self, _endpoint: &TransportEndpoint, _max_event_bytes: usize) {}
 
+    /// Deployment-configured serialized event size limit for `endpoint`, read
+    /// without I/O; `None` when no deployment override exists.
+    ///
+    /// Unlike [`Self::cached_max_event_bytes`], this excludes unverified
+    /// NIP-11 `limitation.max_message_length` (the WebSocket frame cap, e.g.
+    /// 1 MB on `strfry` relays that enforce a 64 KiB `events.maxEventSize`).
+    fn cached_configured_max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+        None
+    }
+
     /// Whether `endpoint`'s cached NIP-11 document advertises `auth_required`,
     /// which rejects unauthenticated Welcome publishes. Read without I/O.
     fn cached_welcome_auth_required(&self, _endpoint: &TransportEndpoint) -> bool {
@@ -122,6 +132,23 @@ pub(crate) struct CachedEventLimits {
 impl EventSizeLimits for CachedEventLimits {
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
         self.limits.as_deref()?.cached_max_event_bytes(endpoint)
+    }
+
+    fn verified_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        let limits = self.limits.as_deref()?;
+        let effective = limits.cached_max_event_bytes(endpoint);
+        match (
+            limits.cached_configured_max_event_bytes(endpoint),
+            effective,
+        ) {
+            (Some(configured), Some(effective)) => Some(configured.min(effective)),
+            (Some(configured), None) => Some(configured),
+            // Without a deployment override, NIP-11 `max_message_length` only
+            // bounds WebSocket frames and cannot prove event-size admission
+            // above `LEARNED_EVENT_SIZE_FLOOR_BYTES` (64 KiB, mdk#5184).
+            (None, Some(advertised)) => Some(advertised.min(LEARNED_EVENT_SIZE_FLOOR_BYTES)),
+            (None, None) => None,
+        }
     }
 
     fn learned_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
@@ -757,5 +784,91 @@ impl_publish_client! {
             self.inner.publish_events_with_timings(&sent).await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RelaySafetyPolicy;
+
+    struct StubLimits;
+
+    #[async_trait]
+    impl RelayEventLimits for StubLimits {
+        async fn max_event_bytes(
+            &self,
+            endpoint: &TransportEndpoint,
+            _event_bytes: usize,
+        ) -> Option<usize> {
+            self.cached_max_event_bytes(endpoint)
+        }
+
+        fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+            match endpoint.as_str() {
+                "wss://strfry.example/" => Some(999_990),
+                "wss://small-nip11.example/" => Some(32_758),
+                "wss://configured.example/" => Some(2 * 1024 * 1024),
+                _ => None,
+            }
+        }
+
+        fn cached_configured_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+            match endpoint.as_str() {
+                "wss://configured.example/" => Some(2 * 1024 * 1024),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn cached_event_limits_caps_unverified_nip11_admission_at_64kib() {
+        let cached = CachedEventLimits {
+            limits: Some(Arc::new(StubLimits)),
+            relay_safety: RelaySafetyPolicy::default(),
+        };
+        let limits: &dyn EventSizeLimits = &cached;
+        let ep = |url: &str| TransportEndpoint(url.to_owned());
+        let inbox = |url: &str| TransportPublishTarget::Inbox {
+            recipient: MemberId::new(vec![1; 32]),
+            endpoints: vec![ep(url)],
+        };
+
+        assert_eq!(
+            limits.max_event_bytes(&ep("wss://strfry.example/")),
+            Some(999_990)
+        );
+        assert_eq!(
+            limits.verified_max_event_bytes(&ep("wss://strfry.example/")),
+            Some(LEARNED_EVENT_SIZE_FLOOR_BYTES)
+        );
+        assert!(!limits.welcome_inline_explicitly_admitted(
+            77 * 1024,
+            76 * 1024,
+            &inbox("wss://strfry.example/"),
+        ));
+        assert!(limits.welcome_inline_explicitly_admitted(
+            LEARNED_EVENT_SIZE_FLOOR_BYTES,
+            60 * 1024,
+            &inbox("wss://strfry.example/"),
+        ));
+
+        assert_eq!(
+            limits.verified_max_event_bytes(&ep("wss://small-nip11.example/")),
+            Some(32_758)
+        );
+        assert_eq!(
+            limits.verified_max_event_bytes(&ep("wss://configured.example/")),
+            Some(2 * 1024 * 1024)
+        );
+        assert!(limits.welcome_inline_explicitly_admitted(
+            77 * 1024,
+            76 * 1024,
+            &inbox("wss://configured.example/"),
+        ));
+        assert_eq!(
+            limits.verified_max_event_bytes(&ep("wss://unknown.example/")),
+            None
+        );
     }
 }

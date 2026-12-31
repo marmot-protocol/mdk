@@ -513,26 +513,28 @@ where
             .iter()
             .map(|welcome| welcome.recipient.clone())
             .collect::<Vec<_>>();
-        let inline_fits = self
-            .welcome_oversized_for_relays(&recipients, inline)
-            .await
-            .is_none();
-        if let Some(referenced) = &measured.by_reference {
-            let past_threshold = inline
-                .iter()
-                .map(|welcome| self.sealed_welcome_len(welcome))
-                .max()
-                .is_some_and(|len| len > self.ratchet_tree_inline_threshold_bytes());
-            if past_threshold || !inline_fits {
-                let referenced_fits = self
-                    .welcome_oversized_for_relays(&recipients, referenced)
-                    .await
-                    .is_none();
-                return Ok((!referenced_fits)
-                    .then_some(ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge));
-            }
+        let inline_decision = self.evaluate_inline_welcomes(&recipients, inline).await;
+        if let Some(referenced) = &measured.by_reference
+            && (inline_decision.exceeds_threshold || !inline_decision.inline_fits_known_relays)
+        {
+            let referenced_fits = self
+                .welcome_oversized_for_relays(&recipients, referenced)
+                .await
+                .is_none();
+            return Ok(
+                (!referenced_fits).then_some(ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge)
+            );
         }
-        if inline_fits {
+        // Above the 64 KiB inline threshold, only explicitly verified relay
+        // limits (e.g. a deployment override, never an unverified NIP-11
+        // `max_message_length` alone) prove inline Phase 2 Welcomes will fit
+        // without retiring `G_old` onto a strfry 64 KiB rejection (mdk#5184).
+        let inline_deliverable = if inline_decision.exceeds_threshold {
+            inline_decision.inline_fits_known_relays && inline_decision.inline_explicitly_admitted
+        } else {
+            inline_decision.inline_fits_known_relays
+        };
+        if inline_deliverable {
             return Ok(None);
         }
         Ok(Some(if measured.inline.all_support_ratchet_tree_ref {

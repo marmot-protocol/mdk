@@ -5097,17 +5097,46 @@ fn difficulty_numbers(text: &str) -> impl Iterator<Item = u8> + '_ {
         })
 }
 
+/// Whether a relay's NIP-20 `OK false` message with an `invalid:` or `blocked:`
+/// prefix matches a documented relay event-size / content-size rejection
+/// grammar (strfry, nostr-rs-relay, khatru, relay29, etc.) without relying on
+/// loose substring matching or leaking raw relay text (mdk#5184).
+fn is_too_large_rejection(
+    prefix: &nostr::message::MachineReadablePrefix,
+    relay_message: &str,
+) -> bool {
+    let Some(body) = (match prefix {
+        nostr::message::MachineReadablePrefix::Invalid => relay_message.strip_prefix("invalid:"),
+        nostr::message::MachineReadablePrefix::Blocked => relay_message.strip_prefix("blocked:"),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let body = body.trim();
+    const PHRASES: &[&str] = &[
+        "event too large",
+        "event is too large",
+        "content too long",
+        "content is too long",
+    ];
+    PHRASES.iter().any(|phrase| {
+        if body.eq_ignore_ascii_case(phrase) {
+            return true;
+        }
+        body.get(..phrase.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(phrase))
+            && body[phrase.len()..]
+                .strip_prefix(": ")
+                .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 fn relay_rejection_endpoint_failure(
     endpoint: TransportEndpoint,
     relay_message: &str,
 ) -> TransportEndpointFailure {
     if let Some(prefix) = nostr::message::MachineReadablePrefix::parse(relay_message) {
-        // Source-verified strfry OK:false grammar, not a generic Invalid
-        // substring heuristic. The count is ignored: measure our own Event.
-        let category = if relay_message
-            .strip_prefix("invalid: event too large: ")
-            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
-        {
+        let category = if is_too_large_rejection(&prefix, relay_message) {
             TransportEndpointRejectionCategory::TooLarge
         } else {
             map_relay_rejection_category(prefix)
@@ -8615,6 +8644,42 @@ mod tests {
         for (message, category, kind, summary) in [
             (
                 "invalid: event too large: 999999999",
+                TransportEndpointRejectionCategory::TooLarge,
+                TransportEndpointFailureKind::TerminalRejected,
+                "relay rejected event (too-large)",
+            ),
+            (
+                "invalid: event too large",
+                TransportEndpointRejectionCategory::TooLarge,
+                TransportEndpointFailureKind::TerminalRejected,
+                "relay rejected event (too-large)",
+            ),
+            (
+                "invalid: event is too large",
+                TransportEndpointRejectionCategory::TooLarge,
+                TransportEndpointFailureKind::TerminalRejected,
+                "relay rejected event (too-large)",
+            ),
+            (
+                "invalid: content too long",
+                TransportEndpointRejectionCategory::TooLarge,
+                TransportEndpointFailureKind::TerminalRejected,
+                "relay rejected event (too-large)",
+            ),
+            (
+                "invalid: content is too long",
+                TransportEndpointRejectionCategory::TooLarge,
+                TransportEndpointFailureKind::TerminalRejected,
+                "relay rejected event (too-large)",
+            ),
+            (
+                "blocked: event too large",
+                TransportEndpointRejectionCategory::TooLarge,
+                TransportEndpointFailureKind::TerminalRejected,
+                "relay rejected event (too-large)",
+            ),
+            (
+                "blocked: event too large: 65536",
                 TransportEndpointRejectionCategory::TooLarge,
                 TransportEndpointFailureKind::TerminalRejected,
                 "relay rejected event (too-large)",

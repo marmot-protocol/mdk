@@ -1600,6 +1600,65 @@ mod reinit_auto_upgrade {
         }
     }
 
+    /// mdk#5184: when an inline Phase 2 Welcome exceeds the 64 KiB threshold
+    /// and by-reference delivery is unavailable, Phase 1 must NOT commit unless
+    /// the recipient's inbox relays explicitly admit that size via verified
+    /// limits (not an unknown limit or unverified NIP-11 `max_message_length`).
+    #[tokio::test]
+    async fn a_commit_refuses_inline_phase_2_over_threshold_without_explicit_relay_admission() {
+        use cgka_traits::ReInitPhase2Undeliverable as Undeliverable;
+
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            false,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        // Force the measured inline Phase 2 Welcome past the inline threshold
+        // without changing ciphersuite sizes, exercising the >64 KiB gate.
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        // No Blossom uploader and Bob lacks 0xF2E1; relay has no verified limit
+        // (unknown limit => welcome_inline_explicitly_admitted == false).
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must not retire G_old when >threshold inline Phase 2 lacks explicit relay admission"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(
+            schedule.undeliverable,
+            Some(Undeliverable::MemberCannotTakeTreeByReference)
+        );
+
+        // Once the relay has an explicit verified limit (e.g. deployment 2 MiB
+        // preset) that admits the inline Welcome, the retry commits Phase 1.
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay]);
+        fixture.alice.adapter.limit_welcomes_to(2 * 1024 * 1024);
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 commits once the relay has a verified limit admitting the inline Welcome"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
     /// A step that comes due while the group is held at an epoch gap is due
     /// when the hold ends, not on every 15-second retry until then
     /// (mdk#3976 2.3c-1 follow-up).

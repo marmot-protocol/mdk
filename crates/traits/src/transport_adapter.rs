@@ -2552,6 +2552,21 @@ pub trait EventSizeLimits: Send + Sync {
     fn welcome_ineligible(&self, _endpoint: &TransportEndpoint) -> bool {
         false
     }
+
+    /// Verified serialized event size limit for `endpoint` that positively
+    /// proves the relay accepts events up to this size (for example, a
+    /// deployment-configured override such as a 2 MiB preset, or an advertised
+    /// limit capped at 64 KiB).
+    ///
+    /// Unlike [`Self::max_event_bytes`], which may derive from NIP-11
+    /// `limitation.max_message_length` (the WebSocket frame cap — e.g. 1 MB on
+    /// `strfry` relays that enforce a 64 KiB `events.maxEventSize`), callers
+    /// requiring positive admission proof (`welcome_inline_explicitly_admitted`,
+    /// `group_inline_explicitly_admitted`) consult this method (mdk#5184).
+    /// Defaults to [`Self::max_event_bytes`] for simple or test implementations.
+    fn verified_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        self.max_event_bytes(endpoint)
+    }
 }
 
 impl dyn EventSizeLimits + '_ {
@@ -2649,7 +2664,7 @@ impl dyn EventSizeLimits + '_ {
         event_len: usize,
         content_len: usize,
     ) -> bool {
-        self.max_event_bytes(endpoint)
+        self.verified_max_event_bytes(endpoint)
             .is_some_and(|limit| event_len <= limit)
             && self
                 .learned_max_event_bytes(endpoint)
@@ -2660,15 +2675,17 @@ impl dyn EventSizeLimits + '_ {
     }
 
     /// Whether every eligible (non-`welcome_ineligible`) reachable endpoint of
-    /// `target` explicitly advertises room for `(event_len, content_len)` and
-    /// has no stricter runtime-learned `TooLarge` bound rejecting `event_len`.
+    /// `target` has a [`verified_max_event_bytes`](EventSizeLimits::verified_max_event_bytes)
+    /// limit admitting `event_len`, has no stricter runtime-learned `TooLarge`
+    /// bound rejecting `event_len`, and admits `content_len`.
     ///
     /// Returns `false` when no eligible endpoint exists or when any eligible
-    /// endpoint has an unknown `max_event_bytes` limit (`None`), or rejects
-    /// `event_len` (by advertised or learned bound) or `content_len`. Used to
-    /// gate inline fallback after a transient Blossom upload failure so
-    /// oversized Welcomes never fall back silently onto unknown-limit relays or
-    /// relays that already rejected that size.
+    /// endpoint has an unknown `verified_max_event_bytes` limit (`None`), or
+    /// rejects `event_len` (by verified or learned bound) or `content_len`.
+    /// Used to gate inline fallback after a transient Blossom upload failure
+    /// and `ReInit` Phase 1 preflight above 64 KiB so oversized Welcomes never
+    /// rely on unknown-limit relays or unverified NIP-11 `max_message_length`
+    /// ceilings alone.
     pub fn welcome_inline_explicitly_admitted(
         &self,
         event_len: usize,
@@ -2689,9 +2706,10 @@ impl dyn EventSizeLimits + '_ {
         saw_eligible
     }
 
-    /// Whether every reachable endpoint of a group `target` explicitly
-    /// advertises room for `(event_len, content_len)` and has no stricter
-    /// runtime-learned `TooLarge` bound rejecting `event_len` (used for sibling
+    /// Whether every reachable endpoint of a group `target` has a
+    /// [`verified_max_event_bytes`](EventSizeLimits::verified_max_event_bytes)
+    /// limit admitting `event_len`, has no stricter runtime-learned `TooLarge`
+    /// bound rejecting `event_len`, and admits `content_len` (used for sibling
     /// Welcomes delivered as group messages on the device group).
     pub fn group_inline_explicitly_admitted(
         &self,
@@ -4916,6 +4934,62 @@ mod tests {
             120 * 1024,
             110 * 1024,
             &group_target(&[]),
+        ));
+    }
+
+    #[test]
+    fn unverified_max_message_length_does_not_prove_inline_welcome_admission_above_64kib() {
+        struct StrfryAndConfiguredLimits;
+
+        impl EventSizeLimits for StrfryAndConfiguredLimits {
+            fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                match endpoint.as_str() {
+                    // strfry NIP-11 max_message_length: 1_000_000 (- 10 framing)
+                    "wss://strfry.example" => Some(999_990),
+                    // Deployment-configured 2 MiB preset
+                    "wss://configured.example" => Some(2 * 1024 * 1024),
+                    _ => None,
+                }
+            }
+
+            fn verified_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+                match endpoint.as_str() {
+                    // Without a deployment override, NIP-11 max_message_length
+                    // only verifies up to 64 KiB.
+                    "wss://strfry.example" => Some(64 * 1024),
+                    "wss://configured.example" => Some(2 * 1024 * 1024),
+                    _ => None,
+                }
+            }
+        }
+
+        let dyn_limits: &dyn EventSizeLimits = &StrfryAndConfiguredLimits;
+        let inbox = |urls: &[&str]| TransportPublishTarget::Inbox {
+            recipient: MemberId::new(vec![1; 32]),
+            endpoints: urls
+                .iter()
+                .map(|url| TransportEndpoint((*url).to_owned()))
+                .collect(),
+        };
+
+        // ~77 KiB PQ inline Welcome is NOT explicitly admitted on a strfry-style
+        // NIP-11 relay without a deployment override, even though max_event_bytes is ~1 MB.
+        assert!(!dyn_limits.welcome_inline_explicitly_admitted(
+            77 * 1024,
+            76 * 1024,
+            &inbox(&["wss://strfry.example"]),
+        ));
+        // Still admitted at or below 64 KiB.
+        assert!(dyn_limits.welcome_inline_explicitly_admitted(
+            64 * 1024,
+            63 * 1024,
+            &inbox(&["wss://strfry.example"]),
+        ));
+        // Deployment-configured 2 MiB relay still explicitly admits ~77 KiB inline.
+        assert!(dyn_limits.welcome_inline_explicitly_admitted(
+            77 * 1024,
+            76 * 1024,
+            &inbox(&["wss://configured.example"]),
         ));
     }
 }
