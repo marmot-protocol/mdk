@@ -87,7 +87,7 @@ RELEVANT_ENV_KEYS = frozenset({
     "RUSTC_WRAPPER", "RUSTDOCFLAGS", "RUSTFLAGS", "RUSTUP_TOOLCHAIN", "RUST_MIN_STACK", "SCCACHE_DIR",
     "SCCACHE_DISABLE", "TLA2TOOLS_JAR", "TLA_JOBS", "X86_64_UNKNOWN_LINUX_GNU_OPENSSL_NO_VENDOR",
 })
-RELEVANT_ENV_PREFIXES = ("AR_", "CARGO_PROFILE_", "CARGO_TARGET_", "CC_", "NEXTEST_", "RANLIB_")
+RELEVANT_ENV_PREFIXES = ("AR_", "CARGO_PROFILE_", "CARGO_TARGET_", "CC_", "CFLAGS_", "CXXFLAGS_", "MDK_", "NEXTEST_", "OPENSSL_", "RANLIB_")
 PLANNER_SCRIPTS = (
     "scripts/verify_plan.py", "scripts/dependents_nextest.py", "scripts/with_verify_lock.py",
     "scripts/classify_ci_changes.py", "scripts/check_c_binding_parity.py",
@@ -305,7 +305,12 @@ def _hash_disk_entry(root: Path, rel_path: str) -> dict[str, Any]:
 
 
 def compute_worktree_snapshot(root: Path, base: str) -> dict[str, Any]:
-    """Capture base, exact HEAD commit, HEAD tree, index, and tracked/untracked disk contents."""
+    """Capture base ref, merge-base, exact HEAD commit/tree, index, and tracked/untracked contents.
+
+    Intentionally binds to `merge_base_oid` rather than `base`'s moving tip so a routine
+    `git fetch` in a sibling worktree never invalidates a live or confirmed run whose
+    merge-base, HEAD, and diff are unchanged.
+    """
     base_oid = _git(root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
     head_oid = _git(root, "rev-parse", "--verify", "HEAD^{commit}").strip()
     head_tree_oid = _git(root, "rev-parse", "--verify", "HEAD^{tree}").strip()
@@ -331,7 +336,6 @@ def compute_worktree_snapshot(root: Path, base: str) -> dict[str, Any]:
     disk_hashes = {rel: _hash_disk_entry(root, rel) for rel in sorted({r for _, r in status_entries} | set(changed_files))}
     return {
         "base_ref": base,
-        "base_oid": base_oid,
         "merge_base_oid": merge_base_oid,
         "head_oid": head_oid,
         "head_tree_oid": head_tree_oid,
@@ -576,12 +580,13 @@ def build_plan(
         })
 
     gate_rules = (
+        ("cgka-conformance-simulator" in raw_changed, "just simulator-smoke", "crates/cgka-conformance-simulator/AGENTS.md / land-change.md §2", "`dependents-nextest` excludes `cgka-conformance-simulator`; run simulator smoke directly"),
         (any(FRAGMENT_PATH_RE.search(f) or f.endswith("CHANGELOG.md") for f in files), "just changelog-gate", "AGENTS.md", "Changelog fragment or CHANGELOG.md touched"),
         (any(f in CI_POLICY_SCRIPTS or f.startswith(".github/workflows/") for f in files), "just ci-path-classifier-gate", "AGENTS.md", "CI workflow or verification script touched"),
         (bool(raw_changed & {"marmot-c", "marmot-c-bindgen"}) or any(f in {"scripts/check_c_binding_parity.py", "scripts/c_record_parity.py"} for f in files), "just c-parity-gate", "crates/marmot-c/AGENTS.md", "C binding or parity script touched"),
         (bool(raw_changed & {"marmot-c", "marmot-c-bindgen", "marmot-uniffi"}) or any(f in {"crates/marmot-c/API-GUIDE.md", "crates/marmot-uniffi/API-GUIDE.md", "scripts/check_binding_docs.py"} for f in files), "just binding-docs-gate", "land-change.md §2", "Binding crate or API guide touched"),
         (any(f.startswith("formal/liveness/") or f.endswith("lifecycle_model.rs") for f in files), "just tla-liveness tla-liveness-counterexample", "land-change.md §2", "TLA+ liveness model or mirror touched"),
-        (any(f.startswith(("formal/tamarin/", "formal/pairing/")) or "policy_cases.json" in f for f in files), "just tamarin", "land-change.md §2", "Tamarin/pairing formal model or policy cases touched"),
+        (any(f.startswith(("formal/tamarin/", "formal/pairing/")) or "policy_cases.json" in f or "cgka-policy-casegen" in f or f.endswith("policy_cases.rs") for f in files), "just tamarin", "land-change.md §2", "Tamarin/pairing formal model, policy_cases, or cgka-policy-casegen touched"),
         (any(f in ROOT_FAST_CI_FILES or f.startswith(ROOT_FAST_CI_PREFIXES) for f in files), "just fast-ci", "AGENTS.md / land-change.md §2", "Shared build input, Justfile, or workflow touched"),
     )
     additional_gates_not_run = [{"gate": g, "rule": r, "reason": why} for cond, g, r, why in gate_rules if cond]
@@ -597,7 +602,7 @@ def build_plan(
             "if_yes": f"Run workspace `--all-features` Clippy and re-run with `--full` (`just dependents-nextest --full`).{extra_note}",
             "applies_reason": f"Changed crate(s): {', '.join(sorted(raw_changed))} (fast mode cargo-checks reverse dependents).",
         })
-    if touches_core_stack or "storage-sqlite" in raw_changed:
+    if touches_core_stack or "storage-sqlite" in raw_changed or "cgka-conformance-simulator" in raw_changed:
         judgments.append({
             "id": "protocol-convergence", "topic": "Protocol, convergence & multi-client behavior",
             "question": "Does this change affect convergence, delivery, branch selection, freeze/settle, recovery, or multi-client behavior?",
@@ -651,10 +656,10 @@ def build_plan(
 def compute_step_fingerprint(
     *, task_id: str, step: dict[str, Any], snapshot: dict[str, Any], tools_fingerprint: str, env_fingerprint: str, full: bool, cwd: Path
 ) -> str:
-    """Bind step reuse to the exact commit (`head_oid`), tree, base, inputs, flags, tools, and env."""
+    """Bind step reuse to the exact commit (`head_oid`), tree, merge-base, inputs, flags, tools, and relevant env."""
     return _sha256_json({
         "schema_version": SCHEMA_VERSION, "task_id": task_id,
-        "base_ref": snapshot["base_ref"], "base_oid": snapshot["base_oid"], "merge_base_oid": snapshot["merge_base_oid"],
+        "base_ref": snapshot["base_ref"], "merge_base_oid": snapshot["merge_base_oid"],
         "head_oid": snapshot["head_oid"], "head_tree_oid": snapshot["head_tree_oid"],
         "working_tree_dirty": snapshot["working_tree_dirty"], "worktree_entries_hash": snapshot["worktree_entries_hash"],
         "tools_fingerprint": tools_fingerprint, "env_fingerprint": env_fingerprint, "full": full,
@@ -729,31 +734,49 @@ def can_resume_step(*, state_dir: Path, task_id: str, step: dict[str, Any], expe
     return True, "confirmed completed with matching commit, inputs, and log evidence", record
 
 
-def _run_process(cmd: list[str], *, cwd: Path, log_path: Path, env: dict[str, str], on_spawn: Any = None, grace_secs: float = 5.0) -> dict[str, Any]:
-    """Run `cmd` in its own process group with a private `0o600` log and signal teardown."""
+def _run_process(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    log_path: Path,
+    env: dict[str, str],
+    pass_fds: tuple[int, ...] = (),
+    on_spawn: Any = None,
+    grace_secs: float = 12.0,
+) -> dict[str, Any]:
+    """Run `cmd` in its own process group with private `0o600` log, signal teardown, and inherited lock fds."""
     _ensure_private_dir(log_path.parent)
     log_flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     log_fd = os.open(log_path, log_flags, 0o600)
     os.fchmod(log_fd, 0o600)
 
     proc: subprocess.Popen[bytes] | None = None
-    prev_sigterm, prev_sigint = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    handled_sigs = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None]
+    prev_handlers = {sig: signal.getsignal(sig) for sig in handled_sigs}
     cancelled_sig: int | None = None
     usage: Any = None
     pidfd: int | None = None
+    pgid: int | None = None
 
     def _on_cancel(signum: int, _frame: object) -> None:
         raise _Cancelled(signum)
 
+    def _ignore_cancel_signals() -> None:
+        for sig in handled_sigs:
+            signal.signal(sig, signal.SIG_IGN)
+
     t0 = time.monotonic()
     try:
-        signal.signal(signal.SIGTERM, _on_cancel)
-        signal.signal(signal.SIGINT, _on_cancel)
-        proc = subprocess.Popen(cmd, cwd=cwd, stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        for sig in handled_sigs:
+            signal.signal(sig, _on_cancel)
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True, env=env, pass_fds=pass_fds
+        )
+        pgid = proc.pid
         os.close(log_fd)
         log_fd = -1
         if on_spawn is not None:
-            on_spawn(proc.pid, proc.pid)
+            on_spawn(proc.pid, pgid)
         if hasattr(os, "pidfd_open"):
             with suppress(OSError):
                 pidfd = os.pidfd_open(proc.pid, 0)
@@ -782,20 +805,23 @@ def _run_process(cmd: list[str], *, cwd: Path, log_path: Path, env: dict[str, st
                 time.sleep(0.1)
 
         if term_signal is not None and hasattr(os, "killpg"):
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            with_verify_lock._stop_process_group(proc, proc.pid, signal.SIGTERM, grace_secs)
+            _ignore_cancel_signals()
+            with_verify_lock._stop_process_group(proc, pgid, signal.SIGTERM, grace_secs)
     except _Cancelled as exc:
         cancelled_sig = exc.signum
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if proc is not None and hasattr(os, "killpg"):
-            with_verify_lock._stop_process_group(proc, proc.pid, exc.signum, grace_secs)
+        _ignore_cancel_signals()
+        if proc is not None and pgid is not None and hasattr(os, "killpg"):
+            with_verify_lock._stop_process_group(proc, pgid, exc.signum, grace_secs)
             rc = proc.returncode
             exit_code = 128 + exc.signum if (rc is None or rc == 0) else (128 + (-rc) if rc < 0 else rc)
         else:
             exit_code = 128 + exc.signum
         term_signal = exc.signum
+    except BaseException:
+        _ignore_cancel_signals()
+        if proc is not None and pgid is not None and hasattr(os, "killpg"):
+            with_verify_lock._stop_process_group(proc, pgid, signal.SIGTERM, grace_secs)
+        raise
     finally:
         if log_fd >= 0:
             with suppress(OSError):
@@ -803,11 +829,15 @@ def _run_process(cmd: list[str], *, cwd: Path, log_path: Path, env: dict[str, st
         if pidfd is not None:
             with suppress(OSError):
                 os.close(pidfd)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        signal.signal(signal.SIGINT, prev_sigint)
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
 
+    pgrp_gone = True
+    if pgid is not None and hasattr(os, "killpg"):
+        pgrp_gone = not with_verify_lock._pgrp_alive(pgid)
     return {
         "exit_code": exit_code, "signal": term_signal, "cancelled": cancelled_sig is not None,
+        "pgrp_gone": pgrp_gone,
         "wall_secs": round(time.monotonic() - t0, 3),
         "cpu_secs": round(usage.ru_utime + usage.ru_stime, 3) if usage is not None else None,
         "maxrss_kib": int(usage.ru_maxrss) if usage is not None else None,
@@ -843,26 +873,23 @@ def _load_saved_intended_paths(state_dir: Path) -> list[str] | None:
 
 def _compute_metrics_summary(
     state_dir: Path,
-    plan: dict[str, Any] | None = None,
     *,
-    expected_fingerprints: dict[str, str] | None = None,
-    expected_head_oid: str | None = None,
+    task_id: str,
+    steps: list[dict[str, Any]],
+    expected_fingerprints: dict[str, str],
 ) -> dict[str, Any]:
-    step_ids = [s["step_id"] for s in plan.get("steps", [])] if plan is not None else [s["step_id"] for s in _collect_all_step_statuses(state_dir)]
+    """Count only steps that pass strict `can_resume_step` verification for the current inputs."""
     totals = {"build": 0.0, "test": 0.0, "check": 0.0}
     seen_phase = {"build": False, "test": False, "check": False}
-    cpu_total, has_cpu, confirmed, all_confirmed = 0.0, False, 0, bool(step_ids)
-    for sid in step_ids:
-        inspected = inspect_step_state(state_dir, sid)
-        rec = inspected["record"]
-        if (
-            inspected["effective_status"] != "succeeded"
-            or rec is None
-            or rec.get("cleanup_confirmed") is not True
-            or rec.get("drift_detected") is not False
-            or (expected_fingerprints is not None and rec.get("input_fingerprint") != expected_fingerprints.get(sid))
-            or (expected_head_oid is not None and rec.get("head_oid") != expected_head_oid)
-        ):
+    cpu_total, has_cpu, confirmed, all_confirmed = 0.0, False, 0, bool(steps)
+    for step in steps:
+        sid = step["step_id"]
+        fp = expected_fingerprints.get(sid)
+        if not fp:
+            all_confirmed = False
+            continue
+        ok, _reason, rec = can_resume_step(state_dir=state_dir, task_id=task_id, step=step, expected_fingerprint=fp)
+        if not ok or rec is None:
             all_confirmed = False
             continue
         confirmed += 1
@@ -882,7 +909,7 @@ def _compute_metrics_summary(
         "review_rounds": None, "review_secs": None, "total_secs": None,
     }
     return {
-        "completed_planned_steps": confirmed, "planned_steps": len(step_ids),
+        "completed_planned_steps": confirmed, "planned_steps": len(steps),
         "all_planned_steps_succeeded": all_confirmed,
         "check_secs": int(round(totals["check"])) if seen_phase["check"] else None,
         "build_secs": mdk_metrics["build_secs"], "test_secs": mdk_metrics["test_secs"],
@@ -925,11 +952,12 @@ def execute_plan(
         print(
             f"verify-plan: task {task_id!r} already has a live runner"
             + (f" (active: {', '.join(running)})" if running else "")
-            + "; pass --wait-running to reattach instead of duplicating work",
+            + "; pass --wait-running (implies --resume) to reattach instead of duplicating work",
             file=sys.stderr, flush=True,
         )
         return 2
 
+    effective_resume = resume or wait_running
     try:
         snapshot = compute_worktree_snapshot(root, base)
         if require_clean and snapshot["working_tree_dirty"]:
@@ -942,9 +970,16 @@ def execute_plan(
         )
         tools_fp = compute_tools_fingerprint(root)
         env_fp, env_keys_present = compute_env_fingerprint()
+        expected_fps = {
+            s["step_id"]: compute_step_fingerprint(
+                task_id=task_id, step=s, snapshot=snapshot, tools_fingerprint=tools_fp, env_fingerprint=env_fp, full=full, cwd=root
+            )
+            for s in plan["steps"]
+        }
         _atomic_write_json(state_dir / "plan.json", {
             **plan, "task_id": task_id, "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
-            "tools_fingerprint": tools_fp, "env_fingerprint": env_fp, "env_keys_hashed": env_keys_present, "updated_at": _utc_now(),
+            "tools_fingerprint": tools_fp, "env_fingerprint": env_fp, "env_keys_hashed": env_keys_present,
+            "step_fingerprints": expected_fps, "updated_at": _utc_now(),
         })
 
         steps = plan["steps"]
@@ -966,10 +1001,8 @@ def execute_plan(
                     print(f"[{idx}/{len(steps)}] ABORTED {step_id}: inputs changed mid-run", flush=True)
                 break
 
-            step_fp = compute_step_fingerprint(
-                task_id=task_id, step=step, snapshot=pre_snapshot, tools_fingerprint=tools_fp, env_fingerprint=env_fp, full=full, cwd=root
-            )
-            if resume:
+            step_fp = expected_fps[step_id]
+            if effective_resume:
                 ok, reason, prior = can_resume_step(state_dir=state_dir, task_id=task_id, step=step, expected_fingerprint=step_fp)
                 if ok and prior is not None:
                     if not emit_json:
@@ -982,10 +1015,17 @@ def execute_plan(
             safe = _safe_filename(step_id)
             log_rel, log_path = f"logs/{safe}.log", state_dir / f"logs/{safe}.log"
             state_path = state_dir / "steps" / f"{safe}.json"
-            step_lock_fd = _open_private_lock(state_dir / "steps" / f"{safe}.lock")
-            if not _try_flock_nb(step_lock_fd):
+            step_lock_path = state_dir / "steps" / f"{safe}.lock"
+            step_lock_fd = _open_private_lock(step_lock_path)
+            acquired = False
+            for _ in range(5):
+                if _try_flock_nb(step_lock_fd):
+                    acquired = True
+                    break
+                time.sleep(0.02)
+            if not acquired:
                 os.close(step_lock_fd)
-                print(f"verify-plan: step {step_id} lock is unexpectedly held", file=sys.stderr, flush=True)
+                print(f"verify-plan: step {step_id} lock is still held by a live process", file=sys.stderr, flush=True)
                 return 2
 
             pre_watermark = compute_stat_watermark(root)
@@ -997,9 +1037,9 @@ def execute_plan(
                 "wall_secs": None, "cpu_secs": None, "maxrss_kib": None,
                 "host_load_1m_before": _host_load_1m(), "host_load_1m_after": None,
                 "log_path": log_rel, "log_sha256": None, "log_bytes": None, "input_fingerprint": step_fp,
-                "base_ref": pre_snapshot["base_ref"], "base_oid": pre_snapshot["base_oid"],
-                "merge_base_oid": pre_snapshot["merge_base_oid"], "head_oid": pre_snapshot["head_oid"],
-                "head_tree_oid": pre_snapshot["head_tree_oid"], "working_tree_dirty": pre_snapshot["working_tree_dirty"],
+                "base_ref": pre_snapshot["base_ref"], "merge_base_oid": pre_snapshot["merge_base_oid"],
+                "head_oid": pre_snapshot["head_oid"], "head_tree_oid": pre_snapshot["head_tree_oid"],
+                "working_tree_dirty": pre_snapshot["working_tree_dirty"],
                 "child_pid": None, "child_pgid": None,
             }
             _atomic_write_json(state_path, base_record)
@@ -1012,40 +1052,51 @@ def execute_plan(
                     base_record["child_pid"], base_record["child_pgid"] = pid, pgid
                     _atomic_write_json(state_path, base_record)
 
-                run_metrics = _run_process(step["command"], cwd=root, log_path=log_path, env=child_env, on_spawn=_on_spawn)
-                post_snapshot = compute_worktree_snapshot(root, base)
-                post_watermark = compute_stat_watermark(root)
-                drifted = (post_snapshot != pre_snapshot) or _watermarks_drifted(pre_watermark, post_watermark)
-
-                rc, sig, uncertain_reason = run_metrics["exit_code"], run_metrics["signal"], None
-                if run_metrics["cancelled"] or sig is not None:
-                    status = "interrupted"
-                elif drifted:
-                    status, drift_aborted = "uncertain", True
-                    uncertain_reason = "repository inputs or file metadata changed while step was running"
-                elif rc == 0:
-                    status = "succeeded"
-                else:
-                    status = "failed"
-
-                final_record = {
-                    **base_record, "status": status, "exit_code": rc, "signal": sig, "cleanup_confirmed": True,
-                    "drift_detected": drifted, "uncertain_reason": uncertain_reason, "finished_at": _utc_now(),
-                    "wall_secs": run_metrics["wall_secs"], "cpu_secs": run_metrics["cpu_secs"],
-                    "maxrss_kib": run_metrics["maxrss_kib"], "host_load_1m_after": _host_load_1m(),
-                    "log_sha256": _sha256_file(log_path) if log_path.is_file() else None,
-                    "log_bytes": log_path.stat().st_size if log_path.is_file() else None,
-                }
-                _atomic_write_json(state_path, final_record)
+                # Inherit both lock fds into the child without ever calling LOCK_UN on them:
+                # if the runner is SIGKILLed or a grandchild outlives its parent in a nested session,
+                # the kernel keeps the flocks held until every surviving process exits.
+                run_metrics = _run_process(
+                    step["command"], cwd=root, log_path=log_path, env=child_env,
+                    pass_fds=(run_lock_fd, step_lock_fd), on_spawn=_on_spawn,
+                )
             finally:
-                if fcntl is not None:
-                    with suppress(OSError):
-                        fcntl.flock(step_lock_fd, fcntl.LOCK_UN)
                 os.close(step_lock_fd)
+
+            lock_released = not _is_lock_held(step_lock_path)
+            cleanup_confirmed = bool(run_metrics["pgrp_gone"] and lock_released)
+            post_snapshot = compute_worktree_snapshot(root, base)
+            post_watermark = compute_stat_watermark(root)
+            drifted = (post_snapshot != pre_snapshot) or _watermarks_drifted(pre_watermark, post_watermark)
+
+            rc, sig, uncertain_reason = run_metrics["exit_code"], run_metrics["signal"], None
+            if run_metrics["cancelled"] or sig is not None:
+                status = "interrupted"
+            elif not cleanup_confirmed:
+                status = "uncertain"
+                uncertain_reason = "child process group or descendant processes survived after command exit"
+            elif drifted:
+                status, drift_aborted = "uncertain", True
+                uncertain_reason = "repository inputs or file metadata changed while step was running"
+            elif rc == 0:
+                status = "succeeded"
+            else:
+                status = "failed"
+
+            final_record = {
+                **base_record, "status": status, "exit_code": rc, "signal": sig,
+                "cleanup_confirmed": cleanup_confirmed, "drift_detected": drifted,
+                "uncertain_reason": uncertain_reason, "finished_at": _utc_now(),
+                "wall_secs": run_metrics["wall_secs"], "cpu_secs": run_metrics["cpu_secs"],
+                "maxrss_kib": run_metrics["maxrss_kib"], "host_load_1m_after": _host_load_1m(),
+                "log_sha256": _sha256_file(log_path) if log_path.is_file() else None,
+                "log_bytes": log_path.stat().st_size if log_path.is_file() else None,
+            }
+            _atomic_write_json(state_path, final_record)
 
             results.append({
                 "step_id": step_id, "action": "ran", "status": final_record["status"],
                 "exit_code": final_record["exit_code"], "signal": final_record["signal"],
+                "cleanup_confirmed": final_record["cleanup_confirmed"],
                 "drift_detected": final_record["drift_detected"], "wall_secs": final_record["wall_secs"],
                 "cpu_secs": final_record["cpu_secs"], "log_path": str(log_path),
             })
@@ -1057,13 +1108,7 @@ def execute_plan(
                 overall_rc = final_record["exit_code"] or (130 if final_record["status"] == "interrupted" else 1)
                 break
 
-        expected_fps = {
-            s["step_id"]: compute_step_fingerprint(
-                task_id=task_id, step=s, snapshot=snapshot, tools_fingerprint=tools_fp, env_fingerprint=env_fp, full=full, cwd=root
-            )
-            for s in plan["steps"]
-        }
-        metrics_summary = _compute_metrics_summary(state_dir, plan, expected_fingerprints=expected_fps)
+        metrics_summary = _compute_metrics_summary(state_dir, task_id=task_id, steps=plan["steps"], expected_fingerprints=expected_fps)
         summary = {
             "task_id": task_id, "state_dir": str(state_dir), "reattach_wait_secs": reattach_wait_secs,
             "drift_aborted": drift_aborted, "clean_worktree": not snapshot["working_tree_dirty"],
@@ -1085,9 +1130,7 @@ def execute_plan(
             )
         return overall_rc
     finally:
-        if fcntl is not None:
-            with suppress(OSError):
-                fcntl.flock(run_lock_fd, fcntl.LOCK_UN)
+        # Close without LOCK_UN so any surviving descendant holding the inherited fd keeps run.lock held.
         os.close(run_lock_fd)
 
 
@@ -1142,7 +1185,20 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if state_dir is not None:
         _validate_state_dir_not_tracked(root, state_dir)
         _ensure_private_dir(state_dir)
-        _atomic_write_json(state_dir / "plan.json", {**plan, "updated_at": _utc_now()})
+        tools_fp = compute_tools_fingerprint(root)
+        env_fp, env_keys_present = compute_env_fingerprint()
+        task_id = args.task or "default"
+        expected_fps = {
+            s["step_id"]: compute_step_fingerprint(
+                task_id=task_id, step=s, snapshot=snapshot, tools_fingerprint=tools_fp, env_fingerprint=env_fp, full=args.full, cwd=root
+            )
+            for s in plan["steps"]
+        }
+        _atomic_write_json(state_dir / "plan.json", {
+            **plan, "task_id": task_id, "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
+            "tools_fingerprint": tools_fp, "env_fingerprint": env_fp, "env_keys_hashed": env_keys_present,
+            "step_fingerprints": expected_fps, "updated_at": _utc_now(),
+        })
     print(json.dumps({"plan": plan, "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"}}, indent=2, sort_keys=True) if args.json else _format_plan_text(plan, snapshot))
     return 0
 
@@ -1157,56 +1213,82 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
 
 
-def _plan_head_oid(state_dir: Path) -> str | None:
-    if not (state_dir / "plan.json").is_file():
-        return None
-    with suppress(OSError, json.JSONDecodeError):
-        snap = json.loads((state_dir / "plan.json").read_text(encoding="utf-8")).get("snapshot")
-        if isinstance(snap, dict) and isinstance(snap.get("head_oid"), str):
-            return snap["head_oid"]
-    return None
+def _live_plan_evaluation(root: Path, state_dir: Path, task_id: str) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, Any] | None]:
+    """Recompute expected fingerprints against the live repo for the saved plan (fail closed if missing)."""
+    plan_file = state_dir / "plan.json"
+    if not plan_file.is_file():
+        return [], {}, None
+    try:
+        saved = json.loads(plan_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [], {}, None
+    steps = [s for s in saved.get("steps", []) if isinstance(s, dict) and "step_id" in s and "command" in s]
+    base_ref = saved.get("base_ref") or "origin/master"
+    full = bool(saved.get("full"))
+    try:
+        live_snapshot = compute_worktree_snapshot(root, base_ref)
+        live_tools = compute_tools_fingerprint(root)
+        live_env, _ = compute_env_fingerprint()
+    except (OSError, subprocess.CalledProcessError):
+        return steps, {}, None
+    expected_fps = {
+        s["step_id"]: compute_step_fingerprint(
+            task_id=task_id, step=s, snapshot=live_snapshot, tools_fingerprint=live_tools, env_fingerprint=live_env, full=full, cwd=root
+        )
+        for s in steps
+    }
+    return steps, expected_fps, live_snapshot
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    root = args.root.resolve()
-    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, args.task or "default")
+    root, task_id = args.root.resolve(), args.task or "default"
+    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
     if not state_dir.is_dir():
         print(json.dumps({"state_dir": str(state_dir), "exists": False, "runner_active": False, "steps": []}, indent=2) if args.json else f"verify-plan: no recorded state in {state_dir}")
         return 0
     runner_active, statuses = _is_lock_held(state_dir / "run.lock"), _collect_all_step_statuses(state_dir)
-    metrics = _compute_metrics_summary(state_dir, expected_head_oid=_plan_head_oid(state_dir))
+    planned_steps, expected_fps, live_snapshot = _live_plan_evaluation(root, state_dir, task_id)
+    planned_by_id = {s["step_id"]: s for s in planned_steps}
+    metrics = _compute_metrics_summary(state_dir, task_id=task_id, steps=planned_steps, expected_fingerprints=expected_fps)
+    step_rows = []
+    for s in statuses:
+        sid = s["step_id"]
+        fresh, stale_reason = False, None
+        if sid in planned_by_id and sid in expected_fps:
+            fresh, stale_reason, _ = can_resume_step(state_dir=state_dir, task_id=task_id, step=planned_by_id[sid], expected_fingerprint=expected_fps[sid])
+        step_rows.append({
+            "step_id": sid, "status": s["effective_status"], "fresh_for_current_inputs": fresh,
+            "stale_reason": None if fresh else stale_reason, "lock_held": s["lock_held"], "reason": s["reason"],
+            "exit_code": s["record"].get("exit_code") if s["record"] else None,
+            "signal": s["record"].get("signal") if s["record"] else None,
+            "wall_secs": s["record"].get("wall_secs") if s["record"] else None,
+            "cpu_secs": s["record"].get("cpu_secs") if s["record"] else None,
+            "cleanup_confirmed": s["record"].get("cleanup_confirmed") if s["record"] else False,
+            "drift_detected": s["record"].get("drift_detected") if s["record"] else False,
+            "log_path": str(state_dir / s["record"]["log_path"]) if (s["record"] and s["record"].get("log_path")) else None,
+        })
     payload = {
         "state_dir": str(state_dir), "exists": True, "runner_active": runner_active,
-        "steps": [
-            {
-                "step_id": s["step_id"], "status": s["effective_status"], "lock_held": s["lock_held"], "reason": s["reason"],
-                "exit_code": s["record"].get("exit_code") if s["record"] else None,
-                "signal": s["record"].get("signal") if s["record"] else None,
-                "wall_secs": s["record"].get("wall_secs") if s["record"] else None,
-                "cpu_secs": s["record"].get("cpu_secs") if s["record"] else None,
-                "cleanup_confirmed": s["record"].get("cleanup_confirmed") if s["record"] else False,
-                "drift_detected": s["record"].get("drift_detected") if s["record"] else False,
-                "log_path": str(state_dir / s["record"]["log_path"]) if (s["record"] and s["record"].get("log_path")) else None,
-            }
-            for s in statuses
-        ],
-        "metrics": metrics,
+        "live_head_oid": live_snapshot["head_oid"] if live_snapshot else None,
+        "steps": step_rows, "metrics": metrics,
     }
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(f"verify-plan status ({state_dir}) | runner_active={runner_active}")
-        for s in payload["steps"]:
-            detail = f"rc={s['exit_code']} wall={s['wall_secs']}s" if s["exit_code"] is not None else (s["reason"] or "")
-            print(f"  - {s['step_id']}: {s['status']} ({detail})")
+        for row in step_rows:
+            fresh_tag = "fresh" if row["fresh_for_current_inputs"] else f"stale: {row['stale_reason'] or row['status']}"
+            detail = f"rc={row['exit_code']} wall={row['wall_secs']}s, {fresh_tag}" if row["exit_code"] is not None else (row["reason"] or "")
+            print(f"  - {row['step_id']}: {row['status']} ({detail})")
         print(f"  {metrics['mdk_metrics_comment']}")
     return 0
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
-    root = args.root.resolve()
-    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, args.task or "default")
-    summary = _compute_metrics_summary(state_dir, expected_head_oid=_plan_head_oid(state_dir))
+    root, task_id = args.root.resolve(), args.task or "default"
+    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
+    planned_steps, expected_fps, _ = _live_plan_evaluation(root, state_dir, task_id)
+    summary = _compute_metrics_summary(state_dir, task_id=task_id, steps=planned_steps, expected_fingerprints=expected_fps)
     print(json.dumps(summary, indent=2, sort_keys=True) if args.json else summary["mdk_metrics_comment"])
     return 0
 

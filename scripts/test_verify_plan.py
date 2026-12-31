@@ -180,14 +180,31 @@ class PlannerContractTests(unittest.TestCase):
 
         wide = verify_plan.build_plan(
             root=REPO_ROOT,
-            files=["Cargo.lock", "changelog.d/x.md", "formal/liveness/m.tla", "crates/marmot-c/src/lib.rs"],
+            files=[
+                "Cargo.lock", "changelog.d/x.md", "formal/liveness/m.tla", "crates/marmot-c/src/lib.rs",
+                "crates/cgka-conformance-simulator/src/bin/cgka-policy-casegen.rs",
+            ],
             metadata=WORKSPACE,
             features=FEATURES,
             full=False,
             base="origin/master",
         )
         not_run = {g["gate"] for g in wide["additional_gates_not_run"]}
-        self.assertTrue({"just fast-ci", "just changelog-gate", "just c-parity-gate", "just binding-docs-gate", "just tla-liveness tla-liveness-counterexample"} <= not_run)
+        self.assertTrue({
+            "just fast-ci", "just changelog-gate", "just c-parity-gate", "just binding-docs-gate",
+            "just tla-liveness tla-liveness-counterexample", "just simulator-smoke", "just tamarin",
+        } <= not_run)
+
+        sim_only = verify_plan.build_plan(
+            root=REPO_ROOT,
+            files=["crates/cgka-conformance-simulator/src/lib.rs"],
+            metadata=WORKSPACE,
+            features=FEATURES,
+            full=False,
+            base="origin/master",
+        )
+        self.assertIn("just simulator-smoke", {g["gate"] for g in sim_only["additional_gates_not_run"]})
+        self.assertIn("protocol-convergence", {j["id"] for j in sim_only["judgments"]})
 
     def test_intended_paths_recompute_against_actual_diff_and_read_justfile_features(self) -> None:
         plan = verify_plan.build_plan(
@@ -339,9 +356,10 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertEqual(self._run(steps=steps, resume=True, require_clean=True)[0], 0)
         self.assertEqual(self.counter.read_text().splitlines(), ["clippy-default:marmot-app", "dependents-nextest"])
 
-        # Relevant env var, task_id, --full, tools_fp -> all invalidate.
+        # Relevant env vars (including MDK_*), task_id, --full, tools_fp -> all invalidate.
         for label, kwargs in (
-            ("env", {"env_override": {"RUSTFLAGS": "-C debuginfo=1"}}),
+            ("env_rustflags", {"env_override": {"RUSTFLAGS": "-C debuginfo=1"}}),
+            ("env_mdk_parallelism", {"env_override": {"MDK_APP_CATCH_UP_PARALLELISM": "2"}}),
             ("task_id", {"task_id": "other-task"}),
             ("full", {"full": True}),
             ("tools", {"tools_fp": "tools-v2"}),
@@ -407,12 +425,19 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertEqual(len(self.counter.read_text().splitlines()), 3)
         _git(self.repo, "checkout", "--", "crates/marmot-app/src/external_signer.rs")
 
+        # Advancing base-ref tip (e.g. sibling worktree `git fetch`) without changing merge-base MUST preserve reuse;
+        # rebasing HEAD onto the moved base (new merge-base) MUST invalidate!
         self._run(steps=steps, resume=False)
         _git(self.repo, "checkout", "base-ref")
         (self.repo / "README.md").write_text("moved base\n", encoding="utf-8")
         _git(self.repo, "add", "README.md")
         _git(self.repo, "commit", "-m", "advance base")
         _git(self.repo, "checkout", "master")
+        self.counter.write_text("")
+        self.assertEqual(self._run(steps=steps, resume=True)[0], 0)
+        self.assertEqual(self.counter.read_text().splitlines(), [])
+
+        _git(self.repo, "rebase", "base-ref")
         self.counter.write_text("")
         self.assertEqual(self._run(steps=steps, resume=True)[0], 0)
         self.assertEqual(len(self.counter.read_text().splitlines()), 3)
@@ -515,7 +540,7 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertEqual(rc_res, 0)
         self.assertEqual(self.counter.read_text().splitlines(), ["clippy-default:marmot-app", "dependents-nextest"])
 
-        # Live reattach with `--wait-running` waits for live runner and reuses all confirmed steps.
+        # Live reattach with `--wait-running` ALONE (resume=False!) waits for live runner and reuses confirmed steps.
         live_state = self.tmp / "live-state"
         live_counter = self.tmp / "live-runs.log"
         live_ready = self.tmp / "live-ready"
@@ -530,7 +555,8 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
             ),
         )
         h_live = harness.replace(repr(str(self.state_dir)), repr(str(live_state))).replace(repr(steps_pause), repr(gated_steps)).replace("'t-int'", "'t-live'")
-        h_wait = h_live.replace("resume=False", "resume=True").replace("wait_running=False", "wait_running=True").replace("emit_json=False", "emit_json=True")
+        # Pass wait_running=True with resume=False (exact flag recommended to users).
+        h_wait = h_live.replace("wait_running=False", "wait_running=True").replace("emit_json=False", "emit_json=True")
         with subprocess.Popen([sys.executable, "-c", h_live], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
             try:
                 deadline = time.monotonic() + 10.0
@@ -538,7 +564,9 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.05)
                 with subprocess.Popen([sys.executable, "-c", h_wait], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as waiter:
-                    time.sleep(0.2)
+                    assert waiter.stderr is not None
+                    wait_line = waiter.stderr.readline()
+                    self.assertIn("waiting to reattach", wait_line)
                     self.assertIsNone(waiter.poll())
                     live_go.write_text("go")
                     first.communicate(timeout=10)
@@ -546,13 +574,203 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                     w_out, w_err = waiter.communicate(timeout=10)
                     self.assertEqual(waiter.returncode, 0, w_err)
                     w_summary = json.loads(w_out)
-                    self.assertGreater(w_summary["reattach_wait_secs"], 0.0)
                     self.assertTrue(all(r["action"] == "resumed" for r in w_summary["results"]))
             finally:
                 if first.poll() is None:
                     first.kill()
                     first.wait(timeout=5)
         self.assertEqual(live_counter.read_text().splitlines(), ["fmt-check", "clippy-default:marmot-app", "dependents-nextest"])
+
+    def test_sigkill_of_runner_keeps_locks_held_until_surviving_child_exits(self) -> None:
+        state = self.tmp / "sigkill-state"
+        counter = self.tmp / "sigkill-runs.log"
+        ready = self.tmp / "sigkill-ready.pid"
+        release = self.tmp / "sigkill-release"
+        child_code = (
+            "import os, pathlib, time\n"
+            f"open({str(counter)!r}, 'a').write('clippy-default:marmot-app\\n')\n"
+            "print('child-started', flush=True)\n"
+            f"pathlib.Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+            f"while not pathlib.Path({str(release)!r}).exists(): time.sleep(0.05)\n"
+            "print('child-finished', flush=True)\n"
+        )
+        steps_live = _fake_steps(counter, step2_code=child_code)
+        steps_ok = _fake_steps(counter)
+        harness = (
+            "import pathlib, sys\nfrom unittest import mock\n"
+            f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\nimport verify_plan\n"
+            f"repo, state_dir, steps = pathlib.Path({str(self.repo)!r}), pathlib.Path({str(state)!r}), {steps_live!r}\n"
+            "fake_plan = {'schema_version': verify_plan.SCHEMA_VERSION, 'base_ref': 'base-ref', 'full': False, "
+            "'files': verify_plan.git_changed_files(repo, 'base-ref'), 'raw_changed_crates': ['marmot-app'], "
+            "'direct_test_crates': ['marmot-app'], 'reverse_dependent_check_crates': [], 'needs_c_host_tools': False, "
+            "'touches_core_stack': True, 'indicated_test_owners': [], 'path_drift': None, 'steps': steps, "
+            "'additional_gates_not_run': [], 'judgments': []}\n"
+            "with mock.patch.object(verify_plan, 'cargo_metadata_no_deps', return_value={}), "
+            "mock.patch.object(verify_plan, 'build_plan', return_value=fake_plan), "
+            "mock.patch.object(verify_plan, 'compute_tools_fingerprint', return_value='tools-v1'):\n"
+            "  sys.exit(verify_plan.execute_plan(root=repo, base='base-ref', full=False, task_id='t-kill', "
+            "state_dir=state_dir, resume=False, require_clean=True, wait_running=False, emit_json=False))\n"
+        )
+        child_pid = None
+        with subprocess.Popen([sys.executable, "-c", harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 10.0
+                while not ready.is_file() or not ready.read_text().strip():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                child_pid = int(ready.read_text().strip())
+                # Hard-kill ONLY the runner with SIGKILL while child stays alive!
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=10)
+
+                # Locks MUST remain held by the surviving child; no duplicate run or log truncation allowed!
+                self.assertEqual(verify_plan.inspect_step_state(state, "clippy-default:marmot-app")["effective_status"], "running")
+                self.assertTrue(verify_plan._is_lock_held(state / "run.lock"))
+                with (
+                    mock.patch.object(verify_plan, "cargo_metadata_no_deps", return_value=WORKSPACE),
+                    mock.patch.object(verify_plan, "build_plan", return_value={
+                        "schema_version": verify_plan.SCHEMA_VERSION, "base_ref": "base-ref", "full": False,
+                        "files": verify_plan.git_changed_files(self.repo, "base-ref"), "raw_changed_crates": ["marmot-app"],
+                        "direct_test_crates": ["marmot-app"], "reverse_dependent_check_crates": [], "needs_c_host_tools": False,
+                        "touches_core_stack": True, "indicated_test_owners": [], "path_drift": None, "steps": steps_ok,
+                        "additional_gates_not_run": [], "judgments": [],
+                    }),
+                    mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+                    mock.patch("sys.stderr", io.StringIO()),
+                ):
+                    rc_dup = verify_plan.execute_plan(
+                        root=self.repo, base="base-ref", full=False, task_id="t-kill", state_dir=state,
+                        resume=True, require_clean=True, wait_running=False, emit_json=True,
+                    )
+                self.assertEqual(rc_dup, 2)
+                self.assertIn("child-started", (state / "logs" / "clippy-default__marmot-app.log").read_text())
+
+                # Releasing the orphan frees locks; step is now classified `interrupted` and re-runs cleanly.
+                release.write_text("done")
+                deadline2 = time.monotonic() + 10.0
+                while verify_plan._is_lock_held(state / "run.lock"):
+                    self.assertLess(time.monotonic(), deadline2)
+                    time.sleep(0.05)
+                self.assertEqual(verify_plan.inspect_step_state(state, "clippy-default:marmot-app")["effective_status"], "interrupted")
+            finally:
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_surviving_nested_session_grandchild_marks_cleanup_unconfirmed(self) -> None:
+        orphan_pid_file = self.tmp / "orphan.pid"
+        grandchild = (
+            "import os, pathlib, signal\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(os.getpid()))\n"
+            "signal.pause()\n"
+        )
+        spawner = (
+            "import subprocess, sys, time, pathlib\n"
+            f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], start_new_session=True, close_fds=False)\n"
+            f"while not pathlib.Path({str(orphan_pid_file)!r}).is_file(): time.sleep(0.02)\n"
+        )
+        orphan_pid = None
+        try:
+            rc, summary = self._run(steps=_fake_steps(self.counter, step2_code=spawner), require_clean=True)
+            orphan_pid = int(orphan_pid_file.read_text().strip())
+            self.assertEqual(rc, 1)
+            rec = json.loads((self.state_dir / "steps" / "clippy-default__marmot-app.json").read_text())
+            self.assertFalse(rec["cleanup_confirmed"])
+            self.assertEqual(rec["status"], "uncertain")
+            self.assertFalse(summary["all_planned_steps_succeeded"])
+        finally:
+            if orphan_pid is not None:
+                try:
+                    os.kill(orphan_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_standalone_status_and_metrics_reject_stale_and_mode_mismatched_records(self) -> None:
+        steps = _fake_steps(self.counter)
+        self.assertEqual(self._run(steps=steps, resume=False, full=False)[0], 0)
+
+        def call_cmd(fn, extra_args: list[str] | None = None) -> dict:
+            buf = io.StringIO()
+            args = verify_plan.build_parser().parse_args(
+                [fn, "--root", str(self.repo), "--task", "task-1", "--state-dir", str(self.state_dir), "--json", *(extra_args or [])]
+            )
+            with (
+                mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+                mock.patch("sys.stdout", buf),
+            ):
+                args.func(args)
+            return json.loads(buf.getvalue())
+
+        # Fresh green fast run -> metrics reports 3/3 succeeded.
+        m_ok = call_cmd("metrics")
+        self.assertTrue(m_ok["all_planned_steps_succeeded"])
+        self.assertEqual(m_ok["completed_planned_steps"], 3)
+
+        # Running `--full --only fmt-check` on the SAME commit must NOT count stale fast-mode records!
+        buf = io.StringIO()
+        with (
+            mock.patch.object(verify_plan, "cargo_metadata_no_deps", return_value=WORKSPACE),
+            mock.patch.object(verify_plan, "build_plan", return_value={
+                "schema_version": verify_plan.SCHEMA_VERSION, "base_ref": "base-ref", "full": True,
+                "files": verify_plan.git_changed_files(self.repo, "base-ref"), "raw_changed_crates": ["marmot-app"],
+                "direct_test_crates": ["marmot-app"], "reverse_dependent_check_crates": [], "needs_c_host_tools": False,
+                "touches_core_stack": True, "indicated_test_owners": [], "path_drift": None, "steps": steps,
+                "additional_gates_not_run": [], "judgments": [],
+            }),
+            mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+            mock.patch("sys.stdout", buf),
+        ):
+            self.assertEqual(verify_plan.execute_plan(
+                root=self.repo, base="base-ref", full=True, task_id="task-1", state_dir=self.state_dir,
+                resume=True, require_clean=True, wait_running=False, only_steps=["fmt-check"], emit_json=True,
+            ), 0)
+        m_full_partial = call_cmd("metrics")
+        self.assertFalse(m_full_partial["all_planned_steps_succeeded"])
+        self.assertEqual(m_full_partial["completed_planned_steps"], 1)
+        s_full_partial = call_cmd("status")
+        fresh_map = {row["step_id"]: row["fresh_for_current_inputs"] for row in s_full_partial["steps"]}
+        self.assertEqual(fresh_map, {"fmt-check": True, "clippy-default:marmot-app": False, "dependents-nextest": False})
+
+        # Uncommitted edit after a green run immediately invalidates standalone status & metrics.
+        self.assertEqual(self._run(steps=steps, resume=False, full=False)[0], 0)
+        self.assertTrue(call_cmd("metrics")["all_planned_steps_succeeded"])
+        tracked = self.repo / "crates" / "marmot-app" / "src" / "external_signer.rs"
+        tracked.write_text("pub fn f() -> u32 { 1234 }\n", encoding="utf-8")
+        m_dirty = call_cmd("metrics")
+        self.assertFalse(m_dirty["all_planned_steps_succeeded"])
+        self.assertEqual(m_dirty["completed_planned_steps"], 0)
+        s_dirty = call_cmd("status")
+        self.assertTrue(all(not row["fresh_for_current_inputs"] for row in s_dirty["steps"]))
+        _git(self.repo, "checkout", "--", "crates/marmot-app/src/external_signer.rs")
+
+        # Deleting a private log immediately invalidates that step in standalone metrics.
+        (self.state_dir / "logs" / "dependents-nextest.log").unlink()
+        m_nolog = call_cmd("metrics")
+        self.assertFalse(m_nolog["all_planned_steps_succeeded"])
+        self.assertEqual(m_nolog["completed_planned_steps"], 2)
+
+    def test_on_spawn_exception_tears_down_child_process_group(self) -> None:
+        child_pid_holder: list[int] = []
+
+        def boom(pid: int, _pgid: int) -> None:
+            child_pid_holder.append(pid)
+            raise RuntimeError("simulated disk full")
+
+        with self.assertRaises(RuntimeError):
+            verify_plan._run_process(
+                [sys.executable, "-c", "import signal; signal.pause()"],
+                cwd=self.repo,
+                log_path=self.tmp / "boom.log",
+                env=os.environ.copy(),
+                on_spawn=boom,
+                grace_secs=1.0,
+            )
+        self.assertEqual(len(child_pid_holder), 1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid_holder[0], 0)
 
 
 if __name__ == "__main__":
