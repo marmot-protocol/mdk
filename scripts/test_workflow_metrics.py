@@ -187,12 +187,13 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(tstats["target_lifetime_secs"], 3600.0)
         self.assertAlmostEqual(tstats["target_gib_hours"], 7.0, places=3)
 
-        # Single target sample cannot measure growth, lifetime, or GiB-hours -> all must stay None.
-        single_t = wm.compute_target_stats([(100.0, 4 * gib)])
-        self.assertEqual(single_t["target_peak_mib"], 4096.0)
-        self.assertIsNone(single_t["target_growth_mib"])
-        self.assertIsNone(single_t["target_lifetime_secs"])
-        self.assertIsNone(single_t["target_gib_hours"])
+        # Single target sample (or identical duplicated sample) cannot measure growth, lifetime, or GiB-hours -> all must stay None.
+        for samples_1 in ([(100.0, 4 * gib)], [(100.0, 4 * gib), (100.0, 4 * gib)]):
+            single_t = wm.compute_target_stats(samples_1)
+            self.assertEqual(single_t["target_peak_mib"], 4096.0)
+            self.assertIsNone(single_t["target_growth_mib"])
+            self.assertIsNone(single_t["target_lifetime_secs"])
+            self.assertIsNone(single_t["target_gib_hours"])
 
         # Prefer PSS over maxrss; fall back to maxrss when PSS is unavailable.
         att_pss = {
@@ -365,30 +366,148 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(cmp_mixed["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
         self.assertFalse(any(r["metric"] == "total_secs" for r in cmp_mixed["regressions"]))
 
-        # Disjoint workloads (`wide` vs `docs-scripts`) MUST NOT claim a target speedup or regression,
-        # even when both windows also contain untagged (`None`) PRs, legacy v1 PRs, or a 1-PR overlapping cohort!
-        legacy_v1_filler = [{"tier": "0a", "build_secs": 100.0, "test_secs": 200.0} for _ in range(3)]
+        # Disjoint workloads (`wide` vs `docs-scripts`) with untagged (`None`), legacy v1, and 1-PR overlap,
+        # plus opposing phase changes (`build_secs` down, `review_secs` up), MUST stay `insufficient_data`
+        # with cleared comparison values and delta, and zero regressions/cost shifts in BOTH directions!
+        legacy_v1_filler = [{"tier": "0a", "build_secs": 100.0, "test_secs": 200.0, "review_secs": 100.0} for _ in range(3)]
         wide_base = [
             {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
-             "total_secs": 3000.0, "spent_cpu_secs": 9000.0, "build_secs": 900.0}
+             "total_secs": 3000.0, "spent_cpu_secs": 9000.0, "build_secs": 900.0, "review_secs": 50.0}
             for _ in range(5)
-        ] + [None, {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 500.0, "spent_cpu_secs": 1500.0}] + legacy_v1_filler
+        ] + [None, {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                    "total_secs": 500.0, "spent_cpu_secs": 1500.0, "build_secs": 100.0, "review_secs": 100.0}] + legacy_v1_filler
         docs_cur = [
             {"schema": 2, "tier": "0a", "workload": "docs-scripts", "concurrency": 1, "cache_state": "warm",
-             "total_secs": 300.0, "spent_cpu_secs": 100.0, "build_secs": 20.0}
+             "total_secs": 300.0, "spent_cpu_secs": 100.0, "build_secs": 20.0, "review_secs": 300.0}
             for _ in range(5)
-        ] + [None, {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 490.0, "spent_cpu_secs": 1480.0}] + legacy_v1_filler
-        cmp_disjoint = wm.compare_reports(wm.summarize_by_cohort(wide_base), wm.summarize_by_cohort(docs_cur))
-        self.assertTrue(cmp_disjoint["overall"].get("incomparable_cohorts"))
-        self.assertEqual(cmp_disjoint["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
-        self.assertEqual(cmp_disjoint["overall"]["target_assessment"]["cpu"]["status"], "insufficient_data")
-        self.assertEqual(cmp_disjoint["regressions"], [])
-        self.assertEqual(cmp_disjoint["cost_shifts"], [])
-        # Reversed direction (docs-scripts -> wide) must also suppress false overall regressions!
-        cmp_disjoint_rev = wm.compare_reports(wm.summarize_by_cohort(docs_cur), wm.summarize_by_cohort(wide_base))
-        self.assertTrue(cmp_disjoint_rev["overall"].get("incomparable_cohorts"))
-        self.assertEqual(cmp_disjoint_rev["regressions"], [])
-        self.assertEqual(cmp_disjoint_rev["cost_shifts"], [])
+        ] + [None, {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                    "total_secs": 490.0, "spent_cpu_secs": 1480.0, "build_secs": 100.0, "review_secs": 100.0}] + legacy_v1_filler
+        for b_set, c_set in ((wide_base, docs_cur), (docs_cur, wide_base)):
+            b_r, c_r = wm.summarize_by_cohort(b_set), wm.summarize_by_cohort(c_set)
+            cmp_d = wm.compare_reports(b_r, c_r)
+            self.assertTrue(cmp_d["overall"].get("incomparable_cohorts"))
+            for k in ("elapsed", "cpu"):
+                item = cmp_d["overall"]["target_assessment"][k]
+                self.assertEqual(item["status"], "insufficient_data")
+                self.assertIsNone(item["delta_pct"])
+                self.assertIsNone(item["baseline_p50"])
+                self.assertIsNone(item["current_p50"])
+            self.assertEqual(cmp_d["regressions"], [])
+            self.assertEqual(cmp_d["cost_shifts"], [])
+            md_d = wm.render_report_markdown(c_r, cmp_d)
+            self.assertIn("incomparable cohorts", md_d)
+
+        # Disjoint below-threshold windows (2 wide vs 2 docs-scripts) MUST clear values/delta and mark incomparable!
+        cmp_small_disj = wm.compare_reports(
+            wm.summarize_by_cohort(wide_base[:2]),
+            wm.summarize_by_cohort(docs_cur[:2]),
+        )
+        self.assertTrue(cmp_small_disj["overall"].get("incomparable_cohorts"))
+        for k in ("elapsed", "cpu"):
+            item = cmp_small_disj["overall"]["target_assessment"][k]
+            self.assertEqual(item["status"], "insufficient_data")
+            self.assertIsNone(item["delta_pct"])
+            self.assertIsNone(item["baseline_p50"])
+            self.assertIsNone(item["current_p50"])
+
+        # 3-sample overlapping `app` cohort alongside 5 unmatched `wide` vs 5 unmatched `docs-scripts`
+        # (plus opposing phase changes on the unmatched cohorts) MUST reflect ONLY the matched `app` cohort
+        # (-2.0% forward, +2.0% reversed), never the pooled -90% / +900% distortion!
+        wide_plus_3app = wide_base[:5] + [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 500.0, "spent_cpu_secs": 1500.0, "build_secs": 100.0, "review_secs": 100.0}
+            for _ in range(3)
+        ]
+        docs_plus_3app = docs_cur[:5] + [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 490.0, "spent_cpu_secs": 1480.0, "build_secs": 100.0, "review_secs": 100.0}
+            for _ in range(3)
+        ]
+        cmp_3ov = wm.compare_reports(wm.summarize_by_cohort(wide_plus_3app), wm.summarize_by_cohort(docs_plus_3app))
+        self.assertEqual(cmp_3ov["overall"]["target_assessment"]["elapsed"]["status"], "flat")
+        self.assertEqual(cmp_3ov["overall"]["target_assessment"]["elapsed"]["delta_pct"], -2.0)
+        self.assertEqual(cmp_3ov["overall"]["target_assessment"]["elapsed"]["matched_cohorts"], ["app / c=1 / warm"])
+        self.assertEqual(cmp_3ov["overall"]["target_assessment"]["cpu"]["status"], "flat")
+        self.assertEqual(cmp_3ov["overall"]["target_assessment"]["cpu"]["delta_pct"], -1.3)
+        self.assertEqual(cmp_3ov["regressions"], [])
+        self.assertEqual(cmp_3ov["cost_shifts"], [])
+
+        cmp_3ov_rev = wm.compare_reports(wm.summarize_by_cohort(docs_plus_3app), wm.summarize_by_cohort(wide_plus_3app))
+        self.assertEqual(cmp_3ov_rev["overall"]["target_assessment"]["elapsed"]["status"], "flat")
+        self.assertEqual(cmp_3ov_rev["overall"]["target_assessment"]["elapsed"]["delta_pct"], 2.0)
+        self.assertEqual(cmp_3ov_rev["overall"]["target_assessment"]["cpu"]["status"], "flat")
+        self.assertEqual(cmp_3ov_rev["overall"]["target_assessment"]["cpu"]["delta_pct"], 1.4)
+        self.assertEqual(cmp_3ov_rev["regressions"], [])
+        self.assertEqual(cmp_3ov_rev["cost_shifts"], [])
+
+        # Changed proportions among fully overlapping cohorts (10 wide + 3 app vs 3 wide + 10 app, each unchanged)
+        # MUST use fixed baseline sample weights (0.0% delta, `flat`, labeled baseline-weighted avg of cohort p50s)!
+        mix_base = [
+            {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 3000.0, "spent_cpu_secs": 9000.0}
+            for _ in range(10)
+        ] + [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 500.0, "spent_cpu_secs": 1500.0}
+            for _ in range(3)
+        ]
+        mix_cur = [
+            {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 3000.0, "spent_cpu_secs": 9000.0}
+            for _ in range(3)
+        ] + [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 500.0, "spent_cpu_secs": 1500.0}
+            for _ in range(10)
+        ]
+        mix_base_r, mix_cur_r = wm.summarize_by_cohort(mix_base), wm.summarize_by_cohort(mix_cur)
+        cmp_mix = wm.compare_reports(mix_base_r, mix_cur_r)
+        for k in ("elapsed", "cpu"):
+            item = cmp_mix["overall"]["target_assessment"][k]
+            self.assertEqual(item["status"], "flat")
+            self.assertEqual(item["delta_pct"], 0.0)
+            self.assertEqual(item["aggregation"], "baseline_weighted_cohort_p50")
+            self.assertEqual(sorted(item["matched_cohorts"]), ["app / c=1 / warm", "wide / c=1 / warm"])
+        self.assertEqual(cmp_mix["regressions"], [])
+        self.assertEqual(cmp_mix["cost_shifts"], [])
+        md_mix = wm.render_report_markdown(mix_cur_r, cmp_mix)
+        self.assertIn("baseline-weighted avg of 2 matched cohort p50s", md_mix)
+
+        # Legacy single-cohort (`unspecified`) rolling regressions & cost shifts remain preserved.
+        leg_b = [{"tier": "0a", "build_secs": 100.0, "test_secs": 400.0} for _ in range(5)]
+        leg_c = [{"tier": "0a", "build_secs": 150.0, "test_secs": 200.0} for _ in range(5)]
+        cmp_leg = wm.compare_reports(wm.summarize_by_cohort(leg_b), wm.summarize_by_cohort(leg_c))
+        self.assertTrue(any(r["metric"] == "build_secs" for r in cmp_leg["regressions"]))
+        self.assertTrue(any(s["cohort"] == "unspecified / c=? / unknown" for s in cmp_leg["cost_shifts"]))
+        self.assertFalse(cmp_leg["overall"].get("incomparable_cohorts"))
+
+        # Metric definitions MUST stay consistent across included cohorts: a cohort with only
+        # `local_elapsed_secs` must NOT be mixed into a `total_secs` aggregate.
+        def_base = [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 1000.0, "spent_cpu_secs": 2000.0}
+            for _ in range(3)
+        ] + [
+            {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
+             "local_elapsed_secs": 5000.0, "cpu_secs": 8000.0}
+            for _ in range(3)
+        ]
+        def_cur = [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 700.0, "spent_cpu_secs": 1400.0}
+            for _ in range(3)
+        ] + [
+            {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
+             "local_elapsed_secs": 5000.0, "cpu_secs": 8000.0}
+            for _ in range(3)
+        ]
+        cmp_def = wm.compare_reports(wm.summarize_by_cohort(def_base), wm.summarize_by_cohort(def_cur))
+        self.assertEqual(cmp_def["overall"]["target_assessment"]["elapsed"]["metric"], "total_secs")
+        self.assertEqual(cmp_def["overall"]["target_assessment"]["elapsed"]["matched_cohorts"], ["app / c=1 / warm"])
+        self.assertEqual(cmp_def["overall"]["target_assessment"]["elapsed"]["delta_pct"], -30.0)
+        self.assertEqual(cmp_def["overall"]["target_assessment"]["cpu"]["metric"], "spent_cpu_secs")
+        self.assertEqual(cmp_def["overall"]["target_assessment"]["cpu"]["matched_cohorts"], ["app / c=1 / warm"])
+        self.assertEqual(cmp_def["overall"]["target_assessment"]["cpu"]["delta_pct"], -30.0)
 
         # Switching memory metric from `maxrss` to `pss` MUST NOT flag a fake `peak_mem_mib` regression!
         mrss_base = [

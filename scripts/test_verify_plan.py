@@ -668,6 +668,20 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertEqual(verify_plan.inspect_step_state(state, "clippy-default:marmot-app")["effective_status"], "interrupted")
 
+                # Before rerun (`_load_all_attempts` path), SIGKILLed step must fail closed on queue & active time too!
+                buf_pre_kill = io.StringIO()
+                with (
+                    mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+                    mock.patch("sys.stdout", buf_pre_kill),
+                ):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(self.repo), "--task", "t-kill", "--state-dir", str(state), "--json"]),
+                        0,
+                    )
+                pre_kill_sum = json.loads(buf_pre_kill.getvalue())
+                self.assertIsNone(pre_kill_sum["timing"]["queue_secs"])
+                self.assertIsNone(pre_kill_sum["timing"]["active_secs"])
+
                 # Rerunning WITHOUT `--resume` (so step 1 gets a new attempt_id before step 2 is reached!)
                 # must still reconcile & preserve step 2's SIGKILLed attempt AND omit incomplete spent totals!
                 buf_after = io.StringIO()
@@ -693,6 +707,9 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                 self.assertEqual(after_summary["metrics"]["spent"]["retries"], 1)
                 self.assertEqual(after_summary["metrics"]["spent"]["missing_wall_attempts"], 1)
                 self.assertFalse(after_summary["metrics"]["spent"]["spent_wall_complete"])
+                self.assertIsNone(after_summary["metrics"]["timing"]["queue_secs"])
+                self.assertIsNone(after_summary["metrics"]["timing"]["active_secs"])
+                self.assertNotIn("queue_secs", after_summary["metrics"]["mdk_metrics"])
                 self.assertNotIn("spent_wall_secs", after_summary["metrics"]["mdk_metrics"])
                 self.assertNotIn("spent_cpu_secs", after_summary["metrics"]["mdk_metrics"])
             finally:
@@ -1362,6 +1379,8 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                 0,
             )
         mw_sum = json.loads(buf_mw.getvalue())
+        self.assertEqual(mw_sum["spent"]["interrupted_attempts"], 1)
+        self.assertEqual(mw_sum["spent"]["missing_wall_attempts"], 0)
         self.assertIsNone(mw_sum["timing"]["queue_secs"])
         self.assertIsNone(mw_sum["timing"]["active_secs"])
         self.assertNotIn("queue_secs", mw_sum["mdk_metrics"])

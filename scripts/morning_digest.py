@@ -1240,16 +1240,30 @@ def render_markdown(report: dict[str, Any]) -> str:
                     )
             if wf_cmp:
                 src = wf_cmp.get("baseline_source", "prior_6d")
-                ta = (wf_cmp.get("overall") or {}).get("target_assessment") or {}
+                ov_cmp = wf_cmp.get("overall") or {}
+                incomp = bool(ov_cmp.get("incomparable_cohorts"))
+                ta = ov_cmp.get("target_assessment") or {}
                 el = ta.get("elapsed") or {}
                 cp = ta.get("cpu") or {}
                 el_dp = f"{el['delta_pct']:+.1f}%" if el.get("delta_pct") is not None else "n/a"
                 cp_dp = f"{cp['delta_pct']:+.1f}%" if cp.get("delta_pct") is not None else "n/a"
+                el_incomp = bool(el.get("incomparable_cohorts")) or (incomp and not el.get("matched_cohorts"))
+                cp_incomp = bool(cp.get("incomparable_cohorts")) or (incomp and not cp.get("matched_cohorts"))
+                el_note = (
+                    " [incomparable cohorts]"
+                    if (el_incomp and el.get("status") == "insufficient_data")
+                    else (" [baseline-weighted avg of matched cohort p50s]" if el.get("aggregation") == "baseline_weighted_cohort_p50" else "")
+                )
+                cp_note = (
+                    " [incomparable cohorts]"
+                    if (cp_incomp and cp.get("status") == "insufficient_data")
+                    else (" [baseline-weighted avg of matched cohort p50s]" if cp.get("aggregation") == "baseline_weighted_cohort_p50" else "")
+                )
                 tgt_pct = el.get("target_delta_pct")
                 tgt_txt = f"{tgt_pct:g}% p50 goal" if isinstance(tgt_pct, (int, float)) else "-30% p50 goal"
                 lines.append(
-                    f"- **Target vs `{src}` ({tgt_txt}):** elapsed (`{el.get('metric')}`) `{el.get('status')}` ({el_dp}), "
-                    f"CPU (`{cp.get('metric')}`) `{cp.get('status')}` ({cp_dp})"
+                    f"- **Target vs `{src}` ({tgt_txt}):** elapsed (`{el.get('metric')}`) `{el.get('status')}` ({el_dp}){el_note}, "
+                    f"CPU (`{cp.get('metric')}`) `{cp.get('status')}` ({cp_dp}){cp_note}"
                 )
                 regs = wf_cmp.get("regressions") or []
                 if regs:

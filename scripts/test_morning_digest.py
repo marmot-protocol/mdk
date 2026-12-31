@@ -721,6 +721,44 @@ class MorningDigestTest(unittest.TestCase):
             loaded = md.workflow_metrics.load_summary_file(base_file)
             self.assertEqual(loaded["overall"]["total_changes"], 10)
 
+        # Morning digest renderer must explicitly surface `incomparable cohorts` when windows do not overlap.
+        disj_vel = dict(vel)
+        disj_vel["workflow_comparison"] = {
+            **md.workflow_metrics.compare_reports(
+                md.workflow_metrics.summarize_by_cohort([
+                    {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
+                     "total_secs": 3000.0, "spent_cpu_secs": 9000.0}
+                    for _ in range(3)
+                ]),
+                md.workflow_metrics.summarize_by_cohort([
+                    {"schema": 2, "tier": "0a", "workload": "docs-scripts", "concurrency": 1, "cache_state": "warm",
+                     "total_secs": 300.0, "spent_cpu_secs": 100.0}
+                    for _ in range(3)
+                ]),
+            ),
+            "baseline_source": "prior_6d",
+        }
+        rendered_disj = md.render_markdown({
+            "generated_at": "2026-12-20T14:00:00Z",
+            "git": {
+                "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+                "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+                "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+                "latest_rc": None,
+            },
+            "github": {
+                "mdk_velocity": disj_vel,
+                "mdk_merged_truncated": False,
+                "mdk_issue_burn": {},
+                "ecosystem": [],
+                "ecosystem_available": True,
+                "action_queue": {},
+            },
+            "notes": [],
+            "warnings": [],
+        })
+        self.assertIn("[incomparable cohorts]", rendered_disj)
+
 
 if __name__ == "__main__":
     unittest.main()

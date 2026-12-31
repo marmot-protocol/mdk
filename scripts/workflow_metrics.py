@@ -1386,66 +1386,132 @@ def compare_reports(
             min_samples=min_samples,
         )
 
+    if not (b_cohorts and c_cohorts):
+        overall_cmp = compare_cohort_summaries(
+            baseline_report.get("overall") or {},
+            current_report.get("overall") or {},
+            cohort_label="overall",
+            target_reduction_pct=target_reduction_pct,
+            regression_threshold_pct=regression_threshold_pct,
+            min_samples=min_samples,
+        )
+        return {
+            "overall": overall_cmp,
+            "by_cohort": by_cohort,
+            "regressions": list(overall_cmp["regressions"]),
+            "cost_shifts": list(overall_cmp["cost_shifts"]),
+        }
+
     single_identical_cohort = (
         len(b_cohorts) == 1 and len(c_cohorts) == 1 and set(b_cohorts) == set(c_cohorts)
     )
+    comparable_labels = [lbl for lbl in overlapping_cohorts if lbl != "unspecified / c=? / unknown"]
 
-    def _has_comparable_cohort_metric(metric_name: str, *, require_v2: bool = False) -> bool:
-        if not (b_cohorts and c_cohorts):
-            return True
-        for label in overlapping_cohorts:
-            if label == "unspecified / c=? / unknown" and (require_v2 or not single_identical_cohort):
-                continue
-            bm = (b_cohorts[label].get("v2_total_secs") if (require_v2 and metric_name == "total_secs")
-                  else (b_cohorts[label].get("metrics") or {}).get(metric_name)) or {}
-            cm = (c_cohorts[label].get("v2_total_secs") if (require_v2 and metric_name == "total_secs")
-                  else (c_cohorts[label].get("metrics") or {}).get(metric_name)) or {}
-            if int(bm.get("measured") or 0) >= min_samples and int(cm.get("measured") or 0) >= min_samples:
-                return True
-        return False
+    def _cohort_metric_dist(cohort: dict[str, Any], metric_name: str, *, require_v2_total: bool) -> dict[str, Any]:
+        if require_v2_total and metric_name == "total_secs":
+            return cohort.get("v2_total_secs") or {}
+        return (cohort.get("metrics") or {}).get(metric_name) or {}
 
-    overall_cmp = compare_cohort_summaries(
-        baseline_report.get("overall") or {},
-        current_report.get("overall") or {},
-        cohort_label="overall",
-        target_reduction_pct=target_reduction_pct,
-        regression_threshold_pct=regression_threshold_pct,
-        min_samples=min_samples,
+    def _matched_cohort_target(
+        metric_candidates: tuple[str, ...], *, require_v2_total: bool
+    ) -> dict[str, Any]:
+        # Keep one consistent metric definition across every cohort included in the aggregate,
+        # weighting baseline and current cohort medians by the same fixed baseline sample counts.
+        for metric_name in metric_candidates:
+            qualifying: list[tuple[str, int, int, float, float]] = []
+            for label in comparable_labels:
+                bd = _cohort_metric_dist(b_cohorts[label], metric_name, require_v2_total=require_v2_total)
+                cd = _cohort_metric_dist(c_cohorts[label], metric_name, require_v2_total=require_v2_total)
+                b_n, c_n = int(bd.get("measured") or 0), int(cd.get("measured") or 0)
+                b_p50, c_p50 = bd.get("p50"), cd.get("p50")
+                if b_n >= min_samples and c_n >= min_samples and isinstance(b_p50, (int, float)) and isinstance(c_p50, (int, float)) and b_p50 > 0:
+                    qualifying.append((label, b_n, c_n, float(b_p50), float(c_p50)))
+            if qualifying:
+                total_w = sum(item[1] for item in qualifying)
+                total_cur_n = sum(item[2] for item in qualifying)
+                weighted_base = round(sum(item[1] * item[3] for item in qualifying) / total_w, 3)
+                weighted_cur = round(sum(item[1] * item[4] for item in qualifying) / total_w, 3)
+                delta_pct = _pct_delta(weighted_base, weighted_cur)
+                if delta_pct is None:
+                    status = "insufficient_data"
+                elif delta_pct <= -target_reduction_pct:
+                    status = "met"
+                elif delta_pct <= -5.0:
+                    status = "improved_below_target"
+                elif delta_pct >= regression_threshold_pct:
+                    status = "regressed"
+                else:
+                    status = "flat"
+                return {
+                    "metric": metric_name,
+                    "baseline_p50": weighted_base,
+                    "baseline_n": total_w,
+                    "current_p50": weighted_cur,
+                    "current_n": total_cur_n,
+                    "delta_pct": delta_pct,
+                    "target_delta_pct": -abs(target_reduction_pct),
+                    "status": status,
+                    "aggregation": "cohort_p50" if len(qualifying) == 1 else "baseline_weighted_cohort_p50",
+                    "matched_cohorts": [item[0] for item in qualifying],
+                }
+        return {
+            "metric": metric_candidates[0],
+            "baseline_p50": None,
+            "baseline_n": 0,
+            "current_p50": None,
+            "current_n": 0,
+            "delta_pct": None,
+            "target_delta_pct": -abs(target_reduction_pct),
+            "status": "insufficient_data",
+            "aggregation": "none",
+            "matched_cohorts": [],
+        }
+
+    target_elapsed = _matched_cohort_target(("total_secs", "local_elapsed_secs"), require_v2_total=True)
+    target_cpu = _matched_cohort_target(("spent_cpu_secs", "cpu_secs"), require_v2_total=False)
+
+    b_ov = baseline_report.get("overall") or {}
+    c_ov = current_report.get("overall") or {}
+    base_incomparable = (not overlapping_cohorts) or (not comparable_labels and not single_identical_cohort)
+    pooled_has_elapsed = any(
+        int(_cohort_metric_dist(b_ov, m_name, require_v2_total=req_v2).get("measured") or 0) >= min_samples
+        and int(_cohort_metric_dist(c_ov, m_name, require_v2_total=req_v2).get("measured") or 0) >= min_samples
+        for m_name, req_v2 in (("total_secs", True), ("local_elapsed_secs", False))
     )
-    if b_cohorts and c_cohorts:
-        # Gate each overall verdict and regression on at least one overlapping cohort having
-        # >= `min_samples` measured on both sides, so untagged PRs or 1-PR overlaps never
-        # let disjoint workloads (`wide` vs `docs-scripts`) claim a speedup or regression.
-        incomparable_any = False
-        for key, req_v2 in (("elapsed", True), ("cpu", False)):
-            item = overall_cmp["target_assessment"][key]
-            if item["status"] != "insufficient_data" and not _has_comparable_cohort_metric(
-                item["metric"], require_v2=req_v2
-            ):
-                item["status"] = "insufficient_data"
-                item["delta_pct"] = None
-                incomparable_any = True
-        filtered_regs = [
-            r for r in overall_cmp["regressions"] if _has_comparable_cohort_metric(r["metric"])
-        ]
-        if len(filtered_regs) != len(overall_cmp["regressions"]):
-            incomparable_any = True
-        overall_cmp["regressions"] = filtered_regs
-        filtered_shifts = []
-        for s in overall_cmp["cost_shifts"]:
-            imp = [x for x in s["improved"] if _has_comparable_cohort_metric(x["metric"])]
-            reg = [x for x in s["regressed"] if _has_comparable_cohort_metric(x["metric"])]
-            if imp and reg:
-                filtered_shifts.append({**s, "improved": imp, "regressed": reg})
-            else:
-                incomparable_any = True
-        overall_cmp["cost_shifts"] = filtered_shifts
-        if incomparable_any or not overlapping_cohorts:
-            overall_cmp["incomparable_cohorts"] = True
+    pooled_has_cpu = any(
+        int(_cohort_metric_dist(b_ov, m_name, require_v2_total=False).get("measured") or 0) >= min_samples
+        and int(_cohort_metric_dist(c_ov, m_name, require_v2_total=False).get("measured") or 0) >= min_samples
+        for m_name in ("spent_cpu_secs", "cpu_secs")
+    )
+    elapsed_incomparable = base_incomparable or (pooled_has_elapsed and not target_elapsed["matched_cohorts"])
+    cpu_incomparable = base_incomparable or (pooled_has_cpu and not target_cpu["matched_cohorts"])
+    if elapsed_incomparable:
+        target_elapsed["incomparable_cohorts"] = True
+    if cpu_incomparable:
+        target_cpu["incomparable_cohorts"] = True
+    incomparable_cohorts = elapsed_incomparable or cpu_incomparable
+    matched_labels = sorted(set(target_elapsed["matched_cohorts"]) | set(target_cpu["matched_cohorts"]))
+    noisy_or_small = (
+        any(by_cohort[lbl]["noisy_or_small"] for lbl in matched_labels)
+        if matched_labels
+        else bool((b_ov.get("quality_flags") or []) or (c_ov.get("quality_flags") or []))
+    )
 
-    all_regressions: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["regressions"])
-    all_cost_shifts: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["cost_shifts"])
+    overall_cmp: dict[str, Any] = {
+        "cohort": "overall",
+        "noisy_or_small": noisy_or_small,
+        "target_assessment": {
+            "elapsed": target_elapsed,
+            "cpu": target_cpu,
+        },
+        "regressions": [],
+        "cost_shifts": [],
+    }
+    if incomparable_cohorts:
+        overall_cmp["incomparable_cohorts"] = True
 
+    all_regressions: list[dict[str, Any]] = []
+    all_cost_shifts: list[dict[str, Any]] = []
     for label in overlapping_cohorts:
         cmp = by_cohort[label]
         all_regressions.extend(cmp["regressions"])
@@ -1544,15 +1610,34 @@ def render_report_markdown(report: dict[str, Any], comparison: dict[str, Any] | 
     if comparison is not None:
         lines.extend(["", "## Tracker Target & Regressions", ""])
         ov_cmp = comparison.get("overall") or {}
+        incomp = bool(ov_cmp.get("incomparable_cohorts"))
         ta = ov_cmp.get("target_assessment") or {}
         for label_t, key_t in (("Elapsed", "elapsed"), ("CPU/change", "cpu")):
             item = ta.get(key_t) or {}
             dp = f"{item['delta_pct']:+.1f}%" if item.get("delta_pct") is not None else "n/a"
             tgt = item.get("target_delta_pct")
             tgt_txt = f"{tgt:g}% target" if isinstance(tgt, (int, float)) else "-30% target"
+            agg = item.get("aggregation")
+            mc = item.get("matched_cohorts") or []
+            if agg == "baseline_weighted_cohort_p50":
+                detail = (
+                    f"baseline-weighted avg of {len(mc)} matched cohort p50s: "
+                    f"baseline={item.get('baseline_p50')}, current={item.get('current_p50')}, delta={dp}"
+                )
+            elif agg == "cohort_p50":
+                detail = (
+                    f"matched cohort p50: baseline={item.get('baseline_p50')}, "
+                    f"current={item.get('current_p50')}, delta={dp}"
+                )
+            else:
+                item_incomp = bool(item.get("incomparable_cohorts")) or incomp
+                reason = "; incomparable cohorts" if (item_incomp and item.get("status") == "insufficient_data") else ""
+                detail = (
+                    f"baseline p50={item.get('baseline_p50')}, current p50={item.get('current_p50')}, "
+                    f"delta={dp}{reason}"
+                )
             lines.append(
-                f"- **{label_t} ({tgt_txt})** (`{item.get('metric')}`): `{item.get('status')}` "
-                f"(baseline p50={item.get('baseline_p50')}, current p50={item.get('current_p50')}, delta={dp})"
+                f"- **{label_t} ({tgt_txt})** (`{item.get('metric')}`): `{item.get('status')}` ({detail})"
             )
         regs = comparison.get("regressions") or []
         if regs:
