@@ -2692,9 +2692,10 @@ mod tests {
             &surveyed.candidates[0],
             &surveyed.candidates[1..],
             None,
-            false,
+            select::Compares::Never,
             &policy,
             None,
+            &BTreeMap::new(),
         )
         .unwrap();
         assert!(begun.is_some());

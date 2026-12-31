@@ -473,13 +473,11 @@ fn sweep_relay(fx: &Fixture, url: &str, request_timeout: Duration) -> SdkSweepRe
     )
 }
 
-fn compare_group(relay: &SdkSweepRelay, index: usize) -> impl Future<Output = CompareReply> {
-    relay.compare(
-        compare_route(index),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
+async fn compare_group(relay: &SdkSweepRelay, index: usize) -> CompareReply {
+    let route = compare_route(index);
+    relay
+        .compare((&route).into(), compare_range(), &[], COMPARE_SET_LIMIT)
+        .await
 }
 
 async fn run_compare_pass(
@@ -493,7 +491,7 @@ async fn run_compare_pass(
     let cancel = CancellationToken::new();
     let report = run_comparison(
         CompareRequest {
-            route: compare_route(0),
+            scope: (&compare_route(0)).into(),
             range: compare_range(),
             local: &[],
             deadline: Some(tokio::time::Instant::now() + allowance),

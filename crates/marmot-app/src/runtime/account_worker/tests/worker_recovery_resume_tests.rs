@@ -9,11 +9,9 @@ use nostr::prelude::EventId;
 use nostr_sdk::prelude::{Event, RelayUrl};
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::compare::{
-    CompareEnd, ComparePolicy, CompareRequest, CompareSink, LocalItem, run_comparison,
+    CompareEnd, ComparePolicy, CompareRequest, CompareScope, CompareSink, LocalItem, run_comparison,
 };
-use transport_nostr_adapter::sweep::{
-    RelayCaps, SdkSweepRelay, SweepRange, SweepRoute, SweepSinkError,
-};
+use transport_nostr_adapter::sweep::{RelayCaps, SdkSweepRelay, SweepRange, SweepSinkError};
 use transport_nostr_adapter::{NostrRelayEvent, NostrSdkRelayClient};
 use transport_nostr_peeler::NostrTransportEvent;
 
@@ -57,9 +55,7 @@ async fn run_group_comparison(
     let mut sink = CollectedEvents::default();
     let report = run_comparison(
         CompareRequest {
-            route: SweepRoute::Group {
-                nostr_group_id: route,
-            },
+            scope: CompareScope::Groups(&[route]),
             range: SweepRange { since, until },
             local,
             deadline: Some(tokio::time::Instant::now() + COMPARISON_CALLER_ALLOWANCE),

@@ -147,9 +147,17 @@ pub(crate) const RUNNER_RECHECK_COOLDOWN_SKEW_SECS: u64 = 15 * 60;
 /// one quantum is ever in flight per relay URL, and actual relay I/O still
 /// shares the process-wide `RecoveryCreditPool`.
 pub(crate) const RUNNER_MAX_CONCURRENT_RELAY_LANES: usize = 3;
-/// Maximum quiet group routes combined into one multi-`#h` slice REQ on a
-/// relay. Well below strfry/wok `#h` tag filter caps (50 on live batches).
+/// Maximum quiet group routes combined into one multi-`#h` slice REQ, or one
+/// NIP-77 comparison, on a relay. Well below strfry/wok `#h` tag filter caps (50 on live batches).
 pub(crate) const RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES: usize = 16;
+/// Floor divisor for the heavy-group threshold when a combined comparison ends
+/// on its fetch budget: `1/8` (twice an even share) for a full
+/// [`RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES`] batch, while smaller batches scale
+/// to twice an even share capped just above half so a balanced small batch
+/// avoids ejecting every member on event count (a post-chunk byte overshoot
+/// past the byte limit can still eject members whose byte share crosses it)
+/// (mdk#5119).
+pub(crate) const RUNNER_HEAVY_COMPARED_SHARE: u64 = 8;
 
 /// How much fetched history may wait in staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +206,9 @@ pub(crate) struct RecoveryRunnerPolicy {
     pub(crate) wake_scope: WakeScope,
     /// Bounded distinct-relay concurrency in background mode (`>= 1`).
     pub(crate) max_concurrent_relay_lanes: usize,
-    /// Maximum quiet group routes per multi-`#h` batched slice REQ (`>= 1`).
+    /// Maximum group routes per multi-`#h` batch (quiet-sweep slice REQs and
+    /// combined NIP-77 comparisons) and explicit-pass budget-cut turn cap per
+    /// unit (`>= 1`).
     pub(crate) max_quiet_sweep_batch_routes: usize,
     /// Minimum fetched bytes for the low-yield slow-route classification.
     pub(crate) slow_route_low_yield_bytes: u64,

@@ -395,6 +395,30 @@ impl SqliteAppStorage {
         since: u64,
         until: u64,
     ) -> StorageResult<TransportReconciliationInventory> {
+        self.inventory_in_range(route, reconcile_until, since, until, None)
+    }
+
+    /// Like [`Self::transport_reconciliation_inventory_in_range`], stopping
+    /// once `limit` items have been read from the index.
+    pub fn transport_reconciliation_inventory_in_range_limited(
+        &self,
+        route: &TransportReconciliationRoute,
+        reconcile_until: u64,
+        since: u64,
+        until: u64,
+        limit: usize,
+    ) -> StorageResult<TransportReconciliationInventory> {
+        self.inventory_in_range(route, reconcile_until, since, until, Some(limit))
+    }
+
+    fn inventory_in_range(
+        &self,
+        route: &TransportReconciliationRoute,
+        reconcile_until: u64,
+        since: u64,
+        until: u64,
+        limit: Option<usize>,
+    ) -> StorageResult<TransportReconciliationInventory> {
         let configured_floor =
             reconcile_until.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
         let (route_kind, route_id) = route.storage_key();
@@ -411,21 +435,24 @@ impl SqliteAppStorage {
                 items: Vec::new(),
             };
             if lower <= until
+                && limit != Some(0)
                 && let Ok(lower_i64) = i64::try_from(lower)
             {
                 let upper_i64 = i64::try_from(until).unwrap_or(i64::MAX);
+                let limit_i64 = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
                 let mut statement = conn
                     .prepare_cached(
                         "SELECT event_id, created_at
-                     FROM transport_reconciliation_items
-                     WHERE route_kind = ?1 AND route_id = ?2
-                       AND created_at >= ?3 AND created_at <= ?4
-                     ORDER BY created_at, event_id",
+                         FROM transport_reconciliation_items
+                         WHERE route_kind = ?1 AND route_id = ?2
+                           AND created_at >= ?3 AND created_at <= ?4
+                         ORDER BY created_at, event_id
+                         LIMIT ?5",
                     )
                     .storage()?;
                 inventory.items = inventory_items(
                     &mut statement,
-                    params![route_kind, route_id, lower_i64, upper_i64],
+                    params![route_kind, route_id, lower_i64, upper_i64, limit_i64],
                 )?;
             }
             Ok(inventory)

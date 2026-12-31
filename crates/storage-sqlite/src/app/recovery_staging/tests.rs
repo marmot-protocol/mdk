@@ -548,6 +548,15 @@ fn staged_items_are_the_routes_from_every_relay_in_range() {
             .unwrap(),
         vec![Some(30)]
     );
+    assert_eq!(
+        app.staged_recovery_items_limited(&route, 10, 50, 1)
+            .unwrap()
+            .iter()
+            .map(|item| (item.event_id[0], item.created_at))
+            .collect::<Vec<_>>(),
+        vec![(3, 30)],
+        "malformed event_id rows must not consume LIMIT before valid 32-byte rows"
+    );
     let other = group(2);
     let ranges = [
         (&route, 10, 50),

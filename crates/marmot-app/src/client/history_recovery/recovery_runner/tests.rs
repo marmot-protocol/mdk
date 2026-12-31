@@ -27,7 +27,9 @@ use storage_sqlite::{
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use transport_nostr_adapter::HeldFrames;
-use transport_nostr_adapter::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
+use transport_nostr_adapter::compare::{
+    CompareRelay, CompareReply, CompareScope, IdsReply, LocalItem,
+};
 use transport_nostr_adapter::sweep::{
     ClosedReason, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay, SecondReply,
     SliceQuery, SliceReply, SweepEnd, SweepPolicy, SweepRange, SweepRelay, SweepRoute,
@@ -50,6 +52,7 @@ use crate::runtime::account_worker::recovery_credits::{
 mod active_chats;
 mod audit_rows;
 mod catch_up;
+mod combined_comparison;
 mod comparison;
 mod epoch_gap;
 mod held_frames_priority;
@@ -677,6 +680,7 @@ fn delivery(event: &Event) -> TransportDelivery {
 #[derive(Default)]
 struct TailSource {
     standing: Mutex<BTreeMap<UnitKey, u64>>,
+    post_join: Mutex<BTreeMap<Route, u64>>,
 }
 
 impl TailSource {
@@ -685,6 +689,11 @@ impl TailSource {
             .lock()
             .unwrap()
             .insert(unit_key(route, relay), from);
+    }
+
+    /// Pin `route` to a bounded post-join collection cutoff through `until`.
+    fn collect(&self, route: &Route, until: u64) {
+        self.post_join.lock().unwrap().insert(route.clone(), until);
     }
 
     /// The tail's generation broke: nothing tells the runner.
@@ -697,17 +706,35 @@ impl TailSource {
 
     /// One read, as `live_tails` takes it: a snapshot for one turn.
     fn read(&self) -> Tails {
-        Tails(self.standing.lock().unwrap().clone())
+        Tails {
+            standing: self.standing.lock().unwrap().clone(),
+            post_join: self.post_join.lock().unwrap().clone(),
+        }
     }
 }
 
-struct Tails(BTreeMap<UnitKey, u64>);
+struct Tails {
+    standing: BTreeMap<UnitKey, u64>,
+    post_join: BTreeMap<Route, u64>,
+}
 
 impl LiveTailRead for Tails {
     fn history_end(&self, route: &Route, relay: &str) -> Option<u64> {
-        self.0
+        self.post_join.get(route).copied().or_else(|| {
+            self.standing
+                .get(&unit_key(route, relay))
+                .map(|from| from.saturating_sub(1))
+        })
+    }
+
+    fn standing_tail_end(&self, route: &Route, relay: &str) -> Option<u64> {
+        self.standing
             .get(&unit_key(route, relay))
             .map(|from| from.saturating_sub(1))
+    }
+
+    fn collecting(&self, route: &Route) -> bool {
+        self.post_join.contains_key(route)
     }
 }
 
@@ -875,6 +902,16 @@ struct ModelRelay {
     force_batch_closed: AtomicBool,
     /// Batched requests, by index, that get `CLOSED` back with this reason.
     closed_batch_requests: (Range<usize>, &'static str),
+    /// The groups each comparison and each fetch by id named, in order.
+    compared_groups: Mutex<Vec<Vec<[u8; 32]>>>,
+    fetched_groups: Mutex<Vec<Vec<[u8; 32]>>>,
+    /// What it answers a comparison of several groups with instead of its set.
+    combined_fault: Option<fn() -> CompareReply>,
+    /// It cuts a comparison's set at its cap, as it does a REQ's reply, and
+    /// says nothing.
+    cuts_sets: bool,
+    /// Events it lists in a comparison and never returns.
+    withheld: BTreeSet<EventId>,
 }
 
 impl ModelRelay {
@@ -916,7 +953,27 @@ impl ModelRelay {
             force_batch_more: AtomicBool::new(false),
             force_batch_closed: AtomicBool::new(false),
             closed_batch_requests: (0..0, ""),
+            compared_groups: Mutex::new(Vec::new()),
+            fetched_groups: Mutex::new(Vec::new()),
+            combined_fault: None,
+            cuts_sets: false,
+            withheld: BTreeSet::new(),
         }
+    }
+
+    fn failing_combined_comparisons(mut self, reply: fn() -> CompareReply) -> Self {
+        self.combined_fault = Some(reply);
+        self
+    }
+
+    fn cutting_sets(mut self) -> Self {
+        self.cuts_sets = true;
+        self
+    }
+
+    fn withholding_event(mut self, event: &Event) -> Self {
+        self.withheld.insert(event.id);
+        self
     }
 
     fn with_group_batching(mut self) -> Self {
@@ -1068,6 +1125,28 @@ impl ModelRelay {
 
     fn fetched_ids(&self) -> Vec<EventId> {
         self.fetched_ids.lock().unwrap().clone()
+    }
+
+    fn compared_groups(&self) -> Vec<Vec<[u8; 32]>> {
+        self.compared_groups.lock().unwrap().clone()
+    }
+
+    fn fetched_groups(&self) -> Vec<Vec<[u8; 32]>> {
+        self.fetched_groups.lock().unwrap().clone()
+    }
+
+    fn in_scope(&self, scope: CompareScope<'_>, window: SweepRange) -> Vec<Event> {
+        let mut matching: Vec<_> = self
+            .events
+            .iter()
+            .filter(|event| {
+                let at = event.created_at.as_secs();
+                window.since <= at && at <= window.until && scope.matches(event)
+            })
+            .cloned()
+            .collect();
+        matching.sort_by_key(|event| std::cmp::Reverse(event.created_at));
+        matching
     }
 
     fn matching(&self, route: SweepRoute, since: u64, until: u64) -> Vec<Event> {
@@ -1263,7 +1342,7 @@ impl ModelRelay {
     /// every matching event, newest first, as far as the limit.
     async fn compare(
         &self,
-        route: SweepRoute,
+        scope: CompareScope<'_>,
         window: SweepRange,
         local: &[LocalItem],
         limit: usize,
@@ -1271,6 +1350,9 @@ impl ModelRelay {
     ) -> CompareReply {
         let _flight = self.in_flight.enter();
         self.comparisons.lock().unwrap().push(window);
+        let groups = groups_of(scope);
+        let combined = groups.len() > 1;
+        self.compared_groups.lock().unwrap().push(groups);
         let latency = self.latency + self.comparison_latency;
         match self.arrive_after(latency, cut).await {
             Some(ClosedOrUnreachable::Unreachable | ClosedOrUnreachable::CutMidReply) => {
@@ -1282,14 +1364,25 @@ impl ModelRelay {
         if !self.negentropy {
             return CompareReply::Unsupported;
         }
-        if self.refusing_inbox && matches!(route, SweepRoute::Inbox { .. }) {
+        if self.refusing_inbox && matches!(scope, CompareScope::Inbox { .. }) {
             return CompareReply::Closed(restricted());
         }
+        if combined && let Some(reply) = self.combined_fault {
+            return reply();
+        }
+        assert!(
+            local.windows(2).all(|pair| pair[0] < pair[1]),
+            "CompareRelay::compare local set must be strictly sorted and deduplicated"
+        );
         let held = local.iter().map(|item| item.id).collect::<BTreeSet<_>>();
         let set = self
-            .matching(route, window.since, window.until)
+            .in_scope(scope, window)
             .into_iter()
-            .take(limit)
+            .take(if self.cuts_sets {
+                limit.min(self.cap)
+            } else {
+                limit
+            })
             .collect::<Vec<_>>();
         CompareReply::Compared {
             relay_set: set.len(),
@@ -1303,12 +1396,13 @@ impl ModelRelay {
 
     async fn fetch_ids(
         &self,
-        route: SweepRoute,
+        scope: CompareScope<'_>,
         window: SweepRange,
         ids: &[EventId],
         cut: &CancellationToken,
     ) -> IdsReply {
         let _flight = self.in_flight.enter();
+        self.fetched_groups.lock().unwrap().push(groups_of(scope));
         self.fetched_ids.lock().unwrap().extend_from_slice(ids);
         let interrupted = match self.arrive(cut).await {
             Some(ClosedOrUnreachable::Unreachable) => {
@@ -1319,9 +1413,9 @@ impl ModelRelay {
         };
         let asked = ids.iter().collect::<BTreeSet<_>>();
         let found = self
-            .matching(route, window.since, window.until)
+            .in_scope(scope, window)
             .into_iter()
-            .filter(|event| asked.contains(&event.id))
+            .filter(|event| asked.contains(&event.id) && !self.withheld.contains(&event.id))
             .collect();
         match self.carry(found) {
             (events, partial) if partial || interrupted && !events.is_empty() => {
@@ -1329,6 +1423,13 @@ impl ModelRelay {
             }
             (events, _) => IdsReply::Answered(events),
         }
+    }
+}
+
+fn groups_of(scope: CompareScope<'_>) -> Vec<[u8; 32]> {
+    match scope {
+        CompareScope::Groups(ids) => ids.to_vec(),
+        CompareScope::Inbox { .. } => Vec::new(),
     }
 }
 
@@ -1405,18 +1506,23 @@ impl CompareRelay for PlannedRelay {
 
     async fn compare(
         &self,
-        route: SweepRoute,
+        scope: CompareScope<'_>,
         window: SweepRange,
         local: &[LocalItem],
         limit: usize,
     ) -> CompareReply {
         self.relay
-            .compare(route, window, local, limit, &self.cut)
+            .compare(scope, window, local, limit, &self.cut)
             .await
     }
 
-    async fn fetch_ids(&self, route: SweepRoute, window: SweepRange, ids: &[EventId]) -> IdsReply {
-        self.relay.fetch_ids(route, window, ids, &self.cut).await
+    async fn fetch_ids(
+        &self,
+        scope: CompareScope<'_>,
+        window: SweepRange,
+        ids: &[EventId],
+    ) -> IdsReply {
+        self.relay.fetch_ids(scope, window, ids, &self.cut).await
     }
 
     fn take_fetched_bytes(&self) -> u64 {
@@ -4014,6 +4120,8 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         epoch_gap_groups: BTreeSet::new(),
         unreachable_at: BTreeMap::new(),
     };
+    let mut single_batch_policy = test_policy();
+    single_batch_policy.max_quiet_sweep_batch_routes = 1;
     let select::PickMany::Units {
         units: mut picked, ..
     } = select::pick_many(
@@ -4025,7 +4133,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         &BTreeSet::new(),
         &BTreeSet::new(),
         1,
-        1,
+        &single_batch_policy,
     )
     else {
         panic!("a unit is due");
@@ -5861,9 +5969,10 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
                 &candidate,
                 &[],
                 Some(caps(500, true)),
-                true,
+                select::Compares::Together,
                 &policy,
                 None,
+                &std::collections::BTreeMap::new(),
             )
         })
         .await
@@ -7913,7 +8022,7 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
             &BTreeSet::new(),
             &BTreeSet::new(),
             1,
-            policy.max_quiet_sweep_batch_routes,
+            &policy,
         ) else {
             panic!("expected eligible units");
         };

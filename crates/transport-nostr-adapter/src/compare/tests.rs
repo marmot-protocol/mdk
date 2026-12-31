@@ -17,11 +17,7 @@ const GROUP: [u8; 32] = [7; 32];
 const T0: u64 = 1_700_000_000;
 const DAY: u64 = 24 * 60 * 60;
 
-fn route() -> SweepRoute {
-    SweepRoute::Group {
-        nostr_group_id: GROUP,
-    }
-}
+const SCOPE: CompareScope<'static> = CompareScope::Groups(&[GROUP]);
 
 fn day() -> SweepRange {
     SweepRange {
@@ -116,7 +112,7 @@ impl CompareRelay for ModelRelay {
 
     async fn compare(
         &self,
-        _route: SweepRoute,
+        _scope: CompareScope<'_>,
         window: SweepRange,
         local: &[LocalItem],
         limit: usize,
@@ -145,7 +141,12 @@ impl CompareRelay for ModelRelay {
         }
     }
 
-    async fn fetch_ids(&self, _route: SweepRoute, window: SweepRange, ids: &[EventId]) -> IdsReply {
+    async fn fetch_ids(
+        &self,
+        _scope: CompareScope<'_>,
+        window: SweepRange,
+        ids: &[EventId],
+    ) -> IdsReply {
         self.take_its_time().await;
         self.fetch_chunks.lock().unwrap().push(ids.to_vec());
         if let Some(reason) = self.arrive() {
@@ -193,6 +194,7 @@ struct Batch {
     window: SweepRange,
     certified: bool,
     events: Vec<Event>,
+    bytes: u64,
 }
 
 #[derive(Default)]
@@ -229,6 +231,7 @@ impl CompareSink for RecordingSink {
             window,
             certified,
             events,
+            bytes: fetched_bytes,
         });
         if self.reject {
             Err(SweepSinkError)
@@ -276,7 +279,7 @@ fn signed_spread(range: SweepRange, count: u64) -> Vec<Event> {
 
 fn request(range: SweepRange, policy: ComparePolicy) -> CompareRequest<'static> {
     CompareRequest {
-        route: route(),
+        scope: SCOPE,
         range,
         local: &[],
         deadline: None,
@@ -402,6 +405,56 @@ async fn a_window_whose_relay_set_fills_the_limit_halves() {
     assert_eq!(report.certified.last().unwrap().until, day().until);
     assert!(sink.batches.iter().all(|batch| batch.certified));
     assert_eq!(sink.event_count(), 300);
+}
+
+/// A relay that cuts its set at the limit it publishes says nothing (mdk#5119).
+/// One event more or less than that limit is a whole set.
+#[tokio::test(start_paused = true)]
+async fn a_set_of_exactly_the_published_limit_is_halved() {
+    let mut factory = EventFactory::new();
+    for (count, comparisons) in [(99, 1), (100, 3), (101, 1)] {
+        let mut relay = ModelRelay::holding(factory.spread(GROUP, day(), count));
+        relay.max_limit = Some(100);
+        let (report, sink) = compare(&relay, day(), &[], policy(2_048)).await;
+        assert_eq!(report.end, CompareEnd::Finished);
+        assert_eq!(report.stats.comparisons, comparisons, "{count} events");
+        assert_eq!(sink.event_count(), count as usize);
+        assert_contiguous(&report.certified, day().since);
+    }
+}
+
+/// Every named group's events satisfy the difference; another group's do not.
+#[tokio::test(start_paused = true)]
+async fn a_comparison_of_several_groups_keeps_the_events_of_each() {
+    let mut factory = EventFactory::new();
+    let groups = [GROUP, [8; 32]];
+    let mut events = factory.spread(groups[0], day(), 5);
+    events.extend(factory.spread(groups[1], day(), 7));
+    let scope = CompareScope::Groups(&groups);
+    let foreign = factory.spread([9; 32], day(), 1);
+    assert!(events.iter().all(|event| scope.matches(event)));
+    assert!(!scope.matches(&foreign[0]));
+
+    let relay = ModelRelay::holding(events.clone());
+    let mut sink = RecordingSink::default();
+    let report = run_comparison(
+        CompareRequest {
+            scope,
+            ..request(day(), policy(100))
+        },
+        &relay,
+        &mut sink,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.end, CompareEnd::Finished);
+    assert_eq!(report.stats.comparisons, 1);
+    let staged: HashSet<_> = sink.batches[0]
+        .events
+        .iter()
+        .map(|event| event.id)
+        .collect();
+    assert_eq!(staged, events.iter().map(|event| event.id).collect());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1431,5 +1484,189 @@ async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
             }),
             "the probe must have fetched events beyond the rejected window"
         );
+        // The rejected certified batch carries only its own events' wire bytes,
+        // while unadmitted probe events beyond `rejected` stay in
+        // `report.unadmitted_bytes` so total accounting remains exact.
+        assert_eq!(sink.batches[0].bytes, wire_bytes(&sink.batches[0].events));
+        let all_fetched: Vec<Event> = relay
+            .events
+            .iter()
+            .filter(|event| fetched.contains(&event.id))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sink.bytes + report.unadmitted_bytes,
+            wire_bytes(&all_fetched)
+        );
+        assert!(
+            report.unadmitted_bytes > 0,
+            "unadmitted probe bytes beyond the rejected window must not be lost"
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_fetch_width_distinguishes_narrowed_one_second_partial_from_wide_partial() {
+    // 1. Wide 4-second range narrows via exact-cap replies down to 1 second
+    // before returning a partial reply: `last_fetch_width` is `Some(1)`.
+    {
+        let mut events = signed_spread(
+            SweepRange {
+                since: T0,
+                until: T0,
+            },
+            6,
+        );
+        events.extend(signed_spread(
+            SweepRange {
+                since: T0 + 1,
+                until: T0 + 3,
+            },
+            6,
+        ));
+        let mut relay = ModelRelay::holding(events.clone());
+        relay.max_limit = Some(8);
+        // Exact-cap replies at width 4 and width 2 force internal narrowing to 1s.
+        relay
+            .compare_replies
+            .lock()
+            .unwrap()
+            .push_back(CompareReply::Compared {
+                missing: events.iter().take(8).map(|event| event.id).collect(),
+                relay_set: 8,
+            });
+        relay
+            .compare_replies
+            .lock()
+            .unwrap()
+            .push_back(CompareReply::Compared {
+                missing: events.iter().take(8).map(|event| event.id).collect(),
+                relay_set: 8,
+            });
+        relay.queue_fetch(IdsReply::Partial(events[..2].to_vec()));
+        let (report, sink) = compare(
+            &relay,
+            SweepRange {
+                since: T0,
+                until: T0 + 3,
+            },
+            &[],
+            policy(20),
+        )
+        .await;
+        assert_eq!(report.end, CompareEnd::PartialReply);
+        assert_eq!(report.stats.partial_replies, 1);
+        assert_eq!(report.stats.narrowings, 2);
+        assert_eq!(report.last_fetch_width, Some(1));
+        assert_eq!(report.next_width, 1);
+        assert_eq!(sink.event_count(), 2);
+    }
+
+    // 2. Wide 16-second range returns a tiny partial reply whose `next_width`
+    // drops to 1, while the actual fetched window was 16 seconds wide.
+    {
+        let range = SweepRange {
+            since: T0,
+            until: T0 + 15,
+        };
+        let events = signed_spread(range, 20);
+        let relay = ModelRelay::holding(events.clone());
+        relay.queue_fetch(IdsReply::Partial(events[..1].to_vec()));
+        let (report, sink) = compare(&relay, range, &[], policy(50)).await;
+        assert_eq!(report.end, CompareEnd::PartialReply);
+        assert_eq!(report.stats.partial_replies, 1);
+        assert_eq!(report.last_fetch_width, Some(16));
+        assert_eq!(report.next_width, 1);
+        assert_eq!(sink.event_count(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_group_scope_and_zero_max_limit_guard() {
+    // 1. An empty group scope finishes immediately with zero relay requests.
+    {
+        let relay = ModelRelay::holding(Vec::new());
+        let mut sink = RecordingSink::default();
+        let report = run_comparison(
+            CompareRequest {
+                scope: CompareScope::Groups(&[]),
+                range: day(),
+                local: &[],
+                deadline: None,
+                policy: policy(20),
+            },
+            &relay,
+            &mut sink,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(report.end, CompareEnd::Finished);
+        assert!(report.certified.is_empty());
+        assert_eq!(report.stats.requests, 0);
+        assert!(relay.comparisons.lock().unwrap().is_empty());
+    }
+
+    // 2. A caller-supplied `max_limit: Some(0)` does not misclassify an empty
+    //    `relay_set == 0` window as capped/saturated.
+    {
+        let mut relay = ModelRelay::holding(Vec::new());
+        relay.max_limit = Some(0);
+        let range = SweepRange {
+            since: T0,
+            until: T0,
+        };
+        let (report, _sink) = compare(&relay, range, &[], policy(20)).await;
+        assert_eq!(report.end, CompareEnd::Finished);
+        assert_eq!(
+            report.certified,
+            vec![CertifiedWindow {
+                since: T0,
+                until: T0,
+                events: 0,
+            }]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_and_oversized_wire_bytes_stay_out_of_admitted_sink_bytes() {
+    let good = signed_spread(day(), 2);
+    let foreign = EventFactory::new().event([9; 32], T0 + 10);
+    let unsolicited = EventFactory::new().event(GROUP, T0 + 20);
+    let good_bytes = wire_bytes(&good);
+    let dropped_events_bytes = wire_bytes(&[foreign.clone(), unsolicited.clone()]);
+    let oversized_wire_bytes = 64 * 1024u64;
+    let total_wire_bytes = good_bytes + dropped_events_bytes + oversized_wire_bytes;
+
+    let relay = ModelRelay::holding(good.clone());
+    relay
+        .compare_replies
+        .lock()
+        .unwrap()
+        .push_back(CompareReply::Compared {
+            missing: good.iter().map(|event| event.id).collect(),
+            relay_set: good.len(),
+        });
+    let incoming = vec![foreign, unsolicited, good[0].clone(), good[1].clone()];
+    relay.queue_fetch(IdsReply::Answered(incoming));
+    relay.metered.store(total_wire_bytes, Ordering::SeqCst);
+
+    let (report, sink) = compare(&relay, day(), &[], policy(20)).await;
+    assert_eq!(report.end, CompareEnd::Finished);
+    assert_eq!(sink.batches.len(), 1);
+    assert_eq!(sink.batches[0].events, good);
+    assert_eq!(
+        sink.bytes, good_bytes,
+        "admitted sink bytes must reflect only surviving kept events"
+    );
+    assert_eq!(
+        report.unadmitted_bytes,
+        dropped_events_bytes + oversized_wire_bytes,
+        "dropped, unsolicited, and oversized wire bytes must stay in unadmitted_bytes"
+    );
+    assert_eq!(
+        sink.bytes + report.unadmitted_bytes,
+        total_wire_bytes,
+        "account-wide wire accounting must remain exact"
+    );
 }

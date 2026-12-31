@@ -102,6 +102,10 @@ impl super::recovery_runner::LiveTailRead for LiveTails {
             .and_then(|relays| relays.get(relay))
             .map(|since| since.saturating_sub(1))
     }
+
+    fn standing_tail_end(&self, route: &TransportReconciliationRoute, relay: &str) -> Option<u64> {
+        self.history_end(route, relay)
+    }
 }
 
 impl LiveTails {

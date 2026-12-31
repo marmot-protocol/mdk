@@ -9,10 +9,12 @@
 //! Every REQ is a finite request ([`crate::finite_req`]): its replies never
 //! reach the SDK's reader, so a large page delays no live message, and its
 //! EOSE keeps its NIP-67 hints: `more` splits the slice, and `auth` reads as
-//! the relay asking for authentication. History slice REQs retry after
-//! authentication on the full budget as one clean authenticated page (discarding
-//! any pre-AUTH events while keeping their wire-byte metering), so one
-//! authenticated reply proves or cuts the slice in 2 REQs (mdk#5203). A relay
+//! the relay asking for authentication. Unbounded history slice REQs retry
+//! after authentication on the full budget as one clean authenticated page
+//! (discarding any pre-AUTH events while keeping their wire-byte and raw-frame
+//! metering), so one authenticated reply proves or cuts the slice in 2 REQs
+//! (mdk#5203); budgeted slice REQs cap the clean retry to the remaining event
+//! and byte allowance. A relay
 //! that sends no hint is proven by counting against the NIP-11 cap. A client
 //! built without finite requests ([`NostrSdkRelayClient::new`]) reads as
 //! unreachable.
@@ -49,11 +51,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClosedReason, GroupBatchSliceQuery, RelayCaps, SecondReply, SliceQuery, SliceReply, SweepRange,
-    SweepRelay, SweepRoute, UnreachableKind,
+    ClosedReason, GroupBatchSliceQuery, RelayCaps, SecondReply, SliceBudget, SliceQuery,
+    SliceReply, SweepRange, SweepRelay, SweepRoute, UnreachableKind,
 };
 use crate::NostrSdkRelayClient;
-use crate::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
+use crate::compare::{CompareRelay, CompareReply, CompareScope, IdsReply, LocalItem};
 use crate::finite_req::{
     AuthRetryMode, DEFAULT_GLOBAL_QUEUE_BYTES, FiniteEnd, FiniteFetchOutcome, FiniteLimits,
     FiniteRequests, MAX_FRAME_BYTES,
@@ -84,6 +86,10 @@ pub struct SdkSweepRelay {
     reply_max_bytes: usize,
     /// Event bytes read since [`SweepRelay::take_fetched_bytes`] last ran.
     fetched_bytes: AtomicU64,
+    /// Slice EVENT frames read since [`SweepRelay::take_fetched_events`] last
+    /// ran, across every internal slice request (including remembered-page
+    /// probes and pre-AUTH frames discarded before a follow-up retry).
+    fetched_events: AtomicU64,
     /// Set by [`SweepRelay::interrupt`]: the acquisition in flight is
     /// cancelled, and nothing more is asked.
     interrupted: CancellationToken,
@@ -117,6 +123,7 @@ impl SdkSweepRelay {
             request_timeout,
             reply_max_bytes: REPLY_MAX_BYTES,
             fetched_bytes: AtomicU64::new(0),
+            fetched_events: AtomicU64::new(0),
             interrupted: CancellationToken::new(),
         }
     }
@@ -212,19 +219,20 @@ impl SdkSweepRelay {
     /// interrupted before it began, or when the relay is not in the pool.
     async fn acquire_ids(
         &self,
-        route: SweepRoute,
+        scope: CompareScope<'_>,
         since: u64,
         until: u64,
         ids: &[EventId],
     ) -> Option<FiniteFetchOutcome> {
         // An explicit limit, so a relay's default page cannot short the chunk.
-        let filter = route
-            .second_filter(since, until)
+        let filter = scope
+            .filter(since, until)
             .ids(ids.iter().copied())
             .limit(ids.len());
         self.acquire_outcome(
             filter,
             ids.len().saturating_add(1),
+            self.reply_max_bytes,
             AuthRetryMode::MergeRemainingBudget,
         )
         .await
@@ -243,6 +251,7 @@ impl SdkSweepRelay {
         &self,
         filter: Filter,
         max_items: usize,
+        max_event_bytes: usize,
         auth_retry: AuthRetryMode,
     ) -> Option<FiniteFetchOutcome> {
         if self.interrupted.is_cancelled() {
@@ -252,7 +261,7 @@ impl SdkSweepRelay {
         let relay = self.client.relay(&self.endpoint).await.ok()??;
         let limits = FiniteLimits {
             max_items,
-            max_event_bytes: self.reply_max_bytes,
+            max_event_bytes,
             timeout: self.request_timeout,
         };
         let outcome = finite
@@ -272,17 +281,85 @@ impl SdkSweepRelay {
 
     /// One slice REQ over `filter` with `limit`, or with the page the connection
     /// lately earned ([`Self::carried`]) when that is less. A one-second slice (`whole`) cannot
-    /// be split, so it always asks for the relay's whole page.
+    /// be split, so it always asks for the relay's whole page. When `budget` is
+    /// set, every internal request (including a remembered-page probe and its
+    /// follow-up retry) is bounded by the remaining event and byte allowance.
     async fn fetch_filter_slice(
         &self,
         filter: Filter,
         limit: Option<u32>,
         whole: bool,
+        budget: Option<SliceBudget>,
     ) -> SliceReply {
+        if budget.is_some_and(|budget| budget.max_events == 0 || budget.max_bytes == 0) {
+            return SliceReply::Answered {
+                events: Vec::new(),
+                received: 0,
+                more: true,
+            };
+        }
+        let max_event_bytes = |budget: Option<SliceBudget>| {
+            budget.map_or(self.reply_max_bytes, |budget| {
+                self.reply_max_bytes
+                    .min(usize::try_from(budget.max_bytes).unwrap_or(usize::MAX))
+                    .max(1)
+            })
+        };
+        let clamp_limit =
+            |limit: Option<u32>, budget: Option<SliceBudget>| -> (Option<u32>, bool) {
+                let Some(budget) = budget else {
+                    return (limit, false);
+                };
+                let cap = u32::try_from(budget.max_events).unwrap_or(u32::MAX);
+                let effective = limit.map_or(cap, |limit| limit.min(cap));
+                (Some(effective), Some(effective) != limit)
+            };
+        let apply_clamped_more = |reply: SliceReply, limit: Option<u32>, clamped: bool| {
+            if !clamped {
+                return reply;
+            }
+            let Some(limit) = limit else {
+                return reply;
+            };
+            match reply {
+                SliceReply::Answered {
+                    events,
+                    received,
+                    more,
+                } => {
+                    let hit = received.max(events.len()) >= limit as usize;
+                    SliceReply::Answered {
+                        events,
+                        received,
+                        more: more || hit,
+                    }
+                }
+                other => other,
+            }
+        };
+
+        let (effective_limit, budget_clamped) = clamp_limit(limit, budget);
+        let effective_filter = if budget_clamped {
+            match effective_limit {
+                Some(cap) => filter.limit(cap as usize),
+                None => filter,
+            }
+        } else {
+            filter
+        };
+
         let (Some(finite), Ok(Some(relay))) =
             (&self.finite, self.client.relay(&self.endpoint).await)
         else {
-            return self.fetch_page(filter, limit).await.0;
+            let (reply, _, _, _) = self
+                .fetch_page(
+                    effective_filter,
+                    effective_limit,
+                    max_event_bytes(budget),
+                    budget,
+                )
+                .await;
+            return apply_clamped_more(reply, effective_limit, budget_clamped);
         };
         // Waited out here, so the time a page takes is this page's alone.
         if !finite
@@ -291,15 +368,26 @@ impl SdkSweepRelay {
         {
             return SliceReply::Busy;
         }
-        let full = limit.map_or(usize::MAX, |limit| limit as usize);
+        let full = effective_limit.map_or(usize::MAX, |limit| limit as usize);
         let page = finite.page(&relay).filter(|page| !whole && *page < full);
+        let mut remaining_budget = budget;
+        let mut retry_limit = effective_limit;
+        let mut retry_filter = effective_filter;
+        let mut retry_clamped = budget_clamped;
         if let Some(page) = page {
-            let limit = u32::try_from(page).unwrap_or(u32::MAX);
-            let (reply, took) = self
-                .fetch_page(filter.clone().limit(page), Some(limit))
+            let page_limit = u32::try_from(page).unwrap_or(u32::MAX);
+            let (reply, took, read_events, read_bytes) = self
+                .fetch_page(
+                    retry_filter.clone().limit(page),
+                    Some(page_limit),
+                    max_event_bytes(remaining_budget),
+                    remaining_budget,
+                )
                 .await;
-            let filled =
-                matches!(&reply, SliceReply::Answered { received, .. } if *received >= page);
+            let filled = matches!(
+                &reply,
+                SliceReply::Answered { received, .. } if *received >= page && *received != usize::MAX
+            );
             if !filled {
                 return self.carried(&relay, finite, reply, took, usize::MAX);
             }
@@ -310,15 +398,49 @@ impl SdkSweepRelay {
             // Full only by this limit, which says nothing of the relay's own,
             // and quick: the connection carries more again.
             finite.forget_page(&relay);
+            if let Some(rem) = &mut remaining_budget {
+                rem.max_events = rem.max_events.saturating_sub(read_events);
+                rem.max_bytes = rem.max_bytes.saturating_sub(read_bytes);
+                if rem.max_events == 0 || rem.max_bytes == 0 {
+                    // The remembered-page probe already spent the remaining
+                    // allowance; stop here without issuing a second request
+                    // and keep the slice unproven.
+                    return match reply {
+                        SliceReply::Answered {
+                            events, received, ..
+                        } => SliceReply::Answered {
+                            events,
+                            received,
+                            more: true,
+                        },
+                        other => other,
+                    };
+                }
+                let (next_limit, next_clamped) = clamp_limit(limit, Some(*rem));
+                retry_limit = next_limit;
+                retry_clamped = next_clamped;
+                if let Some(cap) = retry_limit {
+                    retry_filter = retry_filter.limit(cap as usize);
+                }
+            }
         }
-        let (reply, took) = self.fetch_page(filter, limit).await;
-        self.carried(
+        let retry_full = retry_limit.map_or(usize::MAX, |limit| limit as usize);
+        let (reply, took, _, _) = self
+            .fetch_page(
+                retry_filter,
+                retry_limit,
+                max_event_bytes(remaining_budget),
+                remaining_budget,
+            )
+            .await;
+        let reply = self.carried(
             &relay,
             finite,
             reply,
             took,
-            if whole { usize::MAX } else { full },
-        )
+            if whole { usize::MAX } else { retry_full },
+        );
+        apply_clamped_more(reply, retry_limit, retry_clamped)
     }
 
     /// `reply` to a slice REQ for `page` events that `took` so long. A page
@@ -354,61 +476,94 @@ impl SdkSweepRelay {
     /// One slice REQ over `filter` with `limit`, handling the single post-AUTH
     /// retry and NIP-67 `auth` / `more` hints identically for single-route and
     /// multi-`#h` group-batch slice queries. With the time it took, its wait
-    /// for the queue budget left out.
-    async fn fetch_page(&self, filter: Filter, limit: Option<u32>) -> (SliceReply, Duration) {
+    /// for the queue budget left out, plus the events and wire bytes read.
+    async fn fetch_page(
+        &self,
+        filter: Filter,
+        limit: Option<u32>,
+        max_event_bytes: usize,
+        budget: Option<SliceBudget>,
+    ) -> (SliceReply, Duration, u64, u64) {
         let asked = Instant::now();
         let mut queued = Duration::ZERO;
-        let reply = self.ask_page(filter, limit, &mut queued).await;
-        (reply, asked.elapsed().saturating_sub(queued))
+        let (reply, read_events, read_bytes) = self
+            .ask_page(filter, limit, max_event_bytes, budget, &mut queued)
+            .await;
+        (
+            reply,
+            asked.elapsed().saturating_sub(queued),
+            read_events,
+            read_bytes,
+        )
     }
 
     async fn ask_page(
         &self,
         filter: Filter,
         limit: Option<u32>,
+        max_event_bytes: usize,
+        budget: Option<SliceBudget>,
         queued: &mut Duration,
-    ) -> SliceReply {
+    ) -> (SliceReply, u64, u64) {
         let max_items = limit.map_or(usize::MAX, |limit| limit as usize);
-        // One over the limit, so a relay that ignores `limit` reads as a cut.
-        // Slices require single-page coverage proof, so a post-AUTH retry runs
-        // on the full budget as one clean authenticated page instead of merging
-        // pre-AUTH events and forcing a third REQ (mdk#5203).
+        // Unbounded slices ask for one over `limit` so a relay that ignores
+        // `limit` reads as a cut, and retry after AUTH on the full budget as
+        // one clean authenticated page (mdk#5203). Budgeted slices cap both
+        // the initial request and any post-AUTH retry to the remaining event
+        // and byte allowance.
+        let (request_max_items, auth_retry) = match budget {
+            Some(rem) => {
+                let max_events = usize::try_from(rem.max_events).unwrap_or(usize::MAX);
+                let max_bytes = usize::try_from(rem.max_bytes).unwrap_or(usize::MAX);
+                (
+                    max_items.saturating_add(1).min(max_events),
+                    AuthRetryMode::CleanRemainingBudget {
+                        max_events,
+                        max_bytes,
+                    },
+                )
+            }
+            None => (max_items.saturating_add(1), AuthRetryMode::CleanFullBudget),
+        };
         let Some(outcome) = self
-            .acquire_outcome(
-                filter,
-                max_items.saturating_add(1),
-                AuthRetryMode::CleanFullBudget,
-            )
+            .acquire_outcome(filter, request_max_items, max_event_bytes, auth_retry)
             .await
         else {
-            return SliceReply::Unreachable(UnreachableKind::Disconnected);
+            return (SliceReply::Unreachable(UnreachableKind::Disconnected), 0, 0);
         };
         *queued += outcome.queued;
+        let total_raw_items = outcome.total_raw_items();
         let reply = outcome.reply;
-        if outcome.partial {
-            return SliceReply::Partial(reply.events);
-        }
-        match failed_end(reply.end) {
-            // NIP-67 `auth` after the finite request's retry: the relay may
-            // still hold events back, so it stands as an `auth-required:`
-            // refusal would; splitting the slice cannot help.
-            Ok(()) if reply.auth => SliceReply::Closed(ClosedReason(Some(
-                TransportEndpointRejectionCategory::AuthRequired,
-            ))),
-            Ok(()) => SliceReply::Answered {
-                received: reply.raw_items,
-                events: reply.events,
-                more: reply.more,
-            },
-            Err(FailedEnd::Cut) => SliceReply::Answered {
-                events: Vec::new(),
-                received: usize::MAX,
-                more: true,
-            },
-            Err(FailedEnd::Closed(reason)) => SliceReply::Closed(reason),
-            Err(FailedEnd::Unreachable(kind)) => SliceReply::Unreachable(kind),
-            Err(FailedEnd::Busy) => SliceReply::Busy,
-        }
+        let read_events = total_raw_items.max(reply.events.len()) as u64;
+        let read_bytes = reply.fetched_bytes;
+        self.fetched_events
+            .fetch_add(read_events, Ordering::Relaxed);
+        let slice_reply = if outcome.partial {
+            SliceReply::Partial(reply.events)
+        } else {
+            match failed_end(reply.end) {
+                // NIP-67 `auth` after the finite request's retry: the relay may
+                // still hold events back, so it stands as an `auth-required:`
+                // refusal would; splitting the slice cannot help.
+                Ok(()) if reply.auth => SliceReply::Closed(ClosedReason(Some(
+                    TransportEndpointRejectionCategory::AuthRequired,
+                ))),
+                Ok(()) => SliceReply::Answered {
+                    received: reply.raw_items,
+                    events: reply.events,
+                    more: reply.more,
+                },
+                Err(FailedEnd::Cut) => SliceReply::Answered {
+                    events: Vec::new(),
+                    received: usize::MAX,
+                    more: true,
+                },
+                Err(FailedEnd::Closed(reason)) => SliceReply::Closed(reason),
+                Err(FailedEnd::Unreachable(kind)) => SliceReply::Unreachable(kind),
+                Err(FailedEnd::Busy) => SliceReply::Busy,
+            }
+        };
+        (slice_reply, read_events, read_bytes)
     }
 
     /// Run a NIP-77 exchange once no history reply cut earlier is still coming
@@ -478,7 +633,13 @@ impl SweepRelay for SdkSweepRelay {
 
     async fn fetch_slice(&self, query: SliceQuery) -> SliceReply {
         let whole = query.since >= query.until;
-        self.fetch_filter_slice(query.filter(), query.limit, whole)
+        self.fetch_filter_slice(query.filter(), query.limit, whole, None)
+            .await
+    }
+
+    async fn fetch_slice_with_budget(&self, query: SliceQuery, budget: SliceBudget) -> SliceReply {
+        let whole = query.since >= query.until;
+        self.fetch_filter_slice(query.filter(), query.limit, whole, Some(budget))
             .await
     }
 
@@ -492,7 +653,7 @@ impl SweepRelay for SdkSweepRelay {
         }
         let whole = query.since >= query.until;
         Some(
-            self.fetch_filter_slice(query.filter(), query.limit, whole)
+            self.fetch_filter_slice(query.filter(), query.limit, whole, None)
                 .await,
         )
     }
@@ -540,6 +701,10 @@ impl SweepRelay for SdkSweepRelay {
         if ids.len() >= SECOND_NEG_LIMIT {
             return SecondReply::Unproven;
         }
+        // A relay that applies its REQ limit here names exactly that many.
+        if cap.is_some_and(|cap| cap > 0 && ids.len() == cap as usize) {
+            return SecondReply::Unproven;
+        }
         let mut wanted = ids.into_iter().collect::<Vec<EventId>>();
         wanted.sort();
         let per_request = cap
@@ -548,7 +713,9 @@ impl SweepRelay for SdkSweepRelay {
         let mut events = Vec::with_capacity(wanted.len());
         let mut pending = wanted.chunks(per_request).rev().collect::<Vec<_>>();
         while let Some(chunk) = pending.pop() {
-            let outcome = self.acquire_ids(route, second, second, chunk).await;
+            let outcome = self
+                .acquire_ids((&route).into(), second, second, chunk)
+                .await;
             if self.cut_after(&events, outcome.as_ref()) {
                 return SecondReply::Partial(events);
             }
@@ -601,6 +768,10 @@ impl SweepRelay for SdkSweepRelay {
         self.fetched_bytes.swap(0, Ordering::Relaxed)
     }
 
+    fn take_fetched_events(&self) -> u64 {
+        self.fetched_events.swap(0, Ordering::Relaxed)
+    }
+
     /// Cancel the acquisition in flight, which then reports what it read, and
     /// stop a second's id fetch issuing more chunks.
     fn interrupt(&self) -> bool {
@@ -623,7 +794,7 @@ impl CompareRelay for SdkSweepRelay {
 
     async fn compare(
         &self,
-        route: SweepRoute,
+        scope: CompareScope<'_>,
         window: SweepRange,
         local: &[LocalItem],
         limit: usize,
@@ -638,7 +809,7 @@ impl CompareRelay for SdkSweepRelay {
         let Some(compared) = self
             .neg_compare_drained(
                 &relay,
-                route.second_filter(window.since, window.until).limit(limit),
+                scope.filter(window.since, window.until).limit(limit),
                 items,
                 Self::comparison_timeout(self.request_timeout),
             )
@@ -664,7 +835,12 @@ impl CompareRelay for SdkSweepRelay {
         }
     }
 
-    async fn fetch_ids(&self, route: SweepRoute, window: SweepRange, ids: &[EventId]) -> IdsReply {
+    async fn fetch_ids(
+        &self,
+        scope: CompareScope<'_>,
+        window: SweepRange,
+        ids: &[EventId],
+    ) -> IdsReply {
         let mut events = Vec::with_capacity(ids.len());
         let mut pending = vec![ids];
         while let Some(chunk) = pending.pop() {
@@ -672,7 +848,7 @@ impl CompareRelay for SdkSweepRelay {
                 continue;
             }
             let outcome = self
-                .acquire_ids(route, window.since, window.until, chunk)
+                .acquire_ids(scope, window.since, window.until, chunk)
                 .await;
             if self.cut_after(&events, outcome.as_ref()) {
                 return IdsReply::Partial(events);
@@ -760,7 +936,7 @@ mod tests {
         };
         let range = SweepRange { since: 1, until: 2 };
         assert!(matches!(
-            CompareRelay::compare(relay, route, range, &[], 5).await,
+            CompareRelay::compare(relay, (&route).into(), range, &[], 5).await,
             CompareReply::Unreachable(UnreachableKind::Disconnected)
         ));
         assert!(matches!(
@@ -888,6 +1064,7 @@ mod tests {
             request_timeout,
             reply_max_bytes: 1_500,
             fetched_bytes: AtomicU64::new(0),
+            fetched_events: AtomicU64::new(0),
             interrupted: CancellationToken::new(),
         };
         let whole_page = SliceQuery {

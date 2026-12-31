@@ -24,6 +24,18 @@ pub(crate) trait LiveTailRead: Send + Sync {
     /// collection. Without either, the history goal grows with the clock.
     fn history_end(&self, route: &TransportReconciliationRoute, relay: &str) -> Option<u64>;
 
+    /// Last second before a standing live tail on `(route, relay)`, distinct
+    /// from a bounded post-join collection cutoff or explicit repair bound.
+    /// Defaults to `None` (fail closed) so a cutoff is never mistaken for
+    /// standing live coverage.
+    fn standing_tail_end(
+        &self,
+        _route: &TransportReconciliationRoute,
+        _relay: &str,
+    ) -> Option<u64> {
+        None
+    }
+
     fn owed_until(&self, route: &TransportReconciliationRoute, relay: &str, now: u64) -> u64 {
         self.history_end(route, relay)
             .map_or(now, |end| end.min(now))
@@ -60,6 +72,13 @@ impl LiveTailRead for OwedBound {
                 .copied()
                 .or_else(|| live.history_end(route, relay)),
             Self::Repair(until) => Some(*until),
+        }
+    }
+
+    fn standing_tail_end(&self, route: &TransportReconciliationRoute, relay: &str) -> Option<u64> {
+        match self {
+            Self::Live { live, .. } => live.standing_tail_end(route, relay),
+            Self::Repair(_) => None,
         }
     }
 
@@ -111,5 +130,30 @@ impl AppClient {
                 .map(|collection| (collection.route.clone(), collection.until))
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_join_cutoff_and_repair_bound_are_not_standing_tails() {
+        let route = TransportReconciliationRoute::Group([9u8; 32]);
+        let relay = "wss://relay.example.com";
+        let cutoff = 1_700_000_000;
+
+        let collecting = OwedBound::Live {
+            live: LiveTails::default(),
+            post_join: BTreeMap::from([(route.clone(), cutoff)]),
+        };
+        assert_eq!(collecting.history_end(&route, relay), Some(cutoff));
+        assert_eq!(collecting.standing_tail_end(&route, relay), None);
+        assert!(collecting.collecting(&route));
+
+        let repair = OwedBound::Repair(cutoff);
+        assert_eq!(repair.history_end(&route, relay), Some(cutoff));
+        assert_eq!(repair.standing_tail_end(&route, relay), None);
+        assert!(!repair.collecting(&route));
     }
 }

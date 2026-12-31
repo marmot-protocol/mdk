@@ -1249,9 +1249,10 @@ fn mid_repair_joined_routes_still_require_recheck_before_repair_certifies() {
         &candidate(&mid_single),
         &[],
         None,
-        false,
+        select::Compares::Never,
         &policy,
         None,
+        &std::collections::BTreeMap::new(),
     )
     .unwrap();
     assert!(matches!(single_begun, Some(select::BegunBatch::Single(_))));
@@ -1263,9 +1264,10 @@ fn mid_repair_joined_routes_still_require_recheck_before_repair_certifies() {
         &candidate(&mid_batch_a),
         &[candidate(&mid_batch_b)],
         None,
-        false,
+        select::Compares::Never,
         &policy,
         None,
+        &std::collections::BTreeMap::new(),
     )
     .unwrap();
     assert!(matches!(

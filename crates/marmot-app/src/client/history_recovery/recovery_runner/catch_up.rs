@@ -620,7 +620,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     if retry_cut {
                         cut_units.remove(&key);
                     }
-                    let compares = self.memory.compares(&key.relay);
+                    let compares = self.memory.compares(&key.relay, self.host.now_seconds())
+                        != super::select::Compares::Never;
                     let ctx = self.lane_context();
                     let (fetch_bound, used_sub_bound) = if retry_cut {
                         // All untried siblings already answered; give this cut

@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use transport_nostr_adapter::sweep::{RelayCaps, SweepRange, SweepRoute};
 
 use super::admission::{Admission, Stalled};
-use super::compare::{self, ComparePlan};
+use super::compare::{self, BatchCompare, ComparePlan};
 use super::policy::{BackoffMap, WakeScope};
 use super::quantum::QuantumReport;
 use super::{
@@ -129,8 +129,9 @@ pub(super) struct Survey {
 #[derive(Clone)]
 pub(super) struct PickedWork {
     pub(super) primary: Candidate,
-    /// Additional eligible group-route candidates on `primary.key.relay` with
-    /// overlapping owed windows, up to `max_quiet_sweep_batch_routes - 1`.
+    /// Additional eligible group-route candidates on `primary.key.relay`, up to
+    /// `max_quiet_sweep_batch_routes - 1`. Those with overlapping owed windows
+    /// come first; only a combined comparison may take the others.
     pub(super) batch_peers: Vec<Candidate>,
     /// Whether `primary` (and every same-class, same-fence-state batch peer)
     /// is serving a live fence (`hints.held` or `survey.fenced`), for
@@ -183,6 +184,13 @@ fn ceil_seconds(duration: Duration) -> u64 {
         .saturating_add(u64::from(duration.subsec_nanos() > 0))
 }
 
+#[derive(Clone, Copy, Default)]
+struct BatchBudgetSpent {
+    events: u64,
+    bytes: u64,
+    turns: usize,
+}
+
 /// What the runner keeps in memory between steps. A restart forgets it,
 /// which costs order and at most one extra attempt per best-effort relay,
 /// never debt.
@@ -190,6 +198,14 @@ fn ceil_seconds(duration: Duration) -> u64 {
 pub(super) struct Memory {
     /// Units served in the current round.
     served: BTreeSet<UnitKey>,
+    /// Per-unit cumulative fetch allowance spent in explicit-pass combined
+    /// comparisons that settled `Advanced` (on `BudgetSpent`) or requeued
+    /// `Unanswered` after fetching events/bytes. Tracks per-pass fetch
+    /// allowance (distinct from SQLite attempt refunds on `Unanswered`) so
+    /// peers with remaining debt are not locked out after one shared batch
+    /// while staying bounded to a single unit's `(group_events, group_bytes)`
+    /// allowance and turn cap.
+    batch_spent: BTreeMap<UnitKey, BatchBudgetSpent>,
     /// Each route's last observed event rate: events over proved seconds.
     rates: BTreeMap<TransportReconciliationRoute, (u64, u64)>,
     /// Units held back after local failures: until when, and the failures in
@@ -233,6 +249,19 @@ pub(super) struct Memory {
     /// Relays waiting out the remainder of a rate-limit backoff that outlasted
     /// a partial-progress quantum's deadline or cancellation.
     relay_waits: BTreeMap<String, Instant>,
+    /// Relays that compare one group at a time until their cooldown expires.
+    /// Batched sweeps go on there.
+    comparisons_suppressed: BTreeMap<String, u64>,
+}
+
+/// How a relay may be asked to compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Compares {
+    Never,
+    /// One group at a time.
+    Alone,
+    /// Several groups in one comparison.
+    Together,
 }
 
 /// Duration to suppress multi-`#h` batching (relay-wide after a non-rate-limit
@@ -304,11 +333,63 @@ impl Memory {
 
     pub(super) fn new_round(&mut self) {
         self.served.clear();
+        self.batch_spent.clear();
         self.rechecks_served.clear();
     }
 
+    pub(super) fn clear_batch_spent(&mut self) {
+        self.batch_spent.clear();
+    }
+
     pub(super) fn mark_served(&mut self, key: UnitKey) {
+        self.batch_spent.remove(&key);
         self.served.insert(key);
+    }
+
+    pub(super) fn clear_served(&mut self, key: &UnitKey) {
+        self.served.remove(key);
+    }
+
+    pub(super) fn batch_turns(&self, key: &UnitKey) -> usize {
+        self.batch_spent.get(key).map_or(0, |spent| spent.turns)
+    }
+
+    /// Remaining `(events, bytes)` fetch allowance for `key` within the current
+    /// explicit pass after any prior `BudgetShare` combined batches (`Advanced`
+    /// on `BudgetSpent` or requeued `Unanswered` with fetched events/bytes), or
+    /// `None` when `key` has no recorded prior partial-batch spend.
+    pub(super) fn remaining_batch_budget(
+        &self,
+        key: &UnitKey,
+        policy: &RecoveryRunnerPolicy,
+    ) -> Option<(u64, u64)> {
+        let spent = self.batch_spent.get(key)?;
+        Some((
+            policy.staging.group_events.saturating_sub(spent.events),
+            policy.staging.group_bytes.saturating_sub(spent.bytes),
+        ))
+    }
+
+    pub(super) fn record_batch_budget(
+        &mut self,
+        key: UnitKey,
+        events: u64,
+        bytes: u64,
+        policy: &RecoveryRunnerPolicy,
+    ) {
+        let spent = self.batch_spent.entry(key.clone()).or_default();
+        spent.events = spent.events.saturating_add(events);
+        spent.bytes = spent.bytes.saturating_add(bytes);
+        spent.turns = spent.turns.saturating_add(1);
+        let exhausted = spent.events >= policy.staging.group_events
+            || spent.bytes >= policy.staging.group_bytes
+            || spent.turns >= policy.max_quiet_sweep_batch_routes.max(1);
+        if exhausted {
+            self.batch_spent.remove(&key);
+            self.served.insert(key);
+        } else {
+            self.served.remove(&key);
+        }
     }
 
     pub(super) fn active_local_holds(&self, now: u64) -> BTreeSet<UnitKey> {
@@ -362,6 +443,15 @@ impl Memory {
         }
     }
 
+    /// Compare one group at a time on `relay` until `until`.
+    pub(super) fn suppress_comparisons(&mut self, relay: &str, until: u64) {
+        let entry = self
+            .comparisons_suppressed
+            .entry(relay.to_owned())
+            .or_insert(0);
+        *entry = (*entry).max(until);
+    }
+
     /// Whether multi-`#h` batching is currently permitted for `key`.
     pub(super) fn batch_allowed(&self, key: &UnitKey, now: u64) -> bool {
         self.batch_suppressed_relays
@@ -380,6 +470,7 @@ impl Memory {
         self.reconnect_probes.retain(|_, (_, armed)| *armed);
         self.batch_suppressed_relays.clear();
         self.batch_suppressed_units.clear();
+        self.comparisons_suppressed.clear();
     }
 
     /// An explicit repair re-armed every unit: what this runner holds back
@@ -393,6 +484,7 @@ impl Memory {
         self.reconnect_probes.clear();
         self.batch_suppressed_relays.clear();
         self.batch_suppressed_units.clear();
+        self.comparisons_suppressed.clear();
     }
 
     pub(super) fn relay_reconnected(&mut self, relay: &str, cooldown: Option<(u64, bool)>) {
@@ -400,6 +492,7 @@ impl Memory {
         self.uncomparable.remove(relay);
         self.recheck_holds.retain(|key| key.relay != relay);
         self.batch_suppressed_relays.remove(relay);
+        self.comparisons_suppressed.remove(relay);
         self.batch_suppressed_units
             .retain(|key, _| key.relay != relay);
         match cooldown {
@@ -487,9 +580,19 @@ impl Memory {
         }
     }
 
-    /// Whether the relay may compare.
-    pub(super) fn compares(&self, relay: &str) -> bool {
-        !self.uncomparable.contains(relay)
+    /// How the relay may compare, as far as this runner has seen.
+    pub(super) fn compares(&self, relay: &str, now: u64) -> Compares {
+        if self.uncomparable.contains(relay) {
+            Compares::Never
+        } else if self
+            .comparisons_suppressed
+            .get(relay)
+            .is_some_and(|&until| until > now)
+        {
+            Compares::Alone
+        } else {
+            Compares::Together
+        }
     }
 
     /// The relay would not compare (`compare::would_not_compare`).
@@ -1494,16 +1597,26 @@ fn is_epoch_gap(candidate: &Candidate, epoch_gap_groups: &BTreeSet<Vec<u8>>) -> 
         .is_some_and(|group| epoch_gap_groups.contains(group))
 }
 
-/// Pick up to `max_lanes` units on distinct relays (excluding `excluded_relays`)
-/// from `survey`, attaching up to `max_batch_routes - 1` overlapping quiet
-/// group-route peers on each picked relay. Demoted slow groups (`route_demoted`)
-/// are excluded from quiet-sweep batching and capped to at most one concurrent
-/// relay lane across `in_flight_groups` and the lanes picked here.
+/// Pick up to `max_lanes` units on distinct relays (excluding
+/// `excluded_relays`) from `survey`, attaching up to `max_batch_routes - 1`
+/// quiet group-route peers on each picked relay, overlapping ones first.
+/// Demoted slow groups (`route_demoted`) are excluded from quiet-sweep batching
+/// and capped to at most one concurrent relay lane across `in_flight_groups`
+/// and the lanes picked here.
 ///
 /// `new_round` lets a class start a new round once each of its eligible units
 /// has been served; without it (an explicit pass) every eligible unit of every
-/// class is served once, and then the pick ends. Re-checks run only when NO
-/// debt unit is eligible on any relay (including relays in `excluded_relays`).
+/// class is served once — except units with remaining debt that recorded a
+/// `BudgetShare` (either `Advanced` on `BudgetSpent` or requeued `Unanswered`
+/// with fetched events/bytes, tracking per-pass fetch allowance independently
+/// of SQLite attempt refunds), which stay eligible until they finish, stop
+/// advancing, or spend their single-unit `(group_events, group_bytes)`
+/// allowance / `max_quiet_sweep_batch_routes` turn cap — and then the pick
+/// ends. Peers whose remaining explicit-pass allowance would shrink a batch
+/// below an even share of the primary's remaining allowance
+/// (`primary_remaining / batch_len`) are not attached to that primary and
+/// instead run on their own turn. Re-checks run only when NO debt unit is
+/// eligible on any relay (including relays in `excluded_relays`).
 #[expect(
     clippy::too_many_arguments,
     reason = "survey, memory, hints and limits are separate pick inputs"
@@ -1517,7 +1630,7 @@ pub(super) fn pick_many(
     excluded_relays: &BTreeSet<String>,
     in_flight_groups: &BTreeSet<Vec<u8>>,
     max_lanes: usize,
-    max_batch_routes: usize,
+    policy: &RecoveryRunnerPolicy,
 ) -> PickMany {
     if let Some(until) = survey.paused_until {
         return PickMany::Idle {
@@ -1526,7 +1639,7 @@ pub(super) fn pick_many(
         };
     }
     let max_lanes = max_lanes.max(1);
-    let max_batch_routes = max_batch_routes.max(1);
+    let max_batch_routes = policy.max_quiet_sweep_batch_routes.max(1);
     // A pending probe's unit is blocked until a debt turn arms it.
     let mut next_due = survey.probe_due;
     let mut next_wait: Option<Instant> = None;
@@ -1566,7 +1679,10 @@ pub(super) fn pick_many(
         all_eligible.push(candidate);
     }
     if !new_round {
-        // An explicit pass serves each unit once, whatever its class.
+        // An explicit pass serves each unit once, whatever its class, except
+        // units still within their per-unit `BudgetShare` fetch-allowance /
+        // turn cap after an `Advanced` (`BudgetSpent`) or requeued `Unanswered`
+        // combined comparison.
         all_eligible.retain(|candidate| !memory.served.contains(&candidate.key));
     }
     if all_eligible.is_empty() {
@@ -1632,6 +1748,11 @@ pub(super) fn pick_many(
             (
                 class(candidate, hints, &fenced),
                 memory.served.contains(&candidate.key),
+                if new_round {
+                    0
+                } else {
+                    memory.batch_turns(&candidate.key)
+                },
                 candidate.relay_unreachable_streak > 0,
                 route_size
                     .get(&candidate.key.route)
@@ -1677,13 +1798,26 @@ pub(super) fn pick_many(
                             == primary_fenced
                         && !is_epoch_gap(candidate, &epoch_gap_groups)
                         && memory.batch_allowed(&candidate.key, now)
-                        && candidate.position <= primary.first_until
-                        && primary.position <= candidate.first_until
                 })
                 .collect();
+            if !new_round && !peers.is_empty() {
+                // Do not let a nearly-exhausted peer throttle a fresher
+                // primary's combined batch below an even share of the primary's
+                // remaining allowance; defer it to run on its own turn (or
+                // alongside other similarly low-budget peers).
+                let primary_rem = memory
+                    .remaining_batch_budget(&primary.key, policy)
+                    .unwrap_or((policy.staging.group_events, policy.staging.group_bytes));
+                filter_even_share_peers(&mut peers, max_batch_routes, primary_rem, |peer| {
+                    memory.remaining_batch_budget(&peer.key, policy)
+                });
+            }
+            // Only a combined comparison may take the others
+            // ([`begin_batch`]).
             peers.sort_by(|left, right| {
-                order(left)
-                    .cmp(&order(right))
+                (!first_ranges_overlap(&primary, left))
+                    .cmp(&!first_ranges_overlap(&primary, right))
+                    .then_with(|| order(left).cmp(&order(right)))
                     .then_with(|| left.key.cmp(&right.key))
             });
             peers.truncate(max_batch_routes - 1);
@@ -1703,6 +1837,34 @@ pub(super) fn pick_many(
         });
     }
     PickMany::from_units(picked, next_due, next_wait)
+}
+
+fn first_ranges_overlap(left: &Candidate, right: &Candidate) -> bool {
+    left.position <= right.first_until && right.position <= left.first_until
+}
+
+/// Keep only peers whose remaining explicit-pass allowance meets an even share
+/// of `primary_rem` for the resulting batch size (up to `max_members`).
+fn filter_even_share_peers<T>(
+    peers: &mut Vec<T>,
+    max_members: usize,
+    primary_rem: (u64, u64),
+    mut remaining_budget: impl FnMut(&T) -> Option<(u64, u64)>,
+) {
+    loop {
+        let batch_len = (peers.len() + 1).min(max_members).max(1) as u64;
+        let min_events = (primary_rem.0 / batch_len).max(1);
+        let min_bytes = (primary_rem.1 / batch_len).max(1);
+        let before = peers.len();
+        peers.retain(|peer| {
+            remaining_budget(peer).is_none_or(|(rem_events, rem_bytes)| {
+                rem_events >= min_events && rem_bytes >= min_bytes
+            })
+        });
+        if peers.len() == before || peers.is_empty() {
+            break;
+        }
+    }
 }
 
 /// Pick up to `max_lanes` due re-checks on distinct relays (excluding
@@ -1748,7 +1910,7 @@ pub(super) fn pick_rechecks_many(
     let mut remaining = Vec::with_capacity(rechecks.len());
     for candidate in rechecks.drain(..) {
         if candidate.blocked
-            || !memory.compares(&candidate.key.relay)
+            || memory.compares(&candidate.key.relay, now) == Compares::Never
             || (!new_round && memory.rechecks_served.contains(&candidate.key))
         {
             continue;
@@ -1844,9 +2006,34 @@ pub(super) enum BegunBatch {
     Single(Box<SweepPlan>),
     Batch {
         entries: Vec<BegunBatchEntry>,
-        query_since: u64,
-        query_until: u64,
+        work: BatchWork,
     },
+}
+
+/// What a batch asks its relay for.
+pub(super) enum BatchWork {
+    /// A sweep, from this first window on.
+    Sweep {
+        since: u64,
+        until: u64,
+    },
+    Compare(BatchCompare),
+}
+
+/// How [`plan_unit`] reads local comparison inventory for a group debt unit.
+enum CompareReadBudget<'a> {
+    /// Unbounded single-unit read via [`compare::plan_debt`].
+    Unbounded,
+    /// Batch primary: read only owed ranges within `budget`. If owed inventory
+    /// itself exceeds `budget`, fall back to [`compare::plan_debt`] and set
+    /// `*exceeded = true` so the caller runs the primary alone.
+    Primary {
+        budget: &'a mut usize,
+        exceeded: &'a mut bool,
+    },
+    /// Batch peer: read only owed ranges within `budget`; omit the peer if its
+    /// owed inventory exceeds `budget`.
+    Peer(&'a mut usize),
 }
 
 /// Plan one unit without recording caps or charging an attempt yet.
@@ -1866,6 +2053,7 @@ fn plan_unit(
     relay_observed_cap: Option<u32>,
     allow_cooldown_probe_since: Option<u64>,
     bypass_backoffs: bool,
+    read_budget: CompareReadBudget<'_>,
 ) -> StorageResult<Option<SweepPlan>> {
     let app = turn.app;
     let now = turn.now;
@@ -1939,7 +2127,26 @@ fn plan_unit(
     let compared = if key.route == TransportReconciliationRoute::Inbox {
         Some(compare::plan_inbox(app, key, &ranges, caps, now)?)
     } else if compares {
-        compare::plan_debt(app, key, &ranges, now)?
+        match read_budget {
+            CompareReadBudget::Unbounded => compare::plan_debt(app, key, &ranges, now)?,
+            CompareReadBudget::Primary { budget, exceeded } => {
+                match compare::plan_debt_bounded(app, key, &ranges, now, budget)? {
+                    compare::BoundedDebtPlan::Sweep => None,
+                    compare::BoundedDebtPlan::Compare(caps, local) => Some((caps, local)),
+                    compare::BoundedDebtPlan::OverBudget => {
+                        *exceeded = true;
+                        compare::plan_debt(app, key, &ranges, now)?
+                    }
+                }
+            }
+            CompareReadBudget::Peer(budget) => {
+                match compare::plan_debt_bounded(app, key, &ranges, now, budget)? {
+                    compare::BoundedDebtPlan::Sweep => None,
+                    compare::BoundedDebtPlan::Compare(caps, local) => Some((caps, local)),
+                    compare::BoundedDebtPlan::OverBudget => return Ok(None),
+                }
+            }
+        }
     } else {
         None
     };
@@ -1991,14 +2198,6 @@ fn plan_unit(
     }))
 }
 
-/// Atomically plan and begin `primary` plus any eligible overlapping quiet
-/// group-route `peers` on the same relay inside one SQLite transaction.
-///
-/// When `peers` is empty (or `primary` is best-effort, inbox, NIP-77 compared,
-/// or batching is disabled), begins `primary` alone as [`BegunBatch::Single`].
-/// Peers that require NIP-77 comparison, no longer owe overlapping windows,
-/// are blocked/ineligible, or would exceed the remaining hourly attempt cap
-/// are skipped without charging attempts.
 /// Recompute the largest persisted `observed_cap` for `(relay, is_inbox)`
 /// strictly across the current `(route, relay)` memberships in `routes`
 /// (including quiet current routes and excluding retired/removed routes).
@@ -2023,6 +2222,26 @@ fn relay_observed_cap_for_current_routes(
         .copied())
 }
 
+/// Atomically plan and begin `primary` plus any eligible quiet group-route
+/// `peers` on the same relay inside one SQLite transaction.
+///
+/// A `primary` that sweeps takes the peers that sweep too and owe an
+/// overlapping window, excluding units in `remaining_budgets` (units carrying a
+/// remaining explicit-pass `BudgetShare` allowance, which must run solo under
+/// `quantum::run`'s per-unit budget meter rather than an unbounded quiet-sweep
+/// batch). One that compares takes peers of either kind, as long as the relay
+/// may compare groups together, says how much it returns, and is neither
+/// failing nor cooling down (combined comparisons enforce the tightest member
+/// allowance in `compare::run_batch`, and re-check the even-share peer rule
+/// against the entries actually admitted after hourly-attempt, planning, and
+/// window trimming before charging attempts).
+///
+/// When `peers` is empty (or `primary` is best-effort or the inbox, or batching
+/// is disabled, or a sweeping `primary` is in `remaining_budgets`), begins
+/// `primary` alone as [`BegunBatch::Single`]. Peers that do not fit, are
+/// blocked/ineligible, fail the even-share rule for the admitted batch size, or
+/// would exceed the remaining hourly attempt cap are skipped without charging
+/// attempts.
 #[expect(
     clippy::too_many_arguments,
     reason = "turn, admission and candidate inputs stay separate borrows"
@@ -2033,10 +2252,17 @@ pub(super) fn begin_batch(
     primary: &Candidate,
     peers: &[Candidate],
     caps: Option<RelayCaps>,
-    compares: bool,
+    compares: Compares,
     policy: &RecoveryRunnerPolicy,
     allow_cooldown_probe_since: Option<u64>,
+    remaining_budgets: &BTreeMap<UnitKey, (u64, u64)>,
 ) -> StorageResult<Option<BegunBatch>> {
+    let together = compares == Compares::Together
+        // A combined timeout strikes no group, so it must not spend the attempt
+        // that tells whether a failing relay is back.
+        && primary.relay_unreachable_streak == 0
+        && primary.relay_cooldown.is_none();
+    let compares = compares != Compares::Never;
     let app = turn.app;
     let now = turn.now;
     let relay = primary.key.relay.as_str();
@@ -2064,6 +2290,21 @@ pub(super) fn begin_batch(
         } else {
             None
         };
+        let may_combine = together
+            && !primary.best_effort
+            && matches!(primary.key.route, TransportReconciliationRoute::Group(_))
+            && !peers.is_empty()
+            && policy.max_quiet_sweep_batch_routes > 1;
+        let mut read_budget = compare::MAX_BATCH_HELD;
+        let mut primary_over_budget = false;
+        let primary_budget = if may_combine {
+            CompareReadBudget::Primary {
+                budget: &mut read_budget,
+                exceeded: &mut primary_over_budget,
+            }
+        } else {
+            CompareReadBudget::Unbounded
+        };
         let Some(primary_plan) = plan_unit(
             turn,
             admission,
@@ -2076,12 +2317,19 @@ pub(super) fn begin_batch(
             current_relay_observed_cap,
             allow_cooldown_probe_since,
             false,
+            primary_budget,
         )?
         else {
             return Ok((rearmed, None));
         };
+        // Whether the relay cut a set short shows only against a published cap.
+        let combines = !primary_over_budget
+            && primary_plan.compare.as_ref().is_some_and(|compare| {
+                together && compare.caps.max_limit.is_some_and(|cap| cap > 0)
+            });
         if primary_plan.best_effort
-            || primary_plan.compare.is_some()
+            || primary_plan.compare.is_some() && !combines
+            || !combines && remaining_budgets.contains_key(&primary_plan.key)
             || !matches!(primary_plan.route, SweepRoute::Group { .. })
             || peers.is_empty()
             || policy.max_quiet_sweep_batch_routes <= 1
@@ -2111,6 +2359,23 @@ pub(super) fn begin_batch(
             .saturating_sub(usage.attempts.saturating_add(1)) as usize;
         let max_extra = extra_budget.min(policy.max_quiet_sweep_batch_routes.saturating_sub(1));
 
+        let primary_rem = remaining_budgets
+            .get(&primary.key)
+            .copied()
+            .unwrap_or((policy.staging.group_events, policy.staging.group_bytes));
+        let mut candidate_peers: Vec<&Candidate> = peers.iter().collect();
+        if combines && !remaining_budgets.is_empty() {
+            // Re-check the even-share peer rule against the batch size after
+            // hourly attempt capping before planning peers, so a peer that only
+            // fit the larger proposed batch does not displace fresher peers.
+            filter_even_share_peers(
+                &mut candidate_peers,
+                max_extra.saturating_add(1),
+                primary_rem,
+                |peer| remaining_budgets.get(&peer.key).copied(),
+            );
+        }
+
         let first = primary_plan.ranges[0];
         let mut q_since = first.since;
         let mut q_delta = primary_plan.delta.max(1);
@@ -2118,7 +2383,10 @@ pub(super) fn begin_batch(
         let mut max_first_until = first.until;
         let mut q_until = max_first_until.min(q_since.saturating_add(q_delta - 1));
 
-        let mut entries = Vec::with_capacity(1 + peers.len().min(max_extra));
+        let held = |plan: &SweepPlan| plan.compare.as_ref().map_or(0, |plan| plan.local.len());
+        let mut all_held = held(&primary_plan);
+
+        let mut entries = Vec::with_capacity(1 + candidate_peers.len().min(max_extra));
         entries.push(BegunBatchEntry {
             candidate: primary.clone(),
             plan: primary_plan,
@@ -2127,17 +2395,25 @@ pub(super) fn begin_batch(
         let mut seen_routes = BTreeSet::new();
         seen_routes.insert(primary.key.route.clone());
 
-        for peer in peers {
+        for peer in candidate_peers {
             if entries.len() > max_extra {
                 break;
             }
             if peer.best_effort
                 || peer.recheck
                 || peer.key.relay != relay
+                || !combines
+                    && (remaining_budgets.contains_key(&peer.key)
+                        || !first_ranges_overlap(primary, peer))
                 || !seen_routes.insert(peer.key.route.clone())
             {
                 continue;
             }
+            let peer_budget = if combines {
+                CompareReadBudget::Peer(&mut read_budget)
+            } else {
+                CompareReadBudget::Unbounded
+            };
             let Some(peer_plan) = plan_unit(
                 turn,
                 admission,
@@ -2150,12 +2426,25 @@ pub(super) fn begin_batch(
                 current_relay_observed_cap,
                 allow_cooldown_probe_since,
                 false,
+                peer_budget,
             )?
             else {
                 continue;
             };
-            // Skip any peer that wants NIP-77 comparison or is not a group route.
-            if peer_plan.compare.is_some() || !matches!(peer_plan.route, SweepRoute::Group { .. }) {
+            if !matches!(peer_plan.route, SweepRoute::Group { .. }) {
+                continue;
+            }
+            if combines {
+                if all_held + held(&peer_plan) <= compare::MAX_BATCH_HELD {
+                    all_held += held(&peer_plan);
+                    entries.push(BegunBatchEntry {
+                        candidate: peer.clone(),
+                        plan: peer_plan,
+                    });
+                }
+                continue;
+            }
+            if peer_plan.compare.is_some() {
                 continue;
             }
             let peer_first = peer_plan.ranges[0];
@@ -2179,6 +2468,51 @@ pub(super) fn begin_batch(
             });
         }
 
+        if combines && !remaining_budgets.is_empty() && entries.len() > 1 {
+            // Re-check against the entries actually admitted after planning
+            // before charging attempts or building comparison windows.
+            let mut admitted_peers = entries.split_off(1);
+            let max_batch_len = admitted_peers.len().saturating_add(1);
+            filter_even_share_peers(&mut admitted_peers, max_batch_len, primary_rem, |entry| {
+                remaining_budgets.get(&entry.plan.key).copied()
+            });
+            entries.extend(admitted_peers);
+        }
+
+        let work = if combines {
+            if entries.len() > 1 {
+                let plan = compare::plan_batch(
+                    turn,
+                    &mut entries,
+                    policy,
+                    &mut read_budget,
+                    |surviving, peer_indices| {
+                        if !remaining_budgets.is_empty() {
+                            let max_batch_len = peer_indices.len().saturating_add(1);
+                            filter_even_share_peers(
+                                peer_indices,
+                                max_batch_len,
+                                primary_rem,
+                                |&index| remaining_budgets.get(&surviving[index].plan.key).copied(),
+                            );
+                        }
+                    },
+                )?;
+                BatchWork::Compare(plan)
+            } else {
+                // Only primary survived; `entries.len() == 1` returns `BegunBatch::Single` below.
+                BatchWork::Sweep {
+                    since: q_since,
+                    until: q_until,
+                }
+            }
+        } else {
+            BatchWork::Sweep {
+                since: q_since,
+                until: q_until,
+            }
+        };
+
         if turn.repair_until.is_some() {
             let repair_pairs: Vec<(&TransportReconciliationRoute, &str)> = entries
                 .iter()
@@ -2199,11 +2533,7 @@ pub(super) fn begin_batch(
         let begun = if entries.len() == 1 {
             BegunBatch::Single(Box::new(entries.pop().expect("single entry").plan))
         } else {
-            BegunBatch::Batch {
-                entries,
-                query_since: q_since,
-                query_until: q_until,
-            }
+            BegunBatch::Batch { entries, work }
         };
         Ok::<_, cgka_traits::storage::StorageError>((rearmed, Some(begun)))
     })?;
@@ -2264,6 +2594,7 @@ pub(super) fn begin_catch_up_unit(
             current_relay_observed_cap,
             None,
             true,
+            CompareReadBudget::Unbounded,
         )?
         else {
             return Ok(None);
@@ -2695,7 +3026,7 @@ mod tests {
                 &excluded,
                 &empty_groups,
                 policy.max_concurrent_relay_lanes,
-                policy.max_quiet_sweep_batch_routes,
+                &policy,
             ) {
                 PickMany::Units { units, .. } => {
                     assert_eq!(units.len(), 1);
@@ -2732,7 +3063,7 @@ mod tests {
             &excluded,
             &empty_groups,
             policy.max_concurrent_relay_lanes,
-            policy.max_quiet_sweep_batch_routes,
+            &policy,
         ) {
             PickMany::Units { units, .. } => {
                 assert_eq!(units.len(), 1);
@@ -3194,9 +3525,10 @@ mod tests {
                 candidate,
                 &[],
                 None,
-                false,
+                Compares::Never,
                 &policy,
                 None,
+                &BTreeMap::new(),
             )
             .unwrap();
             measure_storage

@@ -325,7 +325,7 @@ fn ranges_to_check(
 }
 
 /// `ranges` merged where they overlap or touch, oldest first.
-fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+pub(super) fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for (since, until) in ranges {

@@ -35,13 +35,15 @@ use nostr_sdk::prelude::{
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::NostrSdkRelayClient;
 use transport_nostr_adapter::compare::{
-    CompareEnd, ComparePolicy, CompareReply, CompareRequest, CompareSink, LocalItem, run_comparison,
+    CompareEnd, ComparePolicy, CompareReply, CompareRequest, CompareScope, CompareSink, LocalItem,
+    run_comparison,
 };
 use transport_nostr_adapter::sweep::{
     ClosedReason, CoveredSlice, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay,
-    SecondReply, SliceProof, SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd,
-    SweepOutcomeKind, SweepPolicy, SweepRange, SweepRelay, SweepReport, SweepRequest, SweepRoute,
-    SweepSink, SweepSinkError, SweepStoreError, UnreachableKind, run_sweep, slice_count_proof,
+    SecondReply, SliceBudget, SliceProof, SliceQuery, SliceReply, SweepCursor, SweepCursorStore,
+    SweepEnd, SweepOutcomeKind, SweepPolicy, SweepRange, SweepRelay, SweepReport, SweepRequest,
+    SweepRoute, SweepSink, SweepSinkError, SweepStoreError, UnreachableKind, run_sweep,
+    slice_count_proof,
 };
 
 const GROUP: [u8; 32] = [3; 32];
@@ -1303,6 +1305,11 @@ async fn nonzero_pre_auth_slice_retry_completes_in_two_reqs_with_clean_budget() 
             "{case}: expected 2 pre-AUTH + 6 post-AUTH EVENT frames, not a third-REQ refetch"
         );
         assert_eq!(
+            relay.take_fetched_events(),
+            8,
+            "{case}: fetched_events must count both pre-AUTH and clean post-AUTH raw EVENT frames"
+        );
+        assert_eq!(
             relay.take_fetched_bytes(),
             expected_bytes,
             "{case}: fetched_bytes must meter pre-AUTH and clean post-AUTH wire bytes once"
@@ -1504,6 +1511,597 @@ async fn nonzero_pre_auth_slice_retry_enforces_full_budget_cut_and_more_hint() {
             "expected more=true from clean retry, got {reply:?}"
         );
         assert_eq!(reqs.load(Ordering::SeqCst), 2);
+        sdk.shutdown().await;
+        server.abort();
+    }
+}
+
+/// A budgeted slice receiving nonzero pre-AUTH events before `CLOSED auth-required:`
+/// or NIP-67 `EOSE ["auth"]` must cap the clean post-AUTH retry to the remaining
+/// event and byte allowance, count both pre-AUTH and post-AUTH raw frames in
+/// `take_fetched_events()`, preserve clean single-page certification when the
+/// authenticated page fits strictly inside the remaining allowance, and cut
+/// (or skip the second REQ) when it would exceed the remaining allowance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nonzero_pre_auth_budgeted_slice_retry_enforces_remaining_allowance_and_accounting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let keys = Keys::generate();
+    let stored = (0..6)
+        .map(|n| group_event(&keys, GROUP, T0 + 10 + n as u64, n))
+        .collect::<Vec<_>>();
+    let pre_auth: Vec<Event> = stored.iter().take(2).cloned().collect();
+    let pre_auth_bytes: u64 = pre_auth.iter().map(|e| e.as_json().len() as u64).sum();
+    let query = SliceQuery {
+        route: SweepRoute::Group {
+            nostr_group_id: GROUP,
+        },
+        since: T0,
+        until: T0 + 100,
+        limit: Some(10),
+    };
+
+    // 1. Clamped remaining event allowance (6 remaining, 2 pre-AUTH => retry
+    //    asks for limit=4): relay honors limit=4, total raw items stay at 6
+    //    (2 + 4), `more` is set to true so the clamped page cannot certify the
+    //    slice, and `take_fetched_events()` counts all 6 raw frames.
+    for (case, use_closed_refusal) in [("closed_auth_required", true), ("eose_auth_hint", false)] {
+        let req_limits = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+        let req_limits_server = req_limits.clone();
+        let pre = pre_auth.clone();
+        let all = stored.clone();
+        let post_expected: Vec<Event> = all.iter().rev().take(4).cloned().collect();
+        let expected_bytes = pre_auth_bytes
+            + post_expected
+                .iter()
+                .map(|e| e.as_json().len() as u64)
+                .sum::<u64>();
+        let (url, server) = auth_relay(move |id, filter, authenticated| {
+            let limit = filter.get("limit").and_then(serde_json::Value::as_u64);
+            req_limits_server.lock().unwrap().push(limit);
+            if !*authenticated {
+                let mut frames = pre
+                    .iter()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["AUTH", "challenge-budget-clamp"]));
+                frames.push(if use_closed_refusal {
+                    serde_json::json!(["CLOSED", id, "auth-required: sign in"])
+                } else {
+                    serde_json::json!(["EOSE", id, ["auth"]])
+                });
+                frames
+            } else {
+                let take = limit.map_or(all.len(), |n| usize::try_from(n).unwrap_or(all.len()));
+                let mut frames = all
+                    .iter()
+                    .rev()
+                    .take(take)
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 6,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: 4,
+                    more: true
+                } if event_ids(events) == event_ids(&post_expected)
+            ),
+            "{case}: clamped post-AUTH retry must return 4 events with more=true, got {reply:?}"
+        );
+        assert_eq!(
+            *req_limits.lock().unwrap(),
+            vec![Some(6), Some(4)],
+            "{case}: post-AUTH retry must clamp Filter::limit to remaining 4 events"
+        );
+        assert_eq!(
+            relay.take_fetched_events(),
+            6,
+            "{case}: fetched_events must count 2 pre-AUTH + 4 post-AUTH frames"
+        );
+        assert_eq!(
+            relay.take_fetched_bytes(),
+            expected_bytes,
+            "{case}: fetched_bytes must count both attempts' wire bytes"
+        );
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 2. Clean single-page certification holds when the authenticated page (3
+    //    events) fits strictly inside the remaining event allowance (4 left of
+    //    6 after 2 pre-AUTH frames).
+    {
+        let req_limits = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+        let req_limits_server = req_limits.clone();
+        let pre = pre_auth.clone();
+        let post_all: Vec<Event> = stored.iter().take(3).cloned().collect();
+        let post_server = post_all.clone();
+        let (url, server) = auth_relay(move |id, filter, authenticated| {
+            let limit = filter.get("limit").and_then(serde_json::Value::as_u64);
+            req_limits_server.lock().unwrap().push(limit);
+            if !*authenticated {
+                let mut frames = pre
+                    .iter()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["AUTH", "challenge-budget-cert"]));
+                frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+                frames
+            } else {
+                let mut frames = post_server
+                    .iter()
+                    .rev()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 6,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: 3,
+                    more: false
+                } if event_ids(events) == event_ids(&post_all)
+            ),
+            "post-AUTH page fitting strictly within remaining allowance must keep clean proof: {reply:?}"
+        );
+        assert_eq!(
+            slice_count_proof(relay.caps(), None, 3, false),
+            Some(SliceProof::BelowCap {
+                received: 3,
+                cap: 10
+            })
+        );
+        assert_eq!(*req_limits.lock().unwrap(), vec![Some(6), Some(4)]);
+        assert_eq!(
+            relay.take_fetched_events(),
+            5,
+            "fetched_events must count 2 pre-AUTH + 3 post-AUTH frames"
+        );
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 3. Relay ignoring the clamped retry limit (sending 6 events when only 4
+    //    remain) is cut via ItemLimit after reading the 5th post-AUTH frame.
+    {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let pre = pre_auth.clone();
+        let all = stored.clone();
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let mut frames = pre
+                    .iter()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["AUTH", "challenge-budget-ignore"]));
+                frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+                frames
+            } else {
+                let mut frames = all
+                    .iter()
+                    .rev()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 6,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: usize::MAX,
+                    more: true
+                } if events.is_empty()
+            ),
+            "retry exceeding remaining item allowance must cut cleanly: {reply:?}"
+        );
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            relay.take_fetched_events(),
+            7,
+            "fetched_events must count 2 pre-AUTH + 5 post-AUTH frames read up to the ItemLimit cut"
+        );
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 4. Pre-AUTH spending the entire event or byte allowance skips the second
+    //    REQ cleanly, reports a cut, and meters the pre-AUTH frames and bytes;
+    //    remaining bytes smaller than the post-AUTH page cut the retry via
+    //    ByteLimit.
+    let two_post_bytes: u64 = stored
+        .iter()
+        .rev()
+        .take(2)
+        .map(|e| e.as_json().len() as u64)
+        .sum();
+    for (case, budget, expected_reqs, expected_events) in [
+        (
+            "pre_auth_spends_event_budget",
+            SliceBudget {
+                max_events: 2,
+                max_bytes: u64::MAX,
+            },
+            1usize,
+            2u64,
+        ),
+        (
+            "pre_auth_spends_byte_budget",
+            SliceBudget {
+                max_events: 10,
+                max_bytes: pre_auth_bytes,
+            },
+            1usize,
+            2u64,
+        ),
+        (
+            "post_auth_hits_remaining_byte_budget",
+            SliceBudget {
+                max_events: 10,
+                max_bytes: pre_auth_bytes + two_post_bytes,
+            },
+            2usize,
+            5u64,
+        ),
+    ] {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let pre = pre_auth.clone();
+        let all = stored.clone();
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let mut frames = pre
+                    .iter()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["AUTH", "challenge-budget-bytes"]));
+                frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+                frames
+            } else {
+                let mut frames = all
+                    .iter()
+                    .rev()
+                    .map(|e| serde_json::json!(["EVENT", id, e]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay.fetch_slice_with_budget(query, budget).await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: usize::MAX,
+                    more: true
+                } if events.is_empty()
+            ),
+            "{case}: expected cut reply, got {reply:?}"
+        );
+        assert_eq!(reqs.load(Ordering::SeqCst), expected_reqs, "{case}");
+        assert_eq!(relay.take_fetched_events(), expected_events, "{case}");
+        if expected_reqs == 1 {
+            assert_eq!(relay.take_fetched_bytes(), pre_auth_bytes, "{case}");
+        }
+        sdk.shutdown().await;
+        server.abort();
+    }
+}
+
+/// A budgeted SDK slice enforces `budget.max_bytes` against cumulative
+/// `fetched_bytes` including discarded `EVENT` frames (such as expired events),
+/// cutting immediately at the first crossing without reading further frames,
+/// enforcing the reduced remaining byte allowance across post-AUTH retries,
+/// and allowing exact-fit replies (`fetched_bytes == budget.max_bytes`) to
+/// complete cleanly at EOSE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budgeted_slice_enforces_max_bytes_on_discarded_frames_and_allows_exact_fit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let keys = Keys::generate();
+    let expired = EventBuilder::new(Kind::MlsGroupMessage, "expired-payload")
+        .tags([
+            Tag::custom("h", [hex::encode(GROUP)]),
+            Tag::expiration(Timestamp::from_secs(1)),
+        ])
+        .custom_created_at(Timestamp::from_secs(T0 + 10))
+        .finalize(&keys)
+        .unwrap();
+    let valid = group_event(&keys, GROUP, T0 + 20, 0);
+    let second_valid = group_event(&keys, GROUP, T0 + 30, 1);
+    let expired_frame_bytes = serde_json::json!(["EVENT", "~f0", &expired])
+        .to_string()
+        .len() as u64;
+    let valid_bytes = valid.as_json().len() as u64;
+    let query = SliceQuery {
+        route: SweepRoute::Group {
+            nostr_group_id: GROUP,
+        },
+        since: T0,
+        until: T0 + 100,
+        limit: Some(10),
+    };
+
+    // 1. Discarded (expired) frames crossing `budget.max_bytes` cut at the
+    //    first crossing (2nd frame) without reading the remaining frames.
+    {
+        let expired_s = expired.clone();
+        let valid_s = valid.clone();
+        let (url, server) = auth_relay(move |id, _, _| {
+            assert_eq!(id.len(), 3);
+            vec![
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EVENT", id, &valid_s]),
+                serde_json::json!(["EOSE", id]),
+            ]
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 10,
+                    max_bytes: 2 * expired_frame_bytes - 1,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: usize::MAX,
+                    more: true
+                } if events.is_empty()
+            ),
+            "crossing max_bytes via discarded frames must cut as unproven: {reply:?}"
+        );
+        assert_eq!(
+            relay.take_fetched_events(),
+            2,
+            "collector must stop at the first crossing frame without reading further frames"
+        );
+        assert_eq!(relay.take_fetched_bytes(), 2 * expired_frame_bytes);
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 2. Discarded frame + valid event crossing `budget.max_bytes` (while
+    //    admitted `event_bytes` alone stays below `budget.max_bytes`) cuts at
+    //    the crossing frame without reading subsequent frames.
+    {
+        let expired_s = expired.clone();
+        let valid_s = valid.clone();
+        let (url, server) = auth_relay(move |id, _, _| {
+            assert_eq!(id.len(), 3);
+            vec![
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EVENT", id, &valid_s]),
+                serde_json::json!(["EVENT", id, &second_valid]),
+                serde_json::json!(["EOSE", id]),
+            ]
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 10,
+                    max_bytes: expired_frame_bytes + valid_bytes - 1,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: usize::MAX,
+                    more: true
+                } if events.is_empty()
+            ),
+            "cumulative discarded+admitted bytes exceeding max_bytes must cut: {reply:?}"
+        );
+        assert_eq!(relay.take_fetched_events(), 2);
+        assert_eq!(
+            relay.take_fetched_bytes(),
+            expired_frame_bytes + valid_bytes
+        );
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 3. Exact-fit replies (`fetched_bytes == budget.max_bytes`) complete
+    //    cleanly at EOSE for both mixed (discarded + admitted) and
+    //    all-discarded pages.
+    {
+        let expired_s = expired.clone();
+        let valid_s = valid.clone();
+        let (url, server) = auth_relay(move |id, _, _| {
+            assert_eq!(id.len(), 3);
+            vec![
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EVENT", id, &valid_s]),
+                serde_json::json!(["EOSE", id]),
+            ]
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 10,
+                    max_bytes: expired_frame_bytes + valid_bytes,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: 2,
+                    more: false
+                } if event_ids(events) == HashSet::from([valid.id])
+            ),
+            "exact-fit mixed reply must complete cleanly at EOSE: {reply:?}"
+        );
+        assert_eq!(relay.take_fetched_events(), 2);
+        assert_eq!(
+            relay.take_fetched_bytes(),
+            expired_frame_bytes + valid_bytes
+        );
+        sdk.shutdown().await;
+        server.abort();
+    }
+    {
+        let expired_s = expired.clone();
+        let (url, server) = auth_relay(move |id, _, _| {
+            assert_eq!(id.len(), 3);
+            vec![
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EVENT", id, &expired_s]),
+                serde_json::json!(["EOSE", id]),
+            ]
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 10,
+                    max_bytes: 2 * expired_frame_bytes,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: 2,
+                    more: false
+                } if events.is_empty()
+            ),
+            "exact-fit all-discarded reply must complete cleanly at EOSE: {reply:?}"
+        );
+        assert_eq!(relay.take_fetched_events(), 2);
+        assert_eq!(relay.take_fetched_bytes(), 2 * expired_frame_bytes);
+        sdk.shutdown().await;
+        server.abort();
+    }
+
+    // 4. Post-AUTH retry (`CleanRemainingBudget`) enforces the reduced
+    //    `remaining_bytes` allowance against discarded frames too, cutting on
+    //    the first crossing frame of the retry.
+    {
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            assert_eq!(id.len(), 3);
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                vec![
+                    serde_json::json!(["EVENT", id, &expired]),
+                    serde_json::json!(["AUTH", "challenge-discarded-retry"]),
+                    serde_json::json!(["EOSE", id, ["auth"]]),
+                ]
+            } else {
+                vec![
+                    serde_json::json!(["EVENT", id, &expired]),
+                    serde_json::json!(["EVENT", id, &expired]),
+                    serde_json::json!(["EVENT", id, &valid]),
+                    serde_json::json!(["EOSE", id]),
+                ]
+            }
+        })
+        .await;
+        let (sdk, relay) = authenticating_sweep(url, Some(10)).await;
+        let reply = relay
+            .fetch_slice_with_budget(
+                query,
+                SliceBudget {
+                    max_events: 10,
+                    max_bytes: 2 * expired_frame_bytes - 1,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &reply,
+                SliceReply::Answered {
+                    events,
+                    received: usize::MAX,
+                    more: true
+                } if events.is_empty()
+            ),
+            "post-AUTH retry crossing remaining bytes via discarded frame must cut: {reply:?}"
+        );
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            relay.take_fetched_events(),
+            2,
+            "1 pre-AUTH frame + 1 crossing post-AUTH frame only"
+        );
+        assert_eq!(relay.take_fetched_bytes(), 2 * expired_frame_bytes);
         sdk.shutdown().await;
         server.abort();
     }
@@ -1836,6 +2434,60 @@ impl CompareSink for CompareBatches {
     }
 }
 
+/// One comparison and one fetch by id bring what sixteen groups miss, and
+/// nothing of a group the scope leaves out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_comparison_covers_sixteen_groups() {
+    let fixture = Fixture::new().await;
+    let keys = Keys::generate();
+    let groups: Vec<[u8; 32]> = (1..=17).map(|byte| [byte; 32]).collect();
+    let events: Vec<Event> = groups
+        .iter()
+        .flat_map(|&group| (0..4).map(move |n| (group, n)))
+        .map(|(group, n)| group_event(&keys, group, T0 + n as u64 * 600, n))
+        .collect();
+    fixture.store(&events).await;
+    let (asked, _) = groups.split_at(16);
+    let (held, missing): (Vec<Event>, Vec<Event>) = events[..64]
+        .iter()
+        .cloned()
+        .partition(|event| event.created_at.as_secs() < T0 + 1_200);
+    let mut local: Vec<LocalItem> = held
+        .iter()
+        .map(|event| LocalItem {
+            created_at: event.created_at.as_secs(),
+            id: event.id,
+        })
+        .collect();
+    local.sort_unstable();
+    let mut sink = CompareBatches::default();
+    let report = run_comparison(
+        CompareRequest {
+            scope: CompareScope::Groups(asked),
+            range: range(),
+            local: &local,
+            deadline: None,
+            policy: ComparePolicy::new(2_048, 8 * 1024 * 1024),
+        },
+        &fixture.relay(),
+        &mut sink,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.end, CompareEnd::Finished, "{report:?}");
+    assert_eq!((report.stats.comparisons, report.stats.fetches), (1, 1));
+    let came: Vec<Event> = sink
+        .batches
+        .into_iter()
+        .flat_map(|(_, certified, events)| {
+            assert!(certified);
+            events
+        })
+        .collect();
+    assert_eq!(came.len(), missing.len());
+    assert_eq!(event_ids(&came), event_ids(&missing));
+}
+
 /// A comparison's fetch by id cut mid-reply reports what it read, as a
 /// sweep's request does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1849,7 +2501,7 @@ async fn a_comparison_fetch_cut_mid_reply_reports_every_byte_it_read() {
     let mut sink = CompareBatches::default();
     let report = run_comparison(
         CompareRequest {
-            route: GROUP_ROUTE,
+            scope: (&GROUP_ROUTE).into(),
             range: range(),
             local: &[],
             deadline: Some(deadline),
@@ -1890,7 +2542,7 @@ async fn a_comparison_fetch_cut_after_its_first_half_keeps_that_half() {
     let (report, ()) = tokio::join!(
         run_comparison(
             CompareRequest {
-                route: GROUP_ROUTE,
+                scope: (&GROUP_ROUTE).into(),
                 range: window,
                 local: &[],
                 deadline: None,
@@ -1964,7 +2616,7 @@ async fn a_comparison_splits_byte_cut_chunks_and_withholds_an_oversize_id() {
         let mut sink = CompareBatches::default();
         let report = run_comparison(
             CompareRequest {
-                route: GROUP_ROUTE,
+                scope: (&GROUP_ROUTE).into(),
                 range: window,
                 local: &[],
                 deadline: None,
@@ -1994,17 +2646,25 @@ async fn a_comparison_splits_byte_cut_chunks_and_withholds_an_oversize_id() {
         assert_eq!(sink.batches[0], (window, !oversize, expected));
         assert_eq!(report.certified.len(), usize::from(!oversize));
         assert_eq!(sink.events, 24);
-        assert_eq!(report.unadmitted_bytes, 0);
+        let total_metered_bytes = sink.bytes + report.unadmitted_bytes;
         if oversize {
+            assert_eq!(sink.bytes, 24 * one);
             assert!(
-                sink.bytes >= 24 * one + extra_bytes,
+                report.unadmitted_bytes >= extra_bytes,
+                "cut and over-budget singleton wire bytes stay in unadmitted_bytes"
+            );
+            assert!(
+                total_metered_bytes >= 24 * one + extra_bytes,
                 "even the over-budget singleton is metered"
             );
         } else {
             // A 24-id chunk splits 24 -> 12 -> 6 -> 3. Seven cut
-            // attempts each read their fourth event; eight fitting leaves
-            // read the 24 retained events. The relay default is only two.
-            assert_eq!(sink.bytes, 52 * one);
+            // attempts each read their fourth event (28 discarded frames in
+            // unadmitted_bytes); eight fitting leaves read the 24 retained
+            // events (admitted in sink.bytes). The relay default is only two.
+            assert_eq!(sink.bytes, 24 * one);
+            assert_eq!(report.unadmitted_bytes, 28 * one);
+            assert_eq!(total_metered_bytes, 52 * one);
         }
         assert_eq!(
             fixture.limit.stats().max_req_limit_seen,
@@ -2020,8 +2680,13 @@ async fn an_interrupted_comparison_ends_neg_and_starts_no_acquisition() {
     fixture.limit.set_neg_fault(NegFault::SilentOpen);
     let relay = fixture.relay();
     let route = GROUP_ROUTE;
-    let compare =
-        transport_nostr_adapter::compare::CompareRelay::compare(&relay, route, range(), &[], 50);
+    let compare = transport_nostr_adapter::compare::CompareRelay::compare(
+        &relay,
+        (&route).into(),
+        range(),
+        &[],
+        50,
+    );
     let interrupt = async {
         assert!(
             fixture
@@ -2326,7 +2991,7 @@ async fn a_slow_fetch_by_id_keeps_what_came_and_asks_for_fewer() {
         held.sort_unstable();
         let report = run_comparison(
             CompareRequest {
-                route: GROUP_ROUTE,
+                scope: (&GROUP_ROUTE).into(),
                 range: SweepRange { since, ..range() },
                 local: &held,
                 deadline: Some(tokio::time::Instant::now() + 3 * SLOW_WAIT),
@@ -2557,6 +3222,158 @@ async fn a_recovered_connection_is_asked_for_whole_pages_again() {
     );
 }
 
+/// A budgeted slice applies its remaining event and byte allowance to every SDK
+/// request, including a remembered-page probe and its follow-up retry: both
+/// replies are counted in the event/byte meters, the retry asks only for what
+/// remains (marking the clamped answer `more: true` so it cannot prove the
+/// slice), and the SDK stops without issuing a second request once the first
+/// page spends the remaining byte allowance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_budgeted_slice_applies_remaining_allowance_across_remembered_page_and_retry() {
+    let fixture = Fixture::new().await;
+    let (events, one) = uniform_events(40, |n| T0 + n as u64 * DAY / 40);
+    fixture.store(&events).await;
+    let throttle_bps = (one as f64 / Duration::from_millis(100).as_secs_f64()) as u64;
+    let relay = slow_relay(&fixture);
+
+    let establish_remembered_page = async || {
+        fixture.limit.throttle(throttle_bps);
+        let page = loop {
+            match relay.fetch_slice(day_query()).await {
+                SliceReply::Busy => {}
+                SliceReply::Partial(got) => break got.len(),
+                other => {
+                    panic!("expected partial reply to establish remembered page, got {other:?}")
+                }
+            }
+        };
+        assert!(
+            (3..30).contains(&page),
+            "expected remembered page between 3 and 29, got {page}"
+        );
+        fixture.limit.throttle(u64::MAX);
+        // Drain metering from the setup partial reply before checking budgeted calls.
+        let _ = relay.take_fetched_bytes();
+        let _ = relay.take_fetched_events();
+        page
+    };
+    let fetch_budgeted = async |budget: SliceBudget| loop {
+        match relay.fetch_slice_with_budget(day_query(), budget).await {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+
+    // 1. Event allowance across remembered-page probe + retry: both replies are
+    //    metered and the retry asks only for the remaining 4 events.
+    let page = establish_remembered_page().await;
+    let reqs_before = fixture.limit.stats().req_log.len();
+    let reply = fetch_budgeted(SliceBudget {
+        max_events: (page + 4) as u64,
+        max_bytes: u64::MAX,
+    })
+    .await;
+    assert!(
+        matches!(&reply, SliceReply::Answered { events, received: 4, more: true } if events.len() == 4),
+        "clamped retry must return 4 events with more=true: {reply:?}"
+    );
+    let new_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_before..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        new_limits,
+        vec![page as u64, 4],
+        "SDK must cap the remembered-page retry to the remaining 4 events"
+    );
+    assert_eq!(
+        relay.take_fetched_events(),
+        (page + 4) as u64,
+        "event meter must count both the remembered-page probe and the retry"
+    );
+    assert_eq!(
+        relay.take_fetched_bytes(),
+        (page + 4) as u64 * one,
+        "byte meter must count both the remembered-page probe and the retry"
+    );
+
+    // Once remaining allowance is zero, the SDK issues no further requests.
+    let reqs_at_zero = fixture.limit.stats().req_log.len();
+    let zero_reply = fetch_budgeted(SliceBudget {
+        max_events: 0,
+        max_bytes: u64::MAX,
+    })
+    .await;
+    assert!(
+        matches!(&zero_reply, SliceReply::Answered { events, received: 0, more: true } if events.is_empty()),
+        "{zero_reply:?}"
+    );
+    assert_eq!(
+        fixture.limit.stats().req_log.len(),
+        reqs_at_zero,
+        "zero remaining event allowance must not send any REQ"
+    );
+
+    // 2. Remaining bytes spent exactly by the remembered-page probe: the SDK
+    //    must stop after the first request instead of issuing the retry.
+    let page = establish_remembered_page().await;
+    let reqs_before = fixture.limit.stats().req_log.len();
+    let reply = fetch_budgeted(SliceBudget {
+        max_events: (page + 20) as u64,
+        max_bytes: page as u64 * one,
+    })
+    .await;
+    assert!(
+        matches!(
+            &reply,
+            SliceReply::Answered { events, received, more: true }
+                if events.len() == page && *received == page
+        ),
+        "remembered-page probe spending remaining bytes must stop with more=true: {reply:?}"
+    );
+    let new_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_before..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        new_limits,
+        vec![page as u64],
+        "SDK must not issue a second REQ once the first page spent the remaining bytes"
+    );
+    assert_eq!(relay.take_fetched_events(), page as u64);
+    assert_eq!(relay.take_fetched_bytes(), page as u64 * one);
+
+    // 3. Remaining bytes smaller than the remembered page: ByteLimit cuts the
+    //    first request and the SDK stops without issuing a second request.
+    let page = establish_remembered_page().await;
+    let reqs_before = fixture.limit.stats().req_log.len();
+    let reply = fetch_budgeted(SliceBudget {
+        max_events: (page + 20) as u64,
+        max_bytes: 2 * one,
+    })
+    .await;
+    assert!(
+        matches!(
+            &reply,
+            SliceReply::Answered { events, received: usize::MAX, more: true } if events.is_empty()
+        ),
+        "byte-cut remembered-page probe must report a cut without retrying: {reply:?}"
+    );
+    let new_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_before..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        new_limits,
+        vec![page as u64],
+        "ByteLimit cut on the first page must not issue a second REQ"
+    );
+    assert_eq!(relay.take_fetched_events(), 3);
+    assert_eq!(relay.take_fetched_bytes(), 3 * one);
+
+    fixture.sdk.shutdown().await;
+}
+
 /// The relay's own cap reached slowly is no different: the events are kept and
 /// their times narrow the next slice, where halving alone would take a request
 /// for each step.
@@ -2572,4 +3389,40 @@ async fn a_whole_page_filled_slowly_is_partial() {
         matches!(&reply, SliceReply::Partial(events) if events.len() == 8),
         "{reply:?}"
     );
+}
+
+/// A relay advertising `max_limit` that returns exactly `cap` ids on a
+/// single-second NIP-77 fallback may have truncated its set there, so the
+/// second stays unproven; returning more than `cap` proves it did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_returning_exactly_the_published_limit_is_unproven() {
+    let fixture = Fixture::new().await;
+    let (events, _) = uniform_events(6, |_| T0);
+    fixture.store(&events[..5]).await;
+    let relay =
+        fixture.relay_with_caps(r#"{"supported_nips":[1,11,77],"limitation":{"max_limit":5}}"#);
+    assert!(matches!(
+        relay.fetch_second(GROUP_ROUTE, T0, Some(5)).await,
+        SecondReply::Unproven
+    ));
+    let second = SweepRange {
+        since: T0,
+        until: T0,
+    };
+    let mut sink = Sink::default();
+    let report = sink.sweep(&relay, second, &MemoryStore::default()).await;
+    assert_eq!(report.end, SweepEnd::SaturatedSecond { second: T0 });
+    assert!(report.covered.is_empty());
+
+    fixture.store(&events[5..]).await;
+    assert!(matches!(
+        relay.fetch_second(GROUP_ROUTE, T0, Some(5)).await,
+        SecondReply::Complete(fetched) if event_ids(&fetched) == event_ids(&events)
+    ));
+    let mut sink = Sink::default();
+    let report = sink.sweep(&relay, second, &MemoryStore::default()).await;
+    assert_eq!(report.end, SweepEnd::Finished);
+    assert_eq!(report.covered.len(), 1);
+    assert_eq!(report.covered[0].proof, SliceProof::Negentropy);
+    assert_once_in_order(&sink, &event_ids(&events));
 }

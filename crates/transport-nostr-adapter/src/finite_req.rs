@@ -126,8 +126,9 @@ pub enum FiniteEnd {
     Eose,
     /// The relay sent more EVENT frames than `max_items`.
     ItemLimit,
-    /// The relay sent more valid event JSON than `max_event_bytes`, or more
-    /// than the request's queue holds.
+    /// The relay sent more valid event JSON than `max_event_bytes`, more
+    /// cumulative event wire bytes than a budgeted slice request's `max_bytes`
+    /// allowance, or more than the request's queue holds.
     ByteLimit,
     /// The relay refused or ended the request with `CLOSED` and this reason.
     Closed(String),
@@ -157,10 +158,13 @@ pub struct FiniteReply {
     /// after it. Non-slice requests (`fetch`, `fetch_until`, `fetch_watching`,
     /// and exact-ID history fetches) keep pre-AUTH events and run the retry on
     /// the remaining budget, joining both pages when the first attempt
-    /// received EVENT frames; history slice queries
+    /// received EVENT frames; unbounded history slice queries
     /// (`AuthRetryMode::CleanFullBudget`) discard pre-AUTH events and run the
-    /// retry on the full budget as one clean authenticated page while still
-    /// metering both attempts' wire bytes in `fetched_bytes`.
+    /// retry on the full budget as one clean authenticated page, while budgeted
+    /// slice queries (`AuthRetryMode::CleanRemainingBudget`) discard pre-AUTH
+    /// events and cap the clean retry to the remaining slice allowance. Both
+    /// clean modes still meter pre-AUTH wire bytes in `fetched_bytes` and raw
+    /// frames in [`FiniteFetchOutcome::discarded_raw_items`].
     pub retried: bool,
     /// Valid copies read, duplicates and the first one over a budget
     /// included.
@@ -238,14 +242,51 @@ impl FiniteReply {
 }
 
 /// How a finite request handles the post-AUTH retry after NIP-42 authentication.
+#[expect(
+    clippy::enum_variant_names,
+    reason = "each mode names the exact retry budget policy (merge remaining, clean full, clean remaining)"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AuthRetryMode {
     /// Keep pre-AUTH events and run the retry on the remaining item/byte
     /// budget, merging both attempts into one reply.
     MergeRemainingBudget,
-    /// Discard pre-AUTH events (retaining their `fetched_bytes` wire accounting)
-    /// and run the retry on the full budget as one clean authenticated page.
+    /// Discard pre-AUTH events (retaining their `fetched_bytes` wire accounting
+    /// and [`FiniteFetchOutcome::discarded_raw_items`]) and run the retry on
+    /// the full budget as one clean authenticated page.
     CleanFullBudget,
+    /// Enforce `max_bytes` against cumulative `fetched_bytes` (both admitted
+    /// and discarded EVENT frames) on the initial request and any retry,
+    /// discard pre-AUTH events (retaining their `fetched_bytes` wire accounting
+    /// and [`FiniteFetchOutcome::discarded_raw_items`]), and run the retry as
+    /// one clean authenticated page capped to the remaining event and byte
+    /// allowance after subtracting the first attempt's `raw_items` and
+    /// `fetched_bytes`. When the first attempt already spent the allowance, no
+    /// second REQ is sent.
+    CleanRemainingBudget {
+        /// Remaining event allowance across the first attempt and retry.
+        max_events: usize,
+        /// Remaining wire-byte allowance across the first attempt and retry.
+        max_bytes: usize,
+    },
+}
+
+/// Internal per-attempt limits for [`FiniteRequests::request`].
+#[derive(Clone, Copy)]
+struct RequestBounds {
+    limits: FiniteLimits,
+    /// Optional cap on cumulative `fetched_bytes` (including discarded EVENT
+    /// frames), enforced for budgeted slice requests.
+    max_fetched_bytes: Option<u64>,
+}
+
+impl RequestBounds {
+    fn new(limits: FiniteLimits, max_fetched_bytes: Option<u64>) -> Self {
+        Self {
+            limits,
+            max_fetched_bytes,
+        }
+    }
 }
 
 /// One finite request's reply together with its partial-reply flag and queue
@@ -253,6 +294,12 @@ pub(crate) enum AuthRetryMode {
 #[derive(Debug)]
 pub(crate) struct FiniteFetchOutcome {
     pub(crate) reply: FiniteReply,
+    /// Raw EVENT frames discarded from an unauthenticated first attempt before
+    /// a clean post-AUTH retry (or budget-exhausted stop). Kept separate from
+    /// `reply.raw_items` so single-page coverage proof inspects only the clean
+    /// authenticated page while callers can still meter every raw EVENT frame
+    /// received across both attempts via [`Self::total_raw_items`].
+    pub(crate) discarded_raw_items: usize,
     /// Its last attempt kept at least one event and then ran out of time, or
     /// was cancelled after a whole wait: the relay was sending, and a smaller
     /// request may complete. An authentication that ran out of time after a
@@ -260,6 +307,16 @@ pub(crate) struct FiniteFetchOutcome {
     pub(crate) partial: bool,
     /// How long it waited for the queue budget.
     pub(crate) queued: Duration,
+}
+
+impl FiniteFetchOutcome {
+    /// Total raw EVENT frames read across every attempt of this request
+    /// (including pre-AUTH frames discarded before a clean retry).
+    pub(crate) fn total_raw_items(&self) -> usize {
+        self.reply
+            .raw_items
+            .saturating_add(self.discarded_raw_items)
+    }
 }
 
 /// The finite requests of one client, shared by its clones and its
@@ -1136,6 +1193,7 @@ impl FiniteRequests {
         if !self.drained(relay, limits.timeout, cancel).await {
             return FiniteFetchOutcome {
                 reply: FiniteReply::ended(FiniteEnd::Busy),
+                discarded_raw_items: 0,
                 partial: false,
                 queued: Duration::ZERO,
             };
@@ -1252,11 +1310,25 @@ impl FiniteRequests {
     ) -> FiniteFetchOutcome {
         // Admission, wire execution and any NIP-42 retry share this patience.
         let mut queued = Duration::ZERO;
+        let initial_max_fetched_bytes = match auth_retry {
+            AuthRetryMode::CleanRemainingBudget { max_bytes, .. } => {
+                Some(limits.max_event_bytes.min(max_bytes) as u64)
+            }
+            AuthRetryMode::MergeRemainingBudget | AuthRetryMode::CleanFullBudget => None,
+        };
         let (reply, partial) = self
-            .request(relay, &filters, limits, &mut patience, &mut queued, cancel)
+            .request(
+                relay,
+                &filters,
+                RequestBounds::new(limits, initial_max_fetched_bytes),
+                &mut patience,
+                &mut queued,
+                cancel,
+            )
             .await;
         let mut outcome = FiniteFetchOutcome {
             reply,
+            discarded_raw_items: 0,
             partial,
             queued,
         };
@@ -1293,7 +1365,14 @@ impl FiniteRequests {
                         ..limits
                     };
                     let (retry, partial) = self
-                        .request(relay, &filters, left, &mut patience, &mut queued, cancel)
+                        .request(
+                            relay,
+                            &filters,
+                            RequestBounds::new(left, None),
+                            &mut patience,
+                            &mut queued,
+                            cancel,
+                        )
                         .await;
                     outcome.partial = partial;
                     outcome.queued = queued;
@@ -1302,7 +1381,9 @@ impl FiniteRequests {
                 AuthRetryMode::CleanFullBudget => {
                     // Discard the unauthenticated page before retrying on the full
                     // budget so the post-AUTH reply stands alone as one clean page,
-                    // while preserving wire-byte accounting from the first attempt.
+                    // while preserving wire-byte and raw-frame accounting from the
+                    // first attempt.
+                    let first_raw_items = outcome.reply.raw_items;
                     let first_fetched_bytes = outcome.reply.fetched_bytes;
                     let first_req_sent = outcome.reply.req_sent;
                     let first_kept_bytes = outcome.reply.kept_event_bytes;
@@ -1315,14 +1396,105 @@ impl FiniteRequests {
                             .fetch_add(first_kept_bytes, Ordering::Relaxed);
                     }
                     let (mut retry, partial) = self
-                        .request(relay, &filters, limits, &mut patience, &mut queued, cancel)
+                        .request(
+                            relay,
+                            &filters,
+                            RequestBounds::new(limits, None),
+                            &mut patience,
+                            &mut queued,
+                            cancel,
+                        )
                         .await;
                     retry.retried = true;
                     retry.fetched_bytes = retry.fetched_bytes.saturating_add(first_fetched_bytes);
                     retry.req_sent = first_req_sent || retry.req_sent;
+                    outcome.discarded_raw_items = first_raw_items;
                     outcome.partial = partial;
                     outcome.queued = queued;
                     outcome.reply = retry;
+                }
+                AuthRetryMode::CleanRemainingBudget {
+                    max_events,
+                    max_bytes,
+                } => {
+                    // Discard the unauthenticated page while metering both its
+                    // raw frames and wire bytes, then cap the clean post-AUTH
+                    // retry to what remains of the caller's slice allowance.
+                    let first_raw_items = outcome.reply.raw_items;
+                    let first_fetched_bytes = outcome.reply.fetched_bytes;
+                    let first_req_sent = outcome.reply.req_sent;
+                    let first_kept_bytes = outcome.reply.kept_event_bytes;
+                    outcome.reply.events.clear();
+                    if let Some(shared) = &self.1
+                        && first_kept_bytes > 0
+                    {
+                        shared
+                            .kept_left
+                            .fetch_add(first_kept_bytes, Ordering::Relaxed);
+                    }
+                    outcome.discarded_raw_items = first_raw_items;
+                    let remaining_events = max_events.saturating_sub(first_raw_items);
+                    let first_bytes = usize::try_from(first_fetched_bytes).unwrap_or(usize::MAX);
+                    let remaining_bytes = max_bytes.saturating_sub(first_bytes);
+                    if remaining_events == 0 || remaining_bytes == 0 {
+                        let end = if remaining_events == 0 {
+                            FiniteEnd::ItemLimit
+                        } else {
+                            FiniteEnd::ByteLimit
+                        };
+                        outcome.partial = false;
+                        outcome.queued = queued;
+                        outcome.reply = FiniteReply {
+                            fetched_bytes: first_fetched_bytes,
+                            req_sent: first_req_sent,
+                            ..FiniteReply::ended(end)
+                        };
+                    } else {
+                        let mut retry_limit_clamped = false;
+                        let retry_filters: Vec<Filter> = filters
+                            .iter()
+                            .cloned()
+                            .map(|filter| {
+                                if filter.limit.is_none_or(|orig| orig > remaining_events) {
+                                    retry_limit_clamped = true;
+                                    filter.limit(remaining_events)
+                                } else {
+                                    filter
+                                }
+                            })
+                            .collect();
+                        let retry_limits = FiniteLimits {
+                            max_items: limits.max_items.min(remaining_events),
+                            max_event_bytes: limits.max_event_bytes.min(remaining_bytes),
+                            ..limits
+                        };
+                        let (mut retry, partial) = self
+                            .request(
+                                relay,
+                                &retry_filters,
+                                RequestBounds::new(
+                                    retry_limits,
+                                    Some(retry_limits.max_event_bytes as u64),
+                                ),
+                                &mut patience,
+                                &mut queued,
+                                cancel,
+                            )
+                            .await;
+                        if retry_limit_clamped
+                            && retry.end == FiniteEnd::Eose
+                            && retry.raw_items >= remaining_events
+                        {
+                            retry.more = true;
+                        }
+                        retry.retried = true;
+                        retry.fetched_bytes =
+                            retry.fetched_bytes.saturating_add(first_fetched_bytes);
+                        retry.req_sent = first_req_sent || retry.req_sent;
+                        outcome.partial = partial;
+                        outcome.queued = queued;
+                        outcome.reply = retry;
+                    }
                 }
             },
             // The refusal stands unless the wait was cut while undecided.
@@ -1339,11 +1511,12 @@ impl FiniteRequests {
         &self,
         relay: &Relay,
         filters: &[Filter],
-        limits: FiniteLimits,
+        bounds: RequestBounds,
         patience: &mut Patience,
         queued: &mut Duration,
         cancel: &CancellationToken,
     ) -> (FiniteReply, bool) {
+        let limits = bounds.limits;
         let request_deadline = patience.wait;
         if let Err(end) = self.0.check_admission(cancel) {
             return (FiniteReply::ended(end), false);
@@ -1395,7 +1568,14 @@ impl FiniteRequests {
         let slot = &registered.slot;
         let subscription_id = SubscriptionId::new(&registered.id);
         let req = ClientMessage::req(subscription_id.clone(), filters.to_vec());
-        let mut collector = Collector::new(filters, limits, self, relay.url(), &subscription_id);
+        let mut collector = Collector::new(
+            filters,
+            limits,
+            bounds.max_fetched_bytes,
+            self,
+            relay.url(),
+            &subscription_id,
+        );
         // Queued on its own task and registered atomically with `cleanup` at
         // spawn time: the SDK queues a REQ under its relay's subscription lock,
         // so a caller that stops polling does not hold up live frames, and
@@ -1736,6 +1916,9 @@ impl Drop for Registered {
 struct Collector<'a> {
     filters: &'a [Filter],
     limits: FiniteLimits,
+    /// Optional cap on cumulative `fetched_bytes` (both admitted and discarded
+    /// EVENT frames), enforced for budgeted slice requests.
+    max_fetched_bytes: Option<u64>,
     registry: &'a Registry,
     /// What the requests sharing a budget may still keep, when they do.
     kept_left: Option<&'a AtomicUsize>,
@@ -1757,6 +1940,7 @@ impl<'a> Collector<'a> {
     fn new(
         filters: &'a [Filter],
         limits: FiniteLimits,
+        max_fetched_bytes: Option<u64>,
         finite: &'a FiniteRequests,
         relay: &'a RelayUrl,
         subscription_id: &'a SubscriptionId,
@@ -1764,6 +1948,7 @@ impl<'a> Collector<'a> {
         Self {
             filters,
             limits,
+            max_fetched_bytes,
             registry: &finite.0,
             kept_left: finite.1.as_deref().map(|shared| &shared.kept_left),
             relay,
@@ -1779,6 +1964,11 @@ impl<'a> Collector<'a> {
             more: false,
             auth: false,
         }
+    }
+
+    fn exceeds_fetched_bytes(&self) -> bool {
+        self.max_fetched_bytes
+            .is_some_and(|max| self.fetched_bytes > max)
     }
 
     /// Read one frame; the request's end, when this frame ends it.
@@ -1810,16 +2000,22 @@ impl<'a> Collector<'a> {
         self.raw_items += 1;
         let bytes = event.as_json().len();
         if !(self.checked(&event, bytes) && self.admitted(&event).await) {
-            self.fetched_bytes += frame_bytes as u64;
-            return (self.raw_items > self.limits.max_items).then_some(FiniteEnd::ItemLimit);
+            self.fetched_bytes = self.fetched_bytes.saturating_add(frame_bytes as u64);
+            if self.raw_items > self.limits.max_items {
+                return Some(FiniteEnd::ItemLimit);
+            }
+            if self.exceeds_fetched_bytes() {
+                return Some(FiniteEnd::ByteLimit);
+            }
+            return None;
         }
         self.received_items += 1;
-        self.fetched_bytes += bytes as u64;
+        self.fetched_bytes = self.fetched_bytes.saturating_add(bytes as u64);
         self.event_bytes = self.event_bytes.saturating_add(bytes);
         if self.raw_items > self.limits.max_items {
             return Some(FiniteEnd::ItemLimit);
         }
-        if self.event_bytes > self.limits.max_event_bytes {
+        if self.event_bytes > self.limits.max_event_bytes || self.exceeds_fetched_bytes() {
             return Some(FiniteEnd::ByteLimit);
         }
         if self.seen.contains(&event.id) {
@@ -2314,21 +2510,37 @@ mod tests {
     }
 
     /// Read `frames` in order as one request of `filter` from `finite` would.
-    async fn collect_with(
+    async fn collect_with_max_fetched_bytes(
         finite: &FiniteRequests,
         filter: &Filter,
         limits: FiniteLimits,
+        max_fetched_bytes: Option<u64>,
         frames: &[String],
     ) -> FiniteReply {
         let (relay, id) = (relay_url(), SubscriptionId::new("~f0"));
-        let mut collector =
-            Collector::new(std::slice::from_ref(filter), limits, finite, &relay, &id);
+        let mut collector = Collector::new(
+            std::slice::from_ref(filter),
+            limits,
+            max_fetched_bytes,
+            finite,
+            &relay,
+            &id,
+        );
         for frame in frames {
             if let Some(end) = collector.frame(frame).await {
                 return collector.reply(end, true);
             }
         }
         collector.reply(FiniteEnd::TimedOut, true)
+    }
+
+    async fn collect_with(
+        finite: &FiniteRequests,
+        filter: &Filter,
+        limits: FiniteLimits,
+        frames: &[String],
+    ) -> FiniteReply {
+        collect_with_max_fetched_bytes(finite, filter, limits, None, frames).await
     }
 
     async fn collect(filter: &Filter, limits: FiniteLimits, frames: &[String]) -> FiniteReply {
@@ -2430,6 +2642,119 @@ mod tests {
         );
     }
 
+    /// When `max_fetched_bytes` is set (budgeted slice requests), cumulative
+    /// `fetched_bytes` is enforced on both discarded and admitted EVENT frames,
+    /// cutting immediately at the first crossing while still allowing an
+    /// exact-fit reply to complete cleanly at EOSE.
+    #[tokio::test]
+    async fn max_fetched_bytes_cuts_on_discarded_and_mixed_frames_and_allows_exact_fit() {
+        let keys = Keys::generate();
+        let good = note(&keys, "good");
+        let second_good = note(&keys, "second");
+        let expired = EventBuilder::new(Kind::TextNote, "expired")
+            .tag(Tag::expiration(Timestamp::from_secs(1)))
+            .finalize(&keys)
+            .unwrap();
+        let expired_frame = event_frame(&expired);
+        let expired_bytes = expired_frame.len();
+        let good_bytes = good.as_json().len();
+        let filter = Filter::new().kind(Kind::TextNote);
+        let finite = requests();
+
+        // 1. Discarded frames alone crossing `max_fetched_bytes` cut at the
+        //    first crossing without reading subsequent frames.
+        let discarded_limit = 2 * expired_bytes - 1;
+        let cut_discarded = collect_with_max_fetched_bytes(
+            &finite,
+            &filter,
+            limits(10, discarded_limit),
+            Some(discarded_limit as u64),
+            &[
+                expired_frame.clone(),
+                expired_frame.clone(),
+                expired_frame.clone(),
+                event_frame(&good),
+                eose(""),
+            ],
+        )
+        .await;
+        assert_eq!(cut_discarded.end, FiniteEnd::ByteLimit);
+        assert_eq!(cut_discarded.raw_items, 2);
+        assert!(cut_discarded.events.is_empty());
+        assert_eq!(cut_discarded.fetched_bytes, (2 * expired_bytes) as u64);
+
+        // 2. Discarded frame followed by a valid frame whose `event_bytes` alone
+        //    fits `max_event_bytes` still cuts at the valid frame once
+        //    cumulative `fetched_bytes` exceeds `max_fetched_bytes`.
+        let mixed_limit = expired_bytes + good_bytes - 1;
+        let cut_mixed = collect_with_max_fetched_bytes(
+            &finite,
+            &filter,
+            limits(10, mixed_limit),
+            Some(mixed_limit as u64),
+            &[
+                expired_frame.clone(),
+                event_frame(&good),
+                event_frame(&second_good),
+                eose(""),
+            ],
+        )
+        .await;
+        assert_eq!(cut_mixed.end, FiniteEnd::ByteLimit);
+        assert_eq!(cut_mixed.raw_items, 2);
+        assert!(cut_mixed.events.is_empty());
+        assert_eq!(cut_mixed.fetched_bytes, (expired_bytes + good_bytes) as u64);
+
+        // 3. Exact-fit (`fetched_bytes == max_fetched_bytes`) completes cleanly
+        //    at EOSE for both mixed and all-discarded replies.
+        let exact_mixed_limit = expired_bytes + good_bytes;
+        let exact_mixed = collect_with_max_fetched_bytes(
+            &finite,
+            &filter,
+            limits(10, exact_mixed_limit),
+            Some(exact_mixed_limit as u64),
+            &[expired_frame.clone(), event_frame(&good), eose("")],
+        )
+        .await;
+        assert_eq!(exact_mixed.end, FiniteEnd::Eose);
+        assert_eq!(exact_mixed.raw_items, 2);
+        assert_eq!(exact_mixed.events, vec![good.clone()]);
+        assert_eq!(exact_mixed.fetched_bytes, exact_mixed_limit as u64);
+
+        let exact_discarded_limit = 2 * expired_bytes;
+        let exact_discarded = collect_with_max_fetched_bytes(
+            &finite,
+            &filter,
+            limits(10, exact_discarded_limit),
+            Some(exact_discarded_limit as u64),
+            &[expired_frame.clone(), expired_frame.clone(), eose("")],
+        )
+        .await;
+        assert_eq!(exact_discarded.end, FiniteEnd::Eose);
+        assert_eq!(exact_discarded.raw_items, 2);
+        assert!(exact_discarded.events.is_empty());
+        assert_eq!(exact_discarded.fetched_bytes, exact_discarded_limit as u64);
+
+        // 4. Without `max_fetched_bytes`, non-budgeted calls keep prior behavior
+        //    (discarded frames do not trip `max_event_bytes`).
+        let unbudgeted = collect_with_max_fetched_bytes(
+            &finite,
+            &filter,
+            limits(10, good_bytes),
+            None,
+            &[
+                expired_frame.clone(),
+                expired_frame,
+                event_frame(&good),
+                eose(""),
+            ],
+        )
+        .await;
+        assert_eq!(unbudgeted.end, FiniteEnd::Eose);
+        assert_eq!(unbudgeted.raw_items, 3);
+        assert_eq!(unbudgeted.events, vec![good]);
+    }
+
     /// A copy whose id and signature the client verified before skips only
     /// the signature check. Its id is recomputed from the bytes supplied, so
     /// a copy with other content fails.
@@ -2443,6 +2768,7 @@ mod tests {
         let collector = Collector::new(
             std::slice::from_ref(&filter),
             limits(10, 1 << 20),
+            None,
             &finite,
             &relay,
             &id,
@@ -3409,6 +3735,8 @@ mod tests {
                     AuthRetryMode::CleanFullBudget,
                 )
                 .await;
+            assert_eq!(outcome.discarded_raw_items, 1, "{asks:?}");
+            assert_eq!(outcome.total_raw_items(), 2, "{asks:?}");
             let reply = outcome.reply;
             assert_eq!(reply.end, FiniteEnd::Eose, "{asks:?}");
             assert_eq!(reply.events, vec![b.clone()], "{asks:?}");
@@ -3421,6 +3749,92 @@ mod tests {
             assert!(!reply.auth, "{asks:?}");
             client.shutdown().await;
             server.abort();
+        }
+    }
+
+    /// With `AuthRetryMode::CleanRemainingBudget`, pre-AUTH items and bytes
+    /// reduce the clean post-AUTH retry's allowance (marking a clamped full
+    /// retry `more = true`, skipping the second REQ when nothing remains, and
+    /// accounting both attempts' raw frames in `total_raw_items`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clean_remaining_budget_auth_retry_caps_retry_and_accounts_discarded_items() {
+        let keys = Keys::generate();
+        let [a, b] = ["a", "b"].map(|content| note(&keys, content));
+        let a_bytes = a.as_json().len();
+        let b_bytes = b.as_json().len();
+        for asks in [AuthAsk::Refusal, AuthAsk::Hint] {
+            // 1. Remaining allowance fits `b` exactly (max_events=2, max_bytes=a+b):
+            //    retry clamps Filter::limit to 1, receives `b`, marks `more=true`,
+            //    and accounts both raw items and wire bytes.
+            let (url, server) = refusing_relay(asks, a.clone(), b.clone()).await;
+            let (finite, client) = client_on(Some(Keys::generate()), &url).await;
+            let relay = client.relay(&url).await.unwrap().unwrap();
+            let outcome = finite
+                .fetch_history(
+                    &relay,
+                    vec![Filter::new().kind(Kind::TextNote).limit(5)],
+                    limits(2, a_bytes + b_bytes),
+                    Duration::ZERO,
+                    &CancellationToken::new(),
+                    AuthRetryMode::CleanRemainingBudget {
+                        max_events: 2,
+                        max_bytes: a_bytes + b_bytes,
+                    },
+                )
+                .await;
+            assert_eq!(outcome.discarded_raw_items, 1, "{asks:?}");
+            assert_eq!(outcome.total_raw_items(), 2, "{asks:?}");
+            assert_eq!(outcome.reply.end, FiniteEnd::Eose, "{asks:?}");
+            assert_eq!(outcome.reply.events, vec![b.clone()], "{asks:?}");
+            assert_eq!(outcome.reply.raw_items, 1, "{asks:?}");
+            assert!(
+                outcome.reply.more,
+                "{asks:?}: clamped retry hitting remaining_events=1 must set more=true"
+            );
+            assert_eq!(
+                outcome.reply.fetched_bytes,
+                (a_bytes + b_bytes) as u64,
+                "{asks:?}"
+            );
+            assert!(outcome.reply.retried, "{asks:?}");
+            client.shutdown().await;
+            server.abort();
+
+            // 2. Pre-AUTH alone spends the event or byte allowance: no second REQ
+            //    is sent and the request ends cleanly as ItemLimit / ByteLimit.
+            for (max_events, max_bytes, expected_end) in [
+                (1, a_bytes + b_bytes, FiniteEnd::ItemLimit),
+                (5, a_bytes, FiniteEnd::ByteLimit),
+            ] {
+                let (url, server) = refusing_relay(asks, a.clone(), b.clone()).await;
+                let (finite, client) = client_on(Some(Keys::generate()), &url).await;
+                let relay = client.relay(&url).await.unwrap().unwrap();
+                let outcome = finite
+                    .fetch_history(
+                        &relay,
+                        vec![Filter::new().kind(Kind::TextNote).limit(5)],
+                        limits(max_events, max_bytes),
+                        Duration::ZERO,
+                        &CancellationToken::new(),
+                        AuthRetryMode::CleanRemainingBudget {
+                            max_events,
+                            max_bytes,
+                        },
+                    )
+                    .await;
+                assert_eq!(outcome.discarded_raw_items, 1, "{asks:?} {expected_end:?}");
+                assert_eq!(outcome.total_raw_items(), 1, "{asks:?} {expected_end:?}");
+                assert_eq!(outcome.reply.end, expected_end, "{asks:?}");
+                assert!(outcome.reply.events.is_empty(), "{asks:?} {expected_end:?}");
+                assert_eq!(outcome.reply.raw_items, 0, "{asks:?} {expected_end:?}");
+                assert_eq!(
+                    outcome.reply.fetched_bytes, a_bytes as u64,
+                    "{asks:?} {expected_end:?}"
+                );
+                assert!(!outcome.reply.retried, "{asks:?} {expected_end:?}");
+                client.shutdown().await;
+                server.abort();
+            }
         }
     }
 

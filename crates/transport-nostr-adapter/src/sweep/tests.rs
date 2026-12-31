@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nostr::prelude::{
-    EventBuilder, EventId, FinalizeEvent, Keys, Kind as NostrKind, Signature, Tag,
+    EventBuilder, EventId, FinalizeEvent, Keys, Kind as NostrKind, Signature, Tag, Timestamp,
 };
 
 use super::model_events::EventFactory;

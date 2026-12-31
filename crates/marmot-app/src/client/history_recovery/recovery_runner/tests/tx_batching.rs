@@ -57,7 +57,7 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
             assert!(account.debt(route, RELAY, t0 - 1).is_empty());
         }
         // Expect exactly 2 WriteBegins total for the whole unfenced step:
-        // 1 for `begin_batch` + 1 for `settle_proven_batch` (charge + 4 routes + 4 slicing).
+        // 1 for `begin_batch` + 1 for `settle_batch` (charge + 4 routes + 4 slicing).
         assert_eq!(
             writes.load(Ordering::SeqCst),
             2,

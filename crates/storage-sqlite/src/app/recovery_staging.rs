@@ -405,20 +405,49 @@ impl SqliteAppStorage {
         since_seconds: u64,
         until_seconds: u64,
     ) -> StorageResult<Vec<TransportReconciliationItem>> {
+        self.staged_recovery_items_inner(route, since_seconds, until_seconds, None)
+    }
+
+    /// Like [`Self::staged_recovery_items`], stopping once `limit` items have
+    /// been read from the index.
+    pub fn staged_recovery_items_limited(
+        &self,
+        route: &TransportReconciliationRoute,
+        since_seconds: u64,
+        until_seconds: u64,
+        limit: usize,
+    ) -> StorageResult<Vec<TransportReconciliationItem>> {
+        self.staged_recovery_items_inner(route, since_seconds, until_seconds, Some(limit))
+    }
+
+    fn staged_recovery_items_inner(
+        &self,
+        route: &TransportReconciliationRoute,
+        since_seconds: u64,
+        until_seconds: u64,
+        limit: Option<usize>,
+    ) -> StorageResult<Vec<TransportReconciliationItem>> {
+        let since_i64 = integer(since_seconds)?;
+        let until_i64 = integer(until_seconds)?;
+        if limit == Some(0) || since_seconds > until_seconds {
+            return Ok(Vec::new());
+        }
         let (kind, id) = route.storage_key();
         let conn = self.lock()?;
+        let limit_i64 = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         let rows = conn
             .prepare_cached(
                 "SELECT event_id, created_at_seconds FROM account_recovery_staged
                  WHERE route_kind = ?1 AND route_id = ?2
                  AND created_at_seconds >= ?3 AND created_at_seconds <= ?4
-                 ORDER BY created_at_seconds, event_id",
+                 AND length(event_id) = 32
+                 ORDER BY created_at_seconds, event_id
+                 LIMIT ?5",
             )
             .storage()?
-            .query_map(
-                params![kind, id, integer(since_seconds)?, integer(until_seconds)?],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
-            )
+            .query_map(params![kind, id, since_i64, until_i64, limit_i64], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;

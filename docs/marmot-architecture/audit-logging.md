@@ -1345,7 +1345,7 @@ The runner records it in a worker turn once per pause. Account-scoped, so `group
 | `event_bytes` | Event bytes the rolling hour holds as it pauses. |
 | `paused_for_secs` | Seconds until enough of the hour rolls off for the runner to go on. |
 | `pauses` | Pauses since the process started, across its accounts, this one included. |
-| `late_findings` | Events re-checks found inside history already covered, since the process started, across its accounts. |
+| `late_findings` | Events found inside history already covered (by re-checks, or by a comparison of several chats spanning covered time between their gaps), since the process started, across its accounts. |
 
 A pause is a bug signal: the per-unit backoff and per-relay cooldowns should stop a misbehaving relay or route long
 before the account's caps. The pause changes no unit; units stay due and run once the hour rolls.
@@ -1391,9 +1391,9 @@ One debt or re-check quantum on one (route, relay) unit, written in its settle t
 | `requests` / `answers` | Requests sent and answers the relay gave. |
 | `newly_covered_secs` | Seconds this quantum newly covered on the unit's own relay: the runner's measure of progress. |
 | `proved_secs` | Seconds in the slices or windows it proved, newly or not. |
-| `events_fetched` | Events in the relay answers the runner read (answered slices, proved seconds, fetches by id), whether or not they were then staged; events returned in capped single-route slice answers (including those the sweep asks again in halves or withholds from staging) and matched events returned in a capped later batched sweep window (including a capped single second) still count in `events_fetched` even when withheld from staging. On a single-route sweep, a follow-up `fetch_second` proof attempt that returns unproven or inconclusive hands over no events, so what it read there shows only in the account's charged bytes. |
+| `events_fetched` | Events the runner read from the relay across the step's requests, whether or not they were then staged. On single-route sweeps, this counts raw `EVENT` frames received from the relay across the step's slice requests — including duplicate or invalid frames, frames from byte-limit or item-limit cut replies, capped single-route slice answers (including those the sweep asks again in halves or withholds from staging), and discarded remembered-page or pre-AUTH frames — plus events returned by proved `fetch_second` calls (an unproven or inconclusive `fetch_second` hands over no events, so what it read there shows only in the account's charged bytes). On batched sweeps and comparisons, this counts each route's matched events returned in the relay answers (including matched events in a capped later batched sweep window or a capped single second even when withheld from staging, and events returned in single-route `fetch_ids` answers). |
 | `events_staged` | Of those, events newly staged for admission (not already held or staged). Admission into the engine is the ingest rows'. |
-| `late_findings` | Events a re-check found inside history already covered. Zero for debt. |
+| `late_findings` | Events found inside history already covered on this relay: by a re-check, or by a comparison of several chats that spans covered time between their gaps. Zero for other debt fetches. |
 | `raced` | Begins on this route abandoned as raced since its previous runner row (see `recovery_runner_raced`). |
 
 #### `recovery_runner_raced`
