@@ -822,10 +822,11 @@ impl<S: StorageProvider> Engine<S> {
                         // A legacy create can fail before sealing and binding
                         // its first fanout. Discard the unpublished artifacts
                         // with the founding Add, not the solo group itself.
-                        for record in storage.list_messages_in_states(
+                        for record in storage.list_openmls_messages_in_states(
                             &group_id,
                             &[MessageState::Sent],
                             source_epoch,
+                            cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
                         )? {
                             if record.epoch == source_epoch
                                 && matches!(

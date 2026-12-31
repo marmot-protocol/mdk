@@ -1136,10 +1136,11 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<Vec<OwedSiblingWelcome>, EngineError> {
         let mut owed = Vec::new();
         for group_id in self.storage.list_groups()? {
-            for record in self.storage.list_messages_in_states(
+            for record in self.storage.list_openmls_messages_in_states(
                 &group_id,
                 &[MessageState::Sent],
                 EpochId(0),
+                OpenMlsContentFilter::NoOpenMlsMessage,
             )? {
                 let Ok(StoredMessagePayload::OutboundSiblingRecoveryWelcome {
                     recovery_welcome,

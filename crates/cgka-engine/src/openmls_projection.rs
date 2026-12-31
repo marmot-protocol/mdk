@@ -3140,9 +3140,12 @@ pub fn persist_openmls_canonicalization_dispositions<S: StorageProvider>(
         // Deferred branches may win later: hold their outputs. Only terminal
         // origins retire undelivered outputs; delivered copies stay usable.
         for (group_id, (source_epoch, origins)) in withdrawn {
-            for record in
-                storage.list_messages_in_states(&group_id, &[MessageState::Sent], source_epoch)?
-            {
+            for record in storage.list_openmls_messages_in_states(
+                &group_id,
+                &[MessageState::Sent],
+                source_epoch,
+                cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
+            )? {
                 let Ok(StoredMessagePayload::OutboundWelcome {
                     origin_commit_id: Some(origin),
                     ..

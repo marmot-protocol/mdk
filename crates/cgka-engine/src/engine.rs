@@ -4447,10 +4447,11 @@ impl<S: StorageProvider> Engine<S> {
             let mut retired_staged_sibling_recovery = 0usize;
             for row in self
                 .storage
-                .list_messages_in_states(
+                .list_openmls_messages_in_states(
                     group_id,
                     &[MessageState::Sent, MessageState::Failed],
                     source_epoch,
+                    cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
                 )
                 .map_err(|_| PendingCommitRecoveryFailed)?
             {

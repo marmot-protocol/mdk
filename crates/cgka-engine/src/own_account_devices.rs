@@ -291,10 +291,12 @@ impl<S: StorageProvider> Engine<S> {
         commit_id: &MessageId,
     ) -> Result<Option<usize>, EngineError> {
         let mut max_bytes: Option<usize> = None;
-        for record in
-            self.storage
-                .list_messages_in_states(group_id, &[MessageState::Sent], EpochId(0))?
-        {
+        for record in self.storage.list_openmls_messages_in_states(
+            group_id,
+            &[MessageState::Sent],
+            EpochId(0),
+            cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
+        )? {
             let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
                 continue;
             };
@@ -789,10 +791,11 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<Vec<OwedSiblingWelcome>, EngineError> {
         let mut owed = Vec::new();
         for group_id in self.storage.list_groups()? {
-            for record in self.storage.list_messages_in_states(
+            for record in self.storage.list_openmls_messages_in_states(
                 &group_id,
                 &[MessageState::Sent],
                 EpochId(0),
+                cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
             )? {
                 let Ok(StoredMessagePayload::OutboundSiblingWelcome {
                     welcome,
@@ -1053,10 +1056,11 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<Vec<(MessageId, Vec<u8>)>, EngineError> {
         let mut carried = Vec::new();
         for group_id in self.storage.list_groups()? {
-            for record in self.storage.list_messages_in_states(
+            for record in self.storage.list_openmls_messages_in_states(
                 &group_id,
                 &[MessageState::Sent],
                 EpochId(0),
+                cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
             )? {
                 let Ok(StoredMessagePayload::OutboundSiblingWelcome {
                     carrier: Some(carrier),
