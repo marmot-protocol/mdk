@@ -116,10 +116,15 @@ def _utc_now() -> str:
 def _append_private_jsonl(path: Path, payload: dict[str, Any]) -> None:
     _ensure_private_dir(path.parent)
     encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_CREAT | os.O_APPEND | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
+        # If an interrupted previous write left an unterminated fragment at EOF, start
+        # this record on a new line so the next complete JSONL record is preserved.
+        size = os.fstat(fd).st_size
+        if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
+            encoded = b"\n" + encoded
         view = memoryview(encoded)
         while view:
             view = view[os.write(fd, view) :]
@@ -286,18 +291,34 @@ def _sample_proc_tree_memory(root_pid: int) -> tuple[int | None, int | None]:
     return (pss_total if (pss_seen and pss_complete) else None), (rss_total if rss_seen else None)
 
 
-def _scan_log_queue_secs(log_path: Path) -> float | None:
+def _scan_log_queue_secs(log_path: Path) -> tuple[float | None, bool]:
+    """Return `(queue_secs, queue_unmeasured)` parsed from a step log.
+
+    If `with_verify_lock.py` logged a slot wait (`all N slot(s) ... waiting...`) that never
+    reached `acquired slot ... after X.Ys` (e.g., canceled mid-wait), returns `(None, True)`
+    so unmeasured wait time is never reported as `0.0s` queue / 100% active.
+    """
     if not log_path.is_file() or log_path.is_symlink():
-        return None
+        return None, False
     total = 0.0
+    waiting_count = 0
+    acquired_count = 0
     try:
         with log_path.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
-                if "verify-lock" in line:
-                    total += workflow_metrics.parse_verify_lock_queue_secs(line)
+                if "verify-lock" not in line:
+                    continue
+                if workflow_metrics.VERIFY_LOCK_WAITING_RE.search(line):
+                    waiting_count += 1
+                matches = list(workflow_metrics.VERIFY_LOCK_WAIT_RE.finditer(line))
+                if matches:
+                    acquired_count += len(matches)
+                    total += sum(float(m.group(1)) for m in matches)
     except OSError:
-        return None
-    return round(total, 3)
+        return None, False
+    if waiting_count > acquired_count:
+        return None, True
+    return round(total, 3), False
 
 
 def _load_or_init_task_meta(
@@ -1489,7 +1510,7 @@ def execute_plan(
                     state_dir / "target_samples.jsonl",
                     {"ts": run_metrics["finished_epoch"], "bytes": target_after_bytes, "tag": step_id},
                 )
-            step_queue_secs = _scan_log_queue_secs(log_path)
+            step_queue_secs, step_queue_unmeasured = _scan_log_queue_secs(log_path)
 
             rc, sig, uncertain_reason = run_metrics["exit_code"], run_metrics["signal"], None
             if run_metrics["cancelled"] or sig is not None:
@@ -1513,7 +1534,7 @@ def execute_plan(
                 "wall_secs": run_metrics["wall_secs"], "cpu_secs": run_metrics["cpu_secs"],
                 "maxrss_kib": run_metrics["maxrss_kib"],
                 "peak_pss_kib": run_metrics["peak_pss_kib"], "peak_rss_kib": run_metrics["peak_rss_kib"],
-                "queue_secs": step_queue_secs,
+                "queue_secs": step_queue_secs, "queue_unmeasured": step_queue_unmeasured,
                 "concurrency_observed": concurrency if concurrency is not None else run_metrics["concurrency_observed"],
                 "target_after_bytes": target_after_bytes,
                 "host_load_1m_after": _host_load_1m(),
@@ -1682,16 +1703,6 @@ def cmd_record(args: argparse.Namespace) -> int:
     _validate_id("task_id", task_id)
     state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
     _validate_state_dir_not_tracked(root, state_dir)
-    _ensure_private_dir(state_dir)
-
-    target_dir = _target_dir(root)
-    _load_or_init_task_meta(
-        state_dir,
-        task_id=task_id,
-        target_dir=target_dir,
-        concurrency=args.concurrency,
-        tier=args.tier,
-    )
 
     started_dt = workflow_metrics.parse_iso_utc(args.started_at) if args.started_at else None
     finished_dt = workflow_metrics.parse_iso_utc(args.finished_at) if args.finished_at else None
@@ -1702,7 +1713,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         print(f"verify-plan: invalid --finished-at timestamp: {args.finished_at!r}", file=sys.stderr)
         return 2
     if args.duration_secs is not None and (args.duration_secs < 0 or not workflow_metrics._is_nonneg_number(args.duration_secs)):
-        print(f"verify-plan: --duration-secs must be a non-negative finite number", file=sys.stderr)
+        print("verify-plan: --duration-secs must be a non-negative finite number", file=sys.stderr)
         return 2
     if args.queue_secs is not None and not workflow_metrics._is_nonneg_number(args.queue_secs):
         print("verify-plan: --queue-secs must be a non-negative finite number", file=sys.stderr)
@@ -1712,6 +1723,9 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 2
     if args.concurrency is not None and args.concurrency < 1:
         print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
+        return 2
+    if args.target_mib is not None and not workflow_metrics._is_nonneg_number(args.target_mib):
+        print("verify-plan: --target-mib must be a non-negative finite number", file=sys.stderr)
         return 2
 
     now_epoch = time.time()
@@ -1771,11 +1785,18 @@ def cmd_record(args: argparse.Namespace) -> int:
         print("verify-plan: --finished-at cannot be earlier than --started-at", file=sys.stderr)
         return 2
 
+    _ensure_private_dir(state_dir)
+    target_dir = _target_dir(root)
+    _load_or_init_task_meta(
+        state_dir,
+        task_id=task_id,
+        target_dir=target_dir,
+        concurrency=args.concurrency,
+        tier=args.tier,
+    )
+
     target_bytes: int | None = None
     if args.target_mib is not None:
-        if not workflow_metrics._is_nonneg_number(args.target_mib):
-            print("verify-plan: --target-mib must be a non-negative finite number", file=sys.stderr)
-            return 2
         target_bytes = int(round(float(args.target_mib) * 1024 * 1024))
     elif args.measure_target:
         target_bytes = _measure_target_bytes(target_dir)
@@ -1801,7 +1822,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(event, indent=2, sort_keys=True))
     else:
-        print(f"verify-plan: recorded {args.phase} event (duration={event['duration_secs']}s)")
+        dur_txt = f"duration={event['duration_secs']}s" if event["duration_secs"] is not None else "point marker"
+        print(f"verify-plan: recorded {args.phase} event ({dur_txt})")
     return 0
 
 

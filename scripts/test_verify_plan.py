@@ -1231,9 +1231,10 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         rec_state = self.tmp / "record-contract-state"
         base_argv = ["record", "--root", str(self.repo), "--task", "t-rec", "--state-dir", str(rec_state)]
 
-        # Reject bare and one-sided non-boundary phases, plus reversed boundary endpoints.
+        # Reject bare and one-sided non-boundary phases, plus reversed boundary endpoints,
+        # WITHOUT mutating `task_meta.json` or creating `events.jsonl`!
         for bad_args in (
-            ["--phase", "review", "--round", "1"],
+            ["--phase", "review", "--round", "1", "--concurrency", "7", "--tier", "1"],
             ["--phase", "review", "--round", "1", "--finished-at", "2026-12-31T10:30:00Z"],
             ["--phase", "review", "--round", "1", "--started-at", "2026-12-31T10:00:00Z"],
             ["--phase", "verify"],
@@ -1246,17 +1247,35 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         ):
             with self.subTest(bad_args=bad_args), mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(verify_plan.main(base_argv + bad_args), 2)
+        self.assertFalse((rec_state / "task_meta.json").exists())
+        self.assertFalse((rec_state / "events.jsonl").exists())
 
-        # Bare start boundary (`plan`) records start-only marker (no invented 0s duration).
+        # Bare start boundary (`plan`) records start-only marker (no invented 0s duration) with clean metadata.
         buf_plan = io.StringIO()
         with mock.patch("sys.stdout", buf_plan):
-            self.assertEqual(verify_plan.main(base_argv + ["--phase", "plan", "--json"]), 0)
+            self.assertEqual(verify_plan.main(base_argv + ["--phase", "plan", "--concurrency", "2", "--tier", "0a", "--json"]), 0)
         ev_plan = json.loads(buf_plan.getvalue())
         self.assertIsNotNone(ev_plan["started_epoch"])
         self.assertIsNone(ev_plan["finished_epoch"])
         self.assertIsNone(ev_plan["duration_secs"])
 
-        # Bare terminal boundary (`merge`) records finish-only marker (no invented 0s duration).
+        # Subsequent invalid timestamp call MUST leave existing `task_meta.json` concurrency/tier untouched!
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(
+                verify_plan.main(base_argv + ["--phase", "review", "--started-at", "not-a-ts", "--concurrency", "7", "--tier", "1"]),
+                2,
+            )
+        meta = json.loads((rec_state / "task_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["concurrency"], 2)
+        self.assertEqual(meta["tier"], "0a")
+
+        # Bare terminal boundary (`merge`) records finish-only marker (no invented 0s duration) and prints `point marker`.
+        buf_merge_txt = io.StringIO()
+        with mock.patch("sys.stdout", buf_merge_txt):
+            self.assertEqual(verify_plan.main(base_argv + ["--phase", "merge"]), 0)
+        self.assertIn("point marker", buf_merge_txt.getvalue())
+        self.assertNotIn("Nones", buf_merge_txt.getvalue())
+
         buf_merge = io.StringIO()
         with mock.patch("sys.stdout", buf_merge):
             self.assertEqual(verify_plan.main(base_argv + ["--phase", "merge", "--json"]), 0)
@@ -1264,6 +1283,18 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertIsNone(ev_merge["started_epoch"])
         self.assertIsNotNone(ev_merge["finished_epoch"])
         self.assertIsNone(ev_merge["duration_secs"])
+
+        # Torn-tail JSONL regression: a partial unterminated line must not corrupt the next appended record.
+        torn_path = rec_state / "torn.jsonl"
+        torn_path.write_bytes(b'{"truncated": 1')
+        os.chmod(torn_path, 0o600)
+        verify_plan._append_private_jsonl(torn_path, {"ok": True, "attempt_id": 9})
+        self.assertEqual(verify_plan._read_jsonl(torn_path), [{"ok": True, "attempt_id": 9}])
+
+        # Canceled mid-slot-wait log (`waiting...` without `acquired slot`) must return `(None, True)`.
+        wait_log = rec_state / "wait.log"
+        wait_log.write_text("verify-lock (dependents-nextest): all 4 slot(s) at /tmp/l busy; waiting...\n", encoding="utf-8")
+        self.assertEqual(verify_plan._scan_log_queue_secs(wait_log), (None, True))
 
         # Non-boundary `review` with duration succeeds and records a complete interval.
         buf_rev = io.StringIO()

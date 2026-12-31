@@ -187,6 +187,13 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(tstats["target_lifetime_secs"], 3600.0)
         self.assertAlmostEqual(tstats["target_gib_hours"], 7.0, places=3)
 
+        # Single target sample cannot measure growth, lifetime, or GiB-hours -> all must stay None.
+        single_t = wm.compute_target_stats([(100.0, 4 * gib)])
+        self.assertEqual(single_t["target_peak_mib"], 4096.0)
+        self.assertIsNone(single_t["target_growth_mib"])
+        self.assertIsNone(single_t["target_lifetime_secs"])
+        self.assertIsNone(single_t["target_gib_hours"])
+
         # Prefer PSS over maxrss; fall back to maxrss when PSS is unavailable.
         att_pss = {
             "attempt_id": 1, "step_id": "s", "phase": "test", "status": "succeeded",
@@ -358,6 +365,37 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(cmp_mixed["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
         self.assertFalse(any(r["metric"] == "total_secs" for r in cmp_mixed["regressions"]))
 
+        # Disjoint workloads (`wide` vs `docs-scripts`) MUST NOT claim a target speedup or regression!
+        wide_base = [
+            {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 3000.0, "spent_cpu_secs": 9000.0}
+            for _ in range(5)
+        ]
+        docs_cur = [
+            {"schema": 2, "tier": "0a", "workload": "docs-scripts", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 300.0, "spent_cpu_secs": 100.0}
+            for _ in range(5)
+        ]
+        cmp_disjoint = wm.compare_reports(wm.summarize_by_cohort(wide_base), wm.summarize_by_cohort(docs_cur))
+        self.assertTrue(cmp_disjoint["overall"].get("incomparable_cohorts"))
+        self.assertEqual(cmp_disjoint["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
+        self.assertEqual(cmp_disjoint["overall"]["target_assessment"]["cpu"]["status"], "insufficient_data")
+        self.assertEqual(cmp_disjoint["regressions"], [])
+
+        # Switching memory metric from `maxrss` to `pss` MUST NOT flag a fake `peak_mem_mib` regression!
+        mrss_base = [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 500.0, "peak_mem_mib": 1000, "mem_metric": "maxrss"}
+            for _ in range(5)
+        ]
+        pss_cur = [
+            {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+             "total_secs": 500.0, "peak_mem_mib": 2500, "mem_metric": "pss"}
+            for _ in range(5)
+        ]
+        cmp_mem = wm.compare_reports(wm.summarize_by_cohort(mrss_base), wm.summarize_by_cohort(pss_cur))
+        self.assertFalse(any(r["metric"] == "peak_mem_mib" for r in cmp_mem["regressions"]))
+
     def test_one_sided_boundaries_unlocated_queue_overlap_incomplete_spent_and_two_commit_reruns(self) -> None:
         # 1. `plan_invocation` alone is never a workflow start boundary.
         s_plan_only = wm.summarize_task_metrics(
@@ -479,6 +517,30 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertFalse(s_disjoint["timing"]["active_ambiguous"])
         self.assertEqual(s_disjoint["timing"]["active_secs"], 110.0)
         self.assertEqual(s_disjoint["timing"]["queue_secs"], 20.0)
+
+        # Reattachment wait stays separate from verification-slot `queue_secs`, and a step canceled
+        # mid-slot-wait (`queue_unmeasured=True`) omits both `queue_secs` and `active_secs`.
+        s_reattach = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={},
+            attempts=[{"attempt_id": 1, "step_id": "s", "phase": "test", "status": "succeeded",
+                       "started_epoch": 0.0, "finished_epoch": 20.0, "wall_secs": 20.0, "cpu_secs": 10.0}],
+            events=[{"kind": "reattach_wait", "wait_secs": 20.0, "started_epoch": 0.0, "finished_epoch": 20.0}],
+        )
+        self.assertIsNone(s_reattach["timing"]["queue_secs"])
+        self.assertEqual(s_reattach["timing"]["reattach_wait_secs"], 20.0)
+        self.assertNotIn("queue_secs", s_reattach["mdk_metrics"])
+
+        s_mid_wait = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={},
+            attempts=[{"attempt_id": 1, "step_id": "s", "phase": "test", "status": "interrupted",
+                       "started_epoch": 0.0, "finished_epoch": 20.0, "wall_secs": 20.0, "cpu_secs": 0.5,
+                       "queue_secs": None, "queue_unmeasured": True}],
+        )
+        self.assertIsNone(s_mid_wait["timing"]["queue_secs"])
+        self.assertIsNone(s_mid_wait["timing"]["active_secs"])
+        self.assertTrue(s_mid_wait["timing"]["active_ambiguous"])
+        self.assertNotIn("queue_secs", s_mid_wait["mdk_metrics"])
+        self.assertNotIn("active_secs", s_mid_wait["mdk_metrics"])
 
         # 4. Incomplete spent totals (missing wall or cpu on an attempt) omit spent_wall_secs / spent_cpu_secs from published mdk_metrics.
         att_killed = {"attempt_id": 1, "step_id": "s1", "phase": "test", "status": "interrupted", "input_fingerprint": "fp1", "wall_secs": None, "cpu_secs": None}

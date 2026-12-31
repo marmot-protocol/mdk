@@ -37,6 +37,9 @@ METRICS_RE = re.compile(r"<!--\s*mdk-metrics:\s*(\{.*?\})\s*-->", re.DOTALL)
 VERIFY_LOCK_WAIT_RE = re.compile(
     r"verify-lock\s*\([^)]*\):\s*acquired slot\s+\d+/\d+\s+after\s+([0-9]+(?:\.[0-9]+)?)s"
 )
+VERIFY_LOCK_WAITING_RE = re.compile(
+    r"verify-lock\s*\([^)]*\):\s*all\s+\d+\s+slot\(s\).*waiting\.\.\."
+)
 
 KNOWN_TIERS = ("0a", "0b", "1")
 KNOWN_WORKLOADS = (
@@ -308,10 +311,11 @@ def compute_target_stats(samples: list[tuple[float, int]]) -> dict[str, Any]:
     start_b = valid[0][1]
     end_b = valid[-1][1]
     peak_b = max(b for _, b in valid)
-    growth_b = max(0, peak_b - start_b)
+    growth_mib: float | None = None
     lifetime_secs: float | None = None
     gib_hours: float | None = None
     if len(valid) >= 2:
+        growth_mib = round(max(0, peak_b - start_b) / mib, 1)
         lifetime_secs = round(max(0.0, valid[-1][0] - valid[0][0]), 3)
         area = 0.0
         for (t0, b0), (t1, b1) in zip(valid, valid[1:]):
@@ -323,7 +327,7 @@ def compute_target_stats(samples: list[tuple[float, int]]) -> dict[str, Any]:
         "target_start_mib": round(start_b / mib, 1),
         "target_end_mib": round(end_b / mib, 1),
         "target_peak_mib": round(peak_b / mib, 1),
-        "target_growth_mib": round(growth_b / mib, 1),
+        "target_growth_mib": growth_mib,
         "target_lifetime_secs": lifetime_secs,
         "target_gib_hours": gib_hours,
     }
@@ -586,6 +590,7 @@ def summarize_task_metrics(
     verify_active_intervals: list[tuple[float, float]] = []
     unlocated_queue_attempts: list[tuple[tuple[float, float] | None, float]] = []
     has_internal_queue = False
+    has_unmeasured_queue = False
     peak_pss_kib: int | None = None
     peak_maxrss_kib: int | None = None
     observed_concurrencies: list[int] = []
@@ -633,6 +638,8 @@ def summarize_task_metrics(
         else:
             missing_cpu_attempts += 1
 
+        if att.get("queue_unmeasured") is True:
+            has_unmeasured_queue = True
         q_val = att.get("queue_secs")
         clamped_q = 0.0
         if _is_nonneg_number(q_val):
@@ -682,6 +689,8 @@ def summarize_task_metrics(
     review_round_nums: set[int] = set()
     resumed_steps = 0
     reused_wall_secs = 0.0
+    reattach_wait_total = 0.0
+    has_reattach_wait = False
     explicit_queue_durations = sum(q for _, q in unlocated_queue_attempts)
     has_explicit_queue = bool(unlocated_queue_attempts)
     start_boundary_ts: float | None = None
@@ -699,13 +708,16 @@ def summarize_task_metrics(
                 reused_wall_secs += float(ev["prior_wall_secs"])
             continue
         if kind == "reattach_wait":
-            iv = _record_interval(ev)
-            if iv is not None:
-                phase_intervals["queue"].append(iv)
-                has_explicit_queue = True
-            elif _is_nonneg_number(ev.get("wait_secs")):
-                explicit_queue_durations += float(ev["wait_secs"])
-                has_explicit_queue = True
+            # Waiting on this task's own already-running runner is not a verify-slot queue wait;
+            # keep it separate so it never inflates `queue_secs`.
+            if _is_nonneg_number(ev.get("wait_secs")):
+                reattach_wait_total += float(ev["wait_secs"])
+                has_reattach_wait = True
+            else:
+                iv = _record_interval(ev)
+                if iv is not None:
+                    reattach_wait_total += iv[1] - iv[0]
+                    has_reattach_wait = True
             continue
         if kind == "plan_invocation":
             # Internal `verify_plan.py plan` runtime is diagnostic only, never a workflow start boundary.
@@ -776,32 +788,33 @@ def summarize_task_metrics(
     all_active_raw: list[tuple[float, float]] = list(verify_active_intervals) + non_verify_active
     _, active_union_secs, active_overlap_secs = merge_intervals(all_active_raw)
 
-    # Check if any unlocated duration-only internal queue wait overlaps another active interval.
-    # If so, we cannot tell whether the concurrent phase overlapped the wait or active work,
-    # so fail closed (`active_secs = None`, `overlap_secs = None`) instead of fabricating a split.
-    active_ambiguous = False
+    # Check if any unlocated duration-only internal queue wait overlaps another active interval,
+    # or if an attempt was canceled mid-slot-wait (unmeasured queue vs active split).
+    # In either case, fail closed (`active_secs = None`, `overlap_secs = None`) rather than fabricating.
+    active_ambiguous = has_unmeasured_queue
     unlocated_deduct_secs = 0.0
-    for q_iv, q_dur in unlocated_queue_attempts:
-        if q_iv is None:
-            active_ambiguous = True
-            break
-        overlaps_other = any(_intervals_overlap(q_iv, other) for other in non_verify_active)
-        if not overlaps_other:
-            # Also check if another verify attempt overlapped this attempt.
-            other_verify_overlaps = sum(1 for other in verify_intervals if _intervals_overlap(q_iv, other)) > 1
-            overlaps_other = other_verify_overlaps
-        if overlaps_other:
-            active_ambiguous = True
-            break
-        unlocated_deduct_secs += q_dur
+    if not active_ambiguous:
+        for q_iv, q_dur in unlocated_queue_attempts:
+            if q_iv is None:
+                active_ambiguous = True
+                break
+            overlaps_other = any(_intervals_overlap(q_iv, other) for other in non_verify_active)
+            if not overlaps_other:
+                # Also check if another verify attempt overlapped this attempt.
+                other_verify_overlaps = sum(1 for other in verify_intervals if _intervals_overlap(q_iv, other)) > 1
+                overlaps_other = other_verify_overlaps
+            if overlaps_other:
+                active_ambiguous = True
+                break
+            unlocated_deduct_secs += q_dur
 
     all_recorded_intervals: list[tuple[float, float]] = []
     for ivs in phase_intervals.values():
         all_recorded_intervals.extend(ivs)
 
-    # Queue time: merged located `queue` intervals + unlocated duration waits.
+    # Queue time: merged located `queue` intervals + unlocated duration waits; omit (`None`) if any wait was unmeasured.
     queue_secs: float | None = None
-    if phase_merged["queue"] or has_explicit_queue or has_internal_queue:
+    if not has_unmeasured_queue and (phase_merged["queue"] or has_explicit_queue or has_internal_queue):
         queue_secs = round(phase_union_secs["queue"] + explicit_queue_durations, 3)
 
     # Active execution wall time: merged non-overlapping active intervals minus non-overlapping internal waits.
@@ -922,6 +935,7 @@ def summarize_task_metrics(
             "active_secs": active_secs,
             "active_ambiguous": active_ambiguous,
             "queue_secs": queue_secs,
+            "reattach_wait_secs": round(reattach_wait_total, 3) if has_reattach_wait else None,
             "overlap_secs": overlap_secs,
             "first_feedback_secs": first_feedback_secs,
             "review_rounds": review_rounds,
@@ -1267,9 +1281,21 @@ def compare_cohort_summaries(
         or (b_v1 > 0 and c_v1 > 0 and b_v2 == 0 and c_v2 == 0)
     )
 
+    b_mm = baseline.get("mem_metric_counts") or {}
+    c_mm = current.get("mem_metric_counts") or {}
+    b_pss, b_mrss = int(b_mm.get("pss") or 0), int(b_mm.get("maxrss") or 0)
+    c_pss, c_mrss = int(c_mm.get("pss") or 0), int(c_mm.get("maxrss") or 0)
+    mem_metric_comparable = (
+        (b_pss > 0 and c_pss > 0 and b_mrss == 0 and c_mrss == 0)
+        or (b_mrss > 0 and c_mrss > 0 and b_pss == 0 and c_pss == 0)
+        or (b_pss == 0 and b_mrss == 0 and c_pss == 0 and c_mrss == 0)
+    )
+
     regressions: list[dict[str, Any]] = []
     for metric_name, abs_floor in REGRESSION_CHECK_METRICS:
         if metric_name == "total_secs" and not total_secs_comparable:
+            continue
+        if metric_name == "peak_mem_mib" and not mem_metric_comparable:
             continue
         bd = b_metrics.get(metric_name) or {}
         cd = c_metrics.get(metric_name) or {}
@@ -1339,6 +1365,11 @@ def compare_reports(
     min_samples: int = MIN_REGRESSION_SAMPLES,
 ) -> dict[str, Any]:
     """Compare overall and every matching comparable cohort between baseline and current reports."""
+    b_cohorts = baseline_report.get("cohorts") or {}
+    c_cohorts = current_report.get("cohorts") or {}
+    overlapping_cohorts = sorted(set(b_cohorts) & set(c_cohorts))
+    disjoint_cohorts = bool(b_cohorts and c_cohorts and not overlapping_cohorts)
+
     overall_cmp = compare_cohort_summaries(
         baseline_report.get("overall") or {},
         current_report.get("overall") or {},
@@ -1347,8 +1378,16 @@ def compare_reports(
         regression_threshold_pct=regression_threshold_pct,
         min_samples=min_samples,
     )
-    b_cohorts = baseline_report.get("cohorts") or {}
-    c_cohorts = current_report.get("cohorts") or {}
+    if disjoint_cohorts:
+        # Never claim a target speedup or regression when baseline and current contain
+        # completely disjoint workload/concurrency/cache cohorts (e.g. `wide` vs `docs-scripts`).
+        overall_cmp["incomparable_cohorts"] = True
+        for key in ("elapsed", "cpu"):
+            overall_cmp["target_assessment"][key]["status"] = "insufficient_data"
+            overall_cmp["target_assessment"][key]["delta_pct"] = None
+        overall_cmp["regressions"] = []
+        overall_cmp["cost_shifts"] = []
+
     by_cohort: dict[str, Any] = {}
     single_identical_cohort = (
         len(b_cohorts) == 1 and len(c_cohorts) == 1 and set(b_cohorts) == set(c_cohorts)
@@ -1356,7 +1395,7 @@ def compare_reports(
     all_regressions: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["regressions"])
     all_cost_shifts: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["cost_shifts"])
 
-    for label in sorted(set(b_cohorts) & set(c_cohorts)):
+    for label in overlapping_cohorts:
         cmp = compare_cohort_summaries(
             b_cohorts[label],
             c_cohorts[label],
