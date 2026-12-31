@@ -123,7 +123,8 @@ impl<S: StorageProvider> Engine<S> {
         let leaf_node_parameters =
             self.own_commit_leaf_parameters(&mls_group, &app_component_updates)?;
         let prepared_pending = self.prepare_membership_publish(group_id, pre_commit_epoch)?;
-        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let signer_kp = self.group_signer_key_pair(&mls_group)?;
+        let signer = signer_kp.signer(&self.crypto);
         let (wrapped, content_id) = self.storage.with_transaction(|storage| {
             let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
             let mut commit_builder = mls_group

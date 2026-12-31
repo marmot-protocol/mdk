@@ -572,6 +572,8 @@ register_migrations! {
     mod migration_0275_retry_blocked_profile_pictures;
     #[path = "migrations/0276_attachment_keep_age_index.rs"]
     mod migration_0276_attachment_keep_age_index;
+    #[path = "migrations/0277_sibling_recovery_v574.rs"]
+    mod migration_0277_sibling_recovery_v574;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

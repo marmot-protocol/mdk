@@ -2102,7 +2102,7 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         // Mint one fresh single-use non-last-resort C_new KeyPackage carrying LeafNode[0x8010].
-        let old_signer_kp = self.signer_key_pair_for_ciphersuite(mls_group.ciphersuite())?;
+        let old_signer_kp = self.group_signer_key_pair(&mls_group)?;
         if old_signer_kp.public() != own_pk_old.as_slice() {
             return Err(ReInitAuthorizationFailed("reinit_own_leaf_key_mismatch"));
         }
@@ -2115,7 +2115,7 @@ impl<S: StorageProvider> Engine<S> {
         };
         let to_sign = reinit_leaf_proof_sign_content(&proof_content)
             .map_err(|e| EngineError::Serialize(format!("reinit leaf proof sign content: {e}")))?;
-        let old_signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let old_signer = old_signer_kp.signer(&self.crypto);
         let signature = old_signer
             .sign(&to_sign)
             .map_err(|e| EngineError::Backend(format!("sign ReInitLeafProofV1: {e:?}")))?;
@@ -2722,7 +2722,8 @@ impl<S: StorageProvider> Engine<S> {
         mls_group: &mut MlsGroup,
         proposal: &ReInitProposal,
     ) -> Result<openmls::group::CommitMessageBundle, EngineError> {
-        let old_signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let old_signer_kp = self.group_signer_key_pair(mls_group)?;
+        let old_signer = old_signer_kp.signer(&self.crypto);
         mls_group
             .commit_builder()
             .consume_proposal_store(false)

@@ -8863,8 +8863,8 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
 
     let missing_group = "ab".repeat(16);
     let unknown = dev0.error(&["groups", "resync-from-device", &missing_group]);
-    assert_eq!(unknown["code"], "engine_error");
-    assert_eq!(unknown["message"], "record not found");
+    assert_eq!(unknown["code"], "unknown_group");
+    assert_eq!(unknown["group_id"], missing_group);
 
     let resynced = dev0.run(&["groups", "resync-from-device", chat_id]);
     assert_eq!(resynced["group_id"], chat_id);

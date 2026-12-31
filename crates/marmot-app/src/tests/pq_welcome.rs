@@ -2480,6 +2480,16 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
             .len(),
         2
     );
+    // Workerless `forget_group_local` must have completed its deferred WAL
+    // checkpoint intent on commit rather than leaving a stranded intent row
+    // across reopen.
+    assert_eq!(
+        wl_storage
+            .delete_local_group_data(&hex::encode(gid_a.as_slice()))
+            .unwrap(),
+        storage_sqlite::DeleteLocalGroupDataResult::default(),
+        "workerless forget_group_local must not strand a pending secure-delete checkpoint intent"
+    );
 }
 
 const PQ_SUITE_ID: u16 = 0x0020;

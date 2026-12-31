@@ -186,17 +186,27 @@ impl OwnDeviceTag {
 
 impl<S: StorageProvider> Engine<S> {
     /// Seal a device tag from `own` (authenticated by the device group's key)
+    /// for a leaf or KeyPackage carrying `leaf_signature_key`.
+    pub(crate) fn seal_own_device_tag_for_leaf_key(
+        &self,
+        own: &OwnDeviceTag,
+        leaf_signature_key: &[u8],
+    ) -> Result<Vec<u8>, EngineError> {
+        let tag_signer = self.signer_for_ciphersuite(own.tag_ciphersuite())?;
+        own.seal_for_leaf(&self.crypto, &tag_signer, leaf_signature_key)
+    }
+
+    /// Seal a device tag from `own` (authenticated by the device group's key)
     /// for a leaf or KeyPackage whose MLS signature key is `leaf_ciphersuite`'s.
     pub(crate) fn seal_own_device_tag_for_ciphersuite(
         &self,
         own: &OwnDeviceTag,
         leaf_ciphersuite: Ciphersuite,
     ) -> Result<Vec<u8>, EngineError> {
-        let tag_signer = self.signer_for_ciphersuite(own.tag_ciphersuite())?;
         let leaf_signature_key = self
             .signer_key_pair_for_ciphersuite(leaf_ciphersuite)?
             .public();
-        own.seal_for_leaf(&self.crypto, &tag_signer, leaf_signature_key)
+        self.seal_own_device_tag_for_leaf_key(own, leaf_signature_key)
     }
     /// Tag this device's KeyPackages and own leaves from the roster of
     /// `group_id`, its device group, or stop tagging with `None`. The host

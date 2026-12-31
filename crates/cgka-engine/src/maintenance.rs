@@ -212,6 +212,74 @@ impl<S: StorageProvider> Engine<S> {
             signed_message_id: None,
             pending_ref: None,
         };
+        self.persist_prepared_recovery_evolution(group_id, evolution)
+    }
+
+    pub(crate) fn prepare_sibling_recovery_evolution(
+        &self,
+        group_id: &GroupId,
+        group: &openmls::group::MlsGroup,
+        staging: &crate::sibling_recovery::SiblingRecoveryWelcomeStaging,
+    ) -> Result<cgka_traits::maintenance::DurableGroupEvolution, EngineError> {
+        use cgka_traits::maintenance::{
+            DurableGroupEvolution, GroupEvolutionPhase, GroupEvolutionSemantic,
+        };
+        let grant = &staging.grant;
+        let tbs = cgka_traits::sibling_recovery::sibling_recovery_grant_tbs(
+            group_id,
+            &grant.request_id,
+            grant.expires_at,
+            &staging.from,
+            &grant.old_device_key_hash,
+            &grant.coordinator_key_hash,
+            &grant.key_package,
+        )
+        .map_err(EngineError::Peeler)?;
+        let mut grant_hash = Sha256::new();
+        grant_hash.update(b"marmot/sibling-recovery/evolution-grant/v1\0");
+        grant_hash.update((tbs.len() as u64).to_be_bytes());
+        grant_hash.update(tbs);
+        grant_hash.update((grant.device_signature.len() as u64).to_be_bytes());
+        grant_hash.update(&grant.device_signature);
+
+        let mut hash = Sha256::new();
+        hash.update(b"marmot/sibling-recovery/evolution/v1\0");
+        hash.update((group_id.as_slice().len() as u64).to_be_bytes());
+        hash.update(group_id.as_slice());
+        hash.update(grant_hash.finalize());
+
+        let own_leaf = group
+            .own_leaf_node()
+            .ok_or_else(|| EngineError::Backend("group has no local leaf".into()))?
+            .tls_serialize_detached()
+            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+        let source_epoch = EpochId(group.epoch().as_u64());
+        let source_authenticator_hash: [u8; 32] =
+            Sha256::digest(group.epoch_authenticator().as_slice()).into();
+        let evolution = DurableGroupEvolution {
+            id: cgka_traits::types::MessageId::new(hash.finalize().to_vec()),
+            group_id: group_id.clone(),
+            source_epoch,
+            target_epoch: EpochId(source_epoch.0.saturating_add(1)),
+            phase: GroupEvolutionPhase::Preparing,
+            semantic: GroupEvolutionSemantic::RecoverMembers {
+                request_ids: vec![grant.request_id],
+                source_authenticator_hash,
+            },
+            own_leaf_before_hash: Some(Sha256::digest(own_leaf).to_vec()),
+            removal_members: vec![self.identity.self_id().as_slice().to_vec()],
+            signed_message_id: None,
+            pending_ref: None,
+        };
+        self.persist_prepared_recovery_evolution(group_id, evolution)
+    }
+
+    fn persist_prepared_recovery_evolution(
+        &self,
+        group_id: &GroupId,
+        evolution: cgka_traits::maintenance::DurableGroupEvolution,
+    ) -> Result<cgka_traits::maintenance::DurableGroupEvolution, EngineError> {
+        use cgka_traits::maintenance::{GroupEvolutionPhase, GroupEvolutionSemantic};
         self.storage.with_transaction(|storage| {
             let maintenance = storage
                 .maintenance_storage()
@@ -732,6 +800,174 @@ impl<S: StorageProvider> Engine<S> {
         Ok(parsed)
     }
 
+    /// Strict `marmot#574` sibling-recovery grant validation executed inside
+    /// `do_send_member_adds` right before staging the atomic `Remove+Add`
+    /// Commit. Kept completely separate from [`Self::validate_recovery_for_group`]
+    /// so `#2672` account-inbox recovery rules remain untouched.
+    pub(crate) fn validate_sibling_recovery_for_group(
+        &self,
+        group_id: &GroupId,
+        group: &openmls::group::MlsGroup,
+        profile: cgka_traits::group::ProtocolProfile,
+        required: &cgka_traits::capabilities::GroupCapabilities,
+        staging: &crate::sibling_recovery::SiblingRecoveryWelcomeStaging,
+    ) -> Result<openmls::prelude::KeyPackage, EngineError> {
+        use cgka_traits::app_components::DeviceTagClaim;
+        use cgka_traits::sibling_recovery::{
+            MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS,
+            SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+            sibling_recovery_grant_tbs,
+        };
+        use openmls_traits::crypto::OpenMlsCrypto as _;
+        use openmls_traits::types::SignatureScheme;
+
+        let mismatch = || EngineError::GroupRecoverySourceMismatch {
+            group_id: group_id.clone(),
+        };
+        let grant = &staging.grant;
+        let now = self.wall_clock.now().0;
+        if grant.group_id != *group_id
+            || grant.to != staging.from
+            || grant.expires_at <= now
+            || grant.expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS)
+        {
+            return Err(mismatch());
+        }
+
+        // Verify coordinator's own active leaf matches `grant.coordinator_key_hash`.
+        let own_leaf = group.own_leaf_node().ok_or_else(mismatch)?;
+        let own_key_hash: [u8; 32] = Sha256::digest(own_leaf.signature_key().as_slice()).into();
+        if own_key_hash != grant.coordinator_key_hash {
+            return Err(mismatch());
+        }
+
+        // Exact-uniqueness resolution of the requester's active non-self leaf
+        // by `old_device_key_hash` in the current settled tree.
+        let mut matched: Option<(openmls::prelude::LeafNodeIndex, &openmls::prelude::LeafNode)> =
+            None;
+        for (idx, leaf) in crate::app_components::group_tree_leaves(group) {
+            if crate::identity::validated_member_id_of_leaf(leaf)? != *self.identity.self_id() {
+                continue;
+            }
+            let hash: [u8; 32] = Sha256::digest(leaf.signature_key().as_slice()).into();
+            if hash == grant.old_device_key_hash {
+                if matched.is_some() {
+                    // Ambiguous: more than one active leaf matches old_device_key_hash.
+                    return Err(mismatch());
+                }
+                matched = Some((idx, leaf));
+            }
+        }
+        let Some((matched_idx, matched_leaf)) = matched else {
+            return Err(mismatch());
+        };
+        if matched_idx == group.own_leaf_index() || matched_idx.u32() != staging.resolved_leaf_index
+        {
+            return Err(mismatch());
+        }
+        match crate::device_tag::device_tag_claim_for_ciphersuite(
+            matched_leaf,
+            &staging.roster,
+            staging.tag_ciphersuite,
+        ) {
+            DeviceTagClaim::Device(slot) if slot != staging.to => return Err(mismatch()),
+            DeviceTagClaim::RejectedSlot(_) => return Err(mismatch()),
+            DeviceTagClaim::Device(_) | DeviceTagClaim::Unclaimed => {}
+        }
+
+        let group_ciphersuite = group.ciphersuite();
+        let signature_scheme = group_ciphersuite.signature_algorithm();
+        let sig_len_ok = match signature_scheme {
+            SignatureScheme::ED25519 => grant.device_signature.len() == 64,
+            SignatureScheme::MLDSA44 => grant.device_signature.len() == 2_420,
+            _ => false,
+        };
+        if !sig_len_ok {
+            return Err(mismatch());
+        }
+
+        // Parse and validate grant.key_package as a fresh, single-use,
+        // non-last-resort private KeyPackage (no 0x8014, fresh encryption key,
+        // valid 0x800f device tag reading as requester_slot, allowing either
+        // retained OR fresh signing key, and valid Lifetime margin).
+        let wire_kp = cgka_traits::engine::KeyPackage::new(grant.key_package.clone())
+            .with_protocol_profile(profile);
+        let parsed = self
+            .parse_group_sibling_key_package(&wire_kp, profile, required)
+            .map_err(|_| mismatch())?;
+        if parsed.ciphersuite() != group_ciphersuite
+            || parsed.last_resort()
+            || crate::key_package::welcome_wrap_key_of_key_package(&parsed)
+                .map_err(|_| mismatch())?
+                .is_some()
+            || crate::identity::validated_member_id_of_leaf(parsed.leaf_node())?
+                != *self.identity.self_id()
+        {
+            return Err(mismatch());
+        }
+        // Fresh LeafNode encryption key required (must differ from old leaf).
+        if parsed.leaf_node().encryption_key() == matched_leaf.encryption_key() {
+            return Err(mismatch());
+        }
+        // If rotating to a fresh signing key, ensure it does not collide with
+        // any other active leaf in the tree.
+        let new_sig_key = parsed.leaf_node().signature_key().as_slice();
+        if crate::app_components::group_tree_leaves(group)
+            .any(|(idx, leaf)| idx != matched_idx && leaf.signature_key().as_slice() == new_sig_key)
+        {
+            return Err(mismatch());
+        }
+        // Must carry a valid 0x800f device tag reading as requester_slot (`staging.to`).
+        if crate::key_package::key_package_device_tag_claim(
+            &parsed,
+            &staging.roster,
+            staging.tag_ciphersuite,
+        )? != DeviceTagClaim::Device(staging.to)
+        {
+            return Err(mismatch());
+        }
+        // Lifetime bounds: unexpired at now, span <= 7,261,200s, and
+        // not_after >= grant.expires_at + 86,400s.
+        let lifetime = parsed.life_time();
+        if lifetime.not_before() > now
+            || now >= lifetime.not_after()
+            || lifetime.not_after().saturating_sub(lifetime.not_before())
+                > MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS
+            || lifetime.not_after()
+                < grant
+                    .expires_at
+                    .saturating_add(SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS)
+        {
+            return Err(mismatch());
+        }
+        // Reject already-consumed KeyPackageRef on this coordinator.
+        let kp_ref = crate::key_package::key_package_ref(&parsed)?;
+        if self.is_sibling_recovery_kp_ref_consumed(group_id, kp_ref.as_slice())? {
+            return Err(mismatch());
+        }
+
+        // Verify device_signature over canonical `SiblingRecoveryGrantTBS`.
+        let tbs = sibling_recovery_grant_tbs(
+            group_id,
+            &grant.request_id,
+            grant.expires_at,
+            &staging.from,
+            &grant.old_device_key_hash,
+            &grant.coordinator_key_hash,
+            &grant.key_package,
+        )
+        .map_err(|_| mismatch())?;
+        self.crypto
+            .verify_signature(
+                signature_scheme,
+                &tbs,
+                matched_leaf.signature_key().as_slice(),
+                &grant.device_signature,
+            )
+            .map_err(|_| mismatch())?;
+        Ok(parsed)
+    }
+
     pub(crate) fn do_validate_member_recovery(
         &self,
         group_id: &GroupId,
@@ -838,7 +1074,10 @@ impl<S: StorageProvider> Engine<S> {
             key_package,
         )
         .map_err(EngineError::Peeler)?;
-        self.signer_for_ciphersuite(group_ciphersuite)?
+        let mls_group = self.load_mls_group(group_id)?;
+        let signer_kp = self.group_signer_key_pair(&mls_group)?;
+        signer_kp
+            .signer(&self.crypto)
             .sign(&signed)
             .map_err(|error| EngineError::Backend(format!("recovery signature: {error:?}")))
     }

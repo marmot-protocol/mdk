@@ -1724,6 +1724,27 @@ where
                 total_deleted += deleted;
             }
         }
+        if cgka_traits::StorageProvider::private_key_package_storage(&self.session.storage)
+            .is_some()
+        {
+            match self
+                .session
+                .engine
+                .discard_private_key_packages(now.0, None)
+            {
+                Ok(discarded) => {
+                    total_deleted = total_deleted.saturating_add(discarded);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "sweep_expired_key_package_private_material",
+                        error_kind = error.privacy_safe_kind(),
+                        "failed to sweep expired private KeyPackage material; retrying on next pass"
+                    );
+                }
+            }
+        }
         if total_deleted > 0 {
             let mut activity = self.activity();
             activity.retired_key_packages = activity

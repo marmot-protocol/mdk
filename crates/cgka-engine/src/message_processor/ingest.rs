@@ -2498,8 +2498,8 @@ impl<S: StorageProvider> Engine<S> {
                     .store_pending_proposal(tx_mls_storage, queued)
                     .map_err(|e| EngineError::Backend(format!("store_pending: {e:?}")))?;
             }
-            let group_ciphersuite = mls_group.ciphersuite();
-            let signer = self.signer_for_ciphersuite(group_ciphersuite)?;
+            let signer_kp = self.group_signer_key_pair(mls_group)?;
+            let signer = signer_kp.signer(&self.crypto);
             let commit = mls_group
                 .commit_builder()
                 .consume_proposal_store(true)

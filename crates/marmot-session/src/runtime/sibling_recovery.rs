@@ -8,8 +8,8 @@ use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
 use cgka_traits::storage::OutboundFanoutStorage as _;
 use cgka_traits::transport::Timestamp;
 use cgka_traits::{
-    EngineError, EpochId, FanoutMlsState, GroupId, KeyPackage, MessageId, MessageState,
-    OutboundFanout, TransportAdapter,
+    EngineError, FanoutMlsState, GroupId, KeyPackage, MessageId, MessageState, OutboundFanout,
+    TransportAdapter,
 };
 
 use super::{AccountDeviceEffects, AccountDeviceRuntime, AccountError, AccountResult, PublishWork};
@@ -20,6 +20,7 @@ use crate::session::{
     RatchetTreeFetchInspection, SessionEffects, SessionError, SessionSiblingRecoveryStageOutcome,
     SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
     SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryProbeTip,
 };
 
 /// Current lifecycle status of a coordinator-staged `kind 479` `RecoverMembers`
@@ -80,8 +81,8 @@ struct SiblingRecoveryStageTarget<'a> {
     group_id: &'a GroupId,
     roster: &'a DeviceRosterV1,
     requester_slot: DeviceSlotId,
-    probe_epoch: EpochId,
-    probe_authenticator_hash: [u8; 32],
+    probe_tip: Option<SiblingRecoveryProbeTip>,
+    offer_corroborated: bool,
     grant: &'a SiblingRecoveryGrant,
 }
 
@@ -115,8 +116,8 @@ where
                 target.group_id,
                 target.roster,
                 target.requester_slot,
-                target.probe_epoch,
-                target.probe_authenticator_hash,
+                target.probe_tip,
+                target.offer_corroborated,
                 target.grant,
                 mode,
             )
@@ -239,15 +240,15 @@ where
     /// `kind 479` sibling recovery `Grant`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "coordinator grant publication binds group, roster, requester slot, probed anchor, grant, and device group for Policy A limits"
+        reason = "coordinator grant publication binds group, roster, requester slot, probed tip, offer corroboration, grant, and device group for Policy A limits"
     )]
     pub async fn stage_and_publish_sibling_recovery_grant(
         &mut self,
         group_id: &GroupId,
         roster: &DeviceRosterV1,
         requester_slot: DeviceSlotId,
-        probe_epoch: EpochId,
-        probe_authenticator_hash: [u8; 32],
+        probe_tip: Option<SiblingRecoveryProbeTip>,
+        offer_corroborated: bool,
         grant: &SiblingRecoveryGrant,
         device_group_id: Option<&GroupId>,
     ) -> AccountResult<SiblingRecoveryPublishOutcome> {
@@ -255,14 +256,20 @@ where
             group_id,
             roster,
             requester_slot,
-            probe_epoch,
-            probe_authenticator_hash,
+            probe_tip,
+            offer_corroborated,
             grant,
         };
         let endpoints = self.ratchet_tree_upload_endpoints(Some(group_id));
+        let profile = self
+            .session
+            .group_record(group_id)
+            .map(|group| group.protocol_profile)
+            .unwrap_or(cgka_traits::group::ProtocolProfile::Current);
+        let grant_kp = KeyPackage::new(grant.key_package.clone()).with_protocol_profile(profile);
         let supports_ref = self
             .session
-            .private_key_package_supports_ratchet_tree_reference(&grant.key_package)
+            .private_key_package_supports_ratchet_tree_reference(&grant_kp)
             .unwrap_or(false);
         let external_endpoints = supports_ref
             .then_some(endpoints.as_slice())
@@ -535,22 +542,17 @@ where
             .sibling_recovery_welcome_send_failed(id, carrier)?)
     }
 
-    /// Build a requester-side `kind 479` `Probe` plus its `local_state_token`.
+    /// Build a requester-side `kind 479` `probe` plus its
+    /// `(local_state_token, old_device_key_hash)`.
     pub fn build_sibling_recovery_probe(
         &self,
         group_id: &GroupId,
         request_id: [u8; 32],
         expires_at: u64,
-        recent_own_message_ids: Vec<[u8; 32]>,
-        recent_own_message_ids_truncated: bool,
-    ) -> AccountResult<(SiblingRecoveryMessage, [u8; 32])> {
-        Ok(self.session.build_sibling_recovery_probe(
-            group_id,
-            request_id,
-            expires_at,
-            recent_own_message_ids,
-            recent_own_message_ids_truncated,
-        )?)
+    ) -> AccountResult<(SiblingRecoveryMessage, [u8; 32], [u8; 32])> {
+        Ok(self
+            .session
+            .build_sibling_recovery_probe(group_id, request_id, expires_at)?)
     }
 
     /// Issue one fresh single-use private KeyPackage reserved exclusively for
@@ -559,10 +561,13 @@ where
         &mut self,
         group_id: &GroupId,
         coordinator_slot: &DeviceSlotId,
+        retain_signer: bool,
     ) -> AccountResult<(KeyPackage, Vec<u8>)> {
-        Ok(self
-            .session
-            .issue_sibling_recovery_key_package(group_id, coordinator_slot)?)
+        Ok(self.session.issue_sibling_recovery_key_package(
+            group_id,
+            coordinator_slot,
+            retain_signer,
+        )?)
     }
 
     /// Release an abandoned, refused, or timed-out `kind 479` recovery KP.
@@ -576,38 +581,39 @@ where
             .abandon_sibling_recovery_key_package(group_id, key_package_ref)?)
     }
 
-    /// Sign a `kind 479` sibling recovery `Grant` for a usable or
+    /// Sign a `kind 479` sibling recovery `grant` for a usable or
     /// `Unrecoverable` copy.
     #[expect(
         clippy::too_many_arguments,
-        reason = "grant signing binds group, coordinator slot, request nonce, expiry, local branch token, coordinator source, and private KP"
+        reason = "grant signing binds group, coordinator slot/key hash, request nonce, expiry, local branch token, and private KP"
     )]
     pub fn sign_sibling_recovery_grant(
         &self,
         group_id: &GroupId,
         coordinator_slot: DeviceSlotId,
+        coordinator_key_hash: [u8; 32],
         request_id: [u8; 32],
         expires_at: u64,
         expected_local_state_token: &[u8; 32],
-        source: &cgka_traits::group_recovery::GroupRecoverySource,
         key_package: &KeyPackage,
     ) -> AccountResult<SiblingRecoveryMessage> {
         Ok(self.session.sign_sibling_recovery_grant(
             group_id,
             coordinator_slot,
+            coordinator_key_hash,
             request_id,
             expires_at,
             expected_local_state_token,
-            source,
             key_package,
         )?)
     }
 
     /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
-    /// `RecoveryWelcome` carrying a `SiblingWelcomeV4` external tree reference.
+    /// `recovery_welcome` carrying an external `ratchet_tree` reference.
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
         &self,
         message_id: &MessageId,
+        sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
         expected_grant: &ExpectedSiblingRecoveryGrant,
         created_at: Option<Timestamp>,
@@ -616,17 +622,19 @@ where
             .session
             .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
                 message_id,
+                sender_slot,
                 welcome_envelope,
                 expected_grant,
                 created_at,
             )?)
     }
 
-    /// Admit a `kind 479` `RecoveryWelcome` against an active durable grant,
+    /// Admit a `kind 479` `recovery_welcome` against an active durable grant,
     /// applying hybrid auto-install vs `AwaitingConfirmation`.
     pub async fn join_sibling_recovery_welcome(
         &mut self,
         message_id: &MessageId,
+        sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
         expected_grant: &ExpectedSiblingRecoveryGrant,
         ratchet_tree: Option<&[u8]>,
@@ -636,6 +644,7 @@ where
             .session
             .join_sibling_recovery_welcome(
                 message_id,
+                sender_slot,
                 welcome_envelope,
                 expected_grant,
                 ratchet_tree,

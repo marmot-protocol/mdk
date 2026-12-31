@@ -85,10 +85,12 @@ pub fn validate_received_private_key_package_for_ciphersuite(
 pub use cgka_engine::recovery_key::{RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN};
 pub use cgka_engine::sibling_recovery::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
-    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SIBLING_RECOVERY_WELCOME_SOURCE,
-    SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
-    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
-    SiblingRecoveryProbeResponse, SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
+    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WELCOME_SOURCE,
+    SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrant, SiblingRecoveryIneligibleReason,
+    SiblingRecoveryJoinOutcome, SiblingRecoveryMessage, SiblingRecoveryOffer, SiblingRecoveryProbe,
+    SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeTip, SiblingRecoveryStageOutcome,
+    SiblingRecoveryWelcome,
 };
 pub use cgka_engine::{
     CanonicalPushLeafV2, GroupPushV2Context, PushRecordV2VerificationInput, RatchetTreeBlobError,
@@ -2894,8 +2896,8 @@ impl AccountDeviceSession {
         group_id: &GroupId,
         roster: &DeviceRosterV1,
         requester_slot: DeviceSlotId,
-        probe_epoch: EpochId,
-        probe_authenticator_hash: [u8; 32],
+        probe_tip: Option<SiblingRecoveryProbeTip>,
+        offer_corroborated: bool,
         grant: &SiblingRecoveryGrant,
         ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> SessionResult<SessionSiblingRecoveryStageOutcome> {
@@ -2905,8 +2907,8 @@ impl AccountDeviceSession {
                     group_id,
                     roster,
                     requester_slot,
-                    probe_epoch,
-                    probe_authenticator_hash,
+                    probe_tip,
+                    offer_corroborated,
                     grant,
                     ratchet_tree_mode,
                 )
@@ -3022,26 +3024,23 @@ impl AccountDeviceSession {
         group_id: &GroupId,
         request_id: [u8; 32],
         expires_at: u64,
-        recent_own_message_ids: Vec<[u8; 32]>,
-        recent_own_message_ids_truncated: bool,
-    ) -> SessionResult<(SiblingRecoveryMessage, [u8; 32])> {
-        Ok(self.engine.build_sibling_recovery_probe(
-            group_id,
-            request_id,
-            expires_at,
-            recent_own_message_ids,
-            recent_own_message_ids_truncated,
-        )?)
+    ) -> SessionResult<(SiblingRecoveryMessage, [u8; 32], [u8; 32])> {
+        Ok(self
+            .engine
+            .build_sibling_recovery_probe(group_id, request_id, expires_at)?)
     }
 
     pub fn issue_sibling_recovery_key_package(
         &mut self,
         group_id: &GroupId,
         coordinator_slot: &DeviceSlotId,
+        retain_signer: bool,
     ) -> SessionResult<(KeyPackage, Vec<u8>)> {
-        Ok(self
-            .engine
-            .issue_sibling_recovery_key_package(group_id, coordinator_slot)?)
+        Ok(self.engine.issue_sibling_recovery_key_package(
+            group_id,
+            coordinator_slot,
+            retain_signer,
+        )?)
     }
 
     pub fn abandon_sibling_recovery_key_package(
@@ -3062,19 +3061,19 @@ impl AccountDeviceSession {
         &self,
         group_id: &GroupId,
         coordinator_slot: DeviceSlotId,
+        coordinator_key_hash: [u8; 32],
         request_id: [u8; 32],
         expires_at: u64,
         expected_local_state_token: &[u8; 32],
-        source: &cgka_traits::group_recovery::GroupRecoverySource,
         key_package: &KeyPackage,
     ) -> SessionResult<SiblingRecoveryMessage> {
         Ok(self.engine.sign_sibling_recovery_grant(
             group_id,
             coordinator_slot,
+            coordinator_key_hash,
             request_id,
             expires_at,
             expected_local_state_token,
-            source,
             key_package,
         )?)
     }
@@ -3082,6 +3081,7 @@ impl AccountDeviceSession {
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
         &self,
         message_id: &MessageId,
+        sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
         expected_grant: &ExpectedSiblingRecoveryGrant,
         created_at: Option<Timestamp>,
@@ -3090,6 +3090,7 @@ impl AccountDeviceSession {
             .engine
             .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
                 message_id,
+                sender_slot,
                 welcome_envelope,
                 expected_grant,
                 created_at,
@@ -3099,6 +3100,7 @@ impl AccountDeviceSession {
     pub async fn join_sibling_recovery_welcome(
         &mut self,
         message_id: &MessageId,
+        sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
         expected_grant: &ExpectedSiblingRecoveryGrant,
         ratchet_tree: Option<&[u8]>,
@@ -3108,6 +3110,7 @@ impl AccountDeviceSession {
             .run_engine_paused(|engine| {
                 engine.join_sibling_recovery_welcome(
                     message_id,
+                    sender_slot,
                     welcome_envelope,
                     expected_grant,
                     ratchet_tree,

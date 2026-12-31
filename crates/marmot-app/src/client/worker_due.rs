@@ -471,7 +471,7 @@ impl AppClient {
             }
             owed |= self.device_group_work_changed
                 || self.small_state_edited
-                || !self.pending_sibling_recovery_probe_responses.is_empty()
+                || !self.pending_sibling_recovery_offers.is_empty()
                 || storage.device_group_work_owed()?
                 || sibling_welcomes_owed
                 || !self

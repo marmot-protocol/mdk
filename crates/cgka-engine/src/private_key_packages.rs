@@ -678,6 +678,12 @@ pub(crate) fn private_storage<S: StorageProvider>(
 }
 
 /// Delete a record and its private bundle.
+///
+/// For `PrivateKeyPackageKind::SiblingRecovery`, also cleans up a fresh
+/// per-grant signing keypair ONLY when no device signer binding, live group
+/// own leaf, remaining issued private KeyPackage, or stored KeyPackage bundle
+/// still references that signature public key — NEVER deleting a shared
+/// private signer (e.g. a retained chat leaf signing key).
 pub(crate) fn delete_issued<S: StorageProvider>(
     storage: &S,
     record: &IssuedPrivateKeyPackage,
@@ -693,6 +699,217 @@ pub(crate) fn delete_issued<S: StorageProvider>(
         .map_err(|error| EngineError::Backend(format!("key_package delete: {error:?}")))?;
     storage.delete_welcome_wrap_key(&record.key_package_ref)?;
     private_storage(storage)?.delete_issued_private_key_package(&record.key_package_ref)?;
+    if matches!(
+        record.kind,
+        cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery { .. }
+            | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery { .. }
+    ) {
+        maybe_delete_unused_sibling_recovery_signer(storage, record)?;
+    }
+    Ok(())
+}
+
+/// Candidate per-group recovery signing keypair captured before forgetting or
+/// deleting local group state so it can be reclaimed afterward if no longer
+/// referenced anywhere on this device.
+#[derive(Clone, Debug)]
+pub struct RecoverySignerCandidate {
+    member_id: cgka_traits::MemberId,
+    sig_key: Vec<u8>,
+    signature_scheme: openmls_traits::types::SignatureScheme,
+}
+
+/// Collect candidate signing keypairs owned by `group_ids` (each group's own
+/// leaf plus any issued `SiblingRecovery` / `AccountInboxRecovery` private
+/// KeyPackages targeting those groups) BEFORE the group rows and private
+/// KeyPackage records are deleted.
+pub fn collect_group_recovery_signers<S: StorageProvider>(
+    storage: &S,
+    group_ids: &[cgka_traits::GroupId],
+) -> Vec<RecoverySignerCandidate> {
+    if group_ids.is_empty() {
+        return Vec::new();
+    }
+    let crypto = crate::provider::new_crypto();
+    let mut candidates = Vec::new();
+    let mut push_unique =
+        |member_id: cgka_traits::MemberId,
+         sig_key: Vec<u8>,
+         signature_scheme: openmls_traits::types::SignatureScheme| {
+            if !candidates.iter().any(|c: &RecoverySignerCandidate| {
+                c.member_id == member_id
+                    && c.signature_scheme == signature_scheme
+                    && c.sig_key == sig_key
+            }) {
+                candidates.push(RecoverySignerCandidate {
+                    member_id,
+                    sig_key,
+                    signature_scheme,
+                });
+            }
+        };
+    for group_id in group_ids {
+        if let Ok(Some(mls_group)) =
+            crate::openmls_projection::load_unfiltered_mls_group(storage.mls_storage(), group_id)
+            && let Some(own_leaf) = mls_group.own_leaf_node()
+            && let Ok(member_id) = crate::identity::validated_member_id_of_leaf(own_leaf)
+        {
+            push_unique(
+                member_id,
+                own_leaf.signature_key().as_slice().to_vec(),
+                mls_group.ciphersuite().signature_algorithm(),
+            );
+        }
+    }
+    if let Ok(private) = private_storage(storage)
+        && let Ok(records) = private.list_issued_private_key_packages()
+    {
+        for record in records {
+            let matches_group = match &record.kind {
+                cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery {
+                    group_id, ..
+                }
+                | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery { group_id } => {
+                    group_ids.contains(group_id)
+                }
+                _ => false,
+            };
+            if !matches_group {
+                continue;
+            }
+            if let Ok(msg) = MlsMessageIn::tls_deserialize_exact(&record.key_package)
+                && let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract()
+                && let Ok(kp) =
+                    crate::key_package::validate_key_package_for_retirement(kp_in, &crypto)
+                && let Ok(member_id) = crate::identity::validated_member_id_of_leaf(kp.leaf_node())
+            {
+                push_unique(
+                    member_id,
+                    kp.leaf_node().signature_key().as_slice().to_vec(),
+                    kp.ciphersuite().signature_algorithm(),
+                );
+            }
+        }
+    }
+    candidates
+}
+
+/// Reclaim any candidate recovery signing keypairs that are no longer
+/// referenced by the device signer binding, any remaining issued private
+/// KeyPackage, any stored MLS group's own leaf (failing safe on read error),
+/// or any remaining stored KeyPackage bundle.
+pub fn reclaim_unused_signers<S: StorageProvider>(
+    storage: &S,
+    candidates: &[RecoverySignerCandidate],
+) -> Result<(), EngineError> {
+    for candidate in candidates {
+        maybe_delete_unused_signer(
+            storage,
+            &candidate.member_id,
+            &candidate.sig_key,
+            candidate.signature_scheme,
+        )?;
+    }
+    Ok(())
+}
+
+fn maybe_delete_unused_sibling_recovery_signer<S: StorageProvider>(
+    storage: &S,
+    record: &IssuedPrivateKeyPackage,
+) -> Result<(), EngineError> {
+    let Ok(msg) = MlsMessageIn::tls_deserialize_exact(&record.key_package) else {
+        return Ok(());
+    };
+    let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
+        return Ok(());
+    };
+    let crypto = crate::provider::new_crypto();
+    let Ok(kp) = crate::key_package::validate_key_package_for_retirement(kp_in, &crypto) else {
+        return Ok(());
+    };
+    let Ok(member_id) = crate::identity::validated_member_id_of_leaf(kp.leaf_node()) else {
+        return Ok(());
+    };
+    maybe_delete_unused_signer(
+        storage,
+        &member_id,
+        kp.leaf_node().signature_key().as_slice(),
+        kp.ciphersuite().signature_algorithm(),
+    )
+}
+
+fn maybe_delete_unused_signer<S: StorageProvider>(
+    storage: &S,
+    member_id: &cgka_traits::MemberId,
+    sig_key: &[u8],
+    signature_scheme: openmls_traits::types::SignatureScheme,
+) -> Result<(), EngineError> {
+    let crypto = crate::provider::new_crypto();
+    let scheme_id = signature_scheme as u16;
+    // 1. Preserve the device's persistent per-scheme signer binding.
+    if storage
+        .account_device_signer(member_id)?
+        .is_some_and(|binding| binding.signature_public_key(scheme_id) == Some(sig_key))
+    {
+        return Ok(());
+    }
+    // 2. Preserve if any other issued private KeyPackage shares this signing key.
+    //    Fail safe (preserve the key) if an unrelated issued row is undecodable
+    //    (`StorageError::Serialization`) so a single corrupted row never blocks
+    //    forgetting a group, while still propagating persistent storage/I/O errors.
+    if let Ok(private) = private_storage(storage) {
+        let records = match private.list_issued_private_key_packages() {
+            Ok(records) => records,
+            Err(cgka_traits::storage::StorageError::Serialization(_)) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for other in records {
+            if let Ok(other_msg) = MlsMessageIn::tls_deserialize_exact(&other.key_package)
+                && let MlsMessageBodyIn::KeyPackage(other_kp_in) = other_msg.extract()
+                && let Ok(other_kp) =
+                    crate::key_package::validate_key_package_for_retirement(other_kp_in, &crypto)
+                && other_kp.leaf_node().signature_key().as_slice() == sig_key
+            {
+                return Ok(());
+            }
+        }
+    }
+    // 3. Preserve if any stored MLS group's own leaf uses this signing key
+    //    (including a newly joined group after consuming a fresh-signer grant,
+    //    an active chat when discarding an unused retained-signer grant, or a
+    //    quarantined group). Fail safe (preserve the key) if any group fails to
+    //    load so a transient read fault never deletes an in-use signer.
+    for group_id in storage.list_groups()? {
+        match crate::openmls_projection::load_unfiltered_mls_group(storage.mls_storage(), &group_id)
+        {
+            Ok(Some(mls_group))
+                if mls_group
+                    .own_leaf_node()
+                    .is_some_and(|leaf| leaf.signature_key().as_slice() == sig_key) =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+    }
+    // 4. Preserve if any remaining stored KeyPackage bundle uses this signing key.
+    for stored in storage.stored_key_package_bundles::<openmls::prelude::KeyPackageBundle>()? {
+        if stored
+            .bundle
+            .as_ref()
+            .is_some_and(|b| b.key_package().leaf_node().signature_key().as_slice() == sig_key)
+        {
+            return Ok(());
+        }
+    }
+    // Safe to delete: this ephemeral fresh signing keypair is unused everywhere.
+    openmls_basic_credential::SignatureKeyPair::delete(
+        storage.mls_storage(),
+        sig_key,
+        signature_scheme,
+    )
+    .map_err(|error| EngineError::Backend(format!("signature_key_pair delete: {error:?}")))?;
     Ok(())
 }
 

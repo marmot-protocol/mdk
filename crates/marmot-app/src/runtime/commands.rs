@@ -1590,9 +1590,30 @@ impl AccountManager {
                         .map(|k| k.created_at.0)
                         .max()
                         .unwrap_or(0);
+                    let resolved_hex = hex::encode(resolved.as_slice());
+                    let chain_hops: Vec<GroupId> = storage
+                        .app_storage()
+                        .reinit_lineage_chain_hex(&resolved_hex)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|h| hex::decode(h).ok().map(GroupId::new))
+                        .chain(std::iter::once(resolved.clone()))
+                        .collect();
                     let reset_at =
                         cgka_traits::Timestamp(crate::unix_now_seconds().max(max_existing_wrap));
-                    let changed = storage.forget_group_local(&resolved, reset_at)?;
+                    use cgka_traits::StorageProvider as _;
+                    let changed = storage.with_secure_delete_transaction(|tx| {
+                        let candidate_signers =
+                            marmot_session::collect_group_recovery_signers(tx, &chain_hops);
+                        let changed = tx.forget_group_local(&resolved, reset_at)?;
+                        if !candidate_signers.is_empty() {
+                            marmot_session::reclaim_unused_signers(tx, &candidate_signers)
+                                .map_err(|err| {
+                                    cgka_traits::storage::StorageError::Backend(err.to_string())
+                                })?;
+                        }
+                        Ok::<_, cgka_traits::storage::StorageError>(changed)
+                    })?;
                     Ok((changed, resolved))
                 })
                 .await?

@@ -1673,8 +1673,7 @@ pub struct AppClient {
     pub(crate) sibling_recovery_welcome_carriers: HashSet<Vec<u8>>,
     /// Queued outbound `kind 479` `ProbeResponse` messages prepared during
     /// synchronous event observation and flushed by `drive_sibling_recovery`.
-    pub(crate) pending_sibling_recovery_probe_responses:
-        Vec<sibling_recovery::PendingSiblingRecoveryProbeResponse>,
+    pub(crate) pending_sibling_recovery_offers: Vec<sibling_recovery::PendingSiblingRecoveryOffer>,
     /// Durable failure level from the last successful maintenance summary read.
     pub(crate) maintenance_failed_backlog: u32,
     /// Superseded own commits awaiting a `GroupChangeSuperseded` runtime event

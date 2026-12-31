@@ -273,12 +273,48 @@ struct HydratedRead {
     entries: Option<Vec<(AppComponentId, Vec<u8>)>>,
 }
 
+/// Resolved MLS signing keypair for a live group's own leaf.
+pub(crate) enum GroupSignerKeyPair<'a> {
+    Borrowed(&'a openmls_basic_credential::SignatureKeyPair),
+    Owned(openmls_basic_credential::SignatureKeyPair),
+}
+
+impl GroupSignerKeyPair<'_> {
+    pub(crate) fn as_ref(&self) -> &openmls_basic_credential::SignatureKeyPair {
+        match self {
+            Self::Borrowed(kp) => kp,
+            Self::Owned(kp) => kp,
+        }
+    }
+
+    pub(crate) fn public(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(kp) => kp.public(),
+            Self::Owned(kp) => kp.public(),
+        }
+    }
+
+    pub(crate) fn signer<'a>(
+        &'a self,
+        crypto: &'a EngineCrypto,
+    ) -> openmls_basic_credential::ProviderSigner<'a, EngineCrypto> {
+        match self {
+            Self::Borrowed(kp) => kp.signer(crypto),
+            Self::Owned(kp) => kp.signer(crypto),
+        }
+    }
+}
+
 /// Coordinates authenticated group evolution, durable replay and native events
 /// over the caller-provided storage backend and transport peeler.
 pub struct Engine<S: StorageProvider> {
     pub(crate) storage: Arc<S>,
     pub(crate) crypto: EngineCrypto,
     pub(crate) identity: Identity,
+    pub(crate) account_identity_proof_signer:
+        Option<Arc<dyn crate::account_identity_proof::AccountIdentityProofSigner>>,
+    pub(crate) account_identity_proof_v3_signer:
+        Option<Arc<dyn crate::account_identity_proof::AccountIdentityProofV3Signer>>,
     pub(crate) registry: FeatureRegistry,
     pub(crate) supported_app_components: AppComponentSet,
     /// The device group whose roster this device tags its KeyPackages and
@@ -951,6 +987,8 @@ impl<S: StorageProvider> EngineBuilder<S> {
             storage: Arc::new(self.storage),
             crypto,
             identity,
+            account_identity_proof_signer: proof_signer,
+            account_identity_proof_v3_signer: v3_signer,
             registry: self.registry,
             supported_app_components: self.supported_app_components,
             device_tag_group: None,
@@ -1555,6 +1593,41 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .signer_key_pair_for_ciphersuite(ciphersuite)?
             .signer(&self.crypto))
+    }
+
+    /// Resolve the active signing keypair for `mls_group`'s own leaf: borrows
+    /// the device's default per-scheme signer on the common path, or loads a
+    /// per-group leaf signing keypair from OpenMLS storage (e.g. after a
+    /// `retain_signer = false` sibling recovery join).
+    pub(crate) fn group_signer_key_pair(
+        &self,
+        mls_group: &openmls::group::MlsGroup,
+    ) -> Result<GroupSignerKeyPair<'_>, EngineError> {
+        let suite = mls_group.ciphersuite();
+        self.ensure_ciphersuite_supported(suite)?;
+        let Some(own_leaf) = mls_group.own_leaf_node() else {
+            return Ok(GroupSignerKeyPair::Borrowed(
+                self.signer_key_pair_for_ciphersuite(suite)?,
+            ));
+        };
+        let own_sig_key = own_leaf.signature_key().as_slice();
+        if let Ok(default_kp) = self.signer_key_pair_for_ciphersuite(suite)
+            && default_kp.public() == own_sig_key
+        {
+            return Ok(GroupSignerKeyPair::Borrowed(default_kp));
+        }
+        let stored = openmls_basic_credential::SignatureKeyPair::read(
+            self.storage.mls_storage(),
+            own_sig_key,
+            suite.signature_algorithm(),
+        )
+        .ok_or_else(|| {
+            EngineError::Other(format!(
+                "missing own leaf signer for ciphersuite 0x{:04x}",
+                u16::from(suite)
+            ))
+        })?;
+        Ok(GroupSignerKeyPair::Owned(stored))
     }
 
     pub(crate) fn credential_with_key_for_ciphersuite(
@@ -5555,9 +5628,22 @@ impl<S: StorageProvider> Engine<S> {
             .max()
             .unwrap_or(0);
         let reset_at = cgka_traits::Timestamp(self.wall_clock.now().0.max(max_existing_wrap));
-        let changed = self
-            .storage
-            .forget_group_local(primary_group_id, reset_at)?;
+        // Wipe the group(s) and reclaim any newly unreferenced per-group
+        // recovery signers inside ONE atomic secure-delete transaction so a
+        // crash or failed cleanup cannot leave private signing keys orphaned
+        // after the group rows that named them are deleted.
+        let changed = self.storage.with_secure_delete_transaction(|tx| {
+            let candidate_recovery_signers =
+                crate::private_key_packages::collect_group_recovery_signers(tx, &all_hops);
+            let changed = tx.forget_group_local(primary_group_id, reset_at)?;
+            if !candidate_recovery_signers.is_empty() {
+                crate::private_key_packages::reclaim_unused_signers(
+                    tx,
+                    &candidate_recovery_signers,
+                )?;
+            }
+            Ok::<_, EngineError>(changed)
+        })?;
         for hop in &all_hops {
             self.epoch_manager.forget_group(hop);
             self.unhydrated_groups.remove(hop);

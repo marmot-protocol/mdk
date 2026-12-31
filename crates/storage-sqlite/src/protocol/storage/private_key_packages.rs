@@ -90,6 +90,9 @@ pub(crate) fn delete_reinit_offers_for_group_tx(
             cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery {
                 group_id: target_group,
                 ..
+            }
+            | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery {
+                group_id: target_group,
             } => target_group == group_id,
             cgka_traits::storage::PrivateKeyPackageKind::Sibling => false,
         };

@@ -1629,6 +1629,13 @@ pub enum PrivateKeyPackageKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant_expires_at: Option<u64>,
     },
+    /// Single-use unpublished `#2672` account-inbox recovery KeyPackage issued
+    /// for a chat whose own leaf uses a custom per-group signing key (for
+    /// example after a `retain_signer = false` sibling recovery join). Delivered
+    /// via NIP-59 `i` tag (`key_package_ref`) or PQ `kind 442` without
+    /// publishing to the device's replaceable `kind 443` slot, and swept on
+    /// expiry or group deletion.
+    AccountInboxRecovery { group_id: GroupId },
     ReInitOffer {
         old_group_id: GroupId,
         old_leaf_index: u32,
@@ -2348,6 +2355,19 @@ pub trait StorageProvider:
         Self: Sized,
         E: From<StorageError>,
         F: FnOnce(&Self) -> Result<T, E>;
+
+    /// Like [`Self::with_transaction`], but enables backend secure deletion
+    /// before the transaction begins when supported so deletions inside `f`
+    /// (such as local group forgets paired with private signer reclamation)
+    /// commit or roll back atomically in one secure-delete unit.
+    fn with_secure_delete_transaction<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        Self: Sized,
+        E: From<StorageError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        self.with_transaction(f)
+    }
 
     /// Observe a successful write only after its owning storage unit commits.
     ///

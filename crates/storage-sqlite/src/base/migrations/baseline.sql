@@ -1989,22 +1989,6 @@ CREATE TABLE approved_avatar_owners (
              public_key TEXT PRIMARY KEY NOT NULL CHECK (length(public_key) = 64),
              created_at INTEGER NOT NULL
          );
-CREATE TABLE sibling_recovery_coordinator_state (
-             group_id_hex TEXT NOT NULL,
-             requester_slot_hex TEXT NOT NULL,
-             last_request_id BLOB CHECK(last_request_id IS NULL OR length(last_request_id) = 32),
-             last_probe_epoch INTEGER NOT NULL DEFAULT 0,
-             last_probe_authenticator_hash BLOB CHECK(last_probe_authenticator_hash IS NULL OR length(last_probe_authenticator_hash) = 32),
-             last_probe_min_own_timestamp INTEGER,
-             commit_started_at INTEGER,
-             commit_id BLOB,
-             delta_history_queued INTEGER NOT NULL DEFAULT 0,
-             pending_grant_json TEXT,
-             pending_grant_expires_at INTEGER,
-             updated_at INTEGER NOT NULL, commit_rate_cap_reservation_id BLOB
-             CHECK(commit_rate_cap_reservation_id IS NULL OR length(commit_rate_cap_reservation_id) = 32),
-             PRIMARY KEY (group_id_hex, requester_slot_hex)
-         );
 CREATE TABLE sibling_recovery_welcomes_stashed (
              message_id_hex TEXT PRIMARY KEY NOT NULL,
              group_id_hex TEXT NOT NULL,
@@ -2013,39 +1997,6 @@ CREATE TABLE sibling_recovery_welcomes_stashed (
              content_json TEXT NOT NULL,
              created_at INTEGER NOT NULL,
              received_at INTEGER NOT NULL
-         );
-CREATE TABLE "sibling_recovery_episodes" (
-             group_id_hex TEXT PRIMARY KEY NOT NULL,
-             request_id BLOB NOT NULL CHECK(length(request_id) = 32),
-             trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'unrecoverable', 'automatic')),
-             phase TEXT NOT NULL CHECK(phase IN (
-                 'probing', 'granted', 'awaiting_confirmation', 'healed',
-                 'already_converged', 'requires_admin_resync', 'no_healthy_sibling',
-                 'fallback_nip59', 'failed'
-             )),
-             started_at INTEGER NOT NULL,
-             expires_at INTEGER NOT NULL,
-             settle_deadline_ms INTEGER,
-             local_epoch INTEGER NOT NULL,
-             local_state_token BLOB NOT NULL CHECK(length(local_state_token) = 32),
-             recent_own_messages_json TEXT NOT NULL DEFAULT '[]',
-             recent_own_truncated INTEGER NOT NULL DEFAULT 0,
-             unrecoverable INTEGER NOT NULL DEFAULT 0,
-             attempts_used INTEGER NOT NULL DEFAULT 1,
-             grant_coordinator_slot BLOB CHECK(grant_coordinator_slot IS NULL OR length(grant_coordinator_slot) = 32),
-             grant_kp_ref BLOB,
-             grant_expires_at INTEGER,
-             grant_corroborated INTEGER NOT NULL DEFAULT 0,
-             grant_allow_auto_install INTEGER NOT NULL DEFAULT 0,
-             grant_confirmed_missing_json TEXT NOT NULL DEFAULT '[]',
-             grant_delivery_unverified INTEGER NOT NULL DEFAULT 0,
-             grant_sent INTEGER NOT NULL DEFAULT 0,
-             grant_payload_json TEXT,
-             pending_offer_welcome_id_hex TEXT,
-             candidates_json TEXT NOT NULL DEFAULT '[]',
-             seen_already_converged INTEGER NOT NULL DEFAULT 0,
-             seen_requires_admin INTEGER NOT NULL DEFAULT 0,
-             updated_at INTEGER NOT NULL
          );
 CREATE TABLE sibling_recovery_auto_state (
              group_id_hex TEXT PRIMARY KEY NOT NULL,
@@ -2065,6 +2016,61 @@ CREATE TABLE sibling_recovery_group_commits (
              reservation_id BLOB NOT NULL CHECK(length(reservation_id) = 32),
              commit_started_at INTEGER NOT NULL,
              PRIMARY KEY (group_id_hex, reservation_id)
+         );
+CREATE TABLE sibling_recovery_episodes (
+             group_id_hex TEXT PRIMARY KEY NOT NULL,
+             request_id BLOB NOT NULL CHECK(length(request_id) = 32),
+             trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'unrecoverable', 'automatic')),
+             phase TEXT NOT NULL CHECK(phase IN (
+                 'probing', 'granted', 'awaiting_confirmation', 'healed',
+                 'already_converged', 'requires_admin_resync', 'no_healthy_sibling',
+                 'fallback_nip59', 'failed'
+             )),
+             started_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL,
+             settle_deadline_ms INTEGER,
+             local_epoch INTEGER NOT NULL,
+             local_state_token BLOB NOT NULL CHECK(length(local_state_token) = 32),
+             old_device_key_hash BLOB NOT NULL CHECK(length(old_device_key_hash) = 32),
+             probe_sent_own_message_ids_json TEXT NOT NULL DEFAULT '[]',
+             unrecoverable INTEGER NOT NULL DEFAULT 0,
+             attempts_used INTEGER NOT NULL DEFAULT 1,
+             grant_coordinator_slot BLOB CHECK(grant_coordinator_slot IS NULL OR length(grant_coordinator_slot) = 32),
+             grant_coordinator_key_hash BLOB CHECK(grant_coordinator_key_hash IS NULL OR length(grant_coordinator_key_hash) = 32),
+             grant_kp_ref BLOB,
+             grant_expires_at INTEGER,
+             grant_corroborated INTEGER NOT NULL DEFAULT 0,
+             grant_allow_auto_install INTEGER NOT NULL DEFAULT 0,
+             grant_delivery_unverified INTEGER NOT NULL DEFAULT 0,
+             grant_sent INTEGER NOT NULL DEFAULT 0,
+             grant_payload_json TEXT,
+             pending_offer_welcome_id_hex TEXT,
+             candidates_json TEXT NOT NULL DEFAULT '[]',
+             seen_already_converged INTEGER NOT NULL DEFAULT 0,
+             seen_requires_admin INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL
+         );
+CREATE TABLE sibling_recovery_coordinator_state (
+             group_id_hex TEXT NOT NULL,
+             requester_slot_hex TEXT NOT NULL,
+             last_request_id BLOB CHECK(last_request_id IS NULL OR length(last_request_id) = 32),
+             last_probe_epoch INTEGER,
+             last_probe_authenticator_hash BLOB CHECK(last_probe_authenticator_hash IS NULL OR length(last_probe_authenticator_hash) = 32),
+             last_probe_old_device_key_hash BLOB CHECK(last_probe_old_device_key_hash IS NULL OR length(last_probe_old_device_key_hash) = 32),
+             last_offer_coordinator_key_hash BLOB CHECK(last_offer_coordinator_key_hash IS NULL OR length(last_offer_coordinator_key_hash) = 32),
+             last_offer_already_converged INTEGER NOT NULL DEFAULT 0,
+             last_offer_corroborated INTEGER NOT NULL DEFAULT 0,
+             last_offer_staged INTEGER NOT NULL DEFAULT 0,
+             last_offer_refused INTEGER NOT NULL DEFAULT 0,
+             commit_started_at INTEGER,
+             commit_id BLOB,
+             commit_rate_cap_reservation_id BLOB CHECK(commit_rate_cap_reservation_id IS NULL OR length(commit_rate_cap_reservation_id) = 32),
+             delta_history_queued INTEGER NOT NULL DEFAULT 0,
+             pending_grant_json TEXT,
+             pending_grant_expires_at INTEGER,
+             active_offers_json TEXT NOT NULL DEFAULT '[]',
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (group_id_hex, requester_slot_hex)
          );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);

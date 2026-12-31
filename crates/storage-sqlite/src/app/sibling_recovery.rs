@@ -1,17 +1,18 @@
 //! Durable app-side state for trusted device-group sibling chat healing
-//! (`kind 479`, `marmot-protocol/mdk#5252`, migrations 0273–0274):
+//! (`kind 479`, `marmot-protocol/mdk#5252`, migrations 0273, 0274, and 0277):
 //!
 //! - `sibling_recovery_episodes`: per-chat requester episode, settle buffer,
 //!   durable single-use self-signed Grant (preventing duplicate grants across
 //!   crash/restart), durable attempt counter (preventing budget rearm), and
-//!   confirmed-missing fork-local own message ids.
+//!   local probe-baseline own message ids for post-probe same-epoch tracking.
 //! - `sibling_recovery_auto_state`: Phase 2 per-chat durable `NeedsDeepRepair`
 //!   jitter schedule (`next_due_at`), A21 finite automatic episode budget
 //!   keyed to `(stalled_epoch, local_state_token)`, and terminal park reason
 //!   (surviving restart without rearming).
 //! - `sibling_recovery_coordinator_state`: per-`(chat, requester_slot)` durable
-//!   600 s Commit cooldown, probed state anchor, pending Grant staging queue,
-//!   and post-confirm delta `KIND_HISTORY_DELIVERY` handoff flag.
+//!   600 s Commit cooldown, probed state & offer snapshot (`#574`), pending
+//!   Grant staging queue, and post-confirm delta `KIND_HISTORY_DELIVERY`
+//!   handoff flag.
 //! - `sibling_recovery_group_commits`: Phase 2 per-chat rolling-window
 //!   coordinator Commit log enforcing a durable per-group Commit rate cap
 //!   across all requesters and across coordinator restarts.
@@ -22,9 +23,8 @@
 use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::{SqliteAppStorage, SqliteResultExt, i64_to_u64, u64_to_i64};
 use cgka_traits::storage::{StorageError, StorageResult};
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 /// Maximum number of stashed `kind 479` `RecoveryWelcome` deliveries retained
 /// per account; oldest rows are evicted first.
@@ -174,16 +174,16 @@ pub struct SiblingRecoveryEpisodeRecord {
     pub settle_deadline_ms: Option<u64>,
     pub local_epoch: u64,
     pub local_state_token: [u8; 32],
-    pub recent_own_messages_json: String,
-    pub recent_own_truncated: bool,
+    pub old_device_key_hash: [u8; 32],
+    pub probe_sent_own_message_ids_json: String,
     pub unrecoverable: bool,
     pub attempts_used: u32,
     pub grant_coordinator_slot: Option<[u8; 32]>,
+    pub grant_coordinator_key_hash: Option<[u8; 32]>,
     pub grant_kp_ref: Option<Vec<u8>>,
     pub grant_expires_at: Option<u64>,
     pub grant_corroborated: bool,
     pub grant_allow_auto_install: bool,
-    pub grant_confirmed_missing_json: String,
     pub grant_delivery_unverified: bool,
     pub grant_sent: bool,
     pub grant_payload_json: Option<String>,
@@ -200,15 +200,21 @@ pub struct SiblingRecoveryCoordinatorRecord {
     pub group_id_hex: String,
     pub requester_slot_hex: String,
     pub last_request_id: Option<[u8; 32]>,
-    pub last_probe_epoch: u64,
+    pub last_probe_epoch: Option<u64>,
     pub last_probe_authenticator_hash: Option<[u8; 32]>,
-    pub last_probe_min_own_timestamp: Option<u64>,
+    pub last_probe_old_device_key_hash: Option<[u8; 32]>,
+    pub last_offer_coordinator_key_hash: Option<[u8; 32]>,
+    pub last_offer_already_converged: bool,
+    pub last_offer_corroborated: bool,
+    pub last_offer_staged: bool,
+    pub last_offer_refused: bool,
     pub commit_started_at: Option<u64>,
     pub commit_id: Option<Vec<u8>>,
     pub commit_rate_cap_reservation_id: Option<[u8; 32]>,
     pub delta_history_queued: bool,
     pub pending_grant_json: Option<String>,
     pub pending_grant_expires_at: Option<u64>,
+    pub active_offers_json: String,
     pub updated_at: u64,
 }
 
@@ -225,31 +231,23 @@ pub struct StashedSiblingRecoveryWelcome {
     pub received_at: u64,
 }
 
-/// Coordinator-side local history coverage check result for a `Probe`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SiblingRecoveryHistoryCoverage {
-    /// Earliest non-invalidated `(source_epoch, recorded_at)` stored in
-    /// `app_events` for this group, if any.
-    pub earliest_event: Option<(u64, u64)>,
-    /// Subset of probed message ids absent from this coordinator's
-    /// non-invalidated `app_events` for this group.
-    pub missing_message_ids_hex: Vec<String>,
-}
-
 const EPISODE_COLUMNS: &str = "group_id_hex, request_id, trigger_kind, phase, started_at, \
-    expires_at, settle_deadline_ms, local_epoch, local_state_token, recent_own_messages_json, \
-    recent_own_truncated, unrecoverable, attempts_used, grant_coordinator_slot, grant_kp_ref, \
-    grant_expires_at, grant_corroborated, grant_allow_auto_install, grant_confirmed_missing_json, \
-    grant_delivery_unverified, grant_sent, grant_payload_json, pending_offer_welcome_id_hex, \
-    candidates_json, seen_already_converged, seen_requires_admin, updated_at";
+    expires_at, settle_deadline_ms, local_epoch, local_state_token, old_device_key_hash, \
+    probe_sent_own_message_ids_json, unrecoverable, attempts_used, grant_coordinator_slot, \
+    grant_coordinator_key_hash, grant_kp_ref, grant_expires_at, grant_corroborated, \
+    grant_allow_auto_install, grant_delivery_unverified, grant_sent, grant_payload_json, \
+    pending_offer_welcome_id_hex, candidates_json, seen_already_converged, seen_requires_admin, \
+    updated_at";
 
 const AUTO_STATE_COLUMNS: &str = "group_id_hex, stalled_epoch, local_state_token, \
     gap_revision, attempts_used, next_due_at, active_request_id, parked_reason, updated_at";
 
 const COORDINATOR_COLUMNS: &str = "group_id_hex, requester_slot_hex, last_request_id, \
-    last_probe_epoch, last_probe_authenticator_hash, last_probe_min_own_timestamp, \
-    commit_started_at, commit_id, commit_rate_cap_reservation_id, delta_history_queued, \
-    pending_grant_json, pending_grant_expires_at, updated_at";
+    last_probe_epoch, last_probe_authenticator_hash, last_probe_old_device_key_hash, \
+    last_offer_coordinator_key_hash, last_offer_already_converged, last_offer_corroborated, \
+    last_offer_staged, last_offer_refused, commit_started_at, commit_id, \
+    commit_rate_cap_reservation_id, delta_history_queued, pending_grant_json, \
+    pending_grant_expires_at, active_offers_json, updated_at";
 
 const STASHED_COLUMNS: &str = "message_id_hex, group_id_hex, request_id, sender_slot_hex, \
     content_json, created_at, received_at";
@@ -265,10 +263,16 @@ fn decode_episode_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecoveryE
     let trigger_str: String = row.get(2).storage()?;
     let phase_str: String = row.get(3).storage()?;
     let local_state_token = blob_32(row.get::<_, Vec<u8>>(8).storage()?, "local_state_token")?;
+    let old_device_key_hash = blob_32(row.get::<_, Vec<u8>>(9).storage()?, "old_device_key_hash")?;
     let grant_coordinator_slot = row
         .get::<_, Option<Vec<u8>>>(13)
         .storage()?
         .map(|b| blob_32(b, "grant_coordinator_slot"))
+        .transpose()?;
+    let grant_coordinator_key_hash = row
+        .get::<_, Option<Vec<u8>>>(14)
+        .storage()?
+        .map(|b| blob_32(b, "grant_coordinator_key_hash"))
         .transpose()?;
     let attempts_u64 = i64_to_u64(row.get::<_, i64>(12).storage()?)?;
     Ok(SiblingRecoveryEpisodeRecord {
@@ -285,20 +289,20 @@ fn decode_episode_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecoveryE
             .transpose()?,
         local_epoch: i64_to_u64(row.get::<_, i64>(7).storage()?)?,
         local_state_token,
-        recent_own_messages_json: row.get(9).storage()?,
-        recent_own_truncated: row.get::<_, i64>(10).storage()? != 0,
+        old_device_key_hash,
+        probe_sent_own_message_ids_json: row.get(10).storage()?,
         unrecoverable: row.get::<_, i64>(11).storage()? != 0,
         attempts_used: u32::try_from(attempts_u64).unwrap_or(u32::MAX),
         grant_coordinator_slot,
-        grant_kp_ref: row.get(14).storage()?,
+        grant_coordinator_key_hash,
+        grant_kp_ref: row.get(15).storage()?,
         grant_expires_at: row
-            .get::<_, Option<i64>>(15)
+            .get::<_, Option<i64>>(16)
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
-        grant_corroborated: row.get::<_, i64>(16).storage()? != 0,
-        grant_allow_auto_install: row.get::<_, i64>(17).storage()? != 0,
-        grant_confirmed_missing_json: row.get(18).storage()?,
+        grant_corroborated: row.get::<_, i64>(17).storage()? != 0,
+        grant_allow_auto_install: row.get::<_, i64>(18).storage()? != 0,
         grant_delivery_unverified: row.get::<_, i64>(19).storage()? != 0,
         grant_sent: row.get::<_, i64>(20).storage()? != 0,
         grant_payload_json: row.get(21).storage()?,
@@ -354,8 +358,18 @@ fn decode_coordinator_row(
         .storage()?
         .map(|b| blob_32(b, "last_probe_authenticator_hash"))
         .transpose()?;
+    let last_probe_old_device_key_hash = row
+        .get::<_, Option<Vec<u8>>>(5)
+        .storage()?
+        .map(|b| blob_32(b, "last_probe_old_device_key_hash"))
+        .transpose()?;
+    let last_offer_coordinator_key_hash = row
+        .get::<_, Option<Vec<u8>>>(6)
+        .storage()?
+        .map(|b| blob_32(b, "last_offer_coordinator_key_hash"))
+        .transpose()?;
     let commit_rate_cap_reservation_id = row
-        .get::<_, Option<Vec<u8>>>(8)
+        .get::<_, Option<Vec<u8>>>(13)
         .storage()?
         .map(|b| blob_32(b, "commit_rate_cap_reservation_id"))
         .transpose()?;
@@ -363,28 +377,34 @@ fn decode_coordinator_row(
         group_id_hex: row.get(0).storage()?,
         requester_slot_hex: row.get(1).storage()?,
         last_request_id,
-        last_probe_epoch: i64_to_u64(row.get::<_, i64>(3).storage()?)?,
+        last_probe_epoch: row
+            .get::<_, Option<i64>>(3)
+            .storage()?
+            .map(i64_to_u64)
+            .transpose()?,
         last_probe_authenticator_hash,
-        last_probe_min_own_timestamp: row
-            .get::<_, Option<i64>>(5)
-            .storage()?
-            .map(i64_to_u64)
-            .transpose()?,
+        last_probe_old_device_key_hash,
+        last_offer_coordinator_key_hash,
+        last_offer_already_converged: row.get::<_, i64>(7).storage()? != 0,
+        last_offer_corroborated: row.get::<_, i64>(8).storage()? != 0,
+        last_offer_staged: row.get::<_, i64>(9).storage()? != 0,
+        last_offer_refused: row.get::<_, i64>(10).storage()? != 0,
         commit_started_at: row
-            .get::<_, Option<i64>>(6)
-            .storage()?
-            .map(i64_to_u64)
-            .transpose()?,
-        commit_id: row.get(7).storage()?,
-        commit_rate_cap_reservation_id,
-        delta_history_queued: row.get::<_, i64>(9).storage()? != 0,
-        pending_grant_json: row.get(10).storage()?,
-        pending_grant_expires_at: row
             .get::<_, Option<i64>>(11)
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
-        updated_at: i64_to_u64(row.get::<_, i64>(12).storage()?)?,
+        commit_id: row.get(12).storage()?,
+        commit_rate_cap_reservation_id,
+        delta_history_queued: row.get::<_, i64>(14).storage()? != 0,
+        pending_grant_json: row.get(15).storage()?,
+        pending_grant_expires_at: row
+            .get::<_, Option<i64>>(16)
+            .storage()?
+            .map(i64_to_u64)
+            .transpose()?,
+        active_offers_json: row.get(17).storage()?,
+        updated_at: i64_to_u64(row.get::<_, i64>(18).storage()?)?,
     })
 }
 
@@ -420,16 +440,16 @@ fn put_sibling_recovery_episode_conn(
                  settle_deadline_ms = excluded.settle_deadline_ms,
                  local_epoch = excluded.local_epoch,
                  local_state_token = excluded.local_state_token,
-                 recent_own_messages_json = excluded.recent_own_messages_json,
-                 recent_own_truncated = excluded.recent_own_truncated,
+                 old_device_key_hash = excluded.old_device_key_hash,
+                 probe_sent_own_message_ids_json = excluded.probe_sent_own_message_ids_json,
                  unrecoverable = excluded.unrecoverable,
                  attempts_used = excluded.attempts_used,
                  grant_coordinator_slot = excluded.grant_coordinator_slot,
+                 grant_coordinator_key_hash = excluded.grant_coordinator_key_hash,
                  grant_kp_ref = excluded.grant_kp_ref,
                  grant_expires_at = excluded.grant_expires_at,
                  grant_corroborated = excluded.grant_corroborated,
                  grant_allow_auto_install = excluded.grant_allow_auto_install,
-                 grant_confirmed_missing_json = excluded.grant_confirmed_missing_json,
                  grant_delivery_unverified = excluded.grant_delivery_unverified,
                  grant_sent = excluded.grant_sent,
                  grant_payload_json = excluded.grant_payload_json,
@@ -449,19 +469,22 @@ fn put_sibling_recovery_episode_conn(
             record.settle_deadline_ms.map(u64_to_i64).transpose()?,
             u64_to_i64(record.local_epoch)?,
             record.local_state_token.as_slice(),
-            record.recent_own_messages_json,
-            i64::from(record.recent_own_truncated),
+            record.old_device_key_hash.as_slice(),
+            record.probe_sent_own_message_ids_json,
             i64::from(record.unrecoverable),
             i64::from(record.attempts_used),
             record
                 .grant_coordinator_slot
                 .as_ref()
                 .map(|slot| slot.as_slice()),
+            record
+                .grant_coordinator_key_hash
+                .as_ref()
+                .map(|h| h.as_slice()),
             record.grant_kp_ref.as_deref(),
             record.grant_expires_at.map(u64_to_i64).transpose()?,
             i64::from(record.grant_corroborated),
             i64::from(record.grant_allow_auto_install),
-            record.grant_confirmed_missing_json,
             i64::from(record.grant_delivery_unverified),
             i64::from(record.grant_sent),
             record.grant_payload_json.as_deref(),
@@ -537,33 +560,48 @@ fn put_sibling_recovery_coordinator_state_conn(
     conn.execute_cached(
         &format!(
             "INSERT INTO sibling_recovery_coordinator_state ({COORDINATOR_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(group_id_hex, requester_slot_hex) DO UPDATE SET
                  last_request_id = excluded.last_request_id,
                  last_probe_epoch = excluded.last_probe_epoch,
                  last_probe_authenticator_hash = excluded.last_probe_authenticator_hash,
-                 last_probe_min_own_timestamp = excluded.last_probe_min_own_timestamp,
+                 last_probe_old_device_key_hash = excluded.last_probe_old_device_key_hash,
+                 last_offer_coordinator_key_hash = excluded.last_offer_coordinator_key_hash,
+                 last_offer_already_converged = excluded.last_offer_already_converged,
+                 last_offer_corroborated = excluded.last_offer_corroborated,
+                 last_offer_staged = excluded.last_offer_staged,
+                 last_offer_refused = excluded.last_offer_refused,
                  commit_started_at = excluded.commit_started_at,
                  commit_id = excluded.commit_id,
                  commit_rate_cap_reservation_id = excluded.commit_rate_cap_reservation_id,
                  delta_history_queued = excluded.delta_history_queued,
                  pending_grant_json = excluded.pending_grant_json,
                  pending_grant_expires_at = excluded.pending_grant_expires_at,
+                 active_offers_json = excluded.active_offers_json,
                  updated_at = excluded.updated_at"
         ),
         params![
             group_id_hex.as_ref(),
             record.requester_slot_hex,
             record.last_request_id.as_ref().map(|id| id.as_slice()),
-            u64_to_i64(record.last_probe_epoch)?,
+            record.last_probe_epoch.map(u64_to_i64).transpose()?,
             record
                 .last_probe_authenticator_hash
                 .as_ref()
                 .map(|h| h.as_slice()),
             record
-                .last_probe_min_own_timestamp
-                .map(u64_to_i64)
-                .transpose()?,
+                .last_probe_old_device_key_hash
+                .as_ref()
+                .map(|h| h.as_slice()),
+            record
+                .last_offer_coordinator_key_hash
+                .as_ref()
+                .map(|h| h.as_slice()),
+            i64::from(record.last_offer_already_converged),
+            i64::from(record.last_offer_corroborated),
+            i64::from(record.last_offer_staged),
+            i64::from(record.last_offer_refused),
             record.commit_started_at.map(u64_to_i64).transpose()?,
             record.commit_id.as_deref(),
             record
@@ -576,6 +614,7 @@ fn put_sibling_recovery_coordinator_state_conn(
                 .pending_grant_expires_at
                 .map(u64_to_i64)
                 .transpose()?,
+            record.active_offers_json,
             u64_to_i64(record.updated_at)?,
         ],
     )
@@ -1104,72 +1143,6 @@ impl SqliteAppStorage {
             .storage()?;
         Ok(exists != 0)
     }
-
-    /// Coordinator-side history coverage probe for `group_id_hex`: returns the
-    /// earliest non-invalidated `(source_epoch, recorded_at)` stored locally
-    /// and the subset of `message_ids_hex` missing from this coordinator's
-    /// non-invalidated `app_events`.
-    pub fn sibling_recovery_history_coverage(
-        &self,
-        group_id_hex: &str,
-        message_ids_hex: &[String],
-    ) -> StorageResult<SiblingRecoveryHistoryCoverage> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
-        let conn = self.lock()?;
-        let earliest_event = conn
-            .query_row_cached(
-                "SELECT source_epoch, recorded_at
-                 FROM app_events
-                 WHERE group_id_hex = ?1
-                   AND source_epoch IS NOT NULL
-                   AND invalidated = 0
-                   AND kind != 1210
-                 ORDER BY source_epoch ASC, recorded_at ASC
-                 LIMIT 1",
-                params![group_id_hex.as_ref()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()
-            .storage()?
-            .map(|(epoch, ts)| Ok::<_, StorageError>((i64_to_u64(epoch)?, i64_to_u64(ts)?)))
-            .transpose()?;
-
-        if message_ids_hex.is_empty() {
-            return Ok(SiblingRecoveryHistoryCoverage {
-                earliest_event,
-                missing_message_ids_hex: Vec::new(),
-            });
-        }
-
-        let mut present = HashSet::with_capacity(message_ids_hex.len());
-        let mut check_stmt = conn
-            .prepare_cached(
-                "SELECT 1 FROM app_events
-                 WHERE group_id_hex = ?1 AND message_id_hex = ?2 AND invalidated = 0
-                 LIMIT 1",
-            )
-            .storage()?;
-        for id in message_ids_hex {
-            let found = check_stmt
-                .query_row(params![group_id_hex.as_ref(), id], |_| Ok(()))
-                .optional()
-                .storage()?
-                .is_some();
-            if found {
-                present.insert(id.as_str());
-            }
-        }
-        let missing_message_ids_hex = message_ids_hex
-            .iter()
-            .filter(|id| !present.contains(id.as_str()))
-            .cloned()
-            .collect();
-
-        Ok(SiblingRecoveryHistoryCoverage {
-            earliest_event,
-            missing_message_ids_hex,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1192,16 +1165,16 @@ mod tests {
             settle_deadline_ms: Some(1_700_000_004_000),
             local_epoch: 5,
             local_state_token: [0x22; 32],
-            recent_own_messages_json: "[]".into(),
-            recent_own_truncated: false,
+            old_device_key_hash: [0x77; 32],
+            probe_sent_own_message_ids_json: "[]".into(),
             unrecoverable: false,
             attempts_used: 1,
             grant_coordinator_slot: Some([0x33; 32]),
+            grant_coordinator_key_hash: Some([0x88; 32]),
             grant_kp_ref: Some(vec![0x44; 32]),
             grant_expires_at: Some(1_700_000_600),
             grant_corroborated: true,
             grant_allow_auto_install: true,
-            grant_confirmed_missing_json: "[]".into(),
             grant_delivery_unverified: false,
             grant_sent: false,
             grant_payload_json: Some("{\"type\":\"grant\"}".into()),
@@ -1239,15 +1212,21 @@ mod tests {
             group_id_hex: "aa".repeat(16),
             requester_slot_hex: "bb".repeat(32),
             last_request_id: Some([0x11; 32]),
-            last_probe_epoch: 5,
+            last_probe_epoch: Some(5),
             last_probe_authenticator_hash: Some([0x22; 32]),
-            last_probe_min_own_timestamp: Some(1_699_999_900),
+            last_probe_old_device_key_hash: Some([0x77; 32]),
+            last_offer_coordinator_key_hash: Some([0x88; 32]),
+            last_offer_already_converged: false,
+            last_offer_corroborated: true,
+            last_offer_staged: false,
+            last_offer_refused: false,
             commit_started_at: Some(1_700_000_010),
             commit_id: Some(vec![0x55; 32]),
             commit_rate_cap_reservation_id: Some([0x66; 32]),
             delta_history_queued: false,
             pending_grant_json: None,
             pending_grant_expires_at: None,
+            active_offers_json: "[]".into(),
             updated_at: 1_700_000_010,
         };
         app.put_sibling_recovery_coordinator_state(&coord).unwrap();
@@ -1323,15 +1302,21 @@ mod tests {
             group_id_hex: group.clone(),
             requester_slot_hex: "bb".repeat(32),
             last_request_id: Some([0x11; 32]),
-            last_probe_epoch: 7,
+            last_probe_epoch: Some(7),
             last_probe_authenticator_hash: Some([0x22; 32]),
-            last_probe_min_own_timestamp: None,
+            last_probe_old_device_key_hash: Some([0x77; 32]),
+            last_offer_coordinator_key_hash: Some([0x88; 32]),
+            last_offer_already_converged: false,
+            last_offer_corroborated: true,
+            last_offer_staged: false,
+            last_offer_refused: false,
             commit_started_at: Some(1_000),
             commit_id: None,
             commit_rate_cap_reservation_id: Some(res1),
             delta_history_queued: false,
             pending_grant_json: None,
             pending_grant_expires_at: None,
+            active_offers_json: "[]".into(),
             updated_at: 1_000,
         };
         assert!(

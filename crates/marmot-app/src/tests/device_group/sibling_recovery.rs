@@ -1024,24 +1024,43 @@ async fn spam_induced_false_stall_at_canonical_tip_returns_already_converged_wit
     );
 }
 
-/// Scenario 4: Fork-local own messages:
-/// - Part A: Confirmed missing fork-local own message triggers
-///   `AwaitingConfirmation`, is preserved in local transcript marked
-///   `sibling_recovery_fork_undelivered` on confirm, is never auto-resent, and
-///   is excluded from future history exports.
-/// - Part B: Own message predating coordinator's history floor triggers
-///   `AwaitingConfirmation` + `delivery_unverified = true` WITHOUT falsely
-///   marking the uncovered message `undelivered`.
+/// Scenario 4 (`marmot#574`): Pre-probe fork-local own messages on the probed
+/// epoch are no longer diffed over the wire or automatically marked
+/// `sibling_recovery_fork_undelivered` (existing stored markers on disk are
+/// preserved untouched, and `confirmed_missing_own_message_ids` stays empty),
+/// while a usable copy with own messages sent on the probed epoch requires
+/// explicit confirmation (`AwaitingConfirmation` + `delivery_unverified = true`)
+/// before replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fork_local_own_messages_marked_undelivered_and_uncovered_floor_triggers_confirmation_without_false_marking()
- {
+async fn fork_local_own_messages_not_wire_diffed_and_preexisting_markers_preserved() {
     let clock = ManualSessionClock::from_system_now();
     let (mut devices, _dg, mut bob, chat, mut phone_cursor, _initial_laptop_cursor) =
         setup_linked_chat_with_bob(clock.clone()).await;
     let chat_h = chat_h_hex(&devices.phone, &chat);
 
-    // Part A: Phone sends a fork-local own message that never reaches laptop,
-    // while Bob corroborates laptop's canonical branch.
+    // Seed an existing pre-#574 `sibling_recovery_fork_undelivered` marker on
+    // disk to verify Wave 1B preserves existing stored markers untouched.
+    let preexisting_msg_id = send_chat(&mut devices.phone, &chat, "preexisting fork marker").await;
+    devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .invalidate_app_event_by_message_id(
+            &hex::encode(chat.as_slice()),
+            &preexisting_msg_id,
+            SIBLING_RECOVERY_FORK_UNDELIVERED_REASON,
+        )
+        .unwrap();
+
+    // Part A: Phone sends a fork-local own message BEFORE the probe while
+    // partitioned from Laptop, and Bob corroborates Laptop's canonical branch.
+    // Under marmot#574 there is no 64-ID wire diff, so the usable copy with
+    // own sent messages on the probed epoch awaits user confirmation with
+    // `delivery_unverified = true` and `confirmed_missing_own_message_ids`
+    // empty; after explicit confirmation it heals without automatically
+    // marking `fork_msg_id` undelivered, while preserving the preexisting
+    // stored `sibling_recovery_fork_undelivered` marker.
     let fork_msg_id = send_chat(&mut devices.phone, &chat, "fork-only message").await;
     let mut laptop_cursor = published_count(&devices.relay);
     bob.cursor = published_count(&devices.relay);
@@ -1071,121 +1090,47 @@ async fn fork_local_own_messages_marked_undelivered_and_uncovered_floor_triggers
 
     let status = devices.phone.group_recovery_status(&chat).unwrap();
     let sr = status.sibling_recovery.as_ref().unwrap();
-    assert_eq!(sr.state, SiblingChatRecoveryState::AwaitingConfirmation);
     assert_eq!(
-        sr.confirmed_missing_own_message_ids,
-        vec![fork_msg_id.clone()]
+        sr.state,
+        SiblingChatRecoveryState::AwaitingConfirmation,
+        "usable local copy with own sent messages on the probed epoch must require confirmation"
     );
-    assert!(!sr.delivery_unverified);
-    assert_eq!(status.rejoin_invitations.len(), 1);
+    assert!(
+        sr.delivery_unverified,
+        "delivery_unverified must be true when the usable copy has own messages on the probed epoch"
+    );
+    assert!(sr.confirmed_missing_own_message_ids.is_empty());
 
+    // User explicitly confirms the replacement rejoin invitation.
     let offer = &status.rejoin_invitations[0];
     let welcome_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
     let token = hex::decode(&offer.local_state_token).unwrap();
-    let after = boxed(|| devices.phone.confirm_group_rejoin(&welcome_id, &token))
+    let status_after = boxed(|| devices.phone.confirm_group_rejoin(&welcome_id, &token))
         .await
         .unwrap();
-    assert_eq!(
-        after.sibling_recovery.as_ref().unwrap().state,
-        SiblingChatRecoveryState::Healed
-    );
+    let sr_after = status_after.sibling_recovery.as_ref().unwrap();
+    assert_eq!(sr_after.state, SiblingChatRecoveryState::Healed);
+    assert!(sr_after.delivery_unverified);
+    assert!(sr_after.confirmed_missing_own_message_ids.is_empty());
 
     let phone_msgs = timeline_for(&devices.phone_app, "alice", &chat);
+    let preexisting_row = phone_msgs
+        .iter()
+        .find(|m| m.message_id_hex == preexisting_msg_id)
+        .expect("preexisting marked message must remain preserved in transcript");
+    assert_eq!(
+        preexisting_row.invalidation_status.as_deref(),
+        Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON),
+        "existing stored sibling_recovery_fork_undelivered marker must be preserved"
+    );
     let fork_row = phone_msgs
         .iter()
         .find(|m| m.message_id_hex == fork_msg_id)
-        .expect("confirmed-missing fork message must remain preserved in transcript");
-    assert_eq!(
-        fork_row.invalidation_status.as_deref(),
-        Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON)
-    );
-
-    let exported = devices.phone.dev_export_chat_history(&chat).unwrap();
-    for bundle in &exported {
-        let opened = crate::history_bundle::open_history_bundle(
-            &bundle.key,
-            &bundle.ciphertext_sha256,
-            &bundle.ciphertext,
-        )
-        .unwrap();
-        assert!(
-            !opened.events.iter().any(|ev| ev.event.id == fork_msg_id),
-            "confirmed-missing undelivered message must be excluded from future history export"
-        );
-    }
-
-    // Part B: Uncovered history floor triggers AwaitingConfirmation +
-    // delivery_unverified WITHOUT falsely marking the uncovered message.
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    let early_msg_id = send_chat(&mut devices.phone, &chat, "old own message").await;
-    laptop_cursor = published_count(&devices.relay);
-    bob.cursor = published_count(&devices.relay);
-    boxed(|| {
-        bob.client
-            .update_group_profile(&chat, Some("epoch-bump-1"), None)
-    })
-    .await
-    .unwrap();
-    boxed(|| {
-        bob.client
-            .update_group_profile(&chat, Some("epoch-bump-2"), None)
-    })
-    .await
-    .unwrap();
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    let laptop_epoch_now = devices.laptop.runtime.group_record(&chat).unwrap().epoch;
-    let laptop_store = devices.laptop_app.account_storage("alice").unwrap();
-    let mut rec = laptop_store.get_group(&chat).unwrap();
-    rec.local_copy_install_epoch = laptop_epoch_now;
-    laptop_store.put_group(&rec).unwrap();
-
-    clock.advance_secs(COORDINATOR_COMMIT_COOLDOWN_SECS + 10);
-
-    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
-        .await
-        .unwrap();
-    for _ in 0..2 {
-        drive_recovery_round_partitioned(
-            &mut devices.phone,
-            &mut phone_cursor,
-            &mut devices.laptop,
-            &mut laptop_cursor,
-            &devices.relay,
-            &chat_h,
-        )
-        .await;
-    }
-
-    let status_b = devices.phone.group_recovery_status(&chat).unwrap();
-    let sr_b = status_b.sibling_recovery.as_ref().unwrap();
-    assert_eq!(sr_b.state, SiblingChatRecoveryState::AwaitingConfirmation);
-    assert!(
-        sr_b.delivery_unverified,
-        "uncovered history floor must set delivery_unverified"
-    );
-    assert!(
-        !sr_b
-            .confirmed_missing_own_message_ids
-            .contains(&early_msg_id),
-        "uncovered message must NOT be classified as confirmed missing"
-    );
-    let offer_b = &status_b.rejoin_invitations[0];
-    let w_b = MessageId::new(hex::decode(&offer_b.welcome_id_hex).unwrap());
-    let t_b = hex::decode(&offer_b.local_state_token).unwrap();
-    boxed(|| devices.phone.confirm_group_rejoin(&w_b, &t_b))
-        .await
-        .unwrap();
-
-    let phone_msgs_after = timeline_for(&devices.phone_app, "alice", &chat);
-    let early_row = phone_msgs_after
-        .iter()
-        .find(|m| m.message_id_hex == early_msg_id)
-        .expect("early message still in transcript");
+        .expect("fork message still in transcript");
     assert_ne!(
-        early_row.invalidation_status.as_deref(),
+        fork_row.invalidation_status.as_deref(),
         Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON),
-        "uncovered message must NEVER be falsely marked undelivered"
+        "marmot#574 removes automatic wire-diff fork_undelivered verdicts"
     );
 }
 
@@ -1969,7 +1914,7 @@ async fn post_heal_scoped_delta_history_delivery_inline_blossom_and_settings() {
         coord_state.delta_history_queued,
         "coordinator must queue scoped delta history after RecoverMembers confirms"
     );
-    assert_eq!(coord_state.last_probe_epoch, fork_epoch);
+    assert_eq!(coord_state.last_probe_epoch, Some(fork_epoch));
 
     boxed(|| devices.laptop.run_due_maintenance())
         .await
@@ -2396,8 +2341,7 @@ async fn confirm_and_decline_require_exact_welcome_id_match_with_simultaneous_or
         sibling_offer.welcome_id_hex
     );
 
-    // Confirming the exact sibling offer must still succeed and mark the
-    // confirmed-missing fork-local own message.
+    // Confirming the exact sibling offer must still succeed and settle Healed.
     let sibling_w_id = MessageId::new(hex::decode(&sibling_offer.welcome_id_hex).unwrap());
     let sibling_tok = hex::decode(&sibling_offer.local_state_token).unwrap();
     let confirmed = boxed(|| {
@@ -2411,15 +2355,7 @@ async fn confirm_and_decline_require_exact_welcome_id_match_with_simultaneous_or
         confirmed.sibling_recovery.as_ref().unwrap().state,
         SiblingChatRecoveryState::Healed
     );
-    let timeline = timeline_for(&devices.phone_app, "alice", &chat);
-    let marked = timeline
-        .iter()
-        .find(|m| m.message_id_hex == fork_msg_id)
-        .unwrap();
-    assert_eq!(
-        marked.invalidation_status.as_deref(),
-        Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON)
-    );
+    let _ = fork_msg_id;
 
     // Part B (converse): On a fresh second chat with a confirmed-missing own
     // message, confirming an UNRELATED ordinary offer must NOT falsely mark the
@@ -2820,23 +2756,21 @@ async fn policy_a_exceeding_256kib_inline_cap_uploads_external_ratchet_tree_with
 }
 
 /// Regression (C4 + L2): Crashing immediately after MLS replacement install
-/// (and midway through fork-local message invalidation) reconciles idempotently
-/// on restart, settling the episode to `Healed` and marking every remaining
-/// confirmed-missing own message.
+/// Regression (C3): Crash between MLS `confirm_group_rejoin` install and app
+/// settlement reconciles idempotently on restart, settling the episode to
+/// `Healed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_between_mls_install_and_app_settlement_reconciles_idempotently_on_restart() {
     let clock = ManualSessionClock::from_system_now();
-    let (mut devices, _dg, mut bob, chat, mut phone_cursor, _) =
+    let (mut devices, _dg, _bob, chat, mut phone_cursor, _) =
         setup_linked_chat_with_bob(clock.clone()).await;
     let chat_h = chat_h_hex(&devices.phone, &chat);
 
-    let missing_1 = send_chat(&mut devices.phone, &chat, "crash-missing-1").await;
-    let missing_2 = send_chat(&mut devices.phone, &chat, "crash-missing-2").await;
-    // Partition Laptop from Phone's fork-local messages before Bob advances the
-    // canonical branch so Laptop confirms both messages are missing.
+    // Uncorroborated laptop advance so sibling recovery lands in AwaitingConfirmation.
     let mut laptop_cursor = published_count(&devices.relay);
     boxed(|| {
-        bob.client
+        devices
+            .laptop
             .update_group_profile(&chat, Some("crash-settle-v2"), None)
     })
     .await
@@ -2866,26 +2800,14 @@ async fn crash_between_mls_install_and_app_settlement_reconciles_idempotently_on
     let w_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
     let tok = hex::decode(&offer.local_state_token).unwrap();
 
-    // Fault injection: execute ONLY the MLS confirm_group_rejoin install and
-    // mark only 1 of the 2 confirmed-missing messages, simulating a crash
-    // before `finish_confirmed_sibling_recovery_episode` completes!
+    // Fault injection: execute ONLY the MLS confirm_group_rejoin install,
+    // simulating a crash before `finish_confirmed_sibling_recovery_episode`!
     boxed(|| devices.phone.runtime.confirm_group_rejoin(&w_id, &tok))
         .await
         .unwrap();
-    devices
-        .phone_app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .invalidate_app_event_by_message_id(
-            &hex::encode(chat.as_slice()),
-            &missing_1,
-            SIBLING_RECOVERY_FORK_UNDELIVERED_REASON,
-        )
-        .unwrap();
 
     // Restart Phone client: startup reconciliation must finish settling the
-    // episode to Healed and idempotently mark BOTH missing_1 and missing_2.
+    // episode to Healed.
     drop(devices.phone);
     devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
 
@@ -2896,26 +2818,6 @@ async fn crash_between_mls_install_and_app_settlement_reconciles_idempotently_on
         "startup reconciliation must settle interrupted post-install episode to Healed"
     );
     assert!(st_restarted.rejoin_invitations.is_empty());
-    let tl = timeline_for(&devices.phone_app, "alice", &chat);
-    for id in [&missing_1, &missing_2] {
-        let msg = tl.iter().find(|m| &m.message_id_hex == id).unwrap();
-        assert_eq!(
-            msg.invalidation_status.as_deref(),
-            Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON),
-            "message {id} must be marked undelivered"
-        );
-    }
-    let exported = devices.phone.dev_export_chat_history(&chat).unwrap();
-    for bundle in &exported {
-        let opened = crate::history_bundle::open_history_bundle(
-            &bundle.key,
-            &bundle.ciphertext_sha256,
-            &bundle.ciphertext,
-        )
-        .unwrap();
-        assert!(!opened.events.iter().any(|ev| ev.event.id == missing_1));
-        assert!(!opened.events.iter().any(|ev| ev.event.id == missing_2));
-    }
 }
 
 /// Regression (C5 + L8): Scoped delta vs full history delivery is decided by
@@ -3008,7 +2910,7 @@ async fn scoped_delta_vs_full_history_matched_by_commit_id_across_delayed_confir
         coord_state.delta_history_queued,
         "delayed confirmation >600s must still queue scoped delta history delivery"
     );
-    assert_eq!(coord_state.last_probe_epoch, fork_epoch);
+    assert_eq!(coord_state.last_probe_epoch, Some(fork_epoch));
     assert!(
         cgka_traits::storage::SiblingAddStorage::sibling_adds(&laptop_account)
             .unwrap()
@@ -4345,32 +4247,29 @@ async fn post_accept_commit_confirm_failure_hits_uncertain_post_publish_and_pres
 
 /// Regression (Post-rebase R1 #1): Requesting a second resync while an
 /// unexpired `AwaitingConfirmation` episode with a live rejoin offer is active
-/// must be idempotent (preserving `grant_confirmed_missing_json` and
+/// Regression: Tapping `request_sibling_chat_resync` again while an
+/// `AwaitingConfirmation` offer is live must be idempotent (preserving
 /// `pending_offer_welcome_id_hex`), so confirming the offer still settles to
-/// `Healed` and marks confirmed-missing fork-local own messages undelivered.
+/// `Healed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resync_during_awaiting_confirmation_preserves_episode_and_undelivered_marking_on_confirm()
-{
+async fn resync_during_awaiting_confirmation_preserves_episode_on_confirm() {
     let clock = ManualSessionClock::from_system_now();
-    let (mut devices, _dg, mut bob, chat, mut phone_cursor, _) =
+    let (mut devices, _dg, _bob, chat, mut phone_cursor, _) =
         setup_linked_chat_with_bob(clock.clone()).await;
     let chat_h = chat_h_hex(&devices.phone, &chat);
 
-    // Phone sends a fork-local own message while partitioned from Laptop.
-    let fork_msg_id = send_chat(&mut devices.phone, &chat, "fork-local-before-second-tap").await;
+    // Uncorroborated laptop advance so sibling recovery lands in AwaitingConfirmation.
     let mut laptop_cursor = published_count(&devices.relay);
-
-    // Bob advances canonical branch (seen by Laptop).
     boxed(|| {
-        bob.client
+        devices
+            .laptop
             .update_group_profile(&chat, Some("awaiting-idempotent-v2"), None)
     })
     .await
     .unwrap();
     boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
 
-    // First resync lands in `AwaitingConfirmation` with `fork_msg_id`
-    // confirmed missing.
+    // First resync lands in `AwaitingConfirmation`.
     boxed(|| devices.phone.request_sibling_chat_resync(&chat))
         .await
         .unwrap();
@@ -4440,9 +4339,7 @@ async fn resync_during_awaiting_confirmation_preserves_episode_and_undelivered_m
         "original AwaitingConfirmation episode must remain intact after transient read failure"
     );
 
-    // Confirming the offer must still settle to `Healed` and mark the
-    // confirmed-missing fork-local own message as undelivered (excluded from
-    // future history exports).
+    // Confirming the offer must still settle to `Healed`.
     let w_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
     let tok = hex::decode(&offer.local_state_token).unwrap();
     let confirmed = boxed(|| devices.phone.confirm_group_rejoin(&w_id, &tok))
@@ -4452,16 +4349,6 @@ async fn resync_during_awaiting_confirmation_preserves_episode_and_undelivered_m
         confirmed.sibling_recovery.as_ref().unwrap().state,
         SiblingChatRecoveryState::Healed,
         "confirming live offer after second resync tap must settle episode to Healed"
-    );
-    let tl = timeline_for(&devices.phone_app, "alice", &chat);
-    let msg = tl
-        .iter()
-        .find(|m| m.message_id_hex == fork_msg_id)
-        .expect("fork-local message preserved in timeline");
-    assert_eq!(
-        msg.invalidation_status.as_deref(),
-        Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON),
-        "fork-local own message must still be marked undelivered after second resync tap"
     );
 }
 
@@ -5008,7 +4895,7 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
         );
     }
 
-    // Subcase B: Corroborated sibling + fork-local own message.
+    // Subcase B: Corroborated sibling + post-probe own message blocks auto-install.
     {
         let clock = ManualSessionClock::from_system_now();
         let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
@@ -5024,16 +4911,6 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
         .unwrap();
         boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
 
-        // Phone sends a fork-local own message while partitioned from `chat`
-        // (advance laptop's cursor past `chat_h` so laptop never receives it).
-        let fork_msg_id = send_chat(&mut devices.phone, &chat, "fork-local own message").await;
-        let _ = deliver_excluding_group(
-            &mut devices.laptop,
-            &devices.relay,
-            &mut laptop_cursor,
-            &chat_h,
-        )
-        .await;
         let stuck_epoch = devices.phone.runtime.group_record(&chat).unwrap().epoch;
         park_epoch_gap_needs_deep_repair(
             &devices.phone_app,
@@ -5055,7 +4932,12 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
             .next_due_at
             .unwrap();
         clock.advance_secs(due_at - t0);
+        // Phone launches automatic probe...
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        // ...and then sends a post-probe own message at the probed epoch before
+        // the offer/welcome arrives!
+        let _post_probe_msg_id =
+            send_chat(&mut devices.phone, &chat, "post-probe own message").await;
         drive_recovery_until_state(
             (&mut devices.phone, &mut phone_cursor),
             (&mut devices.laptop, &mut laptop_cursor),
@@ -5072,12 +4954,12 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
         assert_eq!(
             sr.state,
             SiblingChatRecoveryState::AwaitingConfirmation,
-            "fork-local own message must block Phase 2 auto-install"
+            "post-probe own message must block Phase 2 auto-install"
         );
+        assert!(sr.delivery_unverified);
         assert_eq!(status.rejoin_invitations.len(), 1);
-        assert!(sr.confirmed_missing_own_message_ids.contains(&fork_msg_id));
 
-        // Explicit confirm installs and marks the fork-local own message undelivered.
+        // Explicit confirm installs cleanly.
         let offer = &status.rejoin_invitations[0];
         let welcome_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
         let token = hex::decode(&offer.local_state_token).unwrap();
@@ -5093,14 +4975,6 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
                 .unwrap()
                 .state,
             SiblingChatRecoveryState::Healed
-        );
-        let fork_row = timeline_for(&devices.phone_app, "alice", &chat)
-            .into_iter()
-            .find(|m| m.message_id_hex == fork_msg_id)
-            .expect("fork-local message preserved");
-        assert_eq!(
-            fork_row.invalidation_status.as_deref(),
-            Some(SIBLING_RECOVERY_FORK_UNDELIVERED_REASON)
         );
     }
 
@@ -5993,9 +5867,9 @@ async fn phase2_coordinator_rate_cap_uses_independent_reservations_and_enforces_
         let phone_slot = slot_of(phone);
         let laptop_slot = slot_of(laptop);
         let now = phone.wall_now_seconds();
-        let (probe_msg, tok) = phone
+        let (probe_msg, tok, _) = phone
             .runtime
-            .build_sibling_recovery_probe(chat, req_id, now + 60, Vec::new(), false)
+            .build_sibling_recovery_probe(chat, req_id, now + GRANT_TTL_SECS)
             .unwrap();
         let probe_ev = phone
             .device_group_event(KIND_SIBLING_RECOVERY, probe_msg.encode().unwrap())
@@ -6016,23 +5890,26 @@ async fn phase2_coordinator_rate_cap_uses_independent_reservations_and_enforces_
             .runtime
             .evaluate_sibling_recovery_probe(chat, &roster, phone_slot, probe)
             .unwrap();
-        let source = match eval {
-            marmot_session::SiblingRecoveryProbeEvaluation::Eligible { source, .. } => source,
+        let coordinator_key_hash = match eval {
+            marmot_session::SiblingRecoveryProbeEvaluation::Eligible {
+                coordinator_key_hash,
+                ..
+            } => coordinator_key_hash,
             other => panic!("expected eligible probe eval, got {other:?}"),
         };
         let (kp, _kp_ref) = phone
             .runtime
-            .issue_sibling_recovery_key_package(chat, &laptop_slot)
+            .issue_sibling_recovery_key_package(chat, &laptop_slot, true)
             .unwrap();
         let grant = phone
             .runtime
             .sign_sibling_recovery_grant(
                 chat,
                 laptop_slot,
+                coordinator_key_hash,
                 req_id,
                 now + GRANT_TTL_SECS,
                 &tok,
-                &source,
                 &kp,
             )
             .unwrap();
@@ -6726,5 +6603,938 @@ async fn phase2_reparked_epoch_gap_preserves_a21_budget_and_enforces_fresh_jitte
             .unwrap(),
         None,
         "exhausted auto_state must never wake or rearm on another gap re-park"
+    );
+}
+
+/// Wave 1B regression: calling `request_sibling_chat_resync` with a nonexistent
+/// `group_id` returns `AppError::UnknownGroup` rather than
+/// `not_trusted_device_group` or `Storage(NotFound)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_sibling_chat_resync_unknown_group_returns_unknown_group() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, _bob, _chat, _phone_cursor, _laptop_cursor) =
+        setup_linked_chat_with_bob(clock).await;
+    let missing_gid = GroupId::new(vec![0xfe; 16]);
+    let err = boxed(|| devices.phone.request_sibling_chat_resync(&missing_gid))
+        .await
+        .expect_err("nonexistent group_id must fail with UnknownGroup");
+    assert!(
+        matches!(err, AppError::UnknownGroup(_)),
+        "expected AppError::UnknownGroup, got: {err:?}"
+    );
+}
+
+/// Wave 1B mixed-version fail-closed & non-empty tags test:
+/// 1. Delivering a `kind 479` event carrying non-empty `tags` is rejected
+///    fail-closed with zero state mutation.
+/// 2. Delivering exact pre-`#574` (`0.26.0-rc.3`) wire payloads (`probe`
+///    missing `"v": 1` with `recent_own_message_ids`, `type: "probe_response"`,
+///    old `grant` with `source`, old `recovery_welcome` with `welcome` string)
+///    over the trusted device group is unconditionally rejected with zero
+///    coordinator/episode state mutation and zero silent downgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_empty_tags_and_legacy_572_wire_payloads_rejected_fail_closed_with_zero_state_mutation()
+{
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg, mut bob, chat, _phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("legacy-wire-v2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    let chat_hex = hex::encode(chat.as_slice());
+    let laptop_store = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage();
+    let phone_slot_hex = own_slot(&devices.phone);
+    let now = devices.phone.wall_now_seconds();
+
+    // 1. Valid #574 v1 probe payload sent WITH non-empty app-event tags -> rejected!
+    let (valid_probe, _, _) = devices
+        .phone
+        .runtime
+        .build_sibling_recovery_probe(&chat, [0xa1; 32], now + GRANT_TTL_SECS)
+        .unwrap();
+    let tagged_event = cgka_traits::app_event::MarmotAppEvent::new(
+        hex::encode(devices.phone.runtime.self_id().as_slice()),
+        now,
+        KIND_SIBLING_RECOVERY,
+        vec![vec!["p".into(), "00".repeat(32)]],
+        valid_probe.encode().unwrap(),
+    );
+    let dg_pin = devices.phone.runtime.epoch_pin(&dg).unwrap();
+    boxed(|| {
+        devices
+            .phone
+            .send_device_group_event_at(&dg, tagged_event, Some(dg_pin))
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let mark_before = published_count(&devices.relay);
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert_eq!(
+        published_count(&devices.relay),
+        mark_before,
+        "non-empty tags on kind 479 must be rejected with zero outbound offer"
+    );
+    assert!(
+        laptop_store
+            .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+            .unwrap()
+            .is_none(),
+        "non-empty tags must cause zero coordinator state mutation"
+    );
+
+    // 2. Legacy #572 / 0.26.0-rc.3 wire payloads delivered over the device group
+    //    must all be unconditionally rejected with zero state mutation!
+    let legacy_payloads = [
+        // Pre-#574 probe (missing "v": 1, carries recent_own_message_ids & unrecoverable)
+        serde_json::json!({
+            "type": "probe",
+            "group_id": chat_hex,
+            "request_id": "a2".repeat(32),
+            "expires_at": now + 300,
+            "epoch": 0,
+            "epoch_authenticator_hash": "11".repeat(32),
+            "device_key_hash": "22".repeat(32),
+            "recent_own_message_ids": [],
+            "recent_own_message_ids_truncated": false,
+            "unrecoverable": false
+        })
+        .to_string(),
+        // Pre-#574 probe_response
+        serde_json::json!({
+            "type": "probe_response",
+            "group_id": chat_hex,
+            "request_id": "a3".repeat(32),
+            "expires_at": now + 300,
+            "source": { "epoch": 1, "leaf_index": 0 },
+            "already_converged": false,
+            "corroborated_by_other_account": true,
+            "local_history_floor_epoch": 0,
+            "local_history_floor_timestamp": 0,
+            "missing_own_message_ids": []
+        })
+        .to_string(),
+        // Pre-#574 grant (missing "v": 1, carries source & requester_unrecoverable)
+        serde_json::json!({
+            "type": "grant",
+            "group_id": chat_hex,
+            "request_id": "a4".repeat(32),
+            "expires_at": now + 300,
+            "to": own_slot(&devices.laptop),
+            "source": { "epoch": 1, "leaf_index": 0 },
+            "key_package": "AAAA",
+            "device_signature": "AAAA",
+            "requester_unrecoverable": false
+        })
+        .to_string(),
+        // Duplicate JSON member key in v1 probe
+        format!(
+            "{{\"v\":1,\"v\":1,\"type\":\"probe\",\"group_id\":\"{chat_hex}\",\"request_id\":\"{}\",\"expires_at\":{},\"old_device_key_hash\":\"{}\",\"epoch\":0,\"epoch_authenticator_hash\":\"{}\"}}",
+            "a5".repeat(32),
+            now + 300,
+            "22".repeat(32),
+            "11".repeat(32),
+        ),
+    ];
+
+    for payload in legacy_payloads {
+        let ev = devices
+            .phone
+            .device_group_event(KIND_SIBLING_RECOVERY, payload)
+            .unwrap();
+        let pin = devices.phone.runtime.epoch_pin(&dg).unwrap();
+        boxed(|| devices.phone.send_device_group_event_at(&dg, ev, Some(pin)))
+            .await
+            .unwrap();
+    }
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let mark_legacy = published_count(&devices.relay);
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert_eq!(
+        published_count(&devices.relay),
+        mark_legacy,
+        "legacy #572 and duplicate-key payloads must produce zero outbound responses"
+    );
+    assert!(
+        laptop_store
+            .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+            .unwrap()
+            .is_none(),
+        "legacy #572 and duplicate-key payloads must cause zero coordinator state mutation"
+    );
+}
+
+/// Wave 1B scoped delta `kind 473` precondition test:
+/// `can_queue_sibling_recovery_delta_history` skips `kind 473` when
+/// `group_id.len() > 256` bytes (even though `kind 479` supports `1..=1024`
+/// byte group ids), when `bring_history == false`, or when `history_key` is
+/// absent, while permitting it for valid `1..=256` byte chats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_delta_history_preconditions_gate_group_id_over_256_bytes_and_roster_settings() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, _bob, chat, _phone_cursor, _laptop_cursor) =
+        setup_linked_chat_with_bob(clock).await;
+    let mut exchange = devices.laptop.device_group_exchange().unwrap().unwrap();
+    let phone_slot = slot_of(&devices.phone);
+
+    // Valid <= 256-byte chat with bring_history=true and history_key present -> allowed.
+    assert!(
+        devices
+            .laptop
+            .can_queue_sibling_recovery_delta_history(&exchange, &chat, &phone_slot)
+            .unwrap(),
+        "valid <=256-byte chat with bring_history=true and history_key must allow scoped delta"
+    );
+
+    // group_id > 256 bytes (257 bytes) -> MUST skip scoped kind 473 delta!
+    let oversize_gid = GroupId::new(vec![0xab; 257]);
+    assert!(
+        !devices
+            .laptop
+            .can_queue_sibling_recovery_delta_history(&exchange, &oversize_gid, &phone_slot)
+            .unwrap(),
+        "group_id > 256 bytes must never queue scoped kind 473 delta history"
+    );
+
+    // bring_history == false -> MUST skip scoped kind 473 delta!
+    exchange
+        .roster
+        .devices
+        .get_mut(&phone_slot)
+        .unwrap()
+        .settings
+        .bring_history = false;
+    assert!(
+        !devices
+            .laptop
+            .can_queue_sibling_recovery_delta_history(&exchange, &chat, &phone_slot)
+            .unwrap(),
+        "bring_history=false must skip scoped kind 473 delta history"
+    );
+
+    // Missing history_key -> MUST skip scoped kind 473 delta!
+    exchange
+        .roster
+        .devices
+        .get_mut(&phone_slot)
+        .unwrap()
+        .settings
+        .bring_history = true;
+    exchange
+        .roster
+        .devices
+        .get_mut(&phone_slot)
+        .unwrap()
+        .history_key = None;
+    assert!(
+        !devices
+            .laptop
+            .can_queue_sibling_recovery_delta_history(&exchange, &chat, &phone_slot)
+            .unwrap(),
+        "missing history_key must skip scoped kind 473 delta history"
+    );
+}
+
+/// Regression test (review finding): delivering an overlapping second `probe` B
+/// between `grant` A and coordinator maintenance MUST NOT overwrite grant A's
+/// stored probe/offer terms (corroboration, `request_id`, or `last_probe_epoch`
+/// delta-history floor); maintenance still stages grant A with grant A's
+/// original terms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_probe_b_between_grant_a_and_maintenance_preserves_grant_a_terms() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    // Advance laptop + bob by 2 epochs so laptop is corroborated strictly above
+    // phone's epoch 1.
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("canonical-overlap-1"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("canonical-overlap-2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    let phone_slot = slot_of(&devices.phone);
+    let laptop_slot = slot_of(&devices.laptop);
+    let chat_hex = hex::encode(chat.as_slice());
+    let phone_slot_hex = hex::encode(phone_slot);
+
+    // Phone starts manual recovery (Probe A) -> Laptop emits Offer A -> Phone emits Grant A.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    let ep_a = devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .sibling_recovery_episode(&chat_hex)
+        .unwrap()
+        .expect("probe A episode");
+    let req_a = ep_a.request_id;
+    let epoch_a = ep_a.local_epoch;
+
+    // Deliver Probe A to laptop (sends Offer A) and Offer A to phone (sends Grant A).
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+    // Deliver Grant A to laptop (queues pending_grant_json), WITHOUT running
+    // laptop's maintenance yet!
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let coord_after_grant_a = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+        .unwrap()
+        .expect("coordinator state after grant A");
+    assert_eq!(coord_after_grant_a.last_request_id, Some(req_a));
+    assert!(coord_after_grant_a.pending_grant_json.is_some());
+    assert!(coord_after_grant_a.last_offer_corroborated);
+
+    // Now inject an overlapping Probe B (different request_id and bogus higher
+    // probe epoch = 99) from phone on the device group BEFORE laptop runs
+    // maintenance!
+    let req_b = [0x9du8; 32];
+    let probe_b = cgka_engine::sibling_recovery::SiblingRecoveryMessage::Probe(
+        cgka_engine::sibling_recovery::SiblingRecoveryProbe {
+            group_id: chat.clone(),
+            request_id: req_b,
+            expires_at: clock.wall_secs().saturating_add(600),
+            old_device_key_hash: ep_a.old_device_key_hash,
+            tip: Some(cgka_engine::sibling_recovery::SiblingRecoveryProbeTip {
+                epoch: cgka_traits::types::EpochId(99),
+                epoch_authenticator_hash: [0xee; 32],
+            }),
+        },
+    )
+    .encode()
+    .unwrap();
+    let probe_b_event = devices
+        .phone
+        .device_group_event(
+            cgka_engine::sibling_recovery::KIND_SIBLING_RECOVERY,
+            probe_b,
+        )
+        .unwrap();
+    let _ = boxed(|| devices.phone.send_device_group_event(&dg, probe_b_event))
+        .await
+        .unwrap();
+
+    // Deliver Probe B to laptop BEFORE maintenance runs.
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    let coord_after_probe_b = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+        .unwrap()
+        .expect("coordinator state after probe B");
+    assert_eq!(
+        coord_after_probe_b.last_request_id,
+        Some(req_a),
+        "overlapping probe B must NOT overwrite grant A's request_id"
+    );
+    assert_eq!(
+        coord_after_probe_b.last_probe_epoch,
+        Some(epoch_a),
+        "overlapping probe B must NOT overwrite grant A's probed epoch"
+    );
+    assert!(
+        coord_after_probe_b.last_offer_corroborated,
+        "overlapping probe B must NOT overwrite grant A's corroboration flag"
+    );
+    assert!(coord_after_probe_b.pending_grant_json.is_some());
+
+    // Now run laptop maintenance -> Grant A stages cleanly with Grant A's
+    // original terms and phone heals!
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+    let status = devices.phone.group_recovery_status(&chat).unwrap();
+    let sr = status.sibling_recovery.as_ref().unwrap();
+    assert_eq!(sr.state, SiblingChatRecoveryState::Healed);
+    let _ = laptop_slot;
+}
+
+/// Regression test (`codex` review finding): a second overlapping `probe B`
+/// arriving BEFORE `grant A` arrives MUST NOT overwrite `offer A`'s retained
+/// terms, and replaying `probe A` after `probe B` MUST NOT emit a duplicate
+/// offer for `request_id A`. The sequence
+/// `probe A -> offer A -> probe B -> offer B -> probe A (replay) -> grant A`
+/// must still accept and stage `grant A` cleanly!
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_preserves_unexpired_offer_across_overlapping_probe_before_grant_arrives() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("overlap-before-grant"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    // 1. Phone emits Probe A -> Laptop sends Offer A.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    let ep_a = devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .sibling_recovery_episode(&hex::encode(chat.as_slice()))
+        .unwrap()
+        .expect("episode A");
+    let req_a = ep_a.request_id;
+    let old_key_hash_a = ep_a.old_device_key_hash;
+
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    // Deliver Offer A to phone (still in settle window, Grant A NOT sent yet!).
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+
+    // 2. Inject overlapping Probe B (distinct request_id) BEFORE Grant A arrives!
+    let req_b = [0x9eu8; 32];
+    let probe_b = cgka_engine::sibling_recovery::SiblingRecoveryMessage::Probe(
+        cgka_engine::sibling_recovery::SiblingRecoveryProbe {
+            group_id: chat.clone(),
+            request_id: req_b,
+            expires_at: clock.wall_secs().saturating_add(600),
+            old_device_key_hash: old_key_hash_a,
+            tip: Some(cgka_engine::sibling_recovery::SiblingRecoveryProbeTip {
+                epoch: cgka_traits::EpochId(99),
+                epoch_authenticator_hash: [0xee; 32],
+            }),
+        },
+    );
+    let probe_b_json = probe_b.encode().unwrap();
+    boxed(|| {
+        devices
+            .phone
+            .send_device_group_message(&dg, KIND_SIBLING_RECOVERY, probe_b_json.clone())
+    })
+    .await
+    .unwrap();
+    let count_before_probe_b = published_count(&devices.relay);
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert!(
+        published_count(&devices.relay) > count_before_probe_b,
+        "coordinator should still answer fresh probe B without locking out retries"
+    );
+
+    // 3. Replay Probe A after Probe B -> coordinator must NOT emit a second
+    //    offer for `req_a` while `req_a` is unexpired!
+    let probe_a_replay = cgka_engine::sibling_recovery::SiblingRecoveryMessage::Probe(
+        cgka_engine::sibling_recovery::SiblingRecoveryProbe {
+            group_id: chat.clone(),
+            request_id: req_a,
+            expires_at: ep_a.expires_at,
+            old_device_key_hash: old_key_hash_a,
+            tip: None,
+        },
+    );
+    let probe_a_replay_json = probe_a_replay.encode().unwrap();
+    boxed(|| {
+        devices.phone.send_device_group_message(
+            &dg,
+            KIND_SIBLING_RECOVERY,
+            probe_a_replay_json.clone(),
+        )
+    })
+    .await
+    .unwrap();
+    let count_before_replay = published_count(&devices.relay);
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert_eq!(
+        published_count(&devices.relay),
+        count_before_replay,
+        "replaying probe A after probe B must NOT emit a second offer for request_id A"
+    );
+
+    // 4. Now phone settles Offer A, sends Grant A, and laptop stages & heals!
+    clock.advance_secs(5);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+    let status = devices.phone.group_recovery_status(&chat).unwrap();
+    let sr = status.sibling_recovery.as_ref().unwrap();
+    assert_eq!(
+        sr.state,
+        SiblingChatRecoveryState::Healed,
+        "grant A must still succeed after overlapping probe B arrived before grant A"
+    );
+}
+
+/// Coordinator refuses probes for a group with a winning invitation `decline`
+/// recorded for its current authenticated generation (`invitation_allows_sibling_add`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_refuses_probe_after_winning_invitation_decline() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("canonical-decline"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    // Record an authenticated generation + winning `decline` decision on laptop.
+    let laptop_account = devices.laptop_app.account_storage("alice").unwrap();
+    let chat_hex = hex::encode(chat.as_slice());
+    let generation = [0x77u8; 32];
+    laptop_account
+        .put_invitation_admission(
+            &chat,
+            Some(&cgka_traits::group::InvitationAdmission {
+                generation,
+                created_locally: false,
+                via_welcome: Some(MessageId::new(vec![0x78; 32])),
+            }),
+        )
+        .unwrap();
+    laptop_account
+        .app_storage()
+        .record_invitation_decision(&chat_hex, generation, true)
+        .unwrap();
+
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+
+    // Laptop must NOT record coordinator state or emit any offer!
+    let phone_slot_hex = hex::encode(slot_of(&devices.phone));
+    assert!(
+        laptop_account
+            .app_storage()
+            .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+            .unwrap()
+            .is_none(),
+        "coordinator must refuse probe and write zero coordinator state after winning decline"
+    );
+    // Advance settle window on phone -> NoHealthySibling (zero offers).
+    clock.advance_secs(25);
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    let sr = devices
+        .phone
+        .group_recovery_status(&chat)
+        .unwrap()
+        .sibling_recovery
+        .unwrap();
+    assert_eq!(sr.state, SiblingChatRecoveryState::NoHealthySibling);
+}
+
+/// End-to-end session + NIP-59 transport regression test:
+/// 1. Phone heals a chat using `retain_signer = false` (fresh per-group signing
+///    key `K_fresh != K_device`).
+/// 2. Phone later becomes `Unrecoverable` while Laptop is offline, falls back
+///    to `#2672` NIP-59 account-inbox recovery through `AccountRuntime` and
+///    real `NostrInboxSealer` sealing/unsealing (unpublished `i`-tag / `kind
+///    442` delivery with zero fabricated `KeyPackageSource`), heals, consumes
+///    the `AccountInboxRecovery` tracking record, and resumes messaging.
+/// 3. An unused custom-signer `AccountInboxRecovery` KeyPackage survives a
+///    restart and is cleanly retired (record + OpenMLS bundle + wrap key) by
+///    `sweep_expired_key_package_private_material` once past `expires_at`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_signer_sibling_recovery_then_nip59_inbox_recovery_and_expiry_sweep_through_session()
+{
+    use cgka_traits::storage::{PrivateKeyPackageKind, PrivateKeyPackageStorage as _};
+
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg, mut bob, chat, _initial_phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+
+    // Step 1: Advance Bob + Laptop, then heal Phone via `retain_signer = false`
+    // so Phone's chat leaf now uses a fresh per-group signing key.
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("fresh-signer-nip59"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    let phone_slot = slot_of(&devices.phone);
+    let laptop_slot = slot_of(&devices.laptop);
+    let laptop_exchange = devices.laptop.device_group_exchange().unwrap().unwrap();
+    let req_id = [0xd1; 32];
+    let exp = clock.wall_secs().saturating_add(600);
+
+    let (
+        cgka_engine::sibling_recovery::SiblingRecoveryMessage::Probe(probe),
+        local_token,
+        old_device_key_hash,
+    ) = devices
+        .phone
+        .runtime
+        .build_sibling_recovery_probe(&chat, req_id, exp)
+        .unwrap()
+    else {
+        panic!("expected probe");
+    };
+    let cgka_traits::sibling_recovery::SiblingRecoveryProbeEvaluation::Eligible {
+        coordinator_key_hash,
+        corroborated_by_other_account,
+        ..
+    } = devices
+        .laptop
+        .runtime
+        .evaluate_sibling_recovery_probe(&chat, &laptop_exchange.roster, phone_slot, &probe)
+        .unwrap()
+    else {
+        panic!("expected eligible");
+    };
+    let (kp_fresh, kp_fresh_ref) = devices
+        .phone
+        .runtime
+        .issue_sibling_recovery_key_package(&chat, &laptop_slot, false)
+        .unwrap();
+    let cgka_engine::sibling_recovery::SiblingRecoveryMessage::Grant(grant) = devices
+        .phone
+        .runtime
+        .sign_sibling_recovery_grant(
+            &chat,
+            laptop_slot,
+            coordinator_key_hash,
+            req_id,
+            exp,
+            &local_token,
+            &kp_fresh,
+        )
+        .unwrap()
+    else {
+        panic!("expected grant");
+    };
+    let outcome = boxed(|| {
+        devices
+            .laptop
+            .runtime
+            .stage_and_publish_sibling_recovery_grant(
+                &chat,
+                &laptop_exchange.roster,
+                phone_slot,
+                probe.tip,
+                corroborated_by_other_account,
+                &grant,
+                Some(&dg),
+            )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        marmot_session::SiblingRecoveryPublishOutcome::Published { .. }
+    ));
+    // Deliver the RecoverMembers commit to Bob so Bob's tree reflects Phone's fresh leaf!
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    let owed = devices
+        .laptop
+        .runtime
+        .owed_sibling_recovery_welcomes(cgka_traits::Timestamp(clock.wall_secs()))
+        .unwrap();
+    assert_eq!(owed.len(), 1);
+    let rw = cgka_engine::sibling_recovery::SiblingRecoveryMessage::decode(
+        std::str::from_utf8(&owed[0].content).unwrap(),
+    )
+    .unwrap();
+    let expected = cgka_traits::sibling_recovery::ExpectedSiblingRecoveryGrant {
+        group_id: chat.clone(),
+        request_id: req_id,
+        requester_slot: phone_slot,
+        local_state_token: local_token,
+        old_device_key_hash,
+        coordinator_slot: laptop_slot,
+        coordinator_key_hash,
+        key_package_ref: kp_fresh_ref,
+        expires_at: exp,
+        corroborated_by_other_account,
+        allow_auto_install: true,
+    };
+    let carrier_id = MessageId::new(vec![0xd2; 32]);
+    assert!(matches!(
+        boxed(|| {
+            devices.phone.runtime.join_sibling_recovery_welcome(
+                &carrier_id,
+                laptop_slot,
+                &rw,
+                &expected,
+                None,
+                None,
+            )
+        })
+        .await
+        .unwrap(),
+        cgka_traits::sibling_recovery::SiblingRecoveryJoinOutcome::Installed { .. }
+    ));
+
+    // Step 2: Mark Phone `Unrecoverable` across restart while Laptop stays
+    // offline, let sibling probe time out to `FallbackNip59`, and drive the
+    // full `#2672` NIP-59 handshake with Bob through `AccountRuntime` +
+    // `NostrInboxSealer`!
+    {
+        let store = devices.phone_app.account_storage("alice").unwrap();
+        let mut rec = store.get_group(&chat).unwrap();
+        rec.unrecoverable = true;
+        store.put_group(&rec).unwrap();
+    }
+    drop(devices.phone);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+    let mut phone_cursor = published_count(&devices.relay);
+
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    clock.advance_secs(PROBE_MAX_WAIT_SECS + 5);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::FallbackNip59
+    );
+
+    // Drive Request (Phone -> Bob), Challenge (Bob -> Phone), Grant (Phone -> Bob),
+    // RecoverMembers + NIP-59 Welcome (Bob -> Phone) over the real relay & sealer!
+    let mut saw_account_inbox_recovery_kp = false;
+    let phone_store = devices.phone_app.account_storage("alice").unwrap();
+    for _ in 0..6 {
+        boxed(|| devices.phone.recover_superseded_invites_best_effort()).await;
+        if phone_store
+            .list_issued_private_key_packages()
+            .unwrap()
+            .iter()
+            .any(|rec| {
+                matches!(
+                    &rec.kind,
+                    PrivateKeyPackageKind::AccountInboxRecovery { group_id } if group_id == &chat
+                )
+            })
+        {
+            saw_account_inbox_recovery_kp = true;
+        }
+        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+        boxed(|| bob.client.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        if !devices
+            .phone
+            .runtime
+            .group_record(&chat)
+            .unwrap()
+            .unrecoverable
+        {
+            break;
+        }
+    }
+    assert!(
+        saw_account_inbox_recovery_kp,
+        "AccountRuntime must issue a durably tracked AccountInboxRecovery KeyPackage for the custom-signer chat"
+    );
+    assert!(
+        !devices
+            .phone
+            .runtime
+            .group_record(&chat)
+            .unwrap()
+            .unrecoverable,
+        "Phone must heal from Unrecoverable via #2672 NIP-59 fallback using custom per-group signer"
+    );
+    // Verify the `AccountInboxRecovery` tracking record was consumed on join.
+    assert!(
+        phone_store
+            .list_issued_private_key_packages()
+            .unwrap()
+            .iter()
+            .all(|rec| !matches!(rec.kind, PrivateKeyPackageKind::AccountInboxRecovery { .. })),
+        "consumed AccountInboxRecovery KeyPackage record must be deleted on join"
+    );
+
+    // Confirm Phone can send post-heal messages to Bob!
+    let msg_id = send_chat(&mut devices.phone, &chat, "healed through NIP-59 i-tag").await;
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    assert!(
+        timeline_for(&bob.app, "bob", &chat)
+            .iter()
+            .any(|m| m.message_id_hex == msg_id),
+        "Bob must receive post-heal message from Phone"
+    );
+
+    // Step 3: Restart + expiry sweep regression test for an unanswered
+    // custom-signer `AccountInboxRecovery` KeyPackage issued via `AccountRuntime`.
+    clock.advance_secs(700);
+    {
+        let mut rec = phone_store.get_group(&chat).unwrap();
+        rec.unrecoverable = true;
+        phone_store.put_group(&rec).unwrap();
+    }
+    drop(devices.phone);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+    phone_cursor = published_count(&devices.relay);
+
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    clock.advance_secs(PROBE_MAX_WAIT_SECS + 5);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    // Request -> Bob -> Challenge -> Phone issues Grant + AccountInboxRecovery KP,
+    // then Bob never answers (unanswered recovery).
+    boxed(|| devices.phone.recover_superseded_invites_best_effort()).await;
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    boxed(|| bob.client.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    boxed(|| devices.phone.recover_superseded_invites_best_effort()).await;
+
+    let tracked = phone_store
+        .list_issued_private_key_packages()
+        .unwrap()
+        .into_iter()
+        .find(|rec| {
+            matches!(
+                &rec.kind,
+                PrivateKeyPackageKind::AccountInboxRecovery { group_id } if group_id == &chat
+            )
+        })
+        .expect("unanswered recovery must durably track its AccountInboxRecovery KeyPackage");
+    let unused_ref = tracked.key_package_ref.clone();
+    let unused_not_after = tracked.not_after;
+
+    // Restart Phone, advance clock past `unused_not_after`, and run expiry sweep!
+    drop(devices.phone);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+    let advance = unused_not_after
+        .saturating_sub(clock.wall_secs())
+        .saturating_add(5);
+    clock.advance_secs(advance);
+    let swept = devices
+        .phone
+        .runtime
+        .sweep_expired_key_package_private_material()
+        .unwrap();
+    assert!(
+        swept >= 1,
+        "expiry sweep across restart must retire the expired AccountInboxRecovery KeyPackage"
+    );
+    assert!(
+        phone_store
+            .issued_private_key_package(&unused_ref)
+            .unwrap()
+            .is_none(),
+        "expired AccountInboxRecovery record must be removed after sweep"
+    );
+    assert!(
+        cgka_traits::storage::KeyPackageBundleStorage::welcome_wrap_key(&phone_store, &unused_ref)
+            .unwrap()
+            .is_none(),
+        "expired AccountInboxRecovery 0x8014 welcome wrap key must be removed after sweep"
     );
 }

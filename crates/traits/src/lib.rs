@@ -161,8 +161,13 @@ pub use ratchet_tree_reference::{
 };
 pub use sibling_recovery::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
-    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SiblingRecoveryIneligibleReason,
-    SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation, SiblingRecoveryStageOutcome,
+    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, MAX_SIBLING_RECOVERY_GROUP_ID_BYTES,
+    MAX_SIBLING_RECOVERY_JSON_INTEGER, MAX_SIBLING_RECOVERY_KEY_PACKAGE_BYTES,
+    MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS, SIBLING_RECOVERY_GRANT_TBS_DOMAIN,
+    SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WIRE_VERSION,
+    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryStageOutcome, sibling_recovery_grant_tbs,
 };
 pub use storage::{
     CommittedMembers, CommittedRoster, CommittedRosterStorage, CommittedRosterWrite,

@@ -329,13 +329,19 @@ impl AppClient {
                 SiblingWelcomeAdmission::NotAddressed => Ok(()),
                 SiblingWelcomeAdmission::Refused(refused) => Err(refused),
             },
-            KIND_SIBLING_RECOVERY => self.receive_sibling_recovery_message(
-                group_id,
-                message_id,
-                sender,
-                message.created_at,
-                &message.content,
-            ),
+            KIND_SIBLING_RECOVERY => {
+                if !message.tags.is_empty() {
+                    Err(AppError::DeviceGroupRefused("non_empty_tags"))
+                } else {
+                    self.receive_sibling_recovery_message(
+                        group_id,
+                        message_id,
+                        sender,
+                        message.created_at,
+                        &message.content,
+                    )
+                }
+            }
             KIND_HISTORY_DELIVERY => {
                 self.receive_history_delivery(group_id, &message.id, sender, &message.content)
             }

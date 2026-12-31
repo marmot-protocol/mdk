@@ -745,45 +745,72 @@ where
                         continue;
                     }
                     // The grant's KeyPackage must be in the group's suite,
-                    // signed by this device's leaf key there.
-                    let ciphersuite = self.session.group_ciphersuite_id(&record.group_id)?;
-                    if ciphersuite != DEFAULT_CIPHERSUITE_ID {
-                        if !self.secondary_publish_permitted(ciphersuite)? {
-                            continue;
+                    // signed by this device's leaf key there. When the chat
+                    // uses a custom per-group signer (for example after a
+                    // `retain_signer = false` sibling recovery join), issue an
+                    // unpublished durably-tracked `AccountInboxRecovery`
+                    // KeyPackage (`source = None`, delivered via NIP-59 `i` tag
+                    // or PQ `kind 442`) without overwriting the device's
+                    // primary published `kind 443` slot.
+                    let (key_package, custom_kp_ref) = if let Some((custom_kp, kp_ref)) = self
+                        .session
+                        .engine
+                        .fresh_group_recovery_key_package(&record.group_id, record.expires_at)?
+                    {
+                        (custom_kp, Some(kp_ref))
+                    } else {
+                        let ciphersuite = self.session.group_ciphersuite_id(&record.group_id)?;
+                        if ciphersuite != DEFAULT_CIPHERSUITE_ID {
+                            if !self.secondary_publish_permitted(ciphersuite)? {
+                                continue;
+                            }
+                        } else if self.key_package_announcement_group().is_some() {
+                            output.extend(self.announce_fresh_key_package_holding(held).await?);
+                            if let Some(pending) = self
+                                .session
+                                .key_package_lifecycle()?
+                                .and_then(|state| state.pending_replacement)
+                                && !self.key_package_announced(&pending.key_package_ref)?
+                            {
+                                continue;
+                            }
                         }
-                    } else if self.key_package_announcement_group().is_some() {
-                        output.extend(self.announce_fresh_key_package_holding(held).await?);
-                        if let Some(pending) = self
-                            .session
-                            .key_package_lifecycle()?
-                            .and_then(|state| state.pending_replacement)
-                            && !self.key_package_announced(&pending.key_package_ref)?
-                        {
-                            continue;
-                        }
-                    }
-                    let mut key_package = self.publish_fresh_key_package_for(ciphersuite).await?;
-                    let event_id = self
-                        .key_package_maintenance_status_for(ciphersuite)?
-                        .and_then(|state| state.authored_event_id)
-                        .ok_or_else(|| {
-                            EngineError::Backend(
-                                "published recovery KeyPackage has no event provenance".into(),
-                            )
-                        })?;
-                    // Direct grants bypass directory decoding, which normally
-                    // attaches the event reference required by a NIP-59 Welcome.
-                    key_package.source = Some(cgka_traits::KeyPackageSource { event_id });
+                        let mut key_package =
+                            self.publish_fresh_key_package_for(ciphersuite).await?;
+                        let event_id = self
+                            .key_package_maintenance_status_for(ciphersuite)?
+                            .and_then(|state| state.authored_event_id)
+                            .ok_or_else(|| {
+                                EngineError::Backend(
+                                    "published recovery KeyPackage has no event provenance".into(),
+                                )
+                            })?;
+                        // Direct grants bypass directory decoding, which normally
+                        // attaches the event reference required by a NIP-59 Welcome.
+                        key_package.source = Some(cgka_traits::KeyPackageSource { event_id });
+                        (key_package, None)
+                    };
                     record.message.body = GroupRecoveryBody::Grant {
                         source,
                         key_package,
                         device_signature: Vec::new(),
                     };
-                    let signature = self.session.engine.sign_group_recovery(
+                    let signature = match self.session.engine.sign_group_recovery(
                         &record.group_id,
                         &record.peer,
                         &record.message,
-                    )?;
+                    ) {
+                        Ok(sig) => sig,
+                        Err(err) => {
+                            if let Some(kp_ref) = custom_kp_ref.as_deref() {
+                                let _ = self
+                                    .session
+                                    .engine
+                                    .abandon_group_recovery_key_package(&record.group_id, kp_ref);
+                            }
+                            return Err(err.into());
+                        }
+                    };
                     if let GroupRecoveryBody::Grant {
                         device_signature, ..
                     } = &mut record.message.body
@@ -792,7 +819,15 @@ where
                     }
                     record.phase = Phase::Grant;
                     record.outbound = None;
-                    self.store_recovery(&record)?;
+                    if let Err(err) = self.store_recovery(&record) {
+                        if let Some(kp_ref) = custom_kp_ref.as_deref() {
+                            let _ = self
+                                .session
+                                .engine
+                                .abandon_group_recovery_key_package(&record.group_id, kp_ref);
+                        }
+                        return Err(err.into());
+                    }
                 }
             } else if record.phase == Phase::Publishing {
                 if !self.recovery_commit_withdrawn(&record)? {

@@ -742,7 +742,8 @@ impl<S: StorageProvider> Engine<S> {
             Some(parameters) => parameters,
             None => self.own_commit_leaf_parameters(mls_group, &proposals)?,
         };
-        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let signer_kp = self.group_signer_key_pair(mls_group)?;
+        let signer = signer_kp.signer(&self.crypto);
         let mut builder = mls_group
             .commit_builder()
             .consume_proposal_store(consume_pending)

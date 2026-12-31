@@ -1,5 +1,5 @@
 //! Trusted device-group sibling chat healing (`kind 479`, `marmot-protocol/mdk#5252`,
-//! `marmot-protocol/marmot#572`).
+//! `marmot-protocol/marmot#574` wire v1).
 //!
 //! Coordinates the Phase 1 and Phase 2 protocol driver across requester and
 //! coordinator devices inside the account's trusted device group:
@@ -10,39 +10,36 @@
 //!    finite durable episode budget `MAX_AUTOMATIC_EPISODES = 2` per
 //!    `(group_id, stalled_epoch, local_state_token)`, disabled under
 //!    `CursorPersistence::Frozen` / `MaintenancePasses::Frozen`) broadcast a
-//!    read-only `Probe` containing the requester's local
-//!    `(epoch, epoch_authenticator_hash, device_key_hash)` and up to 64 recent
-//!    own sent message ids.
+//!    read-only `probe` (`"v": 1`) containing `old_device_key_hash` and
+//!    `(epoch, epoch_authenticator_hash)` (or `null, null` for `Unrecoverable`).
 //! 2. **Coordinators** evaluate settled MLS state
-//!    (`evaluate_sibling_recovery_probe`) AND local epoch-gap stall state
-//!    (`epoch_gap_open_since`), compute their local history floor and missing
-//!    own-message subset, and reply with `ProbeResponse` (`already_converged`
-//!    with zero Commit/Welcome when already at canonical tip).
+//!    (`evaluate_sibling_recovery_probe`), winning `decline` holds, and local
+//!    epoch-gap stall state (`epoch_gap_open_since`), durably retain the probe
+//!    and offer terms, and reply with `offer` (`already_converged` with zero
+//!    Commit/Welcome when already at canonical tip).
 //! 3. **Requester settle window** waits 4 s after the first corroborated
-//!    response (up to 20 s total if none yet, or closes immediately once every
+//!    offer (up to 20 s total if none yet, or closes immediately once every
 //!    roster sibling has replied), ranks candidates by
 //!    `(corroborated > uncorroborated, highest epoch, lowest DeviceSlotId)`,
-//!    classifies fork-local own messages against the winner's history floor,
-//!    durably persists ONE self-signed `Grant` before sending (preventing
-//!    duplicate grants across crash/restart), and transmits it.
+//!    durably persists ONE self-signed `grant` (over canonical
+//!    `SiblingRecoveryGrantTBS`) before sending, and transmits it.
 //! 4. **Coordinator staging** enforces BOTH a durable 600 s per-`(group, target)`
 //!    Commit cooldown AND a durable rolling-window per-group Commit rate cap
-//!    across all requesters, publishes one atomic `RecoverMembers` Commit via
+//!    across all requesters, resolves `old_device_key_hash` on the current
+//!    settled epoch, publishes one atomic `RecoverMembers` Commit via
 //!    `stage_and_publish_sibling_recovery_grant` (Policy A Blossom ratchet-tree
-//!    upload when oversized), delivers `RecoveryWelcome` pinned to the device
-//!    group, and queues a scoped delta `KIND_HISTORY_DELIVERY` on confirmation.
-//! 5. **Requester admission** validates `RecoveryWelcome` against the durable
-//!    `Grant`, fetches external `SiblingWelcomeV4` ratchet trees off-worker
-//!    when present, auto-installs only on `Unrecoverable` or corroborated clean
-//!    forks with `authored_group_mutation == Some(false)` (otherwise landing
-//!    in `rejoin_invitations` for explicit `confirm_group_rejoin`), and marks
-//!    ONLY confirmed-missing covered fork-local own messages as
-//!    `sibling_recovery_fork_undelivered` on install.
+//!    upload when oversized), delivers `recovery_welcome` pinned to the device
+//!    group, and queues an optional best-effort scoped delta
+//!    `KIND_HISTORY_DELIVERY` on confirmation when history preconditions hold.
+//! 5. **Requester admission** validates `recovery_welcome` against the durable
+//!    `grant` and tentative Welcome checks, fetches external `ratchet_tree`
+//!    references off-worker when present, and auto-installs only on
+//!    `Unrecoverable` or corroborated clean forks with
+//!    `authored_group_mutation == Some(false)` and no post-probe own sends.
 
 use std::collections::HashSet;
 
 use cgka_traits::app_components::DeviceSlotId;
-use cgka_traits::group_recovery::GroupRecoverySource;
 use cgka_traits::message::MessageState;
 use cgka_traits::transport::Timestamp;
 use cgka_traits::{EngineError, EpochId, EpochState, GroupId, MessageId, StorageError};
@@ -51,20 +48,19 @@ use marmot_forensics::{
     SiblingRecoveryTrigger,
 };
 use marmot_session::{
-    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES,
-    SiblingRecoveryCommitStatus, SiblingRecoveryGrant, SiblingRecoveryIneligibleReason,
-    SiblingRecoveryJoinOutcome, SiblingRecoveryMessage, SiblingRecoveryProbe,
-    SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeResponse, SiblingRecoveryPublishOutcome,
-    SiblingRecoveryWelcome,
+    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SiblingRecoveryCommitStatus, SiblingRecoveryGrant,
+    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryMessage,
+    SiblingRecoveryOffer, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryProbeTip, SiblingRecoveryPublishOutcome, SiblingRecoveryWelcome,
 };
 use rand::rngs::SysRng;
 use rand::{Rng as _, RngExt as _, rand_core::UnwrapErr};
 use serde::{Deserialize, Serialize};
 use storage_sqlite::{
-    SIBLING_RECOVERY_FORK_UNDELIVERED_REASON, SiblingRecoveryAutoParkedReason,
-    SiblingRecoveryAutoStateRecord, SiblingRecoveryCoordinatorRecord, SiblingRecoveryEpisodePhase,
-    SiblingRecoveryEpisodeRecord, SiblingRecoveryOwnMessage, SiblingRecoveryTriggerKind,
-    StashedSiblingRecoveryWelcome,
+    SiblingRecoveryAutoParkedReason, SiblingRecoveryAutoStateRecord,
+    SiblingRecoveryCoordinatorRecord, SiblingRecoveryEpisodePhase, SiblingRecoveryEpisodeRecord,
+    SiblingRecoveryTriggerKind, StashedSiblingRecoveryWelcome,
 };
 
 use super::AppClient;
@@ -131,28 +127,31 @@ pub(crate) struct SiblingRecoveryDeclineIntent {
     prior_auto_state: Option<SiblingRecoveryAutoStateRecord>,
 }
 
-/// Queued outbound `ProbeResponse` built synchronously during
+/// Local cap for snapshotting own sent messages at probe time for purely local
+/// post-probe same-epoch send detection (never sent on the wire).
+const LOCAL_PROBE_OWN_BASELINE_LIMIT: usize = 256;
+
+/// Queued outbound `offer` built synchronously during
 /// `observe_device_group_event` and transmitted in `drive_sibling_recovery`.
 #[derive(Clone, Debug)]
-pub(crate) struct PendingSiblingRecoveryProbeResponse {
+pub(crate) struct PendingSiblingRecoveryOffer {
     pub(crate) group_id: GroupId,
     pub(crate) request_id: [u8; 32],
     pub(crate) content_json: String,
     pub(crate) already_converged: bool,
     pub(crate) corroborated: bool,
-    pub(crate) missing_own_count: u64,
     pub(crate) expires_at: u64,
 }
 
-/// One eligible `ProbeResponse` candidate retained in `episode.candidates_json`.
+/// One eligible `offer` candidate retained in `episode.candidates_json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ProbeCandidateRecord {
     coordinator_slot: [u8; 32],
-    source: GroupRecoverySource,
+    coordinator_key_hash: [u8; 32],
+    epoch: u64,
+    epoch_authenticator_hash: [u8; 32],
     corroborated_by_other_account: bool,
-    local_history_floor_epoch: u64,
-    local_history_floor_timestamp: u64,
-    missing_own_message_ids_hex: Vec<String>,
+    offer_expires_at: u64,
 }
 
 /// Durable settle buffer stored in `sibling_recovery_episodes.candidates_json`.
@@ -175,57 +174,84 @@ impl EpisodeSettleState {
     }
 }
 
-/// Classification of the requester's recent own messages against the winning
-/// coordinator's history floor and missing-message report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ForkOwnMessageClassification {
-    confirmed_missing_ids_hex: Vec<String>,
-    delivery_unverified: bool,
-    clean_fork: bool,
+/// Bounded per-`(group_id, requester_slot)` unexpired offer table on the
+/// coordinator so overlapping probes for distinct `request_id`s never
+/// overwrite an unexpired offer before its `grant` arrives and replayed probes
+/// for an already-answered `request_id` never emit a second offer.
+const MAX_COORDINATOR_ACTIVE_OFFERS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CoordinatorOfferRecord {
+    request_id: [u8; 32],
+    probe_epoch: Option<u64>,
+    probe_authenticator_hash: Option<[u8; 32]>,
+    probe_expires_at: u64,
+    probe_old_device_key_hash: [u8; 32],
+    offer_expires_at: u64,
+    offer_coordinator_key_hash: [u8; 32],
+    already_converged: bool,
+    corroborated: bool,
+    staged: bool,
+    refused: bool,
 }
 
-fn classify_fork_local_own_messages(
-    probed: &[SiblingRecoveryOwnMessage],
-    recent_own_truncated: bool,
-    floor_epoch: u64,
-    floor_timestamp: u64,
-    missing_ids_hex: &[String],
-) -> ForkOwnMessageClassification {
-    let missing_set: HashSet<&str> = missing_ids_hex.iter().map(String::as_str).collect();
-    let mut confirmed_missing_ids_hex = Vec::new();
-    let mut delivery_unverified = recent_own_truncated;
+fn decode_active_offers(
+    coord: Option<&SiblingRecoveryCoordinatorRecord>,
+    now: u64,
+) -> Vec<CoordinatorOfferRecord> {
+    let mut offers: Vec<CoordinatorOfferRecord> = coord
+        .and_then(|c| serde_json::from_str(&c.active_offers_json).ok())
+        .unwrap_or_default();
+    offers.retain(|o| now < o.probe_expires_at);
+    offers
+}
 
-    for msg in probed {
-        let covered = msg.source_epoch > floor_epoch
-            || (msg.source_epoch == floor_epoch
-                && (floor_timestamp == 0 || msg.created_at >= floor_timestamp));
-        if !covered {
-            delivery_unverified = true;
-            continue;
+fn encode_active_offers(offers: &[CoordinatorOfferRecord]) -> Result<String, AppError> {
+    serde_json::to_string(offers).map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))
+}
+
+fn mark_coordinator_offer_status(
+    coord: &mut SiblingRecoveryCoordinatorRecord,
+    request_id: Option<[u8; 32]>,
+    staged: bool,
+    refused: bool,
+    now: u64,
+) {
+    if staged {
+        coord.last_offer_staged = true;
+    }
+    if refused {
+        coord.last_offer_refused = true;
+    }
+    let Some(req_id) = request_id else {
+        return;
+    };
+    let mut offers = decode_active_offers(Some(coord), now);
+    if let Some(entry) = offers.iter_mut().find(|o| o.request_id == req_id) {
+        if staged {
+            entry.staged = true;
         }
-        if missing_set.contains(msg.message_id_hex.as_str()) {
-            confirmed_missing_ids_hex.push(msg.message_id_hex.clone());
+        if refused {
+            entry.refused = true;
         }
     }
-
-    let clean_fork =
-        !recent_own_truncated && !delivery_unverified && confirmed_missing_ids_hex.is_empty();
-    ForkOwnMessageClassification {
-        confirmed_missing_ids_hex,
-        delivery_unverified,
-        clean_fork,
+    if let Ok(encoded) = encode_active_offers(&offers) {
+        coord.active_offers_json = encoded;
     }
 }
 
-/// Rank eligible coordinator candidates by
+/// Rank unexpired eligible coordinator candidates by
 /// `(corroborated > uncorroborated, highest epoch, lowest DeviceSlotId)`.
-fn best_candidate(candidates: &[ProbeCandidateRecord]) -> Option<&ProbeCandidateRecord> {
-    candidates.iter().max_by(|a, b| {
-        a.corroborated_by_other_account
-            .cmp(&b.corroborated_by_other_account)
-            .then_with(|| a.source.epoch.0.cmp(&b.source.epoch.0))
-            .then_with(|| b.coordinator_slot.cmp(&a.coordinator_slot))
-    })
+fn best_candidate(candidates: &[ProbeCandidateRecord], now: u64) -> Option<&ProbeCandidateRecord> {
+    candidates
+        .iter()
+        .filter(|c| c.offer_expires_at > now)
+        .max_by(|a, b| {
+            a.corroborated_by_other_account
+                .cmp(&b.corroborated_by_other_account)
+                .then_with(|| a.epoch.cmp(&b.epoch))
+                .then_with(|| b.coordinator_slot.cmp(&a.coordinator_slot))
+        })
 }
 
 fn map_trigger_to_audit(trigger: SiblingRecoveryTriggerKind) -> SiblingRecoveryTrigger {
@@ -318,14 +344,12 @@ fn episode_to_public_status(record: &SiblingRecoveryEpisodeRecord) -> SiblingCha
         SiblingRecoveryTriggerKind::Unrecoverable => SiblingChatRecoveryTrigger::Unrecoverable,
         SiblingRecoveryTriggerKind::Automatic => SiblingChatRecoveryTrigger::Automatic,
     };
-    let confirmed_missing_own_message_ids: Vec<String> =
-        serde_json::from_str(&record.grant_confirmed_missing_json).unwrap_or_default();
     SiblingChatRecoveryStatus {
         state,
         trigger,
         started_at: record.started_at,
         updated_at: record.updated_at,
-        confirmed_missing_own_message_ids,
+        confirmed_missing_own_message_ids: Vec::new(),
         delivery_unverified: record.grant_delivery_unverified,
         requires_admin_resync: record.seen_requires_admin
             || record.phase == SiblingRecoveryEpisodePhase::RequiresAdminResync,
@@ -417,16 +441,16 @@ impl NewEpisode {
             settle_deadline_ms: None,
             local_epoch: self.local_epoch,
             local_state_token: [0u8; 32],
-            recent_own_messages_json: "[]".into(),
-            recent_own_truncated: false,
+            old_device_key_hash: [0u8; 32],
+            probe_sent_own_message_ids_json: "[]".into(),
             unrecoverable: self.unrecoverable,
             attempts_used: self.attempts_used,
             grant_coordinator_slot: None,
+            grant_coordinator_key_hash: None,
             grant_kp_ref: None,
             grant_expires_at: None,
             grant_corroborated: false,
             grant_allow_auto_install: false,
-            grant_confirmed_missing_json: "[]".into(),
             grant_delivery_unverified: false,
             grant_sent: false,
             grant_payload_json: None,
@@ -442,6 +466,7 @@ impl NewEpisode {
 pub(super) fn expected_grant_from_episode(
     group_id: &GroupId,
     episode: &SiblingRecoveryEpisodeRecord,
+    requester_slot: DeviceSlotId,
 ) -> Option<ExpectedSiblingRecoveryGrant> {
     if episode.phase != SiblingRecoveryEpisodePhase::Granted {
         return None;
@@ -449,8 +474,11 @@ pub(super) fn expected_grant_from_episode(
     Some(ExpectedSiblingRecoveryGrant {
         group_id: group_id.clone(),
         request_id: episode.request_id,
+        requester_slot,
         local_state_token: episode.local_state_token,
+        old_device_key_hash: episode.old_device_key_hash,
         coordinator_slot: episode.grant_coordinator_slot?,
+        coordinator_key_hash: episode.grant_coordinator_key_hash?,
         key_package_ref: episode.grant_kp_ref.clone()?,
         expires_at: episode.grant_expires_at?,
         corroborated_by_other_account: episode.grant_corroborated,
@@ -493,34 +521,6 @@ fn is_permanent_unrecoverable_probe_ineligibility(error: &AppError) -> bool {
                 | EngineError::UnsupportedCiphersuite { .. }
         )
     )
-}
-
-fn hex_ids_to_fixed_32(messages: &[SiblingRecoveryOwnMessage]) -> Vec<[u8; 32]> {
-    messages
-        .iter()
-        .filter_map(|msg| {
-            let bytes = hex::decode(&msg.message_id_hex).ok()?;
-            <[u8; 32]>::try_from(bytes).ok()
-        })
-        .collect()
-}
-
-fn coordinator_history_floor(group: &cgka_traits::group::Group) -> (u64, u64) {
-    let install_epoch = group.local_copy_install_epoch.0;
-    let join_epoch = group.join_epoch.0;
-    if install_epoch == 0 && join_epoch == 0 {
-        return (0, 0);
-    }
-    let floor_epoch = if install_epoch > 0 {
-        install_epoch
-    } else {
-        join_epoch
-    };
-    let floor_timestamp = group
-        .local_copy_welcome_created_at
-        .map(|ts| ts.0)
-        .unwrap_or(0);
-    (floor_epoch, floor_timestamp)
 }
 
 impl AppClient {
@@ -641,7 +641,9 @@ impl AppClient {
         if self.is_device_group(&group_id)? {
             return Err(AppError::DeviceGroupRefused("device_group_forbidden"));
         }
-        if !self.runtime.ensure_group_hydrated(&group_id)? {
+        if !self.runtime.ensure_group_hydrated(&group_id)?
+            || self.runtime.group_record(&group_id).is_err()
+        {
             return Err(AppError::UnknownGroup(hex::encode(group_id.as_slice())));
         }
         self.start_sibling_recovery_episode(&group_id, SiblingRecoveryTriggerKind::Manual)
@@ -855,7 +857,7 @@ impl AppClient {
         // `Granted`, or `AwaitingConfirmation` (with a live stored rejoin
         // offer) episode is already active for this chat. This upholds
         // `SiblingRecovery.tla`'s `StartEpisode` precondition and preserves
-        // confirmed-missing fork evidence until the user confirms or declines.
+        // the pending confirmation offer until the user confirms or declines.
         if let Some(existing) = storage.sibling_recovery_episode(&group_id_hex)?
             && self.has_active_sibling_recovery_episode(&account, &existing, now)?
         {
@@ -913,26 +915,31 @@ impl AppClient {
         }
 
         let self_pubkey_hex = hex::encode(self.runtime.self_id().as_slice());
-        let (recent_own, recent_own_truncated) = storage
-            .recent_own_sent_messages_for_sibling_recovery(
-                &group_id_hex,
-                &self_pubkey_hex,
-                MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES,
-            )?;
-        let recent_ids_fixed = hex_ids_to_fixed_32(&recent_own);
-        let probe_expires_at = now.saturating_add(PROBE_MAX_WAIT_SECS);
-        let (probe_msg, local_state_token) = self.runtime.build_sibling_recovery_probe(
-            group_id,
-            request_id,
-            probe_expires_at,
-            recent_ids_fixed,
-            recent_own_truncated,
+        let (baseline_own, _) = storage.recent_own_sent_messages_for_sibling_recovery(
+            &group_id_hex,
+            &self_pubkey_hex,
+            LOCAL_PROBE_OWN_BASELINE_LIMIT,
         )?;
+        let baseline_own_ids: Vec<String> = baseline_own
+            .into_iter()
+            .filter(|msg| msg.source_epoch == group.epoch.0)
+            .map(|msg| msg.message_id_hex)
+            .collect();
+        let probe_sent_own_message_ids_json = serde_json::to_string(&baseline_own_ids)
+            .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
+
+        // Per marmot#574, `offer.expires_at <= probe.expires_at` and
+        // `grant.expires_at <= offer.expires_at` (all capped at <= now + 600),
+        // so `probe.expires_at` carries the 600 s episode horizon while
+        // `settle_deadline_ms` bounds the local 20 s / 4 s settle window.
+        let now_ms = u64::try_from(self.wall_now_ms()).unwrap_or(0);
+        let probe_expires_at = now.saturating_add(GRANT_TTL_SECS);
+        let (probe_msg, local_state_token, old_device_key_hash) = self
+            .runtime
+            .build_sibling_recovery_probe(group_id, request_id, probe_expires_at)?;
         let probe_json = probe_msg
             .encode()
             .map_err(marmot_session::SessionError::from)?;
-        let recent_own_messages_json = serde_json::to_string(&recent_own)
-            .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
 
         // Record durable episode BEFORE publishing the probe (torn-write-free).
         let mut episode = NewEpisode {
@@ -947,9 +954,10 @@ impl AppClient {
         }
         .build()?;
         episode.expires_at = probe_expires_at;
+        episode.settle_deadline_ms = Some(now_ms.saturating_add(PROBE_MAX_WAIT_SECS * 1_000));
         episode.local_state_token = local_state_token;
-        episode.recent_own_messages_json = recent_own_messages_json;
-        episode.recent_own_truncated = recent_own_truncated;
+        episode.old_device_key_hash = old_device_key_hash;
+        episode.probe_sent_own_message_ids_json = probe_sent_own_message_ids_json;
         storage.put_sibling_recovery_episode(&episode)?;
         self.sync_sibling_recovery_nip59_deferrals()?;
 
@@ -1034,8 +1042,8 @@ impl AppClient {
             SiblingRecoveryMessage::Probe(probe) => {
                 self.handle_sibling_recovery_probe(&exchange, sender_slot, probe)
             }
-            SiblingRecoveryMessage::ProbeResponse(response) => {
-                self.handle_sibling_recovery_probe_response(&exchange, sender_slot, response)
+            SiblingRecoveryMessage::Offer(offer) => {
+                self.handle_sibling_recovery_offer(&exchange, sender_slot, offer)
             }
             SiblingRecoveryMessage::Grant(grant) => {
                 self.handle_sibling_recovery_grant(&exchange, sender_slot, grant)
@@ -1058,7 +1066,10 @@ impl AppClient {
         probe: SiblingRecoveryProbe,
     ) -> Result<(), AppError> {
         let now = self.wall_now_seconds();
-        if probe.expires_at <= now || self.is_device_group(&probe.group_id)? {
+        if probe.expires_at <= now
+            || probe.expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS)
+            || self.is_device_group(&probe.group_id)?
+        {
             return Ok(());
         }
         if !self.runtime.ensure_group_hydrated(&probe.group_id)? {
@@ -1070,6 +1081,16 @@ impl AppClient {
             Some(probe.request_id),
             None,
         );
+
+        if !self.invitation_allows_sibling_add(&probe.group_id)? {
+            self.record_coordinator_audit(
+                &probe.group_id,
+                SiblingRecoveryStage::Refused,
+                Some(probe.request_id),
+                Some(SiblingRecoveryReason::GroupTerminal),
+            );
+            return Ok(());
+        }
 
         let group = self.runtime.group_record(&probe.group_id)?;
         // Coordinator must be free of local epoch gaps / stalls in addition to
@@ -1087,18 +1108,55 @@ impl AppClient {
             return Ok(());
         }
 
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let group_id_hex = hex::encode(probe.group_id.as_slice());
+        let requester_slot_hex = hex::encode(requester_slot);
+        let existing_coord =
+            storage.sibling_recovery_coordinator_state(&group_id_hex, &requester_slot_hex)?;
+        let mut active_offers = decode_active_offers(existing_coord.as_ref(), now);
+        // At most one offer per `(sender_slot, group_id, request_id)` retained
+        // through `probe.expires_at` (marmot#574), even if other probes arrived
+        // in between. Also ignore overlapping probes while an unexpired
+        // accepted `grant` for this `(group_id, requester_slot)` is queued for
+        // staging, or when the bounded unexpired-offer table is full.
+        if active_offers
+            .iter()
+            .any(|offer| offer.request_id == probe.request_id)
+            || existing_coord.as_ref().is_some_and(|c| {
+                c.pending_grant_json.is_some()
+                    && c.pending_grant_expires_at.is_some_and(|exp| now < exp)
+            })
+            || active_offers.len() >= MAX_COORDINATOR_ACTIVE_OFFERS
+        {
+            return Ok(());
+        }
+
         let eval = self.runtime.evaluate_sibling_recovery_probe(
             &probe.group_id,
             &exchange.roster,
             requester_slot,
             &probe,
         )?;
-        let (source, already_converged, corroborated_by_other_account) = match eval {
+        let (
+            epoch,
+            epoch_authenticator_hash,
+            coordinator_key_hash,
+            already_converged,
+            corroborated_by_other_account,
+        ) = match eval {
             SiblingRecoveryProbeEvaluation::Eligible {
-                source,
+                epoch,
+                epoch_authenticator_hash,
+                coordinator_key_hash,
                 already_converged,
                 corroborated_by_other_account,
-            } => (source, already_converged, corroborated_by_other_account),
+            } => (
+                epoch,
+                epoch_authenticator_hash,
+                coordinator_key_hash,
+                already_converged,
+                corroborated_by_other_account,
+            ),
             SiblingRecoveryProbeEvaluation::Ineligible { reason } => {
                 self.record_coordinator_audit(
                     &probe.group_id,
@@ -1110,16 +1168,10 @@ impl AppClient {
             }
         };
 
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let group_id_hex = hex::encode(probe.group_id.as_slice());
-        let requester_slot_hex = hex::encode(requester_slot);
-
         // Enforce durable 600 s per-`(group, target)` coordinator cooldown AND
         // durable rolling-window per-group Commit rate cap before advertising
         // eligibility to stage a new commit (still allow `already_converged`
         // so a converged requester immediately learns it is at tip).
-        let existing_coord =
-            storage.sibling_recovery_coordinator_state(&group_id_hex, &requester_slot_hex)?;
         if !already_converged {
             if existing_coord
                 .as_ref()
@@ -1154,94 +1206,114 @@ impl AppClient {
             }
         }
 
-        let probed_ids_hex: Vec<String> = probe
-            .recent_own_message_ids
-            .iter()
-            .map(hex::encode)
-            .collect();
-        let coverage = storage.sibling_recovery_history_coverage(&group_id_hex, &probed_ids_hex)?;
-        let (floor_epoch, floor_timestamp) = coordinator_history_floor(&group);
-        let missing_own_message_ids: Vec<[u8; 32]> = coverage
-            .missing_message_ids_hex
-            .iter()
-            .filter_map(|id_hex| <[u8; 32]>::try_from(hex::decode(id_hex).ok()?).ok())
-            .collect();
-        let missing_own_count = missing_own_message_ids.len() as u64;
+        let offer_expires_at = probe
+            .expires_at
+            .min(now.saturating_add(SIBLING_RECOVERY_MAX_SEND_TTL_SECS));
 
-        // Persist the probed anchor so a subsequent `Grant` from this requester
-        // binds to the exact `(probe_epoch, probe_authenticator_hash)` evaluated.
-        let coord = SiblingRecoveryCoordinatorRecord {
-            group_id_hex: group_id_hex.clone(),
-            requester_slot_hex,
-            last_request_id: Some(probe.request_id),
-            last_probe_epoch: probe.epoch.0,
-            last_probe_authenticator_hash: Some(probe.epoch_authenticator_hash),
-            last_probe_min_own_timestamp: coverage.earliest_event.map(|(_, ts)| ts),
-            commit_started_at: existing_coord.as_ref().and_then(|c| c.commit_started_at),
-            commit_id: existing_coord.as_ref().and_then(|c| c.commit_id.clone()),
-            commit_rate_cap_reservation_id: existing_coord
-                .as_ref()
-                .and_then(|c| c.commit_rate_cap_reservation_id),
-            delta_history_queued: existing_coord
-                .as_ref()
-                .is_some_and(|c| c.delta_history_queued),
-            pending_grant_json: existing_coord
-                .as_ref()
-                .and_then(|c| c.pending_grant_json.clone()),
-            pending_grant_expires_at: existing_coord
-                .as_ref()
-                .and_then(|c| c.pending_grant_expires_at),
-            updated_at: now,
+        // Durably retain probe + offer terms BEFORE sending `offer` so a
+        // duplicate probe cannot change terms across restart and overlapping
+        // probes for distinct `request_id`s never clobber an earlier unexpired
+        // offer before its grant arrives.
+        active_offers.push(CoordinatorOfferRecord {
+            request_id: probe.request_id,
+            probe_epoch: probe.tip.map(|t| t.epoch.0),
+            probe_authenticator_hash: probe.tip.map(|t| t.epoch_authenticator_hash),
+            probe_expires_at: probe.expires_at,
+            probe_old_device_key_hash: probe.old_device_key_hash,
+            offer_expires_at,
+            offer_coordinator_key_hash: coordinator_key_hash,
+            already_converged,
+            corroborated: corroborated_by_other_account,
+            staged: false,
+            refused: false,
+        });
+        let active_offers_json = encode_active_offers(&active_offers)?;
+        let coord = match existing_coord {
+            Some(mut prev) if prev.commit_id.is_some() => {
+                // Keep in-flight commit's `last_request_id` and
+                // `last_probe_epoch` intact for post-confirm delta history
+                // while still persisting the new unexpired offer.
+                prev.active_offers_json = active_offers_json;
+                prev.updated_at = now;
+                prev
+            }
+            existing => SiblingRecoveryCoordinatorRecord {
+                group_id_hex: group_id_hex.clone(),
+                requester_slot_hex,
+                last_request_id: Some(probe.request_id),
+                last_probe_epoch: probe.tip.map(|t| t.epoch.0),
+                last_probe_authenticator_hash: probe.tip.map(|t| t.epoch_authenticator_hash),
+                last_probe_old_device_key_hash: Some(probe.old_device_key_hash),
+                last_offer_coordinator_key_hash: Some(coordinator_key_hash),
+                last_offer_already_converged: already_converged,
+                last_offer_corroborated: corroborated_by_other_account,
+                last_offer_staged: false,
+                last_offer_refused: false,
+                commit_started_at: existing.as_ref().and_then(|c| c.commit_started_at),
+                commit_id: existing.as_ref().and_then(|c| c.commit_id.clone()),
+                commit_rate_cap_reservation_id: existing
+                    .as_ref()
+                    .and_then(|c| c.commit_rate_cap_reservation_id),
+                delta_history_queued: existing.as_ref().is_some_and(|c| c.delta_history_queued),
+                pending_grant_json: None,
+                pending_grant_expires_at: None,
+                active_offers_json,
+                updated_at: now,
+            },
         };
         storage.put_sibling_recovery_coordinator_state(&coord)?;
 
-        let response = SiblingRecoveryMessage::ProbeResponse(SiblingRecoveryProbeResponse {
+        let offer = SiblingRecoveryMessage::Offer(SiblingRecoveryOffer {
             group_id: probe.group_id.clone(),
             request_id: probe.request_id,
-            expires_at: probe.expires_at,
-            source,
+            to: requester_slot,
+            expires_at: offer_expires_at,
+            epoch,
+            epoch_authenticator_hash,
             already_converged,
             corroborated_by_other_account,
-            local_history_floor_epoch: EpochId(floor_epoch),
-            local_history_floor_timestamp: floor_timestamp,
-            missing_own_message_ids,
+            coordinator_key_hash,
         });
-        let content_json = response
-            .encode()
-            .map_err(marmot_session::SessionError::from)?;
-        self.pending_sibling_recovery_probe_responses
-            .push(PendingSiblingRecoveryProbeResponse {
+        let content_json = offer.encode().map_err(marmot_session::SessionError::from)?;
+        self.pending_sibling_recovery_offers
+            .push(PendingSiblingRecoveryOffer {
                 group_id: probe.group_id,
                 request_id: probe.request_id,
                 content_json,
                 already_converged,
                 corroborated: corroborated_by_other_account,
-                missing_own_count,
-                expires_at: probe.expires_at,
+                expires_at: offer_expires_at,
             });
         self.device_group_work_changed = true;
         Ok(())
     }
 
-    fn handle_sibling_recovery_probe_response(
+    fn handle_sibling_recovery_offer(
         &mut self,
-        _exchange: &Exchange,
+        exchange: &Exchange,
         coordinator_slot: DeviceSlotId,
-        response: SiblingRecoveryProbeResponse,
+        offer: SiblingRecoveryOffer,
     ) -> Result<(), AppError> {
+        if offer.to != exchange.own_slot {
+            return Ok(());
+        }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let group_id_hex = hex::encode(response.group_id.as_slice());
+        let group_id_hex = hex::encode(offer.group_id.as_slice());
         let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)? else {
             return Ok(());
         };
         if episode.phase != SiblingRecoveryEpisodePhase::Probing
-            || episode.request_id != response.request_id
+            || episode.request_id != offer.request_id
         {
             return Ok(());
         }
         let now = self.wall_now_seconds();
         let now_ms = u64::try_from(self.wall_now_ms()).unwrap_or(0);
-        if now >= episode.expires_at || response.expires_at <= now {
+        if now >= episode.expires_at
+            || offer.expires_at <= now
+            || offer.expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS)
+            || offer.expires_at > episode.expires_at
+        {
             return Ok(());
         }
 
@@ -1251,20 +1323,16 @@ impl AppClient {
             settle.replied_slots.push(slot_hex);
         }
 
-        if response.already_converged {
+        if offer.already_converged {
             episode.seen_already_converged = true;
         } else {
             let candidate = ProbeCandidateRecord {
                 coordinator_slot,
-                source: response.source,
-                corroborated_by_other_account: response.corroborated_by_other_account,
-                local_history_floor_epoch: response.local_history_floor_epoch.0,
-                local_history_floor_timestamp: response.local_history_floor_timestamp,
-                missing_own_message_ids_hex: response
-                    .missing_own_message_ids
-                    .iter()
-                    .map(hex::encode)
-                    .collect(),
+                coordinator_key_hash: offer.coordinator_key_hash,
+                epoch: offer.epoch.0,
+                epoch_authenticator_hash: offer.epoch_authenticator_hash,
+                corroborated_by_other_account: offer.corroborated_by_other_account,
+                offer_expires_at: offer.expires_at,
             };
             if let Some(existing) = settle
                 .candidates
@@ -1275,11 +1343,15 @@ impl AppClient {
             } else {
                 settle.candidates.push(candidate);
             }
-            // Start the 4 s settle window when the first corroborated reply
-            // arrives so faster corroborated siblings still wait briefly for
-            // higher-epoch corroborated siblings.
-            if response.corroborated_by_other_account && episode.settle_deadline_ms.is_none() {
-                episode.settle_deadline_ms = Some(now_ms.saturating_add(SETTLE_WINDOW_MS));
+            // Shorten the settle window to 4 s after the first corroborated
+            // offer arrives (without extending past the initial 20 s max wait).
+            if offer.corroborated_by_other_account {
+                let short_deadline = now_ms.saturating_add(SETTLE_WINDOW_MS);
+                episode.settle_deadline_ms = Some(
+                    episode
+                        .settle_deadline_ms
+                        .map_or(short_deadline, |cur| cur.min(short_deadline)),
+                );
             }
         }
 
@@ -1288,14 +1360,14 @@ impl AppClient {
         storage.put_sibling_recovery_episode(&episode)?;
         self.device_group_work_changed = true;
         self.record_sibling_recovery_audit(
-            &response.group_id,
+            &offer.group_id,
             SiblingRecoveryRole::Requester,
             SiblingRecoveryStage::ProbeResponseReceived,
             Some(map_trigger_to_audit(episode.trigger_kind)),
-            Some(response.request_id),
-            Some(response.corroborated_by_other_account),
+            Some(offer.request_id),
+            Some(offer.corroborated_by_other_account),
             None,
-            Some(response.missing_own_message_ids.len() as u64),
+            None,
             None,
         );
         Ok(())
@@ -1311,7 +1383,10 @@ impl AppClient {
             return Ok(());
         }
         let now = self.wall_now_seconds();
-        if grant.expires_at <= now || self.is_device_group(&grant.group_id)? {
+        if grant.expires_at <= now
+            || grant.expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS)
+            || self.is_device_group(&grant.group_id)?
+        {
             return Ok(());
         }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
@@ -1329,9 +1404,25 @@ impl AppClient {
             );
             return Ok(());
         };
-        if coord.last_request_id != Some(grant.request_id)
-            || coord.last_probe_authenticator_hash.is_none()
+        if coord.pending_grant_json.is_some()
+            && coord.pending_grant_expires_at.is_some_and(|exp| now < exp)
         {
+            return Ok(());
+        }
+        let active_offers = decode_active_offers(Some(&coord), now);
+        let matched_offer = active_offers
+            .iter()
+            .find(|offer| offer.request_id == grant.request_id)
+            .cloned();
+        let Some(offer) = matched_offer.filter(|offer| {
+            !offer.already_converged
+                && !offer.staged
+                && !offer.refused
+                && offer.probe_old_device_key_hash == grant.old_device_key_hash
+                && offer.offer_coordinator_key_hash == grant.coordinator_key_hash
+                && now < offer.offer_expires_at
+                && grant.expires_at <= offer.offer_expires_at
+        }) else {
             self.record_coordinator_audit(
                 &grant.group_id,
                 SiblingRecoveryStage::Refused,
@@ -1339,7 +1430,7 @@ impl AppClient {
                 Some(SiblingRecoveryReason::SourceMismatch),
             );
             return Ok(());
-        }
+        };
         if coordinator_in_commit_cooldown(&coord, now) {
             self.record_coordinator_audit(
                 &grant.group_id,
@@ -1365,6 +1456,16 @@ impl AppClient {
         let grant_json = SiblingRecoveryMessage::Grant(grant)
             .encode()
             .map_err(marmot_session::SessionError::from)?;
+        coord.last_request_id = Some(offer.request_id);
+        coord.last_probe_epoch = offer.probe_epoch;
+        coord.last_probe_authenticator_hash = offer.probe_authenticator_hash;
+        coord.last_probe_old_device_key_hash = Some(offer.probe_old_device_key_hash);
+        coord.last_offer_coordinator_key_hash = Some(offer.offer_coordinator_key_hash);
+        coord.last_offer_already_converged = offer.already_converged;
+        coord.last_offer_corroborated = offer.corroborated;
+        coord.last_offer_staged = false;
+        coord.last_offer_refused = false;
+        coord.active_offers_json = encode_active_offers(&active_offers)?;
         coord.pending_grant_json = Some(grant_json);
         coord.pending_grant_expires_at = Some(grant_expires_at);
         coord.updated_at = now;
@@ -1388,11 +1489,8 @@ impl AppClient {
         content: &str,
         rw: SiblingRecoveryWelcome,
     ) -> Result<(), AppError> {
-        if rw.to != exchange.own_slot || rw.welcome.to != exchange.own_slot {
+        if rw.to != exchange.own_slot {
             return Ok(());
-        }
-        if rw.welcome.from != sender_slot {
-            return Err(AppError::DeviceGroupRefused("sender_not_tagged"));
         }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let group_id_hex = hex::encode(rw.group_id.as_slice());
@@ -1402,6 +1500,7 @@ impl AppClient {
         if episode.phase != SiblingRecoveryEpisodePhase::Granted
             || episode.request_id != rw.request_id
             || episode.grant_coordinator_slot != Some(sender_slot)
+            || episode.grant_kp_ref.as_deref() != Some(rw.key_package_ref.as_slice())
         {
             return Ok(());
         }
@@ -1516,7 +1615,6 @@ impl AppClient {
             if self.has_post_probe_own_messages(&group_id, &episode)? {
                 episode.grant_delivery_unverified = true;
             }
-            let marked = self.mark_confirmed_missing_fork_own_messages(&group_id, &episode)?;
             self.history_recovery.clear_recovered_group(&group_id);
             mark_episode_healed(&storage, &mut episode, now)?;
             for stashed in storage.list_stashed_sibling_recovery_welcomes()? {
@@ -1532,7 +1630,7 @@ impl AppClient {
                 &group_id,
                 &episode,
                 SiblingRecoveryStage::WelcomeInstalled,
-                Some(marked),
+                None,
                 None,
             );
             any_reconciled = true;
@@ -1575,9 +1673,9 @@ impl AppClient {
         Ok(())
     }
 
-    /// Whether the requester authored any new own message in `group_id` after
-    /// the probe snapshot was captured (including any still-pending local send
-    /// or crossing the 64-message truncation boundary since the probe).
+    /// Whether the requester authored any new own message in `group_id` at the
+    /// probed epoch after the probe snapshot was captured (including any
+    /// still-pending local send).
     fn has_post_probe_own_messages(
         &self,
         group_id: &GroupId,
@@ -1591,24 +1689,18 @@ impl AppClient {
         {
             return Ok(true);
         }
-        let (current_own, current_truncated) = storage
-            .recent_own_sent_messages_for_sibling_recovery(
-                &group_id_hex,
-                &self_pubkey_hex,
-                MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES,
-            )?;
-        if current_truncated && !episode.recent_own_truncated {
-            return Ok(true);
-        }
-        let probed_own: Vec<SiblingRecoveryOwnMessage> =
-            serde_json::from_str(&episode.recent_own_messages_json).unwrap_or_default();
-        let probed_ids: HashSet<&str> = probed_own
-            .iter()
-            .map(|msg| msg.message_id_hex.as_str())
-            .collect();
-        Ok(current_own
-            .iter()
-            .any(|msg| !probed_ids.contains(msg.message_id_hex.as_str())))
+        let (current_own, _) = storage.recent_own_sent_messages_for_sibling_recovery(
+            &group_id_hex,
+            &self_pubkey_hex,
+            LOCAL_PROBE_OWN_BASELINE_LIMIT,
+        )?;
+        let baseline_ids_vec: Vec<String> =
+            serde_json::from_str(&episode.probe_sent_own_message_ids_json).unwrap_or_default();
+        let baseline_ids: HashSet<&str> = baseline_ids_vec.iter().map(String::as_str).collect();
+        Ok(current_own.iter().any(|msg| {
+            msg.source_epoch == episode.local_epoch
+                && !baseline_ids.contains(msg.message_id_hex.as_str())
+        }))
     }
 
     /// Re-check local own messages immediately before joining a
@@ -1789,16 +1881,13 @@ impl AppClient {
             }
         };
 
-        if let Err(error) = self
-            .flush_pending_sibling_recovery_probe_responses(&exchange)
-            .await
-        {
+        if let Err(error) = self.flush_pending_sibling_recovery_offers(&exchange).await {
             self.device_group_work_changed = true;
             tracing::warn!(
                 target: TRACE_TARGET,
-                method = "flush_pending_sibling_recovery_probe_responses",
+                method = "flush_pending_sibling_recovery_offers",
                 error_kind = error.privacy_safe_kind(),
-                "sibling recovery probe responses deferred"
+                "sibling recovery offers deferred"
             );
         }
         if let Err(error) = self
@@ -1858,11 +1947,11 @@ impl AppClient {
         let _ = self.sync_sibling_recovery_nip59_deferrals();
     }
 
-    async fn flush_pending_sibling_recovery_probe_responses(
+    async fn flush_pending_sibling_recovery_offers(
         &mut self,
         exchange: &Exchange,
     ) -> Result<(), AppError> {
-        let pending = std::mem::take(&mut self.pending_sibling_recovery_probe_responses);
+        let pending = std::mem::take(&mut self.pending_sibling_recovery_offers);
         let now = self.wall_now_seconds();
         for (index, item) in pending.iter().enumerate() {
             if item.expires_at <= now {
@@ -1887,7 +1976,7 @@ impl AppClient {
                         Some(item.request_id),
                         Some(item.corroborated),
                         None,
-                        Some(item.missing_own_count),
+                        None,
                         None,
                     );
                 }
@@ -1901,13 +1990,13 @@ impl AppClient {
                         )
                     ) =>
                 {
-                    self.pending_sibling_recovery_probe_responses
+                    self.pending_sibling_recovery_offers
                         .extend(pending[index..].iter().cloned());
                     self.device_group_work_changed = true;
                     return Ok(());
                 }
                 Err(error) => {
-                    self.pending_sibling_recovery_probe_responses
+                    self.pending_sibling_recovery_offers
                         .extend(pending[index..].iter().cloned());
                     return Err(error);
                 }
@@ -2300,11 +2389,11 @@ impl AppClient {
                     // corroborated candidates first and then by descending
                     // epoch, filtering its winner is equivalent without cloning
                     // every candidate.
-                    let Some(winner) = best_candidate(&settle.candidates)
+                    let Some(winner) = best_candidate(&settle.candidates, now)
                         .filter(|candidate| {
                             !episode.seen_already_converged
                                 || (candidate.corroborated_by_other_account
-                                    && candidate.source.epoch.0 > episode.local_epoch)
+                                    && candidate.epoch > episode.local_epoch)
                         })
                         .cloned()
                     else {
@@ -2312,30 +2401,22 @@ impl AppClient {
                         continue;
                     };
 
-                    // Classify fork-local own messages against the winning
-                    // coordinator's history floor.
-                    let probed_own: Vec<SiblingRecoveryOwnMessage> =
-                        serde_json::from_str(&episode.recent_own_messages_json).unwrap_or_default();
-                    let classification = classify_fork_local_own_messages(
-                        &probed_own,
-                        episode.recent_own_truncated,
-                        winner.local_history_floor_epoch,
-                        winner.local_history_floor_timestamp,
-                        &winner.missing_own_message_ids_hex,
-                    );
+                    let baseline_own_present = !episode.unrecoverable
+                        && !serde_json::from_str::<Vec<String>>(
+                            &episode.probe_sent_own_message_ids_json,
+                        )
+                        .unwrap_or_default()
+                        .is_empty();
                     let post_probe_own = self.has_post_probe_own_messages(&group_id, &episode)?;
-                    let allow_auto_install = winner.corroborated_by_other_account
-                        && classification.clean_fork
-                        && !post_probe_own;
-                    let delivery_unverified = classification.delivery_unverified || post_probe_own;
-                    let confirmed_missing_json =
-                        serde_json::to_string(&classification.confirmed_missing_ids_hex)
-                            .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
+                    let delivery_unverified = baseline_own_present || post_probe_own;
+                    let allow_auto_install =
+                        winner.corroborated_by_other_account && !delivery_unverified;
 
-                    let (kp, kp_ref) = match self
-                        .runtime
-                        .issue_sibling_recovery_key_package(&group_id, &winner.coordinator_slot)
-                    {
+                    let (kp, kp_ref) = match self.runtime.issue_sibling_recovery_key_package(
+                        &group_id,
+                        &winner.coordinator_slot,
+                        true,
+                    ) {
                         Ok(pair) => pair,
                         Err(_) => {
                             episode.phase = terminal_failure_phase(episode.trigger_kind);
@@ -2345,14 +2426,16 @@ impl AppClient {
                             continue;
                         }
                     };
-                    let grant_expires_at = now.saturating_add(GRANT_TTL_SECS);
+                    let grant_expires_at = winner
+                        .offer_expires_at
+                        .min(now.saturating_add(GRANT_TTL_SECS));
                     let grant_msg = match self.runtime.sign_sibling_recovery_grant(
                         &group_id,
                         winner.coordinator_slot,
+                        winner.coordinator_key_hash,
                         episode.request_id,
                         grant_expires_at,
                         &episode.local_state_token,
-                        &winner.source,
                         &kp,
                     ) {
                         Ok(msg) => msg,
@@ -2379,8 +2462,8 @@ impl AppClient {
                                 Some(map_trigger_to_audit(episode.trigger_kind)),
                                 Some(episode.request_id),
                                 Some(winner.corroborated_by_other_account),
-                                Some(classification.clean_fork),
-                                Some(classification.confirmed_missing_ids_hex.len() as u64),
+                                Some(allow_auto_install),
+                                None,
                                 Some(reason),
                             );
                             continue;
@@ -2395,11 +2478,11 @@ impl AppClient {
                     // a duplicate Grant or KeyPackage.
                     episode.phase = SiblingRecoveryEpisodePhase::Granted;
                     episode.grant_coordinator_slot = Some(winner.coordinator_slot);
+                    episode.grant_coordinator_key_hash = Some(winner.coordinator_key_hash);
                     episode.grant_kp_ref = Some(kp_ref);
                     episode.grant_expires_at = Some(grant_expires_at);
                     episode.grant_corroborated = winner.corroborated_by_other_account;
                     episode.grant_allow_auto_install = allow_auto_install;
-                    episode.grant_confirmed_missing_json = confirmed_missing_json;
                     episode.grant_delivery_unverified = delivery_unverified;
                     episode.grant_sent = false;
                     episode.grant_payload_json = Some(grant_json.clone());
@@ -2407,20 +2490,18 @@ impl AppClient {
                     storage.put_sibling_recovery_episode(&episode)?;
                     self.mark_recovery_status_changed(&group_id);
 
-                    let confirmed_missing_count =
-                        Some(classification.confirmed_missing_ids_hex.len() as u64);
                     self.record_requester_grant_audit(
                         &group_id,
                         &episode,
                         SiblingRecoveryStage::SettleClosed,
-                        confirmed_missing_count,
+                        None,
                         None,
                     );
                     self.record_requester_grant_audit(
                         &group_id,
                         &episode,
                         SiblingRecoveryStage::GrantIssued,
-                        confirmed_missing_count,
+                        None,
                         None,
                     );
 
@@ -2643,17 +2724,26 @@ impl AppClient {
                 storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
                 continue;
             };
+            let Ok(sender_slot) = device_slot(&row.sender_slot_hex) else {
+                storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
+                continue;
+            };
+            let Ok(own_slot) = self.own_slot() else {
+                continue;
+            };
             let group_id = rw.group_id.clone();
             let Some(mut episode) = storage.sibling_recovery_episode(&row.group_id_hex)? else {
                 storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
                 continue;
             };
-            let Some(mut expected_grant) = expected_grant_from_episode(&group_id, &episode) else {
+            let Some(mut expected_grant) =
+                expected_grant_from_episode(&group_id, &episode, own_slot)
+            else {
                 storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
                 continue;
             };
             if expected_grant.request_id != rw.request_id
-                || expected_grant.coordinator_slot != rw.welcome.from
+                || expected_grant.coordinator_slot != sender_slot
             {
                 storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
                 continue;
@@ -2662,9 +2752,9 @@ impl AppClient {
             let policy_lock = self.app.block_update_lock(&self.state.label).await;
             let _policy_guard = policy_lock.lock().await;
 
-            // External ratchet-tree `SiblingWelcomeV4`: inspect, check cache,
+            // External ratchet-tree reference: inspect, check cache,
             // or transfer to `held_ratchet_tree_welcomes` for off-worker fetch.
-            if let Some(reference) = rw.welcome.ratchet_tree.clone() {
+            if let Some(reference) = rw.ratchet_tree.clone() {
                 let disposition = self
                     .handle_stashed_sibling_recovery_welcome_v4(
                         &row,
@@ -2691,6 +2781,7 @@ impl AppClient {
                 .runtime
                 .join_sibling_recovery_welcome(
                     &carrier_id,
+                    sender_slot,
                     &envelope,
                     &expected_grant,
                     None,
@@ -2753,7 +2844,6 @@ impl AppClient {
                     .drain_pending_session_events_without_fanout_resume()
                     .await?;
                 self.pending_applied_sync_summary.merge(summary);
-                let marked = self.mark_confirmed_missing_fork_own_messages(group_id, episode)?;
                 self.history_recovery.clear_recovered_group(group_id);
                 mark_episode_healed(&storage, episode, now)?;
                 self.reconcile_rejoin_offer_changes(offers_before)?;
@@ -2763,7 +2853,7 @@ impl AppClient {
                     group_id,
                     episode,
                     SiblingRecoveryStage::WelcomeInstalled,
-                    Some(marked),
+                    None,
                     None,
                 );
                 Ok(true)
@@ -2775,12 +2865,8 @@ impl AppClient {
                 storage.put_sibling_recovery_episode(episode)?;
                 self.reconcile_rejoin_offer_changes(offers_before)?;
                 self.mark_recovery_status_changed(group_id);
-                let confirmed_missing: Vec<String> =
-                    serde_json::from_str(&episode.grant_confirmed_missing_json).unwrap_or_default();
                 let reason = if !episode.grant_corroborated {
                     SiblingRecoveryReason::Uncorroborated
-                } else if !confirmed_missing.is_empty() {
-                    SiblingRecoveryReason::ForkLocalOwnMessages
                 } else if episode.grant_delivery_unverified {
                     SiblingRecoveryReason::HistoryCoverageGap
                 } else {
@@ -2790,7 +2876,7 @@ impl AppClient {
                     group_id,
                     episode,
                     SiblingRecoveryStage::AwaitingConfirmation,
-                    Some(confirmed_missing.len() as u64),
+                    None,
                     Some(reason),
                 );
                 Ok(false)
@@ -2843,7 +2929,6 @@ impl AppClient {
         if self.has_post_probe_own_messages(group_id, &episode)? {
             episode.grant_delivery_unverified = true;
         }
-        let marked = self.mark_confirmed_missing_fork_own_messages(group_id, &episode)?;
         let now = self.wall_now_seconds();
         mark_episode_healed(&storage, &mut episode, now)?;
         self.sync_sibling_recovery_nip59_deferrals()?;
@@ -2852,7 +2937,7 @@ impl AppClient {
             group_id,
             &episode,
             SiblingRecoveryStage::WelcomeInstalled,
-            Some(marked),
+            None,
             None,
         );
         Ok(())
@@ -2948,38 +3033,32 @@ impl AppClient {
         Ok(())
     }
 
-    /// Preserve ONLY definitively confirmed-missing fork-local own messages in
-    /// the local transcript, explicitly marked with
-    /// [`SIBLING_RECOVERY_FORK_UNDELIVERED_REASON`] (never auto-resent,
-    /// excluded from future history exports). Unverified messages are never
-    /// marked undelivered.
-    fn mark_confirmed_missing_fork_own_messages(
-        &mut self,
+    /// Whether optional best-effort scoped `kind 473` delta history delivery
+    /// may be queued for `(group_id, requester_slot)` per `marmot#574`:
+    /// requires `group_id` in `1..=256` bytes, tagged sender, local chat
+    /// history readable, and requester roster entry with `bring_history == true`
+    /// and a usable `history_key`.
+    pub(crate) fn can_queue_sibling_recovery_delta_history(
+        &self,
+        exchange: &Exchange,
         group_id: &GroupId,
-        episode: &SiblingRecoveryEpisodeRecord,
-    ) -> Result<u64, AppError> {
-        let confirmed_missing: Vec<String> =
-            serde_json::from_str(&episode.grant_confirmed_missing_json).unwrap_or_default();
-        if confirmed_missing.is_empty() {
-            return Ok(0);
+        requester_slot: &DeviceSlotId,
+    ) -> Result<bool, AppError> {
+        let len = group_id.as_slice().len();
+        if len == 0 || len > 256 || !exchange.tagged {
+            return Ok(false);
         }
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let mut marked = 0u64;
-        for message_id_hex in &confirmed_missing {
-            if let Some(update) = storage.invalidate_app_event_by_message_id(
-                &group_id_hex,
-                message_id_hex,
-                SIBLING_RECOVERY_FORK_UNDELIVERED_REASON,
-            )? {
-                marked = marked.saturating_add(1);
-                let _ = self.app.app_projection_update(&self.state.label, update)?;
-            }
+        let Some(entry) = exchange.roster.devices.get(requester_slot) else {
+            return Ok(false);
+        };
+        if !entry.settings.bring_history || entry.history_key.is_none() {
+            return Ok(false);
         }
-        if marked > 0 {
-            self.mark_group_projection_dirty(group_id);
+        match self.history_chat(group_id) {
+            Ok(_) => Ok(true),
+            Err(AppError::DeviceGroupRefused(_) | AppError::UnknownGroup(_)) => Ok(false),
+            Err(err) => Err(err),
         }
-        Ok(marked)
     }
 
     async fn drive_coordinator_sibling_recovery(
@@ -3027,9 +3106,20 @@ impl AppClient {
                     );
                 } else {
                     let group = self.runtime.group_record(&group_id)?;
-                    if held.contains(&group_id)
+                    let req_id = coord.last_request_id;
+                    if !self.invitation_allows_sibling_add(&group_id)? {
+                        mark_coordinator_offer_status(&mut coord, req_id, false, true, now);
+                        clear_and_persist_pending_grant(&storage, &mut coord, now)?;
+                        self.record_coordinator_audit(
+                            &group_id,
+                            SiblingRecoveryStage::Refused,
+                            coord.last_request_id,
+                            Some(SiblingRecoveryReason::GroupTerminal),
+                        );
+                    } else if held.contains(&group_id)
                         || self.epoch_gap_open_since(&group_id, group.epoch)?.is_some()
                     {
+                        mark_coordinator_offer_status(&mut coord, req_id, false, true, now);
                         clear_and_persist_pending_grant(&storage, &mut coord, now)?;
                         self.record_coordinator_audit(
                             &group_id,
@@ -3037,15 +3127,37 @@ impl AppClient {
                             coord.last_request_id,
                             Some(SiblingRecoveryReason::LocalEpochGap),
                         );
-                    } else if let (
-                        Ok(requester_slot),
-                        Some(probe_auth_hash),
-                        Ok(SiblingRecoveryMessage::Grant(grant)),
-                    ) = (
+                    } else if let (Ok(requester_slot), Ok(SiblingRecoveryMessage::Grant(grant))) = (
                         device_slot(&coord.requester_slot_hex),
-                        coord.last_probe_authenticator_hash,
                         SiblingRecoveryMessage::decode(&grant_json),
                     ) {
+                        if coord.last_request_id != Some(grant.request_id)
+                            || coord.last_probe_old_device_key_hash
+                                != Some(grant.old_device_key_hash)
+                            || coord.last_offer_coordinator_key_hash
+                                != Some(grant.coordinator_key_hash)
+                            || coord.last_offer_already_converged
+                            || coord.last_offer_staged
+                            || coord.last_offer_refused
+                        {
+                            clear_and_persist_pending_grant(&storage, &mut coord, now)?;
+                            self.record_coordinator_audit(
+                                &group_id,
+                                SiblingRecoveryStage::Refused,
+                                Some(grant.request_id),
+                                Some(SiblingRecoveryReason::SourceMismatch),
+                            );
+                            continue;
+                        }
+                        let probe_tip = coord
+                            .last_probe_epoch
+                            .zip(coord.last_probe_authenticator_hash)
+                            .map(
+                                |(epoch, epoch_authenticator_hash)| SiblingRecoveryProbeTip {
+                                    epoch: EpochId(epoch),
+                                    epoch_authenticator_hash,
+                                },
+                            );
                         // Atomically reserve BOTH per-target cooldown AND a
                         // coordinator-minted per-group Commit rate-cap slot
                         // BEFORE publishing so a crash during publish cannot
@@ -3081,8 +3193,8 @@ impl AppClient {
                                     &group_id,
                                     &exchange.roster,
                                     requester_slot,
-                                    EpochId(coord.last_probe_epoch),
-                                    probe_auth_hash,
+                                    probe_tip,
+                                    coord.last_offer_corroborated,
                                     &grant,
                                     Some(&exchange.group_id),
                                 )
@@ -3092,11 +3204,17 @@ impl AppClient {
                                     commit_id,
                                     effects,
                                 }) => {
+                                    let now_after = self.wall_now_seconds();
                                     coord.commit_id = Some(commit_id.as_slice().to_vec());
-                                    clear_and_persist_pending_grant(
-                                        &storage,
+                                    mark_coordinator_offer_status(
                                         &mut coord,
-                                        self.wall_now_seconds(),
+                                        Some(grant.request_id),
+                                        true,
+                                        false,
+                                        now_after,
+                                    );
+                                    clear_and_persist_pending_grant(
+                                        &storage, &mut coord, now_after,
                                     )?;
                                     self.record_coordinator_audit(
                                         &group_id,
@@ -3137,11 +3255,17 @@ impl AppClient {
                                     // already-drained effects returned by a
                                     // successful publish so `EpochChanged` and
                                     // sibling events are never discarded.
+                                    let now_after = self.wall_now_seconds();
                                     coord.commit_id = Some(commit_id.as_slice().to_vec());
-                                    clear_and_persist_pending_grant(
-                                        &storage,
+                                    mark_coordinator_offer_status(
                                         &mut coord,
-                                        self.wall_now_seconds(),
+                                        Some(grant.request_id),
+                                        true,
+                                        false,
+                                        now_after,
+                                    );
+                                    clear_and_persist_pending_grant(
+                                        &storage, &mut coord, now_after,
                                     )?;
                                     self.device_group_work_changed = true;
                                     self.record_coordinator_audit(
@@ -3155,12 +3279,20 @@ impl AppClient {
                                     }
                                 }
                                 Ok(SiblingRecoveryPublishOutcome::AlreadyConverged) => {
+                                    let now_after = self.wall_now_seconds();
+                                    mark_coordinator_offer_status(
+                                        &mut coord,
+                                        Some(grant.request_id),
+                                        false,
+                                        true,
+                                        now_after,
+                                    );
                                     clear_pending_grant(&mut coord);
                                     snapshot.compensate(
                                         &storage,
                                         &mut coord,
                                         &reservation_id,
-                                        self.wall_now_seconds(),
+                                        now_after,
                                     )?;
                                     self.record_coordinator_audit(
                                         &group_id,
@@ -3170,12 +3302,20 @@ impl AppClient {
                                     );
                                 }
                                 Ok(SiblingRecoveryPublishOutcome::Ineligible(reason)) => {
+                                    let now_after = self.wall_now_seconds();
+                                    mark_coordinator_offer_status(
+                                        &mut coord,
+                                        Some(grant.request_id),
+                                        false,
+                                        true,
+                                        now_after,
+                                    );
                                     clear_pending_grant(&mut coord);
                                     snapshot.compensate(
                                         &storage,
                                         &mut coord,
                                         &reservation_id,
-                                        self.wall_now_seconds(),
+                                        now_after,
                                     )?;
                                     self.record_coordinator_audit(
                                         &group_id,
@@ -3185,18 +3325,26 @@ impl AppClient {
                                     );
                                 }
                                 Err(error) => {
+                                    let now_after = self.wall_now_seconds();
                                     let retryable = matches!(
                                         error,
                                         marmot_session::AccountError::RatchetTreeBlobUploadFailed
                                     );
                                     if !retryable {
+                                        mark_coordinator_offer_status(
+                                            &mut coord,
+                                            Some(grant.request_id),
+                                            false,
+                                            true,
+                                            now_after,
+                                        );
                                         clear_pending_grant(&mut coord);
                                     }
                                     snapshot.compensate(
                                         &storage,
                                         &mut coord,
                                         &reservation_id,
-                                        self.wall_now_seconds(),
+                                        now_after,
                                     )?;
                                     let reason = if retryable {
                                         SiblingRecoveryReason::RatchetTreeUploadFailed
@@ -3227,33 +3375,43 @@ impl AppClient {
                 let commit_id = MessageId::new(commit_bytes);
                 match self.runtime.sibling_recovery_commit_status(&commit_id)? {
                     SiblingRecoveryCommitStatus::Confirmed => {
-                        let from_epoch = coord.last_probe_epoch.saturating_sub(1);
-                        let from_timestamp = 0;
-                        storage.owe_delta_history_delivery(
-                            &coord.group_id_hex,
-                            &coord.requester_slot_hex,
-                            self.wall_now_seconds(),
-                            from_epoch,
-                            from_timestamp,
-                        )?;
+                        let queued = match device_slot(&coord.requester_slot_hex) {
+                            Ok(slot) => self.can_queue_sibling_recovery_delta_history(
+                                exchange, &group_id, &slot,
+                            )?,
+                            Err(_) => false,
+                        };
+                        if queued {
+                            let from_epoch = coord.last_probe_epoch.unwrap_or(0).saturating_sub(1);
+                            let from_timestamp = 0;
+                            storage.owe_delta_history_delivery(
+                                &coord.group_id_hex,
+                                &coord.requester_slot_hex,
+                                self.wall_now_seconds(),
+                                from_epoch,
+                                from_timestamp,
+                            )?;
+                            self.note_history_dispatch_changed();
+                            self.device_group_work_changed = true;
+                        }
                         coord.commit_rate_cap_reservation_id = None;
                         coord.delta_history_queued = true;
                         coord.updated_at = self.wall_now_seconds();
                         storage.put_sibling_recovery_coordinator_state(&coord)?;
-                        self.note_history_dispatch_changed();
-                        self.device_group_work_changed = true;
                         self.record_coordinator_audit(
                             &group_id,
                             SiblingRecoveryStage::CommitConfirmed,
                             coord.last_request_id,
                             None,
                         );
-                        self.record_coordinator_audit(
-                            &group_id,
-                            SiblingRecoveryStage::DeltaHistoryQueued,
-                            coord.last_request_id,
-                            None,
-                        );
+                        if queued {
+                            self.record_coordinator_audit(
+                                &group_id,
+                                SiblingRecoveryStage::DeltaHistoryQueued,
+                                coord.last_request_id,
+                                None,
+                            );
+                        }
                     }
                     SiblingRecoveryCommitStatus::Pending => {}
                     SiblingRecoveryCommitStatus::RolledBackUnexposed => {
@@ -3306,17 +3464,14 @@ impl AppClient {
             else {
                 continue;
             };
-            if rw.welcome.from != exchange.own_slot
-                || !exchange.is_sibling(&rw.to)
-                || !exchange.link_made(&rw.to)
-            {
+            if !exchange.is_sibling(&rw.to) || !exchange.link_made(&rw.to) {
                 continue;
             }
 
             // Crash-recovery safeguard: if a `RecoverMembers` commit confirmed
             // before `coord.commit_id` could be written to SQLite, this owed
             // `RecoveryWelcome` proves confirmation for `rw.request_id` — queue
-            // the scoped delta history once now.
+            // the scoped delta history once now if history preconditions hold.
             let storage = self.app.account_storage(&self.state.label)?.app_storage();
             let group_id_hex = hex::encode(rw.group_id.as_slice());
             let to_slot_hex = hex::encode(rw.to);
@@ -3325,20 +3480,22 @@ impl AppClient {
                 && coord.last_request_id == Some(rw.request_id)
                 && !coord.delta_history_queued
             {
-                let from_epoch = coord.last_probe_epoch.saturating_sub(1);
-                storage.owe_delta_history_delivery(
-                    &group_id_hex,
-                    &to_slot_hex,
-                    self.wall_now_seconds(),
-                    from_epoch,
-                    0,
-                )?;
+                if self.can_queue_sibling_recovery_delta_history(exchange, &rw.group_id, &rw.to)? {
+                    let from_epoch = coord.last_probe_epoch.unwrap_or(0).saturating_sub(1);
+                    storage.owe_delta_history_delivery(
+                        &group_id_hex,
+                        &to_slot_hex,
+                        self.wall_now_seconds(),
+                        from_epoch,
+                        0,
+                    )?;
+                    self.note_history_dispatch_changed();
+                    self.device_group_work_changed = true;
+                }
                 coord.commit_rate_cap_reservation_id = None;
                 coord.delta_history_queued = true;
                 coord.updated_at = self.wall_now_seconds();
                 storage.put_sibling_recovery_coordinator_state(&coord)?;
-                self.note_history_dispatch_changed();
-                self.device_group_work_changed = true;
             }
 
             let event = self.device_group_event(KIND_SIBLING_RECOVERY, content_str)?;
@@ -3419,88 +3576,60 @@ mod unit_tests {
     fn candidate(slot_byte: u8, epoch: u64, corroborated: bool) -> ProbeCandidateRecord {
         ProbeCandidateRecord {
             coordinator_slot: [slot_byte; 32],
-            source: GroupRecoverySource {
-                epoch: EpochId(epoch),
-                epoch_authenticator_hash: [slot_byte; 32],
-                leaf_index: 0,
-                leaf_hash: [slot_byte; 32],
-                device_key_hash: [slot_byte; 32],
-                coordinator_key_hash: [slot_byte; 32],
-            },
+            coordinator_key_hash: [slot_byte; 32],
+            epoch,
+            epoch_authenticator_hash: [slot_byte; 32],
             corroborated_by_other_account: corroborated,
-            local_history_floor_epoch: 0,
-            local_history_floor_timestamp: 0,
-            missing_own_message_ids_hex: Vec::new(),
+            offer_expires_at: 1_700_000_600,
         }
     }
 
     #[test]
     fn candidate_ranking_prefers_corroborated_then_highest_epoch_then_lowest_slot() {
+        let now = 1_700_000_100;
         let low_corroborated = candidate(0x05, 4, true);
         let high_uncorroborated = candidate(0x01, 99, false);
         assert_eq!(
-            best_candidate(&[high_uncorroborated.clone(), low_corroborated.clone()]),
+            best_candidate(
+                &[high_uncorroborated.clone(), low_corroborated.clone()],
+                now
+            ),
             Some(&low_corroborated)
         );
 
         let higher_epoch = candidate(0x09, 7, true);
         assert_eq!(
-            best_candidate(&[low_corroborated.clone(), higher_epoch.clone()]),
+            best_candidate(&[low_corroborated.clone(), higher_epoch.clone()], now),
             Some(&higher_epoch)
         );
 
         let lower_slot_same_epoch = candidate(0x02, 7, true);
         assert_eq!(
-            best_candidate(&[higher_epoch, lower_slot_same_epoch.clone()]),
+            best_candidate(&[higher_epoch, lower_slot_same_epoch.clone()], now),
             Some(&lower_slot_same_epoch)
         );
     }
 
     #[test]
-    fn fork_own_message_classification_never_marks_uncovered_messages_undelivered() {
-        let probed = vec![
-            SiblingRecoveryOwnMessage {
-                message_id_hex: "11".repeat(32),
-                source_epoch: 2,
-                created_at: 1000,
-            },
-            SiblingRecoveryOwnMessage {
-                message_id_hex: "22".repeat(32),
-                source_epoch: 5,
-                created_at: 2000,
-            },
-            SiblingRecoveryOwnMessage {
-                message_id_hex: "33".repeat(32),
-                source_epoch: 6,
-                created_at: 2500,
-            },
-        ];
-        // Coordinator joined at epoch 5, timestamp 2100:
-        // - msg 11 (epoch 2 < 5): uncovered -> delivery_unverified, NOT confirmed_missing
-        // - msg 22 (epoch 5, ts 2000 < 2100): uncovered -> delivery_unverified, NOT confirmed_missing
-        // - msg 33 (epoch 6 > 5): covered and missing -> confirmed_missing
-        let classified = classify_fork_local_own_messages(
-            &probed,
-            false,
-            5,
-            2100,
-            &["11".repeat(32), "22".repeat(32), "33".repeat(32)],
+    fn candidate_ranking_filters_expired_higher_ranked_offers() {
+        let now = 1_700_000_500;
+        let mut expired_corroborated = candidate(0x01, 10, true);
+        expired_corroborated.offer_expires_at = now;
+        let mut valid_uncorroborated = candidate(0x02, 6, false);
+        valid_uncorroborated.offer_expires_at = now + 60;
+
+        assert_eq!(
+            best_candidate(
+                &[expired_corroborated.clone(), valid_uncorroborated.clone()],
+                now,
+            ),
+            Some(&valid_uncorroborated),
+            "expired higher-ranked candidate must be ignored in favor of a valid alternative"
         );
-        assert_eq!(classified.confirmed_missing_ids_hex, vec!["33".repeat(32)]);
-        assert!(classified.delivery_unverified);
-        assert!(!classified.clean_fork);
-
-        // Truncated probe with zero missing messages still prevents auto-install
-        // without falsely marking any message undelivered.
-        let truncated = classify_fork_local_own_messages(&probed, true, 0, 0, &[]);
-        assert!(truncated.confirmed_missing_ids_hex.is_empty());
-        assert!(truncated.delivery_unverified);
-        assert!(!truncated.clean_fork);
-
-        // Covered floor with zero missing and not truncated -> clean fork.
-        let clean = classify_fork_local_own_messages(&probed, false, 0, 0, &[]);
-        assert!(clean.confirmed_missing_ids_hex.is_empty());
-        assert!(!clean.delivery_unverified);
-        assert!(clean.clean_fork);
+        assert_eq!(
+            best_candidate(&[expired_corroborated], now),
+            None,
+            "all-expired candidate list must yield None"
+        );
     }
 }
