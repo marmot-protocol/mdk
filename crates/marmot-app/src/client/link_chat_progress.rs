@@ -12,6 +12,7 @@ use storage_sqlite::{LinkChatPage, LinkChatReport};
 
 use super::AppClient;
 use super::device_group::{Exchange, device_slot};
+use super::history_delivery::delivery_retry_at;
 use super::linked_device_chats::{LINK_CHAT_ADD_SECS, NewDevice};
 use crate::{AppError, LinkChatProgress, SelfMembership};
 
@@ -53,6 +54,13 @@ pub(crate) struct LinkChatProgressState {
 }
 
 impl LinkChatProgressState {
+    /// Forget the inventory of each device that `group` no longer adds to
+    /// chats: nothing sends it, so its time would stay due.
+    pub(super) fn keep_only(&mut self, group: &GroupId, devices: &[NewDevice]) {
+        self.links
+            .retain(|(id, slot), _| id == group && devices.iter().any(|new| new.slot == *slot));
+    }
+
     /// The earliest second an inventory page of a recently linked device is
     /// due to go out again (mdk#3265).
     pub(super) fn next_due(&self) -> Option<u64> {
@@ -73,6 +81,8 @@ struct Publication {
     next_page: usize,
     due: u64,
     repeat_after: u64,
+    /// How many times in a row its next page was refused.
+    refusals: u64,
 }
 
 fn participating(entry: &DeviceEntryV1) -> bool {
@@ -141,6 +151,7 @@ impl AppClient {
                         next_page: 0,
                         due: 0,
                         repeat_after: RESEND_SECS,
+                        refusals: 0,
                     },
                 );
             }
@@ -176,11 +187,14 @@ impl AppClient {
             chats: hex::encode(bytes),
         })?;
         let event = self.device_group_event(KIND_LINK_CHAT_INVENTORY, content)?;
-        if self
+        let reached = self
             .send_device_group_event_at(&exchange.group_id, event, Some(exchange.pin))
-            .await?
-            && let Some(cursor) = self.link_chat_progress.links.get_mut(&key)
-        {
+            .await?;
+        let Some(cursor) = self.link_chat_progress.links.get_mut(&key) else {
+            return Ok(());
+        };
+        if reached {
+            cursor.refusals = 0;
             cursor.next_page = (page + 1) % pages;
             cursor.due = if cursor.next_page == 0 {
                 let due = now.saturating_add(cursor.repeat_after);
@@ -189,6 +203,9 @@ impl AppClient {
             } else {
                 now
             };
+        } else {
+            cursor.due = delivery_retry_at(now, cursor.refusals);
+            cursor.refusals += 1;
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 ---
 title: "Long-lived runtime state — bounds and reclamation"
 created: 2026-07-02
-updated: 2026-12-27
+updated: 2026-12-29
 tags: [marmot, architecture, runtime, daemon, memory]
 ---
 
@@ -164,6 +164,7 @@ re-delivery and expiry continue through the existing ingress deduplication and r
 | `AppClient.device_link_changed` | One flag | Set at open and when a pairing drive changes linking as hosts read it; cleared at the same seams, which announce `DeviceLinkChanged`; dropped with the client, whose replacement opens with it set. |
 | `AppClient.device_link_activity_changed` | One flag | Set at open and when a pairing drive changes the incoming activity hosts read; cleared before the drive waits on its outbox or at the device-group seams, which announce `DeviceLinkActivityChanged`; dropped with the client, whose replacement opens with it set. |
 | `AppClient.linked_devices_changed` | One flag | Set at open and by a hidden device-group event or a change of device-group trust; cleared at the next account-level or applied-summary publication seam, which announces `LinkedDevicesChanged`; dropped with the client, whose replacement opens with it set. |
+| `AppClient.inline_history_retries` | At most one entry per chat and receiver pair | Maintenance removes retry entries whose owed timestamp is older than a week. Recording newly owed history after a new sibling add removes the pair's retry entry once its storage write succeeds. Dropping the client clears the map. |
 | `Backups.words` | One entry: 32 bytes of zeroized entropy and two word positions | Set by `begin_recovery_words`, replacing any earlier one; cleared once the words are confirmed or cancelled; dropped (and zeroized) with the client, whose replacement opens without it. |
 | `AppClient.key_package_refresh_overdue` and `key_package_refresh_overdue_changed` | One `Option<bool>` and one flag | The answer is replaced after each maintenance pass; a change sets the flag, which the next account-level or applied-summary publication seam clears by announcing `KeyPackageRefreshOverdueChanged`. Both are dropped with the client, whose replacement opens with the flag set. |
 | `AppClient.unrecognized_sign_ins_changed` | One flag | Set at open, by a sign-in check or answer that changed what hosts see, and with every roster change that sets `linked_devices_changed`; cleared at the same seams, which announce `UnrecognizedSignInsChanged`; dropped with the client, whose replacement opens with it set. |

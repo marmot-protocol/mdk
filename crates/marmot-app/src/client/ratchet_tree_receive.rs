@@ -1862,18 +1862,34 @@ impl AppClient {
                 let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
                 let max_attempts_exceeded = row.attempts >= max_attempts;
                 if expired || max_hold_exceeded || max_attempts_exceeded {
-                    self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+                    self.retire_or_expire_held_invite(&storage, &row, &payload, expired, now)?;
                     progress_made = true;
                     continue;
                 }
 
+                let inspection = match self.inspect_held_payload(&storage, &row, &payload, true) {
+                    Ok(inspection) => inspection,
+                    // One that cannot be read now waits, never holding up the
+                    // ones behind it.
+                    Err(error) => {
+                        tracing::warn!(
+                            target: TRACE_TARGET,
+                            method = "prepare_ratchet_tree_fetch",
+                            error_kind = error.privacy_safe_kind(),
+                            "a held ratchet-tree delivery could not be inspected; retrying later"
+                        );
+                        defer_held_welcome(&storage, &row, now)?;
+                        progress_made = true;
+                        continue;
+                    }
+                };
                 let (
                     inspected_group_id,
                     reference,
                     hosts,
                     unverified_group_name,
                     unverified_group_description,
-                ) = match self.inspect_held_payload(&storage, &row, &payload, true)? {
+                ) = match inspection {
                     HeldPayloadInspection::Ready {
                         group_id,
                         reference,
@@ -2066,7 +2082,19 @@ impl AppClient {
             downloaded_bytes,
             now,
         );
-        self.finish_ratchet_tree_fetch_inner(outcome, now).await
+        let delivery_id_hex = outcome.delivery_id_hex.clone();
+        let settled = self.finish_ratchet_tree_fetch_inner(outcome, now).await;
+        if settled.is_err() {
+            // The worker looks for the next due delivery at once. Left due,
+            // this one would be tried again without a pause.
+            let storage = self.app.account_storage(&self.state.label)?.app_storage();
+            if let Some(row) = storage.get_held_ratchet_tree_welcome(&delivery_id_hex)?
+                && row.next_attempt_at <= now
+            {
+                defer_held_welcome(&storage, &row, now)?;
+            }
+        }
+        settled
     }
 
     async fn finish_ratchet_tree_fetch_inner(
@@ -2108,7 +2136,7 @@ impl AppClient {
         let _policy_guard = policy_lock.lock().await;
 
         if is_deadline_expired(row.available_until, now, skew) {
-            self.retire_or_expire_held_payload(&storage, &row, &payload, true, now)?;
+            self.retire_or_expire_held_invite(&storage, &row, &payload, true, now)?;
             return Ok(false);
         }
 
@@ -2296,6 +2324,7 @@ impl AppClient {
                     }
                     Err(_) => {
                         reconciled?;
+                        defer_held_welcome(&storage, &row, now)?;
                         Ok(false)
                     }
                 }
@@ -2417,19 +2446,7 @@ impl AppClient {
         }
     }
 
-    fn is_held_payload_still_applicable(
-        &self,
-        storage: &SqliteAppStorage,
-        row: &HeldRatchetTreeWelcome,
-        payload: &HeldRatchetTreePayload,
-    ) -> Result<bool, AppError> {
-        Ok(matches!(
-            self.inspect_held_payload(storage, row, payload, false)?,
-            HeldPayloadInspection::Ready { .. }
-        ))
-    }
-
-    fn retire_or_expire_held_payload(
+    fn retire_or_expire_held_invite(
         &mut self,
         storage: &SqliteAppStorage,
         row: &HeldRatchetTreeWelcome,
@@ -2437,7 +2454,21 @@ impl AppClient {
         expired: bool,
         now: u64,
     ) -> Result<(), AppError> {
-        let applicable = expired && self.is_held_payload_still_applicable(storage, row, payload)?;
+        // Inspection only decides whether there is enough evidence for a notice.
+        // An unreadable expired delivery must still leave the fetch queue.
+        let applicable = expired
+            && match self.inspect_held_payload(storage, row, payload, false) {
+                Ok(inspection) => matches!(inspection, HeldPayloadInspection::Ready { .. }),
+                Err(error) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "retire_or_expire_held_invite",
+                        error_kind = error.privacy_safe_kind(),
+                        "an expired ratchet-tree delivery could not be inspected"
+                    );
+                    false
+                }
+            };
         if let HeldRatchetTreePayload::Rejoin { welcome_id_hex, .. } = payload
             && !welcome_id_hex.is_empty()
             && let Ok(id_bytes) = hex::decode(welcome_id_hex)
@@ -2478,7 +2509,7 @@ impl AppClient {
         let expired = is_deadline_expired(row.available_until, now, skew);
         let over_hold = now > row.received_at.saturating_add(max_hold);
         if expired || attempts >= max_attempts || over_hold {
-            self.retire_or_expire_held_payload(storage, row, payload, expired, now)?;
+            self.retire_or_expire_held_invite(storage, row, payload, expired, now)?;
             return Ok(false);
         }
         let next_attempt_at = self.ratchet_tree_receive.next_retry_at(
@@ -3060,7 +3091,7 @@ impl AppClient {
             let expired = is_deadline_expired(row.available_until, now, skew);
             let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
             if expired || max_hold_exceeded {
-                self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+                self.retire_or_expire_held_invite(&storage, &row, &payload, expired, now)?;
                 changed = true;
                 continue;
             }
@@ -3378,7 +3409,7 @@ impl AppClient {
         let expired = is_deadline_expired(row.available_until, now, skew);
         let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
         if expired || max_hold_exceeded {
-            self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+            self.retire_or_expire_held_invite(&storage, &row, &payload, expired, now)?;
             self.note_pending_external_tree_invites_changed();
             return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
                 AppError::BlobStore("external ratchet-tree invite expired".into()),
@@ -3546,7 +3577,7 @@ impl AppClient {
         if expired || max_hold_exceeded {
             let payload: HeldRatchetTreePayload = serde_json::from_str(&row.payload_json)
                 .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
-            self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+            self.retire_or_expire_held_invite(&storage, &row, &payload, expired, now)?;
             self.note_pending_external_tree_invites_changed();
             return Err(AppError::BlobStore(
                 "external ratchet-tree invite expired".into(),
@@ -3601,7 +3632,7 @@ impl AppClient {
         let expired = is_deadline_expired(row.available_until, now, skew);
         let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
         if expired || max_hold_exceeded {
-            self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+            self.retire_or_expire_held_invite(&storage, &row, &payload, expired, now)?;
             self.note_pending_external_tree_invites_changed();
             return Err(AppError::BlobStore(
                 "external ratchet-tree invite expired".into(),
