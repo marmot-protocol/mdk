@@ -413,7 +413,7 @@ pub enum AppError {
     StickerRelay(String),
     #[error("sticker import failed: {0}")]
     StickerImport(String),
-    #[error("Signal sticker import is unavailable for external-signing accounts")]
+    #[error("Signal sticker import is currently unavailable")]
     StickerExternalSignerImportUnsupported,
     /// A NIP-51 emoji set, its address or one of its entries is malformed,
     /// or none of its emoji could be installed.

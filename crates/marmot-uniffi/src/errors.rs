@@ -505,7 +505,7 @@ pub enum MarmotKitError {
     StickerNetwork { details: String },
     #[error("sticker import failed: {details}")]
     StickerImport { details: String },
-    #[error("Signal sticker import is unavailable for external-signing accounts")]
+    #[error("Signal sticker import is currently unavailable")]
     StickerImportUnsupported,
     /// An emoji set, its address or an entry is malformed, or no emoji in it
     /// could be installed.
