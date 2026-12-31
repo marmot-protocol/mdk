@@ -7,6 +7,8 @@
 //! request for the body (`keep_from`): something the user asked for is kept
 //! for the whole window from that request. Forever, the default, removes
 //! nothing.
+use std::sync::LazyLock;
+
 use super::storage_usage::RemovalReason;
 use super::*;
 
@@ -52,11 +54,46 @@ impl AttachmentKeepMedia {
     }
 }
 
-/// The SQL age of retained attachment `q`: the later of its message's
-/// received time and its last explicit request.
-const AGE: &str = "max(coalesce(q.keep_from,0),(SELECT h.received_at FROM attachment_history h
-    WHERE h.group_id_hex=q.group_id_hex AND h.message_id_hex=q.message_id_hex
-      AND h.attachment_index=q.attachment_index))";
+/// Index-matched predicate for an acquisition `q` past the keep-media cutoff
+/// (`?1` is `now`, `?2` is `cutoff`). Shared by the read-only probe and the
+/// write-time batch selection so they cannot drift apart.
+fn keep_window_predicate() -> String {
+    format!(
+        "q.keep_age IS NOT NULL
+         AND (q.state=3 OR (q.explicit_request=0 AND q.keep_from IS NULL))
+         AND q.keep_age<?2
+         AND ({} OR (q.state<>3 AND q.explicit_request=0 AND q.keep_from IS NULL))",
+        super::storage_usage::retained("?1")
+    )
+}
+
+pub(crate) static KEEP_WINDOW_PROBE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM attachment_acquisition q WHERE {})",
+        keep_window_predicate()
+    )
+});
+
+pub(crate) static KEEP_WINDOW_SELECT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT q.group_id_hex,q.message_id_hex,q.attachment_index
+         FROM attachment_acquisition q
+         WHERE {}
+         ORDER BY q.keep_age,q.group_id_hex,q.message_id_hex,q.attachment_index
+         LIMIT ?3",
+        keep_window_predicate()
+    )
+});
+
+fn keep_cutoff_i64(keep: AttachmentKeepMedia, now: u64) -> StorageResult<Option<i64>> {
+    let Some(days) = keep.days() else {
+        return Ok(None);
+    };
+    let now = u64_to_i64(now)?;
+    let window = i64::try_from(days.saturating_mul(DAY_SECONDS))
+        .map_err(|_| invalid("keep media window out of range"))?;
+    Ok(Some(now - window))
+}
 
 fn keep_media_in(conn: &Connection) -> StorageResult<AttachmentKeepMedia> {
     let days = conn
@@ -146,28 +183,54 @@ impl SqliteAppStorage {
     }
 
     /// Removes up to [`ATTACHMENT_REMOVAL_BATCH`] attachments past the "Keep
-    /// media" window, as explicit `Remove` does but recorded as cleaned by
-    /// the setting, in one transaction: retained ones, and unfinished
-    /// automatic downloads the user never requested. Nothing under Forever.
-    /// Unlink the returned files, then call again while `more`.
+    /// media" window, oldest effective keep-age first, as explicit `Remove`
+    /// does but recorded as cleaned by the setting, in one transaction:
+    /// retained ones, and unfinished automatic downloads the user never
+    /// requested. Nothing under Forever. Unlink the returned files, then call
+    /// again while `more`.
     pub fn clean_attachments_past_keep_window(&self, now: u64) -> StorageResult<AttachmentRemoval> {
-        if self.attachment_keep_media()? == AttachmentKeepMedia::Forever {
+        let has_candidate = self.connection.with_deferred_read_only(|conn| {
+            let Some(cutoff) = keep_cutoff_i64(keep_media_in(conn)?, now)? else {
+                return Ok(false);
+            };
+            let now = u64_to_i64(now)?;
+            conn.query_row_cached(&KEEP_WINDOW_PROBE_SQL, params![now, cutoff], |row| {
+                row.get::<_, bool>(0)
+            })
+            .storage()
+        })?;
+        if !has_candidate {
             return Ok(AttachmentRemoval::default());
         }
         // Retained attachments, and automatic downloads the user never asked
         // for that have not finished: those were demanded before the window
         // reached them, and would otherwise fetch a body only to remove it.
-        // The window is read again inside the removal transaction, so a
-        // concurrent change to Forever removes nothing more.
-        self.remove_batch(
-            now,
-            &format!(
-                "({} OR (q.state<>3 AND q.explicit_request=0 AND q.keep_from IS NULL))
-                 AND {AGE}<?1-(SELECT keep_days FROM attachment_keep_media WHERE id=1)*{DAY_SECONDS}",
-                super::storage_usage::retained("?1")
-            ),
-            &[],
-            RemovalReason::BySetting,
-        )
+        // The window and exact row eligibility are re-checked inside the write
+        // transaction, so a concurrent change to Forever, a wider window, or
+        // an explicit keep removes nothing that is no longer eligible.
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let Some(cutoff) = keep_cutoff_i64(keep_media_in(&conn)?, now)? else {
+                return Ok(AttachmentRemoval::default());
+            };
+            let now = u64_to_i64(now)?;
+            let slots = {
+                let mut stmt = conn.prepare_cached(&KEEP_WINDOW_SELECT_SQL).storage()?;
+                stmt.query_map(
+                    params![now, cutoff, (ATTACHMENT_REMOVAL_BATCH + 1) as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, u32>(2)?,
+                        ))
+                    },
+                )
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?
+            };
+            super::storage_usage::remove_slots(&conn, slots, RemovalReason::BySetting)
+        })
     }
 }

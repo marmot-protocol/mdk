@@ -220,6 +220,27 @@ pub(super) fn remove_slot(
     Ok(Some(released))
 }
 
+/// Removes up to [`ATTACHMENT_REMOVAL_BATCH`] slots from `slots` (which must be
+/// queried with `LIMIT ATTACHMENT_REMOVAL_BATCH + 1` so `more` is exact).
+pub(super) fn remove_slots(
+    conn: &Connection,
+    slots: Vec<(String, String, u32)>,
+    reason: RemovalReason,
+) -> StorageResult<AttachmentRemoval> {
+    let more = slots.len() > ATTACHMENT_REMOVAL_BATCH;
+    let mut removal = AttachmentRemoval {
+        more,
+        ..Default::default()
+    };
+    for (group, message, index) in slots.into_iter().take(ATTACHMENT_REMOVAL_BATCH) {
+        if let Some(released) = remove_slot(conn, &group, &message, index, reason)? {
+            removal.removed += 1;
+            removal.released_files.extend(released);
+        }
+    }
+    Ok(removal)
+}
+
 impl SqliteAppStorage {
     /// Account-wide usage across both layouts. Reads no bodies.
     pub fn attachment_storage_usage(&self, now: u64) -> StorageResult<AttachmentStorageUsage> {
@@ -417,34 +438,6 @@ impl SqliteAppStorage {
         // A bound past SQLite's integer range is later than every stored
         // received time, so it filters nothing.
         let before = received_before.and_then(|before| i64::try_from(before).ok());
-        self.remove_batch(
-            now,
-            &format!(
-                "{} AND (?2 IS NULL OR q.group_id_hex IN {hops})
-             AND (?3 IS NULL OR EXISTS(SELECT 1 FROM attachment_history h
-                 WHERE h.group_id_hex=q.group_id_hex
-                   AND h.message_id_hex=q.message_id_hex
-                   AND h.attachment_index=q.attachment_index
-                   AND h.received_at<?3))",
-                retained("?1"),
-                hops = crate::app::reinit_lineage::lineage_hops_of_param_sql("?2"),
-            ),
-            params![group.as_deref(), before],
-            RemovalReason::ByYou,
-        )
-    }
-
-    /// One bounded removal transaction over the acquisitions matching
-    /// `selection` (SQL on `q`, `now` is `?1`, `selection_params` start at
-    /// `?2`).
-    pub(super) fn remove_batch(
-        &self,
-        now: u64,
-        selection: &str,
-        selection_params: &[&dyn rusqlite::ToSql],
-        reason: RemovalReason,
-    ) -> StorageResult<AttachmentRemoval> {
-        let limit_param = selection_params.len() + 2;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             let slots = {
@@ -452,17 +445,21 @@ impl SqliteAppStorage {
                     .prepare(&format!(
                         "SELECT q.group_id_hex,q.message_id_hex,q.attachment_index
                          FROM attachment_acquisition q
-                         WHERE {selection}
+                         WHERE {} AND (?2 IS NULL OR q.group_id_hex IN {hops})
+                           AND (?3 IS NULL OR EXISTS(SELECT 1 FROM attachment_history h
+                               WHERE h.group_id_hex=q.group_id_hex
+                                 AND h.message_id_hex=q.message_id_hex
+                                 AND h.attachment_index=q.attachment_index
+                                 AND h.received_at<?3))
                          ORDER BY q.group_id_hex,q.message_id_hex,q.attachment_index
-                         LIMIT ?{limit_param}"
+                         LIMIT ?4",
+                        retained("?1"),
+                        hops = crate::app::reinit_lineage::lineage_hops_of_param_sql("?2"),
                     ))
                     .storage()?;
                 let now = u64_to_i64(now)?;
                 let limit = (ATTACHMENT_REMOVAL_BATCH + 1) as i64;
-                let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&now];
-                bound.extend_from_slice(selection_params);
-                bound.push(&limit);
-                stmt.query_map(bound.as_slice(), |r| {
+                stmt.query_map(params![now, group.as_deref(), before, limit], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -473,18 +470,7 @@ impl SqliteAppStorage {
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?
             };
-            let more = slots.len() > ATTACHMENT_REMOVAL_BATCH;
-            let mut removal = AttachmentRemoval {
-                more,
-                ..Default::default()
-            };
-            for (group, message, index) in slots.into_iter().take(ATTACHMENT_REMOVAL_BATCH) {
-                if let Some(released) = remove_slot(&conn, &group, &message, index, reason)? {
-                    removal.removed += 1;
-                    removal.released_files.extend(released);
-                }
-            }
-            Ok(removal)
+            remove_slots(&conn, slots, RemovalReason::ByYou)
         })
     }
 }

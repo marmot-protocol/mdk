@@ -1087,6 +1087,11 @@ impl SharedConnection {
     }
 
     #[cfg(test)]
+    pub(crate) fn transaction_waiters(&self) -> usize {
+        self.inner.transaction_waiters.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub(crate) fn close_read_only_for_test(&self) -> StorageResult<()> {
         self.inner
             .read_only

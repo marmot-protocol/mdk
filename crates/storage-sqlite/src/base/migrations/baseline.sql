@@ -686,7 +686,7 @@ CREATE TABLE attachment_acquisition (
              DEFAULT 0 CHECK(preparation_deferrals>=0), storage_blocked_headroom INTEGER
              CHECK(storage_blocked_headroom IS NULL OR storage_blocked_headroom>=0), storage_park_count INTEGER NOT NULL DEFAULT 0
              CHECK(storage_park_count>=0), keep_from INTEGER CHECK(keep_from IS NULL OR keep_from>=0), storage_readmitted INTEGER NOT NULL DEFAULT 0
-             CHECK(storage_readmitted IN (0,1)), untrusted_host_blocked INTEGER NOT NULL DEFAULT 0 CHECK (untrusted_host_blocked IN (0, 1)),
+             CHECK(storage_readmitted IN (0,1)), untrusted_host_blocked INTEGER NOT NULL DEFAULT 0 CHECK (untrusted_host_blocked IN (0, 1)), keep_age INTEGER CHECK(keep_age IS NULL OR keep_age>=0),
     UNIQUE(group_id_hex,message_id_hex,attachment_index),
     FOREIGN KEY(group_id_hex,message_id_hex) REFERENCES app_events(group_id_hex,message_id_hex) ON DELETE CASCADE,
     CHECK((state IN (0,1,2) AND due IS NOT NULL AND due>=0)
@@ -2409,6 +2409,10 @@ CREATE INDEX idx_sibling_recovery_welcomes_stashed_received
              ON sibling_recovery_welcomes_stashed (received_at, message_id_hex);
 CREATE INDEX idx_sibling_recovery_group_commits_group_time
              ON sibling_recovery_group_commits (group_id_hex, commit_started_at);
+CREATE INDEX attachment_acquisition_keep_age
+             ON attachment_acquisition(keep_age,group_id_hex,message_id_hex,attachment_index)
+             WHERE keep_age IS NOT NULL
+               AND (state=3 OR (explicit_request=0 AND keep_from IS NULL));
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
@@ -3623,4 +3627,79 @@ CREATE TRIGGER avatar_approved_owner_blocked
                         WHERE d.member_id_hex = NEW.public_key AND (d.roles & 2) != 0
                     )
              );
+         END;
+CREATE TRIGGER attachment_acquisition_keep_age_insert
+         AFTER INSERT ON attachment_acquisition BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=max(
+                 coalesce(NEW.keep_from,0),
+                 (SELECT h.received_at FROM attachment_history h
+                  WHERE h.group_id_hex=NEW.group_id_hex
+                    AND h.message_id_hex=NEW.message_id_hex
+                    AND h.attachment_index=NEW.attachment_index)
+             )
+             WHERE token=NEW.token;
+         END;
+CREATE TRIGGER attachment_acquisition_keep_age_update
+         AFTER UPDATE OF keep_from,group_id_hex,message_id_hex,attachment_index
+         ON attachment_acquisition
+         WHEN OLD.keep_from IS NOT NEW.keep_from
+           OR OLD.group_id_hex IS NOT NEW.group_id_hex
+           OR OLD.message_id_hex IS NOT NEW.message_id_hex
+           OR OLD.attachment_index IS NOT NEW.attachment_index
+         BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=max(
+                 coalesce(NEW.keep_from,0),
+                 (SELECT h.received_at FROM attachment_history h
+                  WHERE h.group_id_hex=NEW.group_id_hex
+                    AND h.message_id_hex=NEW.message_id_hex
+                    AND h.attachment_index=NEW.attachment_index)
+             )
+             WHERE token=NEW.token;
+         END;
+CREATE TRIGGER attachment_history_keep_age_insert
+         AFTER INSERT ON attachment_history BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=max(coalesce(keep_from,0),NEW.received_at)
+             WHERE group_id_hex=NEW.group_id_hex
+               AND message_id_hex=NEW.message_id_hex
+               AND attachment_index=NEW.attachment_index;
+         END;
+CREATE TRIGGER attachment_history_keep_age_update
+         AFTER UPDATE OF group_id_hex,message_id_hex,attachment_index,received_at
+         ON attachment_history
+         WHEN OLD.received_at IS NOT NEW.received_at
+           OR OLD.group_id_hex IS NOT NEW.group_id_hex
+           OR OLD.message_id_hex IS NOT NEW.message_id_hex
+           OR OLD.attachment_index IS NOT NEW.attachment_index
+         BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=max(
+                 coalesce(keep_from,0),
+                 (SELECT h.received_at FROM attachment_history h
+                  WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                    AND h.message_id_hex=attachment_acquisition.message_id_hex
+                    AND h.attachment_index=attachment_acquisition.attachment_index)
+             )
+             WHERE group_id_hex=OLD.group_id_hex
+               AND message_id_hex=OLD.message_id_hex
+               AND attachment_index=OLD.attachment_index
+               AND (OLD.group_id_hex IS NOT NEW.group_id_hex
+                    OR OLD.message_id_hex IS NOT NEW.message_id_hex
+                    OR OLD.attachment_index IS NOT NEW.attachment_index);
+             UPDATE attachment_acquisition
+             SET keep_age=max(coalesce(keep_from,0),NEW.received_at)
+             WHERE group_id_hex=NEW.group_id_hex
+               AND message_id_hex=NEW.message_id_hex
+               AND attachment_index=NEW.attachment_index;
+         END;
+CREATE TRIGGER attachment_history_keep_age_delete
+         AFTER DELETE ON attachment_history BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=NULL
+             WHERE group_id_hex=OLD.group_id_hex
+               AND message_id_hex=OLD.message_id_hex
+               AND attachment_index=OLD.attachment_index
+               AND keep_age IS NOT NULL;
          END;
