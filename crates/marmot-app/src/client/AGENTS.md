@@ -236,7 +236,10 @@ Nested and sibling module rules:
   A publish reads only what is marked (mdk#3805). The worker loop closes its unit and publishes at the top of each
   turn, and also flushes pending marks via `publish_pending_read_state()` before native admission and before
   `read_state_deadline`/`select!` so pre-select marks do not spill into plain deliveries or pure wakes (skipping when
-  only `dirty.recovery` is set and the kept recovery read still holds). Every pre-select step and select arm that may
+  only `dirty.recovery` is set and the kept recovery read still holds). Once runtime shutdown begins
+  (`lifecycle.is_stopping()`), those direct worker-loop publishes are skipped so a full rebuild cannot block shutdown
+  behind a held WAL read-only companion (mdk#5380); explicit `reply` and `Emit::Quiescent` exits still publish before
+  answering or emitting. Every pre-select step and select arm that may
   write opens a unit first (`open_read_state_unit`, which marks every answer and keeps the marks through the unit's own
   publishes), with two narrower paths: input admission and recovery runner turns (`RunnerTurnKind`, mdk#3941). Input
   marks narrower: a delivery or admitted native input marks a recheck (`mark_read_state_recheck`), a batch of

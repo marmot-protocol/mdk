@@ -1344,7 +1344,15 @@ async fn run_app_runtime_account_worker(
         // arm that takes it, so a turn that only wakes the loop reads
         // nothing here.
         client.close_read_state_unit();
-        client.publish_read_state();
+        // Skip direct worker-loop read-state publishes once runtime shutdown
+        // has begun: new host reads already fail with `RuntimeStopping`,
+        // explicit `reply` / `Emit::Quiescent` exits still publish before
+        // answering or emitting, and a full rebuild reads the WAL read-only
+        // companion (e.g. `latest_history_imports`), which would block
+        // shutdown behind a long search (mdk#5380).
+        if !lifecycle.is_stopping() {
+            client.publish_read_state();
+        }
         // And announce every Welcome delivery notice it queued, whichever
         // path queued it: the startup pass, a command, a settled wave,
         // maintenance. A notice is held only in memory, and a later start
@@ -1470,7 +1478,9 @@ async fn run_app_runtime_account_worker(
         // spawning the recovery runner) may have opened a unit. Close and
         // publish them before native admission so a plain admitted message does
         // not inherit their full-rebuild mark (mdk#3805).
-        client.publish_pending_read_state();
+        if !lifecycle.is_stopping() {
+            client.publish_pending_read_state();
+        }
         // Native frames admit a few per turn; a failed turn paces its retry.
         let native_progress = match if !admission_retry.ready() {
             Ok(false)
@@ -1542,7 +1552,7 @@ async fn run_app_runtime_account_worker(
                 )
             })
             .await;
-            if is_debt {
+            if is_debt && !lifecycle.is_stopping() {
                 client.publish_pending_read_state();
             }
         }
@@ -1635,7 +1645,9 @@ async fn run_app_runtime_account_worker(
         // before computing `read_state_deadline` and entering `select!`, so A
         // holds their writes while the worker sleeps and their marks never
         // spill into a plain delivery or pure wake arm (mdk#3805).
-        client.publish_pending_read_state();
+        if !lifecycle.is_stopping() {
+            client.publish_pending_read_state();
+        }
         // Reconcile every schedule signal after all pre-select admission,
         // recovery-seam, post-join, and publication steps have finished,
         // immediately before computing sleep deadlines and entering `select!`
@@ -3475,6 +3487,9 @@ async fn run_app_runtime_account_worker(
             _ = tokio::task::yield_now(), if avatar_due
                 && !(avatar_ran_last && presentation_due)
                 && !lifecycle.is_stopping() => {
+                if lifecycle.is_stopping() {
+                    continue 'worker;
+                }
                 avatar_ran_last = true;
                 submission_yield_turns = 0;
                 #[cfg(test)]
@@ -3508,9 +3523,11 @@ async fn run_app_runtime_account_worker(
                     );
                 }
             }
-            _ = tokio::task::yield_now(), if presentation_due => {
+            _ = tokio::task::yield_now(), if presentation_due && !lifecycle.is_stopping() => {
+                if lifecycle.is_stopping() {
+                    continue 'worker;
+                }
                 client.open_read_state_unit();
-                if lifecycle.is_stopping() { continue 'worker; }
                 avatar_ran_last = false;
                 submission_yield_turns = 0;
                 #[cfg(test)]
@@ -3550,7 +3567,8 @@ async fn run_app_runtime_account_worker(
                 reached(local_submission_retry_at).await;
             }, if local_submission_due && !submission_turn_now
                     && (!local_submission_service_owed
-                        || (ready_command.is_none() && !buffered_predecessor)) => {
+                        || (ready_command.is_none() && !buffered_predecessor))
+                    && !lifecycle.is_stopping() => {
                 if local_submission_service_owed
                     && ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true, startup_draining).is_some()
                 {
@@ -3629,15 +3647,16 @@ async fn run_app_runtime_account_worker(
             () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
                 run_scheduled = true;
             }
-            _ = maintenance_tick.tick(), if !startup_draining => {
-                client.open_read_state_unit();
+            _ = maintenance_tick.tick(), if !startup_draining && !lifecycle.is_stopping() => {
                 // Every job runs on its own wakes and deadlines, session
                 // maintenance included (mdk#3265). The tick only runs the
                 // watchdog below, which checks that none was missed. Skip it
-                // once shutdown is requested.
+                // before opening a read-state unit if shutdown began after
+                // select! evaluated preconditions.
                 if lifecycle.is_stopping() {
                     continue 'worker;
                 }
+                client.open_read_state_unit();
                 let phase = shared.observer.performance().observe(RuntimeOp::WorkerMaintenance);
                 let _unit = unit.enter(WorkerUnit::Maintenance);
                 let telemetry = shared.observer.performance().clone();
@@ -3742,8 +3761,9 @@ async fn run_app_runtime_account_worker(
         // queue may be newer than the last look at it, or the store still busy.
         // The loop top looks again first, and ties the turn to that row. No unit
         // is open yet: closing one rebuilds the read state, which waits for a
-        // long search.
-        if run_local_submission && !local_submission_ready {
+        // long search. Also yield back to shutdown if it began right as this
+        // arm was selected (mdk#5380).
+        if run_local_submission && (!local_submission_ready || lifecycle.is_stopping()) {
             continue 'worker;
         }
         if run_local_submission {

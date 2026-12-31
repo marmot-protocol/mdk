@@ -2425,6 +2425,108 @@ async fn a_stop_comes_before_an_owed_send_that_found_the_store_busy() {
     );
 }
 
+/// A stop that arrives right after `select!` selected a ready owed send must
+/// beat the send without running it or waiting for a held reader (mdk#5380).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_right_before_a_ready_owed_send_beats_the_send_without_waiting_for_a_reader() {
+    let owed = OwedSend::new().await;
+    let lifecycle = owed.runtime.shared_services().lifecycle().clone();
+    let storage = owed.app.account_storage("alice").unwrap().app_storage();
+    let (searching, search) = std::sync::mpsc::channel();
+    owed.before_send(move || {
+        // Dropping `search` on timeout causes any late `send` to return `Err`
+        // and drop its `HeldDatabase` immediately instead of leaking across close.
+        if searching.send(hold_reader(&storage)).is_ok() {
+            lifecycle.begin_shutdown();
+        }
+        Box::new(())
+    });
+    owed.worker.release.notify_one();
+    let stopped = timeout(Duration::from_secs(10), owed.commands.closed()).await;
+    let reader = search.try_recv().ok();
+    let reader_acquired = reader.is_some();
+    drop((reader, search));
+    owed.runtime.shutdown_and_close().await.unwrap();
+    let turns = owed.probe.observations.lock().unwrap().clone();
+    assert!(
+        reader_acquired,
+        "before_send must acquire the reader before shutdown: {turns:?}"
+    );
+    assert!(stopped.is_ok(), "the stop waited for the search: {turns:?}");
+    assert!(
+        !turns
+            .iter()
+            .any(|event| matches!(event, Observation::Drain(_))),
+        "the send went ahead of the stop: {turns:?}"
+    );
+}
+
+/// After a durable send attempt finishes (leaving an open read-state unit), a
+/// stop arriving while a search holds the WAL read-only companion must not
+/// block in the loop-top read-state publish (mdk#5380; oracle is paused by
+/// `OwedSend::new`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_a_send_attempt_finishes_does_not_wait_for_a_held_reader_in_read_state_publish()
+ {
+    struct StopOnDrop {
+        storage: storage_sqlite::SqliteAppStorage,
+        lifecycle: RuntimeLifecycle,
+        searching: std::sync::mpsc::Sender<HeldDatabase>,
+    }
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            if self.searching.send(hold_reader(&self.storage)).is_ok() {
+                self.lifecycle.begin_shutdown();
+            }
+        }
+    }
+
+    let owed = OwedSend::new().await;
+    let lifecycle = owed.runtime.shared_services().lifecycle().clone();
+    let storage = owed.app.account_storage("alice").unwrap().app_storage();
+    let (searching, search) = std::sync::mpsc::channel();
+    owed.before_send(move || {
+        Box::new(StopOnDrop {
+            storage,
+            lifecycle,
+            searching,
+        })
+    });
+    owed.worker.release.notify_one();
+    let stopped = timeout(Duration::from_secs(10), owed.commands.closed()).await;
+    let reader = search.try_recv().ok();
+    let reader_acquired = reader.is_some();
+    drop((reader, search));
+    let send_finished = owed
+        .app
+        .timeline_message("alice", &hex::encode(owed.group.as_slice()), &owed.sent)
+        .unwrap()
+        .is_some_and(|row| row.source_message_id_hex.is_some());
+    let queue_empty = owed
+        .app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .next_local_submission()
+        .unwrap()
+        .is_none();
+    owed.runtime.shutdown_and_close().await.unwrap();
+    let turns = owed.probe.observations.lock().unwrap().clone();
+    assert!(
+        reader_acquired,
+        "StopOnDrop must fire after publish_next_local_submission returns: {turns:?}"
+    );
+    assert!(
+        send_finished && queue_empty,
+        "the send attempt must have finished durably before shutdown began (send_finished={send_finished}, queue_empty={queue_empty}): {turns:?}"
+    );
+    assert!(
+        stopped.is_ok(),
+        "the stop waited for the search in loop-top read-state publish after the send finished: {turns:?}"
+    );
+}
+
 /// The wait for a busy store keeps the send's place. The worker looks again
 /// before it sends, and a command that was queued by the time the wait began,
 /// but after the send, still runs after it (mdk#4187).
