@@ -82,7 +82,7 @@ impl AppClient {
         mut spawned: Option<&mut SpawnedRunner>,
     ) -> Result<GroupCatchUpOutcome, AppError> {
         let group_id = self.resolve_existing_group(group_id)?;
-        let start_epoch = self.runtime.group_record(&group_id)?.epoch;
+        let mut start_epoch = self.runtime.group_record(&group_id)?.epoch;
         let now_ms = recovery::wall_now_ms()?;
         if !self.group_change_catching_up(&group_id, start_epoch, now_ms)? {
             return Ok(GroupCatchUpOutcome::NotBehind);
@@ -144,6 +144,7 @@ impl AppClient {
                             if !bound.stop.is_cancelled()
                                 && Instant::now() < runner_bound.deadline =>
                         {
+                            start_epoch = self.runtime.group_record(&group_id)?.epoch;
                             reopen_gap = false;
                             exhausted_units = next_exhausted;
                             cut_units = next_cut;
@@ -156,7 +157,39 @@ impl AppClient {
                         other => return Ok(other),
                     }
                 }
-                CatchUpEnd::CaughtUp | CatchUpEnd::StillBehind => {
+                CatchUpEnd::CaughtUp => {
+                    // An admitted Commit may have advanced `local_epoch` before
+                    // `finish_epoch_gap_handoff` re-armed the gap at the new
+                    // epoch (e.g. under 0 ms quiescence). Settle convergence
+                    // and handoff, and keep searching remaining relays only if
+                    // a durable hold is now active at the new epoch.
+                    let outcome = self
+                        .settle_group_convergence_within(&group_id, &bound)
+                        .await?;
+                    match outcome {
+                        GroupCatchUpOutcome::StillBehind
+                            if !bound.stop.is_cancelled()
+                                && Instant::now() < runner_bound.deadline =>
+                        {
+                            let next_epoch = self.runtime.group_record(&group_id)?.epoch;
+                            let now_ms = recovery::wall_now_ms()?;
+                            if !self.group_change_catching_up(&group_id, next_epoch, now_ms)? {
+                                return Ok(GroupCatchUpOutcome::StillBehind);
+                            }
+                            start_epoch = next_epoch;
+                            reopen_gap = false;
+                            exhausted_units = BTreeSet::new();
+                            cut_units = BTreeSet::new();
+                        }
+                        GroupCatchUpOutcome::StillBehind if !bound.stop.is_cancelled() => {
+                            return self
+                                .settle_ready_group_convergence_only(&group_id, &bound)
+                                .await;
+                        }
+                        other => return Ok(other),
+                    }
+                }
+                CatchUpEnd::StillBehind => {
                     // Newly admitted peer Commits enter a short collecting
                     // convergence pass before advancing `local_epoch`, and an
                     // epoch advance can unlock a ready deferred-peel handoff.
@@ -185,17 +218,46 @@ impl AppClient {
         }
     }
 
+    /// Inspect `group_id`'s convergence schedule (running any due epoch-gap
+    /// handoff first) and report `(active_pass_delay_ms, schedule, caught_up)`.
+    fn check_catch_up_convergence_state(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<(Option<u64>, ConvergenceScheduleState, bool), AppError> {
+        self.queue_epoch_gap_handoff_for_group(group_id);
+        // Only wait for an active MLS convergence pass (`pass_delay`), never
+        // for multi-day deferred-peel residence TTLs or scheduled self-remove
+        // timers that `convergence_schedule_state` also folds into
+        // `Collecting`.
+        let pass_delay = self.runtime.prepare_convergence_cutoff_delay_ms(group_id)?;
+        let schedule = self.convergence_schedule_state(group_id)?;
+        let caught_up = self.is_group_caught_up_for_catch_up(group_id)?;
+        Ok((pass_delay, schedule, caught_up))
+    }
+
+    /// Whether `group_id` is genuinely free of any epoch-gap catch-up hold.
+    /// While an epoch-gap handoff is still queued in `Advance` mode (for
+    /// example an active pass is collecting, a deferred-peel replay is due, or
+    /// re-arm persistence is buffered), the durable row still names the older
+    /// epoch, so the group is not yet confirmed caught up.
+    fn is_group_caught_up_for_catch_up(&self, group_id: &GroupId) -> Result<bool, AppError> {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Advance
+            && self.has_epoch_gap_handoff(group_id)
+        {
+            return Ok(false);
+        }
+        let current_epoch = self.runtime.group_record(group_id)?.epoch;
+        let now_ms = recovery::wall_now_ms()?;
+        Ok(!self.group_change_catching_up(group_id, current_epoch, now_ms)?)
+    }
+
     async fn settle_ready_group_convergence_only(
         &mut self,
         group_id: &GroupId,
         bound: &PassBound,
     ) -> Result<GroupCatchUpOutcome, AppError> {
         loop {
-            self.queue_epoch_gap_handoff_for_group(group_id);
-            self.check_direct_epoch_handoff_for_group(group_id)?;
-            let current_epoch = self.runtime.group_record(group_id)?.epoch;
-            let now_ms = recovery::wall_now_ms()?;
-            let caught_up = !self.group_change_catching_up(group_id, current_epoch, now_ms)?;
+            let (_, schedule, caught_up) = self.check_catch_up_convergence_state(group_id)?;
             if caught_up {
                 return Ok(GroupCatchUpOutcome::CaughtUp);
             }
@@ -205,10 +267,7 @@ impl AppClient {
             if Instant::now() >= bound.deadline {
                 return Ok(GroupCatchUpOutcome::TimedOut);
             }
-            if !matches!(
-                self.convergence_schedule_state(group_id)?,
-                ConvergenceScheduleState::Ready
-            ) {
+            if !matches!(schedule, ConvergenceScheduleState::Ready) {
                 return Ok(GroupCatchUpOutcome::TimedOut);
             }
             let outcome = self
@@ -217,7 +276,15 @@ impl AppClient {
             let progressed = convergence_pass_progressed(&outcome);
             self.pending_applied_sync_summary.merge(outcome.summary);
             if !progressed {
-                return Ok(if bound.stop.is_cancelled() {
+                // A deferred-peel replay pass at an intermediate epoch can
+                // inspect all deferred rows without decrypting any
+                // (`!progressed`), moving `deferred_peel_cutoff_delay_ms` off
+                // `Some(0)` so `convergence_schedule_state` can now run
+                // `finish_epoch_gap_handoff`.
+                let (_, _, caught_up) = self.check_catch_up_convergence_state(group_id)?;
+                return Ok(if caught_up {
+                    GroupCatchUpOutcome::CaughtUp
+                } else if bound.stop.is_cancelled() {
                     GroupCatchUpOutcome::Cancelled
                 } else {
                     GroupCatchUpOutcome::TimedOut
@@ -232,11 +299,8 @@ impl AppClient {
         bound: &PassBound,
     ) -> Result<GroupCatchUpOutcome, AppError> {
         loop {
-            self.queue_epoch_gap_handoff_for_group(group_id);
-            self.check_direct_epoch_handoff_for_group(group_id)?;
-            let current_epoch = self.runtime.group_record(group_id)?.epoch;
-            let now_ms = recovery::wall_now_ms()?;
-            let caught_up = !self.group_change_catching_up(group_id, current_epoch, now_ms)?;
+            let (pass_delay, schedule, caught_up) =
+                self.check_catch_up_convergence_state(group_id)?;
             if bound.stop.is_cancelled() {
                 return Ok(if caught_up {
                     GroupCatchUpOutcome::CaughtUp
@@ -252,12 +316,7 @@ impl AppClient {
                     GroupCatchUpOutcome::TimedOut
                 });
             }
-            // Only wait for an active MLS convergence pass (`pass_delay`),
-            // never for multi-day deferred-peel residence TTLs or scheduled
-            // self-remove timers that `convergence_schedule_state` also folds
-            // into `Collecting`.
-            let pass_delay = self.runtime.prepare_convergence_cutoff_delay_ms(group_id)?;
-            match self.convergence_schedule_state(group_id)? {
+            match schedule {
                 ConvergenceScheduleState::Ready => {
                     // Yield dispensable secondary relay retries and optional
                     // size-limit warmups as soon as the catch-up deadline
@@ -273,6 +332,13 @@ impl AppClient {
                     let progressed = convergence_pass_progressed(&outcome);
                     self.pending_applied_sync_summary.merge(outcome.summary);
                     if !progressed {
+                        // A deferred-peel replay pass at an intermediate epoch
+                        // can inspect all deferred rows without decrypting any
+                        // (`!progressed`), moving
+                        // `deferred_peel_cutoff_delay_ms` off `Some(0)` so
+                        // `convergence_schedule_state` can now run
+                        // `finish_epoch_gap_handoff`.
+                        let (_, _, caught_up) = self.check_catch_up_convergence_state(group_id)?;
                         return Ok(if caught_up {
                             GroupCatchUpOutcome::CaughtUp
                         } else if bound.stop.is_cancelled() {
