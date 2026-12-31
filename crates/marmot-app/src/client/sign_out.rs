@@ -184,12 +184,20 @@ pub(crate) const SIGN_OUT_STEP_DOWN_NOT_ACCEPTED: &str =
 pub(crate) const SIGN_OUT_REMOVAL_NOT_SEEN: &str =
     "account is not an admin and its removal was not seen in time";
 
+/// Per-account sign-out-and-wipe fence state: active count plus a watch
+/// channel so detached publishers (such as `PreparedPairingOutboxPublish`)
+/// cancel as soon as `sign_out_and_wipe` begins.
+pub(crate) struct SigningOutAccountState {
+    count: usize,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
 /// Marks an account as signing out on this device until dropped, so a
 /// sign-out that fails or is cancelled leaves no mark behind. The account
 /// stays marked while any of its sign-outs runs.
 #[must_use]
 pub(crate) struct SigningOut {
-    accounts: Arc<Mutex<HashMap<String, usize>>>,
+    accounts: Arc<Mutex<HashMap<String, SigningOutAccountState>>>,
     account_id_hex: String,
 }
 
@@ -199,10 +207,13 @@ impl Drop for SigningOut {
             .accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(running) = accounts.get_mut(&self.account_id_hex) {
-            *running -= 1;
-            if *running == 0 {
-                accounts.remove(&self.account_id_hex);
+        if let Some(state) = accounts.get_mut(&self.account_id_hex) {
+            state.count = state.count.saturating_sub(1);
+            if state.count == 0 {
+                let _ = state.tx.send_replace(false);
+                if state.tx.receiver_count() == 0 {
+                    accounts.remove(&self.account_id_hex);
+                }
             }
         }
     }
@@ -234,15 +245,24 @@ impl SignOutStepPermit {
 impl crate::MarmotApp {
     /// Note that `account_id_hex` started signing out on this device: until
     /// the returned mark drops, its device group's removal of this device
-    /// does not unlink it.
+    /// does not unlink it, and any detached pairing outbox publisher cancels
+    /// immediately.
     pub(crate) fn begin_signing_out(&self, account_id_hex: &str) -> SigningOut {
-        *self
-            .inner
-            .signing_out_accounts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(account_id_hex.to_owned())
-            .or_default() += 1;
+        {
+            let mut accounts = self
+                .inner
+                .signing_out_accounts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = accounts
+                .entry(account_id_hex.to_owned())
+                .or_insert_with(|| SigningOutAccountState {
+                    count: 0,
+                    tx: tokio::sync::watch::channel(false).0,
+                });
+            state.count += 1;
+            let _ = state.tx.send_replace(true);
+        }
         SigningOut {
             accounts: Arc::clone(&self.inner.signing_out_accounts),
             account_id_hex: account_id_hex.to_owned(),
@@ -280,7 +300,30 @@ impl crate::MarmotApp {
             .signing_out_accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(account_id_hex)
+            .get(account_id_hex)
+            .is_some_and(|state| state.count > 0)
+    }
+
+    /// Watch whether `account_id_hex` has entered `sign_out_and_wipe`.
+    /// Detached pairing publishers select on this so pending sends cancel as
+    /// soon as the wipe fence is set, while ordinary `sign_out` (which does
+    /// not set this guard) continues to drain queued cancellations.
+    pub(crate) fn subscribe_signing_out(
+        &self,
+        account_id_hex: &str,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let mut accounts = self
+            .inner
+            .signing_out_accounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = accounts
+            .entry(account_id_hex.to_owned())
+            .or_insert_with(|| SigningOutAccountState {
+                count: 0,
+                tx: tokio::sync::watch::channel(false).0,
+            });
+        state.tx.subscribe()
     }
 }
 

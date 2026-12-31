@@ -93,6 +93,63 @@ impl AppClient {
         false
     }
 
+    /// Whether `Job::DevicePairing` should wake immediately rather than wait
+    /// for a previously armed retry timer (mdk#5228, mdk#5229).
+    pub(crate) fn device_pairing_needs_immediate_wake(&self) -> bool {
+        self.app.device_groups_enabled()
+            && !self.signing_out()
+            && !self.device_unlinked()
+            && self.device_pairing.needs_immediate_wake()
+    }
+
+    /// Whether full `Job::DevicePairing` driving (including outbound pairing
+    /// publishes) is safe during `startup_draining`: true only when this
+    /// device definitely has no trusted device group (fail closed on storage
+    /// errors so D67 offline-removal safety is preserved, mdk#5228).
+    pub(crate) fn device_pairing_allowed_during_startup(&self) -> bool {
+        self.app.device_groups_enabled()
+            && !self.signing_out()
+            && !self.device_unlinked()
+            && matches!(self.trusted_device_group(), Ok(None))
+    }
+
+    /// Whether `Job::DevicePairing` has genuine pairing work to drive during
+    /// `startup_draining` on an ungrouped device: active in-memory pairing
+    /// state (excluding `roster_changed`, which only applies to a grouped
+    /// device's roster check and starts `true` on every opened client) or
+    /// persisted pairing state (fail closed on storage errors, mdk#5228).
+    pub(crate) fn device_pairing_startup_work_owed(&self) -> bool {
+        if self.app.device_groups_enabled() && !self.signing_out() && !self.device_unlinked() {
+            return self.device_pairing.has_active_state()
+                || self
+                    .app
+                    .account_storage(&self.state.label)
+                    .and_then(|storage| Ok(storage.app_storage().device_pairing_state_exists()?))
+                    .unwrap_or(false);
+        }
+        false
+    }
+
+    /// Next monotonic deadline for `Job::DevicePairing`, honoring shorter
+    /// internal pairing deadlines (5 s KeyPackage/Welcome/outbox retries, 1 s
+    /// unsettled retry) instead of unconditionally waiting 15 s (mdk#5228).
+    /// Never returns `Some(now)` so a completed drive cannot busy-spin.
+    pub(crate) fn device_pairing_next_deadline(
+        &self,
+        now_wall: u64,
+        now: tokio::time::Instant,
+        default_retry: std::time::Duration,
+    ) -> Option<tokio::time::Instant> {
+        if !self.device_pairing_owed() {
+            return None;
+        }
+        Some(
+            now + self
+                .device_pairing
+                .next_retry_delay(now_wall, default_retry),
+        )
+    }
+
     /// Whether push gossip waits on fetch time or jitter now: a join window
     /// open, an announce owed, a due announce retry, a repair ask held, or an
     /// inviter push snapshot waiting on its jitter window. `false` while push
