@@ -808,7 +808,32 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(deduped.count("<!-- mdk-metrics:"), 1)
         self.assertTrue(deduped.startswith("Summary\n\n"))
 
-        # 5. Rejects malformed comment strings cleanly.
+        # 5. Malformed opening comment + intervening prose + valid standalone comment:
+        #    MUST preserve the malformed text AND all intervening prose, replacing only the valid comment.
+        malformed_body = (
+            "## Notes\n"
+            "<!-- mdk-metrics: {unclosed or malformed\n"
+            "Important human prose that must never be deleted.\n"
+            '<!-- mdk-metrics: {"tier":"0a","build_secs":10,"test_secs":null,"review_rounds":1,"review_secs":null,"total_secs":null} -->\n'
+        )
+        fixed_malformed, changed_mal = wm.upsert_mdk_metrics_comment(malformed_body, post_merge_comment)
+        self.assertTrue(changed_mal)
+        self.assertIn("<!-- mdk-metrics: {unclosed or malformed\n", fixed_malformed)
+        self.assertIn("Important human prose that must never be deleted.\n", fixed_malformed)
+        self.assertEqual(wm.parse_mdk_metrics(fixed_malformed)["total_secs"], 180.0)
+
+        # 6. Inline code span explaining the format MUST NOT be treated as the live comment or deleted.
+        inline_prose = 'Document `<!-- mdk-metrics: {"tier":"1","total_secs":999} -->` inline.\n'
+        with_live, changed_inline = wm.upsert_mdk_metrics_comment(inline_prose, post_merge_comment)
+        self.assertTrue(changed_inline)
+        self.assertIn(inline_prose, with_live)
+        self.assertEqual(wm.parse_mdk_metrics(with_live)["total_secs"], 180.0)
+        # Updating again leaves inline code untouched and updates only the standalone comment.
+        with_live2, changed_inline2 = wm.upsert_mdk_metrics_comment(with_live, post_merge_comment)
+        self.assertFalse(changed_inline2)
+        self.assertEqual(with_live2, with_live)
+
+        # 7. Rejects malformed comment strings cleanly.
         with self.assertRaises(ValueError):
             wm.upsert_mdk_metrics_comment("Summary\n", "not a metrics comment")
 

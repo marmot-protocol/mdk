@@ -398,6 +398,13 @@ def sanitize_published_metrics(raw: dict[str, Any], *, include_legacy_nulls: boo
 
 
 FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+# Standalone HTML comment carrying a single mdk-metrics object without crossing `<!--` or `-->`.
+# Rejects inline code spans (e.g. `` `<!-- mdk-metrics: {...} -->` ``) and prevents a malformed
+# unclosed opening comment from swallowing intervening PR prose up to a later valid comment.
+STANDALONE_METRICS_RE = re.compile(
+    r"^[ \t]*(<!--\s*mdk-metrics:\s*(\{(?:(?!-->|<!--).)*?\})\s*-->)[ \t]*\r?$",
+    re.MULTILINE | re.DOTALL,
+)
 
 
 def _non_fenced_spans(body: str) -> list[tuple[int, int]]:
@@ -431,11 +438,18 @@ def _non_fenced_spans(body: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _find_live_metrics_matches(body: str) -> list[re.Match[str]]:
-    """Return all `METRICS_RE` matches outside Markdown fenced code blocks, in document order."""
-    matches: list[re.Match[str]] = []
+def _find_live_metrics_matches(body: str) -> list[tuple[int, int, str]]:
+    """Return `(comment_start, comment_end, json_str)` for valid standalone comments outside fences."""
+    matches: list[tuple[int, int, str]] = []
     for seg_start, seg_end in _non_fenced_spans(body):
-        matches.extend(METRICS_RE.finditer(body, seg_start, seg_end))
+        for m in STANDALONE_METRICS_RE.finditer(body, seg_start, seg_end):
+            raw_json = m.group(2)
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                matches.append((m.start(1), m.end(1), raw_json))
     return matches
 
 
@@ -448,10 +462,11 @@ def format_mdk_metrics_comment(raw: dict[str, Any]) -> str:
 def upsert_mdk_metrics_comment(body: str, comment_or_metrics: str | dict[str, Any]) -> tuple[str, bool]:
     """Insert or replace the single live `<!-- mdk-metrics: ... -->` comment in `body`.
 
-    Preserves all existing PR prose, other HTML comments, CRLF/LF line endings, and any
-    example `mdk-metrics` comments inside Markdown fenced code blocks. Re-sanitizes the
-    metrics payload through `sanitize_published_metrics` so private data cannot enter the
-    output, and returns `(body, False)` when the PR body already carries the exact comment.
+    Preserves all existing PR prose, inline code spans, malformed comments, other HTML
+    comments, CRLF/LF line endings, and any example `mdk-metrics` comments inside Markdown
+    fenced code blocks. Re-sanitizes the metrics payload through `sanitize_published_metrics`
+    so private data cannot enter the output, and returns `(body, False)` when the PR body
+    already carries the exact comment.
     """
     if isinstance(comment_or_metrics, dict):
         canonical = format_mdk_metrics_comment(comment_or_metrics)
@@ -481,18 +496,17 @@ def upsert_mdk_metrics_comment(body: str, comment_or_metrics: str | dict[str, An
         return f"{body}{nl}{nl}{canonical}{nl}", True
 
     if len(matches) == 1:
-        m = matches[0]
-        if body[m.start() : m.end()] == canonical:
+        start, end, _ = matches[0]
+        if body[start:end] == canonical:
             return body, False
-        return body[: m.start()] + canonical + body[m.end() :], True
+        return body[:start] + canonical + body[end:], True
 
     # Multiple live comments outside fences: keep a single canonical comment at the last
     # occurrence and strip earlier duplicates cleanly without disturbing surrounding text.
     parts: list[str] = []
     cursor = 0
-    for idx, m in enumerate(matches):
+    for idx, (start, end, _) in enumerate(matches):
         if idx < len(matches) - 1:
-            start, end = m.start(), m.end()
             line_start = body.rfind("\n", 0, start) + 1
             after_nl = end
             if body[end : end + 2] == "\r\n":
@@ -506,9 +520,9 @@ def upsert_mdk_metrics_comment(body: str, comment_or_metrics: str | dict[str, An
                 parts.append(body[cursor:start])
                 cursor = end
         else:
-            parts.append(body[cursor : m.start()])
+            parts.append(body[cursor:start])
             parts.append(canonical)
-            cursor = m.end()
+            cursor = end
     parts.append(body[cursor:])
     updated = "".join(parts)
     return updated, (updated != body)
@@ -517,19 +531,23 @@ def upsert_mdk_metrics_comment(body: str, comment_or_metrics: str | dict[str, An
 def parse_mdk_metrics(body: str | None) -> dict[str, Any] | None:
     """Parse `<!-- mdk-metrics: {...} -->` from a PR body (compatible with v1 and v2).
 
-    Prefers the last live `mdk-metrics` comment outside Markdown fenced code blocks (falling
-    back to the first raw match only when none appears outside fences, e.g. doc templates).
-    Returns only validated, measured fields (omitting `null`/unknown/invalid values) so older
-    PRs and partial measurements degrade cleanly without fabricating zeros.
+    Prefers the last valid standalone `mdk-metrics` comment outside Markdown fenced code
+    blocks (falling back to the first raw match only when none appears outside fences, e.g.
+    doc templates). Returns only validated, measured fields (omitting `null`/unknown/invalid
+    values) so older PRs and partial measurements degrade cleanly without fabricating zeros.
     """
     if not body:
         return None
     matches = _find_live_metrics_matches(body)
-    match = matches[-1] if matches else METRICS_RE.search(body)
-    if not match:
-        return None
+    if matches:
+        raw_json = matches[-1][2]
+    else:
+        fallback = METRICS_RE.search(body)
+        if not fallback:
+            return None
+        raw_json = fallback.group(1)
     try:
-        parsed = json.loads(match.group(1))
+        parsed = json.loads(raw_json)
     except json.JSONDecodeError:
         return None
     if not isinstance(parsed, dict):

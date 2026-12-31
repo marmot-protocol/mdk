@@ -33,7 +33,8 @@ comment automatically without inventing task IDs or `--state-dir` paths:
   override, and `--branch <branch>` when querying from another checkout after
   worktree removal.
 - Start planning and record an idempotent `plan` boundary in one step with
-  `python3 scripts/verify_plan.py plan --start --intended-path <path>`, run
+  `python3 scripts/verify_plan.py plan --start --intended-path <path>` (pass
+  `--start --reset` when deliberately reusing a previously merged branch name), run
   resumable verification with `python3 scripts/verify_plan.py run --resume
   --require-clean`, and time `review-local` rounds with `record --phase review
   --round <n> --begin` / `--end` (`--cancel` if aborted; optional `--key` for
