@@ -1792,6 +1792,7 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
 
     let ok_ep = TransportEndpoint("wss://ok.example/".into());
     let invalid_ep = TransportEndpoint("wss://invalid.example/".into());
+    let too_large_ep = TransportEndpoint("wss://toolarge.example/".into());
     let blocked_ep = TransportEndpoint("wss://blocked.example/".into());
     let pow_ep = TransportEndpoint("wss://pow.example/".into());
     let ratelimited_ep = TransportEndpoint("wss://ratelimited.example/".into());
@@ -1817,6 +1818,15 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
             &invalid_ep,
             TransportEndpointFailureKind::TerminalRejected,
             Some(TransportEndpointRejectionCategory::Invalid),
+            "invalid: event rejected",
+        )],
+    );
+    adapter.script_failures(
+        too_large_ep.clone(),
+        vec![scripted_failure(
+            &too_large_ep,
+            TransportEndpointFailureKind::TerminalRejected,
+            Some(TransportEndpointRejectionCategory::TooLarge),
             "invalid: event too large: 65536",
         )],
     );
@@ -1871,6 +1881,7 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
         vec![
             ok_ep.clone(),
             invalid_ep.clone(),
+            too_large_ep.clone(),
             blocked_ep.clone(),
             pow_ep.clone(),
             ratelimited_ep.clone(),
@@ -1916,6 +1927,7 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
     };
     assert_eq!(attempts(&ok_ep), 1);
     assert_eq!(attempts(&invalid_ep), 1);
+    assert_eq!(attempts(&too_large_ep), 1);
     assert_eq!(attempts(&blocked_ep), 1);
     assert_eq!(attempts(&pow_ep), 1);
     assert_eq!(attempts(&ratelimited_ep), 1);
@@ -1944,7 +1956,12 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
     assert_eq!(
         attempts(&invalid_ep),
         1,
-        "TerminalRejected (invalid:) target must not be retried"
+        "TerminalRejected (Invalid) target must not be retried"
+    );
+    assert_eq!(
+        attempts(&too_large_ep),
+        1,
+        "TerminalRejected (TooLarge) target must not be retried"
     );
     assert_eq!(
         attempts(&blocked_ep),
