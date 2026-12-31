@@ -408,6 +408,10 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "invite input validation checks group state, invitees, admin updates, recovery grants, and sibling recovery staging"
+    )]
     fn invite_inputs(
         &self,
         mls_group: &MlsGroup,
@@ -415,6 +419,7 @@ impl<S: StorageProvider> Engine<S> {
         key_packages: Vec<cgka_traits::engine::KeyPackage>,
         initial_admins: &[MemberId],
         recovery_sources: &[cgka_traits::group_recovery::GroupMemberRecovery],
+        sibling_recovery_staging: Option<&crate::sibling_recovery::SiblingRecoveryWelcomeStaging>,
         include_ratchet_tree: bool,
     ) -> Result<InviteInputs, EngineError> {
         // Validate capabilities (same rule as create_group — see Risk #1
@@ -464,17 +469,26 @@ impl<S: StorageProvider> Engine<S> {
             source_kps.push(kp);
             parsed_kps.push(parsed);
         }
-        // Recovery deliberately reuses the exact removed device's signer.
-        // Never apply ordinary-invite deduplication to these authenticated
-        // replacements: every grant must be validated and staged in full.
-        for recovery in recovery_sources {
-            parsed_kps.push(self.validate_recovery_for_group(
+        // Recovery deliberately replaces the exact removed leaf. Never apply
+        // ordinary-invite deduplication to authenticated replacements.
+        if let Some(staging) = sibling_recovery_staging {
+            parsed_kps.push(self.validate_sibling_recovery_for_group(
                 &existing.id,
                 mls_group,
                 existing.protocol_profile,
                 &required,
-                recovery,
+                staging,
             )?);
+        } else {
+            for recovery in recovery_sources {
+                parsed_kps.push(self.validate_recovery_for_group(
+                    &existing.id,
+                    mls_group,
+                    existing.protocol_profile,
+                    &required,
+                    recovery,
+                )?);
+            }
         }
         if parsed_kps.is_empty() {
             return Err(EngineError::Other(
@@ -545,21 +559,30 @@ impl<S: StorageProvider> Engine<S> {
         // Ordinary invitations remain admin-only. Recovery authorizes every
         // exact target below through the shared member-edit classifier, then
         // authorizes the complete staged Commit through the replay gate.
-        if recovery_sources.is_empty() {
+        if recovery_sources.is_empty() && sibling_recovery_staging.is_none() {
             crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())?;
         }
 
         // Source-bound grants are checked against this exact pre-staging MLS
         // state, with no await between validation and staging. Replacing only
         // these leaves preserves siblings and the account-level admin policy.
-        let mut recovery_removals = Vec::with_capacity(recovery_sources.len());
-        let mut seen_leaves = HashSet::with_capacity(recovery_sources.len());
-        for recovery in &recovery_sources {
-            let source = &recovery.source;
-            if !seen_leaves.insert(source.leaf_index) {
-                return Err(EngineError::GroupRecoverySourceMismatch { group_id });
+        let mut recovery_removals = Vec::with_capacity(
+            recovery_sources.len() + usize::from(sibling_recovery_staging.is_some()),
+        );
+        let mut seen_leaves = HashSet::with_capacity(recovery_removals.capacity());
+        if let Some(staging) = &sibling_recovery_staging {
+            seen_leaves.insert(staging.resolved_leaf_index);
+            recovery_removals.push(openmls::prelude::LeafNodeIndex::new(
+                staging.resolved_leaf_index,
+            ));
+        } else {
+            for recovery in &recovery_sources {
+                let source = &recovery.source;
+                if !seen_leaves.insert(source.leaf_index) {
+                    return Err(EngineError::GroupRecoverySourceMismatch { group_id });
+                }
+                recovery_removals.push(openmls::prelude::LeafNodeIndex::new(source.leaf_index));
             }
-            recovery_removals.push(openmls::prelude::LeafNodeIndex::new(source.leaf_index));
         }
 
         let existing = self.live_group_record(&group_id)?;
@@ -584,16 +607,19 @@ impl<S: StorageProvider> Engine<S> {
             key_packages,
             &initial_admins,
             &recovery_sources,
+            sibling_recovery_staging.as_ref(),
             include_ratchet_tree,
         )?;
 
         let pre_commit_epoch = EpochId(mls_group.epoch().as_u64());
         let pre_commit_ctx =
             crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
-        let mut recovery_evolution = if recovery_sources.is_empty() {
-            None
-        } else {
+        let mut recovery_evolution = if let Some(staging) = &sibling_recovery_staging {
+            Some(self.prepare_sibling_recovery_evolution(&group_id, &mls_group, staging)?)
+        } else if !recovery_sources.is_empty() {
             Some(self.prepare_member_recovery(&group_id, &mls_group, &recovery_sources)?)
+        } else {
+            None
         };
         let mut pending_commit_guard = self.arm_pending_commit_guard(group_id.clone());
         if let Some(evolution) = &recovery_evolution {
@@ -601,10 +627,14 @@ impl<S: StorageProvider> Engine<S> {
             crate::test_crash_hooks::pause_if_requested("recovery_after_preparing");
             // Persistence may cross an expiry boundary. No OpenMLS mutation
             // is allowed until this final freshness check has passed.
-            if recovery_sources
+            let now = self.wall_clock.now().0;
+            let expired = recovery_sources
                 .iter()
-                .any(|recovery| recovery.expires_at <= self.wall_clock.now().0)
-            {
+                .any(|recovery| recovery.expires_at <= now)
+                || sibling_recovery_staging
+                    .as_ref()
+                    .is_some_and(|staging| staging.grant.expires_at <= now);
+            if expired {
                 pending_commit_guard.rollback_recovery()?;
                 return Err(EngineError::GroupRecoverySourceMismatch { group_id });
             }
@@ -660,6 +690,26 @@ impl<S: StorageProvider> Engine<S> {
                 ));
             }
             self.validate_own_commit(&mls_group, &group_id, staged_commit)?;
+            if let Some(staging) = &sibling_recovery_staging {
+                // Verify the coordinator's UpdatePath preserved its own
+                // LeafNode.signature_key so GroupInfo.signer still hashes to
+                // grant.coordinator_key_hash.
+                let resulting_own_key_hash: [u8; 32] = staged_commit
+                    .update_path_leaf_node()
+                    .or_else(|| mls_group.own_leaf_node())
+                    .map(|leaf| {
+                        <sha2::Sha256 as sha2::Digest>::digest(leaf.signature_key().as_slice())
+                            .into()
+                    })
+                    .ok_or_else(|| EngineError::GroupRecoverySourceMismatch {
+                        group_id: group_id.clone(),
+                    })?;
+                if resulting_own_key_hash != staging.grant.coordinator_key_hash {
+                    return Err(EngineError::GroupRecoverySourceMismatch {
+                        group_id: group_id.clone(),
+                    });
+                }
+            }
 
             let commit_bytes = commit_out
                 .tls_serialize_detached()
@@ -676,22 +726,16 @@ impl<S: StorageProvider> Engine<S> {
                 let parsed_kp = &parsed_kps[0];
                 let kp_ref = crate::key_package::key_package_ref(parsed_kp)?;
                 let single_welcome = split_welcome.for_key_package_ref(kp_ref.as_slice())?;
-                let sibling_welcome = crate::private_key_packages::SiblingWelcome {
-                    from: staging.from,
-                    to: staging.to,
-                    invitation_generation: staging.invitation_generation,
-                    forwarded: staging.forwarded.clone(),
-                    key_package_ref: kp_ref.as_slice().to_vec(),
-                    welcome: single_welcome,
-                    relays: staging.relays.clone(),
-                    ratchet_tree: None,
-                };
                 let envelope = crate::sibling_recovery::SiblingRecoveryMessage::RecoveryWelcome(
                     crate::sibling_recovery::SiblingRecoveryWelcome {
                         group_id: group_id.clone(),
                         request_id: staging.request_id,
                         to: staging.to,
-                        welcome: sibling_welcome,
+                        key_package_ref: kp_ref.as_slice().to_vec(),
+                        corroborated_by_other_account: staging.corroborated_by_other_account,
+                        welcome: single_welcome,
+                        relays: staging.relays.clone(),
+                        ratchet_tree: None,
                     },
                 );
                 let encoded = envelope.encode()?.into_bytes();
@@ -732,13 +776,10 @@ impl<S: StorageProvider> Engine<S> {
             // On `publish_failed`, the engine re-derives from the (still-
             // unmerged) MLS state, which naturally drops the projection.
             let mut group_record = existing;
-            if !recovery_sources.is_empty() {
+            if !recovery_removals.is_empty() {
                 // Unlike an Add-only invite, the old target leaf must disappear
                 // from the pending projection even when its account has siblings.
-                let removed: HashSet<_> = recovery_sources
-                    .iter()
-                    .map(|recovery| recovery.source.leaf_index)
-                    .collect();
+                let removed: HashSet<u32> = recovery_removals.iter().map(|idx| idx.u32()).collect();
                 group_record.members = mls_group
                     .members()
                     .filter(|member| !removed.contains(&member.index.u32()))
@@ -765,16 +806,23 @@ impl<S: StorageProvider> Engine<S> {
             let staged_ratchet_tree_blob = if !include_ratchet_tree {
                 let mut added_leaves = Vec::with_capacity(parsed_kps.len());
                 for (index, parsed_kp) in parsed_kps.iter().enumerate() {
-                    let source_kp = if index < key_packages.len() {
-                        &key_packages[index]
+                    let source_kp_event_id = if index < key_packages.len() {
+                        key_packages[index]
+                            .source
+                            .as_ref()
+                            .map(|src| src.event_id.clone())
+                    } else if let Some(recovery) = recovery_sources.get(index - key_packages.len())
+                    {
+                        recovery
+                            .key_package
+                            .source
+                            .as_ref()
+                            .map(|src| src.event_id.clone())
                     } else {
-                        &recovery_sources[index - key_packages.len()].key_package
+                        None
                     };
                     let kp_ref = crate::key_package::key_package_ref(parsed_kp)?;
-                    let kp_event_id = source_kp
-                        .source
-                        .as_ref()
-                        .map(|src| src.event_id.clone())
+                    let kp_event_id = source_kp_event_id
                         .unwrap_or_else(|| MessageId::new(kp_ref.as_slice().to_vec()));
                     let member_id =
                         crate::identity::validated_member_id_of_leaf(parsed_kp.leaf_node())?;
@@ -927,7 +975,8 @@ impl<S: StorageProvider> Engine<S> {
         let mut welcomes = Vec::with_capacity(parsed_kps.len());
         let welcome_relays = crate::group_lifecycle::welcome_relays_for_group(mls_group)?;
         for (index, parsed_kp) in parsed_kps.iter().enumerate() {
-            let source_kp = if index < key_packages.len() {
+            let is_recovery = index >= key_packages.len();
+            let source_kp = if !is_recovery {
                 &key_packages[index]
             } else {
                 &recovery_sources[index - key_packages.len()].key_package
@@ -955,6 +1004,7 @@ impl<S: StorageProvider> Engine<S> {
                     parsed_kp,
                     &key_package_ref,
                     welcome_relays.as_deref(),
+                    is_recovery,
                 )?,
             };
             welcomes.push(WrappedWelcome {
@@ -1065,7 +1115,8 @@ impl<S: StorageProvider> Engine<S> {
             // leaf when the leaf needs a tag.
             let action = if measuring { "measure" } else { "add_members" };
             let leaf_node_parameters = self.own_commit_leaf_parameters(mls_group, &[])?;
-            let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+            let signer_kp = self.group_signer_key_pair(mls_group)?;
+            let signer = signer_kp.signer(&self.crypto);
             let force_update_path = add_forces_update_path(mls_group);
             let mut builder = mls_group.commit_builder();
             if !measuring {
@@ -1145,6 +1196,7 @@ impl<S: StorageProvider> Engine<S> {
             key_packages,
             &initial_admins,
             &[],
+            None,
             true,
         )?;
         let all_support = parsed_kps
@@ -1284,7 +1336,8 @@ impl<S: StorageProvider> Engine<S> {
                 // OpenMLS's `remove_members`, whose UpdatePath tags this
                 // device's leaf when the leaf needs a tag.
                 let leaf_node_parameters = self.own_commit_leaf_parameters(&mls_group, &[])?;
-                let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+                let signer_kp = self.group_signer_key_pair(&mls_group)?;
+                let signer = signer_kp.signer(&self.crypto);
                 mls_group
                     .commit_builder()
                     .propose_removals(leaf_indices.iter().copied())
@@ -1493,7 +1546,8 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let signer_kp = self.group_signer_key_pair(&mls_group)?;
+        let signer = signer_kp.signer(&self.crypto);
         let proposal = mls_group
             .leave_group_via_self_remove(&provider, &signer)
             .map_err(|e| EngineError::Backend(format!("self_remove: {e:?}")))?;
@@ -1788,7 +1842,8 @@ impl<S: StorageProvider> Engine<S> {
         // batching the ratchet write with wrapping and sent-record persistence
         // turns two transactions into one COMMIT (one fsync under
         // `synchronous = FULL`) and closes the crash window between them.
-        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let signer_kp = self.group_signer_key_pair(&mls_group)?;
+        let signer = signer_kp.signer(&self.crypto);
         let (wrapped, content_id) = self.storage.with_transaction(|storage| {
             let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
             let out: MlsMessageOut = mls_group

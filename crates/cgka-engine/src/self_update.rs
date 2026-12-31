@@ -136,7 +136,8 @@ impl<S: StorageProvider> Engine<S> {
         let prepared_pending =
             self.prepare_commit_publication(&group_id, source_epoch, PendingKind::GroupEvolution)?;
         let pending_ref = prepared_pending.pending_ref();
-        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let signer_kp = self.group_signer_key_pair(&mls_group)?;
+        let signer = signer_kp.signer(&self.crypto);
         // Batch OpenMLS commit staging with the Prepared descriptor and sent
         // Commit/content markers into one SQLite transaction.
         let (wrapped, content_id) = self.storage.with_transaction(|storage| {

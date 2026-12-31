@@ -90,10 +90,12 @@ pub use session::{
 };
 pub use session::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
-    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SIBLING_RECOVERY_WELCOME_SOURCE,
-    SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
-    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
-    SiblingRecoveryProbeResponse, SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
+    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WELCOME_SOURCE,
+    SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrant, SiblingRecoveryIneligibleReason,
+    SiblingRecoveryJoinOutcome, SiblingRecoveryMessage, SiblingRecoveryOffer, SiblingRecoveryProbe,
+    SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeTip, SiblingRecoveryStageOutcome,
+    SiblingRecoveryWelcome,
 };
 pub use session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,

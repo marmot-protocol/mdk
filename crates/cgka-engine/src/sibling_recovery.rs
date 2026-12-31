@@ -1,49 +1,61 @@
 //! Trusted device-group sibling chat recovery (`kind 479`, `marmot-protocol/mdk#5252`,
-//! `marmot-protocol/marmot#571`).
+//! `marmot-protocol/marmot#574`).
 //!
-//! Enables a silently forked or `Unrecoverable` linked device to probe healthy
-//! siblings inside the trusted device group, check authority and peer-account
-//! corroboration, sign a single-use grant bound to the exact same
-//! [`cgka_traits::group_recovery::group_recovery_grant_bytes`] preimage as
-//! `#2672`, stage one atomic `RecoverMembers` commit, and admit the resulting
-//! `RecoveryWelcome` under hybrid consent — while leaving ordinary `kind 461`
-//! sibling Welcomes 100% D72-locked (`SiblingWelcomeHeld` on usable copies).
+//! Enables a silently forked, stalled, or `Unrecoverable` linked device to
+//! broadcast a `probe` inside the trusted device group, collect `offer`s from
+//! healthy siblings, sign a single-use replacement `grant` over canonical
+//! [`sibling_recovery_grant_tbs`] with its existing chat leaf signing key for
+//! one fresh single-use private `KeyPackage` (retaining OR rotating the leaf
+//! signing key), stage one atomic `Remove+Add` Commit resolved by exact active
+//! signer hash on the coordinator's current settled epoch, and install the
+//! resulting `recovery_welcome` after full tentative Welcome validation —
+//! while keeping ordinary `kind 461` sibling Welcomes 100% D72-locked.
 
 use crate::engine::Engine;
 pub use crate::group_lifecycle::SIBLING_RECOVERY_WELCOME_SOURCE;
 use crate::group_lifecycle::{RatchetTreeFetchInspection, WelcomeRoute};
 use crate::key_package::{key_package_device_tag_claim, key_package_ref};
 use crate::own_account_devices::{OwedSiblingWelcome, SiblingWelcomeOriginState};
-use crate::private_key_packages::{SiblingWelcome, private_storage};
+use crate::private_key_packages::private_storage;
 use crate::reinit::{decode_base64_standard, encode_base64_standard};
-use cgka_traits::app_components::{DeviceRosterV1, DeviceSlotId, DeviceTagClaim};
-use cgka_traits::engine::{ForwardedInvitation, KeyPackage, KeyPackageSource};
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, DeviceRosterV1,
+    DeviceSlotId, DeviceStatusV1, DeviceTagClaim, valid_sibling_welcome_relays,
+};
+use cgka_traits::engine::KeyPackage;
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{Group, ProtocolProfile};
-use cgka_traits::group_recovery::{
-    GroupMemberRecovery, GroupRecoverySource, MAX_GROUP_RECOVERY_GROUP_ID_BYTES,
-    MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES, MAX_GROUP_RECOVERY_SIGNATURE_BYTES,
-    group_recovery_grant_bytes,
-};
+use cgka_traits::group_recovery::MAX_GROUP_RECOVERY_SIGNATURE_BYTES;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
 use cgka_traits::message::{MessageState, SiblingWelcomeOrigin, StoredMessagePayload};
-use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeMode, RatchetTreeLocator, RatchetTreeReference,
+};
 pub use cgka_traits::sibling_recovery::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
-    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SiblingRecoveryIneligibleReason,
-    SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation, SiblingRecoveryStageOutcome,
+    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, MAX_SIBLING_RECOVERY_GROUP_ID_BYTES,
+    MAX_SIBLING_RECOVERY_JSON_INTEGER, MAX_SIBLING_RECOVERY_KEY_PACKAGE_BYTES,
+    MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS, SIBLING_RECOVERY_GRANT_TBS_DOMAIN,
+    SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WIRE_VERSION,
+    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryStageOutcome, sibling_recovery_grant_tbs,
 };
 use cgka_traits::storage::{
-    IssuedPrivateKeyPackage, OpenMlsContentFilter, PrivateKeyPackageKind, StorageError,
-    StorageProvider,
+    IssuedPrivateKeyPackage, OpenMlsContentFilter, PrivateKeyPackageKind,
+    ROSTER_TAG_KEY_RETENTION_SECS, StorageError, StorageProvider,
 };
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{EpochId, GroupId, MessageId};
+use openmls::extensions::Extensions;
 use openmls::group::MlsGroup;
-use openmls::prelude::{ContentType, MlsMessageBodyIn, MlsMessageIn, Sender};
+use openmls::prelude::{ContentType, Lifetime, MlsMessageBodyIn, MlsMessageIn, Sender};
+use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer as _;
+use openmls_traits::types::Ciphersuite;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 /// Maximum unexpired `kind 479` sibling recovery KeyPackages retained per
@@ -54,18 +66,24 @@ pub const MAX_RETAINED_SIBLING_RECOVERY_KPS_PER_GROUP_SLOT: usize = 4;
 /// across all groups and coordinator slots on one device.
 pub const MAX_RETAINED_SIBLING_RECOVERY_KPS: usize = 32;
 
+/// Recommended forward lifetime (30 days) for a freshly issued `kind 479`
+/// sibling recovery KeyPackage (`features/sibling-recovery.md`).
+const SIBLING_RECOVERY_KP_RECOMMENDED_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
+const SIBLING_RECOVERY_KP_BACKDATE_MARGIN_SECS: u64 = 60 * 60;
+
 /// Internal staging metadata passed from [`Engine::stage_sibling_recovery_grant`]
-/// into [`Engine::do_send_member_adds`] so the recovery Welcome is constructed
-/// via the private sibling Welcome path (never calling the published `0x8014`
-/// wrap-key validator) and persisted as `StagedSiblingRecoveryWelcome` (never
-/// misrouted onto normal transport).
+/// into [`Engine::do_send_member_adds`] so the recovery Commit validates under
+/// strict `#574` rules and persists `StagedSiblingRecoveryWelcome` directly.
 pub(crate) struct SiblingRecoveryWelcomeStaging {
     pub(crate) request_id: [u8; 32],
     pub(crate) from: DeviceSlotId,
     pub(crate) to: DeviceSlotId,
     pub(crate) relays: Vec<String>,
-    pub(crate) invitation_generation: Option<[u8; 32]>,
-    pub(crate) forwarded: ForwardedInvitation,
+    pub(crate) corroborated_by_other_account: bool,
+    pub(crate) resolved_leaf_index: u32,
+    pub(crate) grant: SiblingRecoveryGrant,
+    pub(crate) roster: DeviceRosterV1,
+    pub(crate) tag_ciphersuite: Ciphersuite,
 }
 
 /// Durable row id for a staged/outbound `kind 479` sibling recovery Welcome
@@ -84,10 +102,11 @@ pub(crate) fn sibling_recovery_welcome_row_id(
 
 /// Versioned payload persisted inside `PendingWelcome.welcome_bytes` (as
 /// `TransportMessage.payload` with `source = SIBLING_RECOVERY_WELCOME_SOURCE`)
-/// when a `kind 479` `RecoveryWelcome` lands in `AwaitingConfirmation`.
-/// Preserves the original grant's expiry and `local_state_token` so neither
-/// `rejoin_offers` nor `confirm_group_rejoin` nor `PreparedRejoin` can bypass
-/// grant expiration or replace a branch that moved after the grant was signed.
+/// when a `kind 479` `recovery_welcome` lands in `AwaitingConfirmation`.
+///
+/// Bumped to `VERSION = 2` for `marmot#574` so any pre-`#574` v1 stored offers
+/// decode cleanly as invalid and are retired on reopen without panicking or
+/// quarantining the group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredSiblingRecoveryOffer {
@@ -95,14 +114,18 @@ pub(crate) struct StoredSiblingRecoveryOffer {
     pub(crate) group_id: GroupId,
     pub(crate) request_id: [u8; 32],
     pub(crate) coordinator_slot: DeviceSlotId,
+    pub(crate) coordinator_key_hash: [u8; 32],
+    pub(crate) old_device_key_hash: [u8; 32],
     pub(crate) key_package_ref: Vec<u8>,
     pub(crate) local_state_token: [u8; 32],
     pub(crate) expires_at: u64,
+    pub(crate) corroborated_by_other_account: bool,
     pub(crate) welcome: Vec<u8>,
+    pub(crate) ratchet_tree: Option<RatchetTreeReference>,
 }
 
 impl StoredSiblingRecoveryOffer {
-    const VERSION: u8 = 1;
+    pub(crate) const VERSION: u8 = 2;
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, EngineError> {
         serde_json::to_vec(self).map_err(|_| {
@@ -118,149 +141,398 @@ impl StoredSiblingRecoveryOffer {
                 "invalid stored sibling recovery offer version or expiry".into(),
             ));
         }
+        if let Some(reference) = &offer.ratchet_tree {
+            reference
+                .validate()
+                .map_err(|_| EngineError::Serialize("invalid stored ratchet_tree ref".into()))?;
+        }
         Ok(offer)
     }
 }
 
-/// Read-only probe broadcast by a stuck or unrecoverable sibling inside the
-/// trusted device group.
+/// Non-null `(epoch, epoch_authenticator_hash)` pair carried by a `probe` from
+/// a usable (`Stable`) local copy. Absent (`None`) for an `Unrecoverable` copy,
+/// making mismatched null pairs unrepresentable in Rust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingRecoveryProbeTip {
+    pub epoch: EpochId,
+    pub epoch_authenticator_hash: [u8; 32],
+}
+
+/// Read-only `probe` broadcast by a stuck or `Unrecoverable` sibling inside
+/// the trusted device group (`marmot#574` v1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SiblingRecoveryProbe {
     pub group_id: GroupId,
     pub request_id: [u8; 32],
     pub expires_at: u64,
-    pub epoch: EpochId,
-    pub epoch_authenticator_hash: [u8; 32],
-    pub device_key_hash: [u8; 32],
-    pub recent_own_message_ids: Vec<[u8; 32]>,
-    pub recent_own_message_ids_truncated: bool,
-    /// True when the requester's local copy is durably halted `Unrecoverable`.
-    /// Lets the coordinator stage a replacement even when the requester's last
-    /// canonical `(epoch, epoch_authenticator_hash)` still matches.
-    pub unrecoverable: bool,
+    pub old_device_key_hash: [u8; 32],
+    /// `Some` for a usable (`Stable`) copy; `None` (`epoch: null`,
+    /// `epoch_authenticator_hash: null` on the wire) for an `Unrecoverable` copy.
+    pub tip: Option<SiblingRecoveryProbeTip>,
 }
 
-/// Healthy sibling's response to a [`SiblingRecoveryProbe`].
+/// Healthy sibling's `offer` in reply to a [`SiblingRecoveryProbe`]
+/// (`marmot#574` v1).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SiblingRecoveryProbeResponse {
+pub struct SiblingRecoveryOffer {
     pub group_id: GroupId,
     pub request_id: [u8; 32],
+    pub to: DeviceSlotId,
     pub expires_at: u64,
-    pub source: GroupRecoverySource,
+    pub epoch: EpochId,
+    pub epoch_authenticator_hash: [u8; 32],
     pub already_converged: bool,
     pub corroborated_by_other_account: bool,
-    pub local_history_floor_epoch: EpochId,
-    pub local_history_floor_timestamp: u64,
-    pub missing_own_message_ids: Vec<[u8; 32]>,
+    pub coordinator_key_hash: [u8; 32],
 }
 
-/// Self-signed replacement authorization sent by the requester to one chosen
-/// coordinator slot, signed over [`group_recovery_grant_bytes`].
+/// Self-signed replacement authorization (`grant`) sent by the requester to one
+/// chosen coordinator slot, signed over [`sibling_recovery_grant_tbs`]
+/// (`marmot#574` v1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SiblingRecoveryGrant {
     pub group_id: GroupId,
     pub request_id: [u8; 32],
-    pub expires_at: u64,
     pub to: DeviceSlotId,
-    pub source: GroupRecoverySource,
-    pub key_package: KeyPackage,
+    pub expires_at: u64,
+    pub old_device_key_hash: [u8; 32],
+    pub coordinator_key_hash: [u8; 32],
+    /// Exact decoded `MLSMessage` (`wire_format = mls_key_package`) bytes
+    /// (`1..=32,768`).
+    pub key_package: Vec<u8>,
+    /// Raw signature bytes produced by the requester's existing chat leaf
+    /// signing key over [`sibling_recovery_grant_tbs`].
     pub device_signature: Vec<u8>,
-    /// True when the requester's local copy is durably halted `Unrecoverable`.
-    pub requester_unrecoverable: bool,
 }
 
-/// Replacement Welcome emitted by the chosen coordinator after its atomic
-/// `RecoverMembers` Commit confirms. Reuses [`SiblingWelcome`] verbatim so
-/// inline and `SiblingWelcomeV4` external ratchet-tree deliveries behave
-/// identically.
+/// Replacement Welcome (`recovery_welcome`) emitted by the chosen coordinator
+/// after its atomic `Remove+Add` Commit confirms (`marmot#574` v1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SiblingRecoveryWelcome {
     pub group_id: GroupId,
     pub request_id: [u8; 32],
     pub to: DeviceSlotId,
-    pub welcome: SiblingWelcome,
+    /// `KeyPackageRef` of `grant.key_package` (`32` bytes for `0x0001`, `48`
+    /// bytes for `0x0020`).
+    pub key_package_ref: Vec<u8>,
+    /// Coordinator's corroboration check re-evaluated against the replacement
+    /// Commit's actual parent canonical branch.
+    pub corroborated_by_other_account: bool,
+    /// Exact `MLSMessage` (`wire_format = mls_welcome`) bytes.
+    pub welcome: Vec<u8>,
+    /// `1..=16` unique validated transport relay URLs in order.
+    pub relays: Vec<String>,
+    /// `None` when `welcome` carries the ratchet tree inline; `Some` for an
+    /// out-of-band ratchet-tree reference (`features/ratchet-tree-reference.md`).
+    pub ratchet_tree: Option<RatchetTreeReference>,
 }
 
 /// Four-message `kind 479` sibling recovery protocol envelope carried inside
-/// the trusted device group.
+/// the trusted device group (`marmot#574` v1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SiblingRecoveryMessage {
     Probe(SiblingRecoveryProbe),
-    ProbeResponse(SiblingRecoveryProbeResponse),
+    Offer(SiblingRecoveryOffer),
     Grant(SiblingRecoveryGrant),
     RecoveryWelcome(SiblingRecoveryWelcome),
 }
 
-// ── Bounded strict JSON wire codec ──────────────────────────────────────────
+// ── Strict JSON pre-validator & v1 wire structs ─────────────────────────────
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum WireMessage {
-    Probe {
-        group_id: String,
-        request_id: String,
-        expires_at: u64,
-        epoch: u64,
-        epoch_authenticator_hash: String,
-        device_key_hash: String,
-        recent_own_message_ids: Vec<String>,
-        recent_own_message_ids_truncated: bool,
-        #[serde(default)]
-        unrecoverable: bool,
-    },
-    ProbeResponse {
-        group_id: String,
-        request_id: String,
-        expires_at: u64,
-        source: WireRecoverySource,
-        already_converged: bool,
-        corroborated_by_other_account: bool,
-        local_history_floor_epoch: u64,
-        local_history_floor_timestamp: u64,
-        missing_own_message_ids: Vec<String>,
-    },
-    Grant {
-        group_id: String,
-        request_id: String,
-        expires_at: u64,
-        to: String,
-        source: WireRecoverySource,
-        key_package: WireKeyPackage,
-        device_signature: String,
-        #[serde(default)]
-        requester_unrecoverable: bool,
-    },
-    RecoveryWelcome {
-        group_id: String,
-        request_id: String,
-        to: String,
-        welcome: String,
-    },
+const MAX_JSON_NESTING_DEPTH: usize = 8;
+
+/// Strictly validate UTF-8 JSON syntax for `kind 479` BEFORE deserialization:
+/// - top-level value must be a JSON object with no trailing content;
+/// - every object at every nesting depth must have unique decoded member names
+///   (catching both literal and `\uXXXX`-escaped duplicates);
+/// - every JSON number must be a canonical non-negative integer (`0` or
+///   `[1-9][0-9]*`, no `-`, `.`, `e`/`E`, or leading zero) within
+///   `0..=9_007_199_254_740_991` (`MAX_SIBLING_RECOVERY_JSON_INTEGER`);
+/// - nesting depth is bounded to prevent stack exhaustion.
+fn validate_strict_sibling_recovery_json(input: &str) -> Result<(), EngineError> {
+    struct Scanner<'a> {
+        src: &'a str,
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Scanner<'a> {
+        fn err() -> EngineError {
+            EngineError::Serialize("invalid sibling recovery JSON".into())
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn parse_string_slice(&mut self) -> Result<&'a str, EngineError> {
+            if self.peek() != Some(b'"') {
+                return Err(Self::err());
+            }
+            let start = self.pos;
+            self.pos += 1;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                match b {
+                    b'"' => {
+                        self.pos += 1;
+                        return Ok(&self.src[start..self.pos]);
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        let Some(&esc) = self.bytes.get(self.pos) else {
+                            return Err(Self::err());
+                        };
+                        match esc {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                                self.pos += 1;
+                            }
+                            b'u' => {
+                                self.pos += 1;
+                                for _ in 0..4 {
+                                    let Some(&h) = self.bytes.get(self.pos) else {
+                                        return Err(Self::err());
+                                    };
+                                    if !h.is_ascii_hexdigit() {
+                                        return Err(Self::err());
+                                    }
+                                    self.pos += 1;
+                                }
+                            }
+                            _ => return Err(Self::err()),
+                        }
+                    }
+                    0x00..=0x1F => return Err(Self::err()),
+                    _ => self.pos += 1,
+                }
+            }
+            Err(Self::err())
+        }
+
+        fn parse_canonical_integer(&mut self) -> Result<(), EngineError> {
+            let start = self.pos;
+            let Some(&first) = self.bytes.get(self.pos) else {
+                return Err(Self::err());
+            };
+            match first {
+                b'0' => {
+                    self.pos += 1;
+                    // Reject leading zeros (`01`), floats (`0.0`), exponents (`0e0`).
+                    if matches!(self.peek(), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+                        return Err(Self::err());
+                    }
+                }
+                b'1'..=b'9' => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                    // Reject floats (`1.0`) and exponents (`1e2`, `1E2`).
+                    if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+                        return Err(Self::err());
+                    }
+                }
+                // Reject negative numbers (`-0`, `-1`), `+`, etc.
+                _ => return Err(Self::err()),
+            }
+            let num: u64 = self.src[start..self.pos].parse().map_err(|_| Self::err())?;
+            if num > MAX_SIBLING_RECOVERY_JSON_INTEGER {
+                return Err(Self::err());
+            }
+            Ok(())
+        }
+
+        fn parse_literal(&mut self, lit: &[u8]) -> Result<(), EngineError> {
+            if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+                self.pos += lit.len();
+                Ok(())
+            } else {
+                Err(Self::err())
+            }
+        }
+
+        fn parse_object(&mut self, depth: usize) -> Result<(), EngineError> {
+            if depth > MAX_JSON_NESTING_DEPTH || self.peek() != Some(b'{') {
+                return Err(Self::err());
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(());
+            }
+            let mut seen_keys = HashSet::new();
+            loop {
+                self.skip_ws();
+                let raw_key = self.parse_string_slice()?;
+                let decoded_key: String = serde_json::from_str(raw_key).map_err(|_| Self::err())?;
+                if !seen_keys.insert(decoded_key) {
+                    return Err(Self::err());
+                }
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(Self::err());
+                }
+                self.pos += 1;
+                self.parse_value(depth + 1)?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(Self::err()),
+                }
+            }
+        }
+
+        fn parse_array(&mut self, depth: usize) -> Result<(), EngineError> {
+            if depth > MAX_JSON_NESTING_DEPTH || self.peek() != Some(b'[') {
+                return Err(Self::err());
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(());
+            }
+            loop {
+                self.parse_value(depth + 1)?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(Self::err()),
+                }
+            }
+        }
+
+        fn parse_value(&mut self, depth: usize) -> Result<(), EngineError> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'{') => self.parse_object(depth),
+                Some(b'[') => self.parse_array(depth),
+                Some(b'"') => {
+                    let raw = self.parse_string_slice()?;
+                    // Ensure valid JSON string escapes (e.g. no unpaired surrogates).
+                    let _: String = serde_json::from_str(raw).map_err(|_| Self::err())?;
+                    Ok(())
+                }
+                Some(b't') => self.parse_literal(b"true"),
+                Some(b'f') => self.parse_literal(b"false"),
+                Some(b'n') => self.parse_literal(b"null"),
+                Some(b'0'..=b'9') => self.parse_canonical_integer(),
+                _ => Err(Self::err()),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        src: input,
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    scanner.skip_ws();
+    scanner.parse_object(0)?;
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return Err(Scanner::err());
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireRecoverySource {
+struct WireProbe {
+    v: u64,
+    #[serde(rename = "type")]
+    msg_type: String,
+    group_id: String,
+    request_id: String,
+    expires_at: u64,
+    old_device_key_hash: String,
+    epoch: Option<u64>,
+    epoch_authenticator_hash: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireOffer {
+    v: u64,
+    #[serde(rename = "type")]
+    msg_type: String,
+    group_id: String,
+    request_id: String,
+    to: String,
+    expires_at: u64,
     epoch: u64,
     epoch_authenticator_hash: String,
-    leaf_index: u32,
-    leaf_hash: String,
-    device_key_hash: String,
+    already_converged: bool,
+    corroborated_by_other_account: bool,
     coordinator_key_hash: String,
 }
 
-fn default_current_profile() -> ProtocolProfile {
-    ProtocolProfile::Current
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireGrant {
+    v: u64,
+    #[serde(rename = "type")]
+    msg_type: String,
+    group_id: String,
+    request_id: String,
+    to: String,
+    expires_at: u64,
+    old_device_key_hash: String,
+    coordinator_key_hash: String,
+    key_package: String,
+    device_signature: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireKeyPackage {
-    bytes: String,
-    #[serde(default = "default_current_profile")]
-    protocol_profile: ProtocolProfile,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source_event_id: Option<String>,
+struct WireRatchetTreeLocator {
+    kind: String,
+    value: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRatchetTreeReference {
+    version: u8,
+    blob_sha256: String,
+    blob_size: u32,
+    available_until: u64,
+    locators: Vec<WireRatchetTreeLocator>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRecoveryWelcome {
+    v: u64,
+    #[serde(rename = "type")]
+    msg_type: String,
+    group_id: String,
+    request_id: String,
+    to: String,
+    key_package_ref: String,
+    corroborated_by_other_account: bool,
+    welcome: String,
+    relays: Vec<String>,
+    ratchet_tree: Option<WireRatchetTreeReference>,
 }
 
 fn is_lower_hex(s: &str) -> bool {
@@ -284,7 +556,7 @@ fn decode_hex_32(s: &str) -> Result<[u8; 32], EngineError> {
 fn decode_group_id_hex(s: &str) -> Result<GroupId, EngineError> {
     if s.is_empty()
         || !s.len().is_multiple_of(2)
-        || s.len() > MAX_GROUP_RECOVERY_GROUP_ID_BYTES * 2
+        || s.len() > MAX_SIBLING_RECOVERY_GROUP_ID_BYTES * 2
         || !is_lower_hex(s)
     {
         return Err(EngineError::Serialize(
@@ -298,7 +570,7 @@ fn decode_group_id_hex(s: &str) -> Result<GroupId, EngineError> {
 
 fn validate_group_id(group_id: &GroupId) -> Result<String, EngineError> {
     let bytes = group_id.as_slice();
-    if bytes.is_empty() || bytes.len() > MAX_GROUP_RECOVERY_GROUP_ID_BYTES {
+    if bytes.is_empty() || bytes.len() > MAX_SIBLING_RECOVERY_GROUP_ID_BYTES {
         return Err(EngineError::Serialize(
             "invalid sibling recovery group_id length".into(),
         ));
@@ -306,119 +578,175 @@ fn validate_group_id(group_id: &GroupId) -> Result<String, EngineError> {
     Ok(hex::encode(bytes))
 }
 
-impl From<&GroupRecoverySource> for WireRecoverySource {
-    fn from(source: &GroupRecoverySource) -> Self {
-        Self {
-            epoch: source.epoch.0,
-            epoch_authenticator_hash: hex::encode(source.epoch_authenticator_hash),
-            leaf_index: source.leaf_index,
-            leaf_hash: hex::encode(source.leaf_hash),
-            device_key_hash: hex::encode(source.device_key_hash),
-            coordinator_key_hash: hex::encode(source.coordinator_key_hash),
-        }
+fn validate_json_int(value: u64, field: &str) -> Result<u64, EngineError> {
+    if value > MAX_SIBLING_RECOVERY_JSON_INTEGER {
+        return Err(EngineError::Serialize(format!(
+            "sibling recovery {field} exceeds canonical JSON integer bound"
+        )));
     }
+    Ok(value)
 }
 
-impl TryFrom<WireRecoverySource> for GroupRecoverySource {
+fn validate_mls_key_package_wire(bytes: &[u8]) -> Result<(), EngineError> {
+    if bytes.is_empty() || bytes.len() > MAX_SIBLING_RECOVERY_KEY_PACKAGE_BYTES {
+        return Err(EngineError::Serialize(
+            "sibling recovery grant key_package exceeds bounds".into(),
+        ));
+    }
+    let msg = MlsMessageIn::tls_deserialize_exact(bytes).map_err(|_| {
+        EngineError::Serialize("sibling recovery grant key_package is not an MLSMessage".into())
+    })?;
+    if !matches!(msg.extract(), MlsMessageBodyIn::KeyPackage(_)) {
+        return Err(EngineError::Serialize(
+            "sibling recovery grant key_package must be wire_format mls_key_package".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `welcome` as an exact `MLSMessage(mls_welcome)` and check
+/// `key_package_ref` length against its ciphersuite's hash length (`32` bytes
+/// for `0x0001`, `48` bytes for `0x0020`), plus single-recipient
+/// `EncryptedGroupSecrets` when `has_external_ratchet_tree` is true.
+fn validate_recovery_welcome_wire(
+    welcome_bytes: &[u8],
+    key_package_ref: &[u8],
+    has_external_ratchet_tree: bool,
+) -> Result<(), EngineError> {
+    let msg = MlsMessageIn::tls_deserialize_exact(welcome_bytes).map_err(|_| {
+        EngineError::Serialize("sibling recovery welcome is not an MLSMessage".into())
+    })?;
+    let MlsMessageBodyIn::Welcome(welcome) = msg.extract() else {
+        return Err(EngineError::Serialize(
+            "sibling recovery welcome must be wire_format mls_welcome".into(),
+        ));
+    };
+    let expected_ref_len = welcome.ciphersuite().hash_length();
+    if key_package_ref.len() != expected_ref_len {
+        return Err(EngineError::Serialize(
+            "sibling recovery key_package_ref length does not match welcome ciphersuite".into(),
+        ));
+    }
+    if has_external_ratchet_tree {
+        let secrets = welcome.secrets();
+        if secrets.len() != 1 || secrets[0].new_member().as_slice() != key_package_ref {
+            return Err(EngineError::Serialize(
+                "external-tree recovery_welcome must carry only the target EncryptedGroupSecrets"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl TryFrom<&RatchetTreeReference> for WireRatchetTreeReference {
     type Error = EngineError;
 
-    fn try_from(wire: WireRecoverySource) -> Result<Self, Self::Error> {
+    fn try_from(reference: &RatchetTreeReference) -> Result<Self, Self::Error> {
+        reference
+            .validate()
+            .map_err(|err| EngineError::Serialize(err.into()))?;
+        validate_json_int(reference.available_until, "ratchet_tree.available_until")?;
         Ok(Self {
-            epoch: EpochId(wire.epoch),
-            epoch_authenticator_hash: decode_hex_32(&wire.epoch_authenticator_hash)?,
-            leaf_index: wire.leaf_index,
-            leaf_hash: decode_hex_32(&wire.leaf_hash)?,
-            device_key_hash: decode_hex_32(&wire.device_key_hash)?,
-            coordinator_key_hash: decode_hex_32(&wire.coordinator_key_hash)?,
+            version: reference.version,
+            blob_sha256: hex::encode(reference.blob_sha256),
+            blob_size: reference.blob_size,
+            available_until: reference.available_until,
+            locators: reference
+                .locators
+                .iter()
+                .map(|loc| WireRatchetTreeLocator {
+                    kind: loc.kind.clone(),
+                    value: loc.value.clone(),
+                })
+                .collect(),
         })
     }
 }
 
+impl TryFrom<WireRatchetTreeReference> for RatchetTreeReference {
+    type Error = EngineError;
+
+    fn try_from(wire: WireRatchetTreeReference) -> Result<Self, Self::Error> {
+        validate_json_int(wire.available_until, "ratchet_tree.available_until")?;
+        let reference = Self {
+            version: wire.version,
+            blob_sha256: decode_hex_32(&wire.blob_sha256)?,
+            blob_size: wire.blob_size,
+            available_until: wire.available_until,
+            locators: wire
+                .locators
+                .into_iter()
+                .map(|loc| RatchetTreeLocator {
+                    kind: loc.kind,
+                    value: loc.value,
+                })
+                .collect(),
+        };
+        reference
+            .validate()
+            .map_err(|err| EngineError::Serialize(err.into()))?;
+        Ok(reference)
+    }
+}
+
 impl SiblingRecoveryMessage {
-    /// Encode to strict, bounded JSON suitable for a `kind 479` device-group
-    /// app-event `content`.
+    /// Encode to strict, compact, bounded v1 JSON suitable for a `kind 479`
+    /// device-group app-event `content` (`marmot#574`).
     pub fn encode(&self) -> Result<String, EngineError> {
-        let wire = match self {
+        let (encoded, max_bytes) = match self {
             Self::Probe(probe) => {
-                if probe.expires_at == 0 {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery probe requires nonzero expires_at".into(),
-                    ));
-                }
-                if probe.recent_own_message_ids.len() > MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery probe exceeds recent_own_message_ids limit".into(),
-                    ));
-                }
-                WireMessage::Probe {
+                validate_json_int(probe.expires_at, "expires_at")?;
+                let (epoch, epoch_authenticator_hash) = match probe.tip {
+                    Some(tip) => (
+                        Some(validate_json_int(tip.epoch.0, "epoch")?),
+                        Some(hex::encode(tip.epoch_authenticator_hash)),
+                    ),
+                    None => (None, None),
+                };
+                let wire = WireProbe {
+                    v: SIBLING_RECOVERY_WIRE_VERSION,
+                    msg_type: "probe".into(),
                     group_id: validate_group_id(&probe.group_id)?,
                     request_id: hex::encode(probe.request_id),
                     expires_at: probe.expires_at,
-                    epoch: probe.epoch.0,
-                    epoch_authenticator_hash: hex::encode(probe.epoch_authenticator_hash),
-                    device_key_hash: hex::encode(probe.device_key_hash),
-                    recent_own_message_ids: probe
-                        .recent_own_message_ids
-                        .iter()
-                        .map(hex::encode)
-                        .collect(),
-                    recent_own_message_ids_truncated: probe.recent_own_message_ids_truncated,
-                    unrecoverable: probe.unrecoverable,
-                }
+                    old_device_key_hash: hex::encode(probe.old_device_key_hash),
+                    epoch,
+                    epoch_authenticator_hash,
+                };
+                (
+                    serde_json::to_string(&wire).map_err(|_| {
+                        EngineError::Serialize("sibling recovery JSON encode failed".into())
+                    })?,
+                    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES,
+                )
             }
-            Self::ProbeResponse(resp) => {
-                if resp.expires_at == 0 {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery probe response requires nonzero expires_at".into(),
-                    ));
-                }
-                if resp.missing_own_message_ids.len() > MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery probe response exceeds missing_own_message_ids limit"
-                            .into(),
-                    ));
-                }
-                WireMessage::ProbeResponse {
-                    group_id: validate_group_id(&resp.group_id)?,
-                    request_id: hex::encode(resp.request_id),
-                    expires_at: resp.expires_at,
-                    source: WireRecoverySource::from(&resp.source),
-                    already_converged: resp.already_converged,
-                    corroborated_by_other_account: resp.corroborated_by_other_account,
-                    local_history_floor_epoch: resp.local_history_floor_epoch.0,
-                    local_history_floor_timestamp: resp.local_history_floor_timestamp,
-                    missing_own_message_ids: resp
-                        .missing_own_message_ids
-                        .iter()
-                        .map(hex::encode)
-                        .collect(),
-                }
+            Self::Offer(offer) => {
+                validate_json_int(offer.expires_at, "expires_at")?;
+                validate_json_int(offer.epoch.0, "epoch")?;
+                let wire = WireOffer {
+                    v: SIBLING_RECOVERY_WIRE_VERSION,
+                    msg_type: "offer".into(),
+                    group_id: validate_group_id(&offer.group_id)?,
+                    request_id: hex::encode(offer.request_id),
+                    to: hex::encode(offer.to),
+                    expires_at: offer.expires_at,
+                    epoch: offer.epoch.0,
+                    epoch_authenticator_hash: hex::encode(offer.epoch_authenticator_hash),
+                    already_converged: offer.already_converged,
+                    corroborated_by_other_account: offer.corroborated_by_other_account,
+                    coordinator_key_hash: hex::encode(offer.coordinator_key_hash),
+                };
+                (
+                    serde_json::to_string(&wire).map_err(|_| {
+                        EngineError::Serialize("sibling recovery JSON encode failed".into())
+                    })?,
+                    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES,
+                )
             }
             Self::Grant(grant) => {
-                if grant.expires_at == 0 {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery grant requires nonzero expires_at".into(),
-                    ));
-                }
-                if grant.key_package.bytes.is_empty()
-                    || grant.key_package.bytes.len() > MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES
-                {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery grant key_package exceeds bounds".into(),
-                    ));
-                }
-                let source_event_id = match &grant.key_package.source {
-                    None => None,
-                    Some(src) if src.event_id.as_slice().len() == 32 => {
-                        Some(hex::encode(src.event_id.as_slice()))
-                    }
-                    Some(_) => {
-                        return Err(EngineError::Serialize(
-                            "sibling recovery grant key_package source event_id must be 32 bytes"
-                                .into(),
-                        ));
-                    }
-                };
+                validate_json_int(grant.expires_at, "expires_at")?;
+                validate_mls_key_package_wire(&grant.key_package)?;
                 if grant.device_signature.is_empty()
                     || grant.device_signature.len() > MAX_GROUP_RECOVERY_SIGNATURE_BYTES
                 {
@@ -426,39 +754,62 @@ impl SiblingRecoveryMessage {
                         "sibling recovery grant device_signature exceeds bounds".into(),
                     ));
                 }
-                WireMessage::Grant {
+                let wire = WireGrant {
+                    v: SIBLING_RECOVERY_WIRE_VERSION,
+                    msg_type: "grant".into(),
                     group_id: validate_group_id(&grant.group_id)?,
                     request_id: hex::encode(grant.request_id),
-                    expires_at: grant.expires_at,
                     to: hex::encode(grant.to),
-                    source: WireRecoverySource::from(&grant.source),
-                    key_package: WireKeyPackage {
-                        bytes: encode_base64_standard(&grant.key_package.bytes),
-                        protocol_profile: grant.key_package.protocol_profile,
-                        source_event_id,
-                    },
+                    expires_at: grant.expires_at,
+                    old_device_key_hash: hex::encode(grant.old_device_key_hash),
+                    coordinator_key_hash: hex::encode(grant.coordinator_key_hash),
+                    key_package: encode_base64_standard(&grant.key_package),
                     device_signature: encode_base64_standard(&grant.device_signature),
-                    requester_unrecoverable: grant.requester_unrecoverable,
-                }
+                };
+                (
+                    serde_json::to_string(&wire).map_err(|_| {
+                        EngineError::Serialize("sibling recovery JSON encode failed".into())
+                    })?,
+                    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES,
+                )
             }
             Self::RecoveryWelcome(rw) => {
-                if rw.welcome.to != rw.to {
+                if !valid_sibling_welcome_relays(&rw.relays) {
                     return Err(EngineError::Serialize(
-                        "sibling recovery welcome recipient slot mismatch".into(),
+                        "sibling recovery welcome relays are invalid".into(),
                     ));
                 }
-                let welcome_bytes = rw.welcome.encode()?;
-                WireMessage::RecoveryWelcome {
+                validate_recovery_welcome_wire(
+                    &rw.welcome,
+                    &rw.key_package_ref,
+                    rw.ratchet_tree.is_some(),
+                )?;
+                let wire_tree = rw
+                    .ratchet_tree
+                    .as_ref()
+                    .map(WireRatchetTreeReference::try_from)
+                    .transpose()?;
+                let wire = WireRecoveryWelcome {
+                    v: SIBLING_RECOVERY_WIRE_VERSION,
+                    msg_type: "recovery_welcome".into(),
                     group_id: validate_group_id(&rw.group_id)?,
                     request_id: hex::encode(rw.request_id),
                     to: hex::encode(rw.to),
-                    welcome: encode_base64_standard(&welcome_bytes),
-                }
+                    key_package_ref: hex::encode(&rw.key_package_ref),
+                    corroborated_by_other_account: rw.corroborated_by_other_account,
+                    welcome: encode_base64_standard(&rw.welcome),
+                    relays: rw.relays.clone(),
+                    ratchet_tree: wire_tree,
+                };
+                (
+                    serde_json::to_string(&wire).map_err(|_| {
+                        EngineError::Serialize("sibling recovery JSON encode failed".into())
+                    })?,
+                    MAX_SIBLING_RECOVERY_BODY_BYTES,
+                )
             }
         };
-        let encoded = serde_json::to_string(&wire)
-            .map_err(|_| EngineError::Serialize("sibling recovery JSON encode failed".into()))?;
-        if encoded.len() > MAX_SIBLING_RECOVERY_BODY_BYTES {
+        if encoded.len() > max_bytes {
             return Err(EngineError::Serialize(
                 "sibling recovery message exceeds byte limit".into(),
             ));
@@ -466,164 +817,177 @@ impl SiblingRecoveryMessage {
         Ok(encoded)
     }
 
-    /// Decode a strict, bounded `kind 479` JSON payload. Rejects oversized
-    /// bodies, unknown or duplicate fields, non-lowercase/malformed hex,
-    /// invalid base64, out-of-bounds lengths, and mismatched recipient slots.
+    /// Decode a strict, bounded `marmot#574` v1 `kind 479` JSON payload.
+    /// Rejects pre-`#574` / mixed-version payloads, duplicate/unknown fields,
+    /// non-canonical JSON integers, non-lowercase/malformed hex, invalid padded
+    /// standard base64, mismatched null pairs, invalid relays, and oversized
+    /// payloads fail-closed.
     pub fn decode(content: &str) -> Result<Self, EngineError> {
         if content.len() > MAX_SIBLING_RECOVERY_BODY_BYTES {
             return Err(EngineError::Serialize(
                 "sibling recovery message exceeds byte limit".into(),
             ));
         }
-        let wire: WireMessage = serde_json::from_str(content)
+        validate_strict_sibling_recovery_json(content)?;
+        let value: serde_json::Value = serde_json::from_str(content)
             .map_err(|_| EngineError::Serialize("invalid sibling recovery JSON".into()))?;
-        match wire {
-            WireMessage::Probe {
-                group_id,
-                request_id,
-                expires_at,
-                epoch,
-                epoch_authenticator_hash,
-                device_key_hash,
-                recent_own_message_ids,
-                recent_own_message_ids_truncated,
-                unrecoverable,
-            } => {
-                if expires_at == 0 {
+        let Some(obj) = value.as_object() else {
+            return Err(EngineError::Serialize(
+                "sibling recovery payload must be a JSON object".into(),
+            ));
+        };
+        let Some(msg_type) = obj.get("type").and_then(serde_json::Value::as_str) else {
+            return Err(EngineError::Serialize(
+                "missing sibling recovery message type".into(),
+            ));
+        };
+        if matches!(msg_type, "probe" | "offer" | "grant")
+            && content.len() > MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES
+        {
+            return Err(EngineError::Serialize(
+                "sibling recovery control message exceeds 128 KiB limit".into(),
+            ));
+        }
+        match msg_type {
+            "probe" => {
+                if !obj.contains_key("epoch") || !obj.contains_key("epoch_authenticator_hash") {
                     return Err(EngineError::Serialize(
-                        "sibling recovery probe requires nonzero expires_at".into(),
-                    ));
-                }
-                if recent_own_message_ids.len() > MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery probe exceeds recent_own_message_ids limit".into(),
-                    ));
-                }
-                let ids = recent_own_message_ids
-                    .iter()
-                    .map(|id| decode_hex_32(id))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Self::Probe(SiblingRecoveryProbe {
-                    group_id: decode_group_id_hex(&group_id)?,
-                    request_id: decode_hex_32(&request_id)?,
-                    expires_at,
-                    epoch: EpochId(epoch),
-                    epoch_authenticator_hash: decode_hex_32(&epoch_authenticator_hash)?,
-                    device_key_hash: decode_hex_32(&device_key_hash)?,
-                    recent_own_message_ids: ids,
-                    recent_own_message_ids_truncated,
-                    unrecoverable,
-                }))
-            }
-            WireMessage::ProbeResponse {
-                group_id,
-                request_id,
-                expires_at,
-                source,
-                already_converged,
-                corroborated_by_other_account,
-                local_history_floor_epoch,
-                local_history_floor_timestamp,
-                missing_own_message_ids,
-            } => {
-                if expires_at == 0 {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery probe response requires nonzero expires_at".into(),
-                    ));
-                }
-                if missing_own_message_ids.len() > MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES {
-                    return Err(EngineError::Serialize(
-                        "sibling recovery probe response exceeds missing_own_message_ids limit"
+                        "sibling recovery probe must explicitly include epoch and epoch_authenticator_hash"
                             .into(),
                     ));
                 }
-                let missing = missing_own_message_ids
-                    .iter()
-                    .map(|id| decode_hex_32(id))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Self::ProbeResponse(SiblingRecoveryProbeResponse {
-                    group_id: decode_group_id_hex(&group_id)?,
-                    request_id: decode_hex_32(&request_id)?,
-                    expires_at,
-                    source: GroupRecoverySource::try_from(source)?,
-                    already_converged,
-                    corroborated_by_other_account,
-                    local_history_floor_epoch: EpochId(local_history_floor_epoch),
-                    local_history_floor_timestamp,
-                    missing_own_message_ids: missing,
+                let wire: WireProbe = serde_json::from_value(value)
+                    .map_err(|_| EngineError::Serialize("invalid sibling recovery probe".into()))?;
+                if wire.v != SIBLING_RECOVERY_WIRE_VERSION || wire.msg_type != "probe" {
+                    return Err(EngineError::Serialize(
+                        "unsupported sibling recovery version".into(),
+                    ));
+                }
+                validate_json_int(wire.expires_at, "expires_at")?;
+                let tip = match (wire.epoch, wire.epoch_authenticator_hash) {
+                    (Some(epoch), Some(auth_hex)) => {
+                        validate_json_int(epoch, "epoch")?;
+                        Some(SiblingRecoveryProbeTip {
+                            epoch: EpochId(epoch),
+                            epoch_authenticator_hash: decode_hex_32(&auth_hex)?,
+                        })
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(EngineError::Serialize(
+                            "sibling recovery probe epoch and epoch_authenticator_hash must both be null or both non-null"
+                                .into(),
+                        ));
+                    }
+                };
+                Ok(Self::Probe(SiblingRecoveryProbe {
+                    group_id: decode_group_id_hex(&wire.group_id)?,
+                    request_id: decode_hex_32(&wire.request_id)?,
+                    expires_at: wire.expires_at,
+                    old_device_key_hash: decode_hex_32(&wire.old_device_key_hash)?,
+                    tip,
                 }))
             }
-            WireMessage::Grant {
-                group_id,
-                request_id,
-                expires_at,
-                to,
-                source,
-                key_package,
-                device_signature,
-                requester_unrecoverable,
-            } => {
-                if expires_at == 0 {
+            "offer" => {
+                let wire: WireOffer = serde_json::from_value(value)
+                    .map_err(|_| EngineError::Serialize("invalid sibling recovery offer".into()))?;
+                if wire.v != SIBLING_RECOVERY_WIRE_VERSION || wire.msg_type != "offer" {
                     return Err(EngineError::Serialize(
-                        "sibling recovery grant requires nonzero expires_at".into(),
+                        "unsupported sibling recovery version".into(),
                     ));
                 }
-                let kp_bytes = decode_base64_standard(&key_package.bytes)?;
-                if kp_bytes.is_empty() || kp_bytes.len() > MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES {
+                validate_json_int(wire.expires_at, "expires_at")?;
+                validate_json_int(wire.epoch, "epoch")?;
+                Ok(Self::Offer(SiblingRecoveryOffer {
+                    group_id: decode_group_id_hex(&wire.group_id)?,
+                    request_id: decode_hex_32(&wire.request_id)?,
+                    to: decode_hex_32(&wire.to)?,
+                    expires_at: wire.expires_at,
+                    epoch: EpochId(wire.epoch),
+                    epoch_authenticator_hash: decode_hex_32(&wire.epoch_authenticator_hash)?,
+                    already_converged: wire.already_converged,
+                    corroborated_by_other_account: wire.corroborated_by_other_account,
+                    coordinator_key_hash: decode_hex_32(&wire.coordinator_key_hash)?,
+                }))
+            }
+            "grant" => {
+                let wire: WireGrant = serde_json::from_value(value)
+                    .map_err(|_| EngineError::Serialize("invalid sibling recovery grant".into()))?;
+                if wire.v != SIBLING_RECOVERY_WIRE_VERSION || wire.msg_type != "grant" {
                     return Err(EngineError::Serialize(
-                        "sibling recovery grant key_package exceeds bounds".into(),
+                        "unsupported sibling recovery version".into(),
                     ));
                 }
-                let kp_source = key_package
-                    .source_event_id
-                    .as_deref()
-                    .map(decode_hex_32)
-                    .transpose()?
-                    .map(|id| KeyPackageSource {
-                        event_id: MessageId::new(id.to_vec()),
-                    });
-                let sig_bytes = decode_base64_standard(&device_signature)?;
+                validate_json_int(wire.expires_at, "expires_at")?;
+                let kp_bytes = decode_base64_standard(&wire.key_package)?;
+                validate_mls_key_package_wire(&kp_bytes)?;
+                let sig_bytes = decode_base64_standard(&wire.device_signature)?;
                 if sig_bytes.is_empty() || sig_bytes.len() > MAX_GROUP_RECOVERY_SIGNATURE_BYTES {
                     return Err(EngineError::Serialize(
                         "sibling recovery grant device_signature exceeds bounds".into(),
                     ));
                 }
                 Ok(Self::Grant(SiblingRecoveryGrant {
-                    group_id: decode_group_id_hex(&group_id)?,
-                    request_id: decode_hex_32(&request_id)?,
-                    expires_at,
-                    to: decode_hex_32(&to)?,
-                    source: GroupRecoverySource::try_from(source)?,
-                    key_package: KeyPackage {
-                        bytes: kp_bytes,
-                        source: kp_source,
-                        protocol_profile: key_package.protocol_profile,
-                    },
+                    group_id: decode_group_id_hex(&wire.group_id)?,
+                    request_id: decode_hex_32(&wire.request_id)?,
+                    to: decode_hex_32(&wire.to)?,
+                    expires_at: wire.expires_at,
+                    old_device_key_hash: decode_hex_32(&wire.old_device_key_hash)?,
+                    coordinator_key_hash: decode_hex_32(&wire.coordinator_key_hash)?,
+                    key_package: kp_bytes,
                     device_signature: sig_bytes,
-                    requester_unrecoverable,
                 }))
             }
-            WireMessage::RecoveryWelcome {
-                group_id,
-                request_id,
-                to,
-                welcome,
-            } => {
-                let to_slot = decode_hex_32(&to)?;
-                let welcome_bytes = decode_base64_standard(&welcome)?;
-                let decoded_welcome = SiblingWelcome::decode(&welcome_bytes)?;
-                if decoded_welcome.to != to_slot {
+            "recovery_welcome" => {
+                if !obj.contains_key("ratchet_tree") {
                     return Err(EngineError::Serialize(
-                        "sibling recovery welcome recipient slot mismatch".into(),
+                        "sibling recovery welcome must explicitly include ratchet_tree".into(),
                     ));
                 }
+                let wire: WireRecoveryWelcome = serde_json::from_value(value).map_err(|_| {
+                    EngineError::Serialize("invalid sibling recovery welcome".into())
+                })?;
+                if wire.v != SIBLING_RECOVERY_WIRE_VERSION || wire.msg_type != "recovery_welcome" {
+                    return Err(EngineError::Serialize(
+                        "unsupported sibling recovery version".into(),
+                    ));
+                }
+                if !valid_sibling_welcome_relays(&wire.relays) {
+                    return Err(EngineError::Serialize(
+                        "sibling recovery welcome relays are invalid".into(),
+                    ));
+                }
+                if wire.key_package_ref.is_empty()
+                    || !wire.key_package_ref.len().is_multiple_of(2)
+                    || !is_lower_hex(&wire.key_package_ref)
+                {
+                    return Err(EngineError::Serialize(
+                        "invalid sibling recovery key_package_ref hex".into(),
+                    ));
+                }
+                let kp_ref = hex::decode(&wire.key_package_ref).map_err(|_| {
+                    EngineError::Serialize("invalid sibling recovery key_package_ref hex".into())
+                })?;
+                let welcome_bytes = decode_base64_standard(&wire.welcome)?;
+                let ratchet_tree = wire
+                    .ratchet_tree
+                    .map(RatchetTreeReference::try_from)
+                    .transpose()?;
+                validate_recovery_welcome_wire(&welcome_bytes, &kp_ref, ratchet_tree.is_some())?;
                 Ok(Self::RecoveryWelcome(SiblingRecoveryWelcome {
-                    group_id: decode_group_id_hex(&group_id)?,
-                    request_id: decode_hex_32(&request_id)?,
-                    to: to_slot,
-                    welcome: decoded_welcome,
+                    group_id: decode_group_id_hex(&wire.group_id)?,
+                    request_id: decode_hex_32(&wire.request_id)?,
+                    to: decode_hex_32(&wire.to)?,
+                    key_package_ref: kp_ref,
+                    corroborated_by_other_account: wire.corroborated_by_other_account,
+                    welcome: welcome_bytes,
+                    relays: wire.relays,
+                    ratchet_tree,
                 }))
             }
+            _ => Err(EngineError::Serialize(
+                "unrecognized sibling recovery message type".into(),
+            )),
         }
     }
 }
@@ -638,83 +1002,128 @@ pub(crate) fn sibling_recovery_welcome_id(message_id: &MessageId) -> MessageId {
     MessageId::new(hasher.finalize().to_vec())
 }
 
+fn roster_entry_eligible_status(roster: &DeviceRosterV1, slot: &DeviceSlotId) -> bool {
+    !roster.rejected_slots.contains_key(slot)
+        && roster.devices.get(slot).is_some_and(|entry| {
+            matches!(
+                entry.status,
+                DeviceStatusV1::Active | DeviceStatusV1::Inactive
+            )
+        })
+}
+
+/// Result of resolving a unique active non-self requester leaf in the
+/// coordinator's current settled tree.
+struct ResolvedRequesterLeaf {
+    leaf_index: u32,
+    coordinator_key_hash: [u8; 32],
+    tag_ciphersuite: Ciphersuite,
+    own_slot: DeviceSlotId,
+}
+
 // ── Engine coordinator & requester helpers ──────────────────────────────────
 
 impl<S: StorageProvider> Engine<S> {
-    /// Coordinator-side evaluation of a `kind 479` sibling recovery `Probe`.
-    ///
-    /// Returns [`SiblingRecoveryProbeEvaluation::Ineligible`] for any
-    /// coordinator-side disqualifier (device-group self-healing, terminal or
-    /// unrecoverable copy, unsettled state, missing edit authority, self-removed
-    /// sibling, or missing/inactive leaf), and
-    /// [`SiblingRecoveryProbeEvaluation::Eligible`] with the exact
-    /// [`GroupRecoverySource`], `already_converged` flag, and
-    /// `corroborated_by_other_account` flag.
-    ///
-    /// **Corroboration semantics:** `corroborated_by_other_account` is `true`
-    /// iff the coordinator's settled lineage contains authenticated activity
-    /// from an account other than `self.identity.self_id()` strictly above
-    /// `probe.epoch` — namely a merged commit whose resulting epoch exceeds
-    /// `probe.epoch`, a processed application message at an epoch exceeding
-    /// `probe.epoch`, or a Welcome from another account installing the copy at
-    /// an epoch exceeding `probe.epoch`. It is `false` when `already_converged`
-    /// is true, when all post-`probe.epoch` activity came from this account's
-    /// own devices, or when `probe.epoch >= source.epoch` (e.g. requester sits
-    /// on a taller losing fork, failing closed to explicit confirmation).
-    pub fn evaluate_sibling_recovery_probe(
+    /// Whether `requester_slot` is currently covered by the 30-day `removed`
+    /// exclusion recorded in `roster_tag_keys` for the named device group.
+    fn slot_in_removed_exclusion(
+        &self,
+        requester_slot: &DeviceSlotId,
+        now: u64,
+    ) -> Result<bool, EngineError> {
+        let Some(device_group_id) = self.device_tag_group.as_ref() else {
+            return Ok(false);
+        };
+        let Some(store) = self.storage.roster_tag_key_storage() else {
+            return Ok(false);
+        };
+        let since = now.saturating_sub(ROSTER_TAG_KEY_RETENTION_SECS);
+        let keys = store.roster_tag_keys(device_group_id, since)?;
+        Ok(keys
+            .iter()
+            .any(|k| &k.slot == requester_slot && k.held_as_removed))
+    }
+
+    /// Whether `kp_ref` was already used in a staged or outbound sibling
+    /// recovery Welcome for `group_id` on this coordinator.
+    pub(crate) fn is_sibling_recovery_kp_ref_consumed(
+        &self,
+        group_id: &GroupId,
+        kp_ref: &[u8],
+    ) -> Result<bool, EngineError> {
+        let mut consumed = false;
+        self.storage.visit_messages_in_states(
+            group_id,
+            &[
+                MessageState::Created,
+                MessageState::Sent,
+                MessageState::Processed,
+            ],
+            EpochId(0),
+            &mut |rec| {
+                let matched = matches!(
+                    StoredMessagePayload::decode(&rec.payload),
+                    Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                        key_package_ref,
+                        ..
+                    }
+                    | StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+                        key_package_ref,
+                        ..
+                    }) if key_package_ref.as_slice() == kp_ref
+                );
+                if matched {
+                    consumed = true;
+                    return false;
+                }
+                true
+            },
+        )?;
+        Ok(consumed)
+    }
+
+    /// Shared coordinator eligibility check + exact-uniqueness active-leaf
+    /// resolution for both `probe` evaluation and `grant` staging.
+    fn evaluate_coordinator_eligibility(
         &self,
         group_id: &GroupId,
         roster: &DeviceRosterV1,
         requester_slot: DeviceSlotId,
-        probe: &SiblingRecoveryProbe,
-    ) -> Result<SiblingRecoveryProbeEvaluation, EngineError> {
+        old_device_key_hash: &[u8; 32],
+    ) -> Result<
+        Result<(MlsGroup, Group, ResolvedRequesterLeaf), SiblingRecoveryIneligibleReason>,
+        EngineError,
+    > {
         use SiblingRecoveryIneligibleReason as Reason;
-        if probe.group_id != *group_id || probe.expires_at <= self.wall_clock.now().0 {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        }
         self.ensure_group_live(group_id)?;
         let record = match self.live_group_record(group_id) {
             Ok(record) => record,
             Err(EngineError::Storage(StorageError::NotFound)) => {
-                return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                    reason: Reason::NotMember,
-                });
+                return Ok(Err(Reason::NotMember));
             }
             Err(error) => return Err(error),
         };
         let mls_group = match self.load_mls_group(group_id) {
             Ok(group) => group,
             Err(EngineError::UnknownGroup(_)) => {
-                return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                    reason: Reason::NotMember,
-                });
+                return Ok(Err(Reason::NotMember));
             }
             Err(error) => return Err(error),
         };
 
         if crate::app_components::group_requires_device_roster(&mls_group)? {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::DeviceGroupForbidden,
-            });
+            return Ok(Err(Reason::DeviceGroupForbidden));
         }
         if record.is_terminal() {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::GroupTerminal,
-            });
+            return Ok(Err(Reason::GroupTerminal));
         }
         if record.unrecoverable || self.epoch_manager.is_unrecoverable(group_id) {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::GroupUnrecoverable,
-            });
+            return Ok(Err(Reason::GroupUnrecoverable));
         }
         if self.new_protocol_profile == ProtocolProfile::Current
             && record.protocol_profile == ProtocolProfile::Legacy
         {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::LegacyProfile,
-            });
+            return Ok(Err(Reason::LegacyProfile));
         }
         let epoch = EpochId(mls_group.epoch().as_u64());
         if self.leave_in_progress(group_id)?
@@ -729,13 +1138,11 @@ impl<S: StorageProvider> Engine<S> {
             || self.has_unresolved_convergence_inputs(group_id)?
             || record.epoch != epoch
         {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::GroupUnsettled,
-            });
+            return Ok(Err(Reason::GroupUnsettled));
         }
 
         // Authority check: non-admin own-account sibling authority when
-        // `account-devices.v1` is required, admin authority otherwise.
+        // `0x800d` is required, admin authority (`0x8003`) otherwise.
         if crate::commit_class::classify_member_edit(
             &mls_group,
             self.identity.self_id(),
@@ -745,144 +1152,171 @@ impl<S: StorageProvider> Engine<S> {
             && crate::app_components::require_admin(&mls_group, group_id, self.identity.self_id())
                 .is_err()
         {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::RequiresAdminAuthority,
-            });
+            return Ok(Err(Reason::RequiresAdminAuthority));
         }
 
         // Never resurrect a sibling that self-removed from this chat.
         if record.self_removed_sibling_slots.contains(&requester_slot) {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::SelfRemovedSibling,
-            });
+            return Ok(Err(Reason::SelfRemovedSibling));
         }
 
-        // Require the requester slot to be an active device in the trusted
-        // roster (not absent, not rejected/removed, and not this device's slot).
-        if !roster.devices.contains_key(&requester_slot)
-            || roster.rejected_slots.contains_key(&requester_slot)
+        // Coordinator must have a valid own device-group tag, and both
+        // coordinator and requester slots must be `active` or `inactive` in
+        // the trusted roster (never `leaving`, `moved`, rejected, or covered
+        // by the 30-day `removed` exclusion).
+        let Some(own_tag) = self.own_device_tag(&self.storage)? else {
+            return Ok(Err(Reason::NotActiveLeaf));
+        };
+        let own_slot = own_tag.slot();
+        if own_slot == requester_slot
+            || !roster_entry_eligible_status(roster, &own_slot)
+            || !roster_entry_eligible_status(roster, &requester_slot)
+            || self.slot_in_removed_exclusion(&requester_slot, self.wall_clock.now().0)?
         {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::NotActiveLeaf,
-            });
+            return Ok(Err(Reason::NotActiveLeaf));
         }
-        let own_tag = self.own_device_tag(&self.storage)?;
-        if own_tag
-            .as_ref()
-            .is_some_and(|own| own.slot() == requester_slot)
-        {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::NotActiveLeaf,
-            });
-        }
-        let tag_ciphersuite = own_tag
-            .as_ref()
-            .map(|own| own.tag_ciphersuite())
-            .unwrap_or(crate::DEFAULT_CIPHERSUITE);
+        let tag_ciphersuite = own_tag.tag_ciphersuite();
 
         let Some(own_leaf) = mls_group.own_leaf_node() else {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::NotMember,
-            });
+            return Ok(Err(Reason::NotMember));
         };
         let coordinator_key_hash: [u8; 32] =
             Sha256::digest(own_leaf.signature_key().as_slice()).into();
 
-        // Requester's exact active leaf signing key must exist in the settled
-        // tree, belong to this account, not be this coordinator's own leaf,
-        // and (if tagged) not claim a removed slot or a different device slot.
-        let Some((leaf_index, leaf)) = crate::app_components::group_tree_leaves(&mls_group)
-            .find(|(_, leaf)| {
-                <[u8; 32]>::from(Sha256::digest(leaf.signature_key().as_slice()))
-                    == probe.device_key_hash
-            })
-            .map(|(index, leaf)| (index.u32(), leaf))
-        else {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::NotActiveLeaf,
-            });
+        // Exact-uniqueness resolution: there MUST be exactly one active leaf
+        // belonging to this account whose SHA-256(signature_key) matches
+        // `old_device_key_hash`, it must NOT be the coordinator's own leaf,
+        // and if it carries a readable `0x800f` tag it must read as
+        // `requester_slot`.
+        let mut matched: Option<(u32, &openmls::prelude::LeafNode)> = None;
+        for (idx, leaf) in crate::app_components::group_tree_leaves(&mls_group) {
+            if crate::identity::validated_member_id_of_leaf(leaf)? != *self.identity.self_id() {
+                continue;
+            }
+            if <[u8; 32]>::from(Sha256::digest(leaf.signature_key().as_slice()))
+                == *old_device_key_hash
+            {
+                if matched.is_some() {
+                    return Ok(Err(Reason::NotActiveLeaf));
+                }
+                matched = Some((idx.u32(), leaf));
+            }
+        }
+        let Some((leaf_index, leaf)) = matched else {
+            return Ok(Err(Reason::NotActiveLeaf));
         };
-        if crate::identity::validated_member_id_of_leaf(leaf)? != *self.identity.self_id()
-            || leaf_index == mls_group.own_leaf_index().u32()
-        {
-            return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                reason: Reason::NotActiveLeaf,
-            });
+        if leaf_index == mls_group.own_leaf_index().u32() {
+            return Ok(Err(Reason::NotActiveLeaf));
         }
         match crate::device_tag::device_tag_claim_for_ciphersuite(leaf, roster, tag_ciphersuite) {
             DeviceTagClaim::Device(claimed) if claimed != requester_slot => {
-                return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                    reason: Reason::NotActiveLeaf,
-                });
+                return Ok(Err(Reason::NotActiveLeaf));
             }
             DeviceTagClaim::RejectedSlot(_) => {
-                return Ok(SiblingRecoveryProbeEvaluation::Ineligible {
-                    reason: Reason::NotActiveLeaf,
-                });
+                return Ok(Err(Reason::NotActiveLeaf));
             }
             DeviceTagClaim::Device(_) | DeviceTagClaim::Unclaimed => {}
         }
 
-        let leaf_bytes = leaf
-            .tls_serialize_detached()
-            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+        Ok(Ok((
+            mls_group,
+            record,
+            ResolvedRequesterLeaf {
+                leaf_index,
+                coordinator_key_hash,
+                tag_ciphersuite,
+                own_slot,
+            },
+        )))
+    }
+
+    /// Coordinator-side evaluation of a `kind 479` sibling recovery `probe`.
+    pub fn evaluate_sibling_recovery_probe(
+        &self,
+        group_id: &GroupId,
+        roster: &DeviceRosterV1,
+        requester_slot: DeviceSlotId,
+        probe: &SiblingRecoveryProbe,
+    ) -> Result<SiblingRecoveryProbeEvaluation, EngineError> {
+        let now = self.wall_clock.now().0;
+        if probe.group_id != *group_id
+            || probe.expires_at <= now
+            || probe.expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS)
+        {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
+        let (mls_group, record, resolved) = match self.evaluate_coordinator_eligibility(
+            group_id,
+            roster,
+            requester_slot,
+            &probe.old_device_key_hash,
+        )? {
+            Ok(ok) => ok,
+            Err(reason) => return Ok(SiblingRecoveryProbeEvaluation::Ineligible { reason }),
+        };
+
+        let epoch = EpochId(mls_group.epoch().as_u64());
         let epoch_authenticator_hash: [u8; 32] =
             Sha256::digest(mls_group.epoch_authenticator().as_slice()).into();
-        let source = GroupRecoverySource {
-            epoch,
-            epoch_authenticator_hash,
-            leaf_index,
-            leaf_hash: Sha256::digest(leaf_bytes).into(),
-            device_key_hash: probe.device_key_hash,
-            coordinator_key_hash,
-        };
-        let already_converged = !probe.unrecoverable
-            && source.epoch == probe.epoch
-            && source.epoch_authenticator_hash == probe.epoch_authenticator_hash;
+        let already_converged = probe.tip.is_some_and(|tip| {
+            tip.epoch == epoch && tip.epoch_authenticator_hash == epoch_authenticator_hash
+        });
         let corroborated_by_other_account = if already_converged {
             false
         } else {
-            self.has_other_account_activity_above(group_id, &mls_group, &record, probe.epoch)?
+            self.has_other_account_activity_for_probe(
+                group_id,
+                &mls_group,
+                &record,
+                probe.tip.map(|tip| tip.epoch),
+            )?
         };
         Ok(SiblingRecoveryProbeEvaluation::Eligible {
-            source,
+            epoch,
+            epoch_authenticator_hash,
+            coordinator_key_hash: resolved.coordinator_key_hash,
             already_converged,
             corroborated_by_other_account,
         })
     }
 
     /// Check whether authenticated non-self-account activity exists on this
-    /// coordinator's settled lineage strictly above `probe_epoch`.
-    fn has_other_account_activity_above(
+    /// coordinator's settled canonical branch strictly above `probe_epoch`
+    /// (when `Some`), or anywhere on its settled canonical branch (when `None`,
+    /// for an `Unrecoverable` copy's `null` probe).
+    fn has_other_account_activity_for_probe(
         &self,
         group_id: &GroupId,
         mls_group: &MlsGroup,
         record: &Group,
-        probe_epoch: EpochId,
+        probe_epoch: Option<EpochId>,
     ) -> Result<bool, EngineError> {
         let current_epoch = mls_group.epoch().as_u64();
-        if current_epoch <= probe_epoch.0 {
+        if let Some(pe) = probe_epoch
+            && current_epoch <= pe.0
+        {
             return Ok(false);
         }
 
         // 1. Authoritative durable high-water mark maintained atomically across
         //    commits, direct/replayed application messages, Welcome joins, and
         //    cleared fail-closed above the rewind point on branch reorgs.
-        if self
-            .storage
-            .other_account_activity_epoch(group_id)?
-            .is_some_and(|epoch| epoch > probe_epoch && epoch.0 <= current_epoch)
+        if let Some(activity_epoch) = self.storage.other_account_activity_epoch(group_id)?
+            && activity_epoch.0 <= current_epoch
+            && probe_epoch.is_none_or(|pe| activity_epoch > pe)
         {
             return Ok(true);
         }
 
         // 2. Fallback for databases upgraded prior to migration 0270 or custom
-        //    storage backends using the default `GroupStorage` implementation:
-        //    inspect `Processed` commits strictly at or above
-        //    `local_copy_install_epoch` whose confirmation tag matches the
-        //    settled lineage (never unacknowledged pending application events,
-        //    which are not branch-bound and survive rewinds).
-        let scan_floor = EpochId(probe_epoch.0.max(record.local_copy_install_epoch.0));
+        //    storage backends using default `GroupStorage` methods: inspect
+        //    `Processed` commits on the settled lineage.
+        let scan_floor = match probe_epoch {
+            Some(pe) => EpochId(pe.0.max(record.local_copy_install_epoch.0)),
+            None => record.local_copy_install_epoch,
+        };
         let commits = self.storage.list_openmls_messages_in_states(
             group_id,
             &[MessageState::Processed],
@@ -915,11 +1349,12 @@ impl<S: StorageProvider> Engine<S> {
             if source_epoch < scan_floor.0 || resulting_epoch > current_epoch {
                 continue;
             }
+            if probe_epoch.is_some_and(|pe| resulting_epoch <= pe.0) {
+                continue;
+            }
             let Sender::Member(sender_leaf) = public.sender() else {
                 continue;
             };
-            // Verify this commit actually belongs to the settled lineage at
-            // `resulting_epoch` before trusting its committer identity.
             let settled_match = if resulting_epoch == current_epoch {
                 public.confirmation_tag() == Some(mls_group.confirmation_tag())
             } else {
@@ -969,154 +1404,116 @@ impl<S: StorageProvider> Engine<S> {
         Ok(false)
     }
 
-    /// Coordinator-side staging of a validated sibling recovery `Grant` into
-    /// one atomic `RecoverMembers` Commit.
+    /// Coordinator-side staging of a validated `marmot#574` sibling recovery
+    /// `grant` into one atomic `Remove+Add` Commit resolved on the
+    /// coordinator's **current** settled epoch (grant pins neither epoch nor
+    /// leaf index, so ordinary epoch advancement between `offer` and `grant`
+    /// succeeds seamlessly).
     ///
-    /// Refuses with [`SiblingRecoveryStageOutcome::AlreadyConverged`] when
-    /// `(probe_epoch, probe_authenticator_hash)` already matches the
-    /// coordinator's settled branch, and with
-    /// [`SiblingRecoveryStageOutcome::Ineligible`] if coordinator eligibility
-    /// no longer holds. Uses the exact same `RecoverMembers` atomic Remove+Add
-    /// pipeline and `group_recovery_grant_bytes` signature check as `#2672`.
+    /// - Refuses with [`SiblingRecoveryStageOutcome::AlreadyConverged`] when
+    ///   `probe_tip` is `Some` and matches the coordinator's current tip.
+    /// - Refuses with [`SiblingRecoveryStageOutcome::Ineligible`] if
+    ///   coordinator eligibility no longer holds.
+    /// - Refuses with `GroupRecoverySourceMismatch` if a usable-copy offer
+    ///   (`probe_tip.is_some()`) reported `offer_corroborated == true` and the
+    ///   actual Commit parent is no longer corroborated, or if `0x8004` routing
+    ///   lacks valid relays, or if `grant` fails cryptographic/KeyPackage
+    ///   validation.
     #[expect(
         clippy::too_many_arguments,
-        reason = "coordinator grant staging binds group, trusted roster, requester slot, probed state, grant, and tree mode"
+        reason = "coordinator grant staging binds group, trusted roster, requester slot, original probe tip, offer corroboration, grant, and tree mode"
     )]
     pub fn stage_sibling_recovery_grant(
         &mut self,
         group_id: &GroupId,
         roster: &DeviceRosterV1,
         requester_slot: DeviceSlotId,
-        probe_epoch: EpochId,
-        probe_authenticator_hash: [u8; 32],
+        probe_tip: Option<SiblingRecoveryProbeTip>,
+        offer_corroborated: bool,
         grant: &SiblingRecoveryGrant,
         ratchet_tree_mode: OutboundRatchetTreeMode,
     ) -> Result<SiblingRecoveryStageOutcome, EngineError> {
         let now = self.wall_clock.now().0;
-        if grant.group_id != *group_id || grant.expires_at <= now {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        }
-        if grant.key_package.source.is_some() {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        }
-        let synthetic_probe = SiblingRecoveryProbe {
-            group_id: group_id.clone(),
-            request_id: grant.request_id,
-            expires_at: grant.expires_at,
-            epoch: probe_epoch,
-            epoch_authenticator_hash: probe_authenticator_hash,
-            device_key_hash: grant.source.device_key_hash,
-            recent_own_message_ids: Vec::new(),
-            recent_own_message_ids_truncated: false,
-            unrecoverable: grant.requester_unrecoverable,
-        };
-        let evaluated = self.evaluate_sibling_recovery_probe(
-            group_id,
-            roster,
-            requester_slot,
-            &synthetic_probe,
-        )?;
-        match evaluated {
-            SiblingRecoveryProbeEvaluation::Ineligible { reason } => {
-                return Ok(SiblingRecoveryStageOutcome::Ineligible(reason));
-            }
-            SiblingRecoveryProbeEvaluation::Eligible {
-                already_converged: true,
-                ..
-            } => {
-                return Ok(SiblingRecoveryStageOutcome::AlreadyConverged);
-            }
-            SiblingRecoveryProbeEvaluation::Eligible {
-                source,
-                already_converged: false,
-                ..
-            } => {
-                if source != grant.source {
-                    return Err(EngineError::GroupRecoverySourceMismatch {
-                        group_id: group_id.clone(),
-                    });
-                }
-            }
-        }
-        // Verify the replacement KeyPackage is single-use private material
-        // (never last-resort, no 0x8014 wrap key) and its device tag (if any)
-        // does not claim another or removed slot.
-        let parsed_kp = self
-            .parse_sibling_key_package(&grant.key_package)
-            .map_err(|_| EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            })?;
-        if parsed_kp.last_resort() {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        }
-        let tag_ciphersuite = self
-            .own_device_tag(&self.storage)?
-            .map(|own| own.tag_ciphersuite())
-            .unwrap_or(crate::DEFAULT_CIPHERSUITE);
-        match key_package_device_tag_claim(&parsed_kp, roster, tag_ciphersuite)? {
-            DeviceTagClaim::Device(slot) if slot != requester_slot => {
-                return Err(EngineError::GroupRecoverySourceMismatch {
-                    group_id: group_id.clone(),
-                });
-            }
-            DeviceTagClaim::RejectedSlot(_) => {
-                return Err(EngineError::GroupRecoverySourceMismatch {
-                    group_id: group_id.clone(),
-                });
-            }
-            DeviceTagClaim::Device(_) | DeviceTagClaim::Unclaimed => {}
-        }
-
-        if grant.to == requester_slot || !roster.devices.contains_key(&grant.to) {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        }
-        if let Some(own) = self.own_device_tag(&self.storage)?
-            && own.slot() != grant.to
+        if grant.group_id != *group_id
+            || grant.expires_at <= now
+            || grant.expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS)
         {
             return Err(EngineError::GroupRecoverySourceMismatch {
                 group_id: group_id.clone(),
             });
         }
-        let mls_group = self.load_mls_group(group_id)?;
+        let (mls_group, record, resolved) = match self.evaluate_coordinator_eligibility(
+            group_id,
+            roster,
+            requester_slot,
+            &grant.old_device_key_hash,
+        )? {
+            Ok(ok) => ok,
+            Err(reason) => return Ok(SiblingRecoveryStageOutcome::Ineligible(reason)),
+        };
+
+        if grant.to != resolved.own_slot
+            || grant.coordinator_key_hash != resolved.coordinator_key_hash
+        {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
+
+        let current_epoch = EpochId(mls_group.epoch().as_u64());
+        let current_auth_hash: [u8; 32] =
+            Sha256::digest(mls_group.epoch_authenticator().as_slice()).into();
+        if probe_tip.is_some_and(|tip| {
+            tip.epoch == current_epoch && tip.epoch_authenticator_hash == current_auth_hash
+        }) {
+            return Ok(SiblingRecoveryStageOutcome::AlreadyConverged);
+        }
+
+        // Recompute corroboration on the actual Commit parent. If a usable-copy
+        // offer reported `true` and the parent no longer qualifies, refuse
+        // without staging or publishing.
+        let corroborated_by_other_account = self.has_other_account_activity_for_probe(
+            group_id,
+            &mls_group,
+            &record,
+            probe_tip.map(|tip| tip.epoch),
+        )?;
+        if probe_tip.is_some() && offer_corroborated && !corroborated_by_other_account {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
+
+        // Enforce valid `0x8004` routing relays (`1..=16` valid URLs) BEFORE
+        // staging the Commit.
         let relays: Vec<String> = crate::group_lifecycle::welcome_relays_for_group(&mls_group)?
             .unwrap_or_default()
             .into_iter()
             .map(|endpoint| endpoint.0)
             .collect();
-        let invitation_generation = self
-            .storage
-            .invitation_admission(group_id)?
-            .map(|admission| admission.generation);
+        if !valid_sibling_welcome_relays(&relays) {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
+
         let staging = SiblingRecoveryWelcomeStaging {
             request_id: grant.request_id,
-            from: grant.to,
+            from: resolved.own_slot,
             to: requester_slot,
             relays,
-            invitation_generation,
-            forwarded: ForwardedInvitation::default(),
+            corroborated_by_other_account,
+            resolved_leaf_index: resolved.leaf_index,
+            grant: grant.clone(),
+            roster: roster.clone(),
+            tag_ciphersuite: resolved.tag_ciphersuite,
         };
 
-        let recovery = GroupMemberRecovery {
-            member: self.identity.self_id().clone(),
-            source: grant.source.clone(),
-            key_package: grant.key_package.clone(),
-            request_id: grant.request_id,
-            expires_at: grant.expires_at,
-            device_signature: grant.device_signature.clone(),
-        };
         let send_result = self.do_send_member_adds(
             group_id.clone(),
             Vec::new(),
             Vec::new(),
-            vec![recovery],
+            Vec::new(),
             ratchet_tree_mode,
             Some(staging),
         )?;
@@ -1127,7 +1524,8 @@ impl<S: StorageProvider> Engine<S> {
     /// the trusted device group at `now` (`content` is the ready-to-send UTF-8
     /// `kind 479` JSON bytes, including any released external ratchet-tree
     /// reference). Survives coordinator restart and never leaks onto normal
-    /// transport Welcome sealing.
+    /// transport Welcome sealing. Pre-`#574` undecodable rows are retired
+    /// cleanly to `MessageState::Failed`.
     pub fn owed_sibling_recovery_welcomes(
         &self,
         now: Timestamp,
@@ -1150,7 +1548,14 @@ impl<S: StorageProvider> Engine<S> {
                 else {
                     continue;
                 };
-                if self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now) {
+                // Cleanly retire any pre-#574 stored outbound recovery welcome.
+                let decodable_v1 = std::str::from_utf8(&recovery_welcome)
+                    .ok()
+                    .and_then(|s| SiblingRecoveryMessage::decode(s).ok())
+                    .is_some_and(|m| matches!(m, SiblingRecoveryMessage::RecoveryWelcome(_)));
+                if !decodable_v1
+                    || self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now)
+                {
                     self.update_stored_message_state(&record.id, MessageState::Failed)?;
                     continue;
                 }
@@ -1171,7 +1576,7 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Record `carrier` (the device-group event id) before publishing a `kind 479`
-    /// `RecoveryWelcome` row. Returns `false` if already carried, expired, or settled.
+    /// `recovery_welcome` row. Returns `false` if already carried, expired, or settled.
     pub fn carry_sibling_recovery_welcome(
         &self,
         id: &MessageId,
@@ -1186,7 +1591,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    /// Mark the owed `kind 479` `RecoveryWelcome` row `id` delivered once
+    /// Mark the owed `kind 479` `recovery_welcome` row `id` delivered once
     /// `carrier` published cleanly.
     pub fn sibling_recovery_welcome_delivered(
         &self,
@@ -1296,82 +1701,150 @@ impl<S: StorageProvider> Engine<S> {
         self.sibling_welcome_delivery_expired(deliver_until, now, || {
             let json = std::str::from_utf8(recovery_welcome).ok()?;
             match SiblingRecoveryMessage::decode(json).ok()? {
-                SiblingRecoveryMessage::RecoveryWelcome(rw) => rw.welcome.ratchet_tree,
+                SiblingRecoveryMessage::RecoveryWelcome(rw) => rw.ratchet_tree,
                 _ => None,
             }
         })
     }
 
-    /// Requester-side construction of a `kind 479` `Probe` message plus the
-    /// live copy's `local_state_token` (`SHA-256(epoch_authenticator)`).
+    /// Requester-side construction of a `kind 479` `probe` message plus the
+    /// live copy's `(local_state_token, old_device_key_hash)`.
     ///
-    /// Works for BOTH usable (`Stable`) AND `Unrecoverable` copies. Refuses
-    /// terminal copies (`removed`, `disbanded`, `reinitialized`), in-flight
-    /// leave/disband/reinit transitions, unsettled usable copies, legacy-profile
-    /// copies under strict cutover, and the device group itself.
+    /// Emits `epoch: null, epoch_authenticator_hash: null` (`tip: None`) for
+    /// an `Unrecoverable` copy, and `tip: Some((epoch, local_state_token))`
+    /// for a usable (`Stable`) copy.
     pub fn build_sibling_recovery_probe(
         &self,
         group_id: &GroupId,
         request_id: [u8; 32],
         expires_at: u64,
-        recent_own_message_ids: Vec<[u8; 32]>,
-        recent_own_message_ids_truncated: bool,
-    ) -> Result<(SiblingRecoveryMessage, [u8; 32]), EngineError> {
-        if expires_at <= self.wall_clock.now().0 {
+    ) -> Result<(SiblingRecoveryMessage, [u8; 32], [u8; 32]), EngineError> {
+        let now = self.wall_clock.now().0;
+        if expires_at <= now || expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_SEND_TTL_SECS)
+        {
             return Err(EngineError::GroupRecoverySourceMismatch {
                 group_id: group_id.clone(),
             });
         }
-        if recent_own_message_ids.len() > MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES {
-            return Err(EngineError::Serialize(
-                "sibling recovery probe exceeds recent_own_message_ids limit".into(),
-            ));
-        }
         let (mls_group, record) = self.requester_eligible_group(group_id)?;
+        // Verify we retain the private signing key for our existing chat leaf.
+        let signer_kp = self.group_signer_key_pair(&mls_group)?;
         let own_leaf = mls_group
             .own_leaf_node()
             .ok_or_else(|| EngineError::NotAMember {
                 group_id: group_id.clone(),
             })?;
+        if signer_kp.public() != own_leaf.signature_key().as_slice() {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
         let epoch = EpochId(mls_group.epoch().as_u64());
         let local_state_token: [u8; 32] =
             Sha256::digest(mls_group.epoch_authenticator().as_slice()).into();
-        let device_key_hash: [u8; 32] = Sha256::digest(own_leaf.signature_key().as_slice()).into();
+        let old_device_key_hash: [u8; 32] =
+            Sha256::digest(own_leaf.signature_key().as_slice()).into();
+        let tip = (!record.unrecoverable).then_some(SiblingRecoveryProbeTip {
+            epoch,
+            epoch_authenticator_hash: local_state_token,
+        });
         let probe = SiblingRecoveryMessage::Probe(SiblingRecoveryProbe {
             group_id: group_id.clone(),
             request_id,
             expires_at,
-            epoch,
-            epoch_authenticator_hash: local_state_token,
-            device_key_hash,
-            recent_own_message_ids,
-            recent_own_message_ids_truncated,
-            unrecoverable: record.unrecoverable,
+            old_device_key_hash,
+            tip,
         });
-        Ok((probe, local_state_token))
+        Ok((probe, local_state_token, old_device_key_hash))
     }
 
-    /// Issue one fresh, single-use private sibling KeyPackage matching
-    /// `group_id`'s ciphersuite and reserved exclusively for `kind 479` sibling
-    /// recovery targeting `(group_id, coordinator_slot)`.
+    /// Issue one fresh, single-use, unpublished non-last-resort private
+    /// KeyPackage matching `group_id`'s ciphersuite and reserved exclusively
+    /// for `kind 479` sibling recovery targeting `(group_id, coordinator_slot)`.
     ///
-    /// Persisted atomically in OpenMLS + `cgka_private_key_packages` under
-    /// [`PrivateKeyPackageKind::SiblingRecovery`] so ordinary `kind 460`
-    /// hand-off stock and at-cap reissuance never see or reuse it, and
-    /// unsolicited `kind 461` sibling Welcomes cannot consume it. Prunes
-    /// expired recovery KeyPackages first and enforces bounded retention
-    /// ([`MAX_RETAINED_SIBLING_RECOVERY_KPS_PER_GROUP_SLOT`] per
-    /// `(group_id, coordinator_slot)`, [`MAX_RETAINED_SIBLING_RECOVERY_KPS`]
-    /// per account).
+    /// - `retain_signer = true`: reuses the chat's existing leaf signing key
+    ///   (with a fresh `init_key` and fresh LeafNode encryption key).
+    /// - `retain_signer = false`: generates a fresh signing keypair (with fresh
+    ///   `0x8009`/`0x8011` account identity proofs and `0x800f` device tag),
+    ///   storing it in OpenMLS storage alongside the KeyPackage bundle.
+    /// - Always carries a valid `0x800f` device tag reading as this device's
+    ///   own slot, omits `0x8013` and `0x8014`, and sets a 30-day `Lifetime`
+    ///   within `<= 7,261,200` s and `>= grant.expires_at + 86,400` s.
     pub fn issue_sibling_recovery_key_package(
         &mut self,
         group_id: &GroupId,
         coordinator_slot: &DeviceSlotId,
+        retain_signer: bool,
     ) -> Result<(KeyPackage, Vec<u8>), EngineError> {
         let (mls_group, _) = self.requester_eligible_group(group_id)?;
         let ciphersuite = mls_group.ciphersuite();
         self.ensure_ciphersuite_supported(ciphersuite)?;
+        let own_leaf = mls_group
+            .own_leaf_node()
+            .ok_or_else(|| EngineError::NotAMember {
+                group_id: group_id.clone(),
+            })?;
+        let old_encryption_key = own_leaf.encryption_key().clone();
+        let own_tag = self.own_device_tag(&self.storage)?.ok_or_else(|| {
+            EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            }
+        })?;
+        if own_tag.slot() == *coordinator_slot {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
+
         let now = self.wall_clock.now().0;
+        let sys_now = crate::key_package::lifetime_clock_now();
+        let mut not_before = now
+            .min(sys_now)
+            .saturating_sub(SIBLING_RECOVERY_KP_BACKDATE_MARGIN_SECS);
+        let not_after = now
+            .max(sys_now)
+            .saturating_add(SIBLING_RECOVERY_KP_RECOMMENDED_LIFETIME_SECS);
+        if not_after.saturating_sub(not_before) > MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS {
+            not_before = not_after.saturating_sub(MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS);
+        }
+        let lifetime = Lifetime::init(not_before, not_after);
+
+        // Prepare signer + account identity proofs + 0x800f tag OUTSIDE the
+        // SQLite transaction (so external proof_signer calls never hold a tx).
+        let (fresh_signer_to_store, signer_kp, leaf_extensions) = if retain_signer {
+            let existing_signer = self.group_signer_key_pair(&mls_group)?;
+            let pub_key = existing_signer.public().to_vec();
+            let device_tag = self.seal_own_device_tag_for_leaf_key(&own_tag, &pub_key)?;
+            let leaf_extensions = self.build_retained_signer_leaf_extensions(
+                ciphersuite,
+                own_leaf,
+                Some(device_tag),
+            )?;
+            (false, existing_signer, leaf_extensions)
+        } else {
+            let scheme = ciphersuite.signature_algorithm();
+            let fresh_signer = SignatureKeyPair::generate(&self.crypto, scheme)
+                .map_err(|e| EngineError::Backend(format!("fresh sibling recovery signer: {e}")))?;
+            if fresh_signer.public() == own_leaf.signature_key().as_slice() {
+                return Err(EngineError::Backend(
+                    "fresh sibling recovery signer collided with existing leaf key".into(),
+                ));
+            }
+            let device_tag =
+                self.seal_own_device_tag_for_leaf_key(&own_tag, fresh_signer.public())?;
+            let leaf_extensions = self.build_fresh_signer_leaf_extensions(
+                ciphersuite,
+                fresh_signer.public(),
+                now,
+                device_tag,
+            )?;
+            (
+                true,
+                crate::engine::GroupSignerKeyPair::Owned(fresh_signer),
+                leaf_extensions,
+            )
+        };
+
         self.storage.with_transaction(|storage| {
             let private = private_storage(storage)?;
             let existing = private.list_issued_private_key_packages()?;
@@ -1401,8 +1874,24 @@ impl<S: StorageProvider> Engine<S> {
                     "sibling recovery key package retention limit reached".into(),
                 ));
             }
-            let (wire, mls_kp) =
-                self.build_private_sibling_key_package_for_ciphersuite(storage, ciphersuite)?;
+            if fresh_signer_to_store {
+                signer_kp
+                    .as_ref()
+                    .store(storage.mls_storage())
+                    .map_err(|e| EngineError::Backend(format!("store fresh signer: {e:?}")))?;
+            }
+            let (wire, mls_kp) = self.build_sibling_recovery_key_package_for_ciphersuite(
+                storage,
+                ciphersuite,
+                signer_kp.as_ref(),
+                leaf_extensions,
+                lifetime,
+            )?;
+            if mls_kp.leaf_node().encryption_key() == &old_encryption_key {
+                return Err(EngineError::Backend(
+                    "sibling recovery KeyPackage reused existing leaf encryption key".into(),
+                ));
+            }
             let kp_ref = key_package_ref(&mls_kp)?.as_slice().to_vec();
             private_storage(storage)?.put_issued_private_key_package(&IssuedPrivateKeyPackage {
                 key_package_ref: kp_ref.clone(),
@@ -1423,10 +1912,238 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    /// Build and durably track a fresh unpublished `#2672` account-inbox
+    /// recovery KeyPackage when `group_id`'s own leaf uses a custom per-group
+    /// signing key (for example after a `retain_signer = false` sibling
+    /// recovery join). Returns `Ok(None)` when the group's own leaf already
+    /// uses the device's default per-scheme signing key so callers keep the
+    /// standard published KeyPackage lifecycle path.
+    ///
+    /// Tracked in `PrivateKeyPackageStorage` as
+    /// `PrivateKeyPackageKind::AccountInboxRecovery` for the KeyPackage's full
+    /// MLS `Lifetime.not_after` (retaining earlier still-valid records until
+    /// consumption, abandonment, group deletion, or KeyPackage expiry so a
+    /// delayed NIP-59 Welcome for an already-committed grant can still join
+    /// even if the request deadline passed or a retry issued another grant).
+    pub fn fresh_group_recovery_key_package(
+        &mut self,
+        group_id: &GroupId,
+        expires_at: u64,
+    ) -> Result<Option<(KeyPackage, Vec<u8>)>, EngineError> {
+        self.ensure_group_live(group_id)?;
+        let record = self.live_group_record(group_id)?;
+        let mls_group = self.load_mls_group(group_id)?;
+        let ciphersuite = mls_group.ciphersuite();
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let own_leaf = mls_group
+            .own_leaf_node()
+            .ok_or_else(|| EngineError::NotAMember {
+                group_id: group_id.clone(),
+            })?;
+        let uses_default_signer = self
+            .signer_key_pair_for_ciphersuite(ciphersuite)
+            .ok()
+            .is_some_and(|kp| kp.public() == own_leaf.signature_key().as_slice());
+        if uses_default_signer {
+            return Ok(None);
+        }
+        let existing_signer = self.group_signer_key_pair(&mls_group)?;
+        let device_tag = self
+            .own_device_tag(&self.storage)?
+            .map(|own_tag| {
+                self.seal_own_device_tag_for_leaf_key(&own_tag, existing_signer.public())
+            })
+            .transpose()?;
+        let leaf_extensions =
+            self.build_retained_signer_leaf_extensions(ciphersuite, own_leaf, device_tag)?;
+        let now = self.wall_clock.now().0;
+        let sys_now = crate::key_package::lifetime_clock_now();
+        let not_before = now
+            .min(sys_now)
+            .saturating_sub(SIBLING_RECOVERY_KP_BACKDATE_MARGIN_SECS);
+        let not_after = expires_at.max(
+            now.max(sys_now)
+                .saturating_add(SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS),
+        );
+        let lifetime = Lifetime::init(not_before, not_after);
+        let storage = std::sync::Arc::clone(&self.storage);
+        let (wire, kp_ref) = storage.with_transaction(|tx| {
+            let (wire, mls_kp) = self.build_custom_signer_recovery_key_package_for_ciphersuite(
+                tx,
+                ciphersuite,
+                existing_signer.as_ref(),
+                leaf_extensions,
+                record.protocol_profile,
+                lifetime,
+            )?;
+            let kp_ref = key_package_ref(&mls_kp)?.as_slice().to_vec();
+            let kp_not_after = mls_kp.life_time().not_after();
+            private_storage(tx)?.put_issued_private_key_package(&IssuedPrivateKeyPackage {
+                key_package_ref: kp_ref.clone(),
+                recipient_slot: [0u8; 32],
+                not_before: mls_kp.life_time().not_before(),
+                not_after: kp_not_after,
+                key_package: wire.bytes().to_vec(),
+                issued_at: now,
+                hand_off_queued: true,
+                counted: false,
+                request_id: None,
+                kind: PrivateKeyPackageKind::AccountInboxRecovery {
+                    group_id: group_id.clone(),
+                },
+            })?;
+            Ok::<_, EngineError>((wire, kp_ref))
+        })?;
+        Ok(Some((wire, kp_ref)))
+    }
+
+    /// Explicitly retire an unused custom-signer `#2672` account-inbox recovery
+    /// KeyPackage (for example after failed grant signing or superseded recovery).
+    pub fn abandon_group_recovery_key_package(
+        &mut self,
+        group_id: &GroupId,
+        key_package_ref: &[u8],
+    ) -> Result<bool, EngineError> {
+        let storage = std::sync::Arc::clone(&self.storage);
+        storage.with_transaction(|tx| {
+            let Some(record) = private_storage(tx)?.issued_private_key_package(key_package_ref)?
+            else {
+                return Ok(false);
+            };
+            if !matches!(
+                &record.kind,
+                PrivateKeyPackageKind::AccountInboxRecovery { group_id: target }
+                    if target == group_id
+            ) {
+                return Ok(false);
+            }
+            crate::private_key_packages::delete_issued(tx, &record)?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn build_retained_signer_leaf_extensions(
+        &self,
+        ciphersuite: Ciphersuite,
+        own_leaf: &openmls::prelude::LeafNode,
+        device_tag: Option<Vec<u8>>,
+    ) -> Result<Extensions<openmls::prelude::LeafNode>, EngineError> {
+        let leaf_uses_default_signer = self
+            .signer_key_pair_for_ciphersuite(ciphersuite)
+            .ok()
+            .is_some_and(|kp| kp.public() == own_leaf.signature_key().as_slice());
+        if leaf_uses_default_signer {
+            return self.identity.leaf_extensions_for_with_options(
+                ciphersuite,
+                &self.supported_app_components,
+                device_tag,
+                None,
+                None,
+            );
+        }
+        // Retained non-default per-group signer: reuse the leaf's existing
+        // validated 0x8009 / 0x8011 proofs while omitting 0x8013 and embedding
+        // the fresh 0x800f device tag when present.
+        let dict = own_leaf
+            .extensions()
+            .app_data_dictionary()
+            .map(|ext| ext.dictionary());
+        let v2_proof = dict.and_then(|d| d.get(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
+        let v3_proof = dict.and_then(|d| d.get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+        if v2_proof.is_none() && v3_proof.is_none() {
+            return Err(EngineError::InvalidAccountIdentityProof(
+                "retained chat leaf is missing account identity proof".into(),
+            ));
+        }
+        let ext = crate::app_components::leaf_app_components_extension_with_options(
+            &self.supported_app_components,
+            v2_proof,
+            v3_proof,
+            device_tag,
+            None,
+            None,
+        )?;
+        Extensions::from_vec(vec![ext])
+            .map_err(|error| EngineError::Backend(format!("leaf extensions: {error:?}")))
+    }
+
+    fn build_fresh_signer_leaf_extensions(
+        &self,
+        ciphersuite: Ciphersuite,
+        public_key: &[u8],
+        created_at: u64,
+        device_tag: Vec<u8>,
+    ) -> Result<Extensions<openmls::prelude::LeafNode>, EngineError> {
+        let scheme = ciphersuite.signature_algorithm();
+        let v2_raw = match self.account_identity_proof_signer.as_deref() {
+            Some(signer) => {
+                let material = crate::account_identity_proof::account_identity_proof_material(
+                    self.identity.self_id().as_slice(),
+                    public_key,
+                    ciphersuite,
+                    scheme,
+                    self.new_protocol_profile,
+                    created_at,
+                    signer,
+                )?;
+                match material {
+                    crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
+                        raw,
+                    ) => {
+                        crate::account_identity_proof::validate_current_proof_for_key(
+                            &raw,
+                            self.identity.self_id().as_slice(),
+                            public_key,
+                            ciphersuite,
+                        )?;
+                        Some(raw)
+                    }
+                    crate::account_identity_proof::AccountIdentityProofMaterial::LegacyExtension(
+                        _,
+                    ) => {
+                        return Err(EngineError::InvalidAccountIdentityProof(
+                            "legacy proof material cannot back current-profile recovery KeyPackage"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+        let v3_raw = match self.account_identity_proof_v3_signer.as_deref() {
+            Some(signer) if self.new_protocol_profile == ProtocolProfile::Current => Some(
+                crate::account_identity_proof::account_identity_proof_v3_component(
+                    self.identity.self_id().as_slice(),
+                    public_key,
+                    ciphersuite,
+                    scheme,
+                    created_at,
+                    signer,
+                )?,
+            ),
+            _ => None,
+        };
+        if v2_raw.is_none() {
+            return Err(EngineError::InvalidAccountIdentityProof(
+                "fresh sibling recovery KeyPackage requires a 0x8009 account identity proof".into(),
+            ));
+        }
+        let ext = crate::app_components::leaf_app_components_extension_with_options(
+            &self.supported_app_components,
+            v2_raw.as_deref(),
+            v3_raw.as_deref(),
+            Some(device_tag),
+            None,
+            None,
+        )?;
+        Extensions::from_vec(vec![ext])
+            .map_err(|error| EngineError::Backend(format!("leaf extensions: {error:?}")))
+    }
+
     /// Explicitly release an abandoned, refused, or timed-out `kind 479`
-    /// sibling recovery KeyPackage (and its OpenMLS private bundle) so it no
-    /// longer counts against retention caps. Returns `true` if a matching
-    /// `SiblingRecovery` record for `group_id` was deleted, `false` otherwise.
+    /// sibling recovery KeyPackage (and its OpenMLS private bundle) without
+    /// ever deleting a signing key still used by the active chat or device
+    /// signer.
     pub fn abandon_sibling_recovery_key_package(
         &mut self,
         group_id: &GroupId,
@@ -1452,28 +2169,34 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    /// Sign a `kind 479` sibling recovery `Grant` for either a usable (`Stable`)
-    /// OR an `Unrecoverable` copy, bound to `expected_local_state_token`,
-    /// `coordinator_slot`, `request_id`, and a single-use private sibling
-    /// KeyPackage issued to `coordinator_slot`.
+    /// Sign a `marmot#574` `kind 479` sibling recovery `grant` for either a
+    /// usable (`Stable`) OR an `Unrecoverable` copy, signing canonical
+    /// [`sibling_recovery_grant_tbs`] with the requester's existing chat leaf
+    /// signing key.
     ///
-    /// Uses the EXACT same [`group_recovery_grant_bytes`] preimage as `#2672`
-    /// while leaving [`Engine::sign_group_recovery`] strictly `Unrecoverable`-only.
+    /// Accepts a fresh single-use private KeyPackage issued to
+    /// `coordinator_slot` with either a retained OR a fresh signing key, a
+    /// fresh LeafNode encryption key, no `0x8014`, valid `0x800f`, and
+    /// `Lifetime.not_after >= expires_at + 86,400`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "grant signing binds group, coordinator slot, request nonce, expiry, local branch token, coordinator source, and private KP"
+        reason = "grant signing binds group, coordinator slot/key hash, request nonce, expiry, local state token, and private KP"
     )]
     pub fn sign_sibling_recovery_grant(
         &self,
         group_id: &GroupId,
         coordinator_slot: DeviceSlotId,
+        coordinator_key_hash: [u8; 32],
         request_id: [u8; 32],
         expires_at: u64,
         expected_local_state_token: &[u8; 32],
-        source: &GroupRecoverySource,
         key_package: &KeyPackage,
     ) -> Result<SiblingRecoveryMessage, EngineError> {
-        if expires_at <= self.wall_clock.now().0 || key_package.source.is_some() {
+        let now = self.wall_clock.now().0;
+        if expires_at <= now
+            || expires_at > now.saturating_add(SIBLING_RECOVERY_MAX_SEND_TTL_SECS)
+            || key_package.source.is_some()
+        {
             return Err(EngineError::GroupRecoverySourceMismatch {
                 group_id: group_id.clone(),
             });
@@ -1486,23 +2209,13 @@ impl<S: StorageProvider> Engine<S> {
                 group_id: group_id.clone(),
             });
         }
-        let local_epoch = EpochId(mls_group.epoch().as_u64());
-        // Never sign a replacement grant if this usable copy is already at the
-        // coordinator's exact (epoch, epoch_authenticator_hash).
-        if !record.unrecoverable
-            && source.epoch == local_epoch
-            && source.epoch_authenticator_hash == current_token
-        {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        }
         let own_leaf = mls_group
             .own_leaf_node()
             .ok_or_else(|| EngineError::NotAMember {
                 group_id: group_id.clone(),
             })?;
-        let device_hash: [u8; 32] = Sha256::digest(own_leaf.signature_key().as_slice()).into();
+        let old_device_key_hash: [u8; 32] =
+            Sha256::digest(own_leaf.signature_key().as_slice()).into();
         let group_ciphersuite = mls_group.ciphersuite();
 
         let parsed = self.parse_sibling_key_package(key_package).map_err(|_| {
@@ -1510,19 +2223,37 @@ impl<S: StorageProvider> Engine<S> {
                 group_id: group_id.clone(),
             }
         })?;
-        if parsed.last_resort() {
+        if parsed.last_resort()
+            || parsed.ciphersuite() != group_ciphersuite
+            || key_package.protocol_profile != record.protocol_profile
+            || crate::key_package::welcome_wrap_key_of_key_package(&parsed)?.is_some()
+            || parsed.leaf_node().encryption_key() == own_leaf.encryption_key()
+            || crate::identity::validated_member_id_of_leaf(parsed.leaf_node())?
+                != *self.identity.self_id()
+        {
             return Err(EngineError::GroupRecoverySourceMismatch {
                 group_id: group_id.clone(),
             });
         }
-        let package_hash: [u8; 32] =
-            Sha256::digest(parsed.leaf_node().signature_key().as_slice()).into();
-        if parsed.ciphersuite() != group_ciphersuite
-            || source.device_key_hash != device_hash
-            || package_hash != device_hash
-            || key_package.protocol_profile != record.protocol_profile
-            || crate::identity::validated_member_id_of_leaf(parsed.leaf_node())?
-                != *self.identity.self_id()
+        let lifetime = parsed.life_time();
+        if lifetime.not_before() > now
+            || now >= lifetime.not_after()
+            || lifetime.not_after().saturating_sub(lifetime.not_before())
+                > MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS
+            || lifetime.not_after()
+                < expires_at.saturating_add(SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS)
+        {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
+        let own_tag = self.own_device_tag(&self.storage)?.ok_or_else(|| {
+            EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            }
+        })?;
+        if key_package_device_tag_claim(&parsed, own_tag.roster(), own_tag.tag_ciphersuite())?
+            != DeviceTagClaim::Device(own_tag.slot())
         {
             return Err(EngineError::GroupRecoverySourceMismatch {
                 group_id: group_id.clone(),
@@ -1549,21 +2280,26 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let signed = group_recovery_grant_bytes(
+        let tbs = sibling_recovery_grant_tbs(
             group_id,
-            self.identity.self_id(),
             &request_id,
             expires_at,
-            source,
-            key_package,
+            &coordinator_slot,
+            &old_device_key_hash,
+            &coordinator_key_hash,
+            key_package.bytes(),
         )
         .map_err(EngineError::Peeler)?;
-        let device_signature = self
-            .signer_for_ciphersuite(group_ciphersuite)?
-            .sign(&signed)
+        let signer_kp = self.group_signer_key_pair(&mls_group)?;
+        if signer_kp.public() != own_leaf.signature_key().as_slice() {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        }
+        let device_signature = signer_kp
+            .signer(&self.crypto)
+            .sign(&tbs)
             .map_err(|error| EngineError::Backend(format!("recovery signature: {error:?}")))?;
-        // Record the signed grant's expiry on the reserved KP record so
-        // expired attempts are reclaimed automatically on subsequent issuance.
         issued.kind = PrivateKeyPackageKind::SiblingRecovery {
             group_id: group_id.clone(),
             grant_expires_at: Some(expires_at),
@@ -1572,23 +2308,21 @@ impl<S: StorageProvider> Engine<S> {
         Ok(SiblingRecoveryMessage::Grant(SiblingRecoveryGrant {
             group_id: group_id.clone(),
             request_id,
-            expires_at,
             to: coordinator_slot,
-            source: source.clone(),
-            key_package: key_package.clone(),
+            expires_at,
+            old_device_key_hash,
+            coordinator_key_hash,
+            key_package: key_package.bytes().to_vec(),
             device_signature,
-            requester_unrecoverable: record.unrecoverable,
         }))
     }
 
     /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
-    /// `RecoveryWelcome` carrying a `SiblingWelcomeV4` external ratchet-tree
-    /// reference. Unlike `kind 461`'s `inspect_sibling_welcome_for_ratchet_tree_fetch`,
-    /// this does not return `SiblingHeld` when the local copy matches
-    /// `expected_grant`.
+    /// `recovery_welcome` carrying an external `ratchet_tree` reference.
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
         &self,
         message_id: &MessageId,
+        sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
         expected_grant: &ExpectedSiblingRecoveryGrant,
         created_at: Option<Timestamp>,
@@ -1598,64 +2332,45 @@ impl<S: StorageProvider> Engine<S> {
                 EngineError::InvalidWelcome,
             ));
         };
-        if let Err(error) = self.validate_recovery_welcome_expectation(rw, expected_grant) {
+        if let Err(error) =
+            self.validate_recovery_welcome_expectation(sender_slot, rw, expected_grant)
+        {
             return Ok(RatchetTreeFetchInspection::Rejected(error));
         }
         let encoded_offer = match self.encode_stored_offer(rw, expected_grant) {
             Ok(bytes) => bytes,
             Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
         };
-        let (msg, peeled) = self.build_recovery_welcome_messages(
-            message_id,
-            &rw.welcome,
-            encoded_offer,
-            created_at,
-        );
+        let (msg, peeled) =
+            self.build_recovery_welcome_messages(message_id, rw, encoded_offer, created_at);
+        let corroboration_downgraded =
+            expected_grant.corroborated_by_other_account && !rw.corroborated_by_other_account;
         self.inspect_welcome_route_for_ratchet_tree_fetch(
             &msg,
             &peeled,
             WelcomeRoute::SiblingRecovery {
-                from: rw.welcome.from,
-                key_package_ref: rw.welcome.key_package_ref.clone(),
-                invitation_generation: rw.welcome.invitation_generation,
-                forwarded: rw.welcome.forwarded.clone(),
+                from: sender_slot,
+                key_package_ref: rw.key_package_ref.clone(),
                 expected_group_id: expected_grant.group_id.clone(),
+                expected_coordinator_key_hash: expected_grant.coordinator_key_hash,
+                expected_old_device_key_hash: expected_grant.old_device_key_hash,
                 expected_local_state_token: Some(expected_grant.local_state_token),
                 expires_at: Some(expected_grant.expires_at),
-                allow_auto_install: expected_grant.corroborated_by_other_account
+                allow_auto_install: !corroboration_downgraded
+                    && expected_grant.corroborated_by_other_account
                     && expected_grant.allow_auto_install,
             },
             false,
         )
     }
 
-    /// Admit a `kind 479` `RecoveryWelcome` on the requester against an active
-    /// [`ExpectedSiblingRecoveryGrant`], enforcing exact grant binding, fresh
-    /// `local_state_token`, and the hybrid consent rule:
-    ///
-    /// - If the exact same Welcome was already installed into
-    ///   `expected_grant.group_id`, returns [`SiblingRecoveryJoinOutcome::Installed`]
-    ///   idempotently even though the local branch token moved on install.
-    /// - If the local copy is `Unrecoverable`, OR if
-    ///   `expected_grant.corroborated_by_other_account && expected_grant.allow_auto_install`
-    ///   AND `group_authored_mutation == Some(false)` AND no owed outbound
-    ///   invite Welcome or retained non-reinvite `OwnCommitIntent` exists for
-    ///   the group: atomically installs the replacement Welcome (consuming the
-    ///   private KP, retiring superseded commits/proposals, preserving stored
-    ///   application history, setting `join_epoch = 0` and
-    ///   `local_copy_install_epoch`) and returns
-    ///   [`SiblingRecoveryJoinOutcome::Installed`].
-    /// - Otherwise (usable copy that is uncorroborated, has missing/uncertain
-    ///   fork-local own messages, has `group_authored_mutation != Some(false)`,
-    ///   or holds an owed outbound invite Welcome or retained non-reinvite
-    ///   `OwnCommitIntent`): validates the Welcome without consuming the active
-    ///   copy or private KP, persists a `PendingWelcome` with `rejoin` metadata
-    ///   (preserving the original `local_state_token` and `expires_at`), and
-    ///   returns [`SiblingRecoveryJoinOutcome::AwaitingConfirmation`] so the
-    ///   user confirms via [`Engine::confirm_group_rejoin`].
+    /// Admit a `kind 479` `recovery_welcome` on the requester against an active
+    /// [`ExpectedSiblingRecoveryGrant`], enforcing all 5 tentative Welcome
+    /// validations before mutating state or consuming `grant.key_package`.
     pub fn join_sibling_recovery_welcome(
         &mut self,
         message_id: &MessageId,
+        sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
         expected_grant: &ExpectedSiblingRecoveryGrant,
         ratchet_tree: Option<&[u8]>,
@@ -1664,13 +2379,11 @@ impl<S: StorageProvider> Engine<S> {
         let SiblingRecoveryMessage::RecoveryWelcome(rw) = welcome_envelope else {
             return Err(EngineError::InvalidWelcome);
         };
-        if rw.welcome.to != rw.to {
-            return Err(EngineError::InvalidWelcome);
-        }
-        if rw.group_id != expected_grant.group_id
+        if sender_slot != expected_grant.coordinator_slot
+            || rw.to != expected_grant.requester_slot
+            || rw.group_id != expected_grant.group_id
             || rw.request_id != expected_grant.request_id
-            || rw.welcome.from != expected_grant.coordinator_slot
-            || rw.welcome.key_package_ref != expected_grant.key_package_ref
+            || rw.key_package_ref != expected_grant.key_package_ref
         {
             return Err(EngineError::GroupRecoverySourceMismatch {
                 group_id: expected_grant.group_id.clone(),
@@ -1678,25 +2391,15 @@ impl<S: StorageProvider> Engine<S> {
         }
         self.ensure_hydrated(&expected_grant.group_id)?;
         let encoded_offer = self.encode_stored_offer(rw, expected_grant)?;
-        let (msg, peeled) = self.build_recovery_welcome_messages(
-            message_id,
-            &rw.welcome,
-            encoded_offer,
-            created_at,
-        );
+        let (msg, peeled) =
+            self.build_recovery_welcome_messages(message_id, rw, encoded_offer, created_at);
         let welcome_id = msg.id.clone();
         let content_id = crate::welcome_content::WelcomeContentId::of(&peeled)?;
-        // Idempotent redelivery: if this exact Welcome was already installed
-        // into `expected_grant.group_id` (under the same carrier OR a resent
-        // carrier after `sibling_recovery_welcome_send_failed`), recognise it
-        // before checking the pre-install `local_state_token`. A declined offer
-        // never writes a `Processed` Welcome message row, so declined offers
-        // still fail cleanly.
         if content_id.is_settled(self.storage.as_ref())?
             && self.welcome_already_installed_for_group(
                 &expected_grant.group_id,
                 &welcome_id,
-                &rw.welcome.welcome,
+                &rw.welcome,
             )?
         {
             return Ok(SiblingRecoveryJoinOutcome::Installed {
@@ -1705,20 +2408,20 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         let (record, current_token) =
-            self.validate_recovery_welcome_expectation(rw, expected_grant)?;
-        // For usable copies with `allow_auto_install == true`, `do_join_welcome`
-        // additionally requires `group_authored_mutation == Some(false)` (failing
-        // closed on `None` or `Some(true)`) and zero owed outbound invite
-        // Welcomes or retained non-reinvite `OwnCommitIntent`s, downgrading to
-        // `AwaitingConfirmation` otherwise without consuming the copy or KP.
-        let auto_install = record.unrecoverable
-            || (expected_grant.corroborated_by_other_account && expected_grant.allow_auto_install);
+            self.validate_recovery_welcome_expectation(sender_slot, rw, expected_grant)?;
+        let corroboration_downgraded =
+            expected_grant.corroborated_by_other_account && !rw.corroborated_by_other_account;
+        let auto_install = !corroboration_downgraded
+            && (record.unrecoverable
+                || (expected_grant.corroborated_by_other_account
+                    && rw.corroborated_by_other_account
+                    && expected_grant.allow_auto_install));
         let route = WelcomeRoute::SiblingRecovery {
-            from: rw.welcome.from,
-            key_package_ref: rw.welcome.key_package_ref.clone(),
-            invitation_generation: rw.welcome.invitation_generation,
-            forwarded: rw.welcome.forwarded.clone(),
+            from: sender_slot,
+            key_package_ref: rw.key_package_ref.clone(),
             expected_group_id: expected_grant.group_id.clone(),
+            expected_coordinator_key_hash: expected_grant.coordinator_key_hash,
+            expected_old_device_key_hash: expected_grant.old_device_key_hash,
             expected_local_state_token: Some(current_token),
             expires_at: Some(expected_grant.expires_at),
             allow_auto_install: auto_install,
@@ -1727,13 +2430,6 @@ impl<S: StorageProvider> Engine<S> {
         match self.do_join_welcome(msg, (&peeled, content_id.clone()), route, ratchet_tree) {
             Ok(group_id) => Ok(SiblingRecoveryJoinOutcome::Installed { group_id }),
             Err(error @ EngineError::InvalidTransition(_)) => {
-                // `do_join_welcome` validates the Welcome and persists (or
-                // deduplicates) a `PendingWelcome` rejoin offer whenever
-                // confirmation is required (including when `allow_auto_install`
-                // was downgraded because `group_authored_mutation != Some(false)`
-                // or an owed outbound invite Welcome / retained non-reinvite
-                // `OwnCommitIntent` exists). Propagate any other
-                // `InvalidTransition` (such as an in-flight local publish).
                 if let Some(stored_id) = self
                     .storage
                     .list_welcomes()?
@@ -1764,9 +2460,6 @@ impl<S: StorageProvider> Engine<S> {
     /// `TransportMessage` (returned by [`Engine::stored_welcome`]) into the
     /// [`PeeledMessage`] expected by [`Engine::confirm_group_rejoin`] /
     /// [`Engine::confirm_group_rejoin_with_ratchet_tree`].
-    ///
-    /// Returns `Ok(None)` when `welcome` is not a sibling recovery offer
-    /// (callers should unseal ordinary transport offers through the sealer).
     pub fn peel_stored_sibling_recovery_welcome(
         &self,
         welcome: &TransportMessage,
@@ -1775,17 +2468,16 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(None);
         }
         let offer = StoredSiblingRecoveryOffer::decode(&welcome.payload)?;
-        let sibling_welcome = SiblingWelcome::decode(&offer.welcome)?;
         Ok(Some(PeeledMessage {
             id: welcome.id.clone(),
             group_id: None,
             sender: Some(self.identity.self_id().clone()),
             content: PeeledContent::Welcome {
-                bytes: sibling_welcome.welcome,
+                bytes: offer.welcome,
                 created_at: (welcome.timestamp.0 != 0).then_some(welcome.timestamp),
                 key_package_event_id: None,
                 key_package_ref: None,
-                ratchet_tree_reference: sibling_welcome.ratchet_tree,
+                ratchet_tree_reference: offer.ratchet_tree,
                 pq_welcome: None,
             },
             origin: welcome.clone(),
@@ -1793,9 +2485,8 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Retire every stored `kind 479` sibling recovery rejoin offer whose
-    /// grant deadline has passed or whose local branch token no longer matches
-    /// (cleaning up its reserved `SiblingRecovery` KeyPackage in the same
-    /// transaction). Returns the affected `GroupId`s.
+    /// grant deadline has passed, whose stored format predates `marmot#574`
+    /// (`version != 2`), or whose local branch token no longer matches.
     pub fn retire_expired_sibling_recovery_offers(&mut self) -> Result<Vec<GroupId>, EngineError> {
         let candidates = self.stored_rejoin_welcomes()?;
         let mut retired_groups = Vec::new();
@@ -1820,11 +2511,9 @@ impl<S: StorageProvider> Engine<S> {
         Ok(retired_groups)
     }
 
-    /// Estimate the raw byte size of an inline `SiblingWelcome` for a
+    /// Estimate the raw byte size of an inline `MLSMessage(Welcome)` for a
     /// `RecoverMembers` commit on `group_id` before staging it, so Policy A
-    /// can choose external Blossom delivery upfront when the inline envelope
-    /// would exceed either the configured inline threshold or
-    /// [`MAX_SIBLING_RECOVERY_BODY_BYTES`].
+    /// can choose external Blossom delivery upfront when oversized.
     pub fn estimate_inline_sibling_recovery_welcome_bytes(
         &self,
         group_id: &GroupId,
@@ -1835,8 +2524,6 @@ impl<S: StorageProvider> Engine<S> {
             .tls_serialize_detached()
             .map_err(|error| EngineError::Serialize(format!("{error:?}")))?
             .len();
-        // Account for MLS Welcome framing, encrypted GroupSecrets, KeyPackage
-        // ref, and `SiblingWelcome` envelope fields around the inline tree.
         Ok(tree_len.saturating_add(4096))
     }
 
@@ -1873,8 +2560,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Whether a `kind 479` sibling recovery Welcome carrying `request_id` has
     /// already been durably installed (`MessageState::Processed`) into
-    /// `group_id`. Used on startup/maintenance and after automatic rejoin to
-    /// reconcile post-install app settlement idempotently across crashes.
+    /// `group_id`.
     pub fn sibling_recovery_request_installed(
         &self,
         group_id: &GroupId,
@@ -1884,17 +2570,14 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Whether `group_id` is currently eligible to build a requester-side
-    /// `kind 479` `Probe` (read-only check; returns `false` for terminal
-    /// groups, pending leave/disband/reinit, legacy chats under strict
-    /// cutover, unsettled usable copies, and the device group itself).
+    /// `kind 479` `probe`.
     pub fn is_sibling_recovery_probe_eligible(&self, group_id: &GroupId) -> bool {
         self.requester_eligible_group(group_id).is_ok()
     }
 
-    /// Whether `commit_id` is a `kind 479` sibling recovery `RecoverMembers`
-    /// commit (identified by its staged/outbound recovery Welcome record in
-    /// `cgka_messages`), so `publish_confirmed` skips recording an ordinary
-    /// `SiblingAdd` row that would otherwise trigger a full-history export.
+    /// Whether `commit_id` is a `kind 479` sibling recovery Commit so
+    /// `publish_confirmed` skips recording an ordinary `SiblingAdd` row that
+    /// would otherwise trigger a full-history export.
     pub(crate) fn is_sibling_recovery_commit_in(
         storage: &S,
         group_id: &GroupId,
@@ -1942,13 +2625,8 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(true);
         }
-        // Fallback for redelivery under a different carrier id (for example
-        // after `sibling_recovery_welcome_send_failed` re-sent the same
-        // Welcome): visit `Processed` rows streaming and stop on the first
-        // sibling-recovery Welcome carrying the exact same MLS Welcome bytes.
         self.has_processed_sibling_recovery_offer(group_id, |offer| {
-            SiblingWelcome::decode(&offer.welcome)
-                .is_ok_and(|sw| sw.welcome.as_slice() == mls_welcome_bytes)
+            offer.welcome.as_slice() == mls_welcome_bytes
         })
     }
 
@@ -1962,10 +2640,14 @@ impl<S: StorageProvider> Engine<S> {
             group_id: expected_grant.group_id.clone(),
             request_id: expected_grant.request_id,
             coordinator_slot: expected_grant.coordinator_slot,
+            coordinator_key_hash: expected_grant.coordinator_key_hash,
+            old_device_key_hash: expected_grant.old_device_key_hash,
             key_package_ref: expected_grant.key_package_ref.clone(),
             local_state_token: expected_grant.local_state_token,
             expires_at: expected_grant.expires_at,
-            welcome: rw.welcome.encode()?,
+            corroborated_by_other_account: rw.corroborated_by_other_account,
+            welcome: rw.welcome.clone(),
+            ratchet_tree: rw.ratchet_tree.clone(),
         }
         .encode()
     }
@@ -2025,16 +2707,15 @@ impl<S: StorageProvider> Engine<S> {
 
     fn validate_recovery_welcome_expectation(
         &self,
+        sender_slot: DeviceSlotId,
         rw: &SiblingRecoveryWelcome,
         expected_grant: &ExpectedSiblingRecoveryGrant,
     ) -> Result<(Group, [u8; 32]), EngineError> {
-        if rw.welcome.to != rw.to {
-            return Err(EngineError::InvalidWelcome);
-        }
-        if rw.group_id != expected_grant.group_id
+        if sender_slot != expected_grant.coordinator_slot
+            || rw.to != expected_grant.requester_slot
+            || rw.group_id != expected_grant.group_id
             || rw.request_id != expected_grant.request_id
-            || rw.welcome.from != expected_grant.coordinator_slot
-            || rw.welcome.key_package_ref != expected_grant.key_package_ref
+            || rw.key_package_ref != expected_grant.key_package_ref
             || expected_grant.expires_at <= self.wall_clock.now().0
         {
             return Err(EngineError::GroupRecoverySourceMismatch {
@@ -2055,13 +2736,13 @@ impl<S: StorageProvider> Engine<S> {
     fn build_recovery_welcome_messages(
         &self,
         message_id: &MessageId,
-        welcome: &SiblingWelcome,
-        encoded_sibling_welcome: Vec<u8>,
+        rw: &SiblingRecoveryWelcome,
+        encoded_offer: Vec<u8>,
         created_at: Option<Timestamp>,
     ) -> (TransportMessage, PeeledMessage) {
         let msg = TransportMessage {
             id: sibling_recovery_welcome_id(message_id),
-            payload: encoded_sibling_welcome,
+            payload: encoded_offer,
             timestamp: created_at.unwrap_or_default(),
             causal_deps: Vec::new(),
             source: TransportSource(SIBLING_RECOVERY_WELCOME_SOURCE.into()),
@@ -2074,11 +2755,11 @@ impl<S: StorageProvider> Engine<S> {
             group_id: None,
             sender: Some(self.identity.self_id().clone()),
             content: PeeledContent::Welcome {
-                bytes: welcome.welcome.clone(),
+                bytes: rw.welcome.clone(),
                 created_at,
                 key_package_event_id: None,
                 key_package_ref: None,
-                ratchet_tree_reference: welcome.ratchet_tree.clone(),
+                ratchet_tree_reference: rw.ratchet_tree.clone(),
                 pq_welcome: None,
             },
             origin: msg.clone(),
@@ -2089,15 +2770,6 @@ impl<S: StorageProvider> Engine<S> {
 
 /// Whether a usable local copy of `group_id` is eligible for automatic
 /// (non-prompting) sibling recovery Welcome installation.
-///
-/// Fails closed (returns `Ok(false)` -> `AwaitingConfirmation`) unless:
-/// - the storage backend explicitly confirms `group_authored_mutation == Some(false)`
-///   (both `Some(true)` — any confirmed local non-`SelfUpdate` mutation or
-///   pre-0271 upgraded group — and `None` — missing row or backend using default
-///   no-op trait methods — require explicit confirmation),
-/// - no owed outbound invite Welcome (`OutboundWelcome`, `StagedInviteWelcome`,
-///   `UnsealedWelcome`) remains in `MessageState::Sent`, and
-/// - no retained non-reinvite `OwnCommitIntent` exists for `group_id`.
 pub(crate) fn usable_copy_allows_sibling_recovery_auto_install<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -2131,31 +2803,20 @@ pub(crate) fn usable_copy_allows_sibling_recovery_auto_install<S: StorageProvide
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cgka_traits::engine::ForwardedInvitation;
     use cgka_traits::ratchet_tree_reference::{RatchetTreeLocator, RatchetTreeReference};
+    use openmls::prelude::{
+        BasicCredential, Capabilities, CredentialType, CredentialWithKey,
+        KeyPackage as MlsKeyPackage, MlsGroup, MlsGroupCreateConfig, MlsMessageOut,
+        SignatureScheme,
+    };
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+    use openmls_traits::crypto::OpenMlsCrypto as _;
 
-    fn sample_source() -> GroupRecoverySource {
-        GroupRecoverySource {
-            epoch: EpochId(9),
-            epoch_authenticator_hash: [0x11; 32],
-            leaf_index: 2,
-            leaf_hash: [0x22; 32],
-            device_key_hash: [0x33; 32],
-            coordinator_key_hash: [0x44; 32],
-        }
-    }
-
-    fn sample_mls_welcome_bytes() -> Vec<u8> {
-        use openmls::prelude::{
-            BasicCredential, Capabilities, CredentialType, CredentialWithKey,
-            KeyPackage as MlsKeyPackage, MlsGroup, MlsGroupCreateConfig,
-        };
-        use openmls_basic_credential::SignatureKeyPair;
-        use openmls_rust_crypto::OpenMlsRustCrypto;
-
+    fn sample_mls_artifacts(suite: Ciphersuite) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let provider = OpenMlsRustCrypto::default();
-        let suite = crate::engine::DEFAULT_CIPHERSUITE;
-        let creator_signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+        let crypto = crate::provider::new_crypto();
+        let creator_signer =
+            SignatureKeyPair::generate(&crypto, suite.signature_algorithm()).unwrap();
         let caps = Capabilities::new(
             None,
             Some(&[suite]),
@@ -2170,7 +2831,7 @@ mod tests {
             .build();
         let mut group = MlsGroup::new(
             &provider,
-            &creator_signer,
+            &creator_signer.signer(&crypto),
             &group_cfg,
             CredentialWithKey {
                 credential: BasicCredential::new(vec![0x01; 32]).into(),
@@ -2178,209 +2839,525 @@ mod tests {
             },
         )
         .unwrap();
-        let member_signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+        let member_signer =
+            SignatureKeyPair::generate(&crypto, suite.signature_algorithm()).unwrap();
         let member_kp = MlsKeyPackage::builder()
             .leaf_node_capabilities(caps)
             .build(
                 suite,
                 &provider,
-                &member_signer,
+                &member_signer.signer(&crypto),
                 CredentialWithKey {
                     credential: BasicCredential::new(vec![0x02; 32]).into(),
                     signature_key: member_signer.public().into(),
                 },
             )
             .unwrap();
+        let kp_ref = member_kp
+            .key_package()
+            .hash_ref(&crypto)
+            .unwrap()
+            .as_slice()
+            .to_vec();
+        let kp_bytes = MlsMessageOut::from(member_kp.key_package().clone())
+            .tls_serialize_detached()
+            .unwrap();
         let (_, welcome_out, _) = group
             .add_members(
                 &provider,
-                &creator_signer,
+                &creator_signer.signer(&crypto),
                 &[member_kp.key_package().clone()],
             )
             .unwrap();
-        welcome_out.tls_serialize_detached().unwrap()
+        let welcome_bytes = welcome_out.tls_serialize_detached().unwrap();
+        (kp_bytes, kp_ref, welcome_bytes)
     }
 
     #[test]
-    fn sibling_recovery_codec_round_trips_all_four_messages() {
+    fn normative_test_vector_0x0001_ed25519_matches_spec_verbatim() {
+        let crypto = crate::provider::new_crypto();
+        let group_id = GroupId::new(hex::decode("000102030405060708090a0b0c0d0e0f").unwrap());
+        let request_id = [0x11_u8; 32];
+        let expires_at = 1_798_560_000_u64;
+        let coordinator_slot = [0xaa_u8; 32];
+        let coordinator_key_hash = [0x55_u8; 32];
+        let key_package_tls = hex::decode("deadbeef").unwrap();
+
+        let seed = [0x66_u8; 32];
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pub_key = signing_key.verifying_key().to_bytes();
+        assert_eq!(
+            hex::encode(pub_key),
+            "34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746"
+        );
+        let old_device_key_hash: [u8; 32] = Sha256::digest(pub_key).into();
+        assert_eq!(
+            hex::encode(old_device_key_hash),
+            "f7b7676c94df7e8fd9998e38f9fff04d8588b00d1801764e3f1877a3feae4477"
+        );
+
+        let tbs = sibling_recovery_grant_tbs(
+            &group_id,
+            &request_id,
+            expires_at,
+            &coordinator_slot,
+            &old_device_key_hash,
+            &coordinator_key_hash,
+            &key_package_tls,
+        )
+        .unwrap();
+        assert_eq!(tbs.len(), 191);
+        assert_eq!(
+            hex::encode(Sha256::digest(&tbs)),
+            "a06e6dc7abaa3edd1e3a4b589f1b45153b07be0dceed6f682ce394a9d895cbf8"
+        );
+
+        let kp =
+            SignatureKeyPair::from_raw(SignatureScheme::ED25519, seed.to_vec(), pub_key.to_vec());
+        let sig = kp.signer(&crypto).sign(&tbs).unwrap();
+        assert_eq!(sig.len(), 64);
+        assert_eq!(
+            hex::encode(&sig),
+            "ccae60963d8fc93326ebbcf9cc43328270c6024930a60c48706d14061fbadbc6\
+             fdc767794c03da11632ccbe7db11517ba096f8c1f360377c9009d9d5102b950c"
+        );
+        crypto
+            .verify_signature(SignatureScheme::ED25519, &tbs, &pub_key, &sig)
+            .expect("Ed25519 spec vector signature must verify via OpenMlsCrypto");
+    }
+
+    #[test]
+    fn normative_test_vector_0x0020_mldsa44_matches_spec_verbatim_and_accepts_hedged() {
+        use ml_dsa::{MlDsa44, SigningKey};
+
+        let crypto = crate::provider::new_crypto();
+        let group_id = GroupId::new(hex::decode("000102030405060708090a0b0c0d0e0f").unwrap());
+        let request_id = [0x11_u8; 32];
+        let expires_at = 1_798_560_000_u64;
+        let coordinator_slot = [0xaa_u8; 32];
+        let coordinator_key_hash = [0x55_u8; 32];
+        let key_package_tls = hex::decode("deadbeef").unwrap();
+
+        let seed_bytes: [u8; 32] =
+            hex::decode("0000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let ml_seed = ml_dsa::B32::from(seed_bytes);
+        let sk = SigningKey::<MlDsa44>::from_seed(&ml_seed);
+        let pk_bytes = sk.as_ref().encode();
+        assert_eq!(pk_bytes.len(), 1_312);
+        let old_device_key_hash: [u8; 32] = Sha256::digest(pk_bytes.as_slice()).into();
+        assert_eq!(
+            hex::encode(old_device_key_hash),
+            "40e1dc0c5dabf496225cf8d8883d1862c899d15c4956c4805d52ec028fca5eee"
+        );
+
+        let tbs = sibling_recovery_grant_tbs(
+            &group_id,
+            &request_id,
+            expires_at,
+            &coordinator_slot,
+            &old_device_key_hash,
+            &coordinator_key_hash,
+            &key_package_tls,
+        )
+        .unwrap();
+        assert_eq!(tbs.len(), 191);
+        assert_eq!(
+            hex::encode(Sha256::digest(&tbs)),
+            "a759581f8bdb1ea664b9380fd9e9f1ecbc10ad6a9d3ad2bf6520b9001f1b49e6"
+        );
+
+        // Deterministic Pure FIPS 204 ML-DSA-44 with empty context "" (domain_sep = [0x00, 0x00], rnd = 0^32).
+        let det_sig = sk
+            .expanded_key()
+            .sign_internal(&[&[0x00_u8, 0x00_u8], &tbs], &ml_dsa::B32::from([0u8; 32]));
+        let det_sig_bytes = det_sig.encode();
+        assert_eq!(det_sig_bytes.len(), 2_420);
+        assert_eq!(
+            hex::encode(Sha256::digest(det_sig_bytes.as_slice())),
+            "4a119777f2acf36731aee226a8ec67ec1741703dfc514765201c2cb2ebcb06d2"
+        );
+        assert_eq!(
+            hex::encode(&det_sig_bytes.as_slice()[..16]),
+            "630c4533848dddead42167c7e9caa922"
+        );
+        assert_eq!(
+            hex::encode(&det_sig_bytes.as_slice()[det_sig_bytes.len() - 16..]),
+            "000000000000000000000000111d2f3d"
+        );
+        crypto
+            .verify_signature(
+                SignatureScheme::MLDSA44,
+                &tbs,
+                pk_bytes.as_slice(),
+                det_sig_bytes.as_slice(),
+            )
+            .expect("Deterministic ML-DSA-44 spec vector must verify via OpenMlsCrypto");
+
+        // Hedged ML-DSA-44 signature (non-zero random `rnd`) must ALSO verify!
+        let hedged_sig = sk.expanded_key().sign_internal(
+            &[&[0x00_u8, 0x00_u8], &tbs],
+            &ml_dsa::B32::from([0x42_u8; 32]),
+        );
+        let hedged_bytes = hedged_sig.encode();
+        assert_ne!(hedged_bytes.as_slice(), det_sig_bytes.as_slice());
+        assert_eq!(hedged_bytes.len(), 2_420);
+        crypto
+            .verify_signature(
+                SignatureScheme::MLDSA44,
+                &tbs,
+                pk_bytes.as_slice(),
+                hedged_bytes.as_slice(),
+            )
+            .expect("Hedged ML-DSA-44 signature must verify via OpenMlsCrypto");
+    }
+
+    #[test]
+    fn sibling_recovery_v1_codec_round_trips_all_four_messages_classical_and_pq() {
         let gid = GroupId::new(vec![0xaa; 16]);
         let req_id = [0xbb; 32];
         let to_slot = [0xcc; 32];
-        let from_slot = [0xdd; 32];
 
-        let probe = SiblingRecoveryMessage::Probe(SiblingRecoveryProbe {
+        let probe_stable = SiblingRecoveryMessage::Probe(SiblingRecoveryProbe {
             group_id: gid.clone(),
             request_id: req_id,
             expires_at: 1_800_000_000,
-            epoch: EpochId(5),
-            epoch_authenticator_hash: [0x12; 32],
-            device_key_hash: [0x34; 32],
-            recent_own_message_ids: vec![[0x56; 32], [0x78; 32]],
-            recent_own_message_ids_truncated: false,
-            unrecoverable: true,
+            old_device_key_hash: [0x34; 32],
+            tip: Some(SiblingRecoveryProbeTip {
+                epoch: EpochId(5),
+                epoch_authenticator_hash: [0x12; 32],
+            }),
         });
         assert_eq!(
-            SiblingRecoveryMessage::decode(&probe.encode().unwrap()).unwrap(),
-            probe
+            SiblingRecoveryMessage::decode(&probe_stable.encode().unwrap()).unwrap(),
+            probe_stable
         );
 
-        let resp = SiblingRecoveryMessage::ProbeResponse(SiblingRecoveryProbeResponse {
+        let probe_unrecoverable = SiblingRecoveryMessage::Probe(SiblingRecoveryProbe {
             group_id: gid.clone(),
             request_id: req_id,
-            expires_at: 1_800_000_060,
-            source: sample_source(),
-            already_converged: false,
-            corroborated_by_other_account: true,
-            local_history_floor_epoch: EpochId(2),
-            local_history_floor_timestamp: 1_799_000_000,
-            missing_own_message_ids: vec![[0x56; 32]],
+            expires_at: 1_800_000_000,
+            old_device_key_hash: [0x34; 32],
+            tip: None,
         });
+        let encoded_unrec = probe_unrecoverable.encode().unwrap();
+        assert!(encoded_unrec.contains(r#""epoch":null"#));
+        assert!(encoded_unrec.contains(r#""epoch_authenticator_hash":null"#));
         assert_eq!(
-            SiblingRecoveryMessage::decode(&resp.encode().unwrap()).unwrap(),
-            resp
+            SiblingRecoveryMessage::decode(&encoded_unrec).unwrap(),
+            probe_unrecoverable
         );
 
+        let offer = SiblingRecoveryMessage::Offer(SiblingRecoveryOffer {
+            group_id: gid.clone(),
+            request_id: req_id,
+            to: to_slot,
+            expires_at: 1_800_000_060,
+            epoch: EpochId(9),
+            epoch_authenticator_hash: [0x11; 32],
+            already_converged: false,
+            corroborated_by_other_account: true,
+            coordinator_key_hash: [0x44; 32],
+        });
+        assert_eq!(
+            SiblingRecoveryMessage::decode(&offer.encode().unwrap()).unwrap(),
+            offer
+        );
+
+        let (kp_0001, kp_ref_0001, welcome_0001) =
+            sample_mls_artifacts(crate::engine::DEFAULT_CIPHERSUITE);
         let grant = SiblingRecoveryMessage::Grant(SiblingRecoveryGrant {
             group_id: gid.clone(),
             request_id: req_id,
-            expires_at: 1_800_000_120,
             to: to_slot,
-            source: sample_source(),
-            key_package: KeyPackage::new(vec![1, 2, 3, 4])
-                .with_protocol_profile(ProtocolProfile::Current),
+            expires_at: 1_800_000_120,
+            old_device_key_hash: [0x34; 32],
+            coordinator_key_hash: [0x44; 32],
+            key_package: kp_0001,
             device_signature: vec![0x9a; 64],
-            requester_unrecoverable: true,
         });
         assert_eq!(
             SiblingRecoveryMessage::decode(&grant.encode().unwrap()).unwrap(),
             grant
         );
 
-        // Both inline SiblingWelcome and SiblingWelcomeV4 (Blossom ratchet-tree ref)
-        // round-trip verbatim inside RecoveryWelcome.
-        let welcome_bytes = sample_mls_welcome_bytes();
         let inline_rw = SiblingRecoveryMessage::RecoveryWelcome(SiblingRecoveryWelcome {
             group_id: gid.clone(),
             request_id: req_id,
             to: to_slot,
-            welcome: SiblingWelcome {
-                from: from_slot,
-                to: to_slot,
-                invitation_generation: None,
-                forwarded: ForwardedInvitation::default(),
-                key_package_ref: vec![0x42; 32],
-                welcome: welcome_bytes.clone(),
-                relays: vec!["wss://relay.example".into()],
-                ratchet_tree: None,
-            },
+            key_package_ref: kp_ref_0001.clone(),
+            corroborated_by_other_account: true,
+            welcome: welcome_0001.clone(),
+            relays: vec!["wss://relay.example".into()],
+            ratchet_tree: None,
         });
         assert_eq!(
             SiblingRecoveryMessage::decode(&inline_rw.encode().unwrap()).unwrap(),
             inline_rw
         );
 
-        let v4_rw = SiblingRecoveryMessage::RecoveryWelcome(SiblingRecoveryWelcome {
+        let ext_rw = SiblingRecoveryMessage::RecoveryWelcome(SiblingRecoveryWelcome {
+            group_id: gid.clone(),
+            request_id: req_id,
+            to: to_slot,
+            key_package_ref: kp_ref_0001,
+            corroborated_by_other_account: false,
+            welcome: welcome_0001,
+            relays: vec!["wss://relay.example".into()],
+            ratchet_tree: Some(RatchetTreeReference {
+                version: 1,
+                blob_sha256: [0xee; 32],
+                blob_size: 4096,
+                available_until: 1_800_100_000,
+                locators: vec![RatchetTreeLocator {
+                    kind: "blossom-v1".into(),
+                    value: format!("https://blossom.example/{}", "ee".repeat(32)),
+                }],
+            }),
+        });
+        assert_eq!(
+            SiblingRecoveryMessage::decode(&ext_rw.encode().unwrap()).unwrap(),
+            ext_rw
+        );
+
+        // 0x0020 (ML-DSA-44) recovery_welcome carries 48-byte (96 hex chars) key_package_ref.
+        let (_, kp_ref_0020, welcome_0020) = sample_mls_artifacts(
+            Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+        );
+        assert_eq!(kp_ref_0020.len(), 48);
+        let pq_rw = SiblingRecoveryMessage::RecoveryWelcome(SiblingRecoveryWelcome {
             group_id: gid,
             request_id: req_id,
             to: to_slot,
-            welcome: SiblingWelcome {
-                from: from_slot,
-                to: to_slot,
-                invitation_generation: None,
-                forwarded: ForwardedInvitation::default(),
-                key_package_ref: vec![0x42; 32],
-                welcome: welcome_bytes,
-                relays: vec!["wss://relay.example".into()],
-                ratchet_tree: Some(RatchetTreeReference {
-                    version: 1,
-                    blob_sha256: [0xee; 32],
-                    blob_size: 4096,
-                    available_until: 1_800_100_000,
-                    locators: vec![RatchetTreeLocator {
-                        kind: "blossom-v1".into(),
-                        value: "https://blossom.example/blob".into(),
-                    }],
-                }),
-            },
+            key_package_ref: kp_ref_0020,
+            corroborated_by_other_account: true,
+            welcome: welcome_0020,
+            relays: vec!["wss://relay.example".into()],
+            ratchet_tree: None,
         });
         assert_eq!(
-            SiblingRecoveryMessage::decode(&v4_rw.encode().unwrap()).unwrap(),
-            v4_rw
+            SiblingRecoveryMessage::decode(&pq_rw.encode().unwrap()).unwrap(),
+            pq_rw
         );
     }
 
     #[test]
-    fn sibling_recovery_codec_rejects_malformed_oversized_and_unknown_fields() {
+    fn sibling_recovery_v1_codec_rejects_malformed_duplicate_noncanonical_and_legacy_572_payloads()
+    {
         let gid = GroupId::new(vec![0xaa; 16]);
         let probe = SiblingRecoveryMessage::Probe(SiblingRecoveryProbe {
             group_id: gid.clone(),
             request_id: [0xbb; 32],
-            expires_at: 100,
-            epoch: EpochId(1),
-            epoch_authenticator_hash: [0x11; 32],
-            device_key_hash: [0x22; 32],
-            recent_own_message_ids: vec![[0x33; 32]; MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES],
-            recent_own_message_ids_truncated: true,
-            unrecoverable: false,
+            expires_at: 1_800_000_000,
+            old_device_key_hash: [0x22; 32],
+            tip: Some(SiblingRecoveryProbeTip {
+                epoch: EpochId(1),
+                epoch_authenticator_hash: [0x11; 32],
+            }),
         });
         let encoded = probe.encode().unwrap();
         assert_eq!(SiblingRecoveryMessage::decode(&encoded).unwrap(), probe);
 
         // Unknown field rejected
-        let unknown = encoded.replacen('}', r#","extra":1}"#, 1);
-        assert!(SiblingRecoveryMessage::decode(&unknown).is_err());
+        assert!(
+            SiblingRecoveryMessage::decode(&encoded.replacen('}', r#","extra":1}"#, 1)).is_err()
+        );
 
-        // Duplicate field rejected
-        let duplicate = encoded.replacen(
-            r#""expires_at":100"#,
-            r#""expires_at":100,"expires_at":100"#,
+        // Duplicate field (literal AND unicode-escaped) rejected
+        let dup_lit = encoded.replacen(
+            r#""expires_at":1800000000"#,
+            r#""expires_at":1800000000,"expires_at":1800000000"#,
             1,
         );
-        assert!(SiblingRecoveryMessage::decode(&duplicate).is_err());
+        assert!(SiblingRecoveryMessage::decode(&dup_lit).is_err());
+        let dup_escaped = encoded.replacen(r#""v":1"#, r#""v":1,"\u0076":1"#, 1);
+        assert!(SiblingRecoveryMessage::decode(&dup_escaped).is_err());
 
-        // Uppercase hex rejected
-        let upper = encoded.replace("aa", "AA");
-        assert!(SiblingRecoveryMessage::decode(&upper).is_err());
+        // Wrong version / missing version rejected
+        assert!(SiblingRecoveryMessage::decode(&encoded.replace(r#""v":1"#, r#""v":2"#)).is_err());
+        assert!(SiblingRecoveryMessage::decode(&encoded.replace(r#""v":1,"#, "")).is_err());
 
-        // Zero expires_at rejected
-        let zero_exp = encoded.replace(r#""expires_at":100"#, r#""expires_at":0"#);
-        assert!(SiblingRecoveryMessage::decode(&zero_exp).is_err());
+        // Non-canonical JSON integers rejected (float, exponent, -0, > 2^53-1)
+        for bad_int in ["1.0", "1e2", "1E2", "-0", "-1", "01", "9007199254740992"] {
+            let mutated = encoded.replace(r#""epoch":1"#, &format!(r#""epoch":{bad_int}"#));
+            assert!(
+                SiblingRecoveryMessage::decode(&mutated).is_err(),
+                "expected rejection for non-canonical integer {bad_int}"
+            );
+        }
 
-        // Oversized body rejected
-        let mut huge = encoded.clone();
-        huge.push_str(&" ".repeat(MAX_SIBLING_RECOVERY_BODY_BYTES));
-        assert!(SiblingRecoveryMessage::decode(&huge).is_err());
+        // Uppercase hex, 0x prefix, odd-length hex rejected
+        assert!(SiblingRecoveryMessage::decode(&encoded.replace("aa", "AA")).is_err());
+        assert!(
+            SiblingRecoveryMessage::decode(&encoded.replace(
+                &format!(r#""group_id":"{}""#, "aa".repeat(16)),
+                &format!(r#""group_id":"0x{}""#, "aa".repeat(16)),
+            ))
+            .is_err()
+        );
+        assert!(
+            SiblingRecoveryMessage::decode(&encoded.replace(
+                &format!(r#""group_id":"{}""#, "aa".repeat(16)),
+                r#""group_id":"aaa""#,
+            ))
+            .is_err()
+        );
 
-        // 65 recent_own_message_ids rejected on both encode and decode
-        let too_many = SiblingRecoveryMessage::Probe(SiblingRecoveryProbe {
+        // Mismatched null pair on probe rejected
+        let null_epoch_only = encoded.replace(r#""epoch":1"#, r#""epoch":null"#);
+        assert!(SiblingRecoveryMessage::decode(&null_epoch_only).is_err());
+        let null_auth_only = encoded.replace(
+            &format!(r#""epoch_authenticator_hash":"{}""#, "11".repeat(32)),
+            r#""epoch_authenticator_hash":null"#,
+        );
+        assert!(SiblingRecoveryMessage::decode(&null_auth_only).is_err());
+        // Omitting epoch or epoch_authenticator_hash (either one or both) MUST be rejected.
+        let omitted_epoch = encoded.replace(r#","epoch":1"#, "");
+        assert!(SiblingRecoveryMessage::decode(&omitted_epoch).is_err());
+        let omitted_both = encoded.replace(r#","epoch":1"#, "").replace(
+            &format!(r#","epoch_authenticator_hash":"{}""#, "11".repeat(32)),
+            "",
+        );
+        assert!(SiblingRecoveryMessage::decode(&omitted_both).is_err());
+        let omitted_epoch_with_null_auth = encoded.replace(r#","epoch":1"#, "").replace(
+            &format!(r#""epoch_authenticator_hash":"{}""#, "11".repeat(32)),
+            r#""epoch_authenticator_hash":null"#,
+        );
+        assert!(SiblingRecoveryMessage::decode(&omitted_epoch_with_null_auth).is_err());
+        let null_epoch_with_omitted_auth =
+            encoded.replace(r#""epoch":1"#, r#""epoch":null"#).replace(
+                &format!(r#","epoch_authenticator_hash":"{}""#, "11".repeat(32)),
+                "",
+            );
+        assert!(SiblingRecoveryMessage::decode(&null_epoch_with_omitted_auth).is_err());
+        // Explicitly setting both to null succeeds.
+        let both_null = encoded.replace(r#""epoch":1"#, r#""epoch":null"#).replace(
+            &format!(r#""epoch_authenticator_hash":"{}""#, "11".repeat(32)),
+            r#""epoch_authenticator_hash":null"#,
+        );
+        assert!(matches!(
+            SiblingRecoveryMessage::decode(&both_null).unwrap(),
+            SiblingRecoveryMessage::Probe(p) if p.tip.is_none()
+        ));
+
+        // > 128 KiB control message rejected
+        let mut huge_probe = encoded.clone();
+        huge_probe.push_str(&" ".repeat(MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES));
+        assert!(SiblingRecoveryMessage::decode(&huge_probe).is_err());
+
+        // Unpadded base64 rejected on grant
+        let (kp_bytes, kp_ref, welcome_bytes) =
+            sample_mls_artifacts(crate::engine::DEFAULT_CIPHERSUITE);
+        let grant = SiblingRecoveryMessage::Grant(SiblingRecoveryGrant {
             group_id: gid.clone(),
             request_id: [0xbb; 32],
-            expires_at: 100,
-            epoch: EpochId(1),
-            epoch_authenticator_hash: [0x11; 32],
-            device_key_hash: [0x22; 32],
-            recent_own_message_ids: vec![[0x33; 32]; MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES + 1],
-            recent_own_message_ids_truncated: true,
-            unrecoverable: false,
+            to: [0xcc; 32],
+            expires_at: 1_800_000_120,
+            old_device_key_hash: [0x34; 32],
+            coordinator_key_hash: [0x44; 32],
+            key_package: kp_bytes,
+            device_signature: vec![0x9a; 64],
         });
-        assert!(too_many.encode().is_err());
+        let grant_json = grant.encode().unwrap();
+        let unpadded = grant_json.replace('=', "");
+        if unpadded != grant_json {
+            assert!(SiblingRecoveryMessage::decode(&unpadded).is_err());
+        }
 
-        // Mismatched RecoveryWelcome.to vs inner SiblingWelcome.to rejected
-        let mismatched_rw = SiblingRecoveryMessage::RecoveryWelcome(SiblingRecoveryWelcome {
+        // Duplicate nested keys inside ratchet_tree and locators rejected
+        let ext_rw = SiblingRecoveryMessage::RecoveryWelcome(SiblingRecoveryWelcome {
             group_id: gid,
             request_id: [0xbb; 32],
             to: [0xcc; 32],
-            welcome: SiblingWelcome {
-                from: [0xdd; 32],
-                to: [0xee; 32],
-                invitation_generation: None,
-                forwarded: ForwardedInvitation::default(),
-                key_package_ref: vec![0x42; 32],
-                welcome: sample_mls_welcome_bytes(),
-                relays: vec!["wss://relay.example".into()],
-                ratchet_tree: None,
-            },
+            key_package_ref: kp_ref,
+            corroborated_by_other_account: true,
+            welcome: welcome_bytes,
+            relays: vec!["wss://relay.example".into()],
+            ratchet_tree: Some(RatchetTreeReference {
+                version: 1,
+                blob_sha256: [0xee; 32],
+                blob_size: 4096,
+                available_until: 1_800_100_000,
+                locators: vec![RatchetTreeLocator {
+                    kind: "blossom-v1".into(),
+                    value: format!("https://blossom.example/{}", "ee".repeat(32)),
+                }],
+            }),
         });
-        assert!(mismatched_rw.encode().is_err());
+        let ext_json = ext_rw.encode().unwrap();
+        let dup_tree = ext_json.replacen(
+            r#""blob_size":4096"#,
+            r#""blob_size":4096,"blob_size":4096"#,
+            1,
+        );
+        assert!(SiblingRecoveryMessage::decode(&dup_tree).is_err());
+        let dup_loc = ext_json.replacen(
+            r#""kind":"blossom-v1""#,
+            r#""kind":"blossom-v1","kind":"blossom-v1""#,
+            1,
+        );
+        assert!(SiblingRecoveryMessage::decode(&dup_loc).is_err());
+
+        // Omitting `ratchet_tree` from `recovery_welcome` MUST be rejected,
+        // while explicitly passing `"ratchet_tree":null` MUST succeed.
+        let inline_rw = SiblingRecoveryMessage::RecoveryWelcome(SiblingRecoveryWelcome {
+            group_id: GroupId::new(vec![0xaa; 16]),
+            request_id: [0xbb; 32],
+            to: [0xcc; 32],
+            key_package_ref: sample_mls_artifacts(crate::engine::DEFAULT_CIPHERSUITE).1,
+            corroborated_by_other_account: true,
+            welcome: sample_mls_artifacts(crate::engine::DEFAULT_CIPHERSUITE).2,
+            relays: vec!["wss://relay.example".into()],
+            ratchet_tree: None,
+        });
+        let inline_json = inline_rw.encode().unwrap();
+        assert!(SiblingRecoveryMessage::decode(&inline_json).is_ok());
+        let omitted_rt = inline_json.replace(r#","ratchet_tree":null"#, "");
+        assert_ne!(omitted_rt, inline_json);
+        assert!(SiblingRecoveryMessage::decode(&omitted_rt).is_err());
+
+        // Exact legacy `#572` / `0.26.0-rc.3` wire payloads MUST be rejected fail-closed!
+        let legacy_572_probe = format!(
+            r#"{{"type":"probe","group_id":"{}","request_id":"{}","expires_at":1800000000,"epoch":5,"epoch_authenticator_hash":"{}","device_key_hash":"{}","recent_own_message_ids":[],"recent_own_message_ids_truncated":false,"unrecoverable":false}}"#,
+            "aa".repeat(16),
+            "bb".repeat(32),
+            "11".repeat(32),
+            "22".repeat(32),
+        );
+        assert!(SiblingRecoveryMessage::decode(&legacy_572_probe).is_err());
+
+        let legacy_572_probe_response = format!(
+            r#"{{"type":"probe_response","group_id":"{}","request_id":"{}","expires_at":1800000060,"source":{{"epoch":9,"epoch_authenticator_hash":"{}","leaf_index":2,"leaf_hash":"{}","device_key_hash":"{}","coordinator_key_hash":"{}"}},"already_converged":false,"corroborated_by_other_account":true,"local_history_floor_epoch":0,"local_history_floor_timestamp":0,"missing_own_message_ids":[]}}"#,
+            "aa".repeat(16),
+            "bb".repeat(32),
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "44".repeat(32),
+        );
+        assert!(SiblingRecoveryMessage::decode(&legacy_572_probe_response).is_err());
+
+        let legacy_572_grant = format!(
+            r#"{{"type":"grant","group_id":"{}","request_id":"{}","expires_at":1800000120,"to":"{}","source":{{"epoch":9,"epoch_authenticator_hash":"{}","leaf_index":2,"leaf_hash":"{}","device_key_hash":"{}","coordinator_key_hash":"{}"}},"key_package":{{"bytes":"AQIDBA==","protocol_profile":"current"}},"device_signature":"{}","requester_unrecoverable":false}}"#,
+            "aa".repeat(16),
+            "bb".repeat(32),
+            "cc".repeat(32),
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "44".repeat(32),
+            encode_base64_standard(&[0x9a; 64]),
+        );
+        assert!(SiblingRecoveryMessage::decode(&legacy_572_grant).is_err());
+
+        let legacy_572_rw = format!(
+            r#"{{"type":"recovery_welcome","group_id":"{}","request_id":"{}","to":"{}","welcome":"AQIDBA=="}}"#,
+            "aa".repeat(16),
+            "bb".repeat(32),
+            "cc".repeat(32),
+        );
+        assert!(SiblingRecoveryMessage::decode(&legacy_572_rw).is_err());
     }
 }

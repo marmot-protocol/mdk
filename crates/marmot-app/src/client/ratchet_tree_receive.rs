@@ -1342,10 +1342,15 @@ impl AppClient {
             now,
             self.ratchet_tree_receive.budgets.clock_skew_secs,
         );
+        let Ok(sender_slot) = super::device_group::device_slot(&record.sender_slot_hex) else {
+            storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+            return Ok(SiblingV4Disposition::Refused);
+        };
         let inspection = self
             .runtime
             .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
                 carrier_id,
+                sender_slot,
                 envelope,
                 expected_grant,
                 Some(Timestamp(record.created_at)),
@@ -1394,6 +1399,7 @@ impl AppClient {
                     .runtime
                     .join_sibling_recovery_welcome(
                         carrier_id,
+                        sender_slot,
                         envelope,
                         &effective_grant,
                         Some(&tree_bytes),
@@ -1640,14 +1646,16 @@ impl AppClient {
                 message_id_hex,
                 content_json,
                 created_at,
+                sender_slot_hex,
                 expected_grant,
                 ..
             } => {
                 if defer_sibling_when_unavailable && !self.app.device_groups_enabled() {
                     return Ok(HeldPayloadInspection::DeferredSibling);
                 }
-                let (Ok(carrier_bytes), Ok(envelope)) = (
+                let (Ok(carrier_bytes), Ok(sender_slot), Ok(envelope)) = (
                     hex::decode(message_id_hex),
+                    super::device_group::device_slot(sender_slot_hex),
                     SiblingRecoveryMessage::decode(content_json),
                 ) else {
                     return Ok(HeldPayloadInspection::DropHeld);
@@ -1668,13 +1676,14 @@ impl AppClient {
                 let SiblingRecoveryMessage::RecoveryWelcome(ref rw) = envelope else {
                     return Ok(HeldPayloadInspection::DropHeld);
                 };
-                let Some(reference) = rw.welcome.ratchet_tree.clone() else {
+                let Some(reference) = rw.ratchet_tree.clone() else {
                     return Ok(HeldPayloadInspection::DropHeld);
                 };
                 match self
                     .runtime
                     .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
                         &carrier_id,
+                        sender_slot,
                         &envelope,
                         expected_grant,
                         Some(Timestamp(*created_at)),
@@ -2305,11 +2314,13 @@ impl AppClient {
                 group_id_hex,
                 content_json,
                 created_at,
+                sender_slot_hex,
                 expected_grant,
                 ..
             } => {
-                let (Ok(carrier_bytes), Ok(envelope)) = (
+                let (Ok(carrier_bytes), Ok(sender_slot), Ok(envelope)) = (
                     hex::decode(&message_id_hex),
+                    super::device_group::device_slot(&sender_slot_hex),
                     SiblingRecoveryMessage::decode(&content_json),
                 ) else {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
@@ -2324,6 +2335,7 @@ impl AppClient {
                     super::sibling_recovery::expected_grant_from_episode(
                         &expected_grant.group_id,
                         &episode,
+                        expected_grant.requester_slot,
                     )
                 else {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
@@ -2331,6 +2343,7 @@ impl AppClient {
                 };
                 if effective_grant.request_id != expected_grant.request_id
                     || effective_grant.coordinator_slot != expected_grant.coordinator_slot
+                    || effective_grant.coordinator_slot != sender_slot
                 {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);
@@ -2347,6 +2360,7 @@ impl AppClient {
                     .runtime
                     .join_sibling_recovery_welcome(
                         &carrier_id,
+                        sender_slot,
                         &envelope,
                         &effective_grant,
                         Some(&tree_bytes),

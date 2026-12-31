@@ -1462,14 +1462,17 @@ pub struct SiblingChatRecoveryStatus {
     pub trigger: SiblingChatRecoveryTrigger,
     pub started_at: u64,
     pub updated_at: u64,
-    /// Own sent message ids definitively confirmed absent within the chosen
-    /// coordinator's covered history floor (preserved locally and marked
-    /// `sibling_recovery_fork_undelivered` on install; never auto-resent).
+    /// Reserved for host compatibility under `marmot#574` (currently always
+    /// empty because the superseded wire-level 64-ID message diff was removed;
+    /// pre-existing `sibling_recovery_fork_undelivered` markers on disk remain
+    /// preserved).
     #[serde(default)]
     pub confirmed_missing_own_message_ids: Vec<String>,
-    /// Presentation-only flag indicating some local own messages exceeded the
-    /// probe window or predated the coordinator's history floor; never marks
-    /// individual messages undelivered.
+    /// Presentation-only flag indicating this usable local copy has own sent
+    /// messages on the probed epoch (sent before or after probing) whose
+    /// delivery on the canonical branch is unverified, requiring user
+    /// confirmation before replacing local state; never marks individual
+    /// messages undelivered.
     #[serde(default)]
     pub delivery_unverified: bool,
     /// True when no sibling has authority to heal this chat (for example, a

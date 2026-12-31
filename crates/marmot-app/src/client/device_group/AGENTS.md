@@ -394,10 +394,11 @@ gates, and verification see [`../../../AGENTS.md`](../../../AGENTS.md) and [`../
   per-`(group, target)` coordinator Commit cooldown AND a durable rolling-window per-group Commit rate cap
   (`sibling_recovery_group_commits`) plus local epoch-gap checks, reuse `SiblingWelcomeV4` + Policy A Blossom
   ratchet-tree upload/fetch, retire expired stored offers on startup and maintenance, queue scoped delta
-  `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch once `RecoverMembers` confirms, mark only
-  confirmed-missing covered fork-local own messages with `SIBLING_RECOVERY_FORK_UNDELIVERED_REASON` on install (keeping
-  unverified notices presentation-only), and fall back to `#2672` NIP-59 (`kind 1159`) for `Unrecoverable` copies when
-  no healthy sibling heals the group. Hybrid install consent is identical in Phase 1 and Phase 2; ordinary `kind 461`
+  `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch once `RecoverMembers` confirms (when
+  `group_id.len() <= 256`, `bring_history`, and `history_key` hold), require user confirmation with
+  `delivery_unverified = true` when a usable local copy has own sent messages on the probed epoch (removing wire-level
+  64-ID diffing while preserving pre-existing stored `SIBLING_RECOVERY_FORK_UNDELIVERED_REASON` markers on disk), and
+  fall back to `#2672` NIP-59 (`kind 1159`) for `Unrecoverable` copies when no healthy sibling heals the group. Hybrid install consent is identical in Phase 1 and Phase 2; ordinary `kind 461`
   sibling Welcomes stay 100% D72-locked.
 
 ## Heartbeats and inactivity

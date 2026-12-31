@@ -192,7 +192,7 @@ fn lifetime_change<T>(
     clippy::disallowed_methods,
     reason = "must agree with the system clock OpenMLS checks KeyPackage lifetimes against"
 )]
-fn lifetime_clock_now() -> u64 {
+pub(crate) fn lifetime_clock_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1126,6 +1126,7 @@ impl<S: StorageProvider> Engine<S> {
             None,
             None,
             WelcomeWrapKeyMode::Published,
+            None,
         )
     }
 
@@ -1145,6 +1146,85 @@ impl<S: StorageProvider> Engine<S> {
             None,
             None,
             WelcomeWrapKeyMode::Omit,
+            None,
+        )
+    }
+
+    /// Build + persist a fresh, single-use, unpublished non-last-resort
+    /// `kind 479` sibling recovery KeyPackage with an explicit signing keypair
+    /// (retained chat leaf signer OR freshly generated signing keypair),
+    /// prebuilt leaf extensions (carrying `0x800f`, omitting `0x8013`), and
+    /// explicit `Lifetime` (`not_after >= grant.expires_at + 86,400`,
+    /// `not_after - not_before <= 7,261,200`), omitting `0x8014`.
+    pub(crate) fn build_sibling_recovery_key_package_for_ciphersuite(
+        &self,
+        storage: &S,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+        signer: &openmls_basic_credential::SignatureKeyPair,
+        leaf_extensions: Extensions<openmls::prelude::LeafNode>,
+        lifetime: Lifetime,
+    ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let caps = leaf_capabilities(
+            &self.registry,
+            &self.supported_ciphersuites,
+            ciphersuite,
+            self.new_protocol_profile,
+        );
+        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+        let credential_with_key = openmls::prelude::CredentialWithKey {
+            credential: openmls::prelude::BasicCredential::new(
+                self.identity.self_id().as_slice().to_vec(),
+            )
+            .into(),
+            signature_key: signer.public().into(),
+        };
+        let provider_signer = signer.signer(&self.crypto);
+        let bundle = MlsKeyPackage::builder()
+            .key_package_lifetime(lifetime)
+            .leaf_node_capabilities(caps)
+            .leaf_node_extensions(leaf_extensions)
+            .build(
+                ciphersuite,
+                &provider,
+                &provider_signer,
+                credential_with_key,
+            )
+            .map_err(|e| {
+                EngineError::Backend(format!("sibling recovery key_package build: {e:?}"))
+            })?;
+        let mls_msg: MlsMessageOut = bundle.key_package().clone().into();
+        let bytes = mls_msg
+            .tls_serialize_detached()
+            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+        Ok((
+            KeyPackage::new(bytes).with_protocol_profile(self.new_protocol_profile),
+            bundle.key_package().clone(),
+        ))
+    }
+
+    /// Build + persist an unpublished `#2672` account-inbox recovery KeyPackage
+    /// signed by a group's custom per-group signing keypair, sharing wrap-key,
+    /// reset-cutoff, persistence, and serialization logic with
+    /// [`Self::build_key_package_for_ciphersuite_inner`].
+    pub(crate) fn build_custom_signer_recovery_key_package_for_ciphersuite(
+        &self,
+        storage: &S,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+        signer: &openmls_basic_credential::SignatureKeyPair,
+        leaf_extensions: Extensions<openmls::prelude::LeafNode>,
+        protocol_profile: ProtocolProfile,
+        lifetime: Lifetime,
+    ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
+        self.build_key_package_for_ciphersuite_inner(
+            storage,
+            false,
+            ciphersuite,
+            None,
+            Some(lifetime),
+            None,
+            WelcomeWrapKeyMode::Published,
+            Some((signer, leaf_extensions, protocol_profile)),
         )
     }
 
@@ -1164,12 +1244,13 @@ impl<S: StorageProvider> Engine<S> {
             Some(lifetime),
             Some(reinit_leaf_proof),
             WelcomeWrapKeyMode::ReInitOffer,
+            None,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper shared by published, private sibling, and ReInit KeyPackage builders"
+        reason = "internal helper shared by published, private sibling, ReInit, and custom-signer recovery KeyPackage builders"
     )]
     fn build_key_package_for_ciphersuite_inner(
         &self,
@@ -1180,45 +1261,76 @@ impl<S: StorageProvider> Engine<S> {
         lifetime_override: Option<Lifetime>,
         reinit_leaf_proof: Option<Vec<u8>>,
         wrap_key_mode: WelcomeWrapKeyMode,
+        custom_signer: Option<(
+            &openmls_basic_credential::SignatureKeyPair,
+            Extensions<openmls::prelude::LeafNode>,
+            ProtocolProfile,
+        )>,
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.ensure_ciphersuite_supported(ciphersuite)?;
+        let protocol_profile = custom_signer
+            .as_ref()
+            .map_or(self.new_protocol_profile, |(_, _, profile)| *profile);
         let caps = leaf_capabilities(
             &self.registry,
             &self.supported_ciphersuites,
             ciphersuite,
-            self.new_protocol_profile,
+            protocol_profile,
         );
-        let device_tag = self
-            .own_device_tag(storage)
-            .ok()
-            .flatten()
-            .map(|own| self.seal_own_device_tag_for_ciphersuite(&own, ciphersuite))
-            .transpose()?;
         let supported = supported_override
             .as_ref()
             .unwrap_or(&self.supported_app_components);
-        let leaf_extensions = self.identity.leaf_extensions_for_with_options(
-            ciphersuite,
-            supported,
-            device_tag,
-            reinit_leaf_proof,
-            None,
-        )?;
-        // Every current-profile KeyPackage carries `0x8009`, so an engine
-        // built with `account_identity_proof_v3_only` cannot issue one.
-        if self.new_protocol_profile == ProtocolProfile::Current
-            && !leaf_extensions.app_data_dictionary().is_some_and(|ext| {
-                ext.dictionary()
-                    .contains(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
-            })
-        {
-            return Err(EngineError::InvalidAccountIdentityProof(
-                "a current-profile KeyPackage requires a 0x8009 account identity proof".into(),
-            ));
-        }
+        let (leaf_extensions, signer, credential_with_key) = match custom_signer {
+            Some((custom_kp, leaf_extensions, _)) => {
+                let credential_with_key = openmls::prelude::CredentialWithKey {
+                    credential: openmls::prelude::BasicCredential::new(
+                        self.identity.self_id().as_slice().to_vec(),
+                    )
+                    .into(),
+                    signature_key: custom_kp.public().into(),
+                };
+                (
+                    leaf_extensions,
+                    custom_kp.signer(&self.crypto),
+                    credential_with_key,
+                )
+            }
+            None => {
+                let device_tag = self
+                    .own_device_tag(storage)
+                    .ok()
+                    .flatten()
+                    .map(|own| self.seal_own_device_tag_for_ciphersuite(&own, ciphersuite))
+                    .transpose()?;
+                let leaf_extensions = self.identity.leaf_extensions_for_with_options(
+                    ciphersuite,
+                    supported,
+                    device_tag,
+                    reinit_leaf_proof,
+                    None,
+                )?;
+                // Every current-profile KeyPackage carries `0x8009`, so an engine
+                // built with `account_identity_proof_v3_only` cannot issue one.
+                if protocol_profile == ProtocolProfile::Current
+                    && !leaf_extensions.app_data_dictionary().is_some_and(|ext| {
+                        ext.dictionary().contains(
+                            &cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+                        )
+                    })
+                {
+                    return Err(EngineError::InvalidAccountIdentityProof(
+                        "a current-profile KeyPackage requires a 0x8009 account identity proof"
+                            .into(),
+                    ));
+                }
+                (
+                    leaf_extensions,
+                    self.signer_for_ciphersuite(ciphersuite)?,
+                    self.credential_with_key_for_ciphersuite(ciphersuite)?,
+                )
+            }
+        };
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-        let signer = self.signer_for_ciphersuite(ciphersuite)?;
-        let credential_with_key = self.credential_with_key_for_ciphersuite(ciphersuite)?;
 
         let mut builder = MlsKeyPackage::builder()
             .key_package_lifetime(
@@ -1292,7 +1404,7 @@ impl<S: StorageProvider> Engine<S> {
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
         Ok((
-            KeyPackage::new(bytes).with_protocol_profile(self.new_protocol_profile),
+            KeyPackage::new(bytes).with_protocol_profile(protocol_profile),
             bundle.key_package().clone(),
         ))
     }
@@ -2274,6 +2386,7 @@ mod tests {
                 None,
                 None,
                 WelcomeWrapKeyMode::Omit,
+                None,
             )
             .unwrap();
         assert!(key_package_metadata(&no_ext_wire).is_err());

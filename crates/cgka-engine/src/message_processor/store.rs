@@ -241,23 +241,27 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
                     }
                     Some(blob) => {
                         let until = now.0.saturating_add(retention_secs);
-                        let recovery_json =
-                            std::str::from_utf8(recovery_welcome).map_err(|_| {
-                                EngineError::Serialize(
-                                    "staged sibling recovery payload was not UTF-8".into(),
-                                )
-                            })?;
-                        let mut decoded =
-                            crate::sibling_recovery::SiblingRecoveryMessage::decode(recovery_json)?;
+                        let Ok(recovery_json) = std::str::from_utf8(recovery_welcome) else {
+                            record.state = MessageState::Failed;
+                            storage.put_message(&record)?;
+                            continue;
+                        };
+                        let Ok(mut decoded) =
+                            crate::sibling_recovery::SiblingRecoveryMessage::decode(recovery_json)
+                        else {
+                            record.state = MessageState::Failed;
+                            storage.put_message(&record)?;
+                            continue;
+                        };
                         let crate::sibling_recovery::SiblingRecoveryMessage::RecoveryWelcome(
                             ref mut rw,
                         ) = decoded
                         else {
-                            return Err(EngineError::Serialize(
-                                "staged sibling recovery payload was not RecoveryWelcome".into(),
-                            ));
+                            record.state = MessageState::Failed;
+                            storage.put_message(&record)?;
+                            continue;
                         };
-                        rw.welcome.ratchet_tree = Some(
+                        rw.ratchet_tree = Some(
                             blob.to_reference(until)
                                 .map_err(|error| EngineError::Backend(error.into()))?,
                         );

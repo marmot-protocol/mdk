@@ -1324,7 +1324,8 @@ impl<S: StorageProvider> Engine<S> {
         include_ratchet_tree: bool,
     ) -> Result<(MlsMessageOut, Option<MlsMessageOut>), EngineError> {
         let leaf_node_parameters = self.own_commit_leaf_parameters(group, &[])?;
-        let signer = self.signer_for_ciphersuite(group.ciphersuite())?;
+        let signer_kp = self.group_signer_key_pair(group)?;
+        let signer = signer_kp.signer(&self.crypto);
         let (commit, welcome, _group_info) = group
             .commit_builder()
             .consume_proposal_store(false)

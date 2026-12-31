@@ -5063,9 +5063,10 @@ pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
     read(&historical_group, &provider)
 }
 
-/// Load the [`MlsGroup`] of a retained snapshot from a store that holds the
-/// snapshot's state.
-pub(crate) fn load_retained_snapshot_mls_group<
+/// Load an [`MlsGroup`] directly from `mls` without the live-group quarantine
+/// gate. Only for retained-snapshot inspection and read-only cleanup checks
+/// that must also observe quarantined groups (e.g. signer liveness checks).
+pub(crate) fn load_unfiltered_mls_group<
     M: openmls_traits::storage::StorageProvider<{ openmls_traits::storage::CURRENT_VERSION }>,
 >(
     mls: &M,
@@ -5074,10 +5075,21 @@ pub(crate) fn load_retained_snapshot_mls_group<
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
     #[expect(
         clippy::disallowed_methods,
-        reason = "loads the state of a retained snapshot, not the group's live state"
+        reason = "reads retained snapshot state or performs a read-only liveness check that must include quarantined groups"
     )]
     MlsGroup::load(mls, &mls_gid)
-        .map_err(|error| EngineError::Backend(format!("load retained anchor: {error:?}")))
+        .map_err(|error| EngineError::Backend(format!("load unfiltered group: {error:?}")))
+}
+
+/// Load the [`MlsGroup`] of a retained snapshot from a store that holds the
+/// snapshot's state.
+pub(crate) fn load_retained_snapshot_mls_group<
+    M: openmls_traits::storage::StorageProvider<{ openmls_traits::storage::CURRENT_VERSION }>,
+>(
+    mls: &M,
+    group_id: &GroupId,
+) -> Result<Option<MlsGroup>, EngineError> {
+    load_unfiltered_mls_group(mls, group_id)
 }
 
 fn read_epoch_retention_seconds(mls_group: &MlsGroup) -> Result<u64, String> {

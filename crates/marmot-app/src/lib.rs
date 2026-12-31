@@ -3192,7 +3192,7 @@ impl MarmotApp {
             sibling_welcomes_empty_token: std::sync::Mutex::new(None),
             sibling_welcome_retirement_cursor: None,
             sibling_recovery_welcome_carriers: HashSet::new(),
-            pending_sibling_recovery_probe_responses: Vec::new(),
+            pending_sibling_recovery_offers: Vec::new(),
             pending_superseded_change_events: Vec::new(),
             maintenance_failed_backlog: 0,
             unpublished_welcome_delivery: None,

@@ -148,10 +148,15 @@ pub use reinit::ReInitAccountProofTransition;
 pub use sibling_recovery::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_RETAINED_SIBLING_RECOVERY_KPS,
     MAX_RETAINED_SIBLING_RECOVERY_KPS_PER_GROUP_SLOT, MAX_SIBLING_RECOVERY_BODY_BYTES,
-    MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SiblingRecoveryGrant,
+    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, MAX_SIBLING_RECOVERY_GROUP_ID_BYTES,
+    MAX_SIBLING_RECOVERY_JSON_INTEGER, MAX_SIBLING_RECOVERY_KEY_PACKAGE_BYTES,
+    MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS, SIBLING_RECOVERY_GRANT_TBS_DOMAIN,
+    SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrant,
     SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryMessage,
-    SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeResponse,
-    SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
+    SiblingRecoveryOffer, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryProbeTip, SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
+    sibling_recovery_grant_tbs,
 };
 pub use wire_format::{
     DEFAULT_MAX_PAST_EPOCHS, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, WIRE_FORMAT_POLICY_REVIEW_REQUIRED,

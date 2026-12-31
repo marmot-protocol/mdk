@@ -293,9 +293,13 @@ impl<S: StorageProvider> Engine<S> {
             LeafInstanceV1::new([1_u8; cgka_traits::app_components::LEAF_INSTANCE_ID_LEN])
                 .expect("non-zero sentinel")
         });
+        let leaf_uses_default_signer = self
+            .signer_key_pair_for_ciphersuite(mls_group.ciphersuite())
+            .ok()
+            .is_some_and(|kp| kp.public() == leaf.signature_key().as_slice());
         let is_current = crate::account_identity_proof::protocol_profile_of_group(&mls_group).ok()
             == Some(cgka_traits::group::ProtocolProfile::Current);
-        let v3_proof = if is_current {
+        let v3_proof = if is_current && leaf_uses_default_signer {
             self.identity
                 .account_identity_proof_v3_for_ciphersuite(mls_group.ciphersuite())
         } else {
@@ -574,7 +578,7 @@ impl<S: StorageProvider> Engine<S> {
         };
         let leaf_ciphersuite = mls_group.ciphersuite();
         let device_tag = due
-            .map(|own| self.seal_own_device_tag_for_ciphersuite(&own, leaf_ciphersuite))
+            .map(|own| self.seal_own_device_tag_for_leaf_key(&own, leaf.signature_key().as_slice()))
             .transpose()?;
         let leaf_instance = self
             .leaf_instance_due(mls_group)
@@ -589,10 +593,18 @@ impl<S: StorageProvider> Engine<S> {
         effective_supported
             .ids
             .remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        let leaf_uses_default_signer = self
+            .signer_key_pair_for_ciphersuite(leaf_ciphersuite)
+            .ok()
+            .is_some_and(|kp| kp.public() == leaf.signature_key().as_slice());
         let (v3_proof, omit_v2_proof_data) = match profile {
             cgka_traits::group::ProtocolProfile::Current => (
-                self.identity
-                    .account_identity_proof_v3_for_ciphersuite(leaf_ciphersuite),
+                leaf_uses_default_signer
+                    .then(|| {
+                        self.identity
+                            .account_identity_proof_v3_for_ciphersuite(leaf_ciphersuite)
+                    })
+                    .flatten(),
                 !required_proofs.v2 && required_proofs.v3,
             ),
             cgka_traits::group::ProtocolProfile::Legacy => (None, false),
