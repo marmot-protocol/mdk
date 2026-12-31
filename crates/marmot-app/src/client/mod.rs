@@ -1748,8 +1748,9 @@ pub struct AppClient {
     pub(crate) last_key_package_catch_up_state: Option<marmot_session::KeyPackageCatchUpPlan>,
     /// A client path that bypassed the worker's write-command dirty flag
     /// (for example retained-projection retry, seeded device-group hydration,
-    /// or announcement-group synchronization) changed an input that
-    /// `maintenance_due` reads (mdk#3265).
+    /// announcement-group synchronization, or deferred epoch-gap handoff
+    /// settlement) changed an input that `maintenance_due` reads
+    /// (mdk#3265, mdk#5328).
     pub(crate) maintenance_due_dirty_from_client: bool,
     /// A history delivery was owed or parked since the worker last looked
     /// (mdk#2923).

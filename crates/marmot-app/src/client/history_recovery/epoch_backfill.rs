@@ -408,7 +408,7 @@ impl AppClient {
                         .pending_recovery_arm_writes
                         .remove(group_id);
                 }
-                Err(error) => {
+                Err(ref error) => {
                     self.history_recovery
                         .state
                         .pending_recovery_arm_writes
@@ -420,6 +420,12 @@ impl AppClient {
                 }
             }
             let after = demand_ticket(self);
+            if result.is_ok() && before != after {
+                // Writing or replacing an epoch-gap row can change
+                // `epoch_gap_hold_ends()` and therefore when session
+                // maintenance is next due (mdk#5328).
+                self.maintenance_due_dirty_from_client = true;
+            }
             if before != after
                 || buffered_before
                     != self
@@ -519,6 +525,9 @@ impl AppClient {
     pub(in crate::client) fn flush_epoch_gap_arms(&mut self) -> Result<(), AppError> {
         let arms = self.history_recovery.buffered_epoch_gap_arms();
         self.arm_epoch_gap_recovery(&arms)?;
+        if !arms.is_empty() {
+            self.maintenance_due_dirty_from_client = true;
+        }
         self.history_recovery.clear_buffered_epoch_gap_arms();
         for arm in arms {
             let Ok(bytes) = hex::decode(arm.group_id_hex) else {
@@ -591,6 +600,7 @@ impl AppClient {
                 self.history_recovery.forget_epoch_gap(group_id);
                 if changed {
                     self.mark_recovery_status_changed(group_id);
+                    self.maintenance_due_dirty_from_client = true;
                 }
                 true
             }
@@ -620,10 +630,11 @@ impl AppClient {
     /// `EpochStallEscalated` event, its forensic escalation row, and a durable
     /// evidence row nothing else retires while the group row is kept.
     ///
-    /// [`crate::client::group_is_terminal`] reads the engine record, so a deferred open
-    /// answers `false` for everything before hydration. That makes the
-    /// restore-time call an early-out only; the guarantee is the call at the top
-    /// of [`Self::refresh_pending_recovery`], which runs after hydration.
+    /// [`Self::local_epoch_and_terminal`] reads the engine record, so a
+    /// deferred open answers `GroupNotHydrated` (`None`) for everything before
+    /// hydration and leaves the scan retryable. That makes the restore-time
+    /// call an early-out only; the guarantee is the call at the top of
+    /// [`Self::refresh_pending_recovery`], which runs after hydration.
     ///
     /// Terminal retirement applies to every epoch of the group. Ordinary
     /// completion instead uses the owner's exact obligation revision and scope
@@ -632,6 +643,10 @@ impl AppClient {
     /// Queue advanced gaps for the existing local scheduler. Runner debt turns
     /// must not scan deferred payloads or commit history.
     pub(in crate::client) fn queue_epoch_gap_handoffs(&mut self) {
+        let _ = self.try_queue_epoch_gap_handoffs();
+    }
+
+    pub(in crate::client) fn try_queue_epoch_gap_handoffs(&mut self) -> bool {
         let intents = match self
             .app
             .account_storage(&self.state.label)
@@ -641,17 +656,27 @@ impl AppClient {
             Err(error) => {
                 tracing::warn!(target: "marmot_app::epoch_stall", method = "queue_epoch_gap_handoffs",
                     error_kind=error.privacy_safe_kind(), "could not inspect advanced recovery demand");
-                return;
+                return false;
             }
         };
-        for intent in &intents {
+        let mut all_settled = true;
+        let mut inspected = HashSet::new();
+        let mut terminal = HashSet::new();
+        for intent in intents {
             let Ok(bytes) = hex::decode(&intent.group_id_hex) else {
                 continue;
             };
             let group = GroupId::new(bytes);
-            if self
-                .local_epoch_for_group(&group)
-                .is_some_and(|epoch| epoch > intent.stalled_epoch)
+            inspected.insert(group.clone());
+            let Some((epoch, is_terminal)) = self.local_epoch_and_terminal(&group) else {
+                all_settled = false;
+                continue;
+            };
+            if is_terminal {
+                terminal.insert(group);
+                continue;
+            }
+            if epoch > intent.stalled_epoch
                 && self
                     .history_recovery
                     .state
@@ -662,22 +687,31 @@ impl AppClient {
                 self.pending_convergence_groups.insert(group);
             }
         }
-        let mut terminal = self
+        let buffered_groups = self
             .history_recovery
             .state
             .pending_recovery_arm_writes
             .keys()
+            .filter(|group| !inspected.contains(*group))
             .cloned()
-            .collect::<HashSet<_>>();
-        terminal.extend(intents.into_iter().filter_map(|intent| {
-            hex::decode(intent.group_id_hex)
-                .ok()
-                .map(cgka_traits::GroupId::new)
-        }));
-        terminal.retain(|group| crate::client::group_is_terminal(&self.runtime, group));
-        for group in terminal {
-            self.retire_terminal_group_recovery(&group);
+            .collect::<Vec<_>>();
+        for group in buffered_groups {
+            match self.local_epoch_and_terminal(&group) {
+                Some((_, true)) => {
+                    terminal.insert(group);
+                }
+                Some((_, false)) => {}
+                None => {
+                    all_settled = false;
+                }
+            }
         }
+        for group in terminal {
+            if !self.retire_terminal_group_recovery(&group) {
+                all_settled = false;
+            }
+        }
+        all_settled
     }
 
     /// Scoped version of [`Self::queue_epoch_gap_handoffs`] for a single target
@@ -703,10 +737,12 @@ impl AppClient {
                 return;
             }
         };
-        if let Some(gap) = intent {
-            if self
-                .local_epoch_for_group(group_id)
-                .is_some_and(|epoch| epoch > gap.stalled_epoch)
+        if let Some(gap) = intent
+            && let Some((epoch, is_terminal)) = self.local_epoch_and_terminal(group_id)
+        {
+            if is_terminal {
+                self.retire_terminal_group_recovery(group_id);
+            } else if epoch > gap.stalled_epoch
                 && self
                     .history_recovery
                     .state
@@ -715,9 +751,6 @@ impl AppClient {
                     .is_none()
             {
                 self.pending_convergence_groups.insert(group_id.clone());
-            }
-            if crate::client::group_is_terminal(&self.runtime, group_id) {
-                self.retire_terminal_group_recovery(group_id);
             }
         }
     }
@@ -844,6 +877,10 @@ impl AppClient {
                 group_id_hex: hex::encode(group.as_slice()),
                 stalled_epoch,
             }])?;
+        // Clearing (or replacing via `seed_group_stall_from_rows` above) the
+        // epoch-gap row can change `epoch_gap_hold_ends()` after a `Debt` turn
+        // queued this handoff without writing a notice (mdk#5328).
+        self.maintenance_due_dirty_from_client = true;
         self.history_recovery
             .state
             .pending_epoch_handoffs
@@ -901,23 +938,25 @@ impl AppClient {
                 .unwrap_or(true)
     }
 
-    /// Read a group's current local epoch, or `None` when it cannot be read.
+    /// Read a group's current local epoch and terminal state in a single
+    /// fallible lookup, or `None` when the record cannot be read.
     ///
     /// `None` is deliberately not a claim about the group: it covers a group
-    /// that is gone as well as a storage backend that was busy or closed.
-    /// Callers must treat it as "unobserved", never as "unchanged". The read
-    /// error itself has no audit field to land in, so name its privacy-safe
-    /// kind here — that is the difference between chasing a deleted group and
+    /// that is missing, unhydrated, or quarantined as well as a storage
+    /// backend that was busy, closed, or failed to read. Callers must treat it
+    /// as "unobserved", never as "unchanged" or "non-terminal". The read error
+    /// itself has no audit field to land in, so name its privacy-safe kind
+    /// here — that is the difference between chasing a deleted group and
     /// chasing lock contention.
-    pub(crate) fn local_epoch_for_group(&self, group_id: &cgka_traits::GroupId) -> Option<u64> {
+    fn local_epoch_and_terminal(&self, group_id: &cgka_traits::GroupId) -> Option<(u64, bool)> {
         match self.runtime.group_record(group_id) {
-            Ok(record) => Some(record.epoch.0),
+            Ok(record) => Some((record.epoch.0, record.is_terminal())),
             Err(error) => {
                 tracing::warn!(
                     target: "marmot_app::epoch_stall",
-                    method = "local_epoch_for_group",
+                    method = "local_epoch_and_terminal",
                     error_kind = AppError::from(error).privacy_safe_kind(),
-                    "local group epoch could not be read; treating it as unobserved"
+                    "local group record could not be read; treating epoch and terminal state as unobserved"
                 );
                 None
             }

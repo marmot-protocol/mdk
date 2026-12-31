@@ -474,6 +474,10 @@ impl LiveCountFact {
 /// phase 4). Not `Debug`: it carries routes and relays.
 #[derive(PartialEq, Eq)]
 pub(crate) struct LiveCountRead {
+    /// The adapter's replay wire generation at this look: changes whenever
+    /// subscriptions activate, deactivate, or reactivate, even when a fresh
+    /// coverage's `ticket` starts at 0 or collides with a previous coverage.
+    pub(crate) replay_generation: u64,
     /// The look's place in the adapter's fence order: a plan built from these
     /// counts carries it, so it answers only the counts this look saw.
     pub(crate) ticket: ReplayFenceTicket,
@@ -635,6 +639,7 @@ fn live_count_read(
     facts: &[LiveCountFact],
 ) -> LiveCountRead {
     LiveCountRead {
+        replay_generation: observation.generation(),
         ticket: observation.fence_ticket(),
         counts: facts.iter().map(LiveCountFact::live_count).collect(),
         held: observation

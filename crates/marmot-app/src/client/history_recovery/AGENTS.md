@@ -172,13 +172,17 @@ Module paths below are relative to `crates/marmot-app/`.
   waking on `fence_held_generation` changes as well as `fence_ticket` changes; quiet groups sharing an armed batched
   live REQ fence wait for `Advance`), or for an explicit full-history repair (`WakeScope::HeldFramesOnly`, never falling back to `survey.fenced`). The runner reads live counts through its
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
-  for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
-  answers `fence_live_frames` with that ticket after every successful `debt_turn`, and after a successful `begin_turn`
-  whenever the unix second, fence ticket, routing version, connection serial, `SqliteAppStorage::recovery_fence_revision`,
-  or route/tail fingerprint moved since the last push, or the turn invalidated fences/staging on `Admission` (per-lane `begin_batch` and
-  `recheck::begin` use `begin_turn` to skip redundant account-level housekeeping and no-op trailing `live_fences()`
-  rescans — any route change or rejoin arriving between survey and begin settles on the next survey turn — while still
-  pushing live fences so caps-change rearming and saturation clears never leave an unfenced window).
+  for standalone callers) maps the admitted counts into it with the adapter's replay generation, fence ticket, and held
+  routes; the host skips rebuilding `live_fences_snapshot()` and re-pushing `fence_live_frames` on unscoped `debt_turn`
+  and `begin_turn` calls when `Admission` did not invalidate fences or staging and `LastFenced::full_snapshot_holds`
+  (unchanged `replay_generation`, fence ticket, routing version, connection serial, `PRAGMA data_version`,
+  `SqliteAppStorage::recovery_fence_revision` / `recovery_non_uncover_fence_revision`, `recovery_coverage_mark`,
+  live-count captures, and route/tail fingerprints, no backward clock jump, and no expired `clock_sensitive` entry),
+  and caches account-level rejoin and epoch-gap housekeeping across unchanged `debt_turn`s via `LastHousekeepingState`
+  keyed on connection serial, pre-rejoin routing version, `PRAGMA data_version`, engine/notice write counters, and
+  unhydrated/quarantined/pending-handoff counts (per-lane `begin_batch` and `recheck::begin` still use `begin_turn` to
+  skip account-level housekeeping while pushing live fences whenever an input moved or `Admission` invalidated, so
+  caps-change rearming and saturation clears never leave an unfenced window).
   Runner-owned startup completes fallible conversion and `enable_live_fences` before any native input or REQ.
   The adapter fetches no history of its own; ordinary ordered ingress and count facts stay. Worker startup/reconnect and direct seating
   repeat this guard. Failed preparation leaves the runner absent and the existing paced subscription-refresh retry
