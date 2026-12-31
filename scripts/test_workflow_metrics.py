@@ -371,17 +371,52 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertFalse(s_plan_only["timing"]["has_start_boundary"])
 
         # 2. One-sided start (`plan` started_epoch=100) + verify [200, 300] + one-sided end (`merge` finished_epoch=500).
+        #    `local_elapsed_secs` MUST end at the last local phase (300 - 100 = 200s) and stay unchanged
+        #    when `ci`/`merge`/`cleanup` are added, while `total_secs` is 500 - 100 = 400s.
+        verify_att = {"attempt_id": 1, "step_id": "t", "phase": "test", "status": "succeeded",
+                      "started_epoch": 200.0, "finished_epoch": 300.0, "wall_secs": 100.0, "cpu_secs": 200.0}
+        s_pre_merge = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[verify_att],
+            events=[{"kind": "phase", "phase": "plan", "started_epoch": 100.0}],
+        )
+        self.assertEqual(s_pre_merge["timing"]["local_elapsed_secs"], 200.0)
+        self.assertIsNone(s_pre_merge["timing"]["total_secs"])
+
         s_one_sided = wm.summarize_task_metrics(
-            planned_steps=[], confirmed_records={},
-            attempts=[{"attempt_id": 1, "step_id": "t", "phase": "test", "status": "succeeded",
-                       "started_epoch": 200.0, "finished_epoch": 300.0, "wall_secs": 100.0, "cpu_secs": 200.0}],
+            planned_steps=[], confirmed_records={}, attempts=[verify_att],
+            events=[
+                {"kind": "phase", "phase": "plan", "started_epoch": 100.0},
+                {"kind": "phase", "phase": "ci", "started_epoch": 300.0, "finished_epoch": 450.0},
+                {"kind": "phase", "phase": "merge", "finished_epoch": 500.0},
+            ],
+        )
+        self.assertEqual(s_one_sided["timing"]["local_elapsed_secs"], 200.0)
+        self.assertEqual(s_one_sided["timing"]["total_secs"], 400.0)
+
+        # Reversed one-sided events (bare `finished_epoch` on `plan`, bare `started_epoch` on `merge`)
+        # MUST NOT fabricate start/end boundaries!
+        s_wrong_sided = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[verify_att],
+            events=[
+                {"kind": "phase", "phase": "plan", "finished_epoch": 100.0},
+                {"kind": "phase", "phase": "merge", "started_epoch": 500.0},
+            ],
+        )
+        self.assertFalse(s_wrong_sided["timing"]["has_start_boundary"])
+        self.assertFalse(s_wrong_sided["timing"]["has_end_boundary"])
+        self.assertIsNone(s_wrong_sided["timing"]["local_elapsed_secs"])
+        self.assertIsNone(s_wrong_sided["timing"]["total_secs"])
+
+        # Start marker alone with no local end interval leaves `local_elapsed_secs` as None.
+        s_start_only = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[],
             events=[
                 {"kind": "phase", "phase": "plan", "started_epoch": 100.0},
                 {"kind": "phase", "phase": "merge", "finished_epoch": 500.0},
             ],
         )
-        self.assertEqual(s_one_sided["timing"]["total_secs"], 400.0)
-        self.assertEqual(s_one_sided["timing"]["local_elapsed_secs"], 400.0)
+        self.assertIsNone(s_start_only["timing"]["local_elapsed_secs"])
+        self.assertEqual(s_start_only["timing"]["total_secs"], 400.0)
 
         # Inverted boundaries fail closed to None.
         s_inv = wm.summarize_task_metrics(
@@ -394,7 +429,7 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertIsNone(s_inv["timing"]["total_secs"])
 
         # 3. Unlocated duration-only queue wait overlapped by concurrent review fails closed (`active_secs=None`),
-        #    while explicit located queue timestamps slice cleanly (`active_secs=80`, `overlap_secs=20`).
+        #    while non-overlapping queue wait is deducted cleanly.
         att_unlocated = {
             "attempt_id": 1, "step_id": "dependents-nextest", "phase": "test", "status": "succeeded",
             "started_epoch": 0.0, "finished_epoch": 100.0, "wall_secs": 100.0, "cpu_secs": 300.0, "queue_secs": 20.0,
@@ -408,14 +443,13 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertIsNone(s_ambig["timing"]["overlap_secs"])
         self.assertEqual(s_ambig["timing"]["queue_secs"], 20.0)
 
-        att_located = {**att_unlocated, "queue_started_epoch": 30.0, "queue_finished_epoch": 50.0}
-        s_exact = wm.summarize_task_metrics(
-            planned_steps=[], confirmed_records={}, attempts=[att_located], events=review_overlap
+        review_disjoint = [{"kind": "phase", "phase": "review", "round": 1, "started_epoch": 120.0, "finished_epoch": 150.0}]
+        s_disjoint = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[att_unlocated], events=review_disjoint
         )
-        self.assertFalse(s_exact["timing"]["active_ambiguous"])
-        self.assertEqual(s_exact["timing"]["active_secs"], 80.0)
-        self.assertEqual(s_exact["timing"]["overlap_secs"], 20.0)
-        self.assertEqual(s_exact["timing"]["queue_secs"], 20.0)
+        self.assertFalse(s_disjoint["timing"]["active_ambiguous"])
+        self.assertEqual(s_disjoint["timing"]["active_secs"], 110.0)
+        self.assertEqual(s_disjoint["timing"]["queue_secs"], 20.0)
 
         # 4. Incomplete spent totals (missing wall or cpu on an attempt) omit spent_wall_secs / spent_cpu_secs from published mdk_metrics.
         att_killed = {"attempt_id": 1, "step_id": "s1", "phase": "test", "status": "interrupted", "input_fingerprint": "fp1", "wall_secs": None, "cpu_secs": None}

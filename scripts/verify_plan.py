@@ -164,7 +164,11 @@ def _detect_cache_state(target_dir: Path) -> str:
 
 
 def _observe_verify_concurrency() -> int | None:
-    """Count busy `mdk-verify.lock*` slots passively via Linux `/proc/locks` without opening or locking files."""
+    """Count busy `mdk-verify.lock*` slots passively via Linux `/proc/locks` without opening or locking files.
+
+    Note: on btrfs subvolumes where `os.stat().st_dev` differs from the filesystem device ID
+    reported in `/proc/locks`, slots will not match and concurrency degrades cleanly to `None`.
+    """
     if sys.platform != "linux" or os.environ.get("MDK_VERIFY_LOCK") == "0":
         return None
     locks_path = Path("/proc/locks")
@@ -1302,7 +1306,8 @@ def execute_plan(
             for s in plan["steps"]
         }
         _atomic_write_json(state_dir / "plan.json", {
-            **plan, "task_id": task_id, "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
+            **plan, "task_id": task_id, "cwd": str(root.resolve()),
+            "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
             "tools_fingerprint": tools_fp, "env_fingerprint": env_fp, "env_keys_hashed": env_keys_present,
             "step_fingerprints": expected_fps, "updated_at": _utc_now(),
         })
@@ -1315,11 +1320,13 @@ def execute_plan(
                 return 2
             steps = [s for s in steps if s["step_id"] in set(only_steps)]
 
-        # Reconcile ALL stale `running` step records under `run.lock` BEFORE allocating any
-        # new `attempt_id`, so a SIGKILL on step B followed by a non-resume rerun starting at
-        # step A can never collide with or lose step B's interrupted attempt record.
+        # Reconcile ALL unjournaled step records (both stale `running` records from SIGKILL
+        # and terminal records written just before a crash ahead of `attempts.jsonl` append)
+        # under `run.lock` BEFORE allocating any new `attempt_id`, guaranteeing exactly-once
+        # attempt history with no ID collision.
         existing_attempts = _read_jsonl(state_dir / "attempts.jsonl")
         seen_attempt_ids = {int(a["attempt_id"]) for a in existing_attempts if isinstance(a.get("attempt_id"), int)}
+        seen_fallback_keys = {(a.get("step_id"), a.get("started_at")) for a in existing_attempts}
         next_attempt_id = max(seen_attempt_ids, default=0) + 1
         steps_dir = state_dir / "steps"
         if steps_dir.is_dir():
@@ -1328,20 +1335,32 @@ def execute_plan(
                     continue
                 with suppress(OSError, json.JSONDecodeError):
                     prior_rec = json.loads(rec_path.read_text(encoding="utf-8"))
-                    if not (isinstance(prior_rec, dict) and prior_rec.get("status") == "running"):
+                    if not isinstance(prior_rec, dict):
+                        continue
+                    prior_status = prior_rec.get("status")
+                    if prior_status not in ("running", "succeeded", "failed", "interrupted", "uncertain"):
                         continue
                     prior_sid = prior_rec.get("step_id")
-                    if isinstance(prior_sid, str) and _is_lock_held(steps_dir / f"{_safe_filename(prior_sid)}.lock"):
+                    if prior_status == "running" and isinstance(prior_sid, str) and _is_lock_held(
+                        steps_dir / f"{_safe_filename(prior_sid)}.lock"
+                    ):
                         continue
                     prior_aid = prior_rec.get("attempt_id")
-                    if not isinstance(prior_aid, int) or prior_aid not in seen_attempt_ids:
-                        if not isinstance(prior_aid, int):
-                            prior_aid = next_attempt_id
-                            next_attempt_id += 1
-                        else:
-                            next_attempt_id = max(next_attempt_id, prior_aid + 1)
-                        seen_attempt_ids.add(prior_aid)
-                        interrupted_rec = {
+                    already_logged = (
+                        (isinstance(prior_aid, int) and prior_aid in seen_attempt_ids)
+                        or (prior_aid is None and (prior_sid, prior_rec.get("started_at")) in seen_fallback_keys)
+                    )
+                    if already_logged:
+                        continue
+                    if not isinstance(prior_aid, int):
+                        prior_aid = next_attempt_id
+                        next_attempt_id += 1
+                    else:
+                        next_attempt_id = max(next_attempt_id, prior_aid + 1)
+                    seen_attempt_ids.add(prior_aid)
+                    seen_fallback_keys.add((prior_sid, prior_rec.get("started_at")))
+                    if prior_status == "running":
+                        reconciled_rec = {
                             **prior_rec,
                             "attempt_id": prior_aid,
                             "status": "interrupted",
@@ -1349,8 +1368,13 @@ def execute_plan(
                             "uncertain_reason": prior_rec.get("uncertain_reason")
                             or "prior runner exited abnormally before writing completion record",
                         }
-                        _append_private_jsonl(state_dir / "attempts.jsonl", interrupted_rec)
-                        _atomic_write_json(rec_path, interrupted_rec)
+                        _append_private_jsonl(state_dir / "attempts.jsonl", reconciled_rec)
+                        _atomic_write_json(rec_path, reconciled_rec)
+                    else:
+                        reconciled_rec = {**prior_rec, "attempt_id": prior_aid}
+                        _append_private_jsonl(state_dir / "attempts.jsonl", reconciled_rec)
+                        if prior_rec.get("attempt_id") != prior_aid:
+                            _atomic_write_json(rec_path, reconciled_rec)
 
         results, overall_rc, drift_aborted = [], 0, False
         for idx, step in enumerate(steps, 1):
@@ -1628,7 +1652,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
             for s in plan["steps"]
         }
         _atomic_write_json(state_dir / "plan.json", {
-            **plan, "task_id": task_id, "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
+            **plan, "task_id": task_id, "cwd": str(root.resolve()),
+            "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
             "tools_fingerprint": tools_fp, "env_fingerprint": env_fp, "env_keys_hashed": env_keys_present,
             "step_fingerprints": expected_fps, "updated_at": _utc_now(),
         })
@@ -1810,13 +1835,89 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _saved_plan_evaluation(
+    state_dir: Path, task_id: str
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, Any] | None]:
+    """Load planned steps and saved step fingerprints from `plan.json` (fail closed if mismatched)."""
+    plan_file = state_dir / "plan.json"
+    if not plan_file.is_file() or plan_file.is_symlink():
+        return [], {}, None
+    try:
+        saved = json.loads(plan_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [], {}, None
+    if not isinstance(saved, dict) or saved.get("schema_version") != SCHEMA_VERSION:
+        return [], {}, None
+    if saved.get("task_id") != task_id:
+        return [], {}, None
+    steps = [s for s in saved.get("steps", []) if isinstance(s, dict) and "step_id" in s and "command" in s]
+    raw_fps = saved.get("step_fingerprints")
+    fps = {str(k): str(v) for k, v in raw_fps.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw_fps, dict) else {}
+    return steps, fps, saved
+
+
+def _metrics_plan_evaluation(
+    root: Path, state_dir: Path, task_id: str, *, post_merge: bool = False
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, Any] | None]:
+    """Evaluate step fingerprints for `cmd_metrics`, supporting same-tree trailer amends and `--post-merge`.
+
+    - Default mode keeps strict live evaluation (`_live_plan_evaluation`), with one narrow
+      reporting-only exception matching `.agents/land-change.md` §3: when the live worktree
+      is clean and `head_tree_oid`, `merge_base_oid`, `worktree_entries_hash`, tools, env,
+      and checkout path all match `plan.json` (a signed trailer amend that only changed commit
+      message / `head_oid`), saved `step_fingerprints` remain eligible for reporting while
+      still requiring `can_resume_step` checks (status, cleanup, drift, log SHA-256).
+    - `--post-merge` mode validates against `plan.json["step_fingerprints"]` without requiring
+      the original worktree to still exist, so post-cleanup reporting works from another checkout.
+    """
+    saved_steps, saved_fps, saved_plan = _saved_plan_evaluation(state_dir, task_id)
+    if post_merge:
+        return saved_steps, saved_fps, None
+
+    steps, expected_fps, live_snapshot = _live_plan_evaluation(root, state_dir, task_id)
+    if saved_plan is None or live_snapshot is None or not saved_fps:
+        return steps, expected_fps, live_snapshot
+
+    saved_snap = saved_plan.get("snapshot")
+    if not isinstance(saved_snap, dict):
+        return steps, expected_fps, live_snapshot
+
+    if (
+        not live_snapshot["working_tree_dirty"]
+        and saved_snap.get("working_tree_dirty") is False
+        and saved_snap.get("head_oid") != live_snapshot["head_oid"]
+        and saved_snap.get("head_tree_oid") == live_snapshot["head_tree_oid"]
+        and saved_snap.get("merge_base_oid") == live_snapshot["merge_base_oid"]
+        and saved_snap.get("worktree_entries_hash") == live_snapshot["worktree_entries_hash"]
+    ):
+        try:
+            live_tools = compute_tools_fingerprint(root)
+            live_env, _ = compute_env_fingerprint()
+        except (OSError, subprocess.CalledProcessError):
+            return steps, expected_fps, live_snapshot
+        saved_cwd = saved_plan.get("cwd")
+        cwd_ok = (saved_cwd is None) or (saved_cwd == str(root.resolve()))
+        if cwd_ok and saved_plan.get("tools_fingerprint") == live_tools and saved_plan.get("env_fingerprint") == live_env:
+            return saved_steps, saved_fps, live_snapshot
+
+    return steps, expected_fps, live_snapshot
+
+
 def cmd_metrics(args: argparse.Namespace) -> int:
     if args.concurrency is not None and args.concurrency < 1:
         print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
         return 2
     root, task_id = args.root.resolve(), args.task or "default"
     state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
-    planned_steps, expected_fps, _ = _live_plan_evaluation(root, state_dir, task_id)
+    if args.post_merge:
+        events = _read_jsonl(state_dir / "events.jsonl")
+        if not workflow_metrics._has_valid_terminal_boundary(events):
+            print(
+                "verify-plan: --post-merge requires a recorded `merge` or `cleanup` terminal boundary in events.jsonl",
+                file=sys.stderr,
+            )
+            return 2
+    planned_steps, expected_fps, _ = _metrics_plan_evaluation(root, state_dir, task_id, post_merge=args.post_merge)
     summary = _compute_metrics_summary(
         state_dir,
         task_id=task_id,
@@ -1870,6 +1971,11 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "metrics":
             p.add_argument("--concurrency", type=int, default=None)
             p.add_argument("--tier", choices=workflow_metrics.KNOWN_TIERS, default=None)
+            p.add_argument(
+                "--post-merge",
+                action="store_true",
+                help="Validate confirmed steps against saved plan.json fingerprints after merge/cleanup (works after worktree removal).",
+            )
         p.set_defaults(func=fn)
     return parser
 

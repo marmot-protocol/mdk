@@ -25,13 +25,19 @@ show in the PR:
 When `scripts/verify_plan.py` ran your local verification, derive this comment
 automatically with `python3 scripts/verify_plan.py metrics --task <id>`:
 
+- Pass a consistent external `--state-dir` (e.g., `${XDG_STATE_HOME:-$HOME/.local/state}/mdk-verify-plan/<id>`)
+  to `plan`, `run`, `record`, and `metrics` when measuring through post-merge worktree/`target/` cleanup so
+  deleting `target/` does not remove the task's evidence.
 - Record explicit lifecycle boundaries with `verify_plan.py record --phase <plan|edit|review|ci|merge|cleanup> ...`
-  (pass `--state-dir` outside `target/`, e.g. `${XDG_STATE_HOME:-$HOME/.local/state}/mdk-verify-plan/<id>`,
-  when measuring through post-merge worktree/`target/` cleanup).
-- At PR creation, `metrics` populates `local_elapsed_secs` (planning through PR readiness) and all
-  measured verification/review/resource fields while keeping `total_secs: null` until `merge`/`cleanup`
-  are recorded. After merge and cleanup, re-run `verify_plan.py metrics` and update the PR body's
-  `<!-- mdk-metrics: ... -->` comment (`gh pr edit <pr>`) to backfill end-to-end `total_secs`.
+  (start boundaries require a start time or duration; terminal boundaries require a finish time or duration).
+- At PR creation (including after `.agents/land-change.md` §3's same-tree signed trailer amend), `metrics`
+  populates `local_elapsed_secs` (planning through the last local `plan`/`edit`/`verify`/`review` phase) and
+  all measured verification/review/resource fields while keeping `total_secs: null` until `merge`/`cleanup`
+  are recorded.
+- After merge and cleanup (even from another checkout once the worktree is removed), run
+  `python3 scripts/verify_plan.py metrics --task <id> --state-dir <dir> --post-merge` and update the PR body's
+  `<!-- mdk-metrics: ... -->` comment (`gh pr edit <pr>`) to backfill end-to-end `total_secs` without losing
+  confirmed verification metrics or altering `local_elapsed_secs`.
 - Published metrics preserve the six legacy fields with `null` for unmeasured values, append optional
   v2 scalars (`schema`, `workload`, `cache_state`, `concurrency`, `active_secs`, `local_elapsed_secs`,
   `queue_secs`, `spent_wall_secs`, `cpu_secs`, `spent_cpu_secs`, `peak_mem_mib`, `mem_metric`,

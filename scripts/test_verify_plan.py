@@ -1021,12 +1021,12 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         symlink_dir = self.tmp / "cache-symlink"
         symlink_dir.symlink_to(cache_dir)
 
-        with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK_PATH": str(lock_file), "MDK_VERIFY_SLOTS": "2"}):
+        with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK": "1", "MDK_VERIFY_LOCK_PATH": str(lock_file), "MDK_VERIFY_SLOTS": "2"}):
             self.assertIsNone(verify_plan._observe_verify_concurrency())
         self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o755)
 
         # Symlinked parent directory must never raise or mutate permissions.
-        with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK_PATH": str(symlink_dir / "mdk-verify.lock"), "MDK_VERIFY_SLOTS": "2"}):
+        with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK": "1", "MDK_VERIFY_LOCK_PATH": str(symlink_dir / "mdk-verify.lock"), "MDK_VERIFY_SLOTS": "2"}):
             self.assertIsNone(verify_plan._observe_verify_concurrency())
         self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o755)
 
@@ -1034,20 +1034,24 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
             fd = os.open(lock_file, os.O_RDWR)
             try:
                 verify_plan.fcntl.flock(fd, verify_plan.fcntl.LOCK_EX | verify_plan.fcntl.LOCK_NB)
-                with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK_PATH": str(lock_file), "MDK_VERIFY_SLOTS": "2"}):
-                    self.assertEqual(verify_plan._observe_verify_concurrency(), 1)
+                st = os.stat(lock_file)
+                dev_key = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+                locks_txt = Path("/proc/locks").read_text(encoding="utf-8", errors="replace")
+                if dev_key in locks_txt:  # Skip on filesystems (e.g., btrfs subvolumes) where /proc/locks dev differs from stat().
+                    with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK": "1", "MDK_VERIFY_LOCK_PATH": str(lock_file), "MDK_VERIFY_SLOTS": "2"}):
+                        self.assertEqual(verify_plan._observe_verify_concurrency(), 1)
             finally:
                 os.close(fd)
             self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o755)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux /proc PSS tree sampling test")
     def test_linux_proc_tree_pss_sampling_measures_child_and_grandchild(self) -> None:
+        # Root Python process holds minimal memory while grandchild holds 48 MiB touched private RAM,
+        # proving tree traversal actually measures descendants rather than just the root process.
         alloc_code = (
-            "import subprocess, sys, time\n"
-            "buf = bytearray(8 * 1024 * 1024)\n"
-            "for i in range(0, len(buf), 4096): buf[i] = 1\n"
+            "import subprocess, sys\n"
             "child = subprocess.Popen([sys.executable, '-c', "
-            "'b=bytearray(8*1024*1024); b[::4096]=bytes([2]*(len(b)//4096)); import time; time.sleep(1.2)'])\n"
+            "'b=bytearray(48*1024*1024); b[::4096]=bytes([2]*(len(b)//4096)); import time; time.sleep(1.2)'])\n"
             "child.wait()\n"
         )
         steps = [{"step_id": "mem-step", "phase": "build", "rule": "t", "reason": "r", "command": [sys.executable, "-c", alloc_code]}]
@@ -1056,7 +1060,164 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         res = summary["metrics"]["resources"]
         self.assertEqual(res["mem_metric"], "pss")
         self.assertIsNotNone(res["peak_mem_mib"])
-        self.assertGreaterEqual(res["peak_mem_mib"], 12)
+        self.assertGreaterEqual(res["peak_mem_mib"], 40)
+
+    def test_cmd_plan_does_not_fabricate_start_boundary_and_metrics_survives_amend_and_worktree_removal(self) -> None:
+        import shutil
+
+        # 1. `cmd_plan` + `record --phase merge` MUST keep `total_secs = None`.
+        plan_state = self.tmp / "plan-only-state"
+        with (
+            mock.patch.object(verify_plan, "cargo_metadata_no_deps", return_value=WORKSPACE),
+            mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+            mock.patch("sys.stdout", io.StringIO()),
+        ):
+            self.assertEqual(
+                verify_plan.main(["plan", "--root", str(self.repo), "--base", "base-ref", "--task", "t-plan", "--state-dir", str(plan_state), "--json"]),
+                0,
+            )
+            self.assertEqual(
+                verify_plan.main(["record", "--root", str(self.repo), "--task", "t-plan", "--state-dir", str(plan_state),
+                                  "--phase", "merge", "--finished-at", "2026-12-31T12:00:00Z"]),
+                0,
+            )
+        buf_p = io.StringIO()
+        with mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"), mock.patch("sys.stdout", buf_p):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(self.repo), "--task", "t-plan", "--state-dir", str(plan_state), "--json"]),
+                0,
+            )
+        self.assertIsNone(json.loads(buf_p.getvalue())["timing"]["total_secs"])
+
+        # 2. Run verification in a disposable repo, then:
+        #    (a) same-tree trailer amend preserves confirmed metrics in `cmd_metrics` (while `status` stays strict),
+        #    (b) `--post-merge` fails closed before a terminal boundary is recorded,
+        #    (c) after recording `merge` and deleting the original worktree, `cmd_metrics --post-merge` from
+        #        another checkout preserves all confirmed metrics and backfills `total_secs` without changing `local_elapsed_secs`!
+        wt_root = self.tmp / "disposable-wt"
+        wt_root.mkdir()
+        wt_repo = _init_temp_repo(wt_root)
+        ext_state = self.tmp / "external-state"
+        steps = _fake_steps(self.counter)
+        buf_run = io.StringIO()
+        with (
+            mock.patch.object(verify_plan, "cargo_metadata_no_deps", return_value=WORKSPACE),
+            mock.patch.object(verify_plan, "build_plan", return_value={
+                "schema_version": verify_plan.SCHEMA_VERSION, "base_ref": "base-ref", "full": False, "workload": "app",
+                "files": verify_plan.git_changed_files(wt_repo, "base-ref"), "raw_changed_crates": ["marmot-app"],
+                "direct_test_crates": ["marmot-app"], "reverse_dependent_check_crates": [], "needs_c_host_tools": False,
+                "touches_core_stack": True, "indicated_test_owners": [], "path_drift": None, "steps": steps,
+                "additional_gates_not_run": [], "judgments": [],
+            }),
+            mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+            mock.patch("sys.stdout", buf_run),
+        ):
+            self.assertEqual(
+                verify_plan.execute_plan(
+                    root=wt_repo, base="base-ref", full=False, task_id="t-life", state_dir=ext_state,
+                    resume=False, require_clean=True, wait_running=False, emit_json=True,
+                ),
+                0,
+            )
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(
+                verify_plan.main(["record", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state),
+                                  "--phase", "plan", "--started-at", "2020-01-01T00:00:00Z"]),
+                0,
+            )
+            self.assertEqual(
+                verify_plan.main(["record", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state),
+                                  "--phase", "review", "--round", "1", "--started-at", "2020-01-01T00:10:00Z", "--finished-at", "2020-01-01T00:12:00Z"]),
+                0,
+            )
+
+        # (a) Same-tree message-only amend (simulating `.agents/land-change.md` §3 trailer amend).
+        _git(wt_repo, "commit", "--amend", "-m", "app change\n\nLocal-Checks: test\nRelease-Impact: none")
+        buf_am = io.StringIO()
+        buf_st = io.StringIO()
+        with mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"):
+            with mock.patch("sys.stdout", buf_am):
+                self.assertEqual(
+                    verify_plan.main(["metrics", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state), "--json"]),
+                    0,
+                )
+            with mock.patch("sys.stdout", buf_st):
+                self.assertEqual(
+                    verify_plan.main(["status", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state), "--json"]),
+                    0,
+                )
+        am_metrics = json.loads(buf_am.getvalue())
+        self.assertTrue(am_metrics["all_planned_steps_succeeded"])
+        self.assertEqual(am_metrics["completed_planned_steps"], 3)
+        self.assertIsNotNone(am_metrics["build_secs"])
+        self.assertIsNotNone(am_metrics["test_secs"])
+        self.assertIsNone(am_metrics["timing"]["total_secs"])
+        local_before_merge = am_metrics["timing"]["local_elapsed_secs"]
+        self.assertIsNotNone(local_before_merge)
+        # `status` stays strictly bound to `head_oid`.
+        self.assertTrue(all(not row["fresh_for_current_inputs"] for row in json.loads(buf_st.getvalue())["steps"]))
+
+        # (b) `--post-merge` fails closed before any `merge`/`cleanup` event is recorded.
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state), "--post-merge"]),
+                2,
+            )
+
+        # (c) Record `merge` and delete the original worktree, then run `--post-merge` from a different checkout (`self.repo`).
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(
+                verify_plan.main(["record", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state),
+                                  "--phase", "merge", "--finished-at", "2099-01-01T00:00:00Z"]),
+                0,
+            )
+        shutil.rmtree(wt_repo)
+        self.assertFalse(wt_repo.exists())
+
+        buf_pm = io.StringIO()
+        with mock.patch("sys.stdout", buf_pm):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(self.repo), "--task", "t-life", "--state-dir", str(ext_state), "--post-merge", "--json"]),
+                0,
+            )
+        pm_metrics = json.loads(buf_pm.getvalue())
+        self.assertTrue(pm_metrics["all_planned_steps_succeeded"])
+        self.assertEqual(pm_metrics["completed_planned_steps"], 3)
+        self.assertEqual(pm_metrics["build_secs"], am_metrics["build_secs"])
+        self.assertEqual(pm_metrics["test_secs"], am_metrics["test_secs"])
+        self.assertIsNotNone(pm_metrics["timing"]["total_secs"])
+        self.assertEqual(pm_metrics["timing"]["local_elapsed_secs"], local_before_merge)
+
+    def test_crash_between_terminal_step_write_and_attempts_journal_recovers_exactly_once(self) -> None:
+        steps = _fake_steps(self.counter)
+        real_append = verify_plan._append_private_jsonl
+        tripped = {"done": False}
+
+        def fail_first_attempt_append(path: Path, payload: dict) -> None:
+            if path.name == "attempts.jsonl" and not tripped["done"]:
+                tripped["done"] = True
+                raise OSError("simulated crash right after writing steps/<safe>.json")
+            real_append(path, payload)
+
+        with mock.patch.object(verify_plan, "_append_private_jsonl", side_effect=fail_first_attempt_append):
+            with self.assertRaises(OSError):
+                self._run(steps=steps, resume=False, task_id="t-crash-win")
+
+        # `steps/fmt-check.json` has `status == "succeeded"` with attempt_id=1, while `attempts.jsonl` is absent/empty!
+        self.assertEqual(verify_plan._read_jsonl(self.state_dir / "attempts.jsonl"), [])
+        self.assertEqual(verify_plan.inspect_step_state(self.state_dir, "fmt-check")["effective_status"], "succeeded")
+
+        # Subsequent non-resume rerun MUST reconcile attempt_id=1 into `attempts.jsonl` exactly once
+        # BEFORE allocating new IDs, so total attempts = 1 (reconciled) + 3 (new run) = 4 with unique IDs!
+        rc2, summary2 = self._run(steps=steps, resume=False, task_id="t-crash-win")
+        self.assertEqual(rc2, 0)
+        journal = verify_plan._read_jsonl(self.state_dir / "attempts.jsonl")
+        aids = [a["attempt_id"] for a in journal]
+        self.assertEqual(len(journal), 4)
+        self.assertEqual(len(set(aids)), 4)
+        self.assertEqual(summary2["metrics"]["spent"]["total_attempts"], 4)
+        self.assertEqual(summary2["metrics"]["spent"]["superseded_attempts"], 1)
 
 
 if __name__ == "__main__":

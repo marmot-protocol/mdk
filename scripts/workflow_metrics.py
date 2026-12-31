@@ -464,15 +464,41 @@ def _intervals_overlap(a: tuple[float, float], b: tuple[float, float]) -> bool:
     return a[0] < b[1] and b[0] < a[1]
 
 
-def _single_timestamp(rec: dict[str, Any], prefer_end: bool = False) -> float | None:
-    order = ("finished_epoch", "finished_at", "started_epoch", "started_at") if prefer_end else (
-        "started_epoch", "started_at", "finished_epoch", "finished_at"
-    )
-    for key in order:
+def _has_valid_terminal_boundary(events: list[dict[str, Any]]) -> bool:
+    """Return True if `events` contains at least one usable `merge` or `cleanup` end timestamp."""
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("kind") or "phase").strip().lower() != "phase":
+            continue
+        phase = str(ev.get("phase") or "").strip().lower()
+        if phase not in END_BOUNDARY_PHASES:
+            continue
+        iv = _record_interval(ev)
+        if iv is not None or _end_boundary_ts(ev) is not None:
+            return True
+    return False
+
+
+def _start_boundary_ts(rec: dict[str, Any]) -> float | None:
+    """Return only an explicit start timestamp (never a bare finish time without duration)."""
+    for key in ("started_epoch", "started_at"):
         ts = _to_epoch(rec.get(key))
         if ts is not None:
             return ts
     return None
+
+
+def _end_boundary_ts(rec: dict[str, Any]) -> float | None:
+    """Return only an explicit finish timestamp (never a bare start time without duration)."""
+    for key in ("finished_epoch", "finished_at"):
+        ts = _to_epoch(rec.get(key))
+        if ts is not None:
+            return ts
+    return None
+
+
+LOCAL_PHASES = frozenset({"plan", "edit", "verify", "review"})
 
 
 def summarize_task_metrics(
@@ -557,8 +583,6 @@ def summarize_task_metrics(
     last_status_by_step: dict[str, str] = {}
 
     verify_intervals: list[tuple[float, float]] = []
-    # Attempts whose internal queue wait has explicit timestamps vs duration-only.
-    located_queue_intervals: list[tuple[float, float]] = []
     verify_active_intervals: list[tuple[float, float]] = []
     unlocated_queue_attempts: list[tuple[tuple[float, float] | None, float]] = []
     has_internal_queue = False
@@ -629,19 +653,9 @@ def summarize_task_metrics(
         interval = _record_interval(att)
         if interval is not None:
             verify_intervals.append(interval)
-            q_start = _to_epoch(att.get("queue_started_epoch")) or _to_epoch(att.get("queue_started_at"))
-            q_end = _to_epoch(att.get("queue_finished_epoch")) or _to_epoch(att.get("queue_finished_at"))
-            if q_start is not None and q_end is not None and interval[0] <= q_start <= q_end <= interval[1]:
-                located_queue_intervals.append((q_start, q_end))
-                has_internal_queue = True
-                if q_start > interval[0]:
-                    verify_active_intervals.append((interval[0], q_start))
-                if q_end < interval[1]:
-                    verify_active_intervals.append((q_end, interval[1]))
-            else:
-                verify_active_intervals.append(interval)
-                if clamped_q > 0:
-                    unlocated_queue_attempts.append((interval, clamped_q))
+            verify_active_intervals.append(interval)
+            if clamped_q > 0:
+                unlocated_queue_attempts.append((interval, clamped_q))
             if status in ("succeeded", "failed"):
                 if first_completed_ts is None or interval[1] < first_completed_ts:
                     first_completed_ts = interval[1]
@@ -664,7 +678,6 @@ def summarize_task_metrics(
     # 3. Lifecycle events (`plan`, `edit`, `verify`, `review`, `ci`, `merge`, `cleanup`, `queue`).
     phase_intervals: dict[str, list[tuple[float, float]]] = {p: [] for p in LIFECYCLE_PHASES}
     phase_intervals["verify"].extend(verify_intervals)
-    phase_intervals["queue"].extend(located_queue_intervals)
 
     review_round_nums: set[int] = set()
     resumed_steps = 0
@@ -711,11 +724,11 @@ def summarize_task_metrics(
 
         iv = _record_interval(ev)
         if phase in START_BOUNDARY_PHASES:
-            s_ts = iv[0] if iv is not None else _single_timestamp(ev, prefer_end=False)
+            s_ts = iv[0] if iv is not None else _start_boundary_ts(ev)
             if s_ts is not None:
                 start_boundary_ts = s_ts if start_boundary_ts is None else min(start_boundary_ts, s_ts)
         if phase in END_BOUNDARY_PHASES:
-            e_ts = iv[1] if iv is not None else _single_timestamp(ev, prefer_end=True)
+            e_ts = iv[1] if iv is not None else _end_boundary_ts(ev)
             if e_ts is not None:
                 end_boundary_ts = e_ts if end_boundary_ts is None else max(end_boundary_ts, e_ts)
 
@@ -736,7 +749,7 @@ def summarize_task_metrics(
             has_explicit_queue = True
 
         ev_tb = ev.get("target_bytes")
-        ev_ts = iv[1] if iv is not None else _single_timestamp(ev, prefer_end=True)
+        ev_ts = iv[1] if iv is not None else (_end_boundary_ts(ev) or _start_boundary_ts(ev))
         if ev_ts is not None and isinstance(ev_tb, int) and not isinstance(ev_tb, bool) and ev_tb >= 0:
             target_samples.append((ev_ts, ev_tb))
 
@@ -795,14 +808,15 @@ def summarize_task_metrics(
         overlap_secs = active_overlap_secs
 
     # Elapsed boundaries derived strictly from usable start/terminal timestamps:
-    # - `local_elapsed_secs`: start boundary -> latest observed timestamp (when start boundary exists).
-    # - `total_secs`: start boundary -> end boundary (when BOTH exist with end >= start).
-    latest_observed_ts = max(
-        [iv[1] for iv in all_recorded_intervals]
-        + ([end_boundary_ts] if end_boundary_ts is not None else [])
-        + ([start_boundary_ts] if start_boundary_ts is not None else []),
-        default=None,
-    )
+    # - `local_elapsed_secs`: start boundary -> latest local phase (`plan`/`edit`/`verify`/`review`)
+    #   end timestamp, excluding `ci`/`merge`/`cleanup` so post-merge backfill never changes its meaning.
+    # - `total_secs`: start boundary -> end boundary (`merge`/`cleanup`), when BOTH exist with end >= start.
+    local_end_candidates = [
+        iv[1]
+        for p in LOCAL_PHASES
+        for iv in phase_intervals[p]
+    ]
+    latest_local_ts = max(local_end_candidates, default=None)
     earliest_any_ts = min(
         [iv[0] for iv in all_recorded_intervals]
         + ([start_boundary_ts] if start_boundary_ts is not None else []),
@@ -810,8 +824,8 @@ def summarize_task_metrics(
     )
     local_elapsed_secs: float | None = None
     total_secs: float | None = None
-    if start_boundary_ts is not None and latest_observed_ts is not None and latest_observed_ts >= start_boundary_ts:
-        local_elapsed_secs = round(latest_observed_ts - start_boundary_ts, 3)
+    if start_boundary_ts is not None and latest_local_ts is not None and latest_local_ts >= start_boundary_ts:
+        local_elapsed_secs = round(latest_local_ts - start_boundary_ts, 3)
     if start_boundary_ts is not None and end_boundary_ts is not None and end_boundary_ts >= start_boundary_ts:
         total_secs = round(end_boundary_ts - start_boundary_ts, 3)
 
