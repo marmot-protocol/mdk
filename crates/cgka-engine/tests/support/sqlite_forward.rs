@@ -355,6 +355,25 @@ macro_rules! forward_message_records {
                 scan_floor: EpochId,
                 ceiling: EpochId,
             ) -> StorageResult<cgka_traits::storage::HydrationMessages>;
+            fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize>;
+            fn deferred_peel_metadata_generation(&self) -> StorageResult<Option<(u64, u64)>>;
+            fn update_deferred_peel_lifecycle(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: Option<&[u8]>,
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+                lifecycle: &cgka_traits::message::DeferredPeelLifecycle,
+            ) -> StorageResult<bool>;
+            fn delete_deferred_peel_message_if_matches(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: &[u8],
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+            ) -> StorageResult<bool>;
             fn list_pending_application_events(
                 &self,
             ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>>;
@@ -396,6 +415,20 @@ macro_rules! forward_message_records {
                 group_id: &GroupId,
                 checkpoint_id: &str,
             ) -> StorageResult<()>;
+        }
+    };
+    (deferred_metadata) => {
+        forward_sqlite! {
+            fn list_deferred_message_metadata(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<cgka_traits::message::DeferredMessageMetadata>>;
+            fn list_deferred_message_metadata_page(
+                &self,
+                group_id: &GroupId,
+                after_cursor: Option<(u64, u64)>,
+                limit: usize,
+            ) -> StorageResult<Vec<((u64, u64), cgka_traits::message::DeferredMessageMetadata)>>;
         }
     };
 }

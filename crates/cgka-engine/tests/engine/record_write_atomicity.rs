@@ -709,6 +709,26 @@ impl MessageStorage for FaultStorage {
         Ok(metadata)
     }
 
+    fn list_deferred_message_metadata_page(
+        &self,
+        group_id: &GroupId,
+        after_cursor: Option<(u64, u64)>,
+        limit: usize,
+    ) -> StorageResult<Vec<((u64, u64), cgka_traits::message::DeferredMessageMetadata)>> {
+        self.preparation_delay
+            .metadata_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let delay_ms = self.preparation_delay.metadata_ms.load(Ordering::SeqCst) as u64;
+        if delay_ms > 0 {
+            self.preparation_delay.monotonic.advance_ms(delay_ms);
+        }
+        let page = self
+            .inner
+            .list_deferred_message_metadata_page(group_id, after_cursor, limit)?;
+        self.deferred_release_read_fault.metadata_read();
+        Ok(page)
+    }
+
     fn list_messages_in_states(
         &self,
         group_id: &GroupId,
@@ -2521,6 +2541,101 @@ fn slow_preparation_releases_exactly_one_expired_row() {
             .distinct_context_attempts
             == 0
     }));
+}
+
+#[test]
+fn fault_storage_deferred_metadata_page_matches_sqlite_barrier_cursor_domain() {
+    use cgka_traits::storage::{DeferredPeelGeneration, DeferredPeelGenerationStorage};
+
+    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let faults = FaultStorage::new(inner.clone());
+    let group_id = GroupId::new(vec![0xDE; 32]);
+    inner
+        .put_group_keeping_roster(&Group {
+            id: group_id.clone(),
+            name: "fault-cursor-domain".into(),
+            description: String::new(),
+            epoch: EpochId(2),
+            members: Vec::new(),
+            required_capabilities: cgka_traits::capabilities::GroupCapabilities::default(),
+            protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: EpochId(0),
+            local_copy_install_epoch: EpochId(0),
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
+        })
+        .unwrap();
+
+    // Advance SQLite `insert_order` well past `N` (`3`) before writing the
+    // deferred rows so synthetic `1..=N` cursors would fail to clear the tail.
+    for idx in 0..12u8 {
+        let dummy_id = MessageId::new(vec![0xA0, idx]);
+        inner
+            .put_message(&MessageRecord {
+                id: dummy_id.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(1),
+                payload: vec![1, 2, 3],
+                state: MessageState::Processed,
+                deferred_peel: None,
+            })
+            .unwrap();
+        inner.delete_message(&dummy_id).unwrap();
+    }
+    for idx in 0..3u8 {
+        inner
+            .put_message(&MessageRecord {
+                id: MessageId::new(vec![0xB0, idx]),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: vec![4, 5, 6],
+                state: MessageState::PeelDeferred,
+                deferred_peel: None,
+            })
+            .unwrap();
+    }
+    faults
+        .put_deferred_peel_generation(&DeferredPeelGeneration {
+            group_id: group_id.clone(),
+            context_fingerprint: [0x33; 32],
+        })
+        .unwrap();
+
+    let page1 = faults
+        .list_deferred_message_metadata_page(&group_id, None, 2)
+        .unwrap();
+    assert_eq!(page1.len(), 2);
+    assert!(page1[0].0.1 > 3);
+    assert!(
+        !faults
+            .delete_deferred_peel_generation_if_tail_empty(&group_id, None, Some(page1[1].0))
+            .unwrap()
+    );
+
+    let page2 = faults
+        .list_deferred_message_metadata_page(&group_id, Some(page1[1].0), 2)
+        .unwrap();
+    assert_eq!(page2.len(), 1);
+    assert!(
+        faults
+            .delete_deferred_peel_generation_if_tail_empty(&group_id, None, Some(page2[0].0))
+            .unwrap()
+    );
+    assert!(
+        faults
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Queued output must not turn background recovery into a four-row foreground

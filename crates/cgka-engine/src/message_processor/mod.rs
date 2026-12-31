@@ -381,8 +381,9 @@ pub(crate) struct DeferredPeelGroupState {
     /// Pruned against retained rows each slice and cleared when the sweep ends.
     pub(crate) confirmation_replay_visited: HashSet<MessageId>,
     /// Cached count of retained `PeelDeferred` rows backing the flood cap.
-    /// Refreshed from storage on every sweep; adjusted at the deferral /
-    /// terminal transition sites in between.
+    /// Refreshed from storage whenever a sweep loads the complete backlog
+    /// (neither resumed from cursor nor truncated); adjusted at the deferral
+    /// and terminal transition sites in between.
     deferred_rows: usize,
     /// Encoded payload bytes held by those rows.
     deferred_bytes: usize,
@@ -3045,7 +3046,7 @@ impl<S: StorageProvider> Engine<S> {
                 tracked.max(page_len)
             }
         };
-        let note = |engine: &mut Self, attempted, page_len, outcome| {
+        let note = |engine: &mut Self, attempted, page_len, outcome| -> usize {
             let backlog = tracked_backlog(engine, page_len);
             engine.note_foreground_deferred_phase(
                 sweep_started,
@@ -3054,6 +3055,7 @@ impl<S: StorageProvider> Engine<S> {
                 backlog,
                 outcome,
             );
+            backlog
         };
         let exhausted = |engine: &mut Self, page_len| {
             note(engine, 0, page_len, Outcome::BudgetExhausted);
@@ -3082,13 +3084,13 @@ impl<S: StorageProvider> Engine<S> {
                 DeferredPeelWorkStatus::Pending
             }
         };
-        let note_finished = |engine: &mut Self, attempted, backlog, status| {
+        let note_finished = |engine: &mut Self, attempted, backlog, status| -> usize {
             let outcome = if status == DeferredPeelWorkStatus::BudgetExhausted {
                 Outcome::BudgetExhausted
             } else {
                 Outcome::Completed
             };
-            note(engine, attempted, backlog, outcome);
+            note(engine, attempted, backlog, outcome)
         };
         // Durably blocked: quarantined or halted Unrecoverable. This is the
         // same question `ensure_peel_deferred_usage_initialized` asks when it
@@ -3480,7 +3482,11 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 finish_one_background_row = false;
                 execution.consume_row();
-                let record = self.storage.get_message(&metadata.id)?;
+                let record = match self.storage.get_message(&metadata.id) {
+                    Ok(record) => record,
+                    Err(StorageError::NotFound) => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 if record.state == MessageState::PeelDeferred
                     && record.epoch == metadata.epoch
                     && record.deferred_peel == metadata.deferred_peel
@@ -3736,7 +3742,11 @@ impl<S: StorageProvider> Engine<S> {
                     }
                     finish_one_background_row = false;
                     execution.consume_row();
-                    let record = self.storage.get_message(&metadata.id)?;
+                    let record = match self.storage.get_message(&metadata.id) {
+                        Ok(record) => record,
+                        Err(StorageError::NotFound) => continue,
+                        Err(error) => return Err(error.into()),
+                    };
                     if record.state == MessageState::PeelDeferred
                         && record.epoch == metadata.epoch
                         && record.deferred_peel == metadata.deferred_peel
@@ -4007,12 +4017,27 @@ impl<S: StorageProvider> Engine<S> {
                 contexts_invalidated = true;
                 break;
             }
+            let record = match self.storage.get_message(&metadata.id) {
+                Ok(record) => record,
+                Err(StorageError::NotFound) => {
+                    any_cas_miss = true;
+                    continue;
+                }
+                Err(error) => {
+                    note(self, attempted, total, Outcome::Error);
+                    return Err(error.into());
+                }
+            };
+            let Some(lifecycle) = record.deferred_peel.as_ref().filter(|lifecycle| {
+                record.state == MessageState::PeelDeferred
+                    && record.group_id == *group_id
+                    && record.epoch == metadata.epoch
+                    && metadata.deferred_peel.as_ref() == Some(*lifecycle)
+            }) else {
+                any_cas_miss = true;
+                continue;
+            };
             finish_one_background_row = false;
-            let record = self.storage.get_message(&metadata.id)?;
-            let lifecycle = record
-                .deferred_peel
-                .as_ref()
-                .expect("deferred lifecycle normalized before sweep");
             let residence_expired = expired(lifecycle);
             let over_retry_budget = lifecycle.live_context_attempts >= retry_budget;
             execution.consume_row();
@@ -4108,8 +4133,8 @@ impl<S: StorageProvider> Engine<S> {
 
         let final_fingerprint = self.deferred_peel_context(group_id)?.full;
         let storage_gen_after = self.storage.deferred_peel_metadata_generation()?;
-        let gen_changed =
-            any_cas_miss || storage_gen_before.is_none() || storage_gen_after != storage_gen_before;
+        let gen_changed = any_cas_miss
+            || (storage_gen_before.is_some() && storage_gen_after != storage_gen_before);
         let context_changed =
             contexts_invalidated || final_fingerprint != context.full || gen_changed;
 
@@ -4217,8 +4242,7 @@ impl<S: StorageProvider> Engine<S> {
             .deferred_peel
             .get(group_id)
             .map_or(0, |state| state.deferred_rows) as u64;
-        note_finished(self, attempted, total, status);
-        let authoritative_backlog = tracked_backlog(self, total);
+        let authoritative_backlog = note_finished(self, attempted, total, status);
         tracing::info!(
             target: "cgka_engine::message_processor",
             method = "retry_deferred_peels",

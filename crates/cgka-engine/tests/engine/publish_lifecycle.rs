@@ -1874,6 +1874,7 @@ impl GroupStorage for FaultStorage {
 
 impl MessageStorage for FaultStorage {
     forward_message_records!();
+    forward_message_records!(deferred_metadata);
     forward_sqlite! {
         fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
         fn put_pending_application_event(
@@ -1888,10 +1889,6 @@ impl MessageStorage for FaultStorage {
             name: &str,
         ) -> StorageResult<()>;
         fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
-        fn list_deferred_message_metadata(
-            &self,
-            group_id: &GroupId,
-        ) -> StorageResult<Vec<cgka_traits::message::DeferredMessageMetadata>>;
         fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
     }
 

@@ -508,8 +508,9 @@ persisted lifecycle fields, alternates query order, and writes ten warmed sample
 private JSON file. Reported blob bytes count full-record values materialized in Rust, excluding SQLite pages, metadata
 values, and filesystem cache. It measures storage enumeration, not retained MLS context construction or scheduler
 wake pressure, and asserts no timing threshold. A 2026-09-06 local run with 4,096 processed plus 2,048 deferred rows
-took about 29.8 ms for the full-row query versus 15.1 ms for metadata, avoiding 8 MiB of payload copies per query. The
-query still enumerates all deferred metadata so an unattempted row beyond a previously attempted prefix stays visible.
+took about 29.8 ms for the full-row query versus 15.1 ms for metadata, avoiding 8 MiB of payload copies per query. This
+benchmark measures the full-list `list_deferred_message_metadata` query; live deferred-peel sweeps now paginate bounded
+slices through `list_deferred_message_metadata_page` and track progress via cursor and generation checks.
 
 
 Media upgrades 0104 and 0105 preserve existing payload pages during account open. Retained legacy bodies gain a sentinel length column with validation/accounting on mutation; they retain the legacy byte-array bound, while larger files use the chunk tables. Already-upgraded stores keep their compatible physical layout. Partial upgrades replace only parent metadata: the migration runner suspends connection-local foreign-key enforcement before BEGIN, validates the affected parent/child references before commit, and restores the original setting on success, rollback and unwind. Checkpoint chunks are preserved in place; no migration ledger is relabeled. Optional encrypted-open observation reports fixed phases and schema numbers without paths, SQL, keys or user data.

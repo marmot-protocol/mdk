@@ -2597,34 +2597,132 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         after_cursor: Option<(u64, u64)>,
         limit: usize,
     ) -> StorageResult<Vec<((u64, u64), DeferredMessageMetadata)>> {
-        if self.lock_marmot().messages.entries.is_empty() {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let overlay = self.lock_marmot().messages.clone();
+        if overlay.entries.is_empty() {
             return self
                 .base
                 .list_deferred_message_metadata_page(group_id, after_cursor, limit);
         }
-        if limit == 0 {
-            return Ok(Vec::new());
+
+        // Preserve the backing store's `(epoch, insert_order)` cursor domain
+        // across overlay mutations so a mid-sweep write never flips cursors
+        // from SQLite rowids to synthetic indices and silently skips pages.
+        // Assign overlay-only rows stable synthetic orders from their
+        // append-only `overlay.order` slot index above `i64::MAX`, so deleting
+        // an overlay-added row never shifts later overlay rows backward across
+        // an already-returned cursor. Merge bounded base pages with the sorted
+        // overlay-only tail and stop as soon as `limit` items are collected.
+        const OVERLAY_ORDER_BASE: u64 = (i64::MAX as u64) + 1;
+        let mut overlay_only: Vec<((u64, u64), DeferredMessageMetadata)> = Vec::new();
+        for (slot_idx, id) in overlay.order.iter().enumerate() {
+            let Some(Some(record)) = overlay.entries.get(id) else {
+                continue;
+            };
+            if record.group_id != *group_id || record.state != MessageState::PeelDeferred {
+                continue;
+            }
+            let kept_at_base_position = match self.base.get_message(id) {
+                Ok(base_rec) => {
+                    base_rec.group_id == *group_id
+                        && base_rec.state == MessageState::PeelDeferred
+                        && base_rec.epoch == record.epoch
+                }
+                Err(StorageError::NotFound) => false,
+                Err(error) => return Err(error),
+            };
+            if kept_at_base_position {
+                continue;
+            }
+            let cursor = (
+                record.epoch.0,
+                OVERLAY_ORDER_BASE.saturating_add(slot_idx as u64),
+            );
+            if after_cursor.is_none_or(|after| cursor > after) {
+                overlay_only.push((cursor, DeferredMessageMetadata::from(record.clone())));
+            }
         }
-        let mut indexed: Vec<((u64, u64), DeferredMessageMetadata)> = self
-            .list_deferred_message_metadata(group_id)?
-            .into_iter()
-            .enumerate()
-            .map(|(idx, record)| ((record.epoch.0, (idx as u64).saturating_add(1)), record))
-            .collect();
-        indexed.sort_by_key(|(cursor, _)| *cursor);
-        Ok(indexed
-            .into_iter()
-            .filter(|(cursor, _)| after_cursor.is_none_or(|after| *cursor > after))
-            .take(limit)
-            .collect())
+        overlay_only.sort_by_key(|(cursor, _)| *cursor);
+
+        let page_size = limit.clamp(16, 256);
+        let mut base_cursor = after_cursor.map(|(epoch, order)| {
+            if order >= OVERLAY_ORDER_BASE {
+                (epoch, i64::MAX as u64)
+            } else {
+                (epoch, order)
+            }
+        });
+        let mut base_buf = std::collections::VecDeque::new();
+        let mut base_exhausted = false;
+        let mut overlay_idx = 0usize;
+        let mut result = Vec::with_capacity(limit);
+
+        while result.len() < limit {
+            while base_buf.is_empty() && !base_exhausted {
+                let raw = self.base.list_deferred_message_metadata_page(
+                    group_id,
+                    base_cursor,
+                    page_size,
+                )?;
+                if raw.is_empty() {
+                    base_exhausted = true;
+                    break;
+                }
+                let raw_len = raw.len();
+                base_cursor = raw.last().map(|(cursor, _)| *cursor);
+                for (cursor, meta) in raw {
+                    if after_cursor.is_some_and(|after| cursor <= after) {
+                        continue;
+                    }
+                    match overlay.entries.get(&meta.id) {
+                        None => base_buf.push_back((cursor, meta)),
+                        Some(None) => {}
+                        Some(Some(record)) => {
+                            if record.group_id == *group_id
+                                && record.state == MessageState::PeelDeferred
+                                && record.epoch.0 == cursor.0
+                            {
+                                base_buf.push_back((
+                                    cursor,
+                                    DeferredMessageMetadata::from(record.clone()),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if raw_len < page_size {
+                    base_exhausted = true;
+                }
+            }
+
+            match (base_buf.front(), overlay_only.get(overlay_idx)) {
+                (Some((base_c, _)), Some((ov_c, _))) => {
+                    if base_c <= ov_c {
+                        result.push(base_buf.pop_front().unwrap());
+                    } else {
+                        result.push(overlay_only[overlay_idx].clone());
+                        overlay_idx += 1;
+                    }
+                }
+                (Some(_), None) => result.push(base_buf.pop_front().unwrap()),
+                (None, Some(_)) => {
+                    result.push(overlay_only[overlay_idx].clone());
+                    overlay_idx += 1;
+                }
+                (None, None) => break,
+            }
+        }
+
+        Ok(result)
     }
 
     fn deferred_peel_metadata_generation(&self) -> StorageResult<Option<(u64, u64)>> {
-        if self.lock_marmot().messages.entries.is_empty() {
-            self.base.deferred_peel_metadata_generation()
-        } else {
-            Ok(None)
-        }
+        // Overlay mutations do not advance `base`'s overwrite generation, so
+        // return `None` consistently rather than flipping from `Some` to
+        // `None` on the first overlay write.
+        Ok(None)
     }
 
     fn update_deferred_peel_lifecycle(
@@ -4357,5 +4455,216 @@ mod tests {
             base.deferred_peel_generation(&group_id).unwrap().is_some(),
             "base generation barrier must remain untouched"
         );
+    }
+
+    #[test]
+    fn overlay_deferred_metadata_page_preserves_sqlite_cursor_domain_across_mutations() {
+        let base = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let group_id = GroupId::new(vec![0xBC; 32]);
+        base.put_group_keeping_roster(&cgka_traits::group::Group {
+            id: group_id.clone(),
+            name: "overlay-paging-test".into(),
+            description: String::new(),
+            epoch: EpochId(2),
+            members: Vec::new(),
+            required_capabilities: cgka_traits::capabilities::GroupCapabilities::default(),
+            protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: EpochId(0),
+            local_copy_install_epoch: EpochId(0),
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
+        })
+        .unwrap();
+
+        // Advance SQLite `insert_order` past the page size (`4`) before
+        // inserting the `PeelDeferred` rows so base cursors far exceed `1..=N`.
+        for idx in 0..80u8 {
+            let dummy_id = MessageId::new(vec![0x01, idx]);
+            base.put_message(&MessageRecord {
+                id: dummy_id.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(1),
+                payload: b"prior-row".to_vec(),
+                state: MessageState::Processed,
+                deferred_peel: None,
+            })
+            .unwrap();
+            base.delete_message(&dummy_id).unwrap();
+        }
+
+        let lifecycle = |attempts| cgka_traits::message::DeferredPeelLifecycle {
+            first_observed_wall_ms: 1_000,
+            wall_high_water_ms: 1_000,
+            clock_instance_id: 1,
+            residence_deadline_monotonic_ms: 10_000,
+            residence_deadline_wall_ms: 11_000,
+            distinct_context_attempts: attempts,
+            live_context_attempts: attempts,
+            last_context_fingerprint: None,
+            last_live_context_fingerprint: None,
+        };
+        let base_ids: Vec<MessageId> = (0..10u8)
+            .map(|idx| {
+                let id = MessageId::new(vec![0xEE, idx]);
+                base.put_message(&MessageRecord {
+                    id: id.clone(),
+                    group_id: group_id.clone(),
+                    epoch: EpochId(2),
+                    payload: format!("deferred-{idx}").into_bytes(),
+                    state: MessageState::PeelDeferred,
+                    deferred_peel: Some(lifecycle(0)),
+                })
+                .unwrap();
+                id
+            })
+            .collect();
+        base.put_deferred_peel_generation(&DeferredPeelGeneration {
+            group_id: group_id.clone(),
+            context_fingerprint: [0x22; 32],
+        })
+        .unwrap();
+
+        OverlayStorage::run_read_only(&base, |overlay| -> StorageResult<()> {
+            assert_eq!(overlay.deferred_peel_metadata_generation()?, None);
+
+            // Page 1 reads directly from SQLite base while overlay is clean.
+            let page1 = overlay.list_deferred_message_metadata_page(&group_id, None, 4)?;
+            assert_eq!(page1.len(), 4);
+            assert!(
+                page1[0].0.1 > 80,
+                "base SQLite insert_order must exceed page size and synthetic 1..=N"
+            );
+            let page1_ids: Vec<_> = page1.iter().map(|(_, m)| m.id.clone()).collect();
+            assert_eq!(page1_ids, base_ids[0..4]);
+            let page1_tail = page1.last().unwrap().0;
+
+            // Mutate page 1 in the overlay: update row 0, delete row 1, and
+            // add a new deferred row in epoch 2.
+            let updated_lc = lifecycle(1);
+            assert!(overlay.update_deferred_peel_lifecycle(
+                &base_ids[0],
+                &group_id,
+                EpochId(2),
+                Some(b"deferred-0"),
+                Some(&lifecycle(0)),
+                &updated_lc,
+            )?);
+            assert!(overlay.delete_deferred_peel_message_if_matches(
+                &base_ids[1],
+                &group_id,
+                EpochId(2),
+                b"deferred-1",
+                Some(&lifecycle(0)),
+            )?);
+            let added_id = MessageId::new(vec![0xFF, 0x01]);
+            let added_id_b = MessageId::new(vec![0xFF, 0x02]);
+            overlay.put_message(&MessageRecord {
+                id: added_id.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"overlay-added-a".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(0)),
+            })?;
+            overlay.put_message(&MessageRecord {
+                id: added_id_b.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"overlay-added-b".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(0)),
+            })?;
+            assert_eq!(overlay.deferred_peel_metadata_generation()?, None);
+
+            // Barrier must NOT falsely clear after page 1 when pages 2..3 remain.
+            assert!(!overlay.delete_deferred_peel_generation_if_tail_empty(
+                &group_id,
+                None,
+                Some(page1_tail),
+            )?);
+
+            // Page 2 and page 3 must resume seamlessly from `page1_tail`
+            // without skipping any remaining base rows or the overlay rows.
+            let page2 =
+                overlay.list_deferred_message_metadata_page(&group_id, Some(page1_tail), 4)?;
+            assert_eq!(
+                page2.iter().map(|(_, m)| m.id.clone()).collect::<Vec<_>>(),
+                base_ids[4..8]
+            );
+            let page2_tail = page2.last().unwrap().0;
+
+            // Read 3 rows so `added_id` is returned while `added_id_b` remains
+            // past the cursor, then delete `added_id` and verify `added_id_b`
+            // keeps its synthetic slot cursor and keeps the barrier armed.
+            let page3 =
+                overlay.list_deferred_message_metadata_page(&group_id, Some(page2_tail), 3)?;
+            assert_eq!(
+                page3.iter().map(|(_, m)| m.id.clone()).collect::<Vec<_>>(),
+                vec![base_ids[8].clone(), base_ids[9].clone(), added_id.clone()]
+            );
+            let page3_tail = page3.last().unwrap().0;
+
+            overlay.delete_message(&added_id)?;
+            assert!(!overlay.delete_deferred_peel_generation_if_tail_empty(
+                &group_id,
+                None,
+                Some(page3_tail),
+            )?);
+            let page4 =
+                overlay.list_deferred_message_metadata_page(&group_id, Some(page3_tail), 4)?;
+            assert_eq!(
+                page4.iter().map(|(_, m)| m.id.clone()).collect::<Vec<_>>(),
+                vec![added_id_b.clone()]
+            );
+            let page4_tail = page4.last().unwrap().0;
+
+            // Barrier clears only once the true tail is empty.
+            assert!(overlay.delete_deferred_peel_generation_if_tail_empty(
+                &group_id,
+                None,
+                Some(page4_tail),
+            )?);
+            assert!(overlay.deferred_peel_generation(&group_id)?.is_none());
+
+            // Re-scanning from the beginning reflects the overlay update and
+            // deletion while preserving base cursors for surviving rows.
+            let updated_page1 = overlay.list_deferred_message_metadata_page(&group_id, None, 4)?;
+            assert_eq!(
+                updated_page1
+                    .iter()
+                    .map(|(_, m)| m.id.clone())
+                    .collect::<Vec<_>>(),
+                vec![
+                    base_ids[0].clone(),
+                    base_ids[2].clone(),
+                    base_ids[3].clone(),
+                    base_ids[4].clone(),
+                ]
+            );
+            assert_eq!(updated_page1[0].0, page1[0].0);
+            assert_eq!(
+                updated_page1[0]
+                    .1
+                    .deferred_peel
+                    .as_ref()
+                    .unwrap()
+                    .distinct_context_attempts,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(base.count_deferred_messages(&group_id).unwrap(), 10);
+        assert!(base.deferred_peel_generation(&group_id).unwrap().is_some());
     }
 }

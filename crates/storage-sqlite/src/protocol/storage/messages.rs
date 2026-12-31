@@ -625,7 +625,7 @@ impl MessageStorage for SqliteAccountStorage {
         let state_i64 = message_state_to_i64(MessageState::PeelDeferred);
         let conn = self.lock()?;
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM cgka_messages WHERE group_id = ?1 AND state = ?2",
                 params![group_id.as_slice(), state_i64],
                 |row| row.get(0),
