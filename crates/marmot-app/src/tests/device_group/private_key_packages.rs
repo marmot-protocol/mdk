@@ -4592,3 +4592,303 @@ async fn delayed_refusal_with_transient_carrier_lookup_failure_holds_carrier_unt
     devices.phone.run_due_maintenance().await.unwrap();
     assert!(devices.phone.state_group_record(&chat).is_some());
 }
+
+/// When a pre-publication pinned send error (`AppMessageEpochMismatch`) hits a
+/// transient storage failure while clearing the stored carrier, no publication
+/// occurred and no retained refusal batch will settle the carrier. The
+/// in-flight marker must still be removed so the next pass clears the stale
+/// carrier and sends the Welcome cleanly instead of stranding it until restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_publication_epoch_mismatch_with_carrier_clear_failure_does_not_strand_welcome() {
+    let (mut devices, device_group, [chat]) = tagging_devices_with_chats::<1>().await;
+    add_the_phone_unpublished(&mut devices, &chat).await;
+    let [pending] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    assert_eq!(pending.carrier, None);
+
+    // Deliver a peer commit on the device group held in the convergence
+    // quiescence window, then drop quiescence to 0 ms so the pinned 461 send
+    // folds the commit and returns `AppMessageEpochMismatch` before publishing.
+    let settling = |ms| CanonicalizationPolicy {
+        settlement_quiescence_ms: ms,
+        ..CanonicalizationPolicy::default()
+    };
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(3_600_000))
+        .unwrap();
+    let epoch_before = devices
+        .laptop
+        .runtime
+        .group_record(&device_group)
+        .unwrap()
+        .epoch;
+    let mut cursor = published_count(&devices.relay);
+    devices
+        .phone
+        .runtime
+        .send(SendIntent::SelfUpdate {
+            group_id: device_group.clone(),
+        })
+        .await
+        .unwrap();
+    deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
+    assert_eq!(
+        devices
+            .laptop
+            .runtime
+            .group_record(&device_group)
+            .unwrap()
+            .epoch,
+        epoch_before,
+        "retained peer commit must stay folded-pending until the pinned send"
+    );
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(0))
+        .unwrap();
+
+    // Inject a transient storage failure only when clearing the stored carrier
+    // (`carrier: Some(_) -> None` strictly shrinks `payload`), allowing the
+    // initial carrier reservation (`None -> Some(_)`) to succeed.
+    let connection = account_database(&devices.laptop_app);
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_clear_carrier BEFORE UPDATE ON cgka_messages
+             WHEN OLD.id = X'{}' AND length(NEW.payload) < length(OLD.payload)
+             BEGIN SELECT RAISE(ABORT, 'injected carrier clear failure'); END;",
+            hex::encode(pending.id.as_slice())
+        ))
+        .unwrap();
+
+    let published_before_send = published_count(&devices.relay);
+    devices.laptop.device_group_work_changed = false;
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(
+        devices
+            .laptop
+            .runtime
+            .group_record(&device_group)
+            .unwrap()
+            .epoch
+            > epoch_before,
+        "retained peer commit must have been folded during the pinned send"
+    );
+    assert_eq!(
+        published_count(&devices.relay),
+        published_before_send,
+        "pre-publication epoch mismatch must not publish a 461"
+    );
+    let [still_carried] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    let carrier = still_carried
+        .carrier
+        .expect("injected clear failure must leave the stored carrier set");
+    assert!(
+        !devices.laptop.sibling_welcome_carriers.contains(&carrier),
+        "pre-publication error must remove the in-flight marker even when clearing the stored carrier fails"
+    );
+    assert!(devices.laptop.sibling_welcome_carriers.is_empty());
+    assert!(
+        devices.laptop.device_group_work_changed,
+        "failed carrier clear must still mark device_group_work_changed for retry"
+    );
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (true, None),
+        "Welcome with an unexposed stale carrier and no in-flight marker must stay owed"
+    );
+
+    // Once storage recovers, the next pass clears the stale carrier and sends
+    // the Welcome cleanly.
+    connection
+        .execute_batch("DROP TRIGGER fail_clear_carrier")
+        .unwrap();
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(
+        owed(&devices.laptop).is_empty(),
+        "next pass must clear the stale carrier and send the Welcome cleanly"
+    );
+    assert!(devices.laptop.sibling_welcome_carriers.is_empty());
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    assert_eq!(stashed(&devices.phone), 1);
+    devices.phone.run_due_maintenance().await.unwrap();
+    assert!(devices.phone.state_group_record(&chat).is_some());
+}
+
+/// After a process restart (`sibling_welcome_carriers` starts empty), a
+/// resumed durable fanout that receives a terminal refusal and hits one
+/// transient carrier lookup failure inside `settle_sibling_welcome_carriers`
+/// must still hold its carrier in `sibling_welcome_carriers` so an intervening
+/// `send_owed_sibling_welcomes` pass cannot clear it and bypass the 60-second
+/// refusal backoff before retained bookkeeping replays. Unmatched
+/// non-sibling-welcome device-group messages must also be removed once lookup
+/// succeeds so `sibling_welcome_carriers` never leaks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_restart_refusal_with_carrier_lookup_failure_holds_carrier_until_settled() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, group, [chat]) =
+        tagging_devices_with_chats_and_clock::<1>(Some(clock.clone())).await;
+    add_the_phone_unpublished(&mut devices, &chat).await;
+    let [pending] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+
+    // First send stays in flight on an unavailable relay.
+    devices.relay.fail_publishes_as_unavailable();
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    let [carried] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    let carrier = carried
+        .carrier
+        .clone()
+        .expect("unavailable publish must leave carrier in flight");
+    assert!(devices.laptop.sibling_welcome_carriers.contains(&carrier));
+
+    // Reopen laptop as a fresh post-restart client with empty in-memory
+    // `sibling_welcome_carriers` before resuming durable outbound fanouts.
+    let Devices {
+        _dirs,
+        relay,
+        phone_app: _phone_app,
+        laptop_app,
+        mut phone,
+        laptop,
+        ..
+    } = devices;
+    drop(laptop);
+    let mut laptop = laptop_app.client("alice").await.unwrap();
+    assert!(
+        laptop.sibling_welcome_carriers.is_empty(),
+        "post-restart client must start with an empty sibling_welcome_carriers set"
+    );
+    assert_eq!(laptop.runtime.device_tag_group(), Some(&group));
+    let [persisted] = <[_; 1]>::try_from(owed(&laptop)).unwrap();
+    assert_eq!(persisted.carrier.as_deref(), Some(carrier.as_slice()));
+
+    // Resumed fanout receives a terminal refusal, but carrier lookup fails once.
+    clock.advance_secs(60);
+    relay.allow_publishes();
+    relay.reject_next_publish();
+    let resumed = boxed(|| laptop.runtime.resume_outbound_fanouts())
+        .await
+        .unwrap();
+    assert!(
+        resumed.failed_app_messages.iter().any(|failed| {
+            failed.group_id == group
+                && hex::decode(&failed.app_event_id).ok().as_deref() == Some(carrier.as_slice())
+        }),
+        "resumed post-restart fanout must report terminal refusal for the carried 461"
+    );
+    laptop.fail_next_sibling_welcome_carrier_lookup = true;
+    assert!(
+        laptop
+            .observe_drained_session_events(&resumed)
+            .await
+            .is_err(),
+        "transient carrier lookup failure must retain post-restart refusal bookkeeping"
+    );
+    assert!(
+        !laptop.fail_next_sibling_welcome_carrier_lookup,
+        "injected carrier lookup failure must have fired"
+    );
+    assert!(
+        laptop.sibling_welcome_carriers.contains(&carrier),
+        "post-restart lookup failure must hold resumed carrier in sibling_welcome_carriers until settled"
+    );
+
+    // An intervening send pass before retained bookkeeping replays must not
+    // clear the stored carrier or bypass the 60 s refusal backoff.
+    let published_before_replay = published_count(&relay);
+    laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&relay),
+        published_before_replay,
+        "intervening pass must not bypass post-restart refusal backoff before settlement replays"
+    );
+    let [still_carried] = <[_; 1]>::try_from(owed(&laptop)).unwrap();
+    assert_eq!(still_carried.carrier.as_deref(), Some(carrier.as_slice()));
+    assert_eq!(
+        laptop.has_sendable_owed_sibling_welcomes(&[]).unwrap(),
+        (false, None),
+        "resumed carrier awaiting retained settlement must not report immediately sendable"
+    );
+
+    // Replaying retained bookkeeping settles the refused carrier, clears
+    // `sibling_welcome_carriers`, and records attempt 1 backoff (60 s) once.
+    let before_replay = laptop.wall_now_seconds();
+    laptop.drain_pending_session_events().await.unwrap();
+    assert!(laptop.pending_applied_effects.is_empty());
+    assert!(laptop.sibling_welcome_carriers.is_empty());
+    let [refused] = <[_; 1]>::try_from(owed(&laptop)).unwrap();
+    assert_eq!(refused.carrier, None);
+    let (attempts, retry_at) = laptop
+        .sibling_welcome_retry_at
+        .get(&pending.id)
+        .copied()
+        .expect("replayed post-restart refusal must record retry backoff");
+    assert_eq!(attempts, 1);
+    assert_eq!(retry_at, before_replay.saturating_add(60));
+    assert_eq!(
+        laptop.has_sendable_owed_sibling_welcomes(&[]).unwrap(),
+        (false, Some(retry_at)),
+        "backed-off Welcome must surface the 60 s wake timestamp"
+    );
+
+    laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&relay),
+        published_before_replay,
+        "immediate pass after replayed post-restart refusal must respect 60 s backoff"
+    );
+
+    // Unmatched non-sibling-welcome device-group messages must never leak into
+    // `sibling_welcome_carriers` after lookup succeeds (even after an earlier
+    // transient lookup failure).
+    let non_welcome_effects = marmot_session::AccountDeviceEffects {
+        published_app_messages: vec![marmot_session::PublishedApplicationMessage {
+            publication_observation: None,
+            group_id: group.clone(),
+            app_event_id: hex::encode([0xABu8; 32]),
+            message_id: MessageId::new(vec![9]),
+            source_epoch: cgka_traits::EpochId(0),
+            retention: cgka_traits::app_event::AppMessageRetentionDecision::new(10, 0),
+            authority: None,
+        }],
+        failed_app_messages: vec![marmot_session::FailedApplicationMessage {
+            group_id: group,
+            app_event_id: hex::encode([0xCDu8; 32]),
+            message_id: MessageId::new(vec![10]),
+            reason: "unrelated device-group message refused".into(),
+        }],
+        ..Default::default()
+    };
+    laptop.fail_next_sibling_welcome_carrier_lookup = true;
+    assert!(
+        laptop
+            .settle_sibling_welcome_carriers(&non_welcome_effects)
+            .is_err()
+    );
+    assert_eq!(laptop.sibling_welcome_carriers.len(), 2);
+    laptop
+        .settle_sibling_welcome_carriers(&non_welcome_effects)
+        .unwrap();
+    assert!(
+        laptop.sibling_welcome_carriers.is_empty(),
+        "unmatched non-sibling-welcome carriers must be removed once lookup succeeds"
+    );
+
+    clock.advance_secs(60);
+    laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(owed(&laptop).is_empty());
+    assert!(
+        !laptop.sibling_welcome_retry_at.contains_key(&pending.id),
+        "successful publish must clear sibling_welcome_retry_at"
+    );
+    deliver_all(&mut phone, &relay).await;
+    assert_eq!(stashed(&phone), 1);
+    phone.run_due_maintenance().await.unwrap();
+    assert!(phone.state_group_record(&chat).is_some());
+}

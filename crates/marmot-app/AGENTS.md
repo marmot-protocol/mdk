@@ -460,8 +460,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   carrier's outcome without starting a new delivery; one that reports it failed, or a send that errs, leaves it owed
   for the next pass, while an all-relays-refused `Ok(false)` send backs off exponentially (`60 s -> 4 m -> 16 m -> 1 h`)
   rather than retrying every 15 s. Each carrier stays in the in-flight set until its carrier lookup and settlement
-  succeed (or until the direct send caller handles `Ok(false)`/`Err`), and refusal backoff is recorded once by
-  whichever path clears the stored carrier. A carrier absent from that set still keeps its Welcome association while its durable
+  succeed (`settle_sibling_welcome_carriers` adds every batch carrier before the fallible lookup so post-restart resumed
+  fanouts stay protected across lookup failures, and removes unmatched and settled carriers once lookup and settlement
+  succeed) or until the direct send caller handles `Ok(false)` (retaining the marker if clearing the stored carrier
+  fails so retained refusal bookkeeping replays) or `Err` (always removing the marker so a pre-publication error cannot
+  strand the Welcome), and refusal backoff is recorded once by whichever path clears the stored carrier. A carrier
+  absent from that set still keeps its Welcome association while its durable
   fanout has outstanding targets; only one with no outstanding fanout is cleared for another send. Never send a
   delivered one again before D100's heartbeat boundary. `sibling_welcome_resends` owns one timing row per original
   Welcome: the latest carrier's immutable first actual accepted-publication time and prepared-carrier high-water.

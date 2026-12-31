@@ -1482,10 +1482,16 @@ impl AppClient {
                 sent += 1;
                 continue;
             }
-            let cleared = self
-                .runtime
-                .sibling_welcome_send_failed(&owed.id, &carrier)?;
-            self.sibling_welcome_carriers.remove(&carrier);
+            let cleared = self.runtime.sibling_welcome_send_failed(&owed.id, &carrier);
+            // Keep the in-flight marker across a failed clear only for
+            // `Ok(false)` (where a retained effects batch will replay and
+            // settle the refusal with backoff). On `Err`, no retained refusal
+            // batch will clear the marker; leaving it set would strand the
+            // Welcome until restart.
+            if result.is_err() || cleared.is_ok() {
+                self.sibling_welcome_carriers.remove(&carrier);
+            }
+            let cleared = cleared?;
             if matches!(result, Ok(false)) {
                 // Record refusal backoff only when this call clears the stored
                 // carrier; `settle_sibling_welcome_carriers` records it when
@@ -1711,9 +1717,11 @@ impl AppClient {
     /// Settle every sibling Welcome a 461 in `effects` carried: delivered
     /// once published, owed again once it reached no one. A 461 goes only
     /// to the device group this device tags from, so effects from other
-    /// groups read nothing. Each carrier stays in the in-flight set until the
-    /// carrier lookup and its settlement succeed, and refusal backoff is
-    /// recorded only when settlement clears the stored carrier.
+    /// groups read nothing. Each carrier is held in the in-flight set before
+    /// the fallible lookup (including post-restart resumed fanouts) until the
+    /// lookup and its settlement succeed, unmatched non-Welcome carriers are
+    /// removed once lookup succeeds, and refusal backoff is recorded only
+    /// when settlement clears the stored carrier.
     pub(crate) fn settle_sibling_welcome_carriers(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
@@ -1723,6 +1731,9 @@ impl AppClient {
         else {
             return Ok(());
         };
+        for carrier in published.iter().chain(&failed) {
+            self.sibling_welcome_carriers.insert(carrier.clone());
+        }
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_sibling_welcome_carrier_lookup) {
             return Err(StorageError::Busy(
@@ -1758,11 +1769,12 @@ impl AppClient {
                 self.runtime.sibling_welcome_delivered(&id, &carrier)?;
                 self.sibling_welcome_retry_at.remove(&id);
                 self.sibling_welcome_carriers.remove(&carrier);
-            } else if failed.contains(&carrier)
-                && self.runtime.sibling_welcome_send_failed(&id, &carrier)?
-            {
+            } else if failed.contains(&carrier) {
+                let cleared = self.runtime.sibling_welcome_send_failed(&id, &carrier)?;
                 self.sibling_welcome_carriers.remove(&carrier);
-                self.record_sibling_welcome_refusal_backoff(&id);
+                if cleared {
+                    self.record_sibling_welcome_refusal_backoff(&id);
+                }
             }
         }
         Ok(())
