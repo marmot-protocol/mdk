@@ -1258,7 +1258,12 @@ fn merge_records<K: Eq + Hash, V: Clone>(
 #[derive(Clone)]
 struct OrderedOverlay<K, V> {
     entries: HashMap<K, Option<V>>,
-    order: Vec<K>,
+    /// Append-only slot list preserving deterministic insertion order and
+    /// monotonic synthetic cursor slots. Deletions clear their slot to `None`
+    /// so later entries never shift backward and reinserts append a fresh slot
+    /// without duplicating keys.
+    order: Vec<Option<K>>,
+    order_slots: HashMap<K, usize>,
 }
 
 impl<K, V> Default for OrderedOverlay<K, V> {
@@ -1266,17 +1271,26 @@ impl<K, V> Default for OrderedOverlay<K, V> {
         Self {
             entries: HashMap::new(),
             order: Vec::new(),
+            order_slots: HashMap::new(),
         }
     }
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> OrderedOverlay<K, V> {
     fn put(&mut self, id: K, record: &V) {
-        let entry = self.entries.entry(id);
-        if let std::collections::hash_map::Entry::Vacant(slot) = &entry {
-            self.order.push(slot.key().clone());
+        if !self.order_slots.contains_key(&id) {
+            let slot = self.order.len();
+            self.order.push(Some(id.clone()));
+            self.order_slots.insert(id.clone(), slot);
         }
-        entry.insert_entry(Some(record.clone()));
+        self.entries.insert(id, Some(record.clone()));
+    }
+
+    fn delete(&mut self, id: K) {
+        if let Some(slot) = self.order_slots.remove(&id) {
+            self.order[slot] = None;
+        }
+        self.entries.insert(id, None);
     }
 
     fn merge(
@@ -1289,7 +1303,7 @@ impl<K: Eq + Hash + Clone, V: Clone> OrderedOverlay<K, V> {
             return base;
         }
         let seen = apply_updates(&mut base, &self.entries, key, &include);
-        for id in self.order {
+        for id in self.order.into_iter().flatten() {
             if !seen.contains(&id)
                 && let Some(Some(record)) = self.entries.get(&id)
                 && include(record)
@@ -2446,7 +2460,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
     }
 
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
-        self.lock_marmot().messages.entries.insert(id.clone(), None);
+        self.lock_marmot().messages.delete(id.clone());
         Ok(())
     }
 
@@ -2617,7 +2631,10 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         // overlay-only tail and stop as soon as `limit` items are collected.
         const OVERLAY_ORDER_BASE: u64 = (i64::MAX as u64) + 1;
         let mut overlay_only: Vec<((u64, u64), DeferredMessageMetadata)> = Vec::new();
-        for (slot_idx, id) in overlay.order.iter().enumerate() {
+        for (slot_idx, slot) in overlay.order.iter().enumerate() {
+            let Some(id) = slot else {
+                continue;
+            };
             let Some(Some(record)) = overlay.entries.get(id) else {
                 continue;
             };
@@ -3051,10 +3068,7 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
     }
 
     fn delete_queued_outbound_intent(&self, id: &MessageId) -> StorageResult<()> {
-        self.lock_marmot()
-            .queued_intents
-            .entries
-            .insert(id.clone(), None);
+        self.lock_marmot().queued_intents.delete(id.clone());
         Ok(())
     }
 
@@ -3087,8 +3101,7 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
     fn delete_own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<()> {
         self.lock_marmot()
             .own_commit_intents
-            .entries
-            .insert(commit_id.clone(), None);
+            .delete(commit_id.clone());
         Ok(())
     }
 
@@ -3121,8 +3134,7 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
             .any(|c| &c.commit_id == commit_id);
         self.lock_marmot()
             .changes_not_delivered
-            .entries
-            .insert((group_id.clone(), commit_id.clone()), None);
+            .delete((group_id.clone(), commit_id.clone()));
         Ok(existed)
     }
 }
@@ -3170,8 +3182,7 @@ impl<S: StorageProvider> OutboundFanoutStorage for OverlayStorage<'_, S> {
     fn delete_outbound_fanout(&self, message_id: &MessageId) -> StorageResult<()> {
         self.lock_marmot()
             .outbound_fanouts
-            .entries
-            .insert(message_id.clone(), None);
+            .delete(message_id.clone());
         Ok(())
     }
 }
@@ -3360,7 +3371,7 @@ impl<S: StorageProvider> WelcomeStorage for OverlayStorage<'_, S> {
                     .ok_or(StorageError::NotFound)?,
             }
         };
-        self.lock_marmot().welcomes.entries.insert(id.clone(), None);
+        self.lock_marmot().welcomes.delete(id.clone());
         Ok(found)
     }
 
@@ -4666,5 +4677,213 @@ mod tests {
 
         assert_eq!(base.count_deferred_messages(&group_id).unwrap(), 10);
         assert!(base.deferred_peel_generation(&group_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn overlay_deferred_page_matches_list_messages_after_delete_and_reinsert() {
+        let base = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let group_id = GroupId::new(vec![0xBD; 32]);
+        let other_group_id = GroupId::new(vec![0xBE; 32]);
+        for gid in [&group_id, &other_group_id] {
+            base.put_group_keeping_roster(&cgka_traits::group::Group {
+                id: gid.clone(),
+                name: "overlay-tombstone-reinsert-test".into(),
+                description: String::new(),
+                epoch: EpochId(2),
+                members: Vec::new(),
+                required_capabilities: cgka_traits::capabilities::GroupCapabilities::default(),
+                protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
+                removed: false,
+                unrecoverable: false,
+                disbanded: None,
+                join_epoch: EpochId(0),
+                local_copy_install_epoch: EpochId(0),
+                self_removed_sibling_slots: Default::default(),
+                local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
+                device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: None,
+                reinit_origin: None,
+            })
+            .unwrap();
+        }
+
+        let lifecycle = |attempts| cgka_traits::message::DeferredPeelLifecycle {
+            first_observed_wall_ms: 1_000,
+            wall_high_water_ms: 1_000,
+            clock_instance_id: 1,
+            residence_deadline_monotonic_ms: 10_000,
+            residence_deadline_wall_ms: 11_000,
+            distinct_context_attempts: attempts,
+            live_context_attempts: attempts,
+            last_context_fingerprint: None,
+            last_live_context_fingerprint: None,
+        };
+
+        // Base has a same-group non-deferred row, a same-group deferred row,
+        // and a different-group non-deferred row.
+        let base_processed_id = MessageId::new(vec![0xAA, 0x01]);
+        base.put_message(&MessageRecord {
+            id: base_processed_id.clone(),
+            group_id: group_id.clone(),
+            epoch: EpochId(2),
+            payload: b"base-processed".to_vec(),
+            state: MessageState::Processed,
+            deferred_peel: None,
+        })
+        .unwrap();
+        let base_deferred_id = MessageId::new(vec![0xAA, 0x02]);
+        base.put_message(&MessageRecord {
+            id: base_deferred_id.clone(),
+            group_id: group_id.clone(),
+            epoch: EpochId(2),
+            payload: b"base-deferred".to_vec(),
+            state: MessageState::PeelDeferred,
+            deferred_peel: Some(lifecycle(0)),
+        })
+        .unwrap();
+        let cross_group_id = MessageId::new(vec![0xAA, 0x03]);
+        base.put_message(&MessageRecord {
+            id: cross_group_id.clone(),
+            group_id: other_group_id,
+            epoch: EpochId(2),
+            payload: b"other-group".to_vec(),
+            state: MessageState::Processed,
+            deferred_peel: None,
+        })
+        .unwrap();
+
+        OverlayStorage::run_read_only(&base, |overlay| -> StorageResult<()> {
+            // 1. Delete same-group non-deferred base row, then reinsert under
+            //    the same ID in `PeelDeferred`.
+            overlay.delete_message(&base_processed_id)?;
+            overlay.put_message(&MessageRecord {
+                id: base_processed_id.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"reborn-from-processed".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(1)),
+            })?;
+
+            // 2. Delete cross-group base row, then reinsert in `group_id` as
+            //    `PeelDeferred`.
+            overlay.delete_message(&cross_group_id)?;
+            overlay.put_message(&MessageRecord {
+                id: cross_group_id.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"reborn-from-other-group".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(2)),
+            })?;
+
+            // 3. Delete same-group deferred base row, then reinsert at the
+            //    same epoch as `PeelDeferred` (must appear once, not twice).
+            overlay.delete_message(&base_deferred_id)?;
+            overlay.put_message(&MessageRecord {
+                id: base_deferred_id.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"base-deferred-replaced".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(3)),
+            })?;
+
+            // 4. Insert two overlay-only deferred rows, delete the first, then
+            //    reinsert it so it moves after the second without duplicating.
+            let overlay_a = MessageId::new(vec![0xBB, 0x01]);
+            let overlay_b = MessageId::new(vec![0xBB, 0x02]);
+            overlay.put_message(&MessageRecord {
+                id: overlay_a.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"overlay-a-v1".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(0)),
+            })?;
+            overlay.put_message(&MessageRecord {
+                id: overlay_b.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"overlay-b".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(4)),
+            })?;
+            overlay.delete_message(&overlay_a)?;
+            overlay.put_message(&MessageRecord {
+                id: overlay_a.clone(),
+                group_id: group_id.clone(),
+                epoch: EpochId(2),
+                payload: b"overlay-a-v2".to_vec(),
+                state: MessageState::PeelDeferred,
+                deferred_peel: Some(lifecycle(5)),
+            })?;
+
+            // Drain bounded pages (`limit = 2`) to EOF and compare against
+            // `list_messages` filtered to `PeelDeferred` and `count_deferred_messages`.
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = overlay.list_deferred_message_metadata_page(&group_id, cursor, 2)?;
+                if page.is_empty() {
+                    break;
+                }
+                for (c, meta) in page {
+                    if let Some(prev) = cursor {
+                        assert!(
+                            c > prev,
+                            "cursors must strictly increase: {c:?} <= {prev:?}"
+                        );
+                    }
+                    cursor = Some(c);
+                    paged.push(meta);
+                }
+            }
+
+            let full_list: Vec<DeferredMessageMetadata> = overlay
+                .list_messages(&group_id, EpochId(0))?
+                .into_iter()
+                .filter(|r| r.state == MessageState::PeelDeferred)
+                .map(DeferredMessageMetadata::from)
+                .collect();
+            assert_eq!(overlay.count_deferred_messages(&group_id)?, full_list.len());
+            assert_eq!(paged.len(), full_list.len());
+
+            // Exact 1-to-1 metadata match with zero drops and zero duplicates.
+            let paged_by_id: HashMap<MessageId, DeferredMessageMetadata> =
+                paged.iter().cloned().map(|m| (m.id.clone(), m)).collect();
+            let full_by_id: HashMap<MessageId, DeferredMessageMetadata> = full_list
+                .iter()
+                .cloned()
+                .map(|m| (m.id.clone(), m))
+                .collect();
+            assert_eq!(
+                paged_by_id.len(),
+                paged.len(),
+                "paged result must have no duplicate IDs"
+            );
+            assert_eq!(paged_by_id, full_by_id);
+
+            // Overlay-only reinsert preserves deterministic post-tombstone order
+            // (`overlay_b` before reinserted `overlay_a`) in both readers.
+            let paged_pos_b = paged.iter().position(|m| m.id == overlay_b).unwrap();
+            let paged_pos_a = paged.iter().position(|m| m.id == overlay_a).unwrap();
+            assert!(paged_pos_b < paged_pos_a);
+            let full_pos_b = full_list.iter().position(|m| m.id == overlay_b).unwrap();
+            let full_pos_a = full_list.iter().position(|m| m.id == overlay_a).unwrap();
+            assert!(full_pos_b < full_pos_a);
+            Ok(())
+        })
+        .unwrap();
+
+        // Base storage must remain completely untouched.
+        assert_eq!(
+            base.get_message(&base_processed_id).unwrap().state,
+            MessageState::Processed
+        );
+        assert_eq!(base.count_deferred_messages(&group_id).unwrap(), 1);
     }
 }

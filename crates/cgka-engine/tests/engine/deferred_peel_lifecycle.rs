@@ -7810,3 +7810,223 @@ fn non_generation_backend_does_not_falsely_exhaust_budget_after_attempting_all_r
         "generation barrier must clear after background drain on non-generation backend"
     );
 }
+
+#[test]
+fn foreground_send_completes_when_only_first_page_needs_work_and_tail_pages_attempted() {
+    let client = build_budgeted_client(b"carol");
+    let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "fg-first-page-only");
+
+    // Retain > 64 deferred rows (2 pages: 64 + 16) and sweep them once so
+    // every row is normalized and marked attempted in the current context.
+    let total_rows = 80usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let wrapped = rewrap(template.clone(), format!("fg-first-page-only-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    for _ in 0..2 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "initial sweep must clear generation barrier once all 80 rows are attempted"
+    );
+
+    // Make only row 0 on page 1 need a retry in the unchanged context while
+    // every row on page 2 remains already attempted.
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .last_context_fingerprint = None;
+    storage.put_message(&row0).unwrap();
+
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    carol.set_foreground_deferred_peel_budget(1_000, 4);
+    let send_result = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "direct send when only page 1 needs work",
+        ))
+        .unwrap();
+    assert!(
+        matches!(send_result, SendResult::ApplicationMessage { .. }),
+        "foreground send must complete directly when only page 1 needs work and trailing pages are already attempted: got {send_result:?}"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        0,
+        "foreground send must not record ForegroundBudgetExhausted when trailing pages need no work"
+    );
+    assert_eq!(
+        peeler.gated_attempts(),
+        1,
+        "only the single unattempted row on page 1 must be peeled"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear once trailing pages are verified already attempted"
+    );
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        2
+    );
+    assert_eq!(
+        storage
+            .get_message(&ids[79])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1
+    );
+
+    // Negative check: when page 2 also contains an unattempted row, foreground
+    // must stop at page 2, keep the generation barrier armed, and queue the
+    // send rather than skipping page 2's work.
+    for target in [&ids[0], &ids[70]] {
+        let mut row = storage.get_message(target).unwrap();
+        row.deferred_peel
+            .as_mut()
+            .expect("lifecycle present")
+            .last_context_fingerprint = None;
+        storage.put_message(&row).unwrap();
+    }
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    let queued = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "queued send when page 2 also has unattempted work",
+        ))
+        .unwrap();
+    assert!(
+        matches!(queued, SendResult::Queued { .. }),
+        "foreground send must defer when page 2 still has unattempted work: got {queued:?}"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must stay armed while page 2 has unattempted work"
+    );
+    let drained = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(
+        matches!(drained.as_slice(), [SendResult::ApplicationMessage { .. }]),
+        "background drain must finish page 2 and drain queued send: got {drained:?}"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear after background drain finishes page 2"
+    );
+}
+
+#[test]
+fn deferred_peel_cutoff_delay_saves_continuation_after_rebasing_attempted_backlog() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static REBASE_PAGE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn count_page_queries(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && (sql.contains("epoch = ?3 AND insert_order > ?4") || sql.contains("epoch > ?3"))
+            && sql.contains("LIMIT")
+        {
+            REBASE_PAGE_QUERIES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    carol.set_deferred_peel_residence_ms(10_000);
+
+    // 4 pages (200 rows) all attempted in the unchanged context.
+    let template = send_app(&mut alice, &group_id, "cutoff-rebase-cont");
+    let total_rows = 200usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let wrapped = rewrap(template.clone(), format!("cutoff-rebase-cont-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    for _ in 0..4 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+
+    // Mark only row 0 as needing clock rebasing while preserving its current
+    // `last_context_fingerprint`.
+    let current_clock_id = storage
+        .get_message(&ids[1])
+        .unwrap()
+        .deferred_peel
+        .as_ref()
+        .unwrap()
+        .clock_instance_id;
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .clock_instance_id = current_clock_id.wrapping_add(1);
+    storage.put_message(&row0).unwrap();
+
+    clock.advance_ms(500);
+    let first_delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    assert!(
+        first_delay.is_some_and(|ms| ms > 0),
+        "rebasing an already-attempted row must preserve positive remaining delay, got {first_delay:?}"
+    );
+    assert_eq!(
+        storage
+            .get_message(&ids[0])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .clock_instance_id,
+        current_clock_id,
+        "readiness call must persist the rebased clock instance id"
+    );
+
+    // The next readiness call must reuse the saved continuation and hit EOF in
+    // at most 2 seek probes rather than rescanning all 4 attempted pages.
+    REBASE_PAGE_QUERIES.store(0, Ordering::SeqCst);
+    storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_page_queries))
+        .unwrap();
+    let second_delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert_eq!(second_delay, first_delay);
+    let second_queries = REBASE_PAGE_QUERIES.load(Ordering::SeqCst);
+    assert!(
+        second_queries <= 2,
+        "follow-up readiness call after rebasing must hit EOF via saved continuation (got {second_queries} page queries for 4-page backlog)"
+    );
+}

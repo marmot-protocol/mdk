@@ -819,12 +819,14 @@ impl ForegroundPeelBudget {
         }
     }
 
+    fn time_exhausted(&self, now: Duration) -> bool {
+        self.phase_started
+            .map_or(Duration::ZERO, |started| now.saturating_sub(started))
+            >= self.remaining_time
+    }
+
     fn exhausted(&self, now: Duration) -> bool {
-        self.rows_remaining == 0
-            || self
-                .phase_started
-                .map_or(Duration::ZERO, |started| now.saturating_sub(started))
-                >= self.remaining_time
+        self.rows_remaining == 0 || self.time_exhausted(now)
     }
 
     fn consume_row(&mut self) {
@@ -859,6 +861,13 @@ impl DeferredPeelExecution<'_> {
         match self {
             Self::Foreground(budget) => budget.rows_remaining,
             Self::Background { rows_remaining, .. } => *rows_remaining,
+        }
+    }
+
+    fn time_exhausted(&self, now: Duration) -> bool {
+        match self {
+            Self::Foreground(budget) => budget.time_exhausted(now),
+            Self::Background { deadline, .. } => deadline.is_some_and(|deadline| now >= deadline),
         }
     }
 
@@ -4131,12 +4140,76 @@ impl<S: StorageProvider> Engine<S> {
             last_finished_order = Some(order_key);
         }
 
-        let final_fingerprint = self.deferred_peel_context(group_id)?.full;
-        let storage_gen_after = self.storage.deferred_peel_metadata_generation()?;
-        let gen_changed = any_cas_miss
+        let mut final_fingerprint = self.deferred_peel_context(group_id)?.full;
+        let mut storage_gen_after = self.storage.deferred_peel_metadata_generation()?;
+        let mut gen_changed = any_cas_miss
             || (storage_gen_before.is_some() && storage_gen_after != storage_gen_before);
-        let context_changed =
+        let mut context_changed =
             contexts_invalidated || final_fingerprint != context.full || gen_changed;
+
+        // When a foreground slice finished the current page cleanly under an
+        // unchanged context with row and time allowance still available and
+        // more pages follow, scan trailing pages within the remaining time
+        // budget so an already-attempted suffix completes the generation and
+        // preserves the foreground handoff when no work remains (mdk#5205).
+        if matches!(execution, DeferredPeelExecution::Foreground(_))
+            && !context_changed
+            && !timed_out
+            && attempted < row_limit
+            && has_more_after_page
+        {
+            let mut scanned_tail = false;
+            loop {
+                if execution.time_exhausted(self.monotonic.elapsed()) {
+                    timed_out = true;
+                    break;
+                }
+                let mut next_page = self.storage.list_deferred_message_metadata_page(
+                    group_id,
+                    last_finished_order,
+                    page_limit,
+                )?;
+                scanned_tail = true;
+                if next_page.is_empty() {
+                    has_more_after_page = false;
+                    break;
+                }
+                let next_has_more = next_page.len() > scan_page_rows;
+                if next_has_more {
+                    next_page.truncate(scan_page_rows);
+                }
+                let all_already_attempted = next_page.iter().all(|(_, metadata)| {
+                    metadata.deferred_peel.as_ref().is_some_and(|lifecycle| {
+                        lifecycle.clock_instance_id == clock_id
+                            && lifecycle.last_context_fingerprint == Some(context.full)
+                            && !expired(lifecycle)
+                    })
+                });
+                if !all_already_attempted {
+                    break;
+                }
+                for (_, metadata) in &next_page {
+                    note_residence_deadline(&mut earliest_residence_deadline_ms, metadata);
+                }
+                last_finished_order = next_page
+                    .last()
+                    .map(|(order, _)| *order)
+                    .or(last_finished_order);
+                if !next_has_more {
+                    has_more_after_page = false;
+                    break;
+                }
+            }
+            if scanned_tail {
+                storage_gen_after = self.storage.deferred_peel_metadata_generation()?;
+                gen_changed = any_cas_miss
+                    || (storage_gen_before.is_some() && storage_gen_after != storage_gen_before);
+                if gen_changed {
+                    final_fingerprint = self.deferred_peel_context(group_id)?.full;
+                    context_changed = true;
+                }
+            }
+        }
 
         let mut has_remaining = if context_changed {
             !self
@@ -4743,16 +4816,14 @@ impl<S: StorageProvider> Engine<S> {
                 break;
             }
         }
-        let persisted_any = !to_persist.is_empty();
         if !self.persist_normalized_deferred_peel_lifecycles(group_id, &to_persist)? {
             if let Some(state) = self.deferred_peel.get_mut(group_id) {
                 state.retry_continuation = None;
             }
             return Ok(Some(0));
         }
-        if !persisted_any
-            && let (Some(fp), Some(after_order), Some(gen_token)) =
-                (fingerprint, last_scanned_order, storage_gen_before)
+        if let (Some(fp), Some(after_order), Some(gen_token)) =
+            (fingerprint, last_scanned_order, storage_gen_before)
             && self.storage.deferred_peel_metadata_generation()? == Some(gen_token)
         {
             self.deferred_peel
