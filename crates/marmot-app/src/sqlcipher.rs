@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use hkdf::Hkdf;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
@@ -274,7 +275,7 @@ impl MarmotApp {
             return read_sqlcipher_salt(&salt_path);
         }
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        UnwrapErr(SysRng).fill_bytes(&mut salt);
         publish_or_read_sqlcipher_salt(&salt_path, &salt)
     }
 
@@ -361,7 +362,7 @@ impl MarmotApp {
         }
 
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        UnwrapErr(SysRng).fill_bytes(&mut salt);
 
         if db_path.exists() {
             // Legacy (v1-keyed) database present: migrate it to the salted v2
@@ -905,7 +906,7 @@ mod tests {
         // Persist the v2 salt and drop the migration marker, mimicking the
         // crash window between salt-write and rekey-commit.
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        UnwrapErr(SysRng).fill_bytes(&mut salt);
         write_sqlcipher_salt(&sqlcipher_salt_path(&session_path), &salt).unwrap();
         write_sqlcipher_migration_marker(&sqlcipher_migration_marker_path(&session_path)).unwrap();
         assert!(sqlcipher_migration_marker_path(&session_path).exists());
@@ -1012,7 +1013,7 @@ mod tests {
         // Persist the v2 salt but write NO migration marker, exactly as the
         // pre-fix vulnerable code did before crashing mid-rekey.
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        UnwrapErr(SysRng).fill_bytes(&mut salt);
         write_sqlcipher_salt(&sqlcipher_salt_path(&session_path), &salt).unwrap();
         assert!(sqlcipher_salt_path(&session_path).exists());
         assert!(!sqlcipher_migration_marker_path(&session_path).exists());
@@ -1094,7 +1095,7 @@ mod tests {
         kind: SqlcipherDatabaseKind,
     ) {
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        UnwrapErr(SysRng).fill_bytes(&mut salt);
         write_sqlcipher_salt(&sqlcipher_salt_path(db_path), &salt).unwrap();
         let v2_key =
             SqlCipherKey::raw(*derive_sqlcipher_key_material(label, keys, &salt, kind).unwrap());
@@ -1250,7 +1251,7 @@ mod tests {
         let session_path = app.account_storage_path("alice");
         fs::create_dir_all(session_path.parent().unwrap()).unwrap();
         let mut salt = [0_u8; SQLCIPHER_SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
+        UnwrapErr(SysRng).fill_bytes(&mut salt);
         write_sqlcipher_salt(&sqlcipher_salt_path(&session_path), &salt).unwrap();
 
         let _ = app

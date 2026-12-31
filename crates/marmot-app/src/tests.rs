@@ -673,7 +673,7 @@ fn prepared_group_image_create_has_no_upload_phase_and_is_idempotent() {
 #[test]
 fn pre_upgrade_staged_prepared_group_image_is_sanitized_and_reencrypted_on_resume_after_restart() {
     use chacha20poly1305::aead::{Aead, Payload};
-    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
     use sha2::{Digest, Sha256};
 
     run_composed_app_runtime_test("prepared-group-image-pre-upgrade-exif", || async {
@@ -702,7 +702,7 @@ fn pre_upgrade_staged_prepared_group_image_is_sanitized_and_reencrypted_on_resum
         let old_ciphertext = ChaCha20Poly1305::new_from_slice(&old_key)
             .unwrap()
             .encrypt(
-                Nonce::from_slice(&old_nonce),
+                (&old_nonce).into(),
                 Payload {
                     msg: &raw_jpeg,
                     aad: &aad,

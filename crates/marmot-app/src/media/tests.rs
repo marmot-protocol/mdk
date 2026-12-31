@@ -6,8 +6,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::ChaCha20Poly1305;
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use url::Url;
 
 use super::blossom::{
@@ -746,8 +746,17 @@ fn spawn_hashing_upload_response(
         let mut headers = String::new();
         let content_length = upload_length(&mut stream, Some(&mut headers));
         let mut hash = Sha256::new();
-        let received = std::io::copy(&mut stream.by_ref().take(content_length), &mut hash)
-            .expect("read complete upload body");
+        let mut buf = [0u8; 8192];
+        let mut received = 0u64;
+        let mut limited = stream.by_ref().take(content_length);
+        loop {
+            let n = limited.read(&mut buf).expect("read complete upload body");
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            received += n as u64;
+        }
         assert_eq!(received, content_length);
         stream
             .get_mut()
@@ -4976,7 +4985,7 @@ pub(crate) fn attachment_worker_fixture_with_secret(
     let mut encrypted = plaintext.to_vec();
     ChaCha20Poly1305::new_from_slice(&key)
         .unwrap()
-        .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut encrypted)
+        .encrypt_in_place((&nonce).into(), &aad, &mut encrypted)
         .unwrap();
     (
         MediaAttachmentReference {

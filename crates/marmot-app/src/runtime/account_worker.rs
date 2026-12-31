@@ -47,8 +47,9 @@ use cgka_traits::GroupId;
 use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_AGENT_STREAM_START;
 use futures::FutureExt;
 use marmot_account::{AccountHomeError, AccountSetupKind, AccountSetupPhase, AccountSetupState};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 #[cfg(test)]
@@ -9021,7 +9022,7 @@ impl AccountWorkerReconnectBackoff {
 }
 
 fn account_worker_reconnect_jitter() -> Duration {
-    let jitter_ms = OsRng.next_u64() % (ACCOUNT_WORKER_RECONNECT_JITTER_MAX_MS + 1);
+    let jitter_ms = UnwrapErr(SysRng).next_u64() % (ACCOUNT_WORKER_RECONNECT_JITTER_MAX_MS + 1);
     Duration::from_millis(jitter_ms)
 }
 

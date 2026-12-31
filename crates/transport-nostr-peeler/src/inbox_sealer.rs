@@ -1208,7 +1208,7 @@ mod tests {
     use cgka_traits::{Timestamp, TransportEndpoint};
     use nostr::nips::nip59::GiftWrapBuilder;
     use nostr::prelude::{FinalizeEvent, Keys};
-    use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
+    use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 
     const FIXED_CREATED_AT: Timestamp = Timestamp(1_700_000_321);
 
@@ -1258,12 +1258,12 @@ mod tests {
             Arc::new(FixedClock(Timestamp(1_700_000_000))),
         );
         for case in 0..256 {
-            let mut ciphertext = vec![0; rng.gen_range(1..=70_000)];
+            let mut ciphertext = vec![0; rng.random_range(1..=70_000)];
             rng.fill_bytes(&mut ciphertext);
-            let relays = (0..rng.gen_range(1..=16))
+            let relays = (0..rng.random_range(1..=16))
                 .map(|_| {
-                    let host: String = (0..rng.gen_range(1..=400))
-                        .map(|_| char::from(rng.gen_range(b'a'..=b'z')))
+                    let host: String = (0..rng.random_range(1..=400))
+                        .map(|_| char::from(rng.random_range(b'a'..=b'z')))
                         .collect();
                     TransportEndpoint(format!("wss://{host}.example"))
                 })

@@ -37,7 +37,7 @@ use transport_nostr::{MarmotRelayPlane, RelayTelemetryRollup};
 #[cfg(feature = "otlp-export")]
 use crate::app_telemetry::AppPerformanceTelemetry;
 #[cfg(feature = "otlp-export")]
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 #[cfg(feature = "otlp-export")]
 use std::time::{Duration, Instant};
 
@@ -814,7 +814,7 @@ fn jittered_export_interval(interval: Duration) -> Duration {
     if max_jitter_ms == 0 {
         return interval;
     }
-    let offset_ms = (OsRng.next_u64() as u128) % (max_jitter_ms * 2 + 1);
+    let offset_ms = (UnwrapErr(SysRng).next_u64() as u128) % (max_jitter_ms * 2 + 1);
     if offset_ms <= max_jitter_ms {
         duration_from_millis_u128(interval_ms.saturating_sub(max_jitter_ms - offset_ms))
     } else {

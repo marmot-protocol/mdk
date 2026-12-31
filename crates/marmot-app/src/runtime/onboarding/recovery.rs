@@ -1,6 +1,6 @@
 //! Explicit recovery of opaque or exhausted onboarding checkpoints.
 use super::*;
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct OnboardingRecovery {
@@ -142,7 +142,7 @@ impl AccountSetup<'_> {
                     return Err(onboarding_error());
                 }
                 let mut random = [0u8; 32];
-                OsRng.fill_bytes(&mut random);
+                UnwrapErr(SysRng).fill_bytes(&mut random);
                 let recovery = OnboardingRecovery {
                     version: 1,
                     account_id: account.account_id_hex.clone(),

@@ -37,7 +37,7 @@ use cgka_traits::app_components::{DeviceRosterV1, DeviceSlotId, DeviceStatusV1, 
 use cgka_traits::storage::LeaveRequestStorage;
 use cgka_traits::{EpochState, GroupId};
 use marmot_session::{DeviceRosterEdit, DeviceRosterEditBlocked};
-use rand::Rng;
+use rand::RngExt;
 
 use super::AppClient;
 use crate::AppError;
@@ -637,7 +637,7 @@ impl AppClient {
                 continue;
             }
             let decide_at = *self.leaving_siblings.entry(slot).or_insert_with(|| {
-                now.saturating_add(rand::thread_rng().gen_range(0..=LEAVING_SIBLING_JITTER_SECS))
+                now.saturating_add(rand::rng().random_range(0..=LEAVING_SIBLING_JITTER_SECS))
             });
             if now < decide_at {
                 continue;

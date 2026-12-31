@@ -13,7 +13,7 @@ use marmot_pairing::{
     MAX_TRACKED_REQUESTS, NewDeviceConfirmation, NewDeviceEvent, PairingCancel, PairingConfirm,
     PairingError, PairingMessage, REQUEST_TTL_SECS, SESSION_TTL_SECS, SessionId,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 /// A bounded generated-schedule property over the real pairing roles. Each
 /// schedule starts after Request, Answer and Reveal; the actions below are
@@ -259,11 +259,11 @@ fn pairing_generated_schedules_preserve_confirmation_authority() {
             let action = if mode == 2 && step == 4 {
                 9
             } else if mode == 1 {
-                rng.gen_range(0..=10)
+                rng.random_range(0..=10)
             } else {
                 // No cancellation or expiry in the completion samples;
                 // replay and unrelated traffic still interleave with taps.
-                match rng.gen_range(0..=7) {
+                match rng.random_range(0..=7) {
                     7 => 10,
                     action => action,
                 }

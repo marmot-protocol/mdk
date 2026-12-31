@@ -19,7 +19,7 @@ pub fn bytes(message_count: usize) -> Vec<u8> {
     };
     let bytes = serde_json::to_vec(&input(message_count)).expect("serialize regression input");
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        hex::encode(Sha256::digest(&bytes)),
         expected,
         "regression input drifted; compare with checkpoint 9282a643 before changing its hash"
     );

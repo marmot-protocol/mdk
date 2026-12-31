@@ -10,10 +10,11 @@ use cgka_traits::app_components::{
     GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
     canonicalize_marmot_media_type,
 };
-use chacha20poly1305::aead::AeadInPlace;
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use chacha20poly1305::aead::AeadInOut;
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use transport_nostr_peeler::MarmotNostrSigner;
@@ -1056,7 +1057,7 @@ async fn upload_encrypted_media_attachment(
     )?;
     let plaintext_hash: [u8; 32] = Sha256::digest(&request.plaintext).into();
     let mut nonce = [0_u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
     let file_key = derive_media_file_key(
         media_secret,
         policy.version,
@@ -1074,7 +1075,7 @@ async fn upload_encrypted_media_attachment(
         .map_err(|_| AppError::InvalidEncryptedMedia("invalid media key length".into()))?;
     let mut encrypted = request.plaintext;
     cipher
-        .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut encrypted)
+        .encrypt_in_place((&nonce).into(), &aad, &mut encrypted)
         .map_err(|_| AppError::InvalidEncryptedMedia("media encryption failed".into()))?;
     let encrypted_size_bytes = encrypted.len() as u64;
     let ciphertext_digest: [u8; 32] = Sha256::digest(&encrypted).into();
@@ -1391,7 +1392,7 @@ pub(crate) async fn download_encrypted_media_classified_with_policy(
         .map_err(|_| "invalid media key length")
         .and_then(|cipher| {
             cipher
-                .decrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut plaintext)
+                .decrypt_in_place((&nonce).into(), &aad, &mut plaintext)
                 .map_err(|_| "media decryption failed")
         });
     record_media_download_phase(

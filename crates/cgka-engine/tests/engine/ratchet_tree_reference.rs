@@ -48,8 +48,8 @@ use cgka_traits::storage::{
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use cgka_traits::welcome::SiblingWelcomeJoin;
+use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use openmls::group::MlsGroup;
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
@@ -407,7 +407,7 @@ fn blob_crypto_distinguishes_hash_or_size_mismatch_from_invalid_blob() {
         let cipher = ChaCha20Poly1305::new(key.as_bytes().into());
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                (&nonce).into(),
                 Payload {
                     msg: plain,
                     aad: RATCHET_TREE_AEAD_AAD,

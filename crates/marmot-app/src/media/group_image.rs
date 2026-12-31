@@ -2,9 +2,10 @@ use std::fmt;
 
 use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -190,15 +191,15 @@ pub(crate) fn prepare_group_image_upload(
         )));
     }
     let mut content_key = Zeroizing::new([0_u8; 32]);
-    OsRng.fill_bytes(content_key.as_mut());
+    UnwrapErr(SysRng).fill_bytes(content_key.as_mut());
     let mut nonce = [0_u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
     let aad = group_image_aad(&media_type);
     let cipher = ChaCha20Poly1305::new_from_slice(content_key.as_ref())
         .map_err(|_| AppError::InvalidEncryptedMedia("invalid group image key length".into()))?;
     let encrypted = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: sanitized.as_ref(),
                 aad: &aad,
@@ -281,7 +282,7 @@ fn decrypt_group_image_ciphertext(
         .map_err(|_| AppError::InvalidEncryptedMedia("invalid group image key length".into()))?;
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: encrypted,
                 aad: &aad,
@@ -542,7 +543,7 @@ mod tests {
     #[test]
     fn group_image_upload_strips_exif_xmp_and_comment_metadata_before_encryption() {
         use chacha20poly1305::aead::{Aead, Payload};
-        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 
         // Start from a valid 2x1 JPEG and inject EXIF (with GPS/camera strings + Orientation=1),
         // XMP, a COM comment, and trailing bytes after EOI.
@@ -575,12 +576,15 @@ mod tests {
 
         let prepared = prepare_group_image_upload(&jpeg, "image/jpeg").unwrap();
         let key = hex::decode(&prepared.input.image_key_hex).unwrap();
-        let nonce = hex::decode(&prepared.input.image_nonce_hex).unwrap();
+        let nonce: [u8; 12] = hex::decode(&prepared.input.image_nonce_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let aad = super::group_image_aad("image/jpeg");
         let decrypted = ChaCha20Poly1305::new_from_slice(&key)
             .unwrap()
             .decrypt(
-                Nonce::from_slice(&nonce),
+                (&nonce).into(),
                 Payload {
                     msg: &prepared.encrypted_blob,
                     aad: &aad,

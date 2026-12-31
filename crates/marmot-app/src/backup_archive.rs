@@ -51,8 +51,9 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use hkdf::Hkdf;
 use marmot_session::{RecoveryKeyVersion, recovery_key_version};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384};
 use storage_sqlite::SmallStateItem;
@@ -160,7 +161,7 @@ impl fmt::Debug for ArchiveKey {
 impl ArchiveKey {
     pub(crate) fn generate(version: RecoveryKeyVersion) -> Self {
         let mut bytes = Zeroizing::new([0_u8; 32]);
-        OsRng.fill_bytes(bytes.as_mut_slice());
+        UnwrapErr(SysRng).fill_bytes(bytes.as_mut_slice());
         Self { version, bytes }
     }
 
@@ -201,7 +202,7 @@ impl ArchiveKey {
 /// A fresh backup id.
 pub(crate) fn new_backup_id() -> [u8; BACKUP_ID_LEN] {
     let mut id = [0_u8; BACKUP_ID_LEN];
-    OsRng.fill_bytes(&mut id);
+    UnwrapErr(SysRng).fill_bytes(&mut id);
     id
 }
 
@@ -697,7 +698,7 @@ impl BackupPointer {
         }
         let plaintext = serde_json::to_vec(self).map_err(|_| backup_error("backup_format"))?;
         let mut nonce = [0_u8; POINTER_NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce);
         let ciphertext = encrypt(
             &pointer_key(version, recovery_public_key, &nonce),
             &plaintext,

@@ -92,19 +92,19 @@ hex = "0.4"
 base64 = "0.22"
 getrandom = "0.4"
 web-time = "1.1"
-hmac = "0.12"
+hmac = "0.13"
 libc = "0.2"
-hkdf = "0.12"
+hkdf = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 clap = { version = "4.6", default-features = false, features = ["derive"] }
 unicode-segmentation = "1"
-rand = "0.8"
-sha2 = "0.10"
+rand = "0.10"
+sha2 = "0.11"
 url = "2"
 psl = "2"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 # Device pairing's ephemeral key agreement. Already in the tree through
 # OpenMLS's HPKE provider; `static_secrets` lets a test pin the key bytes.
 x25519-dalek = { version = "3.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }

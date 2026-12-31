@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chacha20poly1305::{
-    ChaCha20Poly1305, KeyInit, Nonce,
+    ChaCha20Poly1305, KeyInit,
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
@@ -16,7 +16,7 @@ use nostr::prelude::{
     Event, EventBuilder, FinalizeUnsignedEvent, Keys, Kind, PublicKey, Signature, Tag, Timestamp,
     UnsignedEvent,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 use secp256k1::{
     Parity, PublicKey as SecpPublicKey, Secp256k1, SecretKey, XOnlyPublicKey, ecdh,
     schnorr::Signature as SchnorrSignature,
@@ -795,15 +795,15 @@ pub fn encrypted_push_token(
     })?;
     plaintext[1..3].copy_from_slice(&token_len.to_be_bytes());
     plaintext[3..3 + token_bytes.len()].copy_from_slice(token_bytes);
-    OsRng.fill_bytes(&mut plaintext[3 + token_bytes.len()..]);
+    UnwrapErr(SysRng).fill_bytes(&mut plaintext[3 + token_bytes.len()..]);
 
     let mut nonce = [0_u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
     let cipher = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|_| AppError::InvalidPushToken("marmot-push-v1 key setup failed".into()))?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: &plaintext,
                 aad: &[],
@@ -827,7 +827,7 @@ pub fn encrypted_push_token(
 fn random_secret_key() -> SecretKey {
     loop {
         let mut bytes = [0_u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut bytes);
         if let Ok(secret) = SecretKey::from_slice(&bytes) {
             return secret;
         }
@@ -1211,7 +1211,7 @@ fn padded_chunks(
 ) -> impl Iterator<Item = Vec<Vec<u8>>> + '_ {
     tokens.chunks(limit - 1).map(move |chunk| {
         let mut padding = vec![0_u8; token_len];
-        OsRng.fill_bytes(&mut padding);
+        UnwrapErr(SysRng).fill_bytes(&mut padding);
         let mut padded = Vec::with_capacity(chunk.len() + 1);
         padded.extend_from_slice(chunk);
         padded.push(padding);
@@ -3000,7 +3000,9 @@ pub(crate) fn decrypt_push_token_for_test(
         .map_err(|_| AppError::InvalidPushToken("marmot-push-v1 key setup failed".into()))?;
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&blob[32..44]),
+            &chacha20poly1305::Nonce::try_from(&blob[32..44]).map_err(|_| {
+                AppError::InvalidPushToken("marmot-push-v1 token nonce invalid".into())
+            })?,
             Payload {
                 msg: &blob[44..],
                 aad: &[],
@@ -3304,7 +3306,7 @@ pub(crate) mod push_v2 {
         })?;
         plaintext[1..3].copy_from_slice(&token_len.to_be_bytes());
         plaintext[3..3 + token_bytes.len()].copy_from_slice(token_bytes);
-        OsRng.fill_bytes(&mut plaintext[3 + token_bytes.len()..]);
+        UnwrapErr(SysRng).fill_bytes(&mut plaintext[3 + token_bytes.len()..]);
 
         let mut hpke = push_v2_hpke()?;
         let pk_r = HpkeRsPublicKey::new(server_kem_pk.to_vec());

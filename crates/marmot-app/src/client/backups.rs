@@ -33,8 +33,9 @@ use cgka_traits::app_components::{AccountEntryV1, DeviceSlotId};
 use marmot_session::{
     AccountResult, DeviceRosterEdit, DeviceRosterEditBlocked, RECOVERY_V2_ENTROPY_LEN,
 };
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use rand::seq::index::sample;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -118,13 +119,13 @@ struct PendingRecoveryWords {
 impl PendingRecoveryWords {
     fn generate() -> Self {
         let mut entropy = Zeroizing::new([0; RECOVERY_V2_ENTROPY_LEN]);
-        OsRng.fill_bytes(entropy.as_mut_slice());
+        UnwrapErr(SysRng).fill_bytes(entropy.as_mut_slice());
         let mut confirm = [0; CONFIRM_WORD_COUNT];
-        for (slot, at) in
-            confirm
-                .iter_mut()
-                .zip(sample(&mut OsRng, RECOVERY_WORD_COUNT, CONFIRM_WORD_COUNT))
-        {
+        for (slot, at) in confirm.iter_mut().zip(sample(
+            &mut UnwrapErr(SysRng),
+            RECOVERY_WORD_COUNT,
+            CONFIRM_WORD_COUNT,
+        )) {
             *slot = at;
         }
         confirm.sort_unstable();

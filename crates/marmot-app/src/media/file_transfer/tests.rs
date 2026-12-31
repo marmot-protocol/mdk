@@ -5,8 +5,27 @@
 
 use super::*;
 use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use std::io::SeekFrom;
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sha256_reader(reader: &mut impl Read) -> std::io::Result<[u8; 32]> {
+    let mut writer = Sha256Writer(Sha256::new());
+    std::io::copy(reader, &mut writer)?;
+    Ok(writer.0.finalize().into())
+}
 
 fn fixture(directory: &Path, bytes: &[u8]) -> PrivateMediaFile {
     let mut file = PrivateMediaFile::create(directory).unwrap();
@@ -38,9 +57,7 @@ fn encrypt_file(
     let mut output = PrivateMediaFile::create(directory)?;
     output.len = std::io::copy(&mut reader, &mut output.file).map_err(staging_error)?;
     output.file.flush().map_err(staging_error)?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut output.reader()?, &mut hash).map_err(staging_error)?;
-    output.digest = hash.finalize().into();
+    output.digest = sha256_reader(&mut output.reader()?).map_err(staging_error)?;
     Ok(output)
 }
 
@@ -85,9 +102,7 @@ fn decrypt_file(
         .map_err(staging_error)?
         .len();
     assert_eq!(output.len, encrypted.len - MEDIA_AEAD_TAG_BYTES);
-    let mut hash = Sha256::new();
-    std::io::copy(&mut output.reader()?, &mut hash).map_err(staging_error)?;
-    output.digest = hash.finalize().into();
+    output.digest = sha256_reader(&mut output.reader()?).map_err(staging_error)?;
     Ok(output)
 }
 
@@ -126,7 +141,7 @@ fn streaming_wire_matches_existing_aead_across_chunk_boundaries_and_versions() {
             let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
             let expected = cipher
                 .encrypt(
-                    Nonce::from_slice(&nonce),
+                    (&nonce).into(),
                     Payload {
                         msg: &plain,
                         aad: &aad,
@@ -353,9 +368,7 @@ fn generated_758_mb_streaming_crypto_roundtrip() {
     source.file.write_all(&[0x5a]).unwrap();
     source.file.flush().unwrap();
     source.len = 758_000_000;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut source.reader().unwrap(), &mut hash).unwrap();
-    source.digest = hash.finalize().into();
+    source.digest = sha256_reader(&mut source.reader().unwrap()).unwrap();
     let control = MediaFileTransferControl::default();
     let encrypted = encrypt_file(
         &source,
