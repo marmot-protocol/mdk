@@ -2171,22 +2171,26 @@ impl SqliteAppStorage {
             return Ok(crate::app::timeline::ScrubDeletedAppEventsResult::default());
         }
         let mut outcome = if work_needed {
-            run_with_secure_delete_immediate_tx(&self.connection, |tx| {
-                let outcome = scrub(tx)?;
-                if outcome.did_work() {
-                    merge_checkpoint_intent_tx(
-                        tx,
-                        SECURE_DELETE_SCRUB_OPERATION,
-                        &group_id_hex,
-                        &outcome,
-                        |merged, other| {
-                            merged.merge_from(other);
-                            merged.erasure_pending = false;
-                        },
-                    )?;
-                }
-                Ok(outcome)
-            })?
+            run_with_secure_delete_immediate_tx_with_commit(
+                &self.connection,
+                |tx| {
+                    let outcome = scrub(tx)?;
+                    if outcome.did_work() {
+                        merge_checkpoint_intent_tx(
+                            tx,
+                            SECURE_DELETE_SCRUB_OPERATION,
+                            &group_id_hex,
+                            &outcome,
+                            |merged, other| {
+                                merged.merge_from(other);
+                                merged.erasure_pending = false;
+                            },
+                        )?;
+                    }
+                    Ok(outcome)
+                },
+                |_| {},
+            )?
         } else {
             crate::app::timeline::ScrubDeletedAppEventsResult::default()
         };
@@ -2405,11 +2409,18 @@ fn merged_transport_timestamp(
 /// guarantee zero-on-free for pages freed in the same transaction that toggles
 /// the pragma. Holding the connection mutex across save/set/commit/restore
 /// keeps concurrent operations from observing a temporary `ON` value.
+///
+/// When called inside an enclosing `with_secure_delete_transaction` on the same
+/// thread, this helper verifies `PRAGMA secure_delete` is already ON and joins
+/// the enclosing transaction via a savepoint. Any caller that joins an
+/// enclosing transaction MUST defer WAL checkpoint truncation via
+/// `SharedConnection::after_commit` rather than checkpointing inline while the
+/// outer write transaction is still open.
 pub(crate) fn run_with_secure_delete_immediate_tx<T>(
     connection: &SharedConnection,
     op: impl Fn(&rusqlite::Connection) -> StorageResult<T>,
 ) -> StorageResult<T> {
-    if connection.current_thread_owns_transaction() {
+    if connection.is_current_thread_transaction_owner() {
         return connection.with_savepoint(|| {
             let conn = connection.lock()?;
             if secure_delete_pragma(&conn)? == 0 {

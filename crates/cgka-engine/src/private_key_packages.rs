@@ -854,8 +854,16 @@ fn maybe_delete_unused_signer<S: StorageProvider>(
         return Ok(());
     }
     // 2. Preserve if any other issued private KeyPackage shares this signing key.
+    //    Fail safe (preserve the key) if an unrelated issued row is undecodable
+    //    (`StorageError::Serialization`) so a single corrupted row never blocks
+    //    forgetting a group, while still propagating persistent storage/I/O errors.
     if let Ok(private) = private_storage(storage) {
-        for other in private.list_issued_private_key_packages()? {
+        let records = match private.list_issued_private_key_packages() {
+            Ok(records) => records,
+            Err(cgka_traits::storage::StorageError::Serialization(_)) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for other in records {
             if let Ok(other_msg) = MlsMessageIn::tls_deserialize_exact(&other.key_package)
                 && let MlsMessageBodyIn::KeyPackage(other_kp_in) = other_msg.extract()
                 && let Ok(other_kp) =

@@ -7643,23 +7643,81 @@ fn forget_group_local_reclaims_unreferenced_fresh_recovery_signer_across_reopen(
         .is_some()
     );
 
-    // Simulate a cleanup failure/interrupt AFTER the wipe runs inside the same
-    // secure-delete transaction: SQLite MUST roll back BOTH the group wipe AND
-    // the private KP deletion atomically so no torn write can strand the fresh
-    // signers, and retrying `forget_group_local` still rediscovers and reclaims
-    // both fresh signers cleanly!
-    let aborted = bob2.storage.with_secure_delete_transaction(|tx| {
-        let candidates = cgka_engine::private_key_packages::collect_group_recovery_signers(
-            tx,
-            std::slice::from_ref(&gid),
-        );
-        assert_eq!(candidates.len(), 2);
-        assert!(tx.forget_group_local(&gid, Timestamp(now_secs())).unwrap());
-        Err::<(), cgka_traits::storage::StorageError>(cgka_traits::storage::StorageError::Backend(
-            "injected cleanup interrupt".into(),
-        ))
-    });
-    assert!(aborted.is_err());
+    let observer = crate::fault_storage::open_observer(&bob2_path, &key);
+    let intent_count = || -> i64 {
+        observer
+            .query_row(
+                "SELECT count(*) FROM secure_delete_checkpoint_intents",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // Corrupted-row resilience: an unrelated undecodable row in
+    // `cgka_private_key_packages` must make `reclaim_unused_signers` fail safe
+    // (return `Ok(())` and preserve keys) rather than blocking `forget_group_local`.
+    let pre_candidates = cgka_engine::private_key_packages::collect_group_recovery_signers(
+        &bob2.storage,
+        std::slice::from_ref(&gid),
+    );
+    assert_eq!(pre_candidates.len(), 2);
+    observer
+        .execute(
+            "INSERT INTO cgka_private_key_packages (key_package_ref, issued_at, record)
+             VALUES (?1, 1, ?2)",
+            rusqlite::params![[0xfdu8; 32].as_slice(), b"corrupt-cbor".as_slice()],
+        )
+        .unwrap();
+    cgka_engine::private_key_packages::reclaim_unused_signers(&bob2.storage, &pre_candidates)
+        .expect("undecodable issued KP row must fail safe instead of failing signer reclamation");
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            bob2.storage.mls_storage(),
+            &fresh_leaf_pk,
+            scheme,
+        )
+        .is_some()
+    );
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            bob2.storage.mls_storage(),
+            &unused_grant_pk,
+            scheme,
+        )
+        .is_some()
+    );
+    observer
+        .execute(
+            "DELETE FROM cgka_private_key_packages WHERE key_package_ref = ?1",
+            rusqlite::params![[0xfdu8; 32].as_slice()],
+        )
+        .unwrap();
+
+    // Real engine atomicity test: install a SQLite trigger that aborts deletion
+    // of the `SignatureKeyPair` row inside `Engine::forget_group_local(&gid)`.
+    // Because wipe and signer reclamation share one `with_secure_delete_transaction`,
+    // the entire forget rolls back atomically with zero checkpoint intent left.
+    observer
+        .execute_batch(
+            "CREATE TRIGGER refuse_recovery_signer_delete
+             BEFORE DELETE ON openmls_values
+             WHEN OLD.label = CAST('SignatureKeyPair' AS BLOB)
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected signer reclaim fault');
+             END;",
+        )
+        .unwrap();
+    let forget_err = bob2
+        .engine
+        .forget_group_local(&gid)
+        .expect_err("trigger abort during signer reclamation must fail forget_group_local");
+    assert!(
+        forget_err
+            .to_string()
+            .contains("injected signer reclaim fault"),
+        "expected injected trigger error, got: {forget_err}"
+    );
     assert!(
         !bob2.storage.is_group_forgotten(&gid).unwrap(),
         "failed signer-cleanup transaction must roll back the group wipe atomically"
@@ -7675,10 +7733,41 @@ fn forget_group_local_reclaims_unreferenced_fresh_recovery_signer_across_reopen(
             .is_some(),
         "issued private KeyPackage row must survive rolled-back forget"
     );
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            bob2.storage.mls_storage(),
+            &fresh_leaf_pk,
+            scheme,
+        )
+        .is_some()
+    );
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            bob2.storage.mls_storage(),
+            &unused_grant_pk,
+            scheme,
+        )
+        .is_some()
+    );
+    assert_eq!(
+        intent_count(),
+        0,
+        "rolled-back forget must leave zero secure_delete_checkpoint_intents rows"
+    );
 
-    // Retry `forget_group_local(&gid)` -> commits wipe + signer reclamation
-    // atomically in one secure-delete transaction, then close and reopen!
+    // Drop trigger, retry real `Engine::forget_group_local(&gid)` -> commits
+    // wipe + signer reclamation atomically AND clears the deferred WAL
+    // checkpoint intent BEFORE closing storage!
+    observer
+        .execute_batch("DROP TRIGGER refuse_recovery_signer_delete;")
+        .unwrap();
     assert!(bob2.engine.forget_group_local(&gid).unwrap());
+    assert_eq!(
+        intent_count(),
+        0,
+        "successful uncontended Engine::forget_group_local must clear secure_delete_checkpoint_intents before close"
+    );
+    drop(observer);
     drop(bob2);
     bob2_storage.close().unwrap();
 

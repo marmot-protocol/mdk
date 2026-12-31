@@ -43,7 +43,11 @@ impl SqliteAccountStorage {
     /// logical wipe and a durable WAL checkpoint intent commit together under
     /// `secure_delete = ON`. If `wal_checkpoint(TRUNCATE)` is blocked by a reader,
     /// the committed result is returned with `erasure_pending`; a retry recovers
-    /// the accumulated result from the intent and attempts truncation again.
+    /// the accumulated result from the intent and attempts truncation again. When
+    /// called inside an enclosing `with_secure_delete_transaction`, checkpoint
+    /// completion is deferred via `SharedConnection::after_commit` so truncation
+    /// runs immediately after the outer transaction commits (and is discarded on
+    /// rollback).
     pub fn delete_local_group_data(
         &self,
         group_id_hex: &str,
@@ -381,6 +385,31 @@ impl SqliteAccountStorage {
             }
             Ok(deleted)
         })?;
+
+        if self.connection.is_current_thread_transaction_owner() {
+            let storage = self.app_storage();
+            let scope = group_id_hex.to_owned();
+            self.connection.after_commit(move || {
+                if finish_secure_delete_checkpoint_intent::<DeleteLocalGroupDataResult>(
+                    &storage,
+                    SECURE_DELETE_LOCAL_GROUP_OPERATION,
+                    &scope,
+                )
+                .is_err()
+                {
+                    tracing::warn!(
+                        target: "storage_sqlite::cross::wipe",
+                        method = "delete_local_group_data",
+                        "secure-delete checkpoint cleanup remains pending after committed local deletion"
+                    );
+                }
+            });
+            return Ok(DeleteLocalGroupDataResult {
+                deleted_rows: newly_deleted,
+                completed_pending_checkpoint: false,
+                erasure_pending: true,
+            });
+        }
 
         let finish = match finish_secure_delete_checkpoint_intent::<DeleteLocalGroupDataResult>(
             &self.app_storage(),

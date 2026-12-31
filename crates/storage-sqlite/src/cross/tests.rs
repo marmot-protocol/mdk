@@ -2177,3 +2177,108 @@ fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachmen
         "forgetting a group with no removal records must not clear unrelated journal entries"
     );
 }
+
+#[test]
+fn forget_group_local_inside_secure_delete_transaction_defers_and_clears_checkpoint_intent() {
+    use cgka_traits::storage::{StorageError, StorageProvider as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested-forget.sqlite");
+    let key = crate::SqlCipherKey::raw([0x6b; 32]);
+    let store = SqliteAccountStorage::open_encrypted_with_options(
+        &path,
+        &key,
+        crate::SqliteStorageOptions {
+            busy_timeout_ms: 0,
+            ..crate::SqliteStorageOptions::default()
+        },
+    )
+    .unwrap();
+
+    let gid_commit = GroupId::new(vec![0x11; 16]);
+    let gid_commit_hex = hex::encode(gid_commit.as_slice());
+    let gid_blocked = GroupId::new(vec![0x22; 16]);
+    let gid_blocked_hex = hex::encode(gid_blocked.as_slice());
+
+    for (gid, gid_hex) in [
+        (&gid_commit, gid_commit_hex.as_str()),
+        (&gid_blocked, gid_blocked_hex.as_str()),
+    ] {
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('{gid_hex}', '', 0);
+                 INSERT INTO cgka_groups(id, epoch, record) VALUES (X'{gid_hex}', 1, X'01');"
+            ))
+            .unwrap();
+        assert!(!store.is_group_forgotten(gid).unwrap());
+    }
+
+    // 1. On Err inside `with_secure_delete_transaction`, the group survives and
+    //    no checkpoint intent row is left behind.
+    let rolled_back = store.with_secure_delete_transaction(|tx| {
+        assert!(tx.forget_group_local(&gid_commit, Timestamp(100)).unwrap());
+        Err::<(), StorageError>(StorageError::Backend("injected abort".into()))
+    });
+    assert!(rolled_back.is_err());
+    assert!(!store.is_group_forgotten(&gid_commit).unwrap());
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT count(*) FROM cgka_groups WHERE id = ?1",
+            [gid_commit.as_slice()]
+        ),
+        1
+    );
+    assert_eq!(intent_count(&store, &gid_commit_hex), 0);
+
+    // 2. On commit inside `with_secure_delete_transaction`, the deferred
+    //    `after_commit` checkpoint finishes immediately and leaves no intent
+    //    row while the store is still open.
+    let changed = store
+        .with_secure_delete_transaction(|tx| tx.forget_group_local(&gid_commit, Timestamp(101)))
+        .unwrap();
+    assert!(changed);
+    assert!(store.is_group_forgotten(&gid_commit).unwrap());
+    assert_eq!(
+        intent_count(&store, &gid_commit_hex),
+        0,
+        "uncontended nested forget must clear checkpoint intent via after_commit before close"
+    );
+
+    // 3. With a reader holding a snapshot that blocks `wal_checkpoint(TRUNCATE)`,
+    //    forgetting inside `with_secure_delete_transaction` still commits and
+    //    leaves the durable checkpoint intent pending. Once the reader closes,
+    //    repeating the forget inside `with_secure_delete_transaction` (even
+    //    with `newly_deleted == 0`) clears the intent while the store stays open.
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    crate::open_hardened_sqlcipher(&reader, &key, crate::SqlCipherHardening::cipher_only())
+        .unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
+        .unwrap();
+
+    let blocked_changed = store
+        .with_secure_delete_transaction(|tx| tx.forget_group_local(&gid_blocked, Timestamp(102)))
+        .unwrap();
+    assert!(blocked_changed);
+    assert!(store.is_group_forgotten(&gid_blocked).unwrap());
+    assert_eq!(
+        intent_count(&store, &gid_blocked_hex),
+        1,
+        "reader blocking WAL truncation must leave durable checkpoint intent pending"
+    );
+
+    drop(reader);
+
+    let retry_changed = store
+        .with_secure_delete_transaction(|tx| tx.forget_group_local(&gid_blocked, Timestamp(103)))
+        .unwrap();
+    assert!(!retry_changed);
+    assert_eq!(
+        intent_count(&store, &gid_blocked_hex),
+        0,
+        "repeat nested forget after reader closes must clear pending checkpoint intent"
+    );
+}
