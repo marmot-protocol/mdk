@@ -1,0 +1,1461 @@
+#!/usr/bin/env python3
+"""Shared end-to-end agent workflow metrics, cohort aggregation, and regression reporting.
+
+Single source of truth for:
+- `<!-- mdk-metrics: {...} -->` v1 (legacy) and v2 (extended) parsing & strict allowlist
+  privacy sanitization (never emits paths, identifiers, env values, commands, or logs).
+- Exact interval-union accounting across lifecycle phases (`plan`, `edit`, `verify`,
+  `review`, `ci`, `merge`, `cleanup`, `queue`) so concurrent work and parallel review
+  seats never double-count wall time.
+- Explicit separation of confirmed passing verification time vs total spent time across
+  retries, canceled/interrupted attempts, failed attempts, and superseded runs.
+- Resource accounting (CPU per landed change, peak physical memory preferring PSS over
+  summed RSS, target growth, peak size, lifetime, and GiB-hours).
+- Cohort summaries (p50/p95, sample coverage, throughput, small/noisy cohort flags) and
+  baseline comparison for #5339 target tracking (-30% median elapsed & CPU) and
+  regression / phase cost-shifting detection.
+
+Usage:
+  python3 scripts/workflow_metrics.py report --input runs.jsonl [--window-hours 24] [--baseline base.json] [--format markdown|json]
+  python3 scripts/workflow_metrics.py compare --baseline base.json --current cur.json [--format markdown|json]
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+SCHEMA_VERSION = 2
+
+METRICS_RE = re.compile(r"<!--\s*mdk-metrics:\s*(\{.*?\})\s*-->", re.DOTALL)
+VERIFY_LOCK_WAIT_RE = re.compile(
+    r"verify-lock\s*\([^)]*\):\s*acquired slot\s+\d+/\d+\s+after\s+([0-9]+(?:\.[0-9]+)?)s"
+)
+
+KNOWN_TIERS = ("0a", "0b", "1")
+KNOWN_WORKLOADS = (
+    "app",
+    "engine-storage",
+    "transport-cli",
+    "bindings",
+    "leaf",
+    "docs-scripts",
+    "wide",
+    "mixed",
+    "unspecified",
+)
+KNOWN_CACHE_STATES = ("cold", "warm")
+KNOWN_MEM_METRICS = ("pss", "maxrss")
+LIFECYCLE_PHASES = ("plan", "edit", "verify", "review", "ci", "merge", "cleanup", "queue")
+ACTIVE_PHASES = frozenset({"plan", "edit", "verify", "review", "merge", "cleanup"})
+START_BOUNDARY_PHASES = frozenset({"plan", "edit"})
+END_BOUNDARY_PHASES = frozenset({"merge", "cleanup"})
+
+LEGACY_REQUIRED_KEYS = (
+    "tier",
+    "build_secs",
+    "test_secs",
+    "review_rounds",
+    "review_secs",
+    "total_secs",
+)
+
+# Strict schema allowlist for published `mdk-metrics` payloads.
+# Every field is either a closed-set enum or a finite non-negative number.
+INT_METRIC_KEYS = (
+    "review_rounds",
+    "concurrency",
+    "retries",
+    "interrupted",
+    "failed_attempts",
+    "resumed_steps",
+    "peak_mem_mib",
+    "target_peak_mib",
+    "target_growth_mib",
+    "target_lifetime_secs",
+)
+FLOAT_METRIC_KEYS = (
+    "build_secs",
+    "test_secs",
+    "review_secs",
+    "total_secs",
+    "check_secs",
+    "active_secs",
+    "local_elapsed_secs",
+    "queue_secs",
+    "overlap_secs",
+    "first_feedback_secs",
+    "spent_wall_secs",
+    "non_passing_wall_secs",
+    "cpu_secs",
+    "spent_cpu_secs",
+    "target_gib_hours",
+)
+ENUM_METRIC_ALLOWED: dict[str, tuple[str, ...]] = {
+    "tier": KNOWN_TIERS,
+    "workload": KNOWN_WORKLOADS,
+    "cache_state": KNOWN_CACHE_STATES,
+    "mem_metric": KNOWN_MEM_METRICS,
+}
+
+# Workload crate groups matching MDK's crate architecture and #5339 test buckets.
+APP_CRATES = frozenset({"marmot-app", "marmot-app-tests"})
+ENGINE_STORAGE_CRATES = frozenset({"cgka-traits", "cgka-engine", "storage-sqlite", "marmot-session"})
+TRANSPORT_CLI_CRATES = frozenset({
+    "transport-nostr",
+    "transport-nostr-adapter",
+    "transport-nostr-peeler",
+    "marmot-account",
+    "marmot-pairing",
+    "wn-cli",
+})
+BINDINGS_CRATES = frozenset({
+    "marmot-uniffi",
+    "marmot-uniffi-macros",
+    "marmot-c",
+    "marmot-c-bindgen",
+    "marmot-ffi-runtime",
+})
+LEAF_CRATES = frozenset({
+    "marmot-markdown",
+    "fs-private",
+    "media-store",
+    "nostr-directory",
+    "marmot-observability",
+    "marmot-forensics",
+})
+
+# Cohort quality and regression defaults.
+MIN_COHORT_SAMPLES = 5
+MIN_REGRESSION_SAMPLES = 3
+LOW_COVERAGE_PCT = 50.0
+NOISY_P95_P50_RATIO = 2.5
+DEFAULT_TARGET_REDUCTION_PCT = 30.0
+DEFAULT_REGRESSION_THRESHOLD_PCT = 15.0
+
+# Metrics summarized in cohort reports and checked for regressions.
+SUMMARY_METRICS = (
+    "total_secs",
+    "local_elapsed_secs",
+    "active_secs",
+    "build_secs",
+    "test_secs",
+    "review_secs",
+    "first_feedback_secs",
+    "queue_secs",
+    "spent_wall_secs",
+    "non_passing_wall_secs",
+    "cpu_secs",
+    "spent_cpu_secs",
+    "peak_mem_mib",
+    "target_growth_mib",
+    "target_peak_mib",
+    "target_gib_hours",
+    "target_lifetime_secs",
+    "review_rounds",
+)
+
+REGRESSION_CHECK_METRICS: tuple[tuple[str, float], ...] = (
+    ("total_secs", 10.0),
+    ("local_elapsed_secs", 10.0),
+    ("active_secs", 10.0),
+    ("build_secs", 5.0),
+    ("test_secs", 10.0),
+    ("review_secs", 10.0),
+    ("first_feedback_secs", 10.0),
+    ("queue_secs", 5.0),
+    ("spent_wall_secs", 10.0),
+    ("spent_cpu_secs", 15.0),
+    ("cpu_secs", 15.0),
+    ("peak_mem_mib", 64.0),
+    ("target_growth_mib", 64.0),
+    ("target_gib_hours", 0.25),
+)
+
+PHASE_SHIFT_METRICS = (
+    "build_secs",
+    "test_secs",
+    "review_secs",
+    "queue_secs",
+    "spent_wall_secs",
+)
+
+
+def parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_nonneg_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0
+
+
+def _is_positive_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 1
+
+
+def _to_epoch(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        return float(raw)
+    if isinstance(raw, str):
+        dt = parse_iso_utc(raw)
+        if dt is not None:
+            return dt.timestamp()
+    return None
+
+
+def classify_workload(
+    raw_changed_crates: list[str] | set[str],
+    *,
+    full: bool = False,
+    has_shared_input: bool = False,
+) -> str:
+    """Map changed workspace crates and mode into a comparable workload cohort."""
+    if full or has_shared_input:
+        return "wide"
+    crates = set(raw_changed_crates)
+    if not crates:
+        return "docs-scripts"
+    if crates <= APP_CRATES:
+        return "app"
+    if crates <= ENGINE_STORAGE_CRATES:
+        return "engine-storage"
+    if crates <= TRANSPORT_CLI_CRATES:
+        return "transport-cli"
+    if crates <= BINDINGS_CRATES:
+        return "bindings"
+    if crates <= LEAF_CRATES:
+        return "leaf"
+    return "mixed"
+
+
+def parse_verify_lock_queue_secs(log_text: str) -> float:
+    """Sum `with_verify_lock.py` slot-wait seconds reported inside a step log."""
+    total = 0.0
+    for match in VERIFY_LOCK_WAIT_RE.finditer(log_text):
+        with_val = float(match.group(1))
+        if math.isfinite(with_val) and with_val >= 0:
+            total += with_val
+    return round(total, 3)
+
+
+def merge_intervals(intervals: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], float, float]:
+    """Merge `[start, end]` intervals and return `(merged, union_secs, overlap_secs)`.
+
+    Invalid intervals (`end < start` or non-finite endpoints) are ignored.
+    `overlap_secs = max(0.0, raw_sum - union_secs)` quantifies deduplicated concurrent time.
+    """
+    valid: list[tuple[float, float]] = []
+    raw_sum = 0.0
+    for start, end in intervals:
+        if not (math.isfinite(start) and math.isfinite(end)) or end < start:
+            continue
+        valid.append((float(start), float(end)))
+        raw_sum += float(end) - float(start)
+    if not valid:
+        return [], 0.0, 0.0
+    valid.sort(key=lambda pair: (pair[0], pair[1]))
+    merged: list[tuple[float, float]] = [valid[0]]
+    for start, end in valid[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    union_secs = sum(end - start for start, end in merged)
+    overlap_secs = max(0.0, raw_sum - union_secs)
+    return merged, round(union_secs, 3), round(overlap_secs, 3)
+
+
+def compute_target_stats(samples: list[tuple[float, int]]) -> dict[str, Any]:
+    """Compute start/end/peak/growth MiB, lifetime seconds, and trapezoidal GiB-hours."""
+    valid = sorted(
+        (
+            (float(ts), int(size_bytes))
+            for ts, size_bytes in samples
+            if math.isfinite(ts) and isinstance(size_bytes, int) and not isinstance(size_bytes, bool) and size_bytes >= 0
+        ),
+        key=lambda item: item[0],
+    )
+    if not valid:
+        return {
+            "target_start_mib": None,
+            "target_end_mib": None,
+            "target_peak_mib": None,
+            "target_growth_mib": None,
+            "target_lifetime_secs": None,
+            "target_gib_hours": None,
+        }
+    mib = float(1024 * 1024)
+    gib = float(1024 * 1024 * 1024)
+    start_b = valid[0][1]
+    end_b = valid[-1][1]
+    peak_b = max(b for _, b in valid)
+    growth_b = max(0, peak_b - start_b)
+    lifetime_secs: float | None = None
+    gib_hours: float | None = None
+    if len(valid) >= 2:
+        lifetime_secs = round(max(0.0, valid[-1][0] - valid[0][0]), 3)
+        area = 0.0
+        for (t0, b0), (t1, b1) in zip(valid, valid[1:]):
+            dt = max(0.0, t1 - t0)
+            avg_gib = ((b0 + b1) / 2.0) / gib
+            area += avg_gib * (dt / 3600.0)
+        gib_hours = round(area, 4)
+    return {
+        "target_start_mib": round(start_b / mib, 1),
+        "target_end_mib": round(end_b / mib, 1),
+        "target_peak_mib": round(peak_b / mib, 1),
+        "target_growth_mib": round(growth_b / mib, 1),
+        "target_lifetime_secs": lifetime_secs,
+        "target_gib_hours": gib_hours,
+    }
+
+
+def sanitize_published_metrics(raw: dict[str, Any], *, include_legacy_nulls: bool = True) -> dict[str, Any]:
+    """Enforce strict privacy allowlist on published `mdk-metrics` dictionaries.
+
+    Drops every unknown key (paths, task IDs, env vars, hostnames, branch names, logs)
+    and validates every value against closed enums or finite non-negative numbers.
+    """
+    out: dict[str, Any] = {}
+    if include_legacy_nulls:
+        out["tier"] = "0a"
+        out["build_secs"] = None
+        out["test_secs"] = None
+        out["review_rounds"] = None
+        out["review_secs"] = None
+        out["total_secs"] = None
+
+    if isinstance(raw, dict):
+        schema_val = raw.get("schema")
+        if _is_positive_int(schema_val) and schema_val >= 2:
+            out["schema"] = schema_val
+
+        for key, allowed in ENUM_METRIC_ALLOWED.items():
+            val = raw.get(key)
+            if isinstance(val, str):
+                norm = val.strip().lower()
+                if norm in allowed:
+                    out[key] = norm
+
+        for key in INT_METRIC_KEYS:
+            val = raw.get(key)
+            if not _is_nonneg_number(val):
+                continue
+            int_val = int(round(float(val)))
+            if key == "concurrency" and int_val < 1:
+                continue
+            out[key] = int_val
+
+        for key in FLOAT_METRIC_KEYS:
+            val = raw.get(key)
+            if not _is_nonneg_number(val):
+                continue
+            if key in ("cpu_secs", "spent_cpu_secs"):
+                out[key] = round(float(val), 1)
+            elif key == "target_gib_hours":
+                out[key] = round(float(val), 3)
+            else:
+                out[key] = int(round(float(val)))
+
+    # Keep canonical legacy key order first, then sorted v2 keys for deterministic output.
+    ordered: dict[str, Any] = {}
+    for key in LEGACY_REQUIRED_KEYS:
+        if key in out:
+            ordered[key] = out[key]
+    for key in sorted(out):
+        if key not in ordered:
+            ordered[key] = out[key]
+    return ordered
+
+
+def format_mdk_metrics_comment(raw: dict[str, Any]) -> str:
+    """Serialize sanitized metrics into the single-line PR HTML comment format."""
+    sanitized = sanitize_published_metrics(raw, include_legacy_nulls=True)
+    return f"<!-- mdk-metrics: {json.dumps(sanitized, separators=(',', ':'))} -->"
+
+
+def parse_mdk_metrics(body: str | None) -> dict[str, Any] | None:
+    """Parse `<!-- mdk-metrics: {...} -->` from a PR body (compatible with v1 and v2).
+
+    Returns only validated, measured fields (omitting `null`/unknown/invalid values) so
+    older PRs and partial measurements degrade cleanly without fabricating zeros.
+    """
+    if not body:
+        return None
+    match = METRICS_RE.search(body)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    out: dict[str, Any] = {}
+    schema_val = parsed.get("schema")
+    if _is_positive_int(schema_val):
+        out["schema"] = schema_val
+
+    for key, allowed in ENUM_METRIC_ALLOWED.items():
+        val = parsed.get(key)
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in allowed:
+                out[key] = norm
+
+    for key in INT_METRIC_KEYS:
+        val = parsed.get(key)
+        if _is_nonneg_number(val):
+            int_val = int(val) if isinstance(val, int) else int(round(float(val)))
+            if key == "concurrency" and int_val < 1:
+                continue
+            out[key] = int_val
+
+    for key in FLOAT_METRIC_KEYS:
+        val = parsed.get(key)
+        if _is_nonneg_number(val):
+            out[key] = float(val)
+
+    return out
+
+
+def _record_interval(rec: dict[str, Any]) -> tuple[float, float] | None:
+    s = _to_epoch(rec.get("started_epoch"))
+    if s is None:
+        s = _to_epoch(rec.get("started_at"))
+    e = _to_epoch(rec.get("finished_epoch"))
+    if e is None:
+        e = _to_epoch(rec.get("finished_at"))
+    wall = rec.get("wall_secs") if _is_nonneg_number(rec.get("wall_secs")) else rec.get("duration_secs")
+    if s is not None and e is not None and e >= s:
+        # Sub-second steps serialized at integer-second resolution can collapse e==s;
+        # prefer monotonic wall_secs when it adds sub-second precision.
+        if _is_nonneg_number(wall) and (e - s) < 1.0 and float(wall) > (e - s):
+            return (s, s + float(wall))
+        return (s, e)
+    if s is not None and _is_nonneg_number(wall):
+        return (s, s + float(wall))
+    if e is not None and _is_nonneg_number(wall):
+        return (e - float(wall), e)
+    return None
+
+
+def summarize_task_metrics(
+    *,
+    planned_steps: list[dict[str, Any]],
+    confirmed_records: dict[str, dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    events: list[dict[str, Any]] | None = None,
+    target_samples: list[tuple[float, int]] | None = None,
+    workload: str | None = None,
+    cache_state: str | None = None,
+    concurrency: int | None = None,
+    tier: str = "0a",
+) -> dict[str, Any]:
+    """Derive comprehensive local verification & lifecycle metrics from raw evidence.
+
+    Guarantees:
+    - Confirmed passing verification totals (`build_secs`, `test_secs`, `check_secs`,
+      `cpu_secs`) include ONLY `confirmed_records` that passed strict resume validation.
+      Canceled, failed, uncertain, or stale attempts are NEVER included in passing totals.
+    - Spent totals (`spent_wall_secs`, `spent_cpu_secs`, `non_passing_wall_secs`,
+      `retries`, `interrupted`, `failed_attempts`) account for every recorded attempt.
+    - Concurrent phases and parallel review seats are merged with `merge_intervals`
+      so `active_secs` and `review_secs` never double-count overlapping wall time.
+    - End-to-end `total_secs` is populated ONLY when both a start boundary (`plan`/`edit`)
+      and a terminal boundary (`merge`/`cleanup`) were recorded; otherwise `None`.
+    - Published `mdk_metrics` passes through `sanitize_published_metrics` (strict privacy).
+    """
+    events = list(events or [])
+    target_samples = list(target_samples or [])
+
+    # 1. Confirmed passing verification (current commit/inputs only).
+    passing_totals = {"build": 0.0, "test": 0.0, "check": 0.0}
+    seen_passing = {"build": False, "test": False, "check": False}
+    passing_cpu = 0.0
+    has_passing_cpu = False
+    confirmed_count = 0
+    all_confirmed = bool(planned_steps)
+    confirmed_identities: set[tuple[str, Any, Any, Any]] = set()
+
+    for step in planned_steps:
+        sid = step["step_id"]
+        rec = confirmed_records.get(sid)
+        if rec is None:
+            all_confirmed = False
+            continue
+        confirmed_count += 1
+        confirmed_identities.add((sid, rec.get("attempt_id"), rec.get("input_fingerprint"), rec.get("started_at")))
+        wall = rec.get("wall_secs")
+        if _is_nonneg_number(wall):
+            phase = rec.get("phase") if rec.get("phase") in passing_totals else "check"
+            passing_totals[phase] += float(wall)
+            seen_passing[phase] = True
+        cpu = rec.get("cpu_secs")
+        if _is_nonneg_number(cpu):
+            passing_cpu += float(cpu)
+            has_passing_cpu = True
+
+    # 2. All attempts (including retries, canceled/interrupted, failed, uncertain, superseded).
+    # If callers pass legacy state with confirmed_records but no attempts.jsonl yet,
+    # seed attempts from confirmed_records so older state directories still summarize cleanly.
+    effective_attempts = list(attempts)
+    if not effective_attempts and confirmed_records:
+        effective_attempts = list(confirmed_records.values())
+
+    spent_wall_raw = 0.0
+    has_spent_wall = False
+    non_passing_wall_raw = 0.0
+    spent_cpu = 0.0
+    has_spent_cpu = False
+    interrupted_attempts = 0
+    failed_attempts = 0
+    uncertain_attempts = 0
+    superseded_attempts = 0
+    attempts_per_step: dict[str, int] = {}
+
+    verify_intervals: list[tuple[float, float]] = []
+    verify_active_intervals: list[tuple[float, float]] = []
+    internal_queue_intervals: list[tuple[float, float]] = []
+    unintervalled_queue_secs = 0.0
+    has_internal_queue = False
+    peak_pss_kib: int | None = None
+    peak_maxrss_kib: int | None = None
+    observed_concurrencies: list[int] = []
+    first_completed_ts: float | None = None
+    matched_confirmed: set[tuple[str, Any, Any, Any]] = set()
+
+    for att in effective_attempts:
+        sid = str(att.get("step_id") or "")
+        if sid:
+            attempts_per_step[sid] = attempts_per_step.get(sid, 0) + 1
+        status = str(att.get("status") or "")
+        if status == "interrupted":
+            interrupted_attempts += 1
+        elif status == "failed":
+            failed_attempts += 1
+        elif status == "uncertain":
+            uncertain_attempts += 1
+
+        ident = (sid, att.get("attempt_id"), att.get("input_fingerprint"), att.get("started_at"))
+        is_current_confirmed = (
+            status == "succeeded" and ident in confirmed_identities and ident not in matched_confirmed
+        )
+        if is_current_confirmed:
+            matched_confirmed.add(ident)
+        elif status == "succeeded":
+            superseded_attempts += 1
+
+        wall = att.get("wall_secs")
+        if _is_nonneg_number(wall):
+            spent_wall_raw += float(wall)
+            has_spent_wall = True
+            if not is_current_confirmed:
+                non_passing_wall_raw += float(wall)
+
+        cpu = att.get("cpu_secs")
+        if _is_nonneg_number(cpu):
+            spent_cpu += float(cpu)
+            has_spent_cpu = True
+
+        q_val = att.get("queue_secs")
+        clamped_q = 0.0
+        if _is_nonneg_number(q_val):
+            clamped_q = min(float(q_val), float(wall)) if _is_nonneg_number(wall) else float(q_val)
+            has_internal_queue = True
+
+        pss = att.get("peak_pss_kib")
+        if isinstance(pss, int) and not isinstance(pss, bool) and pss >= 0:
+            peak_pss_kib = pss if peak_pss_kib is None else max(peak_pss_kib, pss)
+        mrss = att.get("maxrss_kib")
+        if isinstance(mrss, int) and not isinstance(mrss, bool) and mrss >= 0:
+            peak_maxrss_kib = mrss if peak_maxrss_kib is None else max(peak_maxrss_kib, mrss)
+
+        c_obs = att.get("concurrency_observed")
+        if _is_positive_int(c_obs):
+            observed_concurrencies.append(c_obs)
+
+        interval = _record_interval(att)
+        if interval is not None:
+            verify_intervals.append(interval)
+            if clamped_q > 0:
+                q_end = min(interval[1], interval[0] + clamped_q)
+                internal_queue_intervals.append((interval[0], q_end))
+                if q_end < interval[1]:
+                    verify_active_intervals.append((q_end, interval[1]))
+            else:
+                verify_active_intervals.append(interval)
+            if status in ("succeeded", "failed"):
+                if first_completed_ts is None or interval[1] < first_completed_ts:
+                    first_completed_ts = interval[1]
+        elif clamped_q > 0:
+            unintervalled_queue_secs += clamped_q
+
+        # Harvest target samples embedded in attempts if caller didn't pass separate samples.
+        t_start = interval[0] if interval is not None else _to_epoch(att.get("started_at"))
+        t_end = interval[1] if interval is not None else _to_epoch(att.get("finished_at"))
+        tb = att.get("target_before_bytes")
+        ta = att.get("target_after_bytes")
+        if t_start is not None and isinstance(tb, int) and not isinstance(tb, bool) and tb >= 0:
+            target_samples.append((t_start, tb))
+        if t_end is not None and isinstance(ta, int) and not isinstance(ta, bool) and ta >= 0:
+            target_samples.append((t_end, ta))
+
+    retries = sum(max(0, count - 1) for count in attempts_per_step.values())
+
+    # 3. Lifecycle events (`plan`, `edit`, `verify`, `review`, `ci`, `merge`, `cleanup`, `queue`).
+    phase_intervals: dict[str, list[tuple[float, float]]] = {p: [] for p in LIFECYCLE_PHASES}
+    phase_intervals["verify"].extend(verify_intervals)
+    phase_intervals["queue"].extend(internal_queue_intervals)
+
+    review_round_nums: set[int] = set()
+    resumed_steps = 0
+    reused_wall_secs = 0.0
+    explicit_queue_durations = unintervalled_queue_secs
+    has_explicit_queue = unintervalled_queue_secs > 0
+    has_start_boundary = False
+    has_end_boundary = False
+    event_tier: str | None = None
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "phase").strip().lower()
+        if kind == "resumed":
+            resumed_steps += 1
+            if _is_nonneg_number(ev.get("prior_wall_secs")):
+                reused_wall_secs += float(ev["prior_wall_secs"])
+            continue
+        if kind == "reattach_wait":
+            iv = _record_interval(ev)
+            if iv is not None:
+                phase_intervals["queue"].append(iv)
+                has_explicit_queue = True
+            elif _is_nonneg_number(ev.get("wait_secs")):
+                explicit_queue_durations += float(ev["wait_secs"])
+                has_explicit_queue = True
+            continue
+
+        ev_tier = ev.get("tier")
+        if isinstance(ev_tier, str) and ev_tier.strip().lower() in KNOWN_TIERS:
+            event_tier = ev_tier.strip().lower()
+
+        c_ev = ev.get("concurrency")
+        if _is_positive_int(c_ev):
+            observed_concurrencies.append(c_ev)
+
+        phase = str(ev.get("phase") or "").strip().lower()
+        if phase not in phase_intervals:
+            continue
+        if phase in START_BOUNDARY_PHASES:
+            has_start_boundary = True
+        if phase in END_BOUNDARY_PHASES:
+            has_end_boundary = True
+
+        iv = _record_interval(ev)
+        if iv is not None:
+            phase_intervals[phase].append(iv)
+        elif phase == "queue" and _is_nonneg_number(ev.get("duration_secs")):
+            explicit_queue_durations += float(ev["duration_secs"])
+            has_explicit_queue = True
+
+        if phase == "review":
+            rnum = ev.get("round")
+            if _is_positive_int(rnum):
+                review_round_nums.add(rnum)
+
+        ev_q = ev.get("queue_secs")
+        if _is_nonneg_number(ev_q):
+            explicit_queue_durations += float(ev_q)
+            has_explicit_queue = True
+
+        ev_tb = ev.get("target_bytes")
+        ev_ts = iv[1] if iv is not None else (_to_epoch(ev.get("finished_at")) or _to_epoch(ev.get("started_at")))
+        if ev_ts is not None and isinstance(ev_tb, int) and not isinstance(ev_tb, bool) and ev_tb >= 0:
+            target_samples.append((ev_ts, ev_tb))
+
+    # Merge intervals per phase and across all active phases to eliminate double-counting.
+    phase_merged: dict[str, list[tuple[float, float]]] = {}
+    phase_union_secs: dict[str, float] = {}
+    for phase, ivs in phase_intervals.items():
+        merged_p, union_p, _ = merge_intervals(ivs)
+        phase_merged[phase] = merged_p
+        phase_union_secs[phase] = union_p
+
+    # For active wall time, use `verify_active_intervals` (which exclude internal queue wait)
+    # plus all other active phases (`plan`, `edit`, `review`, `merge`, `cleanup`, plus any
+    # explicit `verify` lifecycle events recorded outside `attempts`).
+    explicit_verify_events = [iv for iv in phase_intervals["verify"][len(verify_intervals):]]
+    all_active_raw: list[tuple[float, float]] = list(verify_active_intervals) + explicit_verify_events
+    for p in ACTIVE_PHASES:
+        if p != "verify":
+            all_active_raw.extend(phase_intervals[p])
+    _, active_union_secs, active_overlap_secs = merge_intervals(all_active_raw)
+
+    all_recorded_intervals: list[tuple[float, float]] = []
+    for ivs in phase_intervals.values():
+        all_recorded_intervals.extend(ivs)
+
+    # Queue time: merged `queue` phase intervals (including internal verify-lock waits) + unintervalled waits.
+    queue_secs: float | None = None
+    if phase_merged["queue"] or has_explicit_queue or has_internal_queue:
+        queue_secs = round(phase_union_secs["queue"] + explicit_queue_durations, 3)
+
+    # Active execution wall time: merged non-overlapping active intervals.
+    active_secs: float | None = None
+    overlap_secs: float | None = None
+    if all_active_raw or has_internal_queue:
+        active_secs = active_union_secs
+        overlap_secs = active_overlap_secs
+
+    # Elapsed boundaries:
+    # - `local_elapsed_secs`: earliest start to latest end when a start boundary exists.
+    # - `total_secs` (end-to-end): populated ONLY when BOTH start (`plan`/`edit`) AND end (`merge`/`cleanup`) exist.
+    earliest_ts = min((iv[0] for iv in all_recorded_intervals), default=None)
+    latest_ts = max((iv[1] for iv in all_recorded_intervals), default=None)
+    local_elapsed_secs: float | None = None
+    total_secs: float | None = None
+    if earliest_ts is not None and latest_ts is not None and latest_ts >= earliest_ts:
+        span = round(latest_ts - earliest_ts, 3)
+        if has_start_boundary:
+            local_elapsed_secs = span
+        if has_start_boundary and has_end_boundary:
+            total_secs = span
+
+    # First useful feedback: earliest start -> first completed (succeeded/failed) verification step.
+    first_feedback_secs: float | None = None
+    if earliest_ts is not None and first_completed_ts is not None and first_completed_ts >= earliest_ts:
+        first_feedback_secs = round(first_completed_ts - earliest_ts, 3)
+
+    # Review rounds and deduplicated review wall seconds.
+    review_secs: float | None = phase_union_secs["review"] if phase_intervals["review"] else None
+    review_rounds: int | None = None
+    if review_round_nums:
+        review_rounds = len(review_round_nums)
+    elif phase_merged["review"]:
+        review_rounds = len(phase_merged["review"])
+
+    # Peak physical memory: prefer PSS (no shared-page double-counting), else wait4 maxrss.
+    peak_mem_mib: int | None = None
+    mem_metric: str | None = None
+    if peak_pss_kib is not None:
+        peak_mem_mib = int(round(peak_pss_kib / 1024.0))
+        mem_metric = "pss"
+    elif peak_maxrss_kib is not None:
+        peak_mem_mib = int(round(peak_maxrss_kib / 1024.0))
+        mem_metric = "maxrss"
+
+    target_stats = compute_target_stats(target_samples)
+
+    effective_concurrency: int | None = concurrency if _is_positive_int(concurrency) else (
+        max(observed_concurrencies) if observed_concurrencies else None
+    )
+    effective_tier = event_tier or (tier if tier in KNOWN_TIERS else "0a")
+
+    # Build published `mdk-metrics` payload through strict allowlist sanitizer.
+    published_raw: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "tier": effective_tier,
+        "build_secs": passing_totals["build"] if seen_passing["build"] else None,
+        "test_secs": passing_totals["test"] if seen_passing["test"] else None,
+        "review_rounds": review_rounds,
+        "review_secs": review_secs,
+        "total_secs": total_secs,
+        "workload": workload if workload in KNOWN_WORKLOADS else None,
+        "cache_state": cache_state if cache_state in KNOWN_CACHE_STATES else None,
+        "concurrency": effective_concurrency,
+        "check_secs": passing_totals["check"] if seen_passing["check"] else None,
+        "active_secs": active_secs,
+        "local_elapsed_secs": local_elapsed_secs,
+        "queue_secs": queue_secs,
+        "overlap_secs": overlap_secs if (overlap_secs is not None and overlap_secs > 0) else None,
+        "first_feedback_secs": first_feedback_secs,
+        "spent_wall_secs": spent_wall_raw if has_spent_wall else None,
+        "non_passing_wall_secs": non_passing_wall_raw if non_passing_wall_raw > 0 else None,
+        "cpu_secs": passing_cpu if has_passing_cpu else None,
+        "spent_cpu_secs": spent_cpu if has_spent_cpu else None,
+        "peak_mem_mib": peak_mem_mib,
+        "mem_metric": mem_metric,
+        "target_peak_mib": target_stats["target_peak_mib"],
+        "target_growth_mib": target_stats["target_growth_mib"],
+        "target_lifetime_secs": target_stats["target_lifetime_secs"],
+        "target_gib_hours": target_stats["target_gib_hours"],
+        "retries": retries if effective_attempts else None,
+        "interrupted": interrupted_attempts if effective_attempts else None,
+        "failed_attempts": failed_attempts if effective_attempts else None,
+        "resumed_steps": resumed_steps if resumed_steps > 0 else None,
+    }
+    mdk_metrics = sanitize_published_metrics(published_raw, include_legacy_nulls=True)
+    comment = format_mdk_metrics_comment(mdk_metrics)
+
+    return {
+        # Legacy top-level keys preserved verbatim for `verify_plan.py` callers/tests.
+        "completed_planned_steps": confirmed_count,
+        "planned_steps": len(planned_steps),
+        "all_planned_steps_succeeded": all_confirmed,
+        "check_secs": int(round(passing_totals["check"])) if seen_passing["check"] else None,
+        "build_secs": mdk_metrics["build_secs"],
+        "test_secs": mdk_metrics["test_secs"],
+        "cpu_secs": round(passing_cpu, 2) if has_passing_cpu else None,
+        # Rich v2 breakdowns (still privacy-safe: no paths, task IDs, or env values).
+        "workload": mdk_metrics.get("workload"),
+        "cache_state": mdk_metrics.get("cache_state"),
+        "concurrency": mdk_metrics.get("concurrency"),
+        "timing": {
+            "total_secs": total_secs,
+            "local_elapsed_secs": local_elapsed_secs,
+            "active_secs": active_secs,
+            "queue_secs": queue_secs,
+            "overlap_secs": overlap_secs,
+            "first_feedback_secs": first_feedback_secs,
+            "review_rounds": review_rounds,
+            "review_secs": review_secs,
+            "phase_wall_secs": {k: v for k, v in phase_union_secs.items() if phase_intervals[k]},
+            "has_start_boundary": has_start_boundary,
+            "has_end_boundary": has_end_boundary,
+        },
+        "spent": {
+            "total_attempts": len(effective_attempts),
+            "spent_wall_secs": round(spent_wall_raw, 3) if has_spent_wall else None,
+            "passing_wall_secs": round(
+                passing_totals["build"] + passing_totals["test"] + passing_totals["check"], 3
+            )
+            if any(seen_passing.values())
+            else None,
+            "non_passing_wall_secs": round(non_passing_wall_raw, 3) if has_spent_wall else None,
+            "spent_cpu_secs": round(spent_cpu, 2) if has_spent_cpu else None,
+            "retries": retries,
+            "interrupted_attempts": interrupted_attempts,
+            "failed_attempts": failed_attempts,
+            "uncertain_attempts": uncertain_attempts,
+            "superseded_attempts": superseded_attempts,
+            "resumed_steps": resumed_steps,
+            "reused_wall_secs": round(reused_wall_secs, 3) if resumed_steps > 0 else 0.0,
+        },
+        "resources": {
+            "cpu_secs": round(passing_cpu, 2) if has_passing_cpu else None,
+            "spent_cpu_secs": round(spent_cpu, 2) if has_spent_cpu else None,
+            "peak_mem_mib": peak_mem_mib,
+            "mem_metric": mem_metric,
+            **target_stats,
+        },
+        "mdk_metrics": mdk_metrics,
+        "mdk_metrics_comment": comment,
+    }
+
+
+def percentile(values: list[float | int], q: float) -> float | None:
+    """Linear-interpolated percentile (R-7: matches `statistics.median` at q=0.5)."""
+    if not values:
+        return None
+    if not (0.0 <= q <= 1.0):
+        raise ValueError(f"percentile q must be in [0, 1], got {q!r}")
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (len(ordered) - 1) * q
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return ordered[lo]
+    frac = pos - lo
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
+
+
+def _metric_dist(values: list[float], total_n: int) -> dict[str, Any]:
+    measured = len(values)
+    p50 = percentile(values, 0.5)
+    p95 = percentile(values, 0.95)
+    return {
+        "measured": measured,
+        "total": total_n,
+        "coverage_pct": round((measured / total_n) * 100.0, 1) if total_n else 0.0,
+        "p50": round(p50, 2) if p50 is not None else None,
+        "p95": round(p95, 2) if p95 is not None else None,
+        "min": round(min(values), 2) if values else None,
+        "max": round(max(values), 2) if values else None,
+    }
+
+
+def summarize_cohort(
+    records: list[dict[str, Any] | None],
+    *,
+    window_hours: float | None = None,
+    min_samples: int = MIN_COHORT_SAMPLES,
+) -> dict[str, Any]:
+    """Summarize p50/p95, sample coverage, resource use, throughput, and noise flags for a cohort.
+
+    `records` contains one entry per landed change (`dict` of parsed `mdk-metrics` or
+    `None` when the PR had no `mdk-metrics` comment).
+    """
+    total = len(records)
+    with_metrics = [r for r in records if isinstance(r, dict)]
+    metrics_count = len(with_metrics)
+
+    buckets: dict[str, list[float]] = {k: [] for k in SUMMARY_METRICS}
+    total_retries = 0
+    total_interrupted = 0
+    total_failed = 0
+    changes_with_retries = 0
+    changes_with_interruptions = 0
+    retry_measured = 0
+    interrupted_measured = 0
+    pss_count = 0
+    maxrss_count = 0
+
+    for rec in with_metrics:
+        for key in SUMMARY_METRICS:
+            val = rec.get(key)
+            if _is_nonneg_number(val):
+                buckets[key].append(float(val))
+        r_val = rec.get("retries")
+        if _is_nonneg_number(r_val):
+            retry_measured += 1
+            total_retries += int(round(float(r_val)))
+            if float(r_val) > 0:
+                changes_with_retries += 1
+        i_val = rec.get("interrupted")
+        if _is_nonneg_number(i_val):
+            interrupted_measured += 1
+            total_interrupted += int(round(float(i_val)))
+            if float(i_val) > 0:
+                changes_with_interruptions += 1
+        f_val = rec.get("failed_attempts")
+        if _is_nonneg_number(f_val):
+            total_failed += int(round(float(f_val)))
+        mm = rec.get("mem_metric")
+        if mm == "pss":
+            pss_count += 1
+        elif mm == "maxrss":
+            maxrss_count += 1
+
+    metrics_dist = {k: _metric_dist(buckets[k], total) for k in SUMMARY_METRICS}
+
+    # Identify small, low-coverage, or noisy cohorts explicitly.
+    quality_flags: list[str] = []
+    if total < min_samples:
+        quality_flags.append("small_sample")
+
+    # Check coverage on elapsed/verification telemetry.
+    primary_cov_keys = ("total_secs", "local_elapsed_secs", "test_secs", "build_secs", "review_secs")
+    best_timing_cov = max((metrics_dist[k]["coverage_pct"] for k in primary_cov_keys), default=0.0)
+    if total > 0 and best_timing_cov < LOW_COVERAGE_PCT:
+        quality_flags.append("low_coverage")
+
+    # High variance / noisy check on primary latency metrics when n >= 3.
+    for key in ("total_secs", "local_elapsed_secs", "active_secs", "test_secs"):
+        d = metrics_dist[key]
+        if d["measured"] >= 3 and d["p50"] is not None and d["p95"] is not None and d["p50"] > 0:
+            if (d["p95"] / d["p50"]) >= NOISY_P95_P50_RATIO:
+                quality_flags.append("noisy")
+                break
+
+    throughput = (
+        round(total / window_hours, 2)
+        if (window_hours is not None and math.isfinite(window_hours) and window_hours > 0)
+        else None
+    )
+
+    return {
+        "total_changes": total,
+        "metrics_count": metrics_count,
+        "metrics_coverage_pct": round((metrics_count / total) * 100.0, 1) if total else 0.0,
+        "throughput_changes_per_hour": throughput,
+        "quality_flags": quality_flags,
+        "reliable": not quality_flags,
+        "retries": {
+            "measured": retry_measured,
+            "total_retries": total_retries,
+            "changes_with_retries": changes_with_retries,
+            "retry_rate_pct": round((changes_with_retries / retry_measured) * 100.0, 1) if retry_measured else None,
+            "interrupted_measured": interrupted_measured,
+            "total_interrupted": total_interrupted,
+            "changes_with_interruptions": changes_with_interruptions,
+            "interrupted_rate_pct": (
+                round((changes_with_interruptions / interrupted_measured) * 100.0, 1)
+                if interrupted_measured
+                else None
+            ),
+            "total_failed_attempts": total_failed,
+        },
+        "mem_metric_counts": {"pss": pss_count, "maxrss": maxrss_count},
+        "metrics": metrics_dist,
+    }
+
+
+def cohort_key(record: dict[str, Any] | None) -> tuple[str, int | None, str]:
+    """Return comparable `(workload, concurrency, cache_state)` key for a record."""
+    if not isinstance(record, dict):
+        return ("unspecified", None, "unknown")
+    wl = record.get("workload") if record.get("workload") in KNOWN_WORKLOADS else "unspecified"
+    conc = record.get("concurrency") if _is_positive_int(record.get("concurrency")) else None
+    cs = record.get("cache_state") if record.get("cache_state") in KNOWN_CACHE_STATES else "unknown"
+    return (wl, conc, cs)
+
+
+def format_cohort_label(wl: str, conc: int | None, cs: str) -> str:
+    c_str = f"c={conc}" if conc is not None else "c=?"
+    return f"{wl} / {c_str} / {cs}"
+
+
+def summarize_by_cohort(
+    records: list[dict[str, Any] | None],
+    *,
+    window_hours: float | None = None,
+    min_samples: int = MIN_COHORT_SAMPLES,
+) -> dict[str, Any]:
+    """Compute overall summary plus comparable `(workload, concurrency, cache_state)` cohorts."""
+    grouped: dict[tuple[str, int | None, str], list[dict[str, Any] | None]] = {}
+    for rec in records:
+        grouped.setdefault(cohort_key(rec), []).append(rec)
+
+    cohorts: dict[str, Any] = {}
+    for key in sorted(grouped, key=lambda k: (k[0] == "unspecified", k[0], k[1] or 0, k[2])):
+        wl, conc, cs = key
+        label = format_cohort_label(wl, conc, cs)
+        cohorts[label] = {
+            "workload": wl,
+            "concurrency": conc,
+            "cache_state": cs,
+            **summarize_cohort(grouped[key], window_hours=window_hours, min_samples=min_samples),
+        }
+
+    return {
+        "overall": summarize_cohort(records, window_hours=window_hours, min_samples=min_samples),
+        "cohorts": cohorts,
+    }
+
+
+def _pct_delta(base_val: float | None, cur_val: float | None) -> float | None:
+    if base_val is None or cur_val is None or base_val <= 0:
+        return None
+    return round(((cur_val - base_val) / base_val) * 100.0, 1)
+
+
+def _assess_target_metric(
+    *,
+    metric_name: str,
+    base_dist: dict[str, Any],
+    cur_dist: dict[str, Any],
+    target_reduction_pct: float,
+    regression_threshold_pct: float,
+    min_samples: int,
+) -> dict[str, Any]:
+    b_n, c_n = int(base_dist.get("measured") or 0), int(cur_dist.get("measured") or 0)
+    b_p50, c_p50 = base_dist.get("p50"), cur_dist.get("p50")
+    delta_pct = _pct_delta(b_p50, c_p50)
+    if b_n < min_samples or c_n < min_samples or delta_pct is None:
+        status = "insufficient_data"
+    elif delta_pct <= -target_reduction_pct:
+        status = "met"
+    elif delta_pct <= -5.0:
+        status = "improved_below_target"
+    elif delta_pct >= regression_threshold_pct:
+        status = "regressed"
+    else:
+        status = "flat"
+    return {
+        "metric": metric_name,
+        "baseline_p50": b_p50,
+        "baseline_n": b_n,
+        "current_p50": c_p50,
+        "current_n": c_n,
+        "delta_pct": delta_pct,
+        "target_delta_pct": -abs(target_reduction_pct),
+        "status": status,
+    }
+
+
+def compare_cohort_summaries(
+    baseline: dict[str, Any],
+    current: dict[str, Any],
+    *,
+    cohort_label: str = "overall",
+    target_reduction_pct: float = DEFAULT_TARGET_REDUCTION_PCT,
+    regression_threshold_pct: float = DEFAULT_REGRESSION_THRESHOLD_PCT,
+    min_samples: int = MIN_REGRESSION_SAMPLES,
+) -> dict[str, Any]:
+    """Compare a current cohort summary against a baseline for #5339 targets, regressions, and cost shifts."""
+    b_metrics = baseline.get("metrics") or {}
+    c_metrics = current.get("metrics") or {}
+
+    # Choose elapsed metric: prefer end-to-end `total_secs`, fall back to `local_elapsed_secs` if measured.
+    elapsed_key = "total_secs"
+    if (
+        int((c_metrics.get("total_secs") or {}).get("measured") or 0) < min_samples
+        and int((c_metrics.get("local_elapsed_secs") or {}).get("measured") or 0) >= min_samples
+        and int((b_metrics.get("local_elapsed_secs") or {}).get("measured") or 0) >= min_samples
+    ):
+        elapsed_key = "local_elapsed_secs"
+
+    cpu_key = "spent_cpu_secs"
+    if (
+        int((c_metrics.get("spent_cpu_secs") or {}).get("measured") or 0) < min_samples
+        and int((c_metrics.get("cpu_secs") or {}).get("measured") or 0) >= min_samples
+        and int((b_metrics.get("cpu_secs") or {}).get("measured") or 0) >= min_samples
+    ):
+        cpu_key = "cpu_secs"
+
+    target_elapsed = _assess_target_metric(
+        metric_name=elapsed_key,
+        base_dist=b_metrics.get(elapsed_key) or {},
+        cur_dist=c_metrics.get(elapsed_key) or {},
+        target_reduction_pct=target_reduction_pct,
+        regression_threshold_pct=regression_threshold_pct,
+        min_samples=min_samples,
+    )
+    target_cpu = _assess_target_metric(
+        metric_name=cpu_key,
+        base_dist=b_metrics.get(cpu_key) or {},
+        cur_dist=c_metrics.get(cpu_key) or {},
+        target_reduction_pct=target_reduction_pct,
+        regression_threshold_pct=regression_threshold_pct,
+        min_samples=min_samples,
+    )
+
+    noisy_or_small = bool((baseline.get("quality_flags") or []) or (current.get("quality_flags") or []))
+
+    regressions: list[dict[str, Any]] = []
+    for metric_name, abs_floor in REGRESSION_CHECK_METRICS:
+        bd = b_metrics.get(metric_name) or {}
+        cd = c_metrics.get(metric_name) or {}
+        b_n, c_n = int(bd.get("measured") or 0), int(cd.get("measured") or 0)
+        if b_n < min_samples or c_n < min_samples:
+            continue
+        for stat_key in ("p50", "p95"):
+            bv, cv = bd.get(stat_key), cd.get(stat_key)
+            if bv is None or cv is None:
+                continue
+            delta_pct = _pct_delta(bv, cv)
+            if delta_pct is not None and delta_pct >= regression_threshold_pct and (cv - bv) >= abs_floor:
+                regressions.append({
+                    "cohort": cohort_label,
+                    "metric": metric_name,
+                    "stat": stat_key,
+                    "baseline": bv,
+                    "current": cv,
+                    "delta_pct": delta_pct,
+                    "baseline_n": b_n,
+                    "current_n": c_n,
+                    "noisy_cohort": noisy_or_small,
+                })
+
+    # Detect phase cost-shifting (one phase improved >=15% while another regressed >=15%).
+    improved_phases: list[tuple[str, float]] = []
+    regressed_phases: list[tuple[str, float]] = []
+    for pm in PHASE_SHIFT_METRICS:
+        bd = b_metrics.get(pm) or {}
+        cd = c_metrics.get(pm) or {}
+        if int(bd.get("measured") or 0) < min_samples or int(cd.get("measured") or 0) < min_samples:
+            continue
+        dp = _pct_delta(bd.get("p50"), cd.get("p50"))
+        if dp is None:
+            continue
+        if dp <= -regression_threshold_pct and (bd["p50"] - cd["p50"]) >= 5.0:
+            improved_phases.append((pm, dp))
+        elif dp >= regression_threshold_pct and (cd["p50"] - bd["p50"]) >= 5.0:
+            regressed_phases.append((pm, dp))
+
+    cost_shifts: list[dict[str, Any]] = []
+    if improved_phases and regressed_phases:
+        cost_shifts.append({
+            "cohort": cohort_label,
+            "improved": [{"metric": m, "delta_pct": d} for m, d in improved_phases],
+            "regressed": [{"metric": m, "delta_pct": d} for m, d in regressed_phases],
+        })
+
+    return {
+        "cohort": cohort_label,
+        "noisy_or_small": noisy_or_small,
+        "target_assessment": {
+            "elapsed": target_elapsed,
+            "cpu": target_cpu,
+        },
+        "regressions": regressions,
+        "cost_shifts": cost_shifts,
+    }
+
+
+def compare_reports(
+    baseline_report: dict[str, Any],
+    current_report: dict[str, Any],
+    *,
+    target_reduction_pct: float = DEFAULT_TARGET_REDUCTION_PCT,
+    regression_threshold_pct: float = DEFAULT_REGRESSION_THRESHOLD_PCT,
+    min_samples: int = MIN_REGRESSION_SAMPLES,
+) -> dict[str, Any]:
+    """Compare overall and every matching comparable cohort between baseline and current reports."""
+    overall_cmp = compare_cohort_summaries(
+        baseline_report.get("overall") or {},
+        current_report.get("overall") or {},
+        cohort_label="overall",
+        target_reduction_pct=target_reduction_pct,
+        regression_threshold_pct=regression_threshold_pct,
+        min_samples=min_samples,
+    )
+    b_cohorts = baseline_report.get("cohorts") or {}
+    c_cohorts = current_report.get("cohorts") or {}
+    by_cohort: dict[str, Any] = {}
+    single_identical_cohort = (
+        len(b_cohorts) == 1 and len(c_cohorts) == 1 and set(b_cohorts) == set(c_cohorts)
+    )
+    all_regressions: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["regressions"])
+    all_cost_shifts: list[dict[str, Any]] = [] if single_identical_cohort else list(overall_cmp["cost_shifts"])
+
+    for label in sorted(set(b_cohorts) & set(c_cohorts)):
+        cmp = compare_cohort_summaries(
+            b_cohorts[label],
+            c_cohorts[label],
+            cohort_label=label,
+            target_reduction_pct=target_reduction_pct,
+            regression_threshold_pct=regression_threshold_pct,
+            min_samples=min_samples,
+        )
+        by_cohort[label] = cmp
+        all_regressions.extend(cmp["regressions"])
+        all_cost_shifts.extend(cmp["cost_shifts"])
+
+    return {
+        "overall": overall_cmp,
+        "by_cohort": by_cohort,
+        "regressions": all_regressions,
+        "cost_shifts": all_cost_shifts,
+    }
+
+
+def _fmt_secs(val: float | None) -> str:
+    if val is None:
+        return "n/a"
+    total = int(round(val))
+    if total < 60:
+        return f"{total}s"
+    mins, rem = divmod(total, 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins:02d}m"
+
+
+def format_p50_p95(dist: dict[str, Any], *, unit: str = "s") -> str:
+    if not dist or not dist.get("measured"):
+        return f"n/a (0/{dist.get('total', 0)})"
+    p50, p95 = dist["p50"], dist["p95"]
+    if unit == "s":
+        s50, s95 = _fmt_secs(p50), _fmt_secs(p95)
+    elif unit == "cpu":
+        s50, s95 = f"{p50:.0f}s", f"{p95:.0f}s"
+    elif unit == "mib":
+        s50, s95 = f"{p50:.0f} MiB", f"{p95:.0f} MiB"
+    elif unit == "gibh":
+        s50, s95 = f"{p50:.2f}", f"{p95:.2f}"
+    else:
+        s50, s95 = f"{p50:g}", f"{p95:g}"
+    return f"{s50} / {s95} ({dist['measured']}/{dist['total']}, {dist['coverage_pct']:.0f}%)"
+
+
+def render_report_markdown(report: dict[str, Any], comparison: dict[str, Any] | None = None) -> str:
+    """Render a concise Markdown summary of cohorts, resources, coverage, and regressions."""
+    ov = report.get("overall") or {}
+    m = ov.get("metrics") or {}
+    flags = ", ".join(ov.get("quality_flags") or []) or "ok"
+    tp = ov.get("throughput_changes_per_hour")
+    tp_str = f"{tp:.2f} changes/h" if tp is not None else "n/a"
+
+    lines = [
+        "# MDK Agent Workflow Metrics Report",
+        "",
+        f"- **Sample:** {ov.get('total_changes', 0)} changes ({ov.get('metrics_count', 0)} with `mdk-metrics`, "
+        f"{ov.get('metrics_coverage_pct', 0.0):.1f}% coverage), throughput {tp_str}, quality `{flags}`",
+        "",
+        "## Overall Metrics (p50 / p95, coverage)",
+        "",
+        "| Metric | p50 / p95 (measured/total, cov%) |",
+        "| --- | --- |",
+        f"| Elapsed (`total_secs`) | {format_p50_p95(m.get('total_secs') or {}, unit='s')} |",
+        f"| Active (`active_secs`) | {format_p50_p95(m.get('active_secs') or {}, unit='s')} |",
+        f"| First feedback | {format_p50_p95(m.get('first_feedback_secs') or {}, unit='s')} |",
+        f"| Build / Test / Review | {format_p50_p95(m.get('build_secs') or {}, unit='s')} ; "
+        f"{format_p50_p95(m.get('test_secs') or {}, unit='s')} ; {format_p50_p95(m.get('review_secs') or {}, unit='s')} |",
+        f"| Queue wait | {format_p50_p95(m.get('queue_secs') or {}, unit='s')} |",
+        f"| Spent wall (incl. retries/canceled) | {format_p50_p95(m.get('spent_wall_secs') or {}, unit='s')} |",
+        f"| CPU / landed change (`spent_cpu_secs`) | {format_p50_p95(m.get('spent_cpu_secs') or {}, unit='cpu')} |",
+        f"| Peak memory (`peak_mem_mib`) | {format_p50_p95(m.get('peak_mem_mib') or {}, unit='mib')} |",
+        f"| Target growth / GiB-h | {format_p50_p95(m.get('target_growth_mib') or {}, unit='mib')} ; "
+        f"{format_p50_p95(m.get('target_gib_hours') or {}, unit='gibh')} GiB-h |",
+    ]
+
+    cohorts = report.get("cohorts") or {}
+    if cohorts:
+        lines.extend([
+            "",
+            "## Comparable Cohorts",
+            "",
+            "| Cohort (`workload / conc / cache`) | n | Elapsed p50 / p95 | CPU p50 / p95 | Peak Mem p50 | Target Growth p50 | Flags |",
+            "| --- | ---: | --- | --- | --- | --- | --- |",
+        ])
+        for label, c in cohorts.items():
+            cm = c.get("metrics") or {}
+            cflags = ", ".join(c.get("quality_flags") or []) or "ok"
+            pm = cm.get("peak_mem_mib") or {}
+            tg = cm.get("target_growth_mib") or {}
+            pm_s = f"{pm['p50']:.0f} MiB" if pm.get("p50") is not None else "n/a"
+            tg_s = f"{tg['p50']:.0f} MiB" if tg.get("p50") is not None else "n/a"
+            lines.append(
+                f"| `{label}` | {c.get('total_changes', 0)} | {format_p50_p95(cm.get('total_secs') or {}, unit='s')} | "
+                f"{format_p50_p95(cm.get('spent_cpu_secs') or {}, unit='cpu')} | {pm_s} | {tg_s} | `{cflags}` |"
+            )
+
+    if comparison is not None:
+        lines.extend(["", "## Tracker Target & Regressions", ""])
+        ov_cmp = comparison.get("overall") or {}
+        ta = ov_cmp.get("target_assessment") or {}
+        for label_t, key_t in (("Elapsed (-30% target)", "elapsed"), ("CPU/change (-30% target)", "cpu")):
+            item = ta.get(key_t) or {}
+            dp = f"{item['delta_pct']:+.1f}%" if item.get("delta_pct") is not None else "n/a"
+            lines.append(
+                f"- **{label_t}** (`{item.get('metric')}`): `{item.get('status')}` "
+                f"(baseline p50={item.get('baseline_p50')}, current p50={item.get('current_p50')}, delta={dp})"
+            )
+        regs = comparison.get("regressions") or []
+        if regs:
+            lines.append("- **Flagged regressions:**")
+            for r in regs:
+                noisy_tag = " [noisy/small cohort]" if r.get("noisy_cohort") else ""
+                lines.append(
+                    f"  - `{r['cohort']}` `{r['metric']}` {r['stat']}: {r['baseline']} -> {r['current']} "
+                    f"({r['delta_pct']:+.1f}%, n={r['baseline_n']}->{r['current_n']}){noisy_tag}"
+                )
+        else:
+            lines.append("- **Flagged regressions:** none.")
+        shifts = comparison.get("cost_shifts") or []
+        if shifts:
+            lines.append("- **Phase cost shifts:**")
+            for s in shifts:
+                imp = ", ".join(f"{x['metric']} ({x['delta_pct']:+.1f}%)" for x in s["improved"])
+                reg = ", ".join(f"{x['metric']} ({x['delta_pct']:+.1f}%)" for x in s["regressed"])
+                lines.append(f"  - `{s['cohort']}`: improved [{imp}] while regressed [{reg}]")
+
+    return "\n".join(lines) + "\n"
+
+
+def _load_records_file(path: Path) -> list[dict[str, Any] | None]:
+    raw_text = path.read_text(encoding="utf-8").strip()
+    if not raw_text:
+        return []
+    if path.suffix == ".jsonl":
+        items = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+    else:
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+            items = parsed["records"]
+        elif isinstance(parsed, dict):
+            items = [parsed]
+        else:
+            raise ValueError(f"unsupported metrics input structure in {path}")
+
+    out: list[dict[str, Any] | None] = []
+    for item in items:
+        if item is None:
+            out.append(None)
+        elif isinstance(item, dict):
+            # Accept raw `verify_plan.py metrics --json` output, raw PR objects with `body`, or direct `mdk_metrics` dicts.
+            if isinstance(item.get("mdk_metrics"), dict):
+                out.append(sanitize_published_metrics(item["mdk_metrics"], include_legacy_nulls=False))
+            elif isinstance(item.get("mdk_metrics_comment"), str):
+                out.append(parse_mdk_metrics(item["mdk_metrics_comment"]))
+            elif isinstance(item.get("body"), str):
+                out.append(parse_mdk_metrics(item["body"]))
+            else:
+                sanitized = sanitize_published_metrics(item, include_legacy_nulls=False)
+                out.append(sanitized if sanitized else None)
+        else:
+            out.append(None)
+    return out
+
+
+def load_summary_file(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "overall" in data and "cohorts" in data:
+        return data
+    # Allow passing a `morning_digest.py --format json` dump directly as a baseline.
+    if isinstance(data, dict):
+        vel = (data.get("github") or {}).get("mdk_velocity") or {}
+        if isinstance(vel.get("window_7d"), dict) and "workflow" in vel["window_7d"]:
+            return vel["window_7d"]["workflow"]
+    raise ValueError(f"{path} is not a workflow_metrics report or morning_digest JSON baseline")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Aggregate MDK agent workflow metrics and detect regressions.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_rep = sub.add_parser("report", help="Summarize raw run/PR records by comparable workload and concurrency.")
+    p_rep.add_argument("--input", type=Path, required=True, help="JSON or JSONL file of task metrics or PR objects.")
+    p_rep.add_argument("--window-hours", type=float, default=None, help="Observation window hours for throughput.")
+    p_rep.add_argument("--baseline", type=Path, default=None, help="Optional baseline report JSON to compare against.")
+    p_rep.add_argument("--format", choices=("markdown", "json"), default="markdown")
+
+    p_cmp = sub.add_parser("compare", help="Compare two saved workflow_metrics JSON reports.")
+    p_cmp.add_argument("--baseline", type=Path, required=True)
+    p_cmp.add_argument("--current", type=Path, required=True)
+    p_cmp.add_argument("--target-reduction-pct", type=float, default=DEFAULT_TARGET_REDUCTION_PCT)
+    p_cmp.add_argument("--regression-threshold-pct", type=float, default=DEFAULT_REGRESSION_THRESHOLD_PCT)
+    p_cmp.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.subcommand == "report":
+        records = _load_records_file(args.input)
+        report = summarize_by_cohort(records, window_hours=args.window_hours)
+        comparison = compare_reports(load_summary_file(args.baseline), report) if args.baseline else None
+        payload = {"report": report, "comparison": comparison}
+        if args.format == "json":
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(render_report_markdown(report, comparison), end="")
+        return 0
+
+    if args.subcommand == "compare":
+        baseline = load_summary_file(args.baseline)
+        current = load_summary_file(args.current)
+        comparison = compare_reports(
+            baseline,
+            current,
+            target_reduction_pct=args.target_reduction_pct,
+            regression_threshold_pct=args.regression_threshold_pct,
+        )
+        if args.format == "json":
+            print(json.dumps(comparison, indent=2, sort_keys=True))
+        else:
+            print(render_report_markdown(current, comparison), end="")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

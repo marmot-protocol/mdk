@@ -113,6 +113,7 @@ morning-digest *args:
     python3 scripts/morning_digest.py {{args}}
 
 morning-digest-contract:
+    python3 scripts/test_workflow_metrics.py
     python3 scripts/test_morning_digest.py
 
 # Delete target/ (or CARGO_TARGET_DIR) once it passes 50 GB (MDK_TARGET_LIMIT_GB);

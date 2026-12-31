@@ -11,6 +11,7 @@ commit and inputs still match.
 Usage:
   python3 scripts/verify_plan.py plan [--base origin/master] [--full] [--intended-path PATH ...] [--json]
   python3 scripts/verify_plan.py run  [--base origin/master] [--full] [--task TASK_ID] [--resume] [--wait-running]
+  python3 scripts/verify_plan.py record --phase plan|edit|verify|review|ci|merge|cleanup|queue [--task TASK_ID] ...
   python3 scripts/verify_plan.py status [--task TASK_ID] [--state-dir DIR] [--json]
   python3 scripts/verify_plan.py metrics [--task TASK_ID] [--state-dir DIR] [--json]
 """
@@ -48,6 +49,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import dependents_nextest  # noqa: E402
 import with_verify_lock  # noqa: E402
+import workflow_metrics  # noqa: E402
 
 SCHEMA_VERSION = 1
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -66,6 +68,7 @@ CI_POLICY_SCRIPTS = frozenset({
     "scripts/check_mutants.py", "scripts/test_check_mutants.py", "scripts/dependents_nextest.py",
     "scripts/test_dependents_nextest.py", "scripts/scale_tier.py", "scripts/test_scale_tier.py",
     "scripts/with_verify_lock.py", "scripts/test_with_verify_lock.py", "scripts/verify_plan.py", "scripts/test_verify_plan.py",
+    "scripts/workflow_metrics.py", "scripts/test_workflow_metrics.py",
 })
 SIMULATOR_SMOKE_CMD = [
     "cargo", "nextest", "run", "-p", "cgka-conformance-simulator", "--locked",
@@ -90,7 +93,7 @@ RELEVANT_ENV_KEYS = frozenset({
 RELEVANT_ENV_PREFIXES = ("AR_", "CARGO_PROFILE_", "CARGO_TARGET_", "CC_", "CFLAGS_", "CXXFLAGS_", "MDK_", "NEXTEST_", "OPENSSL_", "RANLIB_")
 PLANNER_SCRIPTS = (
     "scripts/verify_plan.py", "scripts/dependents_nextest.py", "scripts/with_verify_lock.py",
-    "scripts/classify_ci_changes.py", "scripts/check_c_binding_parity.py",
+    "scripts/classify_ci_changes.py", "scripts/check_c_binding_parity.py", "scripts/workflow_metrics.py",
 )
 PLATFORM_CFG_PATTERNS = (
     ("apple", re.compile(r'target_os\s*=\s*"(?:ios|macos)"|target_vendor\s*=\s*"apple"')),
@@ -107,7 +110,205 @@ class _Cancelled(BaseException):
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _append_private_jsonl(path: Path, payload: dict[str, Any]) -> None:
+    _ensure_private_dir(path.parent)
+    encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(encoded)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file() or path.is_symlink():
+        return []
+    out: list[dict[str, Any]] = []
+    with suppress(OSError):
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            with suppress(json.JSONDecodeError):
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    out.append(obj)
+    return out
+
+
+def _measure_target_bytes(target_dir: Path) -> int | None:
+    if not target_dir.exists():
+        return 0
+    try:
+        proc = subprocess.run(["du", "-sk", str(target_dir)], capture_output=True, text=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    parts = proc.stdout.split()
+    return int(parts[0]) * 1024 if parts and parts[0].isdigit() else None
+
+
+def _detect_cache_state(target_dir: Path) -> str:
+    if (target_dir / ".rustc_info.json").is_file() or (target_dir / "debug").is_dir():
+        return "warm"
+    return "cold"
+
+
+def _observe_verify_concurrency() -> int | None:
+    if fcntl is None or os.environ.get("MDK_VERIFY_LOCK") == "0":
+        return None
+    lock_path = with_verify_lock._resolve_lock_path()
+    if lock_path is None:
+        return None
+    slots = with_verify_lock.slot_count("verify-plan-probe")
+    busy = 0
+    for slot in range(slots):
+        slot_file = with_verify_lock._slot_path(lock_path, slot)
+        if slot_file.exists() and _is_lock_held(slot_file):
+            busy += 1
+    return busy if busy >= 1 else None
+
+
+def _sample_proc_tree_memory(root_pid: int) -> tuple[int | None, int | None]:
+    """Return `(tree_pss_kib, tree_rss_kib)` across `root_pid` and all descendants on Linux.
+
+    Uses `/proc/<pid>/smaps_rollup` PSS so shared pages across rustc/nextest workers are
+    not double-counted (falling back to `None` when PSS cannot be read cleanly).
+    """
+    proc_root = Path("/proc")
+    if sys.platform != "linux" or not proc_root.is_dir():
+        return None, None
+    children: dict[int, list[int]] = {}
+    live_pids: set[int] = set()
+    with suppress(OSError):
+        for entry in os.listdir(proc_root):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                stat_text = (proc_root / entry / "stat").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                continue
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) < 2 or not fields[1].lstrip("-").isdigit():
+                continue
+            ppid = int(fields[1])
+            live_pids.add(pid)
+            children.setdefault(ppid, []).append(pid)
+    if root_pid not in live_pids:
+        return None, None
+
+    tree: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        tree.append(cur)
+        stack.extend(children.get(cur, ()))
+
+    pss_total = 0
+    pss_complete = True
+    pss_seen = False
+    rss_total = 0
+    rss_seen = False
+    for pid in tree:
+        p_dir = proc_root / str(pid)
+        try:
+            rollup = (p_dir / "smaps_rollup").read_text(encoding="utf-8", errors="replace")
+            matched_pss = False
+            for line in rollup.splitlines():
+                if line.startswith("Pss:"):
+                    toks = line.split()
+                    if len(toks) >= 2 and toks[1].isdigit():
+                        pss_total += int(toks[1])
+                        pss_seen = True
+                        matched_pss = True
+                    break
+            if not matched_pss:
+                pss_complete = False
+        except OSError:
+            pss_complete = False
+        with suppress(OSError):
+            status_txt = (p_dir / "status").read_text(encoding="utf-8", errors="replace")
+            for line in status_txt.splitlines():
+                if line.startswith("VmRSS:"):
+                    toks = line.split()
+                    if len(toks) >= 2 and toks[1].isdigit():
+                        rss_total += int(toks[1])
+                        rss_seen = True
+                    break
+    return (pss_total if (pss_seen and pss_complete) else None), (rss_total if rss_seen else None)
+
+
+def _scan_log_queue_secs(log_path: Path) -> float | None:
+    if not log_path.is_file() or log_path.is_symlink():
+        return None
+    total = 0.0
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if "verify-lock" in line:
+                    total += workflow_metrics.parse_verify_lock_queue_secs(line)
+    except OSError:
+        return None
+    return round(total, 3)
+
+
+def _load_or_init_task_meta(
+    state_dir: Path,
+    *,
+    task_id: str,
+    target_dir: Path,
+    workload: str | None = None,
+    concurrency: int | None = None,
+    tier: str | None = None,
+) -> dict[str, Any]:
+    meta_path = state_dir / "task_meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file() and not meta_path.is_symlink():
+        with suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+    changed = False
+    if meta.get("schema_version") != SCHEMA_VERSION:
+        meta["schema_version"] = SCHEMA_VERSION
+        changed = True
+    if meta.get("task_id") != task_id:
+        meta["task_id"] = task_id
+        changed = True
+    if "initial_cache_state" not in meta:
+        meta["initial_cache_state"] = _detect_cache_state(target_dir)
+        meta["created_at"] = _utc_now()
+        changed = True
+    if workload and meta.get("workload") != workload:
+        meta["workload"] = workload
+        changed = True
+    if isinstance(concurrency, int) and not isinstance(concurrency, bool) and concurrency >= 1:
+        if meta.get("concurrency") != concurrency:
+            meta["concurrency"] = concurrency
+            changed = True
+    if tier in workflow_metrics.KNOWN_TIERS and meta.get("tier") != tier:
+        meta["tier"] = tier
+        changed = True
+    if changed:
+        _atomic_write_json(meta_path, meta)
+    return meta
 
 
 def _validate_id(label: str, value: str) -> str:
@@ -583,6 +784,7 @@ def build_plan(
         ("cgka-conformance-simulator" in raw_changed, "just simulator-smoke", "crates/cgka-conformance-simulator/AGENTS.md / land-change.md §2", "`dependents-nextest` excludes `cgka-conformance-simulator`; run simulator smoke directly"),
         (any(FRAGMENT_PATH_RE.search(f) or f.endswith("CHANGELOG.md") for f in files), "just changelog-gate", "AGENTS.md", "Changelog fragment or CHANGELOG.md touched"),
         (any(f in CI_POLICY_SCRIPTS or f.startswith(".github/workflows/") for f in files), "just ci-path-classifier-gate", "AGENTS.md", "CI workflow or verification script touched"),
+        (any(f in {"scripts/morning_digest.py", "scripts/test_morning_digest.py", "scripts/workflow_metrics.py", "scripts/test_workflow_metrics.py"} for f in files), "just morning-digest-contract", "AGENTS.md", "Morning digest or workflow metrics script touched"),
         (bool(raw_changed & {"marmot-c", "marmot-c-bindgen"}) or any(f in {"scripts/check_c_binding_parity.py", "scripts/c_record_parity.py"} for f in files), "just c-parity-gate", "crates/marmot-c/AGENTS.md", "C binding or parity script touched"),
         (bool(raw_changed & {"marmot-c", "marmot-c-bindgen", "marmot-uniffi"}) or any(f in {"crates/marmot-c/API-GUIDE.md", "crates/marmot-uniffi/API-GUIDE.md", "scripts/check_binding_docs.py"} for f in files), "just binding-docs-gate", "land-change.md §2", "Binding crate or API guide touched"),
         (any(f.startswith("formal/liveness/") or f.endswith("lifecycle_model.rs") for f in files), "just tla-liveness tla-liveness-counterexample", "land-change.md §2", "TLA+ liveness model or mirror touched"),
@@ -646,6 +848,7 @@ def build_plan(
 
     return {
         "schema_version": SCHEMA_VERSION, "base_ref": base, "full": full, "files": list(files),
+        "workload": workflow_metrics.classify_workload(raw_changed, full=full, has_shared_input=has_shared_input),
         "raw_changed_crates": sorted(raw_changed), "direct_test_crates": direct, "reverse_dependent_check_crates": dependents_only,
         "needs_c_host_tools": needs_c_tools, "touches_core_stack": touches_core_stack,
         "indicated_test_owners": _indicate_test_owners(root, files, dirs), "path_drift": drift,
@@ -770,6 +973,11 @@ def _run_process(
             signal.signal(sig, signal.SIG_IGN)
 
     t0 = time.monotonic()
+    started_epoch = time.time()
+    peak_pss_kib: int | None = None
+    peak_rss_kib: int | None = None
+    peak_concurrency: int | None = None
+    next_sample_at = t0
     try:
         for sig in handled_sigs:
             signal.signal(sig, _on_cancel)
@@ -803,6 +1011,17 @@ def _run_process(
                     term_signal = -rc_poll if rc_poll < 0 else None
                     exit_code = 128 + term_signal if term_signal is not None else rc_poll
                     break
+            now_mono = time.monotonic()
+            if now_mono >= next_sample_at:
+                pss_kib, rss_kib = _sample_proc_tree_memory(proc.pid)
+                if pss_kib is not None:
+                    peak_pss_kib = pss_kib if peak_pss_kib is None else max(peak_pss_kib, pss_kib)
+                if rss_kib is not None:
+                    peak_rss_kib = rss_kib if peak_rss_kib is None else max(peak_rss_kib, rss_kib)
+                c_obs = _observe_verify_concurrency()
+                if c_obs is not None:
+                    peak_concurrency = c_obs if peak_concurrency is None else max(peak_concurrency, c_obs)
+                next_sample_at = now_mono + 1.0
             if pidfd is not None:
                 select.select([pidfd], [], [], 0.25)
             else:
@@ -846,12 +1065,20 @@ def _run_process(
     pgrp_gone = True
     if pgid is not None and hasattr(os, "killpg"):
         pgrp_gone = not with_verify_lock._pgrp_alive(pgid)
+    maxrss_kib: int | None = None
+    if usage is not None:
+        raw_rss = int(usage.ru_maxrss)
+        maxrss_kib = raw_rss // 1024 if sys.platform == "darwin" else raw_rss
     return {
         "exit_code": exit_code, "signal": term_signal, "cancelled": cancelled_sig is not None,
         "pgrp_gone": pgrp_gone, "wrapper_signal_killed": wrapper_signal_killed,
+        "started_epoch": round(started_epoch, 3), "finished_epoch": round(time.time(), 3),
         "wall_secs": round(time.monotonic() - t0, 3),
         "cpu_secs": round(usage.ru_utime + usage.ru_stime, 3) if usage is not None else None,
-        "maxrss_kib": int(usage.ru_maxrss) if usage is not None else None,
+        "maxrss_kib": maxrss_kib,
+        "peak_pss_kib": peak_pss_kib,
+        "peak_rss_kib": peak_rss_kib,
+        "concurrency_observed": peak_concurrency,
     }
 
 
@@ -882,52 +1109,82 @@ def _load_saved_intended_paths(state_dir: Path) -> list[str] | None:
     return None
 
 
+def _load_all_attempts(state_dir: Path) -> list[dict[str, Any]]:
+    attempts = _read_jsonl(state_dir / "attempts.jsonl")
+    seen_ids = {a.get("attempt_id") for a in attempts if a.get("attempt_id") is not None}
+    seen_keys = {(a.get("step_id"), a.get("started_at")) for a in attempts}
+    # Include any interrupted/SIGKILLed step records whose completion was never appended to attempts.jsonl.
+    for inspected in _collect_all_step_statuses(state_dir):
+        rec = inspected.get("record")
+        if not isinstance(rec, dict):
+            continue
+        aid = rec.get("attempt_id")
+        if aid is not None and aid in seen_ids:
+            continue
+        if aid is None and (rec.get("step_id"), rec.get("started_at")) in seen_keys:
+            continue
+        if inspected["effective_status"] in ("interrupted", "failed", "uncertain", "succeeded"):
+            attempts.append({**rec, "status": inspected["effective_status"]})
+    return attempts
+
+
+def _load_target_samples(state_dir: Path) -> list[tuple[float, int]]:
+    samples: list[tuple[float, int]] = []
+    for row in _read_jsonl(state_dir / "target_samples.jsonl"):
+        ts = row.get("ts")
+        size_b = row.get("bytes")
+        if isinstance(ts, (int, float)) and isinstance(size_b, int) and not isinstance(size_b, bool):
+            samples.append((float(ts), size_b))
+    return samples
+
+
 def _compute_metrics_summary(
     state_dir: Path,
     *,
     task_id: str,
     steps: list[dict[str, Any]],
     expected_fingerprints: dict[str, str],
+    workload: str | None = None,
+    concurrency_override: int | None = None,
+    tier_override: str | None = None,
 ) -> dict[str, Any]:
-    """Count only steps that pass strict `can_resume_step` verification for the current inputs."""
-    totals = {"build": 0.0, "test": 0.0, "check": 0.0}
-    seen_phase = {"build": False, "test": False, "check": False}
-    cpu_total, has_cpu, confirmed, all_confirmed = 0.0, False, 0, bool(steps)
+    """Derive passing + spent + lifecycle metrics via `workflow_metrics.summarize_task_metrics`."""
+    confirmed_records: dict[str, dict[str, Any]] = {}
     for step in steps:
         sid = step["step_id"]
         fp = expected_fingerprints.get(sid)
         if not fp:
-            all_confirmed = False
             continue
         ok, _reason, rec = can_resume_step(state_dir=state_dir, task_id=task_id, step=step, expected_fingerprint=fp)
-        if not ok or rec is None:
-            all_confirmed = False
-            continue
-        confirmed += 1
-        wall = rec.get("wall_secs")
-        if isinstance(wall, (int, float)):
-            phase = rec.get("phase") if rec.get("phase") in totals else "check"
-            totals[phase] += float(wall)
-            seen_phase[phase] = True
-        if isinstance(rec.get("cpu_secs"), (int, float)):
-            cpu_total += float(rec["cpu_secs"])
-            has_cpu = True
+        if ok and rec is not None:
+            confirmed_records[sid] = rec
 
-    mdk_metrics = {
-        "tier": "0a",
-        "build_secs": int(round(totals["build"])) if seen_phase["build"] else None,
-        "test_secs": int(round(totals["test"])) if seen_phase["test"] else None,
-        "review_rounds": None, "review_secs": None, "total_secs": None,
-    }
-    return {
-        "completed_planned_steps": confirmed, "planned_steps": len(steps),
-        "all_planned_steps_succeeded": all_confirmed,
-        "check_secs": int(round(totals["check"])) if seen_phase["check"] else None,
-        "build_secs": mdk_metrics["build_secs"], "test_secs": mdk_metrics["test_secs"],
-        "cpu_secs": round(cpu_total, 2) if has_cpu else None,
-        "mdk_metrics": mdk_metrics,
-        "mdk_metrics_comment": f"<!-- mdk-metrics: {json.dumps(mdk_metrics, separators=(',', ':'))} -->",
-    }
+    meta: dict[str, Any] = {}
+    meta_path = state_dir / "task_meta.json"
+    if meta_path.is_file() and not meta_path.is_symlink():
+        with suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+
+    eff_workload = workload or meta.get("workload")
+    if not eff_workload and (state_dir / "plan.json").is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            plan_doc = json.loads((state_dir / "plan.json").read_text(encoding="utf-8"))
+            if isinstance(plan_doc, dict):
+                eff_workload = plan_doc.get("workload")
+
+    return workflow_metrics.summarize_task_metrics(
+        planned_steps=steps,
+        confirmed_records=confirmed_records,
+        attempts=_load_all_attempts(state_dir),
+        events=_read_jsonl(state_dir / "events.jsonl"),
+        target_samples=_load_target_samples(state_dir),
+        workload=eff_workload,
+        cache_state=meta.get("initial_cache_state"),
+        concurrency=concurrency_override if concurrency_override is not None else meta.get("concurrency"),
+        tier=tier_override or meta.get("tier") or "0a",
+    )
 
 
 def _acquire_run_lock(state_dir: Path, *, wait_running: bool) -> tuple[int | None, float]:
@@ -951,12 +1208,14 @@ def execute_plan(
     root: Path, base: str, full: bool, task_id: str, state_dir: Path,
     resume: bool, require_clean: bool, wait_running: bool,
     only_steps: list[str] | None = None, emit_json: bool = False,
+    concurrency: int | None = None, tier: str | None = None,
 ) -> int:
     _validate_id("task_id", task_id)
     _validate_state_dir_not_tracked(root, state_dir)
     for sub in (state_dir, state_dir / "steps", state_dir / "logs"):
         _ensure_private_dir(sub)
 
+    reattach_start_epoch = time.time()
     run_lock_fd, reattach_wait_secs = _acquire_run_lock(state_dir, wait_running=wait_running)
     if run_lock_fd is None:
         running = [s["step_id"] for s in _collect_all_step_statuses(state_dir) if s["effective_status"] == "running"]
@@ -970,6 +1229,18 @@ def execute_plan(
 
     effective_resume = resume or wait_running
     try:
+        if reattach_wait_secs > 0:
+            _append_private_jsonl(
+                state_dir / "events.jsonl",
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "kind": "reattach_wait",
+                    "wait_secs": reattach_wait_secs,
+                    "started_epoch": round(reattach_start_epoch, 3),
+                    "finished_epoch": round(time.time(), 3),
+                    "recorded_at": _utc_now(),
+                },
+            )
         snapshot = compute_worktree_snapshot(root, base)
         if require_clean and snapshot["working_tree_dirty"]:
             print("verify-plan: refusing --require-clean run on a dirty working tree", file=sys.stderr, flush=True)
@@ -979,6 +1250,21 @@ def execute_plan(
             root=root, files=snapshot["changed_files"], metadata=cargo_metadata_no_deps(root),
             features=read_justfile_test_features(root), full=full, base=base, intended_paths=_load_saved_intended_paths(state_dir),
         )
+        target_dir = _target_dir(root)
+        _load_or_init_task_meta(
+            state_dir,
+            task_id=task_id,
+            target_dir=target_dir,
+            workload=plan.get("workload"),
+            concurrency=concurrency,
+            tier=tier,
+        )
+        init_target_bytes = _measure_target_bytes(target_dir)
+        if init_target_bytes is not None:
+            _append_private_jsonl(
+                state_dir / "target_samples.jsonl",
+                {"ts": round(time.time(), 3), "bytes": init_target_bytes, "tag": "run_start"},
+            )
         tools_fp = compute_tools_fingerprint(root)
         env_fp, env_keys_present = compute_env_fingerprint()
         expected_fps = {
@@ -1001,6 +1287,10 @@ def execute_plan(
                 return 2
             steps = [s for s in steps if s["step_id"] in set(only_steps)]
 
+        existing_attempts = _read_jsonl(state_dir / "attempts.jsonl")
+        seen_attempt_ids = {int(a["attempt_id"]) for a in existing_attempts if isinstance(a.get("attempt_id"), int)}
+        next_attempt_id = max(seen_attempt_ids, default=0) + 1
+
         results, overall_rc, drift_aborted = [], 0, False
         for idx, step in enumerate(steps, 1):
             step_id = step["step_id"]
@@ -1018,6 +1308,16 @@ def execute_plan(
                 if ok and prior is not None:
                     if not emit_json:
                         print(f"[{idx}/{len(steps)}] RESUMED (skipped) {step_id} (prior wall={prior.get('wall_secs')}s)", flush=True)
+                    _append_private_jsonl(
+                        state_dir / "events.jsonl",
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "kind": "resumed",
+                            "step_id": step_id,
+                            "prior_wall_secs": prior.get("wall_secs"),
+                            "recorded_at": _utc_now(),
+                        },
+                    )
                     results.append({"step_id": step_id, "action": "resumed", "status": "succeeded", "reason": reason, "prior_wall_secs": prior.get("wall_secs"), "prior_cpu_secs": prior.get("cpu_secs")})
                     continue
                 if not emit_json:
@@ -1039,13 +1339,49 @@ def execute_plan(
                 print(f"verify-plan: step {step_id} lock is still held by a live process", file=sys.stderr, flush=True)
                 return 2
 
+            # Preserve any prior SIGKILLed attempt on this step before overwriting `steps/<safe>.json`.
+            # Holding `step_lock_fd` proves no live process owns this step, so a stored `status == "running"`
+            # record is guaranteed to be an unlogged abnormal exit.
+            if state_path.is_file() and not state_path.is_symlink():
+                with suppress(OSError, json.JSONDecodeError):
+                    prior_rec = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(prior_rec, dict) and prior_rec.get("status") == "running":
+                        prior_aid = prior_rec.get("attempt_id")
+                        if not isinstance(prior_aid, int) or prior_aid not in seen_attempt_ids:
+                            if not isinstance(prior_aid, int):
+                                prior_aid = next_attempt_id
+                                next_attempt_id += 1
+                            else:
+                                next_attempt_id = max(next_attempt_id, prior_aid + 1)
+                            seen_attempt_ids.add(prior_aid)
+                            _append_private_jsonl(
+                                state_dir / "attempts.jsonl",
+                                {
+                                    **prior_rec,
+                                    "attempt_id": prior_aid,
+                                    "status": "interrupted",
+                                    "cleanup_confirmed": False,
+                                    "uncertain_reason": prior_rec.get("uncertain_reason")
+                                    or "prior runner exited abnormally before writing completion record",
+                                },
+                            )
+
+            attempt_id = next_attempt_id
+            next_attempt_id += 1
+            seen_attempt_ids.add(attempt_id)
+            target_before_bytes = _measure_target_bytes(target_dir)
             pre_watermark = compute_stat_watermark(root)
             base_record: dict[str, Any] = {
-                "schema_version": SCHEMA_VERSION, "task_id": task_id, "step_id": step_id, "phase": step["phase"],
+                "schema_version": SCHEMA_VERSION, "attempt_id": attempt_id, "task_id": task_id,
+                "step_id": step_id, "phase": step["phase"],
                 "rule": step["rule"], "reason": step["reason"], "command": list(step["command"]),
                 "status": "running", "exit_code": None, "signal": None, "cleanup_confirmed": False,
                 "drift_detected": False, "uncertain_reason": None, "started_at": _utc_now(), "finished_at": None,
+                "started_epoch": round(time.time(), 3), "finished_epoch": None,
                 "wall_secs": None, "cpu_secs": None, "maxrss_kib": None,
+                "peak_pss_kib": None, "peak_rss_kib": None, "queue_secs": None,
+                "concurrency_observed": concurrency,
+                "target_before_bytes": target_before_bytes, "target_after_bytes": None,
                 "host_load_1m_before": _host_load_1m(), "host_load_1m_after": None,
                 "log_path": log_rel, "log_sha256": None, "log_bytes": None, "input_fingerprint": step_fp,
                 "base_ref": pre_snapshot["base_ref"], "merge_base_oid": pre_snapshot["merge_base_oid"],
@@ -1087,6 +1423,13 @@ def execute_plan(
             post_snapshot = compute_worktree_snapshot(root, base)
             post_watermark = compute_stat_watermark(root)
             drifted = (post_snapshot != pre_snapshot) or _watermarks_drifted(pre_watermark, post_watermark)
+            target_after_bytes = _measure_target_bytes(target_dir)
+            if target_after_bytes is not None:
+                _append_private_jsonl(
+                    state_dir / "target_samples.jsonl",
+                    {"ts": run_metrics["finished_epoch"], "bytes": target_after_bytes, "tag": step_id},
+                )
+            step_queue_secs = _scan_log_queue_secs(log_path)
 
             rc, sig, uncertain_reason = run_metrics["exit_code"], run_metrics["signal"], None
             if run_metrics["cancelled"] or sig is not None:
@@ -1106,19 +1449,27 @@ def execute_plan(
                 **base_record, "status": status, "exit_code": rc, "signal": sig,
                 "cleanup_confirmed": cleanup_confirmed, "drift_detected": drifted,
                 "uncertain_reason": uncertain_reason, "finished_at": _utc_now(),
+                "started_epoch": run_metrics["started_epoch"], "finished_epoch": run_metrics["finished_epoch"],
                 "wall_secs": run_metrics["wall_secs"], "cpu_secs": run_metrics["cpu_secs"],
-                "maxrss_kib": run_metrics["maxrss_kib"], "host_load_1m_after": _host_load_1m(),
+                "maxrss_kib": run_metrics["maxrss_kib"],
+                "peak_pss_kib": run_metrics["peak_pss_kib"], "peak_rss_kib": run_metrics["peak_rss_kib"],
+                "queue_secs": step_queue_secs,
+                "concurrency_observed": concurrency if concurrency is not None else run_metrics["concurrency_observed"],
+                "target_after_bytes": target_after_bytes,
+                "host_load_1m_after": _host_load_1m(),
                 "log_sha256": _sha256_file(log_path) if log_path.is_file() else None,
                 "log_bytes": log_path.stat().st_size if log_path.is_file() else None,
             }
             _atomic_write_json(state_path, final_record)
+            _append_private_jsonl(state_dir / "attempts.jsonl", final_record)
 
             results.append({
                 "step_id": step_id, "action": "ran", "status": final_record["status"],
                 "exit_code": final_record["exit_code"], "signal": final_record["signal"],
                 "cleanup_confirmed": final_record["cleanup_confirmed"],
                 "drift_detected": final_record["drift_detected"], "wall_secs": final_record["wall_secs"],
-                "cpu_secs": final_record["cpu_secs"], "log_path": str(log_path),
+                "cpu_secs": final_record["cpu_secs"], "queue_secs": final_record["queue_secs"],
+                "log_path": str(log_path),
             })
             if not emit_json:
                 cpu_str = f", cpu={final_record['cpu_secs']}s" if final_record["cpu_secs"] is not None else ""
@@ -1128,7 +1479,15 @@ def execute_plan(
                 overall_rc = final_record["exit_code"] or (130 if final_record["status"] == "interrupted" else 1)
                 break
 
-        metrics_summary = _compute_metrics_summary(state_dir, task_id=task_id, steps=plan["steps"], expected_fingerprints=expected_fps)
+        metrics_summary = _compute_metrics_summary(
+            state_dir,
+            task_id=task_id,
+            steps=plan["steps"],
+            expected_fingerprints=expected_fps,
+            workload=plan.get("workload"),
+            concurrency_override=concurrency,
+            tier_override=tier,
+        )
         summary = {
             "task_id": task_id, "state_dir": str(state_dir), "reattach_wait_secs": reattach_wait_secs,
             "drift_aborted": drift_aborted, "clean_worktree": not snapshot["working_tree_dirty"],
@@ -1189,6 +1548,7 @@ def _format_plan_text(plan: dict[str, Any], snapshot: dict[str, Any]) -> str:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
+    plan_start_epoch = time.time()
     root = args.root.resolve()
     snapshot = compute_worktree_snapshot(root, args.base)
     state_dir = args.state_dir.resolve() if args.state_dir else (_default_state_dir(root, args.task) if args.task else None)
@@ -1205,9 +1565,28 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if state_dir is not None:
         _validate_state_dir_not_tracked(root, state_dir)
         _ensure_private_dir(state_dir)
+        target_dir = _target_dir(root)
+        task_id = args.task or "default"
+        _load_or_init_task_meta(state_dir, task_id=task_id, target_dir=target_dir, workload=plan.get("workload"))
+        plan_end_epoch = time.time()
+        tb = _measure_target_bytes(target_dir)
+        _append_private_jsonl(
+            state_dir / "events.jsonl",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "kind": "phase",
+                "phase": "plan",
+                "started_epoch": round(plan_start_epoch, 3),
+                "finished_epoch": round(plan_end_epoch, 3),
+                "duration_secs": round(max(0.0, plan_end_epoch - plan_start_epoch), 3),
+                "target_bytes": tb,
+                "recorded_at": _utc_now(),
+            },
+        )
+        if tb is not None:
+            _append_private_jsonl(state_dir / "target_samples.jsonl", {"ts": round(plan_end_epoch, 3), "bytes": tb, "tag": "plan"})
         tools_fp = compute_tools_fingerprint(root)
         env_fp, env_keys_present = compute_env_fingerprint()
-        task_id = args.task or "default"
         expected_fps = {
             s["step_id"]: compute_step_fingerprint(
                 task_id=task_id, step=s, snapshot=snapshot, tools_fingerprint=tools_fp, env_fingerprint=env_fp, full=args.full, cwd=root
@@ -1224,13 +1603,106 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.concurrency is not None and args.concurrency < 1:
+        print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
+        return 2
     root, task_id = args.root.resolve(), args.task or "default"
     return execute_plan(
         root=root, base=args.base, full=args.full, task_id=task_id,
         state_dir=args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id),
         resume=args.resume, require_clean=args.require_clean, wait_running=args.wait_running,
         only_steps=args.only, emit_json=args.json,
+        concurrency=args.concurrency, tier=args.tier,
     )
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    root, task_id = args.root.resolve(), args.task or "default"
+    _validate_id("task_id", task_id)
+    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
+    _validate_state_dir_not_tracked(root, state_dir)
+    _ensure_private_dir(state_dir)
+
+    target_dir = _target_dir(root)
+    _load_or_init_task_meta(
+        state_dir,
+        task_id=task_id,
+        target_dir=target_dir,
+        concurrency=args.concurrency,
+        tier=args.tier,
+    )
+
+    started_dt = workflow_metrics.parse_iso_utc(args.started_at) if args.started_at else None
+    finished_dt = workflow_metrics.parse_iso_utc(args.finished_at) if args.finished_at else None
+    if args.started_at and started_dt is None:
+        print(f"verify-plan: invalid --started-at timestamp: {args.started_at!r}", file=sys.stderr)
+        return 2
+    if args.finished_at and finished_dt is None:
+        print(f"verify-plan: invalid --finished-at timestamp: {args.finished_at!r}", file=sys.stderr)
+        return 2
+    if args.duration_secs is not None and (args.duration_secs < 0 or not workflow_metrics._is_nonneg_number(args.duration_secs)):
+        print(f"verify-plan: --duration-secs must be a non-negative finite number", file=sys.stderr)
+        return 2
+    if args.queue_secs is not None and not workflow_metrics._is_nonneg_number(args.queue_secs):
+        print("verify-plan: --queue-secs must be a non-negative finite number", file=sys.stderr)
+        return 2
+    if args.round is not None and args.round < 1:
+        print("verify-plan: --round must be >= 1", file=sys.stderr)
+        return 2
+    if args.concurrency is not None and args.concurrency < 1:
+        print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
+        return 2
+
+    now_epoch = time.time()
+    s_epoch = started_dt.timestamp() if started_dt is not None else None
+    e_epoch = finished_dt.timestamp() if finished_dt is not None else None
+    if s_epoch is not None and e_epoch is None and args.duration_secs is not None:
+        e_epoch = s_epoch + float(args.duration_secs)
+    elif e_epoch is not None and s_epoch is None and args.duration_secs is not None:
+        s_epoch = e_epoch - float(args.duration_secs)
+    elif s_epoch is None and e_epoch is None and args.duration_secs is not None:
+        e_epoch = now_epoch
+        s_epoch = now_epoch - float(args.duration_secs)
+    elif s_epoch is None and e_epoch is None:
+        s_epoch = now_epoch
+        e_epoch = now_epoch
+
+    if s_epoch is not None and e_epoch is not None and e_epoch < s_epoch:
+        print("verify-plan: --finished-at cannot be earlier than --started-at", file=sys.stderr)
+        return 2
+
+    target_bytes: int | None = None
+    if args.target_mib is not None:
+        if not workflow_metrics._is_nonneg_number(args.target_mib):
+            print("verify-plan: --target-mib must be a non-negative finite number", file=sys.stderr)
+            return 2
+        target_bytes = int(round(float(args.target_mib) * 1024 * 1024))
+    elif args.measure_target:
+        target_bytes = _measure_target_bytes(target_dir)
+
+    event: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "phase",
+        "phase": args.phase,
+        "started_epoch": round(s_epoch, 3) if s_epoch is not None else None,
+        "finished_epoch": round(e_epoch, 3) if e_epoch is not None else None,
+        "duration_secs": round(e_epoch - s_epoch, 3) if (s_epoch is not None and e_epoch is not None) else args.duration_secs,
+        "round": args.round,
+        "queue_secs": args.queue_secs,
+        "concurrency": args.concurrency,
+        "tier": args.tier,
+        "target_bytes": target_bytes,
+        "recorded_at": _utc_now(),
+    }
+    _append_private_jsonl(state_dir / "events.jsonl", event)
+    if target_bytes is not None:
+        sample_ts = e_epoch if e_epoch is not None else now_epoch
+        _append_private_jsonl(state_dir / "target_samples.jsonl", {"ts": round(sample_ts, 3), "bytes": target_bytes, "tag": args.phase})
+    if args.json:
+        print(json.dumps(event, indent=2, sort_keys=True))
+    else:
+        print(f"verify-plan: recorded {args.phase} event (duration={event['duration_secs']}s)")
+    return 0
 
 
 def _live_plan_evaluation(root: Path, state_dir: Path, task_id: str) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, Any] | None]:
@@ -1305,10 +1777,20 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
+    if args.concurrency is not None and args.concurrency < 1:
+        print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
+        return 2
     root, task_id = args.root.resolve(), args.task or "default"
     state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
     planned_steps, expected_fps, _ = _live_plan_evaluation(root, state_dir, task_id)
-    summary = _compute_metrics_summary(state_dir, task_id=task_id, steps=planned_steps, expected_fingerprints=expected_fps)
+    summary = _compute_metrics_summary(
+        state_dir,
+        task_id=task_id,
+        steps=planned_steps,
+        expected_fingerprints=expected_fps,
+        concurrency_override=args.concurrency,
+        tier_override=args.tier,
+    )
     print(json.dumps(summary, indent=2, sort_keys=True) if args.json else summary["mdk_metrics_comment"])
     return 0
 
@@ -1319,8 +1801,9 @@ def build_parser() -> argparse.ArgumentParser:
     for name, fn, help_text in (
         ("plan", cmd_plan, "Show planned whole commands, reasons, out-of-scope gates, and judgment decisions."),
         ("run", cmd_run, "Run planned whole commands with private logs and atomic fail-closed resume state."),
+        ("record", cmd_record, "Record a lifecycle phase, review round, queue wait, or target-size boundary."),
         ("status", cmd_status, "Inspect running, interrupted, failed, uncertain, and confirmed steps."),
-        ("metrics", cmd_metrics, "Emit mdk-metrics summary from confirmed step records."),
+        ("metrics", cmd_metrics, "Emit mdk-metrics summary from confirmed steps, attempts, and lifecycle events."),
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--root", type=Path, default=ROOT)
@@ -1337,6 +1820,22 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--require-clean", action="store_true")
             p.add_argument("--wait-running", action="store_true")
             p.add_argument("--only", action="append", default=None)
+            p.add_argument("--concurrency", type=int, default=None)
+            p.add_argument("--tier", choices=workflow_metrics.KNOWN_TIERS, default=None)
+        if name == "record":
+            p.add_argument("--phase", required=True, choices=workflow_metrics.LIFECYCLE_PHASES)
+            p.add_argument("--started-at", default=None)
+            p.add_argument("--finished-at", default=None)
+            p.add_argument("--duration-secs", type=float, default=None)
+            p.add_argument("--round", type=int, default=None)
+            p.add_argument("--queue-secs", type=float, default=None)
+            p.add_argument("--concurrency", type=int, default=None)
+            p.add_argument("--tier", choices=workflow_metrics.KNOWN_TIERS, default=None)
+            p.add_argument("--target-mib", type=float, default=None)
+            p.add_argument("--measure-target", action="store_true")
+        if name == "metrics":
+            p.add_argument("--concurrency", type=int, default=None)
+            p.add_argument("--tier", choices=workflow_metrics.KNOWN_TIERS, default=None)
         p.set_defaults(func=fn)
     return parser
 

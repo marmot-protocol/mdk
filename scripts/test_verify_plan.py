@@ -303,7 +303,12 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertEqual(len(summary["additional_gates_not_run"]), 1)
 
         self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
-        for path in (*self.state_dir.glob("*.json"), *(self.state_dir / "steps").glob("*.json"), *(self.state_dir / "logs").glob("*.log")):
+        for path in (
+            *self.state_dir.glob("*.json"),
+            *self.state_dir.glob("*.jsonl"),
+            *(self.state_dir / "steps").glob("*.json"),
+            *(self.state_dir / "logs").glob("*.log"),
+        ):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, str(path))
             text = path.read_text(encoding="utf-8")
             self.assertNotIn(secret, text)
@@ -536,9 +541,19 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertEqual(verify_plan.inspect_step_state(self.state_dir, "dependents-nextest")["effective_status"], "missing")
 
         self.counter.write_text("")
-        rc_res, _ = self._run(steps=steps_ok, resume=True, require_clean=True, task_id="t-int")
+        rc_res, sum_res = self._run(steps=steps_ok, resume=True, require_clean=True, task_id="t-int")
         self.assertEqual(rc_res, 0)
         self.assertEqual(self.counter.read_text().splitlines(), ["clippy-default:marmot-app", "dependents-nextest"])
+        # Interrupted attempt must be preserved in spent totals & retry/interruption counts,
+        # while excluded from confirmed passing build_secs!
+        self.assertEqual(sum_res["metrics"]["spent"]["interrupted_attempts"], 1)
+        self.assertEqual(sum_res["metrics"]["spent"]["retries"], 1)
+        self.assertEqual(sum_res["metrics"]["spent"]["resumed_steps"], 1)
+        self.assertGreater(sum_res["metrics"]["spent"]["non_passing_wall_secs"], 0.0)
+        self.assertGreater(
+            sum_res["metrics"]["spent"]["spent_wall_secs"],
+            sum_res["metrics"]["spent"]["passing_wall_secs"],
+        )
 
         # Live reattach with `--wait-running` ALONE (resume=False!) waits for live runner and reuses confirmed steps.
         live_state = self.tmp / "live-state"
@@ -652,6 +667,29 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline2)
                     time.sleep(0.05)
                 self.assertEqual(verify_plan.inspect_step_state(state, "clippy-default:marmot-app")["effective_status"], "interrupted")
+
+                # Resuming after SIGKILL must still preserve the SIGKILLed attempt in `attempts.jsonl`!
+                buf_after = io.StringIO()
+                with (
+                    mock.patch.object(verify_plan, "cargo_metadata_no_deps", return_value=WORKSPACE),
+                    mock.patch.object(verify_plan, "build_plan", return_value={
+                        "schema_version": verify_plan.SCHEMA_VERSION, "base_ref": "base-ref", "full": False,
+                        "files": verify_plan.git_changed_files(self.repo, "base-ref"), "raw_changed_crates": ["marmot-app"],
+                        "direct_test_crates": ["marmot-app"], "reverse_dependent_check_crates": [], "needs_c_host_tools": False,
+                        "touches_core_stack": True, "indicated_test_owners": [], "path_drift": None, "steps": steps_ok,
+                        "additional_gates_not_run": [], "judgments": [],
+                    }),
+                    mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+                    mock.patch("sys.stdout", buf_after),
+                ):
+                    rc_after = verify_plan.execute_plan(
+                        root=self.repo, base="base-ref", full=False, task_id="t-kill", state_dir=state,
+                        resume=True, require_clean=True, wait_running=False, emit_json=True,
+                    )
+                self.assertEqual(rc_after, 0)
+                after_summary = json.loads(buf_after.getvalue())
+                self.assertEqual(after_summary["metrics"]["spent"]["interrupted_attempts"], 1)
+                self.assertEqual(after_summary["metrics"]["spent"]["retries"], 1)
             finally:
                 if child_pid is not None:
                     try:
@@ -901,6 +939,73 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         rec_abn = json.loads((state_abn / "steps" / "dependents-nextest.json").read_text())
         self.assertEqual(rec_abn["status"], "interrupted")
         self.assertFalse(rec_abn["cleanup_confirmed"])
+
+    def test_canceled_retry_queue_and_lifecycle_events_derive_sanitized_v2_metrics(self) -> None:
+        # Step 1: run a failing/canceled step 2, then resume with a passing step 2 + step 3 that logs verify-lock wait.
+        fail_steps = _fake_steps(self.counter, step2_code="import sys, time; time.sleep(0.05); sys.exit(1)")
+        rc_fail, sum_fail = self._run(steps=fail_steps, resume=False, task_id="t-m2")
+        self.assertEqual(rc_fail, 1)
+        self.assertIsNone(sum_fail["metrics"]["build_secs"])
+        self.assertEqual(sum_fail["metrics"]["spent"]["failed_attempts"], 1)
+        self.assertGreater(sum_fail["metrics"]["spent"]["non_passing_wall_secs"], 0.0)
+
+        # Resume with passing steps where dependents-nextest prints a verify-lock wait line.
+        pass_steps = _fake_steps(self.counter)
+        pass_steps[2]["command"] = [
+            sys.executable, "-c",
+            "import sys, time; print('verify-lock (dependents-nextest): acquired slot 1/4 after 0.03s', file=sys.stderr); time.sleep(0.1)",
+        ]
+        rc_ok, _ = self._run(steps=pass_steps, resume=True, task_id="t-m2")
+        self.assertEqual(rc_ok, 0)
+
+        # Record lifecycle boundaries (plan, concurrent review seats in round 1, merge, cleanup).
+        for argv in (
+            ["record", "--root", str(self.repo), "--task", "t-m2", "--state-dir", str(self.state_dir),
+             "--phase", "plan", "--started-at", "2026-12-31T10:00:00Z", "--finished-at", "2026-12-31T10:01:00Z", "--target-mib", "10"],
+            ["record", "--root", str(self.repo), "--task", "t-m2", "--state-dir", str(self.state_dir),
+             "--phase", "review", "--round", "1", "--started-at", "2026-12-31T10:02:00Z", "--finished-at", "2026-12-31T10:04:00Z"],
+            ["record", "--root", str(self.repo), "--task", "t-m2", "--state-dir", str(self.state_dir),
+             "--phase", "review", "--round", "1", "--started-at", "2026-12-31T10:02:30Z", "--finished-at", "2026-12-31T10:04:30Z"],
+            ["record", "--root", str(self.repo), "--task", "t-m2", "--state-dir", str(self.state_dir),
+             "--phase", "merge", "--started-at", "2026-12-31T10:05:00Z", "--finished-at", "2026-12-31T10:05:20Z", "--target-mib", "250"],
+            ["record", "--root", str(self.repo), "--task", "t-m2", "--state-dir", str(self.state_dir),
+             "--phase", "cleanup", "--started-at", "2026-12-31T10:05:20Z", "--finished-at", "2026-12-31T10:05:30Z", "--target-mib", "0"],
+        ):
+            buf_rec = io.StringIO()
+            with mock.patch("sys.stdout", buf_rec):
+                self.assertEqual(verify_plan.main(argv), 0)
+
+        buf_m = io.StringIO()
+        with mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"), mock.patch("sys.stdout", buf_m):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(self.repo), "--task", "t-m2", "--state-dir", str(self.state_dir), "--concurrency", "2", "--json"]),
+                0,
+            )
+        summary = json.loads(buf_m.getvalue())
+        self.assertTrue(summary["all_planned_steps_succeeded"])
+        self.assertEqual(summary["spent"]["failed_attempts"], 1)
+        self.assertEqual(summary["spent"]["retries"], 1)
+        self.assertEqual(summary["spent"]["resumed_steps"], 1)
+        self.assertEqual(summary["timing"]["review_rounds"], 1)
+        # Concurrent review seats [10:02:00..10:04:00] and [10:02:30..10:04:30] merge to 150s (not 240s).
+        self.assertEqual(summary["timing"]["review_secs"], 150.0)
+        self.assertGreaterEqual(summary["timing"]["overlap_secs"], 90.0)
+        self.assertIsNotNone(summary["timing"]["total_secs"])
+        self.assertAlmostEqual(summary["timing"]["queue_secs"], 0.03, places=2)
+        self.assertEqual(summary["mdk_metrics"]["concurrency"], 2)
+        self.assertEqual(summary["mdk_metrics"]["review_rounds"], 1)
+        self.assertEqual(summary["mdk_metrics"]["review_secs"], 150)
+
+        # Published comment parses cleanly via morning_digest and leaks no private path or task id.
+        comment = summary["mdk_metrics_comment"]
+        self.assertNotIn("t-m2", comment)
+        self.assertNotIn(str(self.state_dir), comment)
+        parsed = morning_digest.parse_mdk_metrics(comment)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["schema"], 2)
+        self.assertEqual(parsed["retries"], 1)
+        self.assertEqual(parsed["failed_attempts"], 1)
 
 
 if __name__ == "__main__":

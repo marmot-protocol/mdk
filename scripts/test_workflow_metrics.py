@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Self-contained unit tests for `scripts/workflow_metrics.py`."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import workflow_metrics as wm  # noqa: E402
+
+
+class WorkflowMetricsTests(unittest.TestCase):
+    def test_interval_union_deduplicates_concurrent_phases_and_review_seats(self) -> None:
+        # Round 1: two concurrent review seats [100, 220] (120s) and [105, 250] (145s) -> union 150s, overlap 115s.
+        # Round 2: two concurrent review seats [300, 390] (90s) and [302, 360] (58s) -> union 90s, overlap 58s.
+        merged, union_secs, overlap_secs = wm.merge_intervals([
+            (100.0, 220.0),
+            (105.0, 250.0),
+            (300.0, 390.0),
+            (302.0, 360.0),
+            (500.0, 400.0),  # invalid reversed interval ignored
+        ])
+        self.assertEqual(merged, [(100.0, 250.0), (300.0, 390.0)])
+        self.assertEqual(union_secs, 240.0)
+        self.assertEqual(overlap_secs, 173.0)
+
+        summary = wm.summarize_task_metrics(
+            planned_steps=[],
+            confirmed_records={},
+            attempts=[],
+            events=[
+                {"kind": "phase", "phase": "plan", "started_epoch": 0.0, "finished_epoch": 40.0},
+                {"kind": "phase", "phase": "edit", "started_epoch": 30.0, "finished_epoch": 110.0},  # overlaps plan by 10s
+                {"kind": "phase", "phase": "review", "round": 1, "started_epoch": 100.0, "finished_epoch": 220.0},
+                {"kind": "phase", "phase": "review", "round": 1, "started_epoch": 105.0, "finished_epoch": 250.0},
+                {"kind": "phase", "phase": "review", "round": 2, "started_epoch": 300.0, "finished_epoch": 390.0},
+                {"kind": "phase", "phase": "review", "round": 2, "started_epoch": 302.0, "finished_epoch": 360.0},
+                {"kind": "phase", "phase": "ci", "started_epoch": 390.0, "finished_epoch": 450.0},
+                {"kind": "phase", "phase": "merge", "started_epoch": 450.0, "finished_epoch": 460.0},
+                {"kind": "phase", "phase": "cleanup", "started_epoch": 460.0, "finished_epoch": 470.0},
+            ],
+        )
+        t = summary["timing"]
+        self.assertEqual(t["review_rounds"], 2)
+        self.assertEqual(t["review_secs"], 240.0)
+        self.assertEqual(t["total_secs"], 470.0)
+        # Active union: [0, 250] (250s) + [300, 390] (90s) + [450, 470] (20s) = 360s (CI wait excluded).
+        self.assertEqual(t["active_secs"], 360.0)
+        # Raw active sum: 40 + 80 + 120 + 145 + 90 + 58 + 10 + 10 = 553s; overlap = 553 - 360 = 193s.
+        self.assertEqual(t["overlap_secs"], 193.0)
+        self.assertEqual(summary["mdk_metrics"]["review_rounds"], 2)
+        self.assertEqual(summary["mdk_metrics"]["review_secs"], 240)
+        self.assertEqual(summary["mdk_metrics"]["total_secs"], 470)
+        self.assertEqual(summary["mdk_metrics"]["active_secs"], 360)
+
+    def test_canceled_and_retried_runs_separate_spent_time_from_passing_verification(self) -> None:
+        # Reproduce the exact #5346 scenario: a canceled `dependents-nextest` spent 391.81s
+        # wall time and MUST stay excluded from passing `test_secs`, while spent totals keep it.
+        steps = [
+            {"step_id": "fmt-check", "phase": "check"},
+            {"step_id": "clippy-default:marmot-app", "phase": "build"},
+            {"step_id": "clippy-all-features:marmot-app", "phase": "build"},
+            {"step_id": "dependents-nextest", "phase": "test"},
+        ]
+        fmt_ok = {
+            "attempt_id": 1, "step_id": "fmt-check", "phase": "check", "status": "succeeded",
+            "input_fingerprint": "fp-fmt", "started_at": "2026-12-31T10:00:00.000Z",
+            "started_epoch": 1000.0, "finished_epoch": 1001.2, "wall_secs": 1.2, "cpu_secs": 0.9,
+        }
+        clippy1_ok = {
+            "attempt_id": 2, "step_id": "clippy-default:marmot-app", "phase": "build", "status": "succeeded",
+            "input_fingerprint": "fp-c1", "started_at": "2026-12-31T10:00:02.000Z",
+            "started_epoch": 1002.0, "finished_epoch": 1026.0, "wall_secs": 24.0, "cpu_secs": 68.5,
+        }
+        clippy2_ok = {
+            "attempt_id": 3, "step_id": "clippy-all-features:marmot-app", "phase": "build", "status": "succeeded",
+            "input_fingerprint": "fp-c2", "started_at": "2026-12-31T10:00:26.000Z",
+            "started_epoch": 1026.0, "finished_epoch": 1052.0, "wall_secs": 26.0, "cpu_secs": 72.1,
+        }
+        nx_canceled = {
+            "attempt_id": 4, "step_id": "dependents-nextest", "phase": "test", "status": "interrupted",
+            "input_fingerprint": "fp-nx", "started_at": "2026-12-31T10:00:52.000Z",
+            "started_epoch": 1052.0, "finished_epoch": 1443.81, "wall_secs": 391.81, "cpu_secs": 1820.5,
+            "queue_secs": 12.0,
+        }
+
+        # Stage 1: after cancellation, before retry -> test_secs MUST be None, spent_wall includes 391.81s.
+        s1 = wm.summarize_task_metrics(
+            planned_steps=steps,
+            confirmed_records={
+                "fmt-check": fmt_ok,
+                "clippy-default:marmot-app": clippy1_ok,
+                "clippy-all-features:marmot-app": clippy2_ok,
+            },
+            attempts=[fmt_ok, clippy1_ok, clippy2_ok, nx_canceled],
+            workload="app",
+            cache_state="warm",
+        )
+        self.assertFalse(s1["all_planned_steps_succeeded"])
+        self.assertEqual(s1["build_secs"], 50)
+        self.assertIsNone(s1["test_secs"])
+        self.assertIsNone(s1["mdk_metrics"]["test_secs"])
+        self.assertAlmostEqual(s1["spent"]["spent_wall_secs"], 443.01, places=2)
+        self.assertAlmostEqual(s1["spent"]["non_passing_wall_secs"], 391.81, places=2)
+        self.assertEqual(s1["spent"]["interrupted_attempts"], 1)
+        self.assertEqual(s1["spent"]["retries"], 0)
+        self.assertAlmostEqual(s1["cpu_secs"], 141.5, places=1)
+        self.assertAlmostEqual(s1["spent"]["spent_cpu_secs"], 1962.0, places=1)
+        # No start/end lifecycle boundaries -> total_secs preserved as None.
+        self.assertIsNone(s1["mdk_metrics"]["total_secs"])
+
+        # Stage 2: after `--resume` skips 3 confirmed steps and `dependents-nextest` passes with 18.5s queue wait.
+        nx_ok = {
+            "attempt_id": 5, "step_id": "dependents-nextest", "phase": "test", "status": "succeeded",
+            "input_fingerprint": "fp-nx", "started_at": "2026-12-31T10:08:20.000Z",
+            "started_epoch": 1500.0, "finished_epoch": 1910.0, "wall_secs": 410.0, "cpu_secs": 2100.0,
+            "queue_secs": 18.5,
+        }
+        s2 = wm.summarize_task_metrics(
+            planned_steps=steps,
+            confirmed_records={
+                "fmt-check": fmt_ok,
+                "clippy-default:marmot-app": clippy1_ok,
+                "clippy-all-features:marmot-app": clippy2_ok,
+                "dependents-nextest": nx_ok,
+            },
+            attempts=[fmt_ok, clippy1_ok, clippy2_ok, nx_canceled, nx_ok],
+            events=[
+                {"kind": "resumed", "step_id": "fmt-check", "prior_wall_secs": 1.2},
+                {"kind": "resumed", "step_id": "clippy-default:marmot-app", "prior_wall_secs": 24.0},
+                {"kind": "resumed", "step_id": "clippy-all-features:marmot-app", "prior_wall_secs": 26.0},
+            ],
+            workload="app",
+            cache_state="warm",
+            concurrency=2,
+        )
+        self.assertTrue(s2["all_planned_steps_succeeded"])
+        self.assertEqual(s2["build_secs"], 50)
+        self.assertEqual(s2["test_secs"], 410)
+        self.assertAlmostEqual(s2["spent"]["spent_wall_secs"], 853.01, places=2)
+        self.assertAlmostEqual(s2["spent"]["non_passing_wall_secs"], 391.81, places=2)
+        self.assertEqual(s2["spent"]["retries"], 1)
+        self.assertEqual(s2["spent"]["interrupted_attempts"], 1)
+        self.assertEqual(s2["spent"]["resumed_steps"], 3)
+        self.assertAlmostEqual(s2["spent"]["reused_wall_secs"], 51.2, places=2)
+        self.assertAlmostEqual(s2["timing"]["queue_secs"], 30.5, places=2)
+        # Active wall = 853.01 - 30.5 = 822.51 (queue wait separated cleanly, never double-counted).
+        self.assertAlmostEqual(s2["timing"]["active_secs"], 822.51, places=2)
+        self.assertEqual(s2["mdk_metrics"]["test_secs"], 410)
+        self.assertEqual(s2["mdk_metrics"]["spent_wall_secs"], 853)
+        self.assertEqual(s2["mdk_metrics"]["non_passing_wall_secs"], 392)
+        self.assertEqual(s2["mdk_metrics"]["queue_secs"], 30)
+        self.assertEqual(s2["mdk_metrics"]["retries"], 1)
+        self.assertEqual(s2["mdk_metrics"]["interrupted"], 1)
+
+    def test_verify_lock_queue_parser_and_target_gib_hours_and_memory_preference(self) -> None:
+        log = (
+            "verify-lock (dependents-nextest): all 4 slot(s) at /tmp/x busy; waiting...\n"
+            "verify-lock (dependents-nextest): acquired slot 2/4 after 14.3s\n"
+            "verify-lock (simulator-smoke): acquired slot 1/4 after 5.7s\n"
+        )
+        self.assertEqual(wm.parse_verify_lock_queue_secs(log), 20.0)
+
+        gib = 1024 * 1024 * 1024
+        # 0 GiB at t=0 -> 8 GiB at t=1800 (avg 4 GiB * 0.5h = 2.0 GiB-h)
+        # -> 12 GiB at t=3600 (avg 10 GiB * 0.5h = 5.0 GiB-h)
+        # -> 0 GiB at t=3600 cleanup (0h) => total 7.0 GiB-h, peak 12288 MiB, growth 12288 MiB, end 0 MiB.
+        tstats = wm.compute_target_stats([
+            (0.0, 0),
+            (1800.0, 8 * gib),
+            (3600.0, 12 * gib),
+            (3600.0, 0),
+        ])
+        self.assertEqual(tstats["target_start_mib"], 0.0)
+        self.assertEqual(tstats["target_end_mib"], 0.0)
+        self.assertEqual(tstats["target_peak_mib"], 12288.0)
+        self.assertEqual(tstats["target_growth_mib"], 12288.0)
+        self.assertEqual(tstats["target_lifetime_secs"], 3600.0)
+        self.assertAlmostEqual(tstats["target_gib_hours"], 7.0, places=3)
+
+        # Prefer PSS over maxrss; fall back to maxrss when PSS is unavailable.
+        att_pss = {
+            "attempt_id": 1, "step_id": "s", "phase": "test", "status": "succeeded",
+            "wall_secs": 10.0, "peak_pss_kib": 4 * 1024 * 1024, "maxrss_kib": 2 * 1024 * 1024,
+        }
+        res_pss = wm.summarize_task_metrics(planned_steps=[], confirmed_records={}, attempts=[att_pss])
+        self.assertEqual(res_pss["resources"]["mem_metric"], "pss")
+        self.assertEqual(res_pss["resources"]["peak_mem_mib"], 4096)
+
+        att_mrss = {
+            "attempt_id": 1, "step_id": "s", "phase": "test", "status": "succeeded",
+            "wall_secs": 10.0, "peak_pss_kib": None, "maxrss_kib": 2 * 1024 * 1024,
+        }
+        res_mrss = wm.summarize_task_metrics(planned_steps=[], confirmed_records={}, attempts=[att_mrss])
+        self.assertEqual(res_mrss["resources"]["mem_metric"], "maxrss")
+        self.assertEqual(res_mrss["resources"]["peak_mem_mib"], 2048)
+
+    def test_strict_privacy_allowlist_and_legacy_v1_compatibility(self) -> None:
+        hostile = {
+            "schema": 2,
+            "tier": "0a",
+            "workload": "app",
+            "cache_state": "warm",
+            "concurrency": 2,
+            "build_secs": 45.4,
+            "test_secs": 310.2,
+            "review_rounds": 2,
+            "review_secs": 95.0,
+            "total_secs": None,
+            # Hostile private fields that MUST NEVER pass sanitization:
+            "task_id": "secret-task-123",
+            "state_dir": "/home/jeff/.secret/worktree",
+            "log_path": "/mnt/raid0/private.log",
+            "branch": "t3/private-branch",
+            "head_oid": "deadbeef1234567890",
+            "env": {"GITHUB_TOKEN": "ghp_SUPER_SECRET"},
+            "command": ["cargo", "test", "--token=xyz"],
+            "seat": "codex",
+            # Invalid scalar values that MUST be rejected:
+            "queue_secs": -10,
+            "active_secs": True,
+            "cpu_secs": math.nan,
+            "spent_cpu_secs": math.inf,
+            "mem_metric": "summed-rss-not-allowed",
+        }
+        comment = wm.format_mdk_metrics_comment(hostile)
+        for forbidden in (
+            "secret-task-123", "/home/jeff", "/mnt/raid0", "private-branch",
+            "deadbeef", "GITHUB_TOKEN", "ghp_SUPER_SECRET", "cargo", "codex", "summed-rss",
+        ):
+            self.assertNotIn(forbidden, comment)
+        parsed = wm.parse_mdk_metrics(comment)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["tier"], "0a")
+        self.assertEqual(parsed["workload"], "app")
+        self.assertEqual(parsed["build_secs"], 45.0)
+        self.assertEqual(parsed["test_secs"], 310.0)
+        self.assertNotIn("total_secs", parsed)  # preserved null -> omitted when parsed
+        self.assertNotIn("queue_secs", parsed)
+        self.assertNotIn("active_secs", parsed)
+        self.assertNotIn("cpu_secs", parsed)
+        self.assertNotIn("mem_metric", parsed)
+
+        # Legacy v1 PR body parses cleanly without v2 fields and maps to unspecified cohort.
+        v1 = wm.parse_mdk_metrics(
+            '<!-- mdk-metrics: {"tier":"0b","build_secs":null,"test_secs":295,"review_rounds":2,"review_secs":150,"total_secs":null} -->'
+        )
+        self.assertEqual(v1, {"tier": "0b", "test_secs": 295.0, "review_rounds": 2, "review_secs": 150.0})
+        self.assertEqual(wm.cohort_key(v1), ("unspecified", None, "unknown"))
+        self.assertEqual(wm.cohort_key(None), ("unspecified", None, "unknown"))
+
+    def test_cohort_aggregation_p50_p95_coverage_throughput_and_noise_flags(self) -> None:
+        # Clean cohort (n=5, tight spread, 100% coverage) -> reliable.
+        clean_app = [
+            {
+                "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                "total_secs": float(v), "test_secs": 200.0, "spent_cpu_secs": 1000.0,
+                "peak_mem_mib": 4000, "target_growth_mib": 500, "target_gib_hours": 1.2,
+                "retries": 0, "interrupted": 0,
+            }
+            for v in (400, 420, 440, 460, 480)
+        ]
+        # Noisy small cohort (n=3, p95/p50 >= 2.5) -> flagged small_sample + noisy.
+        noisy_wide = [
+            {"tier": "0a", "workload": "wide", "concurrency": 3, "cache_state": "cold", "total_secs": 300.0, "retries": 1, "interrupted": 1},
+            {"tier": "0a", "workload": "wide", "concurrency": 3, "cache_state": "cold", "total_secs": 320.0, "retries": 0, "interrupted": 0},
+            {"tier": "0a", "workload": "wide", "concurrency": 3, "cache_state": "cold", "total_secs": 1500.0, "retries": 2, "interrupted": 1},
+        ]
+        # Legacy cohort with low coverage (3 PRs, only 1 has timing).
+        legacy = [None, {"tier": "0a", "review_rounds": 1}, {"tier": "0a", "test_secs": 350.0, "review_rounds": 1}]
+
+        rep = wm.summarize_by_cohort(clean_app + noisy_wide + legacy, window_hours=10.0)
+        self.assertEqual(rep["overall"]["total_changes"], 11)
+        self.assertEqual(rep["overall"]["throughput_changes_per_hour"], 1.1)
+
+        c_app = rep["cohorts"]["app / c=1 / warm"]
+        self.assertTrue(c_app["reliable"])
+        self.assertEqual(c_app["quality_flags"], [])
+        self.assertEqual(c_app["metrics"]["total_secs"]["p50"], 440.0)
+        self.assertEqual(c_app["metrics"]["total_secs"]["p95"], 476.0)
+        self.assertEqual(c_app["metrics"]["total_secs"]["coverage_pct"], 100.0)
+
+        c_wide = rep["cohorts"]["wide / c=3 / cold"]
+        self.assertFalse(c_wide["reliable"])
+        self.assertIn("small_sample", c_wide["quality_flags"])
+        self.assertIn("noisy", c_wide["quality_flags"])
+        self.assertEqual(c_wide["retries"]["total_retries"], 3)
+        self.assertEqual(c_wide["retries"]["total_interrupted"], 2)
+
+        c_legacy = rep["cohorts"]["unspecified / c=? / unknown"]
+        self.assertIn("low_coverage", c_legacy["quality_flags"])
+        self.assertIn("small_sample", c_legacy["quality_flags"])
+
+    def test_tracker_target_assessment_regressions_and_phase_cost_shifts(self) -> None:
+        base_recs = [
+            {
+                "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                "total_secs": 1000.0, "build_secs": 100.0, "test_secs": 600.0, "review_secs": 100.0,
+                "spent_cpu_secs": 4000.0, "peak_mem_mib": 4000, "target_growth_mib": 1000,
+            }
+            for _ in range(5)
+        ]
+        # Target met on elapsed (-35%) & CPU (-35%), BUT build_secs shifted up +50% while test_secs dropped -45%!
+        improved_with_shift = [
+            {
+                "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                "total_secs": 650.0, "build_secs": 150.0, "test_secs": 330.0, "review_secs": 100.0,
+                "spent_cpu_secs": 2600.0, "peak_mem_mib": 4100, "target_growth_mib": 1050,
+            }
+            for _ in range(5)
+        ]
+        base_rep = wm.summarize_by_cohort(base_recs, window_hours=24.0)
+        cur_rep = wm.summarize_by_cohort(improved_with_shift, window_hours=24.0)
+        cmp = wm.compare_reports(base_rep, cur_rep)
+        ta = cmp["overall"]["target_assessment"]
+        self.assertEqual(ta["elapsed"]["status"], "met")
+        self.assertEqual(ta["elapsed"]["delta_pct"], -35.0)
+        self.assertEqual(ta["cpu"]["status"], "met")
+        self.assertEqual(ta["cpu"]["delta_pct"], -35.0)
+        # Regression on build_secs (+50%) AND phase cost shift (test improved, build regressed) must both fire!
+        self.assertTrue(any(r["metric"] == "build_secs" and r["delta_pct"] == 50.0 for r in cmp["regressions"]))
+        self.assertTrue(any(
+            any(x["metric"] == "test_secs" for x in s["improved"])
+            and any(x["metric"] == "build_secs" for x in s["regressed"])
+            for s in cmp["cost_shifts"]
+        ))
+
+        # Small cohort (<3) must report insufficient_data instead of false alarm.
+        tiny_rep = wm.summarize_by_cohort(improved_with_shift[:2], window_hours=24.0)
+        cmp_tiny = wm.compare_reports(base_rep, tiny_rep)
+        self.assertEqual(cmp_tiny["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
+        self.assertEqual(cmp_tiny["regressions"], [])
+
+    def test_cli_report_and_compare_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            base_jsonl = tdir / "base.jsonl"
+            cur_jsonl = tdir / "cur.jsonl"
+            base_json = tdir / "base_report.json"
+            cur_json = tdir / "cur_report.json"
+            base_jsonl.write_text(
+                "\n".join(json.dumps({"tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 1000, "spent_cpu_secs": 3000}) for _ in range(5)) + "\n",
+                encoding="utf-8",
+            )
+            cur_jsonl.write_text(
+                "\n".join(json.dumps({"mdk_metrics": {"tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 680, "spent_cpu_secs": 2000}}) for _ in range(5)) + "\n",
+                encoding="utf-8",
+            )
+            for src, dst in ((base_jsonl, base_json), (cur_jsonl, cur_json)):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    self.assertEqual(wm.main(["report", "--input", str(src), "--window-hours", "5", "--format", "json"]), 0)
+                dst.write_text(json.dumps(json.loads(buf.getvalue())["report"]), encoding="utf-8")
+
+            md_buf = io.StringIO()
+            with mock.patch("sys.stdout", md_buf):
+                self.assertEqual(
+                    wm.main(["compare", "--baseline", str(base_json), "--current", str(cur_json), "--format", "markdown"]),
+                    0,
+                )
+            rendered = md_buf.getvalue()
+            self.assertIn("`met`", rendered)
+            self.assertIn("app / c=1 / warm", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()
