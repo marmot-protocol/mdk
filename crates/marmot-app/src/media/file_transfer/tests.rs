@@ -216,6 +216,30 @@ fn assert_download_rejected(
     );
 }
 
+/// A new attempt starts at 0 even though the monotonic count does not, and a
+/// body still being drained for the attempt before it is not counted for it.
+#[test]
+fn a_new_attempt_starts_at_zero_and_ignores_the_one_before() {
+    let control = MediaFileTransferControl::default();
+    assert_eq!(control.progress(), MediaFileTransferProgress::default());
+    let uploading = |attempt, phase_bytes| MediaFileTransferProgress {
+        phase: MediaFileTransferPhase::Uploading,
+        phase_bytes,
+        phase_total_bytes: 100,
+        attempt,
+    };
+    let first = control.begin(MediaFileTransferPhase::Uploading, 100, 1);
+    control.advance_step(first, 100);
+    assert_eq!(control.progress(), uploading(1, 100));
+    let second = control.begin(MediaFileTransferPhase::Uploading, 100, 2);
+    assert_eq!(control.progress(), uploading(2, 0));
+    control.advance_step(first, 60);
+    assert_eq!(control.progress(), uploading(2, 0));
+    control.advance_step(second, 10);
+    assert_eq!(control.progress(), uploading(2, 10));
+    assert_eq!(control.processed_bytes(), 300);
+}
+
 #[test]
 fn rejected_tag_never_returns_plaintext_and_cleans_private_partial() {
     let directory = tempfile::tempdir().unwrap();

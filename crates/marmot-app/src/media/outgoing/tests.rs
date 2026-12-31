@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::media::UploadRules;
+use crate::media::file_transfer::MediaFileTransferProgress;
 use crate::media::tests::{
     SignerReply, blossom_endpoint, media_upload_request, read_headers, read_upload_body, upload_v2,
 };
@@ -137,6 +138,15 @@ fn staging_a_host_file_reports_progress_and_a_cancelled_one_keeps_nothing() {
     let (file, digest) = stage_host_source(&media, &catalog.stage_target(0), source).unwrap();
     assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&plain)));
     assert_eq!(control.processed_bytes(), plain.len() as u64);
+    assert_eq!(
+        control.progress(),
+        MediaFileTransferProgress {
+            phase: MediaFileTransferPhase::Preparing,
+            phase_bytes: plain.len() as u64,
+            phase_total_bytes: plain.len() as u64,
+            attempt: 0,
+        }
+    );
     let mut staged = Vec::new();
     media
         .open_staged_reader(&file)
@@ -193,6 +203,16 @@ fn serve_uploads(
     listener: tokio::net::TcpListener,
     replies: Vec<Reply>,
 ) -> tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)> {
+    serve_uploads_watched(listener, replies, || {})
+}
+
+/// [`serve_uploads`] that calls `watch` once it has a whole body, before it
+/// answers.
+fn serve_uploads_watched(
+    listener: tokio::net::TcpListener,
+    replies: Vec<Reply>,
+    watch: impl Fn() + Send + 'static,
+) -> tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)> {
     use tokio::io::AsyncWriteExt;
     let server_url = format!("http://{}", listener.local_addr().unwrap());
     let (bodies, received) = tokio::sync::mpsc::unbounded_channel();
@@ -206,6 +226,7 @@ fn serve_uploads(
             assert!(headers.starts_with("PUT /upload "));
             let body = read_upload_body(&mut reader, &headers).await;
             let size = body.len();
+            watch();
             let hash = hex::encode(Sha256::digest(&body));
             let author = crate::media::tests::blossom_upload_author(&headers, &server_url, &hash);
             let _ = bodies.send((hash.clone(), author));
@@ -604,6 +625,90 @@ async fn a_cancel_during_the_pause_asks_no_server_again() {
         "a cancel must not wait for the pause to end"
     );
     assert!(answers.try_recv().is_err());
+}
+
+/// A host sees each attempt from its first byte on: the next server, the pause
+/// before a busy server is asked again, that try and the deployment's copy.
+/// The monotonic count shows none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progress_starts_again_with_each_attempt() {
+    use MediaFileTransferPhase::{Mirroring, Retrying, Uploading};
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 3 * FILE_TRANSFER_BUFFER_BYTES + 5);
+    let len = 3 * FILE_TRANSFER_BUFFER_BYTES as u64 + 5 + MEDIA_AEAD_TAG_BYTES;
+    let control = Arc::new(MediaFileTransferControl::default());
+    let (seen, mut seen_at) = tokio::sync::mpsc::unbounded_channel();
+    let mut servers = Vec::new();
+    for replies in [
+        vec![Reply::Status(413)],
+        vec![Reply::Status(503), Reply::Descriptor],
+        vec![Reply::Descriptor],
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        servers.push(format!("http://{}", listener.local_addr().unwrap()));
+        let (control, seen) = (control.clone(), seen.clone());
+        serve_uploads_watched(listener, replies, move || {
+            let _ = seen.send((control.progress(), control.processed_bytes()));
+        });
+    }
+    let trusted = servers.pop().unwrap();
+    let targets = super::super::UploadTargets {
+        primary: servers,
+        mirror_trusted: vec![trusted],
+    };
+    let allowed = ["blossom-v1".to_owned()];
+    let (transport, tasks) = (BlossomHttpTransport::new(true), WorkerTaskScope::new());
+    let upload = upload_staged_and_mirror(
+        &media,
+        vec![stage_generated(&catalog, &media, &path, 0)],
+        &targets,
+        42,
+        &[7u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        control.clone(),
+        UploadRules::File,
+        &tasks,
+    );
+    let mut phases = Vec::new();
+    let result = {
+        tokio::pin!(upload);
+        loop {
+            let now = control.progress();
+            if phases.last() != Some(&(now.phase, now.attempt)) {
+                phases.push((now.phase, now.attempt));
+            }
+            tokio::select! {
+                biased;
+                result = &mut upload => break result,
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    };
+    result.unwrap();
+
+    let sent = |phase, attempt| MediaFileTransferProgress {
+        phase,
+        phase_bytes: len,
+        phase_total_bytes: len,
+        attempt,
+    };
+    for expected in [
+        sent(Uploading, 1),
+        sent(Uploading, 2),
+        sent(Uploading, 3),
+        sent(Mirroring, 1),
+    ] {
+        assert_eq!(seen_at.recv().await, Some((expected, 3 * len)));
+    }
+    assert!(phases.contains(&(Retrying, 2)), "{phases:?}");
 }
 
 /// A staged upload keeps the rules of the payload the host handed over: file

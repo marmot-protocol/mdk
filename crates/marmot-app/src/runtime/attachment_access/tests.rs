@@ -488,6 +488,7 @@ async fn handoff_copies_either_layout_into_a_private_file_until_release() {
         assert_eq!(handoff.file_name, "attachment.bin");
         assert_eq!(handoff.media_type, "application/octet-stream");
         assert_eq!(control.processed_bytes(), body.len() as u64);
+        assert_eq!(control.progress().phase_bytes, body.len() as u64);
         assert_eq!(
             std::fs::read(&handoff.path).unwrap(),
             body,

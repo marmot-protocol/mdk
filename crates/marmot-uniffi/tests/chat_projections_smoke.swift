@@ -209,6 +209,7 @@ func compileConversationCommands(_ marmot: Marmot, account: String, group: Strin
         _ = try marmot.messageDraftAttachmentIfRevision(accountRef: account, revision: initial.draft.revision, attachmentId: "a")
         _ = try marmot.saveMessageDraftIfRevision(accountRef: account, revision: initial.draft.revision, content: "draft", replyToMessageIdHex: nil, mediaAttachments: [])
         let control = MediaFileTransferControlFfi()
+        precondition(control.progress().phase == .preparing)
         let request = MessageDraftAttachmentFileRequestFfi(id: "v", sourcePath: "/tmp/clip.mp4", expectedSize: nil,
             fileName: "clip.mp4", mediaType: "video/mp4", dim: nil, thumbhash: nil, durationSeconds: nil, waveformSamples: [])
         let staged = try await marmot.stageMessageDraftAttachmentFile(accountRef: account, revision: initial.draft.revision, request: request, control: control)

@@ -2841,7 +2841,13 @@ Whether `cancel` was called. It is not an outcome: await the operation's result.
 
 **Current.** **C:** `marmot_media_file_transfer_control_processed_bytes`.
 
-Monotonic local work counter across the copy into the encrypted media store, the digest pass and the transfer of the current attachment. Not a percentage or a delivery signal.
+Monotonic local work counter across the copy into the encrypted media store, the digest pass and the transfer of the current attachment. Not a percentage or a delivery signal. It stands still while a body is sent again; use `progress` for a progress bar.
+
+### `MediaFileTransferControlFfi::progress`
+
+**Current.** **C:** `marmot_media_file_transfer_control_progress`.
+
+Poll for a progress bar: the `phase`, its `phase_bytes` out of `phase_total_bytes` for one file at a time, and the `attempt`. The bytes start again at 0 with each phase, file and attempt, so another server, a retry and a mirror are visible. The last value stays once the operation returned, also when it failed; it is not an outcome. See [File-backed media upload](README.md#file-backed-media-upload) for each phase.
 
 ### `max_file_media_ciphertext_bytes`
 

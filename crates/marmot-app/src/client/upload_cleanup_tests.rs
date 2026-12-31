@@ -673,6 +673,10 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
                 .clone()
         };
         assert!(control.processed_bytes() >= plain.len() as u64);
+        assert_eq!(
+            control.progress().phase,
+            crate::MediaFileTransferPhase::Finishing
+        );
         let asset = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let source = runtime

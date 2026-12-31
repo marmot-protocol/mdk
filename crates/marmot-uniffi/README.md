@@ -2615,8 +2615,26 @@ only dropping the host's wait. Every source is copied into the account's
 encrypted media store before PUT, and the ciphertext streams from that copy
 without being written to disk. A source the disk cannot hold beyond the
 attachment policy's disk reserve fails with `StorageFull` before anything is
-uploaded; ask the user to free space. The counter is monotonic processed bytes
-(copy, digest pass, then transfer), not a percentage.
+uploaded; ask the user to free space.
+
+Poll the control's `progress()` for a progress bar. It returns the `phase` with
+its own `phaseBytes` out of `phaseTotalBytes`, for one file of the batch at a
+time, and the `attempt`:
+
+| `phase` | What happens | Bytes | `attempt` |
+| --- | --- | --- | --- |
+| `Preparing` | A source is copied. All sources are copied first. For `uploadMediaFilesWithClientToken`, a new token stages normally; an existing token reads the source to match it and returns the saved receipt without copying or uploading. | of the file | 0 |
+| `Encrypting` | The digest pass over one copy. | of the ciphertext | 0 |
+| `Uploading` | The ciphertext is sent to a group or fallback server. At the total, MDK waits for that server's answer. | of the ciphertext | 1 for the first server, then one more for each server asked, also when one is asked again |
+| `Retrying` | Every server failed, and MDK pauses for a few seconds before it asks some again. | 0 of 0 | the attempts that failed |
+| `Mirroring` | The upload succeeded, and it waits for its deployment copy (see below). A copy that is made in the background is not reported. | of the ciphertext | from 1 for each file |
+| `Finishing` | Every file is uploaded, and the message, if any, is being admitted. | 0 of 0 | 0 |
+
+The bytes start again at 0 whenever a body is sent again, so a bar over them goes
+back then. A chat that changes its keys during an upload also starts again at
+`Encrypting`. Later versions may add phases. `processedBytes()` is the older
+count over copy, digest pass and transfer. It never goes back, so it stands
+still during another attempt or a mirror and can't tell them from a stall.
 
 Uploads return `MediaAttachmentReferenceFfi.sourceEpochIdentity`, a local branch
 identity that must be preserved unchanged when saving a reference or passing it

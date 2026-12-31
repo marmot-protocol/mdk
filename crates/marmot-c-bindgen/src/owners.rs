@@ -77,7 +77,8 @@ const ROOT_MODULES: &[(&str, &str, &str)] = &[
             marmot_media_file_transfer_control_cancel, marmot_media_file_transfer_control_free,
             marmot_media_file_transfer_control_is_cancelled,
             marmot_media_file_transfer_control_new,
-            marmot_media_file_transfer_control_processed_bytes}",
+            marmot_media_file_transfer_control_processed_bytes,
+            marmot_media_file_transfer_control_progress}",
     ),
     (
         "emoji_set_install",

@@ -433,8 +433,8 @@ pub use media::attachment_type::{
     display_file_name,
 };
 pub use media::file_transfer::{
-    MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MediaFileTransferControl, MediaFileUploadAttachmentRequest,
-    MediaFileUploadRequest,
+    MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MediaFileTransferControl, MediaFileTransferPhase,
+    MediaFileTransferProgress, MediaFileUploadAttachmentRequest, MediaFileUploadRequest,
 };
 pub use media::handoff::AttachmentHandoff;
 pub use media::{

@@ -108,9 +108,9 @@ impl UploadPasses {
         self.servers[index] = Some((summary, failure.transient));
     }
 
-    /// Waits before the next pass. `false` once no server may be asked again
-    /// or the passes are used up.
-    pub(super) async fn next(&mut self) -> bool {
+    /// Calls `pausing` and waits before the next pass. `false` at once when no
+    /// server may be asked again or the passes are used up.
+    pub(super) async fn next(&mut self, pausing: impl FnOnce()) -> bool {
         if !(0..self.servers.len()).any(|index| self.admits(index)) {
             return false;
         }
@@ -123,6 +123,7 @@ impl UploadPasses {
         if window_start.elapsed() + *delay > UPLOAD_RETRY_WINDOW {
             return false;
         }
+        pausing();
         tokio::time::sleep(*delay).await;
         true
     }
@@ -181,7 +182,7 @@ mod tests {
         let mut passes = UploadPasses::new(2);
         passes.record(0, &status(413));
         passes.record(1, &status(401));
-        assert!(!passes.next().await);
+        assert!(!passes.next(|| unreachable!("no pause follows")).await);
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(
             passes.into_error().to_string(),
@@ -201,7 +202,7 @@ mod tests {
         let mut extra = 0;
         loop {
             passes.record(0, &status(503));
-            if !passes.next().await {
+            if !passes.next(|| {}).await {
                 break;
             }
             extra += 1;
@@ -216,17 +217,17 @@ mod tests {
         let mut passes = UploadPasses::new(1);
         tokio::time::sleep(long_upload).await;
         passes.record(0, &status(503));
-        assert!(passes.next().await);
+        assert!(passes.next(|| {}).await);
         tokio::time::sleep(long_upload).await;
         passes.record(0, &status(503));
-        assert!(!passes.next().await);
+        assert!(!passes.next(|| unreachable!("no pause follows")).await);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_time_limit_is_not_spent_twice() {
         let mut passes = UploadPasses::new(1);
         passes.record(0, &UploadFailure::connection(AppError::MediaUploadTimedOut));
-        assert!(!passes.next().await);
+        assert!(!passes.next(|| unreachable!("no pause follows")).await);
         assert!(matches!(passes.into_error(), AppError::MediaUploadTimedOut));
     }
 }

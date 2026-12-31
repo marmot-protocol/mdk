@@ -20,7 +20,9 @@ use storage_sqlite::{RetainedAttachmentRead, SqliteAccountStorage};
 use zeroize::Zeroizing;
 
 use super::attachment_type::{self, AttachmentVerification};
-use super::file_transfer::{FILE_TRANSFER_BUFFER_BYTES, MediaFileTransferControl};
+use super::file_transfer::{
+    FILE_TRANSFER_BUFFER_BYTES, MediaFileTransferControl, MediaFileTransferPhase,
+};
 use crate::{AppError, MarmotApp};
 
 const HANDOFF_DIRECTORY: &str = "handoff";
@@ -413,6 +415,7 @@ fn write_copy(
     // left behind in a writer buffer.
     let mut file = fs_private::create_new_private(path).map_err(handoff_error)?;
     let mut written = 0u64;
+    let step = control.begin(MediaFileTransferPhase::Preparing, source.byte_count, 0);
     // Nothing past the admitted length is ever written: a longer body is a
     // length mismatch before its extra bytes reach the file.
     let changed =
@@ -423,7 +426,7 @@ fn write_copy(
         }
         file.write_all(bytes).map_err(handoff_error)?;
         *written += bytes.len() as u64;
-        control.advance(*written);
+        control.advance_step(step, *written);
         Ok(())
     };
     let media_file = match &source.body {

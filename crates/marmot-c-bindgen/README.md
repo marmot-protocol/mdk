@@ -47,7 +47,7 @@ Assign each new `MarmotKitError` a permanent number in [status.rs](src/status.rs
 
 For a cursor or revision owned by its containing record, register the UniFFI object in `BORROWED` in [handles.rs](src/handles.rs). Required and optional object fields both use pointers. Only versions registered in `CLONEABLE` can outlive their record through a standalone read or clone.
 
-Register a caller-owned operation control in `CONTROLS`. It needs an infallible `new()` constructor. The generator checks the signatures for cancellation and progress reads. Progress records must contain only scalars because the caller supplies their storage.
+Register a caller-owned operation control in `CONTROLS`. It needs an infallible `new()` constructor. The generator checks the signatures for cancellation and progress reads. Progress records must contain only scalars and flat enums because the caller supplies their storage. Add a new progress record and its enums to `abi.json` first: the generator finds their C types there.
 
 Return a `…Subscription` object from a `Marmot` method and export it from `marmot_uniffi::subscriptions`. Its async `next` returns an optional item. Cargo generates the handle, constructor, timed read, callback registration and free when it builds `marmot-c`. A synchronous `snapshot` and a `cancel` method add matching C functions. Fallible reads use blocking delivery so callers receive the error status. Relay liveness also has a callback with a status argument.
 

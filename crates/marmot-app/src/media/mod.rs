@@ -1121,7 +1121,7 @@ async fn upload_encrypted_media_attachment(
                 Err(failure) => passes.record(idx, &failure),
             }
         }
-        if !passes.next().await {
+        if !passes.next(|| {}).await {
             return Err(passes.into_error());
         }
     };

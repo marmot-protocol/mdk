@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 use super::blossom::{FileUploadBody, FileUploadStream};
 use super::file_transfer::{
     FILE_TRANSFER_BUFFER_BYTES, MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MEDIA_AEAD_TAG_BYTES,
-    MediaFileTransferControl,
+    MediaFileTransferControl, MediaFileTransferPhase, TransferStep,
 };
 use super::{
     BlossomHttpTransport, EncryptedMediaVersion, MediaOperationPolicy, MediaUploadAttachmentResult,
@@ -140,6 +140,7 @@ pub(crate) struct HostSource {
     modified: Option<std::time::SystemTime>,
     read: u64,
     control: Arc<MediaFileTransferControl>,
+    step: TransferStep,
 }
 
 impl HostSource {
@@ -184,6 +185,7 @@ impl HostSource {
             len: opened.len(),
             modified: opened.modified().ok(),
             read: 0,
+            step: control.begin(MediaFileTransferPhase::Preparing, opened.len(), 0),
             control,
         })
     }
@@ -252,11 +254,12 @@ impl HostSource {
             plan @ super::image_sanitize::SanitizePlan::Rewritten { .. } => {
                 let mut file_source =
                     super::image_sanitize::FileSource::new(&mut self.file, self.len);
+                let step = control.begin(MediaFileTransferPhase::Preparing, len, 0);
                 let mut reader = super::image_sanitize::PlanReader::new(
                     &mut file_source,
                     plan,
                     &cancelled,
-                    |bytes| control.advance(bytes),
+                    |bytes| control.advance_step(step, bytes),
                 );
                 media
                     .stage(
@@ -362,7 +365,7 @@ impl Read for HostSource {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let read = self.file.read(out)?;
         self.read = self.read.saturating_add(read as u64);
-        self.control.advance(self.read);
+        self.control.advance_step(self.step, self.read);
         Ok(read)
     }
 }
@@ -548,6 +551,11 @@ fn ciphertext_digest<C: MediaCatalog>(
     let reader = open_staged(media, &source.file)?;
     let mut encrypted =
         EncryptingReader::new(reader, source.len, &wire.key, &wire.nonce, &wire.aad)?;
+    let step = control.begin(
+        MediaFileTransferPhase::Encrypting,
+        source.len.saturating_add(MEDIA_AEAD_TAG_BYTES),
+        0,
+    );
     let mut buffer = vec![0; FILE_TRANSFER_BUFFER_BYTES];
     let mut hash = Sha256::new();
     let mut count = 0u64;
@@ -561,7 +569,7 @@ fn ciphertext_digest<C: MediaCatalog>(
         }
         hash.update(&buffer[..read]);
         count += read as u64;
-        control.advance(source.len.saturating_add(count));
+        control.advance_step(step, count);
     }
     Ok(hash.finalize().into())
 }
@@ -758,6 +766,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
         let upload_keys = nostr::prelude::Keys::generate();
         let mut tried_keys = std::collections::HashSet::new();
         let mut passes = super::upload_retry::UploadPasses::new(targets.primary.len());
+        let mut attempt = 0;
         let (winning_server, reference) = 'upload: loop {
             for (index, server) in targets.primary.iter().enumerate() {
                 if !passes.admits(index) {
@@ -770,12 +779,15 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 ) {
                     tried_keys.insert(key);
                 }
+                attempt += 1;
+                let step = control.begin(MediaFileTransferPhase::Uploading, len, attempt);
                 let outcome = match super::blossom::upload_blossom_file(
                     server,
                     &body,
                     &upload_keys,
                     transport,
                     control.clone(),
+                    step,
                     rules,
                 )
                 .await
@@ -801,8 +813,11 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                     }
                 }
             }
+            let pausing = || {
+                control.begin(MediaFileTransferPhase::Retrying, 0, attempt);
+            };
             let again = tokio::select! {
-                again = passes.next() => again,
+                again = passes.next(pausing) => again,
                 () = control.cancelled() => false,
             };
             control.check()?;
@@ -1323,13 +1338,17 @@ pub(crate) fn stage_draft_sources(
                 let sanitized_len = bytes.len() as u64;
                 account_for_attachment(sanitized_len)?;
                 let (file, digest) = staging.stage(tokens, sanitized_len, |media, target| {
-                    stage_body(
-                        media,
-                        target,
-                        &mut std::io::Cursor::new(Zeroizing::new(bytes)),
-                        sanitized_len,
-                        &cancelled,
-                    )
+                    let mut body = ProgressReader {
+                        inner: std::io::Cursor::new(Zeroizing::new(bytes)),
+                        read: 0,
+                        control,
+                        step: control.begin_uncounted(
+                            MediaFileTransferPhase::Preparing,
+                            sanitized_len,
+                            0,
+                        ),
+                    };
+                    stage_body(media, target, &mut body, sanitized_len, &cancelled)
                 })?;
                 (file, sanitized_len, digest)
             }
@@ -1361,6 +1380,7 @@ pub(crate) fn stage_draft_sources(
                                 inner: reader,
                                 read: 0,
                                 control,
+                                step: control.begin(MediaFileTransferPhase::Preparing, len, 0),
                             };
                             let (file, staged) =
                                 stage_body(media, target, &mut body, len, &cancelled)?;
@@ -1386,11 +1406,16 @@ pub(crate) fn stage_draft_sources(
                             staging.stage(tokens, sanitized_len, |media, target| {
                                 let mut src =
                                     super::image_sanitize::MediaReaderSource::new(&mut reader);
+                                let step = control.begin(
+                                    MediaFileTransferPhase::Preparing,
+                                    sanitized_len,
+                                    0,
+                                );
                                 let mut body = super::image_sanitize::PlanReader::new(
                                     &mut src,
                                     plan,
                                     &cancelled,
-                                    |bytes| control.advance(bytes),
+                                    |bytes| control.advance_step(step, bytes),
                                 );
                                 let res =
                                     stage_body(media, target, &mut body, sanitized_len, &cancelled);
@@ -1415,13 +1440,14 @@ struct ProgressReader<'a, R> {
     inner: R,
     read: u64,
     control: &'a MediaFileTransferControl,
+    step: TransferStep,
 }
 
 impl<R: Read> Read for ProgressReader<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let read = self.inner.read(out)?;
         self.read = self.read.saturating_add(read as u64);
-        self.control.advance(self.read);
+        self.control.advance_step(self.step, self.read);
         Ok(read)
     }
 }
