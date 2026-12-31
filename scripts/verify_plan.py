@@ -751,9 +751,13 @@ def _run_process(
     os.fchmod(log_fd, 0o600)
 
     proc: subprocess.Popen[bytes] | None = None
-    handled_sigs = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None]
+    sighup = getattr(signal, "SIGHUP", None)
+    handled_sigs = [signal.SIGTERM, signal.SIGINT]
+    if sighup is not None and signal.getsignal(sighup) != signal.SIG_IGN:
+        handled_sigs.append(sighup)
     prev_handlers = {sig: signal.getsignal(sig) for sig in handled_sigs}
     cancelled_sig: int | None = None
+    wrapper_signal_killed = False
     usage: Any = None
     pidfd: int | None = None
     pgid: int | None = None
@@ -805,14 +809,21 @@ def _run_process(
                 time.sleep(0.1)
 
         if term_signal is not None and hasattr(os, "killpg"):
+            # Outer wrapper died directly from a signal (e.g. SIGKILL/OOM) without running its own teardown.
+            wrapper_signal_killed = True
             _ignore_cancel_signals()
             with_verify_lock._stop_process_group(proc, pgid, signal.SIGTERM, grace_secs)
     except _Cancelled as exc:
         cancelled_sig = exc.signum
         _ignore_cancel_signals()
+        # Translate SIGHUP to SIGTERM for teardown so nested wrappers (like `with_verify_lock.run_command`,
+        # which traps SIGTERM/SIGINT only) run their own session teardown before exiting.
+        teardown_sig = signal.SIGTERM if (sighup is not None and exc.signum == sighup) else exc.signum
         if proc is not None and pgid is not None and hasattr(os, "killpg"):
-            with_verify_lock._stop_process_group(proc, pgid, exc.signum, grace_secs)
+            with_verify_lock._stop_process_group(proc, pgid, teardown_sig, grace_secs)
             rc = proc.returncode
+            if rc == -signal.SIGKILL:
+                wrapper_signal_killed = True
             exit_code = 128 + exc.signum if (rc is None or rc == 0) else (128 + (-rc) if rc < 0 else rc)
         else:
             exit_code = 128 + exc.signum
@@ -837,7 +848,7 @@ def _run_process(
         pgrp_gone = not with_verify_lock._pgrp_alive(pgid)
     return {
         "exit_code": exit_code, "signal": term_signal, "cancelled": cancelled_sig is not None,
-        "pgrp_gone": pgrp_gone,
+        "pgrp_gone": pgrp_gone, "wrapper_signal_killed": wrapper_signal_killed,
         "wall_secs": round(time.monotonic() - t0, 3),
         "cpu_secs": round(usage.ru_utime + usage.ru_stime, 3) if usage is not None else None,
         "maxrss_kib": int(usage.ru_maxrss) if usage is not None else None,
@@ -1053,8 +1064,10 @@ def execute_plan(
                     _atomic_write_json(state_path, base_record)
 
                 # Inherit both lock fds into the child without ever calling LOCK_UN on them:
-                # if the runner is SIGKILLed or a grandchild outlives its parent in a nested session,
-                # the kernel keeps the flocks held until every surviving process exits.
+                # if the runner is SIGKILLed, the direct child (and any descendant that inherits
+                # the fds) keeps both flocks held until exit. Descendants launched with
+                # `close_fds=True` in a nested session rely on the wrapper's own graceful teardown,
+                # so abnormal wrapper termination leaves `cleanup_confirmed=False`.
                 run_metrics = _run_process(
                     step["command"], cwd=root, log_path=log_path, env=child_env,
                     pass_fds=(run_lock_fd, step_lock_fd), on_spawn=_on_spawn,
@@ -1062,8 +1075,15 @@ def execute_plan(
             finally:
                 os.close(step_lock_fd)
 
-            lock_released = not _is_lock_held(step_lock_path)
-            cleanup_confirmed = bool(run_metrics["pgrp_gone"] and lock_released)
+            lock_released = False
+            for _ in range(5):
+                if not _is_lock_held(step_lock_path):
+                    lock_released = True
+                    break
+                time.sleep(0.02)
+            cleanup_confirmed = bool(
+                run_metrics["pgrp_gone"] and lock_released and not run_metrics["wrapper_signal_killed"]
+            )
             post_snapshot = compute_worktree_snapshot(root, base)
             post_watermark = compute_stat_watermark(root)
             drifted = (post_snapshot != pre_snapshot) or _watermarks_drifted(pre_watermark, post_watermark)

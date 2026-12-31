@@ -772,6 +772,136 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid_holder[0], 0)
 
+    def test_sighup_nested_with_verify_lock_teardown_nohup_and_abnormal_wrapper_exit(self) -> None:
+        # 1. SIGHUP translates to SIGTERM so real `with_verify_lock.run_command` (default close_fds=True)
+        #    tears down its nested-session child cleanly before cleanup_confirmed=True is written.
+        nested_pid_file = self.tmp / "nested-sighup.pid"
+        wrapper_pid_file = self.tmp / "wrapper-sighup.pid"
+        nested_child = (
+            "import os, pathlib, signal\n"
+            f"pathlib.Path({str(nested_pid_file)!r}).write_text(str(os.getpid()))\n"
+            "signal.pause()\n"
+        )
+        wrapper_cmd = [
+            sys.executable, "-c",
+            (
+                "import os, pathlib, sys\n"
+                f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\n"
+                "import with_verify_lock\n"
+                f"pathlib.Path({str(wrapper_pid_file)!r}).write_text(str(os.getpid()))\n"
+                f"rc, _ = with_verify_lock.run_command([sys.executable, '-c', {nested_child!r}])\n"
+                "sys.exit(rc)\n"
+            ),
+        ]
+        state_hup = self.tmp / "sighup-state"
+        steps_hup = [{"step_id": "dependents-nextest", "phase": "test", "rule": "t", "reason": "r", "command": wrapper_cmd}]
+        harness_base = (
+            "import pathlib, sys\nfrom unittest import mock\n"
+            f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\nimport verify_plan\n"
+            f"repo, state_dir, steps = pathlib.Path({str(self.repo)!r}), pathlib.Path({str(state_hup)!r}), {steps_hup!r}\n"
+            "fake_plan = {'schema_version': verify_plan.SCHEMA_VERSION, 'base_ref': 'base-ref', 'full': False, "
+            "'files': verify_plan.git_changed_files(repo, 'base-ref'), 'raw_changed_crates': ['marmot-app'], "
+            "'direct_test_crates': ['marmot-app'], 'reverse_dependent_check_crates': [], 'needs_c_host_tools': False, "
+            "'touches_core_stack': True, 'indicated_test_owners': [], 'path_drift': None, 'steps': steps, "
+            "'additional_gates_not_run': [], 'judgments': []}\n"
+            "with mock.patch.object(verify_plan, 'cargo_metadata_no_deps', return_value={}), "
+            "mock.patch.object(verify_plan, 'build_plan', return_value=fake_plan), "
+            "mock.patch.object(verify_plan, 'compute_tools_fingerprint', return_value='tools-v1'):\n"
+            "  sys.exit(verify_plan.execute_plan(root=repo, base='base-ref', full=False, task_id='t-hup', "
+            "state_dir=state_dir, resume=False, require_clean=True, wait_running=False, emit_json=False))\n"
+        )
+        harness = "import signal\nsignal.signal(signal.SIGHUP, signal.SIG_DFL)\n" + harness_base
+        nested_pid = None
+        with subprocess.Popen([sys.executable, "-c", harness], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 10.0
+                while not nested_pid_file.is_file() or not nested_pid_file.read_text().strip():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                nested_pid = int(nested_pid_file.read_text().strip())
+                os.kill(proc.pid, signal.SIGHUP)
+                proc.communicate(timeout=15)
+                self.assertNotEqual(proc.returncode, 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(nested_pid, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if nested_pid is not None:
+                    try:
+                        os.kill(nested_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        rec_hup = json.loads((state_hup / "steps" / "dependents-nextest.json").read_text())
+        self.assertEqual(rec_hup["status"], "interrupted")
+        self.assertEqual(rec_hup["signal"], int(signal.SIGHUP))
+        self.assertTrue(rec_hup["cleanup_confirmed"])
+
+        # 2. Inherited SIG_IGN for SIGHUP (`nohup`) is preserved: SIGHUP does NOT interrupt the step.
+        nohup_ready = self.tmp / "nohup.ready"
+        nohup_go = self.tmp / "nohup.go"
+        state_nohup = self.tmp / "nohup-state"
+        steps_nohup = [{
+            "step_id": "dependents-nextest", "phase": "test", "rule": "t", "reason": "r",
+            "command": [sys.executable, "-c", (
+                f"import pathlib, time\npathlib.Path({str(nohup_ready)!r}).write_text('1')\n"
+                f"while not pathlib.Path({str(nohup_go)!r}).exists(): time.sleep(0.05)\n"
+            )],
+        }]
+        h_nohup = (
+            "import signal\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            + harness_base.replace(repr(str(state_hup)), repr(str(state_nohup))).replace(repr(steps_hup), repr(steps_nohup))
+        )
+        with subprocess.Popen([sys.executable, "-c", h_nohup], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 10.0
+                while not nohup_ready.is_file():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                os.kill(proc.pid, signal.SIGHUP)
+                time.sleep(0.2)
+                self.assertIsNone(proc.poll())
+                nohup_go.write_text("go")
+                proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        self.assertEqual(json.loads((state_nohup / "steps" / "dependents-nextest.json").read_text())["status"], "succeeded")
+
+        # 3. Abnormal outer wrapper termination (SIGKILL of `with_verify_lock.run_command` wrapper)
+        #    leaves nested close_fds=True child unverifiable -> runner conservatively sets cleanup_confirmed=False.
+        nested_pid_file.unlink()
+        wrapper_pid_file.unlink()
+        state_abn = self.tmp / "abn-state"
+        h_abn = harness.replace(repr(str(state_hup)), repr(str(state_abn)))
+        abn_nested_pid = None
+        with subprocess.Popen([sys.executable, "-c", h_abn], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 10.0
+                while not (nested_pid_file.is_file() and nested_pid_file.read_text().strip() and wrapper_pid_file.is_file() and wrapper_pid_file.read_text().strip()):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                abn_nested_pid = int(nested_pid_file.read_text().strip())
+                wrapper_pid = int(wrapper_pid_file.read_text().strip())
+                os.kill(wrapper_pid, signal.SIGKILL)
+                proc.communicate(timeout=15)
+                self.assertNotEqual(proc.returncode, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if abn_nested_pid is not None:
+                    try:
+                        os.kill(abn_nested_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        rec_abn = json.loads((state_abn / "steps" / "dependents-nextest.json").read_text())
+        self.assertEqual(rec_abn["status"], "interrupted")
+        self.assertFalse(rec_abn["cleanup_confirmed"])
+
 
 if __name__ == "__main__":
     unittest.main()
