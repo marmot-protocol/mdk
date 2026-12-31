@@ -1570,7 +1570,7 @@ pub(super) fn pick_many(
         all_eligible.retain(|candidate| !memory.served.contains(&candidate.key));
     }
     if all_eligible.is_empty() {
-        return pick_rechecks_many_with_wait(
+        return pick_rechecks_many(
             &mut rechecks,
             memory,
             now,
@@ -1711,36 +1711,9 @@ pub(super) fn pick_many(
 /// re-checks' due times join it.
 #[expect(
     clippy::too_many_arguments,
-    reason = "candidates, memory, clock and limits are separate pick inputs"
-)]
-pub(super) fn pick_rechecks_many(
-    rechecks: &mut Vec<Candidate>,
-    memory: &mut Memory,
-    now: u64,
-    new_round: bool,
-    next_due: Option<u64>,
-    excluded_relays: &BTreeSet<String>,
-    in_flight_groups: &BTreeSet<Vec<u8>>,
-    max_lanes: usize,
-) -> PickMany {
-    pick_rechecks_many_with_wait(
-        rechecks,
-        memory,
-        now,
-        new_round,
-        next_due,
-        None,
-        excluded_relays,
-        in_flight_groups,
-        max_lanes,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "candidates, memory, clock, waits and limits are separate pick inputs"
 )]
-fn pick_rechecks_many_with_wait(
+pub(super) fn pick_rechecks_many(
     rechecks: &mut Vec<Candidate>,
     memory: &mut Memory,
     now: u64,

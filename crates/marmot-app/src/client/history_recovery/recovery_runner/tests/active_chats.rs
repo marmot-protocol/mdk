@@ -917,4 +917,95 @@ async fn an_unrouted_event_of_the_first_window_ends_its_own_chat() {
     assert_eq!(queries[1].nostr_group_ids, [[1; 32]]);
     assert!(gaps.debt(&gaps.routes[0]).is_empty());
     assert_eq!(gaps.debt(&gaps.routes[1]).len(), 2);
+    let unrouted_id = route_obligation(&gaps.routes[1]);
+    let unrouted_proved_secs = host
+        .take_audited()
+        .into_iter()
+        .find_map(|(_, kind)| match kind {
+            AuditEventKind::RecoveryRunnerFetched {
+                obligation_id,
+                proved_secs,
+                ..
+            } if obligation_id == unrouted_id => Some(proved_secs),
+            _ => None,
+        });
+    assert_eq!(unrouted_proved_secs, Some(0));
+}
+
+/// Stopping during the inter-request delay (by quantum deadline or by pausing
+/// the runner) after a proven batch reply leaves the completed request's
+/// `Finished` audit end intact instead of rewriting it to `Deadline` or
+/// `Cancelled`, and breaks immediately when `started + min_request_interval >= deadline`.
+// Paused as `a_slow_comparison_leaves_its_fetch_time_to_finish`.
+#[tokio::test(start_paused = true)]
+async fn deadline_or_pause_during_batch_delay_keeps_finished_audit_end() {
+    // 1. Quantum deadline would arrive before the next request: break
+    //    immediately without sleeping to `deadline` and keep `Finished`.
+    {
+        let gaps = TwoGaps::new(2);
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_group_batching()
+            .build();
+        let host = gaps.host(&relay);
+        let mut policy = test_policy();
+        policy.quantum = Duration::from_millis(50);
+        policy.sweep.min_request_interval = Duration::from_millis(200);
+        let (mut runner, _handle) = runner(&host, policy);
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "delay exceeding quantum deadline must break immediately without sleeping to deadline"
+        );
+        assert_eq!(relay.batch_queries().len(), 1);
+        let audits = fetched_audits(&host);
+        for route in &gaps.routes {
+            assert_eq!(
+                audits[&route_obligation(route)],
+                (
+                    RecoveryRunnerOutcome::Advanced,
+                    RecoveryRunnerFetchEnd::Finished,
+                    0,
+                    0,
+                )
+            );
+            assert_eq!(gaps.debt(route).len(), 1);
+        }
+    }
+
+    // 2. Runner pause fires during the delay after the first proven reply.
+    {
+        let gaps = TwoGaps::new(2);
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_group_batching()
+            .build();
+        let host = gaps.host(&relay);
+        let mut policy = test_policy();
+        policy.quantum = Duration::from_secs(5);
+        policy.sweep.min_request_interval = Duration::from_millis(200);
+        let (mut runner, handle) = runner(&host, policy);
+
+        let pauser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            handle.set_paused(true);
+        });
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        pauser.await.unwrap();
+        assert_eq!(relay.batch_queries().len(), 1);
+        let audits = fetched_audits(&host);
+        for route in &gaps.routes {
+            assert_eq!(
+                audits[&route_obligation(route)],
+                (
+                    RecoveryRunnerOutcome::Advanced,
+                    RecoveryRunnerFetchEnd::Finished,
+                    0,
+                    0,
+                )
+            );
+            assert_eq!(gaps.debt(route).len(), 1);
+        }
+    }
 }

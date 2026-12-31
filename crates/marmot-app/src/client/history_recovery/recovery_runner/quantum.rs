@@ -855,6 +855,7 @@ impl BatchMember {
                 self.end = SweepEnd::SinkFailed;
                 self.audit_end = RecoveryRunnerFetchEnd::SinkFailed;
                 self.remaining.clear();
+                return true;
             }
             None => {
                 self.stop = Some(SinkStop::Unrouted);
@@ -1289,25 +1290,18 @@ pub(super) async fn run_batch<H: RunnerHost>(
         };
         window = next;
         first = false;
+        // Stop before sending the next request if the lane was cancelled or
+        // the inter-request delay would reach the quantum deadline, keeping
+        // each route's completed `audit_end` from the proven reply above.
+        let next_request_at = started + policy.sweep.min_request_interval;
+        if cancel.is_cancelled() || next_request_at >= deadline {
+            break;
+        }
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                for member in &mut members {
-                    if !member.remaining.is_empty() {
-                        member.audit_end = RecoveryRunnerFetchEnd::Cancelled;
-                    }
-                }
-                break;
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                for member in &mut members {
-                    if !member.remaining.is_empty() {
-                        member.audit_end = RecoveryRunnerFetchEnd::Deadline;
-                    }
-                }
-                break;
-            }
-            () = tokio::time::sleep_until(started + policy.sweep.min_request_interval) => {}
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep_until(deadline) => break,
+            () = tokio::time::sleep_until(next_request_at) => {}
         }
     }
 
