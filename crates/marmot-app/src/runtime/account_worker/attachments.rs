@@ -105,6 +105,20 @@ pub(super) struct Admission {
     /// reading the download policy and immediately before legacy migration.
     #[cfg(test)]
     housekeeping_post_policy_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds `run_transfer_pass` after
+    /// permission evaluation/lease acquisition and preparation, right before
+    /// entering `claim()`.
+    #[cfg(test)]
+    before_claim_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds `run_transfer_pass`
+    /// inside `run_claim` (after `while_allowed` checks approval and right
+    /// before executing the SQLite claim transaction).
+    #[cfg(test)]
+    before_sqlite_claim_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds the spawned blocking
+    /// task right before calling `attach_existing_body`.
+    #[cfg(test)]
+    before_attach_gate: Option<Arc<HousekeepingBlockingGate>>,
 }
 
 #[cfg(test)]
@@ -1777,9 +1791,21 @@ pub(super) fn run_transfer_pass(
         } else {
             LEASE_SECONDS
         });
+        #[cfg(test)]
+        let before_claim_gate = admission.before_claim_gate.clone();
+        #[cfg(test)]
+        let before_sqlite_claim_gate = admission.before_sqlite_claim_gate.clone();
         let claim = || -> Result<_, AppError> {
+            #[cfg(test)]
+            if let Some(gate) = before_claim_gate.as_ref() {
+                gate.arrive_and_wait();
+            }
             let run_claim =
                 || -> Result<Option<storage_sqlite::AttachmentAcquisition>, AppError> {
+                    #[cfg(test)]
+                    if let Some(gate) = before_sqlite_claim_gate.as_ref() {
+                        gate.arrive_and_wait();
+                    }
                     if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
                         app_storage.enable_attachment_automatic_history(&candidate)?;
                     }
@@ -1820,6 +1846,8 @@ pub(super) fn run_transfer_pass(
             // Claimed: the row leaves Queued.
             updates.state_changed();
             let tasks = http.tasks.clone();
+            #[cfg(test)]
+            let before_attach_gate = admission.before_attach_gate.clone();
             spawn_media_http(
                 http,
                 permit,
@@ -1828,18 +1856,28 @@ pub(super) fn run_transfer_pass(
                         let job = job.clone();
                         let cancel = tasks.token();
                         tasks.spawn_blocking(move || {
-                            !cancel.is_cancelled()
-                                && attach_existing_body(&media, &storage.app_storage(), &job)
+                            #[cfg(test)]
+                            if let Some(gate) = before_attach_gate.as_ref() {
+                                gate.arrive_and_wait();
+                            }
+                            if cancel.is_cancelled() {
+                                ExistingBodyAttach::Missing
+                            } else {
+                                attach_existing_body(&media, &storage.app_storage(), &job)
+                            }
                         })
                     };
-                    let result = if attached.await.unwrap_or(false) {
-                        Ok(crate::client::AcquiredMediaBody::Retained)
-                    } else {
-                        // The recorded file was gone and is now marked lost:
-                        // retry through the ordinary download path.
-                        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
-                            "retained attachment copy unavailable".to_owned(),
-                        )))
+                    let result = match attach_existing_outcome(
+                        attached.await.unwrap_or(ExistingBodyAttach::Missing),
+                    ) {
+                        Some(result) => result,
+                        None => {
+                            // The recorded file was gone and is now marked lost:
+                            // retry through the ordinary download path.
+                            Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+                                "retained attachment copy unavailable".to_owned(),
+                            )))
+                        }
                     };
                     // The twin is attached (Ready) or the job retries.
                     updates.state_changed();
@@ -1978,6 +2016,8 @@ pub(super) fn run_transfer_pass(
             tasks: http.tasks.clone(),
         };
         let tasks = http.tasks.clone();
+        #[cfg(test)]
+        let before_attach_gate = admission.before_attach_gate.clone();
         let cancel = cancelled(
             tasks.clone(),
             storage.clone(),
@@ -1999,14 +2039,24 @@ pub(super) fn run_transfer_pass(
                     let (media, storage, job) = (media, storage.clone(), job.clone());
                     let cancel = tasks.token();
                     tasks.spawn_blocking(move || {
-                        !cancel.is_cancelled()
-                            && attach_existing_body(&media, &storage.app_storage(), &job)
+                        #[cfg(test)]
+                        if let Some(gate) = before_attach_gate.as_ref() {
+                            gate.arrive_and_wait();
+                        }
+                        if cancel.is_cancelled() {
+                            ExistingBodyAttach::Missing
+                        } else {
+                            attach_existing_body(&media, &storage.app_storage(), &job)
+                        }
                     })
                 };
-                let result = if reuse.await.unwrap_or(false) {
-                    Ok(crate::client::AcquiredMediaBody::Retained)
-                } else {
-                    finish_or_cancel(prepared.run_acquisition(resume), cancel, finishing).await
+                let result = match attach_existing_outcome(
+                    reuse.await.unwrap_or(ExistingBodyAttach::Missing),
+                ) {
+                    Some(result) => result,
+                    None => {
+                        finish_or_cancel(prepared.run_acquisition(resume), cancel, finishing).await
+                    }
                 };
                 // The attempt ended, with or without a body.
                 updates.state_changed();
@@ -2048,25 +2098,69 @@ where
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExistingBodyAttach {
+    Attached,
+    PermissionPaused,
+    Superseded,
+    Missing,
+}
+
+/// Maps `attach_existing_body` results to an immediate transfer outcome when
+/// the body is already retained, permission-paused, or superseded.
+///
+/// Both lease revocations (`set_automatic_fetch_policy`,
+/// `begin_network_class_update`) and durable download-policy switches
+/// (`set_attachment_download_policy`) set `permission_paused=1` in SQLite,
+/// which makes `publication_superseded` return true. Routing
+/// `PermissionPaused` through `Retry` ensures `fail_attachment_acquisition`
+/// parks the row and refunds the interrupted attempt immediately instead of
+/// leaving it in `state=1` until lease expiry.
+fn attach_existing_outcome(
+    attached: ExistingBodyAttach,
+) -> Option<Result<crate::client::AcquiredMediaBody, AttachmentDownloadFailure>> {
+    match attached {
+        ExistingBodyAttach::Attached | ExistingBodyAttach::Superseded => {
+            Some(Ok(crate::client::AcquiredMediaBody::Retained))
+        }
+        ExistingBodyAttach::PermissionPaused => Some(Err(AttachmentDownloadFailure::Retry(
+            AppError::BlobStore("attachment transfer cancelled".to_owned()),
+        ))),
+        ExistingBodyAttach::Missing => None,
+    }
+}
+
 /// Whether `job` was completed from a ready media file with the same content
 /// (or no longer needs a body). Blocking.
 fn attach_existing_body(
     media: &AccountMediaStore,
     storage: &SqliteAppStorage,
     job: &AttachmentAcquisition,
-) -> bool {
+) -> ExistingBodyAttach {
     let Ok(digest) = job.plaintext_digest() else {
-        return false;
+        return ExistingBodyAttach::Missing;
     };
     let clock = crate::unix_now_seconds;
-    matches!(
-        media.attach_existing(
-            &storage.attachment_publication(job, &clock),
-            Category::Retained,
-            &digest,
-        ),
-        Ok(Some(_))
-    )
+    match media.attach_existing(
+        &storage.attachment_publication(job, &clock),
+        Category::Retained,
+        &digest,
+    ) {
+        Ok(Some(
+            media_store::PublishOutcome::Existing(_) | media_store::PublishOutcome::Published(_),
+        )) => ExistingBodyAttach::Attached,
+        Ok(Some(media_store::PublishOutcome::Superseded)) => {
+            if storage
+                .attachment_attempt_permission_paused(job)
+                .unwrap_or(false)
+            {
+                ExistingBodyAttach::PermissionPaused
+            } else {
+                ExistingBodyAttach::Superseded
+            }
+        }
+        Ok(None) | Err(_) => ExistingBodyAttach::Missing,
+    }
 }
 
 /// Finishes a job inline. Blocking when it carries a body: production only

@@ -929,6 +929,25 @@ impl SqliteAppStorage {
         partial::valid_attempt(&conn, job, now)
     }
 
+    /// Whether this claimed attempt is still owned in `state=1` and paused by a
+    /// concurrent permission or download-policy change before `body_completed`.
+    pub fn attachment_attempt_permission_paused(
+        &self,
+        job: &AttachmentAcquisition,
+    ) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        if !matches_store(&conn, &job.reference)? {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_acquisition
+             WHERE token=?1 AND state=1 AND attempt=?2 AND permission_paused=1 AND body_completed=0)",
+            params![job.reference.token, job.attempt],
+            |r| r.get(0),
+        )
+        .storage()
+    }
+
     fn settle_policy_blocked_attachment(
         &self,
         job: &AttachmentAcquisition,
