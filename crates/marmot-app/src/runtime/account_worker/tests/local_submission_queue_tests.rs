@@ -193,8 +193,9 @@ async fn finding_the_next_send_does_not_wait_for_a_busy_store() {
 }
 
 /// A long search holds the store's reader. Another account's send wakes this
-/// worker meanwhile, and a stop right after does not wait for the search
-/// (mdk#4187).
+/// worker meanwhile; with a stop already requested before the worker looks at
+/// its queue, it still runs the non-blocking look and exits without waiting for
+/// the search (mdk#4187).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sibling_send_during_a_long_search_does_not_hold_up_a_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -238,8 +239,8 @@ async fn a_sibling_send_during_a_long_search_does_not_hold_up_a_stop() {
         .expect("the sibling's send wakes the worker");
     let search = hold_reader(&app.account_storage(&alice.label).unwrap().app_storage());
 
-    release.notify_one();
     runtime.shared_services().lifecycle().begin_shutdown();
+    release.notify_one();
     let stopped = timeout(Duration::from_secs(10), worker.closed()).await;
     drop(search);
     runtime.shutdown_and_close().await.unwrap();
