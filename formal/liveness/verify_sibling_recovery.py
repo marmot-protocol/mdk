@@ -251,7 +251,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ UNCHANGED <<reqVars,\n"
                     "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
                     "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
                     "                   activeGrantReuseSigner, activeGrantCancelled,\n"
                     "                   activeGrantStagingExpired,\n"
                     "                   liveGrantSlots, livePrivKeys, retainedPairs,\n"
@@ -404,7 +404,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ UNCHANGED <<reqVars,\n"
                     "                   chosenOfferSlot, nextGrantId,\n"
                     "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
                     "                   activeGrantReuseSigner, activeGrantCancelled,\n"
                     "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
                     "                   liveGrantSlots, livePrivKeys, retainedPairs,\n"
@@ -463,11 +463,15 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "auto-install-ignores-baseline-break",
             [
                 (
+                    "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ ~activeGrantCancelled\n"
                     "    /\\ localBaseline = probeBaseline\n"
                     "    /\\ localGate = \"none\"",
+                    "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ ~activeGrantCancelled\n"
                     "    /\\ localGate = \"none\"",
                 )
@@ -478,13 +482,17 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "welcome-downgrade-auto-installs",
             [
                 (
+                    "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ ~activeGrantCancelled\n"
                     "    /\\ localBaseline = probeBaseline\n"
                     "    /\\ localGate = \"none\"\n"
                     "    /\\ leafRemoved # \"retained_covered\"\n"
                     "    /\\ ~CorrobDowngraded(welCorrob)",
+                    "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ ~activeGrantCancelled\n"
                     "    /\\ localBaseline = probeBaseline\n"
                     "    /\\ localGate = \"none\"\n"
@@ -499,10 +507,12 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                 (
                     "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ ~activeGrantCancelled\n"
                     "    /\\ localBaseline = probeBaseline",
                     "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ localBaseline = probeBaseline",
                 )
             ],
@@ -512,13 +522,17 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "retained-pair-auto-installs",
             [
                 (
+                    "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ ~activeGrantCancelled\n"
                     "    /\\ localBaseline = probeBaseline\n"
                     "    /\\ localGate = \"none\"\n"
                     "    /\\ leafRemoved # \"retained_covered\"\n"
                     "    /\\ ~CorrobDowngraded(welCorrob)",
+                    "(* Implementation guard for automatic installation (#574). *)\n"
                     "CanAutoInstall(welCorrob, welAhead) ==\n"
+                    "    /\\ (activeGrantAuto \\/ activeGrantConfirmed)\n"
                     "    /\\ ~activeGrantCancelled\n"
                     "    /\\ localBaseline = probeBaseline\n"
                     "    /\\ localGate = \"none\"\n"
@@ -608,6 +622,19 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ),
         # 6. Timeout supersession & retained public pairs
         (
+            "supersede-skips-pre-grant-consent",
+            [
+                (
+                    "    /\\ activeGrantReuseSigner => userConfirmed\n"
+                    "    /\\ userConfirmed \\/ CanAutoGrant(newCoord)\n"
+                    "    /\\ (userConfirmed => (activeGrantReuseSigner \\/ ~CanAutoGrant(newCoord)))",
+                    "    /\\ activeGrantReuseSigner => userConfirmed\n"
+                    "    /\\ (~activeGrantReuseSigner => ~userConfirmed)",
+                )
+            ],
+            "PreGrantConsentEnforced",
+        ),
+        (
             "supersede-before-staging-expiry",
             [
                 (
@@ -646,6 +673,52 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "                  /\\ retainedPairs' = nextRetained\n",
                     "                  /\\ retainedPairs' = IF retainOk THEN nextRetained ELSE {}\n",
                 ),
+            ],
+            "SupersessionSafety",
+        ),
+        (
+            "supersede-drops-older-pair",
+            [
+                (
+                    "    /\\ LET nextRetained ==\n"
+                    "               IF activeGrantReuseSigner\n"
+                    "               THEN retainedPairs \\cup {<<activeGrantCoord, activeGrantId>>}\n"
+                    "               ELSE retainedPairs",
+                    "    /\\ LET nextRetained ==\n"
+                    "               IF activeGrantReuseSigner\n"
+                    "               THEN {<<activeGrantCoord, activeGrantId>>}\n"
+                    "               ELSE retainedPairs",
+                )
+            ],
+            "SupersessionSafety",
+        ),
+        (
+            "restart-loses-retained-pairs",
+            [
+                (
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ UNCHANGED <<reqVars, grantVars, netSibVars,",
+                    "Restart ==\n"
+                    "    /\\ crashed\n"
+                    "    /\\ crashed' = FALSE\n"
+                    "    /\\ retainedPairs' = {}\n"
+                    "    /\\ sawExhaustedRestart' =\n"
+                    "          IF TrackWitnesses /\\ epPhase = \"exhausted\" THEN TRUE ELSE sawExhaustedRestart\n"
+                    "    /\\ UNCHANGED <<reqVars,\n"
+                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
+                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
+                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
+                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
+                    "                   liveGrantSlots, livePrivKeys,\n"
+                    "                   supersededGrants, consumedGrants,\n"
+                    "                   welcomeHeld, pendingInstallValid, pendingInstallBaseline,\n"
+                    "                   netSibVars,",
+                )
             ],
             "SupersessionSafety",
         ),
@@ -707,7 +780,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ UNCHANGED <<reqVars,\n"
                     "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
                     "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
                     "                   activeGrantReuseSigner,\n"
                     "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
                     "                   liveGrantSlots, livePrivKeys, retainedPairs,",
@@ -728,7 +801,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ UNCHANGED <<reqVars,\n"
                     "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
                     "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
                     "                   activeGrantReuseSigner,\n"
                     "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
                     "                   liveGrantSlots, retainedPairs,",
@@ -745,7 +818,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ UNCHANGED <<reqVars,\n"
                     "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
                     "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
                     "                   activeGrantReuseSigner, activeGrantCancelled,\n"
                     "                   activeGrantKpExpired,\n"
                     "                   liveGrantSlots, livePrivKeys, retainedPairs,",
@@ -755,10 +828,26 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ UNCHANGED <<reqVars,\n"
                     "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
                     "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
                     "                   activeGrantReuseSigner, activeGrantCancelled,\n"
                     "                   activeGrantKpExpired,\n"
                     "                   liveGrantSlots, retainedPairs,",
+                )
+            ],
+            "CommitFirstAndRemovalSafety",
+        ),
+        (
+            "commit-first-discards-grant",
+            [
+                (
+                    "          /\\ leafRemoved' = IF isActive THEN \"active_covered\" ELSE \"retained_covered\"\n"
+                    "          /\\ UNCHANGED <<activeGrantId, livePrivKeys, retainedPairs>>\n"
+                    "          /\\ badCommitFirstOrRemoval' =",
+                    "          /\\ leafRemoved' = IF isActive THEN \"active_covered\" ELSE \"retained_covered\"\n"
+                    "          /\\ activeGrantId' = 0\n"
+                    "          /\\ livePrivKeys' = {}\n"
+                    "          /\\ UNCHANGED retainedPairs\n"
+                    "          /\\ badCommitFirstOrRemoval' =",
                 )
             ],
             "CommitFirstAndRemovalSafety",
@@ -790,17 +879,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ epPhase = \"granted\"\n"
                     "    /\\ welcomeHeld\n"
                     "    /\\ welcomeHeld' = FALSE\n"
-                    "    /\\ badWithdrawnCarrier' =\n"
-                    "          (badWithdrawnCarrier \\/ (activeGrantId = 0) \\/ ~(activeGrantId \\in livePrivKeys))\n"
-                    "    /\\ sawHeldWelcomeWithdrawn' =\n"
-                    "          IF TrackWitnesses THEN TRUE ELSE sawHeldWelcomeWithdrawn\n"
-                    "    /\\ UNCHANGED <<reqVars,\n"
-                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
-                    "                   activeGrantId, activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
-                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
-                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
-                    "                   liveGrantSlots, livePrivKeys, retainedPairs,",
+                    "    /\\ UNCHANGED <<copyState, activeGrantId, livePrivKeys>>",
                     "WithdrawHeldWelcome ==\n"
                     "    /\\ Live\n"
                     "    /\\ epPhase = \"granted\"\n"
@@ -808,16 +887,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "    /\\ welcomeHeld' = FALSE\n"
                     "    /\\ activeGrantId' = 0\n"
                     "    /\\ livePrivKeys' = {}\n"
-                    "    /\\ badWithdrawnCarrier' = TRUE\n"
-                    "    /\\ sawHeldWelcomeWithdrawn' =\n"
-                    "          IF TrackWitnesses THEN TRUE ELSE sawHeldWelcomeWithdrawn\n"
-                    "    /\\ UNCHANGED <<reqVars,\n"
-                    "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
-                    "                   activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
-                    "                   activeGrantReuseSigner, activeGrantCancelled,\n"
-                    "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
-                    "                   liveGrantSlots, retainedPairs,",
+                    "    /\\ UNCHANGED copyState",
                 )
             ],
             "WithdrawnCarrierSafety",
@@ -1052,7 +1122,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
                     "                   chatReopenedActive, postJoinSelfUpdate,\n"
                     "                   chosenOfferSlot, chosenOfferExpired, nextGrantId,\n"
                     "                   activeGrantCoord, activeGrantEp,\n"
-                    "                   activeGrantAuto, activeGrantOfferCorrob,\n"
+                    "                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,\n"
                     "                   activeGrantReuseSigner, activeGrantCancelled,\n"
                     "                   activeGrantStagingExpired, activeGrantKpExpired,\n"
                     "                   livePrivKeys, retainedPairs, supersededGrants, consumedGrants,\n"
@@ -1081,8 +1151,8 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
             "EventuallyHealsOrAwaitsConfirm",
         ),
         (
-            "drop-retire-refused-fairness",
-            [("    /\\ WF_vars(RetireRefusedGrant)\n", "")],
+            "drop-silent-refusal-expiry-fairness",
+            [("    /\\ WF_vars(ExpireSilentRefusedStaging)\n", "")],
             "EventuallyHealsOrAwaitsConfirm",
         ),
         (
@@ -1153,6 +1223,7 @@ def build_cases(worktree: Path, model: str) -> list[tuple]:
         ("cancel-keeps-keys-and-confirms", "NoCancelKeepsKeysAndConfirms"),
         ("staging-expiry-allows-install", "NoStagingExpireAllowsInstall"),
         ("chained-supersede-retained-commit-install", "NoChainedSupersedeRetainedCommitInstall"),
+        ("confirmed-uncorroborated-supersede", "NoConfirmedUncorrobSupersede"),
         ("refused-supersede-no-retain", "NoRefusedSupersedeNoRetain"),
         ("commit-first-auto-heal", "NoCommitFirstAutoHeal"),
         ("unrelated-removal-discards", "NoUnrelatedRemovalDiscards"),
@@ -1193,7 +1264,7 @@ if __name__ == "__main__":
         temporal_cases={
             "unfair",
             "mutant-drop-commit-fairness",
-            "mutant-drop-retire-refused-fairness",
+            "mutant-drop-silent-refusal-expiry-fairness",
             "mutant-drop-withdraw-held-fairness",
             "mutant-drop-retire-expired-fairness",
             "mutant-ignore-corroboration-ranking",

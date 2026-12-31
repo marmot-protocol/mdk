@@ -99,7 +99,7 @@ VARIABLES
     \* Durable requester offer/grant ledger, key inventory, and retained pairs.
     chosenOfferSlot, chosenOfferExpired,
     nextGrantId, activeGrantId, activeGrantCoord, activeGrantEp,
-    activeGrantAuto, activeGrantOfferCorrob,
+    activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
     activeGrantReuseSigner, activeGrantCancelled,
     activeGrantStagingExpired, activeGrantKpExpired,
     liveGrantSlots, livePrivKeys, retainedPairs,
@@ -118,7 +118,8 @@ VARIABLES
     grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
     committedWhileConverged, committedWithoutLeaf,
     maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-    everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+    everRefusedEp, everHealed, expectedRetainedPairs,
+    chosenOfferExpiredLatch, grantKpExpiredLatch,
     corrobMissedWindow, downgradedWelcomeSeen,
     \* Reachability monitors (latched only when TrackWitnesses = TRUE).
     sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
@@ -134,7 +135,8 @@ VARIABLES
     sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
     sawWelcomeDowngradeCommitFirst,
     sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-    sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+    sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+    sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
     sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
     sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
     sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -150,7 +152,7 @@ reqVars == <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,
              chatReopenedActive, postJoinSelfUpdate>>
 grantVars == <<chosenOfferSlot, chosenOfferExpired,
                nextGrantId, activeGrantId, activeGrantCoord, activeGrantEp,
-               activeGrantAuto, activeGrantOfferCorrob,
+               activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                activeGrantReuseSigner, activeGrantCancelled,
                activeGrantStagingExpired, activeGrantKpExpired,
                liveGrantSlots, livePrivKeys, retainedPairs,
@@ -167,7 +169,8 @@ monitorVars == <<crashed, crashUsed, faultCount, epKillUsed, supersedeUsed,
                  grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                  committedWhileConverged, committedWithoutLeaf,
                  maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                 everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                 everRefusedEp, everHealed, expectedRetainedPairs,
+                 chosenOfferExpiredLatch, grantKpExpiredLatch,
                  corrobMissedWindow, downgradedWelcomeSeen>>
 witnessVars == <<sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                  sawAlreadyConvergedSpam, sawUnrecoverableQuietHeal,
@@ -182,7 +185,8 @@ witnessVars == <<sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                  sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                  sawWelcomeDowngradeCommitFirst,
                  sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                 sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                 sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                 sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                  sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                  sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                  sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -227,10 +231,11 @@ BestOffer(s) ==
        ELSE (\A o \in EligibleOffers : s <= o)
 
 (* Pre-grant automatic authorization predicate (#574):
-   - Recheck initiation eligibility (no local gate, no removal, unexpired offer).
+   - Recheck initiation eligibility (no local gate, no removal).
    - Usable (Stable) copy requires intact probe baseline, offer.epoch > probe.epoch,
      offer.corroborated == TRUE, and local assurance of no uncorroborated local changes.
-   - Unrecoverable copy requires intact probe baseline. *)
+   - Unrecoverable copy requires intact probe baseline.
+   (Offer expiry is modeled in awaiting_grant_confirm via ExpirePreGrantOffer.) *)
 CanAutoGrant(s) ==
     /\ localGate = "none"
     /\ leafRemoved = "none"
@@ -293,6 +298,7 @@ CorrobDowngraded(welCorrob) == activeGrantOfferCorrob /\ ~welCorrob
 
 (* Implementation guard for automatic installation (#574). *)
 CanAutoInstall(welCorrob, welAhead) ==
+    /\ (activeGrantAuto \/ activeGrantConfirmed)
     /\ ~activeGrantCancelled
     /\ localBaseline = probeBaseline
     /\ localGate = "none"
@@ -302,6 +308,7 @@ CanAutoInstall(welCorrob, welAhead) ==
 
 (* Specification oracle for automatic installation (never mutated). *)
 TrueCanAutoInstall(welCorrob, welAhead) ==
+    /\ (activeGrantAuto \/ activeGrantConfirmed)
     /\ ~activeGrantCancelled
     /\ localBaseline = probeBaseline
     /\ ~trueBaselineBroken
@@ -348,6 +355,7 @@ Init ==
     /\ activeGrantCoord = 0
     /\ activeGrantEp = 0
     /\ activeGrantAuto = FALSE
+    /\ activeGrantConfirmed = FALSE
     /\ activeGrantOfferCorrob = FALSE
     /\ activeGrantReuseSigner = FALSE
     /\ activeGrantCancelled = FALSE
@@ -396,6 +404,7 @@ Init ==
     /\ trueBaselineBroken = FALSE
     /\ everRefusedEp = [s \in Siblings |-> 0]
     /\ everHealed = FALSE
+    /\ expectedRetainedPairs = {}
     /\ chosenOfferExpiredLatch = FALSE
     /\ grantKpExpiredLatch = FALSE
     /\ corrobMissedWindow = FALSE
@@ -426,7 +435,9 @@ Init ==
     /\ sawWelcomeDowngradeCommitFirst = FALSE
     /\ sawCancelKeepsKeysAndConfirms = FALSE
     /\ sawStagingExpireAllowsInstall = FALSE
+    /\ sawChainedGrant1Commit = FALSE
     /\ sawChainedSupersedeRetainedCommitInstall = FALSE
+    /\ sawConfirmedUncorrobSupersede = FALSE
     /\ sawRefusedSupersedeNoRetain = FALSE
     /\ sawCommitFirstAutoHeal = FALSE
     /\ sawUnrelatedRemovalDiscards = FALSE
@@ -478,7 +489,7 @@ StartEpisode ==
                    badCommitFirstOrRemoval, badWithdrawnCarrier, badPostGrantGate,
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
-                   wasExhausted, maxLocalBaselineSeen, everRefusedEp, everHealed,
+                   wasExhausted, maxLocalBaselineSeen, everRefusedEp, everHealed, expectedRetainedPairs,
                    chosenOfferExpiredLatch, grantKpExpiredLatch, corrobMissedWindow,
                    downgradedWelcomeSeen, witnessVars>>
 
@@ -519,7 +530,8 @@ RespondToProbe(s) ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -547,7 +559,7 @@ CloseSettleWindow ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    downgradedWelcomeSeen, witnessVars>>
 
 FinishProbeNoEligible ==
@@ -574,7 +586,7 @@ FinishProbeNoEligible ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 (* ---------------- 2. Pre-Grant Consent & Grant Issuance ---------------- *)
@@ -592,6 +604,7 @@ SignAndSendGrant(s, isAuto, reuseSigner) ==
        /\ activeGrantCoord' = s
        /\ activeGrantEp' = episode
        /\ activeGrantAuto' = isAuto
+       /\ activeGrantConfirmed' = ~isAuto
        /\ activeGrantOfferCorrob' = OfferReportedCorrob(s)
        /\ activeGrantReuseSigner' = reuseSigner
        /\ activeGrantCancelled' = FALSE
@@ -601,6 +614,7 @@ SignAndSendGrant(s, isAuto, reuseSigner) ==
        /\ liveGrantSlots' = liveGrantSlots \cup {s}
        /\ livePrivKeys' = livePrivKeys \cup {gId}
        /\ retainedPairs' = {}
+       /\ expectedRetainedPairs' = {}
        /\ welcomeHeld' = FALSE
        /\ pendingInstallValid' = FALSE
        /\ pendingInstallBaseline' = 0
@@ -660,16 +674,18 @@ HoldOfferForPreGrantConfirm(s) ==
           THEN TRUE ELSE sawPreGrantConfirmUnclean
     /\ sawPreGrantBlockedByInterveningCommit' =
           IF TrackWitnesses /\ sawPreGrantCommitBreak
+             /\ copyState = "usable" /\ OfferReportedCorrob(s) /\ SibOfferAhead(s) /\ localClean
           THEN TRUE ELSE sawPreGrantBlockedByInterveningCommit
     /\ sawPreGrantBlockedBySameEpochSend' =
           IF TrackWitnesses /\ sawPreGrantSameEpochBreak
+             /\ copyState = "usable" /\ OfferReportedCorrob(s) /\ SibOfferAhead(s) /\ localClean
           THEN TRUE ELSE sawPreGrantBlockedBySameEpochSend
     /\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,
                    localBaseline, probeBaseline, probeCopyState,
                    episode, attemptsUsed, leafRemoved, localGate, gateOutcome,
                    chatReopenedActive, postJoinSelfUpdate,
                    nextGrantId, activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    liveGrantSlots, livePrivKeys, retainedPairs,
@@ -685,7 +701,7 @@ HoldOfferForPreGrantConfirm(s) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, grantKpExpiredLatch, corrobMissedWindow,
+                   everRefusedEp, everHealed, expectedRetainedPairs, grantKpExpiredLatch, corrobMissedWindow,
                    downgradedWelcomeSeen,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawAlreadyConvergedSpam, sawUnrecoverableQuietHeal,
@@ -698,7 +714,8 @@ HoldOfferForPreGrantConfirm(s) ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -752,7 +769,7 @@ ExpirePreGrantOffer ==
     /\ UNCHANGED <<reqVars,
                    chosenOfferSlot,
                    nextGrantId, activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    liveGrantSlots, livePrivKeys, retainedPairs,
@@ -766,7 +783,7 @@ ExpirePreGrantOffer ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, grantKpExpiredLatch, corrobMissedWindow,
+                   everRefusedEp, everHealed, expectedRetainedPairs, grantKpExpiredLatch, corrobMissedWindow,
                    downgradedWelcomeSeen, witnessVars>>
 
 RetirePreGrantOffer ==
@@ -783,7 +800,7 @@ RetirePreGrantOffer ==
                    episode, attemptsUsed, leafRemoved, localGate, gateOutcome,
                    chatReopenedActive, postJoinSelfUpdate,
                    nextGrantId, activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    liveGrantSlots, livePrivKeys, retainedPairs,
@@ -797,7 +814,7 @@ RetirePreGrantOffer ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, grantKpExpiredLatch, corrobMissedWindow,
+                   everRefusedEp, everHealed, expectedRetainedPairs, grantKpExpiredLatch, corrobMissedWindow,
                    downgradedWelcomeSeen, witnessVars>>
 
 (* ---------------- 3. Coordinator Staging, Actual-Parent Recheck & Durable Refusal ---------------- *)
@@ -844,7 +861,7 @@ CoordinatorCommit(gId, ep, s) ==
                    badCommitFirstOrRemoval, badWithdrawnCarrier, badPostGrantGate,
                    grantsIssuedNoSupersedeInEp,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 (* Coordinator refuses staging on missing (probe, offer) context, usable-copy
@@ -881,7 +898,7 @@ CoordinatorRefuseStaging(s) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawAlreadyConvergedSpam, sawUnrecoverableQuietHeal,
@@ -895,7 +912,8 @@ CoordinatorRefuseStaging(s) ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -939,7 +957,8 @@ CoordinatorReplayRefusedGrant(gId, ep, s) ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -947,65 +966,6 @@ CoordinatorReplayRefusedGrant(gId, ep, s) ==
                    sawGateOutcomeCDisbandFailed, sawGateOutcomeCLeaveEnded,
                    sawToctouLeafRefuse, sawCrashedInGranted, sawCrashGrantedHeal,
                    sawExhaustedRestart, sawOfflineSibStillHeals>>
-
-(* Requester retires an active grant whose coordinator refused staging (and never
-   committed), freeing the requester to start a fresh episode. *)
-RetireRefusedGrant ==
-    /\ Live
-    /\ epPhase = "granted"
-    /\ activeGrantId # 0
-    /\ activeGrantId \notin committedGrants
-    /\ coordRefusedEp[activeGrantCoord] = activeGrantEp
-    /\ LET coveredRemoved == (leafRemoved \in {"active_covered", "retained_covered"})
-           oldLeafPresent == (leafRemoved = "none")
-       IN /\ activeGrantId' = 0
-          /\ activeGrantCoord' = 0
-          /\ activeGrantEp' = 0
-          /\ liveGrantSlots' = {}
-          /\ livePrivKeys' = livePrivKeys \ {activeGrantId}
-          /\ retainedPairs' = {}
-          /\ activeGrantStagingExpired' = FALSE
-          /\ activeGrantKpExpired' = FALSE
-          /\ grantKpExpiredLatch' = FALSE
-          /\ welcomeHeld' = FALSE
-          /\ IF coveredRemoved
-             THEN /\ copyState' = "removed"
-                  /\ chatSignerAlive' = FALSE
-                  /\ epPhase' = "exhausted"
-                  /\ gateOutcome' =
-                        IF localGate = "disbanding" THEN "disband_failed"
-                        ELSE IF localGate = "leaving" THEN "leave_ended"
-                        ELSE gateOutcome
-                  /\ localGate' = "none"
-                  /\ wasExhausted' = TRUE
-             ELSE /\ UNCHANGED <<copyState, chatSignerAlive, localGate, gateOutcome>>
-                  /\ epPhase' = IF attemptsUsed = MaxEpisodes \/ localGate # "none"
-                                THEN "exhausted" ELSE "idle"
-                  /\ wasExhausted' = (wasExhausted \/ (attemptsUsed = MaxEpisodes))
-          /\ badPostGrantGate' =
-                (badPostGrantGate
-                 \/ (oldLeafPresent /\ localGate \in {"disbanding", "leaving"} /\ localGate' # localGate)
-                 \/ (coveredRemoved /\ localGate = "disbanding" /\ (gateOutcome' # "disband_failed" \/ localGate' # "none"))
-                 \/ (coveredRemoved /\ localGate = "leaving" /\ (gateOutcome' # "leave_ended" \/ localGate' # "none")))
-    /\ UNCHANGED <<reqEpoch, reqBranch, localClean,
-                   localBaseline, probeBaseline, probeCopyState,
-                   episode, attemptsUsed, leafRemoved,
-                   chatReopenedActive, postJoinSelfUpdate,
-                   chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                   activeGrantAuto, activeGrantOfferCorrob,
-                   activeGrantReuseSigner, activeGrantCancelled,
-                   supersededGrants, consumedGrants,
-                   pendingInstallValid, pendingInstallBaseline,
-                   netSibVars,
-                   crashed, crashUsed, faultCount, epKillUsed, supersedeUsed,
-                   replacedUsableVia461, usableReplacedWithoutValidGrant,
-                   badPreGrantAuto, badInstallConsent, badCoordStaging, badSupersession,
-                   badCommitFirstOrRemoval, badWithdrawnCarrier,
-                   grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
-                   committedWhileConverged, committedWithoutLeaf,
-                   maxAttemptsSeen, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, corrobMissedWindow,
-                   downgradedWelcomeSeen, witnessVars>>
 
 (* ---------------- 4. Commit-First Delivery & Unrelated Removal ---------------- *)
 
@@ -1020,13 +980,26 @@ DeliverCommitFirst(gId, s) ==
            isRetained == (<<s, gId>> \in retainedPairs)
        IN /\ (isActive \/ isRetained)
           /\ leafRemoved' = IF isActive THEN "active_covered" ELSE "retained_covered"
+          /\ UNCHANGED <<activeGrantId, livePrivKeys, retainedPairs>>
           /\ badCommitFirstOrRemoval' =
-                (badCommitFirstOrRemoval \/ ~(activeGrantId \in livePrivKeys))
+                (badCommitFirstOrRemoval
+                 \/ (activeGrantId' # activeGrantId)
+                 \/ (activeGrantId \notin livePrivKeys'))
+          /\ sawChainedGrant1Commit' =
+                IF TrackWitnesses /\ gId = 1 /\ activeGrantId = 3 /\ supersedeUsed = 2 /\ ~isActive
+                THEN TRUE ELSE sawChainedGrant1Commit
     /\ UNCHANGED <<copyState, reqEpoch, reqBranch, localClean, chatSignerAlive,
                    localBaseline, probeBaseline, probeCopyState,
                    episode, attemptsUsed, epPhase, localGate, gateOutcome,
                    chatReopenedActive, postJoinSelfUpdate,
-                   grantVars, netSibVars,
+                   chosenOfferSlot, chosenOfferExpired, nextGrantId,
+                   activeGrantCoord, activeGrantEp,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
+                   activeGrantReuseSigner, activeGrantCancelled,
+                   activeGrantStagingExpired, activeGrantKpExpired,
+                   liveGrantSlots, supersededGrants, consumedGrants,
+                   welcomeHeld, pendingInstallValid, pendingInstallBaseline,
+                   netSibVars,
                    crashed, crashUsed, faultCount, epKillUsed, supersedeUsed,
                    replacedUsableVia461, usableReplacedWithoutValidGrant,
                    badPreGrantAuto, badInstallConsent, badCoordStaging, badSupersession,
@@ -1034,8 +1007,31 @@ DeliverCommitFirst(gId, s) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
-                   corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
+                   everRefusedEp, everHealed, expectedRetainedPairs,
+                   chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   corrobMissedWindow, downgradedWelcomeSeen,
+                   sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
+                   sawAlreadyConvergedSpam, sawUnrecoverableQuietHeal,
+                   saw461HeldUsable, saw461InstalledUnrecoverable, saw461InstalledRemoved,
+                   sawPreGrantConfirmUncorrob, sawPreGrantConfirmNotAhead, sawPreGrantConfirmUnclean,
+                   sawPreGrantCommitBreak, sawPreGrantSameEpochBreak,
+                   sawPreGrantBlockedByInterveningCommit, sawPreGrantBlockedBySameEpochSend,
+                   sawPostGrantSameEpochBreak,
+                   sawPostGrantBaselineBreakConfirm, sawPostGrantSameEpochSendConfirm,
+                   sawCoordSwitchDowngradeRefused, sawCoordLostContextRefused,
+                   sawCoordRefusalSurvivesReplay,
+                   sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
+                   sawWelcomeDowngradeCommitFirst,
+                   sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
+                   sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
+                   sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
+                   sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
+                   sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
+                   sawGateOutcomeBLeavePreserved, sawGateOutcomeBReinitCleared,
+                   sawGateOutcomeCDisbandFailed, sawGateOutcomeCLeaveEnded,
+                   sawToctouLeafRefuse, sawCrashedInGranted, sawCrashGrantedHeal,
+                   sawExhaustedRestart, sawOfflineSibStillHeals>>
 
 DeliverUnrelatedRemoval ==
     /\ Live
@@ -1053,6 +1049,7 @@ DeliverUnrelatedRemoval ==
     /\ liveGrantSlots' = {}
     /\ livePrivKeys' = {}
     /\ retainedPairs' = {}
+    /\ expectedRetainedPairs' = {}
     /\ welcomeHeld' = FALSE
     /\ pendingInstallValid' = FALSE
     /\ pendingInstallBaseline' = 0
@@ -1069,7 +1066,7 @@ DeliverUnrelatedRemoval ==
                    episode, attemptsUsed,
                    chatReopenedActive, postJoinSelfUpdate,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    supersededGrants, consumedGrants,
@@ -1096,7 +1093,8 @@ DeliverUnrelatedRemoval ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1120,6 +1118,7 @@ ApplyInstall(kpRef) ==
     /\ activeGrantEp' = 0
     /\ liveGrantSlots' = {}
     /\ retainedPairs' = {}
+    /\ expectedRetainedPairs' = {}
     /\ welcomeHeld' = FALSE
     /\ pendingInstallValid' = FALSE
     /\ pendingInstallBaseline' = 0
@@ -1180,6 +1179,9 @@ AdmitRecoveryWelcome(grp, reqId, coordSlot, kpRef, welCorrob, welAhead, reinitPs
                     /\ sawOfflineSibStillHeals' =
                           IF TrackWitnesses /\ probeCopyState = "usable" /\ (\E off \in Siblings : sibKind[off] = "offline")
                           THEN TRUE ELSE sawOfflineSibStillHeals
+                    /\ sawConfirmedUncorrobSupersede' =
+                          IF TrackWitnesses /\ activeGrantConfirmed /\ ~activeGrantOfferCorrob /\ supersedeUsed > 0
+                          THEN TRUE ELSE sawConfirmedUncorrobSupersede
                     /\ UNCHANGED <<sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                                    sawWelcomeDowngradeCommitFirst>>
                ELSE /\ epPhase' = "pending_install_confirm"
@@ -1199,17 +1201,18 @@ AdmitRecoveryWelcome(grp, reqId, coordSlot, kpRef, welCorrob, welAhead, reinitPs
                                    chatReopenedActive, postJoinSelfUpdate,
                                    activeGrantId, activeGrantCoord, activeGrantEp,
                                    liveGrantSlots, livePrivKeys, retainedPairs, consumedGrants,
-                                   everHealed,
+                                   everHealed, expectedRetainedPairs,
                                    usableReplacedWithoutValidGrant, badInstallConsent,
                                    badSupersession, badCommitFirstOrRemoval,
                                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                                    sawUnrecoverableQuietHeal, sawStagingExpireAllowsInstall,
                                    sawCommitFirstAutoHeal, sawWithdrawnThenResendHealed,
-                                   sawCrashGrantedHeal, sawOfflineSibStillHeals>>
+                                   sawCrashGrantedHeal, sawOfflineSibStillHeals,
+                                   sawConfirmedUncorrobSupersede>>
             /\ UNCHANGED <<localClean, chatSignerAlive, localBaseline, probeBaseline, probeCopyState,
                            episode, attemptsUsed, leafRemoved,
                            chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                           activeGrantAuto, activeGrantOfferCorrob,
+                           activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                            activeGrantReuseSigner, activeGrantCancelled,
                            activeGrantStagingExpired, activeGrantKpExpired,
                            supersededGrants,
@@ -1234,7 +1237,8 @@ AdmitRecoveryWelcome(grp, reqId, coordSlot, kpRef, welCorrob, welAhead, reinitPs
                            sawCoordSwitchDowngradeRefused, sawCoordLostContextRefused,
                            sawCoordRefusalSurvivesReplay,
                            sawCancelKeepsKeysAndConfirms,
-                           sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                           sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                           sawRefusedSupersedeNoRetain,
                            sawUnrelatedRemovalDiscards,
                            sawHeldWelcomeWithdrawn, sawWithdrawAfterInstallStood,
                            sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1252,7 +1256,7 @@ AdmitRecoveryWelcome(grp, reqId, coordSlot, kpRef, welCorrob, welAhead, reinitPs
                         grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                         committedWhileConverged, committedWithoutLeaf,
                         maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                        everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                        everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                         corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 ReceiveEmittedWelcome(gId, s, welCorrob, welAhead) ==
@@ -1312,7 +1316,7 @@ DeliverDowngradedWelcome(gId, s, welAhead) ==
                                       chatReopenedActive, postJoinSelfUpdate,
                                       activeGrantId, activeGrantCoord, activeGrantEp,
                                       liveGrantSlots, livePrivKeys, retainedPairs, consumedGrants,
-                                      everHealed,
+                                      everHealed, expectedRetainedPairs,
                                       usableReplacedWithoutValidGrant, badInstallConsent>>
        ELSE /\ receivedWelcomes' = receivedWelcomes \cup {gId}
             /\ UNCHANGED <<copyState, reqEpoch, reqBranch, epPhase, localGate, gateOutcome,
@@ -1320,14 +1324,14 @@ DeliverDowngradedWelcome(gId, s, welAhead) ==
                            activeGrantId, activeGrantCoord, activeGrantEp,
                            liveGrantSlots, livePrivKeys, retainedPairs, consumedGrants,
                            welcomeHeld, pendingInstallValid, pendingInstallBaseline,
-                           everHealed,
+                           everHealed, expectedRetainedPairs,
                            usableReplacedWithoutValidGrant, badInstallConsent,
                            sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                            sawWelcomeDowngradeCommitFirst>>
     /\ UNCHANGED <<localClean, chatSignerAlive, localBaseline, probeBaseline, probeCopyState,
                    episode, attemptsUsed, leafRemoved,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    supersededGrants,
@@ -1353,7 +1357,8 @@ DeliverDowngradedWelcome(gId, s, welAhead) ==
                    sawCoordSwitchDowngradeRefused, sawCoordLostContextRefused,
                    sawCoordRefusalSurvivesReplay,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1426,7 +1431,7 @@ UserConfirmInstall ==
     /\ sawCancelKeepsKeysAndConfirms' =
           IF TrackWitnesses /\ activeGrantCancelled THEN TRUE ELSE sawCancelKeepsKeysAndConfirms
     /\ sawChainedSupersedeRetainedCommitInstall' =
-          IF TrackWitnesses /\ supersedeUsed = 2 /\ leafRemoved = "retained_covered"
+          IF TrackWitnesses /\ sawChainedGrant1Commit
           THEN TRUE ELSE sawChainedSupersedeRetainedCommitInstall
     /\ sawPostGrantBaselineBreakConfirm' =
           IF TrackWitnesses /\ trueBaselineBroken THEN TRUE ELSE sawPostGrantBaselineBreakConfirm
@@ -1444,7 +1449,7 @@ UserConfirmInstall ==
     /\ UNCHANGED <<localClean, chatSignerAlive, localBaseline, probeBaseline, probeCopyState,
                    episode, attemptsUsed, leafRemoved,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    supersededGrants,
@@ -1468,7 +1473,8 @@ UserConfirmInstall ==
                    sawCoordRefusalSurvivesReplay,
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
-                   sawStagingExpireAllowsInstall, sawRefusedSupersedeNoRetain,
+                   sawStagingExpireAllowsInstall, sawChainedGrant1Commit,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged,
@@ -1494,7 +1500,7 @@ CancelGrant ==
     /\ UNCHANGED <<reqVars,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
                    activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    liveGrantSlots, livePrivKeys, retainedPairs,
@@ -1508,7 +1514,7 @@ CancelGrant ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 ExpireGrantStaging ==
@@ -1519,13 +1525,13 @@ ExpireGrantStaging ==
     /\ (activeGrantId < MaxGrantId \/ activeGrantId \in committedGrants)
     /\ ~activeGrantStagingExpired
     /\ ~activeGrantKpExpired
-    /\ (faultCount < MaxFaults \/ supersedeUsed = 1)
+    /\ (faultCount < MaxFaults \/ supersedeUsed = 1 \/ epKillUsed)
     /\ activeGrantStagingExpired' = TRUE
     /\ faultCount' = IF faultCount < MaxFaults THEN faultCount + 1 ELSE faultCount
     /\ UNCHANGED <<reqVars,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
                    activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantKpExpired,
                    liveGrantSlots, livePrivKeys, retainedPairs,
@@ -1539,7 +1545,7 @@ ExpireGrantStaging ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 ExpireGrantKp ==
@@ -1556,7 +1562,7 @@ ExpireGrantKp ==
     /\ UNCHANGED <<reqVars,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
                    activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired,
                    liveGrantSlots, livePrivKeys, retainedPairs,
@@ -1570,7 +1576,7 @@ ExpireGrantKp ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, corrobMissedWindow,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, corrobMissedWindow,
                    downgradedWelcomeSeen, witnessVars>>
 
 RetireExpiredOrStaleGrant ==
@@ -1586,6 +1592,7 @@ RetireExpiredOrStaleGrant ==
           /\ liveGrantSlots' = {}
           /\ livePrivKeys' = {}
           /\ retainedPairs' = {}
+          /\ expectedRetainedPairs' = {}
           /\ activeGrantStagingExpired' = FALSE
           /\ activeGrantKpExpired' = FALSE
           /\ grantKpExpiredLatch' = FALSE
@@ -1624,7 +1631,7 @@ RetireExpiredOrStaleGrant ==
                    episode, attemptsUsed, leafRemoved,
                    chatReopenedActive, postJoinSelfUpdate,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    supersededGrants, consumedGrants,
                    netSibVars,
@@ -1650,7 +1657,8 @@ RetireExpiredOrStaleGrant ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeBDisbandPreserved, sawGateOutcomeBLeavePreserved,
@@ -1676,13 +1684,14 @@ SupersedeGrant(newCoord, newReuseSigner, userConfirmed, retainOk) ==
     /\ localGate = "none"
     /\ (nextGrantId = MaxGrantId => newReuseSigner = FALSE)
     /\ (supersedeUsed = 0 => newReuseSigner = activeGrantReuseSigner)
-    /\ (~activeGrantReuseSigner => ~userConfirmed)
     /\ SibOnline(newCoord)
     /\ sibHasLeaf[newCoord]
     /\ ~SibConvergedWithProbe(newCoord, probeCopyState = "usable")
     /\ coordCtxEp[newCoord] = episode
     /\ coordRefusedEp[newCoord] # episode
     /\ activeGrantReuseSigner => userConfirmed
+    /\ userConfirmed \/ CanAutoGrant(newCoord)
+    /\ (userConfirmed => (activeGrantReuseSigner \/ ~CanAutoGrant(newCoord)))
     /\ LET nextRetained ==
                IF activeGrantReuseSigner
                THEN retainedPairs \cup {<<activeGrantCoord, activeGrantId>>}
@@ -1705,7 +1714,8 @@ SupersedeGrant(newCoord, newReuseSigner, userConfirmed, retainOk) ==
                               sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                               sawWelcomeDowngradeCommitFirst,
                               sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                              sawChainedSupersedeRetainedCommitInstall,
+                              sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                              sawConfirmedUncorrobSupersede,
                               sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                               sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                               sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1716,12 +1726,17 @@ SupersedeGrant(newCoord, newReuseSigner, userConfirmed, retainOk) ==
           ELSE LET newId == nextGrantId
                IN /\ supersededGrants' = supersededGrants \cup {activeGrantId}
                   /\ retainedPairs' = nextRetained
+                  /\ expectedRetainedPairs' =
+                        IF activeGrantReuseSigner
+                        THEN expectedRetainedPairs \cup {<<activeGrantCoord, activeGrantId>>}
+                        ELSE expectedRetainedPairs
                   /\ livePrivKeys' = (livePrivKeys \ {activeGrantId}) \cup {newId}
                   /\ nextGrantId' = nextGrantId + 1
                   /\ activeGrantId' = newId
                   /\ activeGrantCoord' = newCoord
                   /\ activeGrantEp' = episode
-                  /\ activeGrantAuto' = (~userConfirmed /\ CanAutoGrant(newCoord))
+                  /\ activeGrantAuto' = ~userConfirmed
+                  /\ activeGrantConfirmed' = userConfirmed
                   /\ activeGrantOfferCorrob' = OfferReportedCorrob(newCoord)
                   /\ activeGrantReuseSigner' = newReuseSigner
                   /\ activeGrantCancelled' = FALSE
@@ -1730,13 +1745,14 @@ SupersedeGrant(newCoord, newReuseSigner, userConfirmed, retainOk) ==
                   /\ liveGrantSlots' = {newCoord}
                   /\ wireGrants' = wireGrants \cup {<<newId, episode, newCoord>>}
                   /\ supersedeUsed' = supersedeUsed + 1
+                  /\ badPreGrantAuto' =
+                        (badPreGrantAuto \/ (~userConfirmed /\ ~TrueCanAutoGrant(newCoord)))
                   /\ badSupersession' =
                         (badSupersession
                          \/ ~activeGrantStagingExpired
                          \/ (activeGrantReuseSigner /\ ~userConfirmed)
                          \/ (leafRemoved # "none")
                          \/ (activeGrantId \in receivedWelcomes)
-                         \/ (mustRetain /\ (retainedPairs' # nextRetained))
                          \/ (activeGrantId \in livePrivKeys'))
                   /\ UNCHANGED <<reqVars,
                                  chosenOfferSlot, chosenOfferExpired,
@@ -1747,7 +1763,7 @@ SupersedeGrant(newCoord, newReuseSigner, userConfirmed, retainOk) ==
                                  committedGrants, emittedWelcomes, receivedWelcomes,
                                  crashed, crashUsed, faultCount, epKillUsed,
                                  replacedUsableVia461, usableReplacedWithoutValidGrant,
-                                 badPreGrantAuto, badInstallConsent, badCoordStaging,
+                                 badInstallConsent, badCoordStaging,
                                  badCommitFirstOrRemoval, badWithdrawnCarrier, badPostGrantGate,
                                  grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                                  committedWhileConverged, committedWithoutLeaf,
@@ -1773,7 +1789,7 @@ HoldWelcomeCarrier(gId, s, welCorrob, welAhead) ==
     /\ UNCHANGED <<reqVars,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
                    activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
                    liveGrantSlots, livePrivKeys, retainedPairs,
@@ -1787,7 +1803,7 @@ HoldWelcomeCarrier(gId, s, welCorrob, welAhead) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 WithdrawHeldWelcome ==
@@ -1795,17 +1811,24 @@ WithdrawHeldWelcome ==
     /\ epPhase = "granted"
     /\ welcomeHeld
     /\ welcomeHeld' = FALSE
+    /\ UNCHANGED <<copyState, activeGrantId, livePrivKeys>>
     /\ badWithdrawnCarrier' =
-          (badWithdrawnCarrier \/ (activeGrantId = 0) \/ ~(activeGrantId \in livePrivKeys))
+          (badWithdrawnCarrier
+           \/ (activeGrantId' # activeGrantId)
+           \/ (activeGrantId \notin livePrivKeys')
+           \/ (copyState' # copyState))
     /\ sawHeldWelcomeWithdrawn' =
           IF TrackWitnesses THEN TRUE ELSE sawHeldWelcomeWithdrawn
-    /\ UNCHANGED <<reqVars,
+    /\ UNCHANGED <<reqEpoch, reqBranch, localClean, chatSignerAlive,
+                   localBaseline, probeBaseline, probeCopyState,
+                   episode, attemptsUsed, epPhase, leafRemoved, localGate, gateOutcome,
+                   chatReopenedActive, postJoinSelfUpdate,
                    chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                   activeGrantId, activeGrantCoord, activeGrantEp,
-                   activeGrantAuto, activeGrantOfferCorrob,
+                   activeGrantCoord, activeGrantEp,
+                   activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                    activeGrantReuseSigner, activeGrantCancelled,
                    activeGrantStagingExpired, activeGrantKpExpired,
-                   liveGrantSlots, livePrivKeys, retainedPairs,
+                   liveGrantSlots, retainedPairs,
                    supersededGrants, consumedGrants,
                    pendingInstallValid, pendingInstallBaseline,
                    netSibVars,
@@ -1816,7 +1839,7 @@ WithdrawHeldWelcome ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawAlreadyConvergedSpam, sawUnrecoverableQuietHeal,
@@ -1831,7 +1854,8 @@ WithdrawHeldWelcome ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1859,7 +1883,8 @@ WithdrawAfterInstall ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1886,6 +1911,7 @@ ReceiveUnsolicited461 ==
             /\ liveGrantSlots' = {}
             /\ livePrivKeys' = {}
             /\ retainedPairs' = {}
+            /\ expectedRetainedPairs' = {}
             /\ welcomeHeld' = FALSE
             /\ pendingInstallValid' = FALSE
             /\ pendingInstallBaseline' = 0
@@ -1900,7 +1926,7 @@ ReceiveUnsolicited461 ==
                            episode, attemptsUsed, leafRemoved, localGate, gateOutcome,
                            chatReopenedActive, postJoinSelfUpdate,
                            chosenOfferSlot, chosenOfferExpired, nextGrantId,
-                           activeGrantAuto, activeGrantOfferCorrob,
+                           activeGrantAuto, activeGrantConfirmed, activeGrantOfferCorrob,
                            activeGrantReuseSigner, activeGrantCancelled,
                            activeGrantStagingExpired, activeGrantKpExpired,
                            supersededGrants, consumedGrants,
@@ -1927,7 +1953,8 @@ ReceiveUnsolicited461 ==
                            sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                            sawWelcomeDowngradeCommitFirst,
                            sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                           sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                           sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                            sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                            sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                            sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1951,7 +1978,8 @@ ReceiveUnsolicited461 ==
                            sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                            sawWelcomeDowngradeCommitFirst,
                            sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                           sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                           sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                            sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                            sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                            sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -1996,7 +2024,7 @@ BreakLocalBaseline(kind) ==
                    badCommitFirstOrRemoval, badWithdrawnCarrier, badPostGrantGate,
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
-                   maxAttemptsSeen, wasExhausted, everRefusedEp, everHealed,
+                   maxAttemptsSeen, wasExhausted, everRefusedEp, everHealed, expectedRetainedPairs,
                    chosenOfferExpiredLatch, grantKpExpiredLatch, corrobMissedWindow,
                    downgradedWelcomeSeen,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
@@ -2010,7 +2038,8 @@ BreakLocalBaseline(kind) ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -2027,7 +2056,6 @@ StartPostGrantGate(g) ==
     /\ localGate = "none"
     /\ ~activeGrantCancelled
     /\ ~welcomeHeld
-    /\ ~downgradedWelcomeSeen
     /\ supersedeUsed = 0
     /\ ~activeGrantStagingExpired
     /\ ~activeGrantKpExpired
@@ -2047,7 +2075,7 @@ StartPostGrantGate(g) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 CoordinatorSwitchToUncorrob(s) ==
@@ -2078,7 +2106,7 @@ CoordinatorSwitchToUncorrob(s) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 CoordinatorLoseOfferContext(s) ==
@@ -2106,7 +2134,7 @@ CoordinatorLoseOfferContext(s) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 RemoveRequesterLeaf(s) ==
@@ -2134,7 +2162,7 @@ RemoveRequesterLeaf(s) ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen, witnessVars>>
 
 Crash ==
@@ -2158,7 +2186,7 @@ Crash ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawAlreadyConvergedSpam, sawUnrecoverableQuietHeal,
@@ -2173,7 +2201,8 @@ Crash ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -2195,7 +2224,7 @@ Restart ==
                    grantsIssuedNoSupersedeInEp, commitsInEpNoSupersede, commitsPerGrant,
                    committedWhileConverged, committedWithoutLeaf,
                    maxAttemptsSeen, wasExhausted, maxLocalBaselineSeen, trueBaselineBroken,
-                   everRefusedEp, everHealed, chosenOfferExpiredLatch, grantKpExpiredLatch,
+                   everRefusedEp, everHealed, expectedRetainedPairs, chosenOfferExpiredLatch, grantKpExpiredLatch,
                    corrobMissedWindow, downgradedWelcomeSeen,
                    sawUsableAutoHeal, sawTwoSibRaceHeal, sawCorrobBeatUncorrob,
                    sawAlreadyConvergedSpam, sawUnrecoverableQuietHeal,
@@ -2210,7 +2239,8 @@ Restart ==
                    sawWelcomeDowngradeAutoConfirm, sawWelcomeDowngradePreConfirm,
                    sawWelcomeDowngradeCommitFirst,
                    sawCancelKeepsKeysAndConfirms, sawStagingExpireAllowsInstall,
-                   sawChainedSupersedeRetainedCommitInstall, sawRefusedSupersedeNoRetain,
+                   sawChainedGrant1Commit, sawChainedSupersedeRetainedCommitInstall,
+                   sawConfirmedUncorrobSupersede, sawRefusedSupersedeNoRetain,
                    sawCommitFirstAutoHeal, sawUnrelatedRemovalDiscards,
                    sawHeldWelcomeWithdrawn, sawWithdrawnThenResendHealed, sawWithdrawAfterInstallStood,
                    sawGateOutcomeAUnchanged, sawGateOutcomeBDisbandPreserved,
@@ -2247,7 +2277,6 @@ Next ==
     \/ (\E s \in Siblings : CoordinatorRegainCorrob(s))
     \/ (\E gId \in 1..MaxGrantId, ep \in 1..MaxEpisodes, s \in Siblings :
             CoordinatorReplayRefusedGrant(gId, ep, s))
-    \/ RetireRefusedGrant
     \/ (\E gId \in 1..MaxGrantId, s \in Siblings : DeliverCommitFirst(gId, s))
     \/ DeliverUnrelatedRemoval
     \/ AnyReceiveEmittedWelcome
@@ -2276,6 +2305,12 @@ Next ==
     \/ Crash
     \/ Restart
 
+ExpireSilentRefusedStaging ==
+    /\ activeGrantId # 0
+    /\ activeGrantId \notin committedGrants
+    /\ coordRefusedEp[activeGrantCoord] = activeGrantEp
+    /\ ExpireGrantStaging
+
 ExpireUncommittedStagingExpired ==
     /\ activeGrantId # 0
     /\ activeGrantStagingExpired
@@ -2293,7 +2328,7 @@ Fairness ==
     /\ WF_vars(RetirePreGrantOffer)
     /\ WF_vars(AnyCoordinatorCommit)
     /\ WF_vars(AnyCoordinatorRefuseStaging)
-    /\ WF_vars(RetireRefusedGrant)
+    /\ WF_vars(ExpireSilentRefusedStaging)
     /\ WF_vars(ExpireUncommittedStagingExpired)
     /\ WF_vars(WithdrawHeldWelcome)
     /\ WF_vars(AnyReceiveEmittedWelcome)
@@ -2327,6 +2362,7 @@ TypeOK ==
     /\ activeGrantCoord \in 0..2
     /\ activeGrantEp \in 0..MaxEpisodes
     /\ activeGrantAuto \in BOOLEAN
+    /\ activeGrantConfirmed \in BOOLEAN
     /\ activeGrantOfferCorrob \in BOOLEAN
     /\ activeGrantReuseSigner \in BOOLEAN
     /\ activeGrantCancelled \in BOOLEAN
@@ -2378,6 +2414,7 @@ TypeOK ==
     /\ trueBaselineBroken \in BOOLEAN
     /\ everRefusedEp \in [Siblings -> 0..MaxEpisodes]
     /\ everHealed \in BOOLEAN
+    /\ expectedRetainedPairs \subseteq (Siblings \X (1..MaxGrantId))
     /\ chosenOfferExpiredLatch \in BOOLEAN
     /\ grantKpExpiredLatch \in BOOLEAN
     /\ corrobMissedWindow \in BOOLEAN
@@ -2397,6 +2434,7 @@ CoordinatorRecheckAndRefusalDurable == ~badCoordStaging
 
 SupersessionSafety ==
     /\ ~badSupersession
+    /\ (activeGrantId # 0) => (retainedPairs = expectedRetainedPairs)
     /\ supersededGrants \cap livePrivKeys = {}
     /\ supersededGrants \cap consumedGrants = {}
 
@@ -2489,6 +2527,7 @@ NoWelcomeDowngradeCommitFirst == ~sawWelcomeDowngradeCommitFirst
 NoCancelKeepsKeysAndConfirms == ~sawCancelKeepsKeysAndConfirms
 NoStagingExpireAllowsInstall == ~sawStagingExpireAllowsInstall
 NoChainedSupersedeRetainedCommitInstall == ~sawChainedSupersedeRetainedCommitInstall
+NoConfirmedUncorrobSupersede == ~sawConfirmedUncorrobSupersede
 NoRefusedSupersedeNoRetain == ~sawRefusedSupersedeNoRetain
 NoCommitFirstAutoHeal == ~sawCommitFirstAutoHeal
 NoUnrelatedRemovalDiscards == ~sawUnrelatedRemovalDiscards
