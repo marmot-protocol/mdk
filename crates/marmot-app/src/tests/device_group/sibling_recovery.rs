@@ -432,7 +432,6 @@ async fn setup_three_linked_devices_with_bob(
     let tablet_dir = tempfile::tempdir().unwrap();
     let tablet_home = AccountHome::open(tablet_dir.path());
     tablet_home.import_account("alice", &alice_secret).unwrap();
-    crate::tests::share_account_pq_key(&devices.phone_app.account_home(), &tablet_home, "alice");
     let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
         .with_session_clock_for_test(clock.clone());
     remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
@@ -644,33 +643,18 @@ async fn setup_three_linked_devices_with_bob(
     }
 }
 
-async fn confirm_coordinator_commit_if_pending(
-    coordinator: &mut AppClient,
-    coordinator_cursor: &mut usize,
-    relay: &ScriptedPushRelayClient,
-    chat: &GroupId,
-    requester_slot_hex: &str,
-) {
-    let chat_hex = hex::encode(chat.as_slice());
-    let needs_confirm = coordinator
-        .app
-        .account_storage(&coordinator.state.label)
-        .unwrap()
-        .app_storage()
-        .sibling_recovery_coordinator_state(&chat_hex, requester_slot_hex)
-        .unwrap()
-        .is_some_and(|coord| coord.commit_id.is_some() && !coord.delta_history_queued);
-    if needs_confirm {
-        boxed(|| deliver_new(coordinator, relay, coordinator_cursor)).await;
-        boxed(|| coordinator.run_due_maintenance()).await.unwrap();
-    }
-}
-
 /// Drive up to `max_rounds` partitioned recovery rounds (advancing past
 /// `SETTLE_WINDOW_MS` after each non-terminal round when `settle_clock` is
 /// `Some`), stopping as soon as `requester` reaches `target_state` on `chat`.
-/// Asserts `target_state` was reached on exit and settles any pending
-/// coordinator commit confirmation.
+///
+/// On exit:
+/// - For `Healed`, runs one post-heal coordinator deliver-and-maintain pass so
+///   follow-up coordinator stability, cooldown, and rate-cap state are
+///   exercised, then asserts the coordinator recorded `delta_history_queued`.
+/// - For `AwaitingConfirmation`, runs one extra requester maintenance pass
+///   while the offer is live before asserting the offer remains in
+///   `AwaitingConfirmation` (and that the coordinator recorded
+///   `delta_history_queued`).
 async fn drive_recovery_until_state(
     (requester, requester_cursor): (&mut AppClient, &mut usize),
     (coordinator, coordinator_cursor): (&mut AppClient, &mut usize),
@@ -709,6 +693,16 @@ async fn drive_recovery_until_state(
             boxed(|| requester.run_due_maintenance()).await.unwrap();
         }
     }
+    match target_state {
+        SiblingChatRecoveryState::Healed => {
+            boxed(|| deliver_new(coordinator, relay, coordinator_cursor)).await;
+            boxed(|| coordinator.run_due_maintenance()).await.unwrap();
+        }
+        SiblingChatRecoveryState::AwaitingConfirmation => {
+            boxed(|| requester.run_due_maintenance()).await.unwrap();
+        }
+        _ => {}
+    }
     assert_eq!(
         requester
             .group_recovery_status(chat)
@@ -719,15 +713,25 @@ async fn drive_recovery_until_state(
         Some(target_state),
         "requester must reach {target_state:?} within {max_rounds} rounds"
     );
-    let requester_slot_hex = own_slot(requester);
-    confirm_coordinator_commit_if_pending(
-        coordinator,
-        coordinator_cursor,
-        relay,
-        chat,
-        &requester_slot_hex,
-    )
-    .await;
+    if matches!(
+        target_state,
+        SiblingChatRecoveryState::Healed | SiblingChatRecoveryState::AwaitingConfirmation
+    ) {
+        let chat_hex = hex::encode(chat.as_slice());
+        let requester_slot_hex = own_slot(requester);
+        let coord = coordinator
+            .app
+            .account_storage(&coordinator.state.label)
+            .unwrap()
+            .app_storage()
+            .sibling_recovery_coordinator_state(&chat_hex, &requester_slot_hex)
+            .unwrap()
+            .expect("coordinator state must exist after recovery commit");
+        assert!(
+            coord.commit_id.is_some() && coord.delta_history_queued,
+            "coordinator must confirm recovery commit and queue delta history: {coord:?}"
+        );
+    }
 }
 
 /// Drive a full device-group-only round between `requester` (partitioned from
