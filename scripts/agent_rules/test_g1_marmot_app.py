@@ -285,6 +285,7 @@ class AgentsRouting(TreeTest):
         """)
         found = rules.check_agents_routing(self.root)
         self.assertEqual(len(found), 2, found)
+        self.assertEqual(rules.check(self.root), found)
         self.assertTrue(
             any("crates/marmot-app/AGENTS.md:1:" in f and "src/runtime/AGENTS.md" in f and "[marmot-app-agents-routing]" in f for f in found),
             found,

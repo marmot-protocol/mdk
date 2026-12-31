@@ -5,12 +5,13 @@ state `A`. For crate-wide invariants, global safety rules, Tier 1 approval gates
 see [`../../AGENTS.md`](../../AGENTS.md). Module paths below are relative to `crates/marmot-app/`.
 
 Nested and sibling module rules:
-- Device group, roster, sign-ins, sibling Welcomes & healing: [`device_group/AGENTS.md`](device_group/AGENTS.md)
-- Device pairing: [`device_pairing/AGENTS.md`](device_pairing/AGENTS.md)
+- Device group, roster, renames (`device_renames.rs`), security status (`device_security.rs`), sign-ins, sibling Welcomes & healing (`worker_due.rs`): [`device_group/AGENTS.md`](device_group/AGENTS.md)
+- Device pairing, moves (`device_group_moves.rs`), unlinked publish stop, and sign-out through siblings (`sign_out.rs`, `../unlinked_publish_gate.rs`): [`device_pairing/AGENTS.md`](device_pairing/AGENTS.md)
 - History recovery & coverage ledger: [`history_recovery/AGENTS.md`](history_recovery/AGENTS.md)
-- Backups & manual restore: [`../backup_archive/AGENTS.md`](../backup_archive/AGENTS.md)
-- Sealed history delivery & imports: [`../history_bundle/AGENTS.md`](../history_bundle/AGENTS.md)
+- Backups & manual restore (`backups.rs`, `backup_writer.rs`, `backup_restore.rs`): [`../backup_archive/AGENTS.md`](../backup_archive/AGENTS.md)
+- Sealed history delivery & imports (`chat_history.rs`, `history_delivery.rs`, `history_imports.rs`): [`../history_bundle/AGENTS.md`](../history_bundle/AGENTS.md)
 - Forensic audit capture (`audit_v5_probe.rs`, `audit_recovery.rs`): [`../audit_log/AGENTS.md`](../audit_log/AGENTS.md)
+- Inbox relay checks (`relay_checks.rs`): [`../../AGENTS.md#code-map-crate-root-and-shared-dependencies`](../../AGENTS.md#code-map-crate-root-and-shared-dependencies)
 
 ## Client seams and steady-state sync
 
@@ -171,7 +172,7 @@ Nested and sibling module rules:
   only the directory cache). Its continuation runs on the writer: it reads the route from the cache again, installs
   it with `replace_inbox_route`, and reports the outcome to the session (`finish_welcome_route_lookup`), which keeps a
   failed lookup's cause in its pacing; only a route releases the retry and wakes maintenance. It never touches a
-  Welcome's stored retry record. L1 and L2 as for the sign-in read, except that
+  Welcome's stored retry record. [L1 and L2 as for the sign-in read](device_group/AGENTS.md#sign-ins-removal-pq-pinning-and-compromise-warnings), except that
   cancellation stops waiting at once (shutdown gives the account's work only `WELCOME_WAVE_SHUTDOWN_WAIT`); the
   next client's session owes its own lookups.
 

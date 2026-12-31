@@ -4,11 +4,15 @@ Runtime orchestration, managed account workers, commands, and subscriptions. For
 rules, Tier 1 approval gates, features, and full verification reconciliation see [`../../AGENTS.md`](../../AGENTS.md).
 Module paths below are relative to `crates/marmot-app/`.
 
-Related module rules:
+Related module rules (read when editing the named files under `src/runtime/`):
 - Account setup / onboarding (`onboarding.rs`, `onboarding/`): [`onboarding/AGENTS.md`](onboarding/AGENTS.md)
+- Account worker `select!` fairness (`submission_yield_turns`), durable send turns, and seating/stopping `SpawnedRunner` (`account_worker.rs`): [`../client/history_recovery/AGENTS.md#rules`](../client/history_recovery/AGENTS.md#rules) (never let recovery-runner or native-admission turns at the loop top clear `submission_yield_turns`)
+- Off-worker Welcome waves, Welcome route lookups, fanout tails, and shared T1–T3 / L1–L3 task lifecycle rules (`account_worker/welcome_runs.rs`, `account_worker/welcome_route_lookups.rs`, `account_worker/fanout_tails.rs`, `account_worker/push_triggers.rs`): [`../client/AGENTS.md#welcomes-small-state-and-invitation-decisions`](../client/AGENTS.md#welcomes-small-state-and-invitation-decisions)
+- Off-worker sign-in slot reads, `WorkerInbox` FIFO, `PARKED_LIMIT`, `DEFERRED_COMMAND_LIMIT`, and sign-in read T1–T3 / L1–L2 (`account_worker/sign_in_reads.rs`, `account_worker/read_queue.rs`): [`../client/device_group/AGENTS.md#sign-ins-removal-pq-pinning-and-compromise-warnings`](../client/device_group/AGENTS.md#sign-ins-removal-pq-pinning-and-compromise-warnings)
 - Published read state `A` (`read_from_state`, `read_group_from_state`, `worker_fences.rs`): [`../client/AGENTS.md#published-read-state-a-and-worker-fences`](../client/AGENTS.md#published-read-state-a-and-worker-fences)
 - Media & idle housekeeping (`attachment_storage.rs`, `account_worker/attachments.rs`, `draft_files.rs`): [`../media/AGENTS.md`](../media/AGENTS.md)
 - Audit delivery tracker & status (`audit_tracker.rs`, `audit_delivery_status.rs`, `audit_otlp_delivery.rs`): [`../audit_log/AGENTS.md`](../audit_log/AGENTS.md)
+- Account worker inbox relay checks (`account_worker/relay_checks.rs`): [`../../AGENTS.md#code-map-crate-root-and-shared-dependencies`](../../AGENTS.md#code-map-crate-root-and-shared-dependencies)
 
 ## Rules
 
@@ -27,7 +31,7 @@ Related module rules:
   `avatar_access.rs` (bounded local native batches), `attachment_history.rs` (bounded local attachment discovery and
   shared-parser presentation), `attachment_access.rs` (read-only source-slot availability and verified local byte
   ranges), and `account_worker/attachments.rs` (durable attachment demand admission, fair background transfer capacity
-  and publication into the account's media store). Other runtime modules are listed in the Code map below. Keep `mod.rs` re-exporting the
+  and publication into the account's media store). Other runtime modules are listed in the Module map below. Keep `mod.rs` re-exporting the
   moved public types so `crate::runtime::Item` and the `marmot_app::...` paths stay stable.
 - Write each host operation that an account worker carries out in one place: as a documented `MarmotAppRuntime` method in
   the file of its feature, such as `runtime/devices.rs`. It asks the worker through the helpers in `runtime/commands.rs`
@@ -63,5 +67,7 @@ Related module rules:
 - Host reads added or moved in `src/runtime/*.rs` must stay in sync with
   [`docs/marmot-architecture/runtime-latency-telemetry.md`](../../../../docs/marmot-architecture/runtime-latency-telemetry.md)
   (`marmot-app-read-classes-doc`); run `just agent-rules-gate`.
-- Edits under `src/runtime/account_worker*` automatically un-skip slow recovery/retry/attachment tests in fast-mode
-  `just dependents-nextest`.
+- Slow `marmot-app` tests automatically un-skip in fast-mode `just dependents-nextest` per `FAST_MODE_SLOW_APP_TESTS`
+  in [`scripts/dependents_nextest.py`](../../../../scripts/dependents_nextest.py) (recovery/retry/delivery groups on
+  `account_worker*` and `event_routing.rs`; attachment-transfer tests specifically on `account_worker/attachments*` and
+  `src/media/`).

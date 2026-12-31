@@ -24,13 +24,13 @@ Read the module `AGENTS.md` matching the files you edit (module paths inside the
 
 | Change scope / paths | Read |
 | --- | --- |
-| `src/runtime/*` (orchestration, `AccountManager`, `account_worker/`, `subscriptions.rs`, `commands.rs`, presentation windows) | [`src/runtime/AGENTS.md`](src/runtime/AGENTS.md) |
+| `src/runtime/*` (orchestration, `AccountManager`, `account_worker/`, `subscriptions.rs`, `commands.rs`, presentation windows; also routes cross-cutting `account_worker` rules for `select!` fairness, Welcome waves, sign-in reads, and `relay_checks.rs`) | [`src/runtime/AGENTS.md`](src/runtime/AGENTS.md) |
 | `src/runtime/onboarding.rs`, `src/runtime/onboarding/*` (`SetupState`, `AccountSetup`, generated setup, teardown fence & lock order) | [`src/runtime/onboarding/AGENTS.md`](src/runtime/onboarding/AGENTS.md) |
-| `src/client/*` (`AppClient` seams, sync/cursor/ingress, routing, Welcome waves/lookups, `small_state.rs`, `invitation_decisions.rs`, published read state `A` in `read_state.rs`, `worker_fences.rs`) | [`src/client/AGENTS.md`](src/client/AGENTS.md) |
-| `src/client/device_group/*`, `device_group.rs`, `sign_ins.rs`, `device_removal.rs`, `peer_pq_keys.rs`, `compromise_warning.rs`, `account_pq_seed.rs`, `private_key_packages.rs`, `linked_device_chats.rs`, `link_chat_progress.rs`, `sibling_chat_gaps.rs`, `sibling_recovery.rs`, `device_heartbeats.rs`, `device_inactivity.rs` | [`src/client/device_group/AGENTS.md`](src/client/device_group/AGENTS.md) |
-| `src/client/device_pairing.rs`, `src/client/device_pairing/*` (device pairing protocol, host DTOs, live session, sign-out interaction) | [`src/client/device_pairing/AGENTS.md`](src/client/device_pairing/AGENTS.md) |
-| `src/client/history_recovery.rs`, `src/client/history_recovery/*` (`recovery_coverage`, `recovery_runner`, history floor, post-join fetch, history notices, epoch stall/backfill) | [`src/client/history_recovery/AGENTS.md`](src/client/history_recovery/AGENTS.md) |
-| `src/backup_archive.rs`, `src/backup_archive/*`, `src/client/backups.rs`, `src/client/backup_writer.rs`, `src/client/backup_restore.rs`, `src/tests/device_group/backup_restore.rs` | [`src/backup_archive/AGENTS.md`](src/backup_archive/AGENTS.md) |
+| `src/client/*` (`AppClient` seams, sync/cursor/ingress, routing, Welcome waves/lookups + `runtime/account_worker/{welcome_runs,welcome_route_lookups,fanout_tails}.rs`, `small_state.rs`, `invitation_decisions.rs`, published read state `A` in `read_state.rs`, `worker_fences.rs`) | [`src/client/AGENTS.md`](src/client/AGENTS.md) |
+| `src/client/device_group/*`, `device_group.rs`, `device_renames.rs`, `device_security.rs`, `sign_ins.rs`, `runtime/account_worker/sign_in_reads.rs`, `device_removal.rs`, `peer_pq_keys.rs`, `compromise_warning.rs`, `account_pq_seed.rs`, `private_key_packages.rs`, `linked_device_chats.rs`, `link_chat_progress.rs`, `sibling_chat_gaps.rs`, `sibling_recovery.rs`, `worker_due.rs`, `device_heartbeats.rs`, `device_inactivity.rs` | [`src/client/device_group/AGENTS.md`](src/client/device_group/AGENTS.md) |
+| `src/client/device_pairing.rs`, `src/client/device_pairing/*`, `src/client/device_group_moves.rs`, `src/client/sign_out.rs`, `src/unlinked_publish_gate.rs` (device pairing protocol, moves, host DTOs, live session, unlinked publish stop, sign-out through siblings) | [`src/client/device_pairing/AGENTS.md`](src/client/device_pairing/AGENTS.md) |
+| `src/client/history_recovery.rs`, `src/client/history_recovery/*`, `src/client/recovery.rs` (`recovery_coverage`, `recovery_runner`, history floor, post-join fetch, history notices, epoch stall/backfill, `account_worker` `select!` fairness) | [`src/client/history_recovery/AGENTS.md`](src/client/history_recovery/AGENTS.md) |
+| `src/backup_archive.rs`, `src/backup_archive/*`, `src/client/backups.rs`, `src/client/backup_writer.rs`, `src/client/backup_restore.rs`, `src/tests/device_group/backup_writer.rs`, `src/tests/device_group/backup_restore.rs` | [`src/backup_archive/AGENTS.md`](src/backup_archive/AGENTS.md) |
 | `src/history_bundle.rs`, `src/history_bundle/*`, `src/history_delivery.rs`, `src/client/chat_history.rs`, `src/client/history_delivery.rs`, `src/client/history_imports.rs` | [`src/history_bundle/AGENTS.md`](src/history_bundle/AGENTS.md) |
 | `src/media/*`, `src/runtime/attachment_storage.rs`, `src/runtime/account_worker/attachments.rs`, `src/runtime/draft_files.rs` | [`src/media/AGENTS.md`](src/media/AGENTS.md) |
 | `src/audit_log.rs`, `src/audit_log/*`, `src/audit_export_lifecycle.rs`, `src/client/audit_v5_probe.rs`, `src/client/audit_recovery.rs`, `src/runtime/audit_*.rs`, `src/observability_tests/*` | [`src/audit_log/AGENTS.md`](src/audit_log/AGENTS.md) |
@@ -165,7 +165,7 @@ Read the module `AGENTS.md` matching the files you edit (module paths inside the
   (mdk#2602).
 - Keep `MarmotAppRuntime::shutdown_and_close` the one terminal teardown for hosts whose process can be suspended: it
   closes admission, closes every SQLite database and releases the root runtime lease first, then gives graceful worker
-  cleanup a bounded budget (Welcome waves get L3's bound there, never ahead of the close). The terminal operation must outlive cancellation of its caller. `shutdown` alone does not
+  cleanup a bounded budget (Welcome waves get [L3's bound](src/client/AGENTS.md#welcomes-small-state-and-invitation-decisions) there, never ahead of the close). The terminal operation must outlive cancellation of its caller. `shutdown` alone does not
   release file locks. Register every resource that can hold a lock in the root with `root_closers` while holding
   `begin_storage_open` admission (the engine's own `session.sqlite` connection included); `close_storage` closes that
   registry, not the handle caches. Closing is terminal — do not add a path that transparently reopens a database
@@ -296,8 +296,7 @@ Reconcile these crate-specific obligations that `scripts/verify_plan.py` leaves 
   `just binding-docs-gate` / `just c-parity-gate` when binding surfaces change — plus human approval for Tier 1 API or
   behavior changes.
 - **Fast-mode slow-test un-skipping:** `just dependents-nextest` automatically re-enables slow `marmot-app` timer/multi-device
-  tests when you touch their owning modules (`src/runtime/account_worker*`, `src/client/history_recovery*`,
-  `src/client/recovery.rs`, `src/runtime/onboarding*`, `src/tests/device_pairing/`, `src/media/`, `src/client/sync*`,
-  `src/tests.rs`), and runs `configuration::` in `marmot-app-tests` on `src/{config,deployment,notifications}.rs` edits.
+  tests for the owning paths listed in `FAST_MODE_SLOW_APP_TESTS` in [`scripts/dependents_nextest.py`](../../scripts/dependents_nextest.py),
+  and runs `configuration::` in `marmot-app-tests` on `src/{config,deployment,notifications}.rs` edits.
 - **Async test flavor, stack headroom, and test relays:** See [`tests/AGENTS.md`](tests/AGENTS.md) (also enforced by
   `just agent-rules-gate`).

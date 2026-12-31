@@ -50,7 +50,8 @@ only waiters already registered, so a fixture signal either uses `notify_one`'s 
 - `scripts/verify_plan.py` scopes edits under `tests/` to `marmot-app-tests` and does not infer `marmot-app`
   test-owner filters or `--features otlp-export` automatically. Run feature-gated integration tests explicitly:
   - `cargo nextest run -p marmot-app-tests --test app -E 'test(/^partial_sync_summary::/)' --features test-policy-overrides`
-  - `cargo nextest run -p marmot-app-tests --test relay_telemetry_otlp --features otlp-export`
+  - `cargo nextest run -p marmot-app-tests --test relay_telemetry_otlp --features otlp-export` (see also
+    [`../src/audit_log/AGENTS.md`](../src/audit_log/AGENTS.md) for relay-telemetry and OTLP exporter rules)
   - `just flake-stress marmot-app-tests 'test(=<name>)' 5` (for tests enabled under `Justfile` `test-features`; use a
     plain `cargo nextest run -p marmot-app-tests --features otlp-export ...` for `otlp-export` tests).
 - Run `just agent-rules-gate` after adding or changing tests to verify `marmot-app-tokio-test-flavor`,
