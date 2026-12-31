@@ -1284,8 +1284,13 @@ pub struct AppClient {
     pub(crate) upload_holds: upload_holds::UploadHolds,
     /// Each chat's latest key rotation its user asked for, which waits for no
     /// upload. It may be one that was open already and kept its own trigger;
-    /// only such a one waits for uploads again after a restart.
-    pub(crate) requested_rotations: HashMap<GroupId, MessageId>,
+    /// only such a one waits for uploads again after a restart. Boxed to keep
+    /// `AppClient` within its stack-headroom budget (mdk#3294).
+    #[expect(
+        clippy::box_collection,
+        reason = "keep AppClient within its 4608-byte stack-headroom budget (mdk#3294)"
+    )]
+    pub(crate) requested_rotations: Box<HashMap<GroupId, MessageId>>,
     pub(crate) state: AccountState,
     /// O(1) membership index over `state.seen_events`, kept in lockstep by
     /// `remember_seen_event` (which removes pruned ring entries from it).
