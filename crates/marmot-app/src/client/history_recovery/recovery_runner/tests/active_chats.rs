@@ -947,6 +947,157 @@ async fn an_unrouted_event_of_the_first_window_ends_its_own_chat() {
             _ => None,
         });
     assert_eq!(unrouted_proved_secs, Some(0));
+    let unrouted_unit = gaps.account.unit(&gaps.routes[1], RELAY);
+    assert_eq!(unrouted_unit.slice_width_seconds, None);
+}
+
+/// A chat that finished in Window 1 is not asked in a later cap-learning
+/// window, so its persisted `observed_cap` stays unchanged while the asked
+/// chat persists the learned cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_route_does_not_inherit_a_later_windows_learned_cap() {
+    let gaps = TwoGaps::new(2);
+    gaps.account
+        .live_boundary(&gaps.routes[0], RELAY, gaps.recent(), gaps.t0 - 1);
+    let mut relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(spread([2; 32], gaps.recent(), gaps.t0, 30))
+        .with_group_batching();
+    relay.published = None;
+    relay.cap = 20;
+    let relay = relay.build();
+    let host = gaps.host(&relay);
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    let asked = relay.batch_queries();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].nostr_group_ids, [[2; 32]]);
+    let done_unit = gaps.account.unit(&gaps.routes[0], RELAY);
+    let asked_unit = gaps.account.unit(&gaps.routes[1], RELAY);
+    assert_eq!(done_unit.observed_cap, None);
+    assert_eq!(asked_unit.observed_cap, Some(20));
+}
+
+/// Local transport shutdown cutting a later batch request audits `Cancelled`
+/// rather than `Disconnected` or `TimedOut`, while earlier progress settles as
+/// `Advanced` and the later window stays owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_request_cut_by_transport_shutdown_audits_cancelled() {
+    let gaps = TwoGaps::new(2);
+    let old = event([2; 32], gaps.floor + HOUR);
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![old])
+        .with_group_batching()
+        .build();
+    relay.gate.hold_from(1);
+    let host = gaps.host(&relay);
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    let (outcome, ()) = tokio::join!(async { ran(runner.step().await).outcome }, async {
+        wait_until("second batch request", WAIT, || relay.gate.waiting() == 1).await;
+        host.transport_stopping.store(true, Ordering::SeqCst);
+        relay.set_reachable(false);
+        relay.gate.open();
+    });
+
+    assert_eq!(outcome, Outcome::Advanced);
+    assert_eq!(relay.batch_queries().len(), 2);
+    assert_eq!(gaps.account.staged_events(&gaps.routes[1]), 1);
+    let health = gaps.account.app.recovery_relay_health(RELAY).unwrap();
+    assert!(health.is_none_or(|health| health.unreachable_streak == 0));
+    let audits = fetched_audits(&host);
+    for route in &gaps.routes {
+        assert_eq!(gaps.debt(route), [range(gaps.recent(), gaps.t0 - 1)]);
+        let (audit_outcome, end, _, _) = audits[&route_obligation(route)];
+        assert_eq!(audit_outcome, RecoveryRunnerOutcome::Advanced);
+        assert_eq!(end, RecoveryRunnerFetchEnd::Cancelled);
+    }
+}
+
+/// When the upfront `charge_batch_bytes` savepoint fails during a proven
+/// batch, per-route savepoints charge their own shares without double-charging
+/// any route, and the remaining unattributed account wire bytes (both
+/// later-request bytes and any rolled-back sibling's share) are still charged
+/// to the account's rolling hour.
+// Paused as `a_slow_comparison_leaves_its_fetch_time_to_finish`.
+#[tokio::test(start_paused = true)]
+async fn a_failed_batch_byte_charge_still_charges_unattributed_account_bytes() {
+    // 1. Upfront batch charge fails on `account_recovery_budget`, then both
+    //    per-route savepoints succeed and the remaining silent later-window
+    //    bytes are charged to the account only.
+    {
+        let gaps = TwoGaps::new(2);
+        let ev1 = event([1; 32], gaps.floor + HOUR);
+        let ev2 = event([2; 32], gaps.floor + 2 * HOUR);
+        let ev1_bytes = ev1.as_json().len() as u64;
+        let ev2_bytes = ev2.as_json().len() as u64;
+        let unattributed = 3_000u64;
+        let total_bytes = ev1_bytes + ev2_bytes + unattributed;
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![ev1, ev2])
+            .with_group_batching()
+            .interruptible(unattributed)
+            .build();
+        relay.gate.hold_from(1);
+        let host = gaps.host(&relay);
+        let faults = gaps.account.fault_connection();
+        faults
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_upfront_batch_bytes BEFORE INSERT ON account_recovery_budget
+                 WHEN NEW.event_bytes = {total_bytes}
+                 BEGIN SELECT RAISE(ABORT, 'injected upfront batch byte fault'); END;"
+            ))
+            .unwrap();
+        let (mut runner, _handle) = runner(&host, test_policy());
+
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        let now = gaps.clock.now();
+        assert_eq!(gaps.account.usage(now).event_bytes, total_bytes);
+        assert_route_bytes(&gaps.account, &gaps.routes[0], now, ev1_bytes);
+        assert_route_bytes(&gaps.account, &gaps.routes[1], now, ev2_bytes);
+    }
+
+    // 2. A route-budget fault on route 2 fails both the upfront batch charge
+    //    and route 2's per-route savepoint; route 1 charges its share once and
+    //    the account-only fallback covers both route 2's rolled-back share and
+    //    the silent later-window bytes.
+    {
+        let gaps = TwoGaps::new(2);
+        let ev1 = event([1; 32], gaps.floor + HOUR);
+        let ev2 = event([2; 32], gaps.floor + 2 * HOUR);
+        let ev1_bytes = ev1.as_json().len() as u64;
+        let ev2_bytes = ev2.as_json().len() as u64;
+        let unattributed = 3_000u64;
+        let total_bytes = ev1_bytes + ev2_bytes + unattributed;
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![ev1, ev2])
+            .with_group_batching()
+            .interruptible(unattributed)
+            .build();
+        relay.gate.hold_from(1);
+        let host = gaps.host(&relay);
+        let faults = gaps.account.fault_connection();
+        faults
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_g2_route_bytes BEFORE INSERT ON account_recovery_route_budget
+                 WHEN NEW.route_id = x'{}' AND NEW.event_bytes > 0
+                 BEGIN SELECT RAISE(ABORT, 'injected g2 route byte fault'); END;",
+                hex::encode([2u8; 32])
+            ))
+            .unwrap();
+        let (mut runner, _handle) = runner(&host, test_policy());
+
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        let now = gaps.clock.now();
+        assert_eq!(gaps.account.usage(now).event_bytes, total_bytes);
+        assert_route_bytes(&gaps.account, &gaps.routes[0], now, ev1_bytes);
+        assert_route_bytes(&gaps.account, &gaps.routes[1], now, 0);
+        assert_eq!(
+            gaps.debt(&gaps.routes[0]),
+            [range(gaps.recent(), gaps.t0 - 1)]
+        );
+        assert_eq!(gaps.debt(&gaps.routes[1]).len(), 2);
+    }
 }
 
 /// Stopping during the inter-request delay (by quantum deadline or by pausing

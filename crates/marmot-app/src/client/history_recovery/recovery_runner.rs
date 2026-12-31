@@ -1932,6 +1932,7 @@ impl<H: RunnerHost> LaneContext<H> {
                             true
                         };
                         let mut outcomes = Vec::with_capacity(entries.len());
+                        let mut charged_account_bytes = 0u64;
                         for (entry, staged_input) in entries.iter().zip(&staged_routes) {
                             let res = turn.app.with_savepoint(|| {
                                 quantum::stage_and_settle_batch_route(
@@ -1942,7 +1943,17 @@ impl<H: RunnerHost> LaneContext<H> {
                                     &policy,
                                 )
                             });
+                            if !batch_bytes_charged && res.is_ok() {
+                                charged_account_bytes = charged_account_bytes
+                                    .saturating_add(staged_input.fetched_bytes);
+                            }
                             outcomes.push(res);
+                        }
+                        if !batch_bytes_charged {
+                            let unattributed = batch_bytes.saturating_sub(charged_account_bytes);
+                            if unattributed > 0 {
+                                charge_batch_bytes(turn, unattributed, &[]);
+                            }
                         }
                         Ok::<_, StorageError>(outcomes)
                     })

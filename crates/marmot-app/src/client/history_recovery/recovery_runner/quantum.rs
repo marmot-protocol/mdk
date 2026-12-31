@@ -108,9 +108,11 @@ pub(super) struct QuantumReport {
     pub(super) proved_events: u64,
     /// Events in the relay's answers the runner read (answered slices,
     /// proved seconds, fetched ids), whatever became of them; and those of
-    /// them newly staged (not seen or staged before). For the audit. A second
-    /// the relay could not prove hands over no events, so its reads count
-    /// only in the bytes charged.
+    /// them newly staged (not seen or staged before). For the audit. Events
+    /// returned in capped slice answers still count in `events_fetched` even
+    /// when withheld from staging, whereas a follow-up `fetch_second` proof
+    /// attempt that returns unproven or inconclusive hands over no events and
+    /// contributes only to the bytes charged.
     pub(super) events_fetched: u64,
     pub(super) events_staged: u64,
     /// The most seconds a request in its last range could span at the width the
@@ -779,6 +781,7 @@ struct BatchMember {
     uncovered_bytes: u64,
     proved_events: u64,
     delta: u64,
+    observed_cap: Option<u32>,
     requests: u32,
     answers: u32,
     /// As [`BatchRouteStage::end`], [`BatchRouteStage::audit_end`],
@@ -1047,6 +1050,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             uncovered_bytes: 0,
             proved_events: 0,
             delta: entry.plan.delta,
+            observed_cap: entry.plan.observed_cap,
             requests: 0,
             answers: 0,
             end: SweepEnd::Finished,
@@ -1062,8 +1066,6 @@ pub(super) async fn run_batch<H: RunnerHost>(
     };
     let mut suppression = BatchSuppression::None;
     let mut relay_wait_until: Option<Instant> = None;
-    // The cap a later reply showed on a relay that publishes none.
-    let mut later_cap = None;
     let mut first = true;
     loop {
         let asked: Vec<usize> = (0..members.len())
@@ -1140,6 +1142,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
                     member.fetched_bytes = member.fetched_bytes.saturating_add(share);
                     if !first {
                         member.uncovered_bytes = member.uncovered_bytes.saturating_add(share);
+                        member.observed_cap = member.observed_cap.max(learned_cap);
                         member.audit_end = if window.since == window.until {
                             RecoveryRunnerFetchEnd::SaturatedSecond
                         } else {
@@ -1149,7 +1152,6 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 }
                 if !first {
                     suppression = BatchSuppression::Units(units);
-                    later_cap = learned_cap;
                     break;
                 }
                 let batch_bytes = batch_bytes();
@@ -1207,8 +1209,14 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 break;
             }
             BatchReply::Failed { end, .. } => {
+                let audit_end =
+                    if matches!(end, SweepEnd::Unreachable(_)) && host.transport_stopping() {
+                        SweepEnd::Cancelled
+                    } else {
+                        end
+                    };
                 for &index in &asked {
-                    members[index].audit_end = audit::sweep_end(end);
+                    members[index].audit_end = audit::sweep_end(audit_end);
                 }
                 // Settling earlier progress clears the relay's cooldown, so
                 // wait out the configured backoff within the quantum cap and
@@ -1268,7 +1276,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
                         member.end = partial_end;
                     }
                 }
-            } else if grows {
+            } else if grows && member.stop.is_none() {
                 member.delta = member
                     .delta
                     .saturating_mul(2)
@@ -1307,7 +1315,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
 
     let batch_bytes = meter.bytes.into_inner();
     let mut routes = Vec::with_capacity(entries.len());
-    for (entry, member) in entries.iter().zip(members) {
+    for member in members {
         routes.push(BatchRouteStage {
             requests: member.requests,
             answers: member.answers,
@@ -1323,7 +1331,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             events_fetched: member.events_fetched,
             deliveries: member.deliveries,
             delta: member.delta,
-            observed_cap: entry.plan.observed_cap.max(later_cap),
+            observed_cap: member.observed_cap,
             end: member.end,
             audit_end: member.audit_end,
             stop: member.stop,
