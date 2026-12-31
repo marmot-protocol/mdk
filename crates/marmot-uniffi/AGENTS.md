@@ -68,7 +68,8 @@ Expose `marmot-app` behavior through bindings, following [MDK's host boundary](.
   tasks; see README.md#threading-model.
 - Android consumers must call `MarmotAndroid.initialize(context)` before constructing `Marmot` (Keystore JNI via
   `ndk-context`).
-- Android `arm64-v8a` and `x86_64` JNI libraries are linked with 16 KB ELF load alignment
+- Android JNI libraries build with `--crate-type cdylib` (enabling thin LTO), `CARGO_PROFILE_RELEASE_STRIP=symbols`,
+  and `-Wl,--icf=safe`; `arm64-v8a` and `x86_64` also link with 16 KB ELF load alignment
   (`-Wl,-z,max-page-size=16384` and `-Wl,-z,common-page-size=16384`) through extra flags on the final
   library `cargo rustc` invocation, so configured Cargo rustflags are left in place. 32-bit ABIs keep the
   NDK default page size.
@@ -77,8 +78,9 @@ Expose `marmot-app` behavior through bindings, following [MDK's host boundary](.
 - Build and validate an Apple artifact against the same deployment target. Objects compiled under
   `MACOSX_DEPLOYMENT_TARGET` / `IPHONEOS_DEPLOYMENT_TARGET` report exactly that minimum, and the validators fail on a
   minimum *newer* than expected, so validating against a lower number fails. macOS publishes at `15.0`.
-- Package Apple static libraries as native objects. Apple Cargo invocations set target-scoped
-  `-C embed-bitcode=no` (iOS rustc defaults to embedding bitcode). After cargo writes each `.a`,
+- Package Apple static libraries as native objects. Apple target invocations build with `--crate-type staticlib`
+  (without `lib` or `-C embed-bitcode=no`) so thin LTO consumes workspace and dependency bitcode directly.
+  After cargo writes each `.a`,
   `release-profile-archive.py --sanitize` removes leftover `__LLVM` / `__bitcode` segments and
   MH_OBJECT section-level `__LLVM` leftovers from every member, including toolchain
   `compiler_builtins` objects; it does not skip names or accept raw LLVM bitcode.

@@ -22,8 +22,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # https://github.com/rust-lang/rust/issues/157750
 # Revisit after upgrading the pinned Rust toolchain (fix: rust-lang/rust#158410).
 # Remove only after the default optimized shared/static smoke passes without it.
+# On Linux/BSD, strip residual std DWARF while keeping `.symtab`.
 if [[ "$(uname -s)" == "Darwin" ]]; then
     export CARGO_PROFILE_RELEASE_STRIP=none
+else
+    export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 fi
 
 # pledge forbids mlock/munlock. OpenBSD concealed allocations exclude SQLite
@@ -74,7 +77,7 @@ fi
 if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
   FEATURE_ARGS+=(--features app-performance-telemetry)
 fi
-cargo rustc --release --locked -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+cargo rustc --release --locked -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
 # Darwin has no libdl: dlopen lives in libSystem.
 case "$(uname -s)" in

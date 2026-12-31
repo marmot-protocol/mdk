@@ -4,7 +4,7 @@
     "crates/marmot-c-bindgen/src/surface.rs": "ffeca2533e5f4dcd26d7d9cbd62ac5567b003768d11433dbc686bb61d757aa17",
     "crates/marmot-uniffi-macros/Cargo.toml": "72b00e58ca99bd0331dd7ab0bee8d1c8b4ea3a5ad2e98d1d915c13208d3e474e",
     "crates/marmot-uniffi-macros/src/lib.rs": "78855093edacc7c04fb2304c2fa147b094924c32c4020533531d65d4f677545e",
-    "crates/marmot-uniffi/Cargo.toml": "bcb84a72f9d5378dec715dadb6087f28b7df14ce0f57310c3f26a2cf37270f3d",
+    "crates/marmot-uniffi/Cargo.toml": "e08dc2cf51230e8ab935a50165ed8b7d7fe3050641fab7df4fdf506f371d3fda",
     "crates/marmot-uniffi/src/commands/account.rs": "134d66455e3104b044cda3e10353dfd557f5bfe7c446f013250d6fc940c05724",
     "crates/marmot-uniffi/src/commands/account_attachment_history.rs": "b48cce344d177f853ce9e2929f42f4a68f37f4e31613f21c1b1d47000e404785",
     "crates/marmot-uniffi/src/commands/attachment_access.rs": "341813865978de0725d5b6a9fb0e74e304fa6538e5fa9f28bac184f488521f73",

@@ -222,7 +222,7 @@ if [[ "$MODE" != native ]]; then
   # The host dylib must keep its symbol table: uniffi-bindgen's library mode
   # reads the uniffi metadata through it. Strip only the Android target builds
   # below, never this host build.
-  RUSTFLAGS="" cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  RUSTFLAGS="" cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Kotlin bindings"
   RUSTFLAGS="" cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
@@ -253,21 +253,24 @@ for abi in $ANDROID_ABIS; do
   target="$(abi_to_target "$abi")"
   echo "==> Building Android target $target ($abi)"
   configure_android_toolchain "$NDK_DIR" "$HOST_TAG" "$target"
-  # 16 KB alignment belongs on the final JNI link of the 64-bit ABIs. Extra
-  # `cargo rustc` flags after `--` are appended after Cargo's selected
-  # rustflags source and do not replace build.rustflags or target rustflags.
+  # Safe identical-code folding (`--icf=safe`) applies to every Android NDK
+  # (`lld`) link, and 16 KB alignment belongs on the final JNI link of the
+  # 64-bit ABIs. Extra `cargo rustc` flags after `--` are appended after
+  # Cargo's selected rustflags source and do not replace build.rustflags or
+  # target rustflags.
   (
-    cargo_cmd=(cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib,staticlib,lib)
+    cargo_cmd=(cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib)
     if ((${#FEATURE_ARGS[@]})); then
       cargo_cmd+=("${FEATURE_ARGS[@]}")
     fi
+    rustc_args=(-C link-arg=-Wl,--icf=safe)
     if [[ "$abi" == "arm64-v8a" || "$abi" == "x86_64" ]]; then
-      cargo_cmd+=(
-        --
+      rustc_args+=(
         -C link-arg=-Wl,-z,max-page-size=16384
         -C link-arg=-Wl,-z,common-page-size=16384
       )
     fi
+    cargo_cmd+=(-- "${rustc_args[@]}")
     CARGO_PROFILE_RELEASE_STRIP=symbols "${cargo_cmd[@]}"
   )
   rm -rf "${JNI_OUT_DIR:?}/$abi"

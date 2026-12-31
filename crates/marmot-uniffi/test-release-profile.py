@@ -33,13 +33,13 @@ profile_json = load("release_profile_json", HERE / "release-profile-json.py")
 archive = load("release_profile_archive", HERE / "release-profile-archive.py")
 
 CANONICAL = {
-    "opt_level": "3",
+    "opt_level": "s",
     "debug": "0",
     "debug_assertions": False,
     "overflow_checks": False,
     "lto": "thin",
     "codegen_units": 1,
-    "panic": "unwind",
+    "panic": "abort",
     "strip": "none",
 }
 BASELINE_CONTROL = {"lto": False, "codegen_units": 16}
@@ -238,16 +238,22 @@ class ReleaseProfileTests(unittest.TestCase):
     def test_root_and_canonical_thin_parity(self):
         cargo = tomllib.loads((ROOT / "Cargo.toml").read_text())
         release = cargo["profile"]["release"]
+        self.assertEqual(release["opt-level"], "s")
         self.assertEqual(release["lto"], "thin")
         self.assertEqual(release["codegen-units"], 1)
         self.assertEqual(release["strip"], "none")
+        # Root [profile.release] keeps default unwind for marmot-c and release tests.
         self.assertNotIn("panic", release)
+        hot_packages = release.get("package", {})
+        for pkg in ("libsqlite3-sys", "openmls", "ring", "libcrux-ml-kem", "libcrux-ml-dsa", "ml-dsa"):
+            self.assertEqual(hot_packages.get(pkg, {}).get("opt-level"), 3, pkg)
         env = env_file_values(HERE / "marmotkit-release-profile.env")
+        self.assertEqual(env["CARGO_PROFILE_RELEASE_OPT_LEVEL"], "s")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_LTO"], "thin")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "1")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_STRIP"], "none")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_DEBUG"], "0")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_PANIC"], "unwind")
+        self.assertEqual(env["CARGO_PROFILE_RELEASE_PANIC"], "abort")
         self.assertEqual(profile_json.profile_from_env(env), CANONICAL)
         self.assertNotEqual(CANONICAL["lto"], BASELINE_CONTROL["lto"])
         self.assertNotEqual(CANONICAL["codegen_units"], BASELINE_CONTROL["codegen_units"])
@@ -273,7 +279,8 @@ class ReleaseProfileTests(unittest.TestCase):
             + (HERE / "apple-xcframework.sh").read_text()
         )
         self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", apple)
-        self.assertIn("embed-bitcode=no", apple)
+        self.assertNotIn("-C embed-bitcode=no\n", apple)
+        self.assertNotIn("CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS", apple)
         self.assertIn("release-profile-archive.py\" --sanitize", apple)
         self.assertNotIn("whitelist", apple.lower())
         self.assertIn("Do not skip", apple)
@@ -290,7 +297,7 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertIs(parsed["lto"], False)
         self.assertEqual(parsed["codegen_units"], 16)
         self.assertEqual(parsed["strip"], "none")
-        self.assertEqual(parsed["panic"], "unwind")
+        self.assertEqual(parsed["panic"], "abort")
         encoded = json.loads(profile_json.profile_json(control))
         self.assertIs(encoded["lto"], False)
 
@@ -449,6 +456,8 @@ class ReleaseProfileTests(unittest.TestCase):
             "from pathlib import Path\n"
             f"log = Path({str(log)!r})\n"
             "entry = {'argv': sys.argv[1:], 'strip': os.environ.get('CARGO_PROFILE_RELEASE_STRIP'),"
+            " 'opt_level': os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL'),"
+            " 'panic': os.environ.get('CARGO_PROFILE_RELEASE_PANIC'),"
             " 'lto': os.environ.get('CARGO_PROFILE_RELEASE_LTO'),"
             " 'codegen': os.environ.get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS'),"
             " 'rustflags': os.environ.get('RUSTFLAGS'),"
@@ -526,31 +535,38 @@ class ReleaseProfileTests(unittest.TestCase):
         generate = [row for row in records if row["argv"][:1] == ["run"]]
         self.assertEqual(len(host), 1)
         self.assertEqual(host[0]["strip"], "none")
+        self.assertEqual(host[0]["opt_level"], "s")
+        self.assertEqual(host[0]["panic"], "abort")
         self.assertEqual(host[0]["lto"], "thin")
         self.assertEqual(host[0]["codegen"], "1")
         self.assertEqual(len(android), 4)
         for row in android:
             self.assertEqual(row["strip"], "symbols")
+            self.assertEqual(row["opt_level"], "s")
+            self.assertEqual(row["panic"], "abort")
             self.assertEqual(row["lto"], "thin")
             self.assertEqual(row["codegen"], "1")
         self.assertEqual(len(generate), 1)
         self.assertNotIn("max-page-size", json.dumps(host[0]["target_rustflags"]))
         self.assertFalse(host[0]["rustflags"])
         for row in host + android:
-            # Without `lib` in the set Cargo applies thin LTO and the shipped bytes change.
-            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib,staticlib,lib")
+            # Drop `lib` from --crate-type so Cargo runs real thin LTO.
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib")
         for row in android:
             self.assertEqual(row["argv"][0], "rustc")
             triple = row["argv"][row["argv"].index("--target") + 1]
+            split = row["argv"].index("--")
             if triple in {"aarch64-linux-android", "x86_64-linux-android"}:
-                split = row["argv"].index("--")
                 self.assertEqual(row["argv"][split + 1:], [
+                    "-C", "link-arg=-Wl,--icf=safe",
                     "-C", "link-arg=-Wl,-z,max-page-size=16384",
                     "-C", "link-arg=-Wl,-z,common-page-size=16384",
                 ])
                 self.assertNotIn("max-page-size", json.dumps(row["target_rustflags"]))
             else:
-                self.assertNotIn("--", row["argv"])
+                self.assertEqual(row["argv"][split + 1:], [
+                    "-C", "link-arg=-Wl,--icf=safe",
+                ])
                 self.assertNotIn("max-page-size", json.dumps(row))
                 self.assertFalse(row["rustflags"])
         self.assertTrue((crate / "output/android/kotlin/dev/ipf/marmotkit/marmot_uniffi.kt").is_file())
@@ -663,6 +679,8 @@ class ReleaseProfileTests(unittest.TestCase):
             f"log = Path({str(log)!r})\n"
             f"native = Path({str(self.root / (script + '-native.a'))!r}).read_bytes()\n"
             "entry = {'argv': sys.argv[1:], 'strip': os.environ.get('CARGO_PROFILE_RELEASE_STRIP'),"
+            " 'opt_level': os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL'),"
+            " 'panic': os.environ.get('CARGO_PROFILE_RELEASE_PANIC'),"
             " 'lto': os.environ.get('CARGO_PROFILE_RELEASE_LTO'),"
             " 'codegen': os.environ.get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS'),"
             " 'ios_rustflags': os.environ.get('CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS'),"
@@ -704,27 +722,27 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertGreaterEqual(len(builds), 1 + len(extras["targets"]))
         for row in records:
             self.assertEqual(row["strip"], "none")
+            self.assertEqual(row["opt_level"], "s")
+            self.assertEqual(row["panic"], "abort")
             self.assertEqual(row["lto"], "thin")
             self.assertEqual(row["codegen"], "1")
             self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", " ".join(row["argv"]))
         target_builds = [row for row in builds if "--target" in row["argv"]]
+        host_builds = [row for row in builds if "--target" not in row["argv"]]
         self.assertEqual(len(target_builds), len(extras["targets"]))
-        for row in builds:
-            # Without `lib` in the set Cargo applies thin LTO, which rejects -C embed-bitcode=no.
-            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib,staticlib,lib")
+        self.assertGreaterEqual(len(host_builds), 1)
+        for row in host_builds:
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib")
         for row in target_builds:
+            # Drop `lib` so Cargo applies real thin LTO and omits -C embed-bitcode=no.
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "staticlib")
             triple = row["argv"][row["argv"].index("--target") + 1]
-            if triple == "aarch64-apple-ios":
-                self.assertIn("embed-bitcode=no", row["ios_rustflags"] or "")
-            elif triple == "aarch64-apple-ios-sim":
-                self.assertIn("embed-bitcode=no", row["ios_sim_rustflags"] or "")
-            elif triple == "aarch64-apple-darwin":
-                self.assertIn("embed-bitcode=no", row["darwin_rustflags"] or "")
+            self.assertNotIn("embed-bitcode=no", row["ios_rustflags"] or "")
+            self.assertNotIn("embed-bitcode=no", row["ios_sim_rustflags"] or "")
+            self.assertNotIn("embed-bitcode=no", row["darwin_rustflags"] or "")
+            if triple == "aarch64-apple-darwin":
                 self.assertIn("link-arg=-mmacosx-version-min=", row["darwin_rustflags"] or "")
         self.assertEqual(len(generate), 1)
-        # On Apple Silicon the host and distribution target share a triple.
-        # Cargo applies target rustflags even without --target, so exporting
-        # embed-bitcode=no globally breaks the thin-LTO bindgen executable.
         host_commands = [row for row in records if "--target" not in row["argv"]]
         for row in host_commands:
             self.assertNotIn("embed-bitcode=no", row["darwin_rustflags"] or "")
