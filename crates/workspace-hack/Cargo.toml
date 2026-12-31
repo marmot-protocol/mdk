@@ -77,7 +77,8 @@ regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 sec1 = { version = "0.8", features = ["ctutils", "pem", "std", "subtle"] }
-secp256k1 = { version = "0.30" }
+secp256k1 = { version = "0.30", features = ["lowmemory"] }
+secp256k1-sys = { version = "0.10", default-features = false, features = ["lowmemory", "std"] }
 serde = { version = "1", features = ["alloc", "derive"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip"] }
