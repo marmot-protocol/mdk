@@ -1685,6 +1685,10 @@ pub struct AppClient {
     /// One-shot failure of pre-commit external founding sibling stock claim.
     #[cfg(test)]
     pub(crate) fail_next_founding_sibling_claim: bool,
+    /// One-shot transient storage lookup failure inside
+    /// `settle_sibling_welcome_carriers`, before clearing stored carriers.
+    #[cfg(test)]
+    pub(crate) fail_next_sibling_welcome_carrier_lookup: bool,
     /// One-shot pre-batch failure hook triggered when `outcome.confirmed_batches`
     /// equals the target count, for testing pre-batch error handling inside
     /// durable batched invite plans.

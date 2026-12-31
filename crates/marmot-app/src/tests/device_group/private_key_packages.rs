@@ -4394,3 +4394,201 @@ async fn delayed_relay_refusal_of_sibling_welcome_backs_off_and_preserves_histor
     devices.phone.run_due_maintenance().await.unwrap();
     assert!(devices.phone.state_group_record(&chat).is_some());
 }
+
+/// When a terminal relay refusal hits one transient carrier lookup failure
+/// inside `settle_sibling_welcome_carriers`, `send_device_group_event_at`
+/// returns `Ok(false)` and `send_owed_sibling_welcomes` clears the exact
+/// stored carrier. The 60-second retry delay must be recorded once, enforced
+/// until the window elapses, and not double-counted when retained bookkeeping
+/// replays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusal_with_transient_carrier_lookup_failure_records_60s_backoff_once() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _group, [chat]) =
+        tagging_devices_with_chats_and_clock::<1>(Some(clock.clone())).await;
+    add_the_phone_unpublished(&mut devices, &chat).await;
+    let [pending] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+
+    devices.relay.reject_next_publish();
+    devices.laptop.fail_next_sibling_welcome_carrier_lookup = true;
+    let before_refusal = devices.laptop.wall_now_seconds();
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+
+    assert!(
+        !devices.laptop.fail_next_sibling_welcome_carrier_lookup,
+        "injected carrier lookup failure must have fired during drain observation"
+    );
+    let [refused] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    assert_eq!(
+        refused.carrier, None,
+        "exact-record fallback update must clear the refused carrier"
+    );
+    assert!(devices.laptop.sibling_welcome_carriers.is_empty());
+    let (attempts, retry_at) = devices
+        .laptop
+        .sibling_welcome_retry_at
+        .get(&pending.id)
+        .copied()
+        .expect("refusal clearing the carrier must record retry backoff");
+    assert_eq!(attempts, 1);
+    assert_eq!(retry_at, before_refusal.saturating_add(60));
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (false, Some(retry_at)),
+        "backed-off Welcome must report the 60 s wake timestamp instead of owed"
+    );
+
+    // An immediate pass during the 60 s backoff window must not republish.
+    let published_during_backoff = published_count(&devices.relay);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&devices.relay),
+        published_during_backoff,
+        "immediate pass during 60 s backoff must not republish"
+    );
+
+    // Replaying retained refusal bookkeeping must succeed without double-counting
+    // the recorded retry attempt.
+    assert!(
+        !devices.laptop.pending_applied_effects.is_empty(),
+        "failed carrier lookup must retain the drained refusal batch for replay"
+    );
+    devices.laptop.drain_pending_session_events().await.unwrap();
+    assert!(devices.laptop.pending_applied_effects.is_empty());
+    assert_eq!(
+        devices
+            .laptop
+            .sibling_welcome_retry_at
+            .get(&pending.id)
+            .copied(),
+        Some((1, retry_at)),
+        "replaying retained refusal bookkeeping must not double-count backoff"
+    );
+
+    // Still suppressed before 60 s, then published once the 60 s window elapses.
+    clock.advance_secs(59);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&devices.relay),
+        published_during_backoff,
+        "Welcome must still wait before the 60 s retry window expires"
+    );
+
+    clock.advance_secs(1);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(owed(&devices.laptop).is_empty());
+    assert!(
+        !devices
+            .laptop
+            .sibling_welcome_retry_at
+            .contains_key(&pending.id),
+        "successful publish must clear sibling_welcome_retry_at"
+    );
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    assert_eq!(stashed(&devices.phone), 1);
+    devices.phone.run_due_maintenance().await.unwrap();
+    assert!(devices.phone.state_group_record(&chat).is_some());
+}
+
+/// When a delayed relay refusal hits one transient carrier lookup failure
+/// inside `settle_sibling_welcome_carriers`, the carrier stays in
+/// `sibling_welcome_carriers` so an intervening pass cannot clear it without
+/// backoff before retained bookkeeping replays and records the 60-second retry
+/// delay once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_refusal_with_transient_carrier_lookup_failure_holds_carrier_until_settled() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _group, [chat]) =
+        tagging_devices_with_chats_and_clock::<1>(Some(clock.clone())).await;
+    add_the_phone_unpublished(&mut devices, &chat).await;
+    let [pending] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+
+    // First send stays in flight on an unavailable relay.
+    devices.relay.fail_publishes_as_unavailable();
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    let [carried] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    let carrier = carried
+        .carrier
+        .clone()
+        .expect("unavailable publish must leave carrier in flight");
+    assert!(devices.laptop.sibling_welcome_carriers.contains(&carrier));
+
+    // Later drain receives a terminal refusal, but carrier lookup fails once.
+    clock.advance_secs(60);
+    devices.relay.allow_publishes();
+    devices.relay.reject_next_publish();
+    let resumed = boxed(|| devices.laptop.runtime.resume_outbound_fanouts())
+        .await
+        .unwrap();
+    devices.laptop.fail_next_sibling_welcome_carrier_lookup = true;
+    assert!(
+        devices
+            .laptop
+            .observe_drained_session_events(&resumed)
+            .await
+            .is_err(),
+        "transient carrier lookup failure must retain delayed refusal bookkeeping"
+    );
+    assert!(
+        !devices.laptop.fail_next_sibling_welcome_carrier_lookup,
+        "injected carrier lookup failure must have fired"
+    );
+    assert!(
+        devices.laptop.sibling_welcome_carriers.contains(&carrier),
+        "failed carrier lookup must keep carrier in sibling_welcome_carriers until settled"
+    );
+
+    // An intervening send pass before retained bookkeeping replays must not
+    // clear the stored carrier or republish without backoff.
+    let published_before_replay = published_count(&devices.relay);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&devices.relay),
+        published_before_replay,
+        "intervening pass must not bypass delayed refusal backoff before settlement replays"
+    );
+    let [still_carried] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    assert_eq!(still_carried.carrier.as_deref(), Some(carrier.as_slice()));
+
+    // Replaying retained bookkeeping settles the refused carrier and records
+    // attempt 1 backoff (60 s) once.
+    let before_replay = devices.laptop.wall_now_seconds();
+    devices.laptop.drain_pending_session_events().await.unwrap();
+    assert!(devices.laptop.pending_applied_effects.is_empty());
+    assert!(devices.laptop.sibling_welcome_carriers.is_empty());
+    let [refused] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    assert_eq!(refused.carrier, None);
+    let (attempts, retry_at) = devices
+        .laptop
+        .sibling_welcome_retry_at
+        .get(&pending.id)
+        .copied()
+        .expect("replayed delayed refusal must record retry backoff");
+    assert_eq!(attempts, 1);
+    assert_eq!(retry_at, before_replay.saturating_add(60));
+
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&devices.relay),
+        published_before_replay,
+        "immediate pass after replayed delayed refusal must respect 60 s backoff"
+    );
+
+    clock.advance_secs(60);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(owed(&devices.laptop).is_empty());
+    assert!(
+        !devices
+            .laptop
+            .sibling_welcome_retry_at
+            .contains_key(&pending.id),
+        "successful publish must clear sibling_welcome_retry_at"
+    );
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    assert_eq!(stashed(&devices.phone), 1);
+    devices.phone.run_due_maintenance().await.unwrap();
+    assert!(devices.phone.state_group_record(&chat).is_some());
+}

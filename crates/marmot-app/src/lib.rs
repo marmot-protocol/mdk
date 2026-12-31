@@ -3209,6 +3209,8 @@ impl MarmotApp {
             #[cfg(test)]
             fail_next_founding_sibling_claim: false,
             #[cfg(test)]
+            fail_next_sibling_welcome_carrier_lookup: false,
+            #[cfg(test)]
             test_fail_invite_plan_pre_batch_at_confirmed: None,
             #[cfg(test)]
             test_fail_invite_plan_stage_for_account_hex: None,

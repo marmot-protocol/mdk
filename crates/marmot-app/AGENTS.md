@@ -459,8 +459,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   new-send eligibility, so a source chat held by convergence, hydration, or a pending Commit still records its exact
   carrier's outcome without starting a new delivery; one that reports it failed, or a send that errs, leaves it owed
   for the next pass, while an all-relays-refused `Ok(false)` send backs off exponentially (`60 s -> 4 m -> 16 m -> 1 h`)
-  rather than retrying every 15 s. A carrier leaves the in-flight set
-  before the engine settles it. A carrier absent from that set still keeps its Welcome association while its durable
+  rather than retrying every 15 s. Each carrier stays in the in-flight set until its carrier lookup and settlement
+  succeed (or until the direct send caller handles `Ok(false)`/`Err`), and refusal backoff is recorded once by
+  whichever path clears the stored carrier. A carrier absent from that set still keeps its Welcome association while its durable
   fanout has outstanding targets; only one with no outstanding fanout is cleared for another send. Never send a
   delivered one again before D100's heartbeat boundary. `sibling_welcome_resends` owns one timing row per original
   Welcome: the latest carrier's immutable first actual accepted-publication time and prepared-carrier high-water.

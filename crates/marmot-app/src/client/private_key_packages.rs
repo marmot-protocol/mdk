@@ -1482,14 +1482,15 @@ impl AppClient {
                 sent += 1;
                 continue;
             }
-            let removed_in_flight = self.sibling_welcome_carriers.remove(&carrier);
-            self.runtime
+            let cleared = self
+                .runtime
                 .sibling_welcome_send_failed(&owed.id, &carrier)?;
+            self.sibling_welcome_carriers.remove(&carrier);
             if matches!(result, Ok(false)) {
-                // `settle_sibling_welcome_carriers` already recorded backoff if
-                // `observe_drained_session_events` succeeded; only record here
-                // when that earlier settlement did not run for this carrier.
-                if removed_in_flight {
+                // Record refusal backoff only when this call clears the stored
+                // carrier; `settle_sibling_welcome_carriers` records it when
+                // drain observation settled the carrier first.
+                if cleared {
                     self.record_sibling_welcome_refusal_backoff(&owed.id);
                 }
                 continue;
@@ -1710,9 +1711,9 @@ impl AppClient {
     /// Settle every sibling Welcome a 461 in `effects` carried: delivered
     /// once published, owed again once it reached no one. A 461 goes only
     /// to the device group this device tags from, so effects from other
-    /// groups read nothing. Each carrier leaves the in-flight set before the
-    /// engine settles it, so one whose settling fails reads as carried
-    /// before this run and the next pass sends its Welcome again.
+    /// groups read nothing. Each carrier stays in the in-flight set until the
+    /// carrier lookup and its settlement succeed, and refusal backoff is
+    /// recorded only when settlement clears the stored carrier.
     pub(crate) fn settle_sibling_welcome_carriers(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
@@ -1722,39 +1723,49 @@ impl AppClient {
         else {
             return Ok(());
         };
-        for carrier in published.iter().chain(&failed) {
-            self.sibling_welcome_carriers.remove(carrier);
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_sibling_welcome_carrier_lookup) {
+            return Err(StorageError::Busy(
+                "injected sibling Welcome carrier lookup failure".into(),
+            )
+            .into());
         }
         let carriers: Vec<&[u8]> = published.iter().chain(&failed).map(Vec::as_slice).collect();
-        self.runtime
-            .carried_sibling_welcomes_for_carriers(&carriers)
-            .map_err(AppError::from)
-            .and_then(|carried| {
-                for (id, carrier) in carried {
-                    if published.contains(&carrier) {
-                        if let Some(observation) = effects
-                            .published_app_messages
-                            .iter()
-                            .find(|message| {
-                                hex::decode(&message.app_event_id).ok().as_deref() == Some(&carrier)
-                            })
-                            .and_then(|message| message.publication_observation)
-                        {
-                            self.app_storage()?.record_sibling_welcome_publication(
-                                id.as_slice(),
-                                &carrier,
-                                observation,
-                            )?;
-                        }
-                        self.runtime.sibling_welcome_delivered(&id, &carrier)?;
-                        self.sibling_welcome_retry_at.remove(&id);
-                    } else if failed.contains(&carrier) {
-                        self.runtime.sibling_welcome_send_failed(&id, &carrier)?;
-                        self.record_sibling_welcome_refusal_backoff(&id);
-                    }
+        let carried = self
+            .runtime
+            .carried_sibling_welcomes_for_carriers(&carriers)?;
+        for carrier in published.iter().chain(&failed) {
+            if !carried.iter().any(|(_, c)| c == carrier) {
+                self.sibling_welcome_carriers.remove(carrier);
+            }
+        }
+        for (id, carrier) in carried {
+            if published.contains(&carrier) {
+                if let Some(observation) = effects
+                    .published_app_messages
+                    .iter()
+                    .find(|message| {
+                        hex::decode(&message.app_event_id).ok().as_deref() == Some(&carrier)
+                    })
+                    .and_then(|message| message.publication_observation)
+                {
+                    self.app_storage()?.record_sibling_welcome_publication(
+                        id.as_slice(),
+                        &carrier,
+                        observation,
+                    )?;
                 }
-                Ok(())
-            })
+                self.runtime.sibling_welcome_delivered(&id, &carrier)?;
+                self.sibling_welcome_retry_at.remove(&id);
+                self.sibling_welcome_carriers.remove(&carrier);
+            } else if failed.contains(&carrier)
+                && self.runtime.sibling_welcome_send_failed(&id, &carrier)?
+            {
+                self.sibling_welcome_carriers.remove(&carrier);
+                self.record_sibling_welcome_refusal_backoff(&id);
+            }
+        }
+        Ok(())
     }
 
     /// Need `want` usable KeyPackages of `ciphersuite` from `issuer`, a burst
