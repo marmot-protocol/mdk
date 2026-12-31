@@ -712,6 +712,12 @@ fetch URL fits within 2,048 bytes), no mirror upload is made. Otherwise, MDK per
 the exact same ciphertext and ephemeral upload key to a receiver-fetchable server in the sender's
 `new_group_media_endpoints` (preferring one that also appears in the group's endpoints, skipping mirror servers that
 already failed in the same batch, and staying within a 30-second per-batch mirror budget). Mirror failure is non-fatal.
+A mirror of at most 8 MiB of ciphertext, or of a payload the host handed over as bytes, finishes before the upload
+returns, so its message never overtakes it. File uploads with more to mirror return as soon as the primary servers
+have everything, and the mirror runs in the background (two batches at a time per account; a further one waits as a small
+one does). A background mirror ends early when its upload is cancelled or fails before its references are handed on, or
+is made again for a new epoch, and when the account worker stops; it is not resumed. A send refused before admission
+stops the mirror; an admitted or uncertain send does not, since a message may already carry the references.
 Passing an explicit `blossom_server` pins the upload to that single server without failover or deployment mirroring.
 
 **Automatic fetch under `TrustedServersOnly`.** Receivers under `AutoFetchHostPolicy::TrustedServersOnly` dial only
@@ -719,12 +725,20 @@ their own deployment's validated `new_group_media_endpoints` by hash. Automatic 
 trusted by the receiver's deployment to hold the ciphertext (in addition to passing the receiver's category, network,
 sender, and size rules) — for example, when the receiver shares a deployment with the winning primary server or with
 the sender's succeeded mirror. For any receiver whose own deployment does not hold the blob (such as a receiver on a
-third deployment, a same-deployment receiver whose deployment mirror failed or timed out when the primary was on
-another deployment, or a cross-deployment receiver after every group endpoint failed and the upload fell back to the
-sender's deployment server), terminal misses on its trusted deployment servers park the attachment at
+third deployment, a same-deployment receiver whose deployment mirror failed, timed out or was cut off when the primary
+was on another deployment, or a cross-deployment receiver after every group endpoint failed and the upload fell back to
+the sender's deployment server), terminal misses on its trusted deployment servers park the attachment at
 `PolicyBlocked(UntrustedHost)` until explicit user tap (when another usable non-deployment locator exists), while
 transient failures on trusted servers (such as HTTP 503 or timeouts) retain normal retry behavior. A receiver whose
-deployment trusts the winning primary or fallback server can still auto-fetch.
+deployment trusts the winning primary or fallback server can still auto-fetch. Because a sender may still be mirroring a
+large file, an attachment of a message less than five minutes old that gets a missing-blob (HTTP 404) response from
+trusted servers shows as parked between lookups and is looked up again after a delay equal to the message age clamped
+between 15 seconds and two minutes (other terminal responses such as integrity mismatches or non-404 protocol errors
+park immediately without retrying). Older receivers that predate this retry window still park at
+`PolicyBlocked(UntrustedHost)` if the message arrives before the background mirror finishes, and load on tap. These
+lookups spend none of a host-managed row's four acquisition attempts (including across a restart before the request
+completes), though each request counts towards its 64 network requests. They do not lengthen the backoff of a later
+failure, and a tap does not wait for the next one.
 
 **Mirror exposure and retention.** Replacing group endpoints (`replace_encrypted_media_blob_endpoints` /
 `wn media set-endpoints`) configures the group's primary upload targets, not an exclusive storage boundary: unless a

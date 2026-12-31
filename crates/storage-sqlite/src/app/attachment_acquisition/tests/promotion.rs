@@ -13,6 +13,230 @@ fn budget(store: &SqliteAccountStorage, asset: &AttachmentAssetRef) -> Budget {
     ).unwrap()
 }
 
+/// Settles `job` as not found on a trusted server, with a message whose time is
+/// too far from now for its sender to still be copying the file there.
+fn block_untrusted_host_at_last_look(
+    store: &SqliteAccountStorage,
+    app: &SqliteAppStorage,
+    job: &AttachmentAcquisition,
+    now: u64,
+) {
+    execute(
+        store,
+        "UPDATE app_events SET recorded_at=100000 WHERE message_id_hex=
+         (SELECT message_id_hex FROM attachment_acquisition WHERE token=?1)",
+        [&job.reference.token],
+    );
+    app.block_attachment_untrusted_host(job, now).unwrap();
+}
+
+/// State, due, untrusted-host mark, attempts, charged acquisitions.
+fn host_row(
+    store: &SqliteAccountStorage,
+    asset: &AttachmentAssetRef,
+) -> (i64, Option<i64>, i64, i64, i64) {
+    store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state,due,untrusted_host_blocked,attempts,acquisition_attempts
+             FROM attachment_acquisition WHERE token=?1",
+            [&asset.token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+}
+
+/// mdk#5255: the sender of a new message may still be copying its file to a
+/// trusted server, so a miss there looks again, ever later and counting as no
+/// attempt, and only then parks. It shows as parked throughout.
+#[test]
+fn new_message_looks_again_for_a_trusted_copy_before_parking() {
+    for host_managed in [false, true] {
+        let (store, app, asset) = requested("copying");
+        if host_managed {
+            app.enable_attachment_automatic_history(&asset).unwrap();
+        }
+        let mut now = 12;
+        for (step, delay) in [15, 17, 34, 68, 120, 120].into_iter().enumerate() {
+            let job = claim(&app, &asset, now, now + 60);
+            assert_eq!(
+                host_row(&store, &asset).2,
+                i64::from(step > 0),
+                "delayed mirror-wait claims preserve the mark for crash-safe attempt refund"
+            );
+            app.block_attachment_untrusted_host(&job, now).unwrap();
+            let due = now + delay;
+            assert_eq!(host_row(&store, &asset), (2, Some(due as i64), 1, 0, 0));
+            let status = transfer(&app, "copying", true);
+            assert_eq!(status.state, AttachmentTransferState::PolicyBlocked);
+            assert_eq!(
+                status.policy_block_reason,
+                Some(crate::PolicyBlockReason::UntrustedHost)
+            );
+            assert_eq!(status.retry_at, None);
+            assert!(candidates(&app, due - 1, true).is_empty());
+            assert_eq!(candidates(&app, due, true), vec![asset.clone()]);
+            now = due;
+        }
+        let job = claim(&app, &asset, now, now + 60);
+        app.block_attachment_untrusted_host(&job, now).unwrap();
+        assert_eq!(host_row(&store, &asset), (4, None, 1, 0, 0));
+    }
+}
+
+/// A message older than any copy still running parks at once, and so does one
+/// whose sender's clock is that far ahead.
+#[test]
+fn old_message_does_not_wait_for_a_trusted_copy() {
+    for (now, sent_at, state) in [(309, 10, 2), (310, 10, 4), (12, 311, 2), (12, 312, 4)] {
+        let (store, app, asset) = requested("old");
+        execute(&store, "UPDATE app_events SET recorded_at=?1", [sent_at]);
+        let job = claim(&app, &asset, now, now + 60);
+        app.block_attachment_untrusted_host(&job, now).unwrap();
+        assert_eq!(host_row(&store, &asset).0, state, "{now} {sent_at}");
+    }
+}
+
+/// A spent network budget is not waited on: the row is exhausted, as before.
+#[test]
+fn spent_network_budget_does_not_wait_for_a_trusted_copy() {
+    let (store, app, asset) = requested("spent");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    let job = claim(&app, &asset, 12, 100);
+    execute(
+        &store,
+        "UPDATE attachment_acquisition SET network_attempts=64 WHERE token=?1",
+        [&asset.token],
+    );
+    app.block_attachment_untrusted_host(&job, 13).unwrap();
+    assert_eq!(host_row(&store, &asset).0, 4);
+    assert_eq!(
+        transfer(&app, "spent", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+}
+
+/// A tap or a switch to the sender's servers does not wait for the next look,
+/// not even after a pause.
+#[test]
+fn tap_or_host_policy_switch_ends_the_wait_for_a_trusted_copy() {
+    let waiting = || {
+        let (store, app, asset) = requested("waiting");
+        let job = claim(&app, &asset, 12, 100);
+        app.block_attachment_untrusted_host(&job, 13).unwrap();
+        assert_eq!(host_row(&store, &asset).1, Some(28));
+        (store, app, asset)
+    };
+
+    for paused in [false, true] {
+        let (store, app, asset) = waiting();
+        if paused {
+            app.pause_automatic_attachments(14).unwrap();
+            assert_eq!(host_row(&store, &asset), (2, Some(28), 1, 0, 0));
+            assert_eq!(
+                transfer(&app, "waiting", true).state,
+                AttachmentTransferState::PolicyBlocked
+            );
+        }
+        assert!(app.promote_attachment_demand(&asset, 15).unwrap());
+        assert_eq!(host_row(&store, &asset), (0, Some(15), 0, 0, 0));
+    }
+
+    let (store, app, asset) = waiting();
+    let policy = crate::AutomaticFetchPolicy {
+        host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+        ..Default::default()
+    };
+    app.set_automatic_fetch_policy(&policy, 14).unwrap();
+    assert_eq!(host_row(&store, &asset), (0, Some(14), 0, 0, 0));
+}
+
+/// Parked without permission, a waiting row still starts at once on a tap.
+#[test]
+fn wait_for_a_trusted_copy_pauses_without_permission() {
+    let (store, app, asset) = requested("denied");
+    let job = claim(&app, &asset, 12, 100);
+    app.block_attachment_untrusted_host(&job, 13).unwrap();
+    app.park_attachment_permission(&asset).unwrap();
+    assert_eq!(
+        transfer(&app, "denied", true).state,
+        AttachmentTransferState::Paused
+    );
+    assert!(app.promote_attachment_demand(&asset, 15).unwrap());
+    assert_eq!(host_row(&store, &asset), (0, Some(15), 0, 0, 0));
+}
+
+/// A delayed mirror lookup that subsequently fails with a retryable or
+/// terminal error clears `untrusted_host_blocked` so the row reports
+/// `RetryScheduled` (with its backoff) or `Failed`, never stale
+/// `PolicyBlocked(UntrustedHost)`.
+#[test]
+fn delayed_mirror_lookup_ordinary_failures_clear_untrusted_host_marker() {
+    // Retryable failure after a delayed mirror wait: clears the marker and
+    // surfaces RetryScheduled with its retry_at.
+    let (store, app, asset) = requested("retryable-after-wait");
+    let first = claim(&app, &asset, 12, 100);
+    app.block_attachment_untrusted_host(&first, 13).unwrap();
+    assert_eq!(host_row(&store, &asset), (2, Some(28), 1, 0, 0));
+
+    let second = claim(&app, &asset, 28, 100);
+    assert!(app.fail_attachment_acquisition(&second, Some(90)).unwrap());
+    assert_eq!(host_row(&store, &asset), (2, Some(90), 0, 1, 0));
+    let snapshot = transfer(&app, "retryable-after-wait", true);
+    assert_eq!(snapshot.state, AttachmentTransferState::RetryScheduled);
+    assert_eq!(snapshot.retry_at, Some(90));
+    assert_eq!(snapshot.policy_block_reason, None);
+
+    // Terminal failure after a delayed mirror wait: clears the marker,
+    // surfaces Failed (not PolicyBlocked), and is NOT re-admitted on a host
+    // policy switch to AllowSenderLocators.
+    let (store, app, asset) = requested("terminal-after-wait");
+    let first = claim(&app, &asset, 12, 100);
+    app.block_attachment_untrusted_host(&first, 13).unwrap();
+    let second = claim(&app, &asset, 28, 100);
+    assert!(app.fail_attachment_acquisition(&second, None).unwrap());
+    assert_eq!(host_row(&store, &asset), (4, None, 0, 1, 0));
+    let snapshot = transfer(&app, "terminal-after-wait", true);
+    assert_eq!(snapshot.state, AttachmentTransferState::Failed);
+    assert_eq!(snapshot.policy_block_reason, None);
+
+    let policy = crate::AutomaticFetchPolicy {
+        host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+        ..Default::default()
+    };
+    app.set_automatic_fetch_policy(&policy, 35).unwrap();
+    assert_eq!(
+        host_row(&store, &asset).0,
+        4,
+        "terminal failure must stay Failed after switching host policy"
+    );
+}
+
+/// A look that cannot be prepared leaves the wait: it backs off, or fails, as
+/// any other download does.
+#[test]
+fn unprepared_look_for_a_trusted_copy_is_no_longer_a_host_block() {
+    for (case, state, due) in [
+        ("defer", 2, Some(43)),
+        ("retry", 2, Some(60)),
+        ("end", 4, None),
+    ] {
+        let (store, app, asset) = requested("unprepared");
+        let job = claim(&app, &asset, 12, 100);
+        app.block_attachment_untrusted_host(&job, 13).unwrap();
+        if case == "defer" {
+            assert!(!app.defer_attachment_preparation(&asset, 28).unwrap());
+        } else {
+            let retry_at = due.map(|due| due as u64);
+            app.finish_attachment_preparation(&asset, 28, retry_at)
+                .unwrap();
+        }
+        assert_eq!(host_row(&store, &asset), (state, due, 0, 0, 0), "{case}");
+        assert_eq!(transfer(&app, "unprepared", true).policy_block_reason, None);
+    }
+}
+
 /// Ten joins in every live state preserve all budgets, backoff and attempt ownership.
 #[test]
 fn explicit_join_preserves_queued_retry_and_fetching_budgets() {
@@ -1075,7 +1299,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
     seed(&store, "live-host-blocked");
     let live_asset = request(&app, "live-host-blocked");
     let live_job = claim(&app, &live_asset, 12, 100);
-    app.block_attachment_untrusted_host(&live_job, 13).unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &live_job, 13);
 
     seed(&store, "live-high-counters");
     let live_high_asset = request(&app, "live-high-counters");
@@ -1094,8 +1318,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
     );
     let unexhausted_job = claim(&app, &unexhausted_asset, 12, 100);
     // claim incremented acquisition_attempts to 3 (< 4) while network_attempts is 63 (< 64).
-    app.block_attachment_untrusted_host(&unexhausted_job, 13)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &unexhausted_job, 13);
     execute(
         &store,
         "UPDATE attachment_acquisition SET permission_paused=1,retry_not_before=35 WHERE token=?1",
@@ -1111,8 +1334,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
     );
     let exhausted_acq_job = claim(&app, &exhausted_acq_asset, 12, 100);
     // claim incremented acquisition_attempts to 4 (exhausted).
-    app.block_attachment_untrusted_host(&exhausted_acq_job, 13)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &exhausted_acq_job, 13);
 
     seed(&store, "exhausted-net-history");
     let exhausted_net_asset = request(&app, "exhausted-net-history");
@@ -1127,8 +1349,7 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
         app.begin_attachment_network_attempt(&exhausted_net_job, 12)
             .unwrap()
     );
-    app.block_attachment_untrusted_host(&exhausted_net_job, 13)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &exhausted_net_job, 13);
 
     for label in [
         "live-host-blocked",
@@ -1215,10 +1436,13 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
 
     // retry_attachment_acquisition clears untrusted_host_blocked so a later
     // terminal failure projects Failed rather than stale PolicyBlocked(UntrustedHost).
-    let (_store, app, retried) = requested("retry-clears-host-block");
+    let (store, app, retried) = requested("retry-clears-host-block");
     let first_job = claim(&app, &retried, 12, 100);
-    app.block_attachment_untrusted_host(&first_job, 13).unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &first_job, 13);
+    assert_eq!(host_row(&store, &retried).0, 4);
+    assert_eq!(host_row(&store, &retried).2, 1);
     assert!(app.retry_attachment_acquisition(&retried, 20).unwrap());
+    assert_eq!(host_row(&store, &retried).2, 0);
     let second_job = claim(&app, &retried, 20, 120);
     assert!(app.fail_attachment_acquisition(&second_job, None).unwrap());
     let failed = transfer(&app, "retry-clears-host-block", true);
@@ -1302,8 +1526,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
     seed(&store, "parked-eligible-host");
     let parked_eligible_asset = request(&app, "parked-eligible-host");
     let parked_eligible_job = claim(&app, &parked_eligible_asset, 11, 100);
-    app.block_attachment_untrusted_host(&parked_eligible_job, 12)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &parked_eligible_job, 12);
 
     seed(&store, "parked-exhausted-host");
     let parked_exhausted_asset = request(&app, "parked-exhausted-host");
@@ -1313,8 +1536,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         [&parked_exhausted_asset.token],
     );
     let parked_exhausted_job = claim(&app, &parked_exhausted_asset, 11, 100);
-    app.block_attachment_untrusted_host(&parked_exhausted_job, 12)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &parked_exhausted_job, 12);
 
     app.set_automatic_fetch_policy(&allow_sender_policy, 13)
         .unwrap();
@@ -1343,7 +1565,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         [&unpaused_exhausted_asset.token],
     );
 
-    app.block_attachment_untrusted_host(&live_job, 14).unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &live_job, 14);
     let live_row: (i64, Option<i64>, i64, i64) = store
         .lock()
         .unwrap()
@@ -1359,8 +1581,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         AttachmentTransferState::Queued
     );
 
-    app.block_attachment_untrusted_host(&fourth_job, 14)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &fourth_job, 14);
     let fourth_row: (i64, Option<i64>, i64, i64, i64) = store
         .lock()
         .unwrap()
@@ -1411,7 +1632,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
             1,
         ),
     ] {
-        app.block_attachment_untrusted_host(job, 14).unwrap();
+        block_untrusted_host_at_last_look(&store, &app, job, 14);
         let stored: (i64, Option<i64>, i64, i64, i64) = store
             .lock()
             .unwrap()
@@ -1437,8 +1658,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
     let (store, app, paused_host_asset) = requested("trusted-only-paused-park");
     let paused_host_job = claim(&app, &paused_host_asset, 12, 100);
     app.pause_automatic_attachments(13).unwrap();
-    app.block_attachment_untrusted_host(&paused_host_job, 14)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &paused_host_job, 14);
     let parked_row: (i64, Option<i64>, i64, i64) = store
         .lock()
         .unwrap()
@@ -1464,8 +1684,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
     let promoted_job = claim(&app, &promoted_asset, 12, 100);
     app.pause_automatic_attachments(13).unwrap();
     assert!(app.promote_attachment_demand(&promoted_asset, 14).unwrap());
-    app.block_attachment_untrusted_host(&promoted_job, 15)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &promoted_job, 15);
     let promoted_row: (i64, Option<i64>, i64, i64) = store
         .lock()
         .unwrap()
@@ -1511,7 +1730,7 @@ fn mid_flight_host_policy_switch_and_promotion_respect_budgets_and_backoff() {
         if complete_body {
             assert!(app.mark_attachment_body_completed(&job, 31).unwrap());
         }
-        app.block_attachment_untrusted_host(&job, 32).unwrap();
+        block_untrusted_host_at_last_look(&store, &app, &job, 32);
         let stored: (i64, Option<i64>, i64, i64) = store
             .lock()
             .unwrap()
@@ -1557,8 +1776,7 @@ fn set_automatic_fetch_policy_is_atomic_with_pause_and_resume() {
     seed(&store, "atomic-parked-host");
     let parked_asset = request(&app, "atomic-parked-host");
     let parked_job = claim(&app, &parked_asset, 11, 100);
-    app.block_attachment_untrusted_host(&parked_job, 12)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &parked_job, 12);
 
     let allow_sender_policy = crate::AutomaticFetchPolicy {
         host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
@@ -1675,8 +1893,7 @@ fn set_automatic_fetch_policy_is_atomic_with_pause_and_resume() {
     );
     assert_eq!(candidates(&app, 13, true), vec![parked_asset]);
 
-    app.block_attachment_untrusted_host(&fourth_job, 14)
-        .unwrap();
+    block_untrusted_host_at_last_look(&store, &app, &fourth_job, 14);
     let row: (i64, Option<i64>, i64, i64, i64) = store
         .lock()
         .unwrap()
@@ -1767,5 +1984,816 @@ fn resume_untrusted_host_if_allowed_respects_persisted_host_policy() {
     assert_eq!(
         transfer(&app, "stranded-exhausted", true).state,
         AttachmentTransferState::RetryExhausted
+    );
+}
+
+/// mdk#5255: restarting while a delayed mirror lookup is claimed (before any
+/// GET settles) must refund the lookup's acquisition attempt so a row already
+/// at 3 charged attempts does not exhaust its 4-attempt budget.
+#[test]
+fn delayed_mirror_lookup_reopen_at_three_attempts_refunds_claim_without_exhausting() {
+    let (store, app, asset) = requested("reopen-mirror-wait");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    // Simulate 3 prior charged acquisitions and a pending delayed mirror lookup
+    // (`state=2, untrusted_host_blocked=1`).
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim the delayed mirror lookup: temporarily increments acquisition_attempts to 4.
+    let _job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+
+    // Process restarts before any GET finishes: `resume_attachment_acquisitions`
+    // refunds the interrupted lookup back to 3 and keeps it in state 2 (not 4).
+    assert_eq!(app.resume_attachment_acquisitions(35, 16).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (2, Some(35), 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "reopen-mirror-wait", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+}
+
+/// mdk#5255: `block_attachment_untrusted_host_with_wait(..., false)` parks
+/// immediately in state 4 even for a brand-new message (non-404 terminal or
+/// integrity errors must not enter the 5-minute mirror-wait loop).
+#[test]
+fn terminal_non_404_untrusted_host_parks_immediately_even_for_new_message() {
+    let (store, app, asset) = requested("terminal-non-404");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    let job = claim(&app, &asset, 12, 72);
+    app.block_attachment_untrusted_host_with_wait(&job, 12, false)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 1, 1));
+    assert_eq!(
+        transfer(&app, "terminal-non-404", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+}
+
+/// mdk#5255: when a delayed mirror lookup's lease expires on a running worker
+/// (without a process restart), `claim_attachment_acquisition` must settle and
+/// refund the interrupted lookup before checking the 4-attempt exhaustion bound
+/// so a row with 3 prior charged attempts can look again instead of turning
+/// into `RetryExhausted`.
+#[test]
+fn delayed_mirror_lookup_lease_reclaim_without_restart_at_three_attempts() {
+    let (store, app, asset) = requested("lease-reclaim-mirror-wait");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Initial claim temporarily bumps attempts & acquisition_attempts to 4.
+    let first_job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+
+    // Lease expires at t=90 while the worker is still running (no restart /
+    // no `resume_attachment_acquisitions`). Reclaiming at t=95 must refund the
+    // interrupted lookup first, claim a new attempt, and keep the wait marker.
+    let reclaimed = claim(&app, &asset, 95, 155);
+    assert_ne!(reclaimed.attempt, first_job.attempt);
+    assert_eq!(host_row(&store, &asset), (1, Some(155), 1, 4, 4));
+
+    // Settling a 404 miss within the window refunds the reclaimed lookup back to 3.
+    app.block_attachment_untrusted_host_with_wait(&reclaimed, 96, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (2, Some(182), 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "lease-reclaim-mirror-wait", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+}
+
+/// mdk#5255: the final delayed mirror lookup after the waiting window expires
+/// must also refund its acquisition attempt so it cannot spend slot four and
+/// block explicit tap readmission.
+#[test]
+fn final_delayed_mirror_lookup_after_window_refunds_attempt_for_tap_readmission() {
+    let (store, app, asset) = requested("final-mirror-lookup-refund");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim the final mirror lookup at t=400 (past the 300s waiting window from sent_at=10).
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // Final 404 miss parks in state 4 (`PolicyBlocked(UntrustedHost)`), but
+    // keeps the lookup free (`attempts=3, acquisition_attempts=3`).
+    app.block_attachment_untrusted_host_with_wait(&job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "final-mirror-lookup-refund", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+
+    // Explicit tap readmission succeeds because slot four was not spent.
+    assert!(app.promote_attachment_demand(&asset, 402).unwrap());
+    assert_eq!(
+        transfer(&app, "final-mirror-lookup-refund", true).state,
+        AttachmentTransferState::Queued
+    );
+}
+
+/// mdk#5255: a user tap arriving while a delayed mirror lookup is in flight
+/// (at 3 prior charged attempts) must preserve the lookup's identity through
+/// settlement so a 404 refunds the lookup and requeues the explicit request
+/// onto sender locators instead of exhausting slot four.
+#[test]
+fn tap_during_delayed_mirror_lookup_at_three_attempts_requeues_instead_of_exhausting() {
+    let (store, app, asset) = requested("tap-during-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim the delayed mirror lookup while the window is closing (t=400).
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // User taps while the trusted-only GET is still in flight.
+    assert!(app.promote_attachment_demand(&asset, 401).unwrap());
+    // The live claim keeps `untrusted_host_blocked=1` until settlement while
+    // projecting as Downloading (not PolicyBlocked).
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    assert_eq!(
+        transfer(&app, "tap-during-mirror-lookup", true).state,
+        AttachmentTransferState::Downloading
+    );
+
+    // The in-flight trusted-only GET settles with 404: refund the delayed
+    // lookup back to 3 and requeue immediately for explicit sender-locator fetch.
+    app.block_attachment_untrusted_host_with_wait(&job, 402, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (0, Some(402), 0, 3, 3));
+    assert_eq!(
+        transfer(&app, "tap-during-mirror-lookup", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}
+
+/// mdk#5255: an ordinary (non-delayed) fourth acquisition on an old message
+/// that never entered mirror wait must keep its charge on a trusted 404 and
+/// remain `RetryExhausted` even if the host policy switches to
+/// `AllowSenderLocators`.
+#[test]
+fn ordinary_fourth_acquisition_on_old_message_stays_exhausted_on_trusted_404() {
+    let (store, app, asset) = requested("ordinary-fourth-old-404");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=0, due=400, untrusted_host_blocked=0, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim ordinary 4th acquisition well past the 300s waiting window.
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 0, 4, 4));
+
+    // Trusted 404 must NOT refund an ordinary acquisition that never entered
+    // mirror wait.
+    app.block_attachment_untrusted_host_with_wait(&job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 4, 4));
+    assert_eq!(
+        transfer(&app, "ordinary-fourth-old-404", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+
+    // Switching to AllowSenderLocators must NOT reopen the exhausted row.
+    app.set_automatic_fetch_policy(
+        &crate::AutomaticFetchPolicy {
+            host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+            ..crate::AutomaticFetchPolicy::default()
+        },
+        402,
+    )
+    .unwrap();
+    assert_eq!(
+        app.resume_untrusted_host_attachments(402).unwrap(),
+        0,
+        "ordinary exhausted fourth attempt must not reopen on policy switch"
+    );
+    assert_eq!(
+        transfer(&app, "ordinary-fourth-old-404", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+}
+
+/// mdk#5255: `explicitly_retry_attachment` (`AttachmentControl::Retry`) during
+/// an in-flight delayed mirror lookup (`state=1, untrusted_host_blocked=1`) at
+/// three prior charged attempts must preserve `untrusted_host_blocked=1` so a
+/// 404 settlement refunds the lookup and requeues onto sender locators instead
+/// of exhausting into `RetryExhausted`.
+#[test]
+fn retry_during_delayed_mirror_lookup_at_three_attempts_requeues_instead_of_exhausting() {
+    let (store, app, asset) = requested("retry-during-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // User triggers explicit Retry while the trusted-only GET is still running.
+    assert!(app.explicitly_retry_attachment(&asset, 401).unwrap());
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    assert_eq!(
+        transfer(&app, "retry-during-mirror-lookup", true).state,
+        AttachmentTransferState::Downloading
+    );
+
+    // 404 settlement must refund the delayed mirror lookup back to 3 and
+    // requeue immediately for explicit sender-locator fetch.
+    app.block_attachment_untrusted_host_with_wait(&job, 402, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (0, Some(402), 0, 3, 3));
+    assert_eq!(
+        transfer(&app, "retry-during-mirror-lookup", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}
+
+/// mdk#5255: losing network permission during a delayed mirror wait (`state=2,
+/// untrusted_host_blocked=1`) and automatically restoring permission later must
+/// restore `state=2` rather than `state=0`, preserving the delayed-mirror
+/// lookup identity so a post-window 404 refunds attempt 4 and lets an explicit
+/// tap readmit with 3 attempts remaining instead of reporting `RetryExhausted`.
+#[test]
+fn permission_loss_and_automatic_resume_preserves_delayed_mirror_lookup_identity() {
+    let (store, app, asset) = requested("perm-resume-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+
+    // Permission loss parks the waiting row in state 5 while keeping its
+    // delayed-mirror marker intact.
+    app.park_attachment_permission(&asset).unwrap();
+    assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
+
+    // Automatic permission restoration after the 5-minute waiting window must
+    // restore state 2 (delayed mirror lookup) instead of state 0.
+    assert_eq!(app.resume_permitted_attachments(400, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
+
+    // Claiming the resumed lookup preserves `untrusted_host_blocked = 1`.
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+
+    // A final 404 after window expiry refunds the lookup back to 3 attempts
+    // and parks as `PolicyBlocked` rather than exhausting into `RetryExhausted`.
+    app.block_attachment_untrusted_host_with_wait(&job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "perm-resume-mirror-lookup", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+
+    // Explicit tap readmits the row with 3 attempts remaining.
+    assert!(matches!(
+        app.request_explicit_attachment(
+            GROUP,
+            &selected("perm-resume-mirror-lookup"),
+            digest(),
+            402
+        )
+        .unwrap(),
+        AttachmentDemand::Requested(_)
+    ));
+    assert_eq!(
+        transfer(&app, "perm-resume-mirror-lookup", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}
+
+/// mdk#5255: pausing permission while a delayed mirror lookup is already
+/// claimed (`state=1, untrusted_host_blocked=1`) and settling the interrupted
+/// attempt via `fail_attachment_acquisition` must preserve
+/// `untrusted_host_blocked=1` across `state=5` and permission resume so a
+/// post-window 404 still refunds attempt 4 instead of exhausting into
+/// `RetryExhausted`.
+#[test]
+fn permission_loss_during_live_delayed_lookup_preserves_marker_through_resume() {
+    let (store, app, asset) = requested("perm-loss-live-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    // Claim the delayed mirror lookup (`state=1, untrusted_host_blocked=1`).
+    let job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+
+    // Permission drops while the lookup is in flight; `fail_attachment_acquisition`
+    // refunds both `attempts` (so retry backoff does not compound) and
+    // `acquisition_attempts` into `state=5` while preserving
+    // `untrusted_host_blocked=1`.
+    app.pause_automatic_attachments(35).unwrap();
+    assert!(app.fail_attachment_acquisition(&job, Some(400)).unwrap());
+    assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
+
+    // Permission returns after the 5-minute window: restores `state=2` with
+    // the delayed marker and uncompounded `attempts=3` intact.
+    assert_eq!(app.resume_permitted_attachments(400, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
+
+    // Next claim keeps `untrusted_host_blocked=1` and records `attempts=4`, and
+    // a final 404 refunds attempt 4 back to 3 (`PolicyBlocked`) so an explicit
+    // tap readmits cleanly.
+    let resumed_job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    assert_eq!(
+        app.attachment_acquisition_status(&resumed_job.reference)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        4,
+        "retry_at reads attachment_acquisition_status().attempts; permission interruption must not double backoff"
+    );
+    app.block_attachment_untrusted_host_with_wait(&resumed_job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "perm-loss-live-mirror-lookup", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+    assert!(matches!(
+        app.request_explicit_attachment(
+            GROUP,
+            &selected("perm-loss-live-mirror-lookup"),
+            digest(),
+            402
+        )
+        .unwrap(),
+        AttachmentDemand::Requested(_)
+    ));
+    assert_eq!(
+        transfer(&app, "perm-loss-live-mirror-lookup", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}
+
+/// mdk#5255: parking a delayed mirror wait (`state=2, untrusted_host_blocked=1`)
+/// for low disk space before claim and later readmitting it when space returns
+/// must restore `state=2` (when `TrustedServersOnly` is still active) so the
+/// next claim preserves `untrusted_host_blocked=1` and a post-window 404
+/// refunds attempt 4 instead of exhausting into `RetryExhausted`.
+#[test]
+fn low_disk_parking_and_storage_readmission_preserves_delayed_mirror_lookup() {
+    let (store, app, asset) = requested("low-disk-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+
+    // Park for low disk before claim: stays parked in state 4 with the marker.
+    assert!(app.park_attachment_admission(&asset, 1024, 30).unwrap());
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+
+    // Disk space returns after the 5-minute window: restores state 2 (delayed
+    // lookup) while `TrustedServersOnly` is still active.
+    assert_eq!(
+        app.readmit_storage_blocked_attachments(
+            400,
+            0,
+            100 * 1024 * 1024,
+            true,
+            crate::ReadmitAdmission {
+                checkpointed_at_least: 0,
+                uncheckpointed: true,
+            },
+            |_| 1024,
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
+
+    // Claim preserves `untrusted_host_blocked=1`; final 404 refunds attempt 4
+    // back to 3 (`PolicyBlocked`) so an explicit tap readmits cleanly.
+    let job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    app.block_attachment_untrusted_host_with_wait(&job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "low-disk-mirror-lookup", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+    assert!(matches!(
+        app.request_explicit_attachment(GROUP, &selected("low-disk-mirror-lookup"), digest(), 402)
+            .unwrap(),
+        AttachmentDemand::Requested(_)
+    ));
+    assert_eq!(candidates(&app, 402, true), vec![asset]);
+}
+
+/// mdk#5255: switching the host policy to `AllowSenderLocators` while a
+/// delayed mirror row is permission-paused (`state=5, untrusted_host_blocked=1`)
+/// must clear `untrusted_host_blocked` so resuming opens an ordinary
+/// sender-locator attempt whose interruption/restart at attempt 4 is NOT
+/// refunded as a delayed mirror lookup.
+#[test]
+fn policy_switch_while_permission_paused_clears_delayed_marker_before_ordinary_fourth_claim() {
+    let (store, app, asset) = requested("perm-paused-policy-switch");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+
+    // Pause for permission while awaiting mirror (`state=5, untrusted_host_blocked=1`).
+    app.park_attachment_permission(&asset).unwrap();
+    assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
+
+    // Switch policy to `AllowSenderLocators` while still permission-paused.
+    app.set_automatic_fetch_policy(
+        &crate::AutomaticFetchPolicy {
+            host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+            ..crate::AutomaticFetchPolicy::default()
+        },
+        350,
+    )
+    .unwrap();
+    assert_eq!(
+        host_row(&store, &asset),
+        (5, None, 0, 3, 3),
+        "switching to AllowSenderLocators must clear stale delayed-mirror marker on state=5 rows"
+    );
+
+    // Permission resumes: row returns to ordinary `state=0` (unmarked).
+    assert_eq!(app.resume_permitted_attachments(400, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (0, Some(400), 0, 3, 3));
+
+    // Claim ordinary 4th attempt and simulate restart mid-flight: must NOT
+    // refund attempt 4 as a delayed mirror lookup (exhausts into state 4).
+    let _job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 0, 4, 4));
+    assert_eq!(app.resume_attachment_acquisitions(405, 16).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (4, None, 0, 4, 4));
+    assert_eq!(
+        transfer(&app, "perm-paused-policy-switch", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+}
+
+/// mdk#5255: hitting low disk while a delayed mirror lookup is already claimed
+/// (`block_attachment_storage`) must preserve `untrusted_host_blocked=1` across
+/// storage parking and readmission under `TrustedServersOnly`, while switching
+/// to `AllowSenderLocators` during a live lookup clears the marker on settle
+/// so subsequent ordinary claims do not inherit delayed-mirror refunds.
+#[test]
+fn mid_flight_storage_block_preserves_delayed_mirror_lookup_through_readmission() {
+    let (store, app, asset) = requested("mid-flight-storage-mirror-lookup");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+    let job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+
+    // Mid-flight low disk refunds the lookup into state 4 while preserving the
+    // delayed-mirror marker and reporting StorageBlocked.
+    assert!(app.block_attachment_storage(&job, 1024, 35).unwrap());
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "mid-flight-storage-mirror-lookup", true).state,
+        AttachmentTransferState::StorageBlocked
+    );
+
+    // Space returns after the 5-minute window: restores state 2 so the next
+    // claim still refunds a final 404 back to 3 (`PolicyBlocked`).
+    assert_eq!(
+        app.readmit_storage_blocked_attachments(
+            400,
+            0,
+            100 * 1024 * 1024,
+            true,
+            crate::ReadmitAdmission {
+                checkpointed_at_least: 0,
+                uncheckpointed: true,
+            },
+            |_| 1024,
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
+    let resumed_job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    app.block_attachment_untrusted_host_with_wait(&resumed_job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "mid-flight-storage-mirror-lookup", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+
+    // Policy switch to `AllowSenderLocators` while a delayed lookup is live
+    // pauses the live row and clears `untrusted_host_blocked` when settled via
+    // `block_attachment_storage`, so permission resume opens an ordinary claim.
+    let (store2, app2, asset2) = requested("live-storage-block-policy-switch");
+    app2.enable_attachment_automatic_history(&asset2).unwrap();
+    execute(
+        &store2,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset2.token],
+    );
+    let live_job = claim(&app2, &asset2, 30, 90);
+    app2.set_automatic_fetch_policy(
+        &crate::AutomaticFetchPolicy {
+            host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+            ..crate::AutomaticFetchPolicy::default()
+        },
+        32,
+    )
+    .unwrap();
+    assert!(app2.block_attachment_storage(&live_job, 1024, 35).unwrap());
+    assert_eq!(host_row(&store2, &asset2), (5, None, 0, 3, 3));
+    assert_eq!(app2.resume_permitted_attachments(40, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store2, &asset2), (0, Some(47), 0, 3, 3));
+}
+
+/// mdk#5255: if SQLite fails to record the interruption of a live
+/// permission-paused delayed mirror lookup, the next worker pass calls
+/// `prepare_attachment_acquisition` before `claim_attachment_acquisition`.
+/// Preparation must settle the expired lookup (refunding both counters,
+/// fencing the old lease, and preserving the delayed-mirror marker) while
+/// still enforcing the 64-request network cap.
+#[test]
+fn prepare_after_failed_permission_pause_write_refunds_delayed_lookup_and_preserves_network_cap() {
+    // Case A: failed completion write on a permission-paused delayed lookup
+    // below the network cap refunds both counters, fences the old lease, and
+    // lets permission restoration + Retry succeed.
+    let (store, app, asset) = requested("prepare-failed-perm-pause");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3,
+             acquisition_attempts=3, network_attempts=5
+         WHERE token=?1",
+        [&asset.token],
+    );
+    let old_job = claim(&app, &asset, 30, 90);
+    assert_eq!(host_row(&store, &asset), (1, Some(90), 1, 4, 4));
+    app.pause_automatic_attachments(35).unwrap();
+    // Simulate failed completion write: row stays state=1 with expired due=90
+    // until the normal worker pass calls `prepare_attachment_acquisition`.
+    assert!(
+        app.prepare_attachment_acquisition(&asset, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
+    // Old lease is fenced (attempt cleared to NULL).
+    assert!(
+        !app.fail_attachment_acquisition(&old_job, Some(120))
+            .unwrap()
+    );
+
+    // Permission restores after the 5-minute window: restores state=2 with
+    // both counters at 3, final 404 refunds to PolicyBlocked, and Retry works.
+    assert_eq!(app.resume_permitted_attachments(400, [true; 4]).unwrap(), 1);
+    assert_eq!(host_row(&store, &asset), (2, Some(400), 1, 3, 3));
+    let resumed_job = claim(&app, &asset, 400, 460);
+    assert_eq!(host_row(&store, &asset), (1, Some(460), 1, 4, 4));
+    app.block_attachment_untrusted_host_with_wait(&resumed_job, 401, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app, "prepare-failed-perm-pause", true).state,
+        AttachmentTransferState::PolicyBlocked
+    );
+    assert!(app.retry_attachment_acquisition(&asset, 405).unwrap());
+    assert_eq!(
+        transfer(&app, "prepare-failed-perm-pause", true).state,
+        AttachmentTransferState::Queued
+    );
+    assert_eq!(candidates(&app, 405, true), vec![asset]);
+
+    // Case B: when network_attempts is already at the 64-request cap,
+    // preparation parks permanently into state=4 (RetryExhausted) and
+    // permission restoration cannot resurrect it.
+    let (store_cap, app_cap, asset_cap) = requested("prepare-failed-perm-pause-net-cap");
+    app_cap
+        .enable_attachment_automatic_history(&asset_cap)
+        .unwrap();
+    execute(
+        &store_cap,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3,
+             acquisition_attempts=3, network_attempts=63
+         WHERE token=?1",
+        [&asset_cap.token],
+    );
+    let _cap_job = claim(&app_cap, &asset_cap, 30, 90);
+    execute(
+        &store_cap,
+        "UPDATE attachment_acquisition SET network_attempts=64 WHERE token=?1",
+        [&asset_cap.token],
+    );
+    app_cap.pause_automatic_attachments(35).unwrap();
+    assert!(
+        app_cap
+            .prepare_attachment_acquisition(&asset_cap, 100)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host_row(&store_cap, &asset_cap), (4, None, 1, 3, 3));
+    assert_eq!(
+        transfer(&app_cap, "prepare-failed-perm-pause-net-cap", true).state,
+        AttachmentTransferState::RetryExhausted
+    );
+    assert_eq!(
+        app_cap
+            .resume_permitted_attachments(400, [true; 4])
+            .unwrap(),
+        0
+    );
+    assert_no_claim(&app_cap, &asset_cap, 400, 460);
+}
+
+/// mdk#5255: covers three settlement edge cases:
+/// 1. Pruned/missing `app_events` row (`sent_at` subquery is NULL) settles
+///    cleanly without throwing `InvalidColumnType`.
+/// 2. A 404 arriving after `permission_paused=1` parks in `state=5` with
+///    `permission_paused=1` and refunded counters instead of arming a live
+///    `state=2` wake.
+/// 3. A tap/Retry arriving after permission pause but before
+///    `fail_attachment_acquisition` still refunds the delayed mirror lookup
+///    instead of exhausting slot 4.
+#[test]
+fn settlement_handles_null_sent_at_paused_404_and_tap_before_fail() {
+    // 1. NULL sent_at settles cleanly to parked state 4 without error.
+    let (store, app, asset) = requested("null-sent-at-settle");
+    let job = claim(&app, &asset, 30, 90);
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM app_events WHERE message_id_hex='null-sent-at-settle';
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    app.block_attachment_untrusted_host_with_wait(&job, 35, true)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (4, None, 1, 1, 0));
+
+    // 2. 404 arriving while permission_paused=1 refunds and parks in state=5
+    //    without writing the 120s automatic mirror delay into retry_not_before.
+    let (store2, app2, asset2) = requested("paused-404-await-copy");
+    app2.enable_attachment_automatic_history(&asset2).unwrap();
+    let job2 = claim(&app2, &asset2, 130, 190);
+    app2.pause_automatic_attachments(132).unwrap();
+    app2.block_attachment_untrusted_host_with_wait(&job2, 135, true)
+        .unwrap();
+    assert_eq!(host_row(&store2, &asset2), (5, None, 1, 0, 0));
+    let paused_flag: i64 = store2
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT permission_paused FROM attachment_acquisition WHERE token=?1",
+            [&asset2.token],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(paused_flag, 1);
+    // An explicit tap after the pause cooldown (132 + 15 = 147) must be
+    // immediately due and claimable at 150 without waiting behind the 120s
+    // automatic mirror delay (135 + 120 = 255), and a stale automatic claim
+    // must be refused without charging an attempt.
+    assert!(app2.promote_attachment_demand(&asset2, 150).unwrap());
+    assert_eq!(host_row(&store2, &asset2), (0, Some(150), 0, 0, 0));
+    assert!(
+        app2.claim_attachment_acquisition_matching(&asset2, 150, 210, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host_row(&store2, &asset2), (0, Some(150), 0, 0, 0));
+    assert!(
+        app2.claim_attachment_acquisition_matching(&asset2, 150, 210, true)
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Tap/Retry after permission pause but before fail_attachment_acquisition
+    //    clears permission_paused=0 while keeping untrusted_host_blocked=1;
+    //    fail_attachment_acquisition still refunds both counters instead of
+    //    exhausting attempt 4.
+    let (store3, app3, asset3) = requested("tap-after-pause-before-fail");
+    app3.enable_attachment_automatic_history(&asset3).unwrap();
+    execute(
+        &store3,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset3.token],
+    );
+    let job3 = claim(&app3, &asset3, 30, 90);
+    app3.pause_automatic_attachments(32).unwrap();
+    assert!(app3.promote_attachment_demand(&asset3, 33).unwrap());
+    assert!(app3.fail_attachment_acquisition(&job3, Some(40)).unwrap());
+    assert_eq!(host_row(&store3, &asset3), (2, Some(40), 0, 3, 3));
+}
+
+/// mdk#5255: toggling automatic downloads off after a worker reads policy and
+/// before claiming a waiting trusted-copy lookup at three of four slots must
+/// refuse the non-explicit claim in SQLite without spending slot 4 or clearing
+/// `untrusted_host_blocked`, and opting back in must let the claim succeed.
+#[test]
+fn claim_rechecks_automatic_switch_before_spending_fourth_slot_on_waiting_mirror() {
+    let (store, app, asset) = requested("auto-off-before-claim-fourth-slot");
+    app.enable_attachment_automatic_history(&asset).unwrap();
+    execute(
+        &store,
+        "UPDATE attachment_acquisition
+         SET state=2, due=30, untrusted_host_blocked=1, attempts=3, acquisition_attempts=3
+         WHERE token=?1",
+        [&asset.token],
+    );
+
+    // Toggle automatic downloads off before claiming; waiting mirror rows stay
+    // unpaused in state 2, so the claim transaction itself must recheck the
+    // persisted automatic switch.
+    app.set_attachment_download_policy(&policy(false, 64), 30)
+        .unwrap();
+    assert_eq!(host_row(&store, &asset), (2, Some(30), 1, 3, 3));
+
+    assert!(
+        app.claim_attachment_acquisition(&asset, 30, 90)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        app.claim_attachment_acquisition_matching(&asset, 30, 90, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        host_row(&store, &asset),
+        (2, Some(30), 1, 3, 3),
+        "refused automatic claim must leave state, delayed-mirror marker, and attempt counters intact"
+    );
+
+    // Opting back in lets the fourth slot be claimed cleanly.
+    app.set_attachment_download_policy(&policy(true, 64), 35)
+        .unwrap();
+    let job = app
+        .claim_attachment_acquisition_matching(&asset, 35, 95, false)
+        .unwrap()
+        .expect("re-enabled automatic downloads must allow claiming slot 4");
+    assert_eq!(host_row(&store, &asset), (1, Some(95), 1, 4, 4));
+    assert_eq!(
+        app.begin_attachment_network_attempt_outcome(&job, 35)
+            .unwrap(),
+        crate::AttachmentNetworkAdmission::Admitted
     );
 }

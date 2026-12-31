@@ -8,6 +8,7 @@ use crate::media::UploadRules;
 use crate::media::tests::{
     SignerReply, blossom_endpoint, media_upload_request, read_headers, read_upload_body, upload_v2,
 };
+use crate::runtime::account_worker::WorkerTaskScope;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use media_store::memory::MemoryCatalog;
@@ -182,10 +183,18 @@ async fn scripted_upload_server(
     String,
     tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)>,
 ) {
-    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let server_url = url.clone();
+    let received = serve_uploads(listener, replies);
+    (url, received)
+}
+
+fn serve_uploads(
+    listener: tokio::net::TcpListener,
+    replies: Vec<Reply>,
+) -> tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)> {
+    use tokio::io::AsyncWriteExt;
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
     let (bodies, received) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         for reply in replies {
@@ -237,7 +246,42 @@ async fn scripted_upload_server(
                 .await;
         }
     });
-    (url, received)
+    received
+}
+
+/// Uploads `sources` and waits for their copies, as the client does for a
+/// small batch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes what the upload it wraps takes"
+)]
+async fn upload_staged_and_mirror(
+    media: &MediaStore<MemoryCatalog>,
+    sources: Vec<StagedSource>,
+    targets: &super::super::UploadTargets,
+    source_epoch: u64,
+    media_secret: &[u8; 32],
+    policy: MediaOperationPolicy<'_>,
+    transport: &BlossomHttpTransport,
+    control: Arc<MediaFileTransferControl>,
+    rules: UploadRules,
+    tasks: &WorkerTaskScope,
+) -> Result<MediaUploadResult, AppError> {
+    let (result, mirrors) = upload_staged(
+        media,
+        sources,
+        targets,
+        source_epoch,
+        media_secret,
+        policy,
+        transport,
+        control.clone(),
+        rules,
+        tasks,
+    )
+    .await?;
+    assert!(mirrors.settle(control, tasks).await?.is_none());
+    Ok(result)
 }
 
 async fn upload_with(
@@ -261,7 +305,7 @@ async fn upload_with_rules(
         primary: servers.to_vec(),
         mirror_trusted: Vec::new(),
     };
-    upload_staged(
+    upload_staged_and_mirror(
         media,
         sources,
         &targets,
@@ -277,7 +321,7 @@ async fn upload_with_rules(
         &BlossomHttpTransport::new(true),
         control,
         rules,
-        &crate::runtime::account_worker::WorkerTaskScope::new(),
+        &WorkerTaskScope::new(),
     )
     .await
 }
@@ -833,7 +877,7 @@ async fn upload_staged_mirrors_exact_ciphertext_and_key_to_first_trusted_server(
         mirror_trusted: vec![failing_trusted, healthy_trusted],
     };
     let control = Arc::new(MediaFileTransferControl::default());
-    let result = upload_staged(
+    let result = upload_staged_and_mirror(
         &media,
         vec![staged],
         &targets,
@@ -849,7 +893,7 @@ async fn upload_staged_mirrors_exact_ciphertext_and_key_to_first_trusted_server(
         &BlossomHttpTransport::new(true),
         control,
         UploadRules::File,
-        &crate::runtime::account_worker::WorkerTaskScope::new(),
+        &WorkerTaskScope::new(),
     )
     .await
     .expect("file upload primary + best-effort mirror failover must succeed");
@@ -920,9 +964,9 @@ async fn upload_staged_bounds_stalled_mirror_and_skips_it_for_rest_of_batch() {
     };
     let control = Arc::new(MediaFileTransferControl::default());
     let transport = BlossomHttpTransport::new(true);
-    let tasks = crate::runtime::account_worker::WorkerTaskScope::new();
+    let tasks = WorkerTaskScope::new();
     let started = tokio::time::Instant::now();
-    let upload = upload_staged(
+    let upload = upload_staged_and_mirror(
         &media,
         vec![staged_a, staged_b],
         &targets,
@@ -975,4 +1019,171 @@ async fn upload_staged_bounds_stalled_mirror_and_skips_it_for_rest_of_batch() {
     assert!(healthy_rx.try_recv().is_ok());
     assert!(healthy_rx.try_recv().is_ok());
     assert!(healthy_rx.try_recv().is_err());
+}
+
+/// Ciphertext one byte over what a batch waits for.
+const BACKGROUND_COPY_LEN: usize =
+    crate::media::mirror::FOREGROUND_MIRROR_MAX_BYTES as usize + 1 - 16;
+
+/// A staged file uploaded to its group's server, with its copy still to come.
+/// The trusted server listens but answers nothing until it is served.
+struct CopyFixture {
+    catalog: MemoryCatalog,
+    _dirs: [tempfile::TempDir; 2],
+    media: MediaStore<MemoryCatalog>,
+    file: FileId,
+    primary_put: (String, nostr::prelude::PublicKey),
+    trusted: tokio::net::TcpListener,
+    transport: BlossomHttpTransport,
+    tasks: WorkerTaskScope,
+    mirrors: crate::media::mirror::MirrorBatch,
+}
+
+async fn uploaded_with_copy_to_come(len: usize, rules: UploadRules) -> CopyFixture {
+    let directory = tempfile::tempdir().unwrap();
+    let (store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), len);
+    let staged = stage_generated(&catalog, &media, &path, 0);
+    let file = staged.file;
+    let (group_server, mut group_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let trusted = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = BlossomHttpTransport::new(true);
+    let tasks = WorkerTaskScope::new();
+    let allowed = ["blossom-v1".to_owned()];
+    let (_, mirrors) = upload_staged(
+        &media,
+        vec![staged],
+        &super::super::UploadTargets {
+            primary: vec![group_server],
+            mirror_trusted: vec![format!("http://{}", trusted.local_addr().unwrap())],
+        },
+        42,
+        &[7u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        Arc::default(),
+        rules,
+        &tasks,
+    )
+    .await
+    .unwrap();
+    CopyFixture {
+        catalog,
+        _dirs: [directory, store_dir],
+        media,
+        file,
+        primary_put: group_rx.try_recv().unwrap(),
+        trusted,
+        transport,
+        tasks,
+        mirrors,
+    }
+}
+
+/// mdk#5255: a large file is handed on while the trusted server has not even
+/// answered. Its copy then arrives, with the same ciphertext and key, although
+/// the staged file is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_file_does_not_wait_for_its_copy() {
+    let fixture = uploaded_with_copy_to_come(BACKGROUND_COPY_LEN, UploadRules::File).await;
+    let control = Arc::new(MediaFileTransferControl::default());
+    let copying = fixture
+        .mirrors
+        .settle(control.clone(), &fixture.tasks)
+        .await
+        .unwrap()
+        .expect("the copy runs in the background");
+
+    let mut uploads = OutgoingUploads {
+        handles: None,
+        tasks: fixture.tasks.clone(),
+        tokens: Vec::new(),
+        mirror: None,
+    };
+    uploads.set_mirror(Some(copying));
+    uploads.into_tokens();
+    // Nothing the host still holds stops it.
+    control.cancel();
+    let target = fixture.catalog.stage_target(0);
+    assert!(fixture.media.release_staged(&target, fixture.file).unwrap());
+    assert!(
+        fixture
+            .media
+            .open_staged_reader(&fixture.file)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut copies = serve_uploads(fixture.trusted, vec![Reply::Descriptor]);
+    assert_eq!(copies.recv().await.unwrap(), fixture.primary_put);
+}
+
+/// Released uploads take their copy with them, and a worker that ends does not
+/// wait for one a server never answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_copy_ends_with_its_uploads_or_the_worker() {
+    for worker_ends in [false, true] {
+        let fixture = uploaded_with_copy_to_come(BACKGROUND_COPY_LEN, UploadRules::File).await;
+        let copying = fixture
+            .mirrors
+            .settle(Arc::default(), &fixture.tasks)
+            .await
+            .unwrap();
+        assert!(copying.is_some());
+        let (held, _) = fixture.trusted.accept().await.unwrap();
+        assert!(fixture.tasks.in_flight_count() > 0);
+        let mut uploads = OutgoingUploads {
+            handles: None,
+            tasks: fixture.tasks.clone(),
+            tokens: Vec::new(),
+            mirror: None,
+        };
+        uploads.set_mirror(copying);
+        // Well before the copy's own 30 s limit would end it.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            if worker_ends {
+                uploads.into_tokens();
+                fixture.tasks.end().await;
+            } else {
+                uploads.release().await;
+                while fixture.tasks.in_flight_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .expect("the copy is stopped");
+        drop(held);
+    }
+}
+
+/// A small file, a payload handed over as bytes, and any batch while the
+/// background slots are taken all wait for their copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_bytes_and_surplus_batches_wait_for_their_copy() {
+    for (len, rules, slots_taken) in [
+        (BACKGROUND_COPY_LEN - 1, UploadRules::File, false),
+        (BACKGROUND_COPY_LEN, UploadRules::Bytes, false),
+        (BACKGROUND_COPY_LEN, UploadRules::File, true),
+    ] {
+        let fixture = uploaded_with_copy_to_come(len, rules).await;
+        let slots = slots_taken.then(|| {
+            std::iter::from_fn(|| fixture.transport.background_mirror_slot()).collect::<Vec<_>>()
+        });
+        let mut copies = serve_uploads(fixture.trusted, vec![Reply::Descriptor]);
+        let copying = fixture
+            .mirrors
+            .settle(Arc::default(), &fixture.tasks)
+            .await
+            .unwrap();
+        assert!(copying.is_none());
+        assert_eq!(copies.try_recv().unwrap(), fixture.primary_put);
+        drop(slots);
+    }
 }

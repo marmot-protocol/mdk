@@ -122,23 +122,61 @@ const RESUMABLE_UNTRUSTED_HOST: &str = "untrusted_host_blocked=1 AND state=4 AND
     AND storage_blocked_headroom IS NULL AND size_blocked_max IS NULL
     AND (automatic_history=0 OR (acquisition_attempts<4 AND network_attempts<64))";
 
+/// How long after its message an attachment may still reach a trusted server:
+/// a sender copies a large file there after sending (mdk#5255), and a server
+/// may repeat an earlier "not found" for a few minutes.
+const TRUSTED_COPY_WINDOW_SECONDS: u64 = 300;
+/// The shortest and longest wait between two looks for that copy. A wait is as
+/// long as the message is old, so looks thin out without being counted.
+const TRUSTED_COPY_MIN_DELAY_SECONDS: u64 = 15;
+const TRUSTED_COPY_MAX_DELAY_SECONDS: u64 = 120;
+
 struct PolicyBlockSettlement {
     automatic_requeue_allowed: bool,
     explicit_requeue_allowed: bool,
     park_size_blocked_max: Option<i64>,
     park_untrusted_host_blocked: bool,
+    /// Look again shortly, while the message is new, before parking for good.
+    await_trusted_copy: bool,
+    /// Refund an in-flight delayed mirror lookup (`untrusted_host_blocked = 1`
+    /// while `state = 1`) before deciding requeue vs park, so a mid-flight tap
+    /// or window-expiry miss never spends an acquisition attempt.
+    refund_delayed_mirror_lookup: bool,
+}
+
+/// Outcome of checking and charging one attachment network attempt inside a
+/// single SQLite transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentNetworkAdmission {
+    /// Network attempt admitted and charged.
+    Admitted,
+    /// Refused strictly because automatic permission was revoked (paused or
+    /// disabled) while lease, cancellation, receipt, and the 64-request cap
+    /// were still eligible.
+    PermissionPaused,
+    /// Refused for any other reason (exhausted network cap, cancelled,
+    /// superseded lease, or completed body).
+    Refused,
 }
 
 impl SqliteAppStorage {
     /// Pause automatic network work without invalidating verified publication.
     /// A live claim stays charged until its interrupted owner settles; promotion
-    /// before settlement cannot refund a still-running attempt.
+    /// before settlement cannot refund a still-running attempt. A row waiting for
+    /// a copy on a trusted server is left as it is: pausing it would make a tap
+    /// wait for its next look, which only starts once admission allows it.
     pub fn pause_automatic_attachments(&self, now: u64) -> StorageResult<()> {
-        self.lock()?.execute("UPDATE attachment_acquisition SET
+        self.lock()?
+            .execute(
+                "UPDATE attachment_acquisition SET
             retry_not_before=CASE WHEN state=1 THEN ?1+15 ELSE COALESCE(due,retry_not_before) END,
             due=CASE WHEN state=1 THEN due ELSE NULL END,
             state=CASE WHEN state=1 THEN 1 ELSE 5 END,permission_paused=1
-            WHERE state IN (0,1,2) AND explicit_request=0 AND permission_paused=0 AND body_completed=0", [u64_to_i64(now)?]).storage()?;
+            WHERE state IN (0,1,2) AND NOT (state=2 AND untrusted_host_blocked=1)
+            AND explicit_request=0 AND permission_paused=0 AND body_completed=0",
+                [u64_to_i64(now)?],
+            )
+            .storage()?;
         Ok(())
     }
 
@@ -151,7 +189,9 @@ impl SqliteAppStorage {
         }
         conn.execute(
             "UPDATE attachment_acquisition SET permission_paused=1,
-            retry_not_before=COALESCE(due,retry_not_before),state=5,due=NULL
+            retry_not_before=CASE WHEN state=2 AND untrusted_host_blocked=1
+                THEN retry_not_before ELSE COALESCE(due,retry_not_before) END,
+            state=5,due=NULL
             WHERE token=?1 AND state IN (0,2) AND explicit_request=0",
             [&reference.token],
         )
@@ -242,11 +282,19 @@ impl SqliteAppStorage {
                     tokens.extend(selected.collect::<Result<Vec<_>, _>>().storage()?);
                 }
             }
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             for token in &tokens {
                 conn.execute(
-                    "UPDATE attachment_acquisition SET state=0,due=max(?2,retry_not_before),permission_paused=0
+                    "UPDATE attachment_acquisition
+                     SET state=CASE WHEN untrusted_host_blocked!=0
+                                    AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 2 ELSE 0 END,
+                         untrusted_host_blocked=CASE WHEN EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 0 ELSE untrusted_host_blocked END,
+                         due=max(?2,retry_not_before),
+                         permission_paused=0
                      WHERE token=?1",
-                    params![token, u64_to_i64(now)?],
+                    params![token, u64_to_i64(now)?, allow_sender],
                 )
                 .storage()?;
             }
@@ -279,13 +327,59 @@ impl SqliteAppStorage {
         job: &AttachmentAcquisition,
         now: u64,
     ) -> StorageResult<bool> {
+        Ok(self.begin_attachment_network_attempt_outcome(job, now)?
+            == AttachmentNetworkAdmission::Admitted)
+    }
+
+    /// Check eligibility and charge one network attempt in a single SQLite
+    /// transaction, distinguishing automatic permission revocation from a
+    /// genuinely exhausted network cap or stale/cancelled lease.
+    pub fn begin_attachment_network_attempt_outcome(
+        &self,
+        job: &AttachmentAcquisition,
+        now: u64,
+    ) -> StorageResult<AttachmentNetworkAdmission> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            if !partial::valid_attempt(&conn, job, now)? { return Ok(false); }
-            Ok(conn.execute(&format!("UPDATE attachment_acquisition AS q SET network_attempts=min(network_attempts+automatic_history,2147483647)
-                WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
-                AND (automatic_history=0 OR network_attempts<64) AND permission_paused=0 AND (explicit_request=1 OR COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=1) AND {}",super::outgoing::STAGED_UPLOAD_MATCH),
-                [&job.reference.token]).storage()? == 1)
+            if !partial::valid_publication_attempt(&conn, job, now)? {
+                return Ok(AttachmentNetworkAdmission::Refused);
+            }
+            let admitted = conn
+                .execute(
+                    &format!(
+                        "UPDATE attachment_acquisition AS q SET network_attempts=min(network_attempts+automatic_history,2147483647)
+                         WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
+                           AND (automatic_history=0 OR network_attempts<64) AND permission_paused=0
+                           AND (explicit_request=1 OR COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=1)
+                           AND {}",
+                        super::outgoing::STAGED_UPLOAD_MATCH
+                    ),
+                    [&job.reference.token],
+                )
+                .storage()?
+                == 1;
+            if admitted {
+                return Ok(AttachmentNetworkAdmission::Admitted);
+            }
+            let paused_by_permission: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM attachment_acquisition AS q
+                         WHERE token=?1 AND (automatic_history=0 OR body_completed=0) AND cancelled=0
+                           AND (automatic_history=0 OR network_attempts<64)
+                           AND (permission_paused=1 OR (explicit_request=0 AND COALESCE((SELECT automatic FROM attachment_download_policy WHERE id=1),1)=0))
+                           AND {})",
+                        super::outgoing::STAGED_UPLOAD_MATCH
+                    ),
+                    [&job.reference.token],
+                    |r| r.get(0),
+                )
+                .storage()?;
+            Ok(if paused_by_permission {
+                AttachmentNetworkAdmission::PermissionPaused
+            } else {
+                AttachmentNetworkAdmission::Refused
+            })
         })
     }
 
@@ -608,9 +702,11 @@ impl SqliteAppStorage {
     /// Upgrade live demand without resetting retry budgets, backoff or an active
     /// lease. Permission-paused work, automatic untrusted-host blocks and
     /// automatic size-cap blocks (below `MAX_RETAINED_FILE_ATTACHMENT_BYTES`)
-    /// may be readmitted, at their existing backoff deadline. Hard-ceiling size
-    /// failures, storage blocks, cancellation, removal, completed bodies and
-    /// exhausted budgets require a deliberate recovery action instead.
+    /// may be readmitted, at their existing backoff deadline. An untrusted-host
+    /// block does not wait for its next look at the trusted servers.
+    /// Hard-ceiling size failures, storage blocks, cancellation, removal,
+    /// completed bodies and exhausted budgets require a deliberate recovery
+    /// action instead.
     pub fn promote_attachment_demand(
         &self,
         reference: &AttachmentAssetRef,
@@ -625,9 +721,9 @@ impl SqliteAppStorage {
                 .execute(
                     &format!(
                         "UPDATE attachment_acquisition AS q SET
-                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=0,size_blocked_max=NULL,
-                    state=CASE WHEN state IN (4,5) THEN 0 ELSE state END,
-                    due=CASE WHEN state IN (4,5) THEN max(?2,retry_not_before) ELSE due END
+                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=CASE WHEN state=1 THEN untrusted_host_blocked ELSE 0 END,size_blocked_max=NULL,
+                    state=CASE WHEN state IN (4,5) OR (state=2 AND untrusted_host_blocked=1) THEN 0 ELSE state END,
+                    due=CASE WHEN state IN (4,5) OR (state=2 AND untrusted_host_blocked=1) THEN max(?2,retry_not_before) ELSE due END
                     WHERE token=?1 AND explicit_request=0 AND cancelled=0
                     AND (
                         (state IN (0,1,2) AND size_blocked_max IS NULL)
@@ -727,7 +823,7 @@ impl SqliteAppStorage {
             let conn=self.lock()?;
             if !matches_store(&conn,reference)? {return Ok(false);}
             let parked = partial::storage_parked(&conn, &reference.token)?;
-            let retried = conn.execute(&format!("UPDATE attachment_acquisition AS q SET cancelled=0,state=CASE WHEN state=1 THEN 1 ELSE 0 END,due=CASE WHEN state=1 THEN due ELSE ?2 END,attempt=CASE WHEN state=1 THEN attempt ELSE NULL END,explicit_request=1,keep_from=?2,size_blocked_max=NULL,untrusted_host_blocked=0,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0,permission_paused=0,retry_not_before=0,preparation_deferrals=0,acquisition_attempts=CASE WHEN state=1 THEN acquisition_attempts ELSE 0 END,network_attempts=CASE WHEN state=1 THEN network_attempts ELSE 0 END,body_completed=CASE WHEN state=1 THEN body_completed ELSE 0 END
+            let retried = conn.execute(&format!("UPDATE attachment_acquisition AS q SET cancelled=0,state=CASE WHEN state=1 THEN 1 ELSE 0 END,due=CASE WHEN state=1 THEN due ELSE ?2 END,attempt=CASE WHEN state=1 THEN attempt ELSE NULL END,explicit_request=1,keep_from=?2,size_blocked_max=NULL,untrusted_host_blocked=CASE WHEN state=1 THEN untrusted_host_blocked ELSE 0 END,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0,permission_paused=0,retry_not_before=0,preparation_deferrals=0,acquisition_attempts=CASE WHEN state=1 THEN acquisition_attempts ELSE 0 END,network_attempts=CASE WHEN state=1 THEN network_attempts ELSE 0 END,body_completed=CASE WHEN state=1 THEN body_completed ELSE 0 END
                 WHERE token=?1 AND (state IN(0,1,2,4,5) OR (state=3 AND NOT {RETAINED_BODY})) AND {SOURCE_MATCH} AND {ACCEPTED} AND (expires_at IS NULL OR expires_at>?2)"),
                 params![reference.token,u64_to_i64(now)?]).storage()?==1;
             if retried && parked {
@@ -804,6 +900,26 @@ impl SqliteAppStorage {
         conn.query_row("SELECT COALESCE((SELECT explicit_request FROM attachment_acquisition WHERE token=?1),0)",[&reference.token],|r|r.get(0)).storage()
     }
 
+    /// Whether an automatic attachment row is currently waiting on a delayed
+    /// trusted-mirror lookup (`state = 2, untrusted_host_blocked = 1`) rather
+    /// than terminally parked in `state = 4`.
+    pub fn attachment_request_is_awaiting_trusted_copy(
+        &self,
+        reference: &AttachmentAssetRef,
+    ) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        if !matches_store(&conn, reference)? {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_acquisition
+             WHERE token=?1 AND state=2 AND untrusted_host_blocked=1 AND explicit_request=0)",
+            [&reference.token],
+            |r| r.get(0),
+        )
+        .storage()
+    }
+
     pub fn attachment_transfer_is_active(
         &self,
         job: &AttachmentAcquisition,
@@ -811,6 +927,28 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         let conn = self.lock()?;
         partial::valid_attempt(&conn, job, now)
+    }
+
+    /// Whether this claimed attempt still owns an active, uncompleted row in
+    /// `state=1` after `publication_superseded` refused reuse (for example when
+    /// `permission_paused=1`, including when a concurrent tap or retry cleared
+    /// `permission_paused` right after the refusal, or when source/lease/expiry
+    /// fences tripped while the row still awaits `fail_attachment_acquisition`).
+    pub fn attachment_attempt_still_owned_uncompleted(
+        &self,
+        job: &AttachmentAcquisition,
+    ) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        if !matches_store(&conn, &job.reference)? {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_acquisition
+             WHERE token=?1 AND state=1 AND attempt=?2 AND body_completed=0)",
+            params![job.reference.token, job.attempt],
+            |r| r.get(0),
+        )
+        .storage()
     }
 
     fn settle_policy_blocked_attachment(
@@ -828,13 +966,17 @@ impl SqliteAppStorage {
                 explicit_request,
                 automatic_history,
                 permission_paused,
+                untrusted_host_blocked,
                 body_completed,
+                attempts,
                 acquisition_attempts,
                 network_attempts,
+                sent_at,
             )) = conn
                 .query_row(
-                    "SELECT explicit_request,automatic_history,permission_paused,body_completed,acquisition_attempts,network_attempts
-                     FROM attachment_acquisition WHERE token=?1 AND state=1 AND attempt=?2",
+                    "SELECT explicit_request,automatic_history,permission_paused,untrusted_host_blocked,body_completed,attempts,acquisition_attempts,network_attempts,
+                     (SELECT recorded_at FROM app_events e WHERE e.group_id_hex=q.group_id_hex AND e.message_id_hex=q.message_id_hex)
+                     FROM attachment_acquisition q WHERE token=?1 AND state=1 AND attempt=?2",
                     params![job.reference.token, job.attempt],
                     |r| {
                         Ok((
@@ -842,8 +984,12 @@ impl SqliteAppStorage {
                             r.get::<_, bool>(1)?,
                             r.get::<_, bool>(2)?,
                             r.get::<_, bool>(3)?,
-                            nonnegative(r, 4)?,
+                            r.get::<_, bool>(4)?,
                             nonnegative(r, 5)?,
+                            nonnegative(r, 6)?,
+                            nonnegative(r, 7)?,
+                            r.get::<_, Option<i64>>(8)?
+                                .and_then(|value| u64::try_from(value).ok()),
                         ))
                     },
                 )
@@ -853,17 +999,27 @@ impl SqliteAppStorage {
                 return Ok(());
             };
             let settlement = policy(&conn, explicit_request)?;
-            let refund_claim = !explicit_request
+            let refund_delayed_lookup =
+                settlement.refund_delayed_mirror_lookup && untrusted_host_blocked && !body_completed;
+            let refund_permission_pause = !refund_delayed_lookup
+                && !explicit_request
                 && settlement.automatic_requeue_allowed
                 && permission_paused
                 && !body_completed
                 && automatic_history
                 && network_attempts < 64
                 && acquisition_attempts.saturating_sub(1) < 4;
-            let effective_acquisitions = if refund_claim {
+            let effective_acquisitions = if refund_delayed_lookup {
+                acquisition_attempts.saturating_sub(u64::from(automatic_history))
+            } else if refund_permission_pause {
                 acquisition_attempts.saturating_sub(1)
             } else {
                 acquisition_attempts
+            };
+            let effective_attempts = if refund_delayed_lookup {
+                attempts.saturating_sub(1)
+            } else {
+                attempts
             };
             let budget_remains =
                 !automatic_history || (effective_acquisitions < 4 && network_attempts < 64);
@@ -874,12 +1030,65 @@ impl SqliteAppStorage {
                 } else {
                     settlement.automatic_requeue_allowed
                 };
-            if requeue {
+            // `sent_at` is the sender's clock, which may also be ahead. If the
+            // event row was already pruned while the download was in flight,
+            // fall through to normal settlement instead of failing the write.
+            let age = sent_at.map(|at| now.abs_diff(at));
+            let await_copy = settlement.await_trusted_copy
+                && !body_completed
+                && !(automatic_history && network_attempts >= 64)
+                && age.is_some_and(|age| age < TRUSTED_COPY_WINDOW_SECONDS);
+            if await_copy {
+                // Finding no copy yet spends no acquisition and is no failure, so
+                // a later failure still gets the first backoff. If permission
+                // was revoked while the lookup was in flight, park in state 5
+                // with `permission_paused=1` instead of arming a live wake.
+                let delay = age
+                    .unwrap_or(0)
+                    .clamp(TRUSTED_COPY_MIN_DELAY_SECONDS, TRUSTED_COPY_MAX_DELAY_SECONDS);
+                let next_due = u64_to_i64(now.saturating_add(delay))?;
+                if permission_paused {
+                    // Leave `retry_not_before` untouched (matching
+                    // `park_attachment_permission`) so an explicit tap or
+                    // policy switch does not wait behind the automatic mirror
+                    // delay.
+                    conn.execute(
+                        "UPDATE attachment_acquisition SET
+                        acquisition_attempts=max(0,acquisition_attempts-automatic_history),
+                        attempts=max(0,attempts-1),
+                        state=5,
+                        due=NULL,
+                        attempt=NULL,
+                        permission_paused=1,
+                        untrusted_host_blocked=1,
+                        size_blocked_max=NULL
+                        WHERE token=?1 AND state=1 AND attempt=?2",
+                        params![job.reference.token, job.attempt],
+                    )
+                    .storage()?;
+                } else {
+                    conn.execute(
+                        "UPDATE attachment_acquisition SET
+                        acquisition_attempts=max(0,acquisition_attempts-automatic_history),
+                        attempts=max(0,attempts-1),
+                        state=2,
+                        due=max(?3,retry_not_before),
+                        attempt=NULL,
+                        permission_paused=0,
+                        untrusted_host_blocked=1,
+                        size_blocked_max=NULL
+                        WHERE token=?1 AND state=1 AND attempt=?2",
+                        params![job.reference.token, job.attempt, next_due],
+                    )
+                    .storage()?;
+                }
+            } else if requeue {
                 conn.execute(
                     "UPDATE attachment_acquisition SET
                     acquisition_attempts=?3,
+                    attempts=?4,
                     state=0,
-                    due=max(?4,retry_not_before),
+                    due=max(?5,retry_not_before),
                     attempt=NULL,
                     permission_paused=0,
                     untrusted_host_blocked=0,
@@ -889,23 +1098,30 @@ impl SqliteAppStorage {
                         job.reference.token,
                         job.attempt,
                         u64_to_i64(effective_acquisitions)?,
+                        u64_to_i64(effective_attempts)?,
                         u64_to_i64(now)?,
                     ],
                 )
                 .storage()?;
             } else {
+                // Refund a delayed mirror lookup even when the waiting window
+                // closes, while leaving ordinary (non-delayed) claims charged.
                 conn.execute(
                     "UPDATE attachment_acquisition SET
+                    acquisition_attempts=?3,
+                    attempts=?4,
                     state=4,
                     due=NULL,
                     attempt=NULL,
                     permission_paused=0,
-                    untrusted_host_blocked=?3,
-                    size_blocked_max=?4
+                    untrusted_host_blocked=?5,
+                    size_blocked_max=?6
                     WHERE token=?1 AND state=1 AND attempt=?2",
                     params![
                         job.reference.token,
                         job.attempt,
+                        u64_to_i64(effective_acquisitions)?,
+                        u64_to_i64(effective_attempts)?,
                         settlement.park_untrusted_host_blocked,
                         settlement.park_size_blocked_max,
                     ],
@@ -959,6 +1175,8 @@ impl SqliteAppStorage {
                 explicit_requeue_allowed: below_hard_ceiling,
                 park_size_blocked_max,
                 park_untrusted_host_blocked: false,
+                await_trusted_copy: false,
+                refund_delayed_mirror_lookup: false,
             })
         })
     }
@@ -971,14 +1189,31 @@ impl SqliteAppStorage {
     /// `permission_paused = 1` claim on an automatic mid-flight switch to
     /// `AllowSenderLocators`) and either the row was promoted to an explicit
     /// request mid-flight or the persisted host policy already allows sender
-    /// locators; otherwise parks the row in state 4 (`due = NULL`,
-    /// `permission_paused = 0`), marking `untrusted_host_blocked = 1` only for
-    /// automatic rows under `TrustedServersOnly`. Exhausted automatic-history
+    /// locators. An automatic row of a new message under `TrustedServersOnly`
+    /// looks again a few times (state 2, `untrusted_host_blocked = 1`), since
+    /// the sender may still be copying the file to a trusted server; meanwhile
+    /// it shows and can be tapped as if parked. Otherwise parks the row in
+    /// state 4 (`due = NULL`, `permission_paused = 0`), marking
+    /// `untrusted_host_blocked = 1` only for automatic rows under
+    /// `TrustedServersOnly`. Exhausted automatic-history
     /// rows remain parked as `RetryExhausted` until deliberate explicit retry.
     pub fn block_attachment_untrusted_host(
         &self,
         job: &AttachmentAcquisition,
         now: u64,
+    ) -> StorageResult<()> {
+        self.block_attachment_untrusted_host_with_wait(job, now, true)
+    }
+
+    /// Like [`Self::block_attachment_untrusted_host`], but only enters the
+    /// bounded mirror-wait loop when `allow_mirror_wait` is true (i.e. trusted
+    /// servers reported missing blobs such as HTTP 404 rather than terminal
+    /// integrity or protocol failures).
+    pub fn block_attachment_untrusted_host_with_wait(
+        &self,
+        job: &AttachmentAcquisition,
+        now: u64,
+        allow_mirror_wait: bool,
     ) -> StorageResult<()> {
         self.settle_policy_blocked_attachment(job, now, |conn, explicit_request| {
             let current_host_policy: Option<i64> = conn
@@ -999,8 +1234,34 @@ impl SqliteAppStorage {
                 explicit_requeue_allowed: true,
                 park_size_blocked_max: None,
                 park_untrusted_host_blocked: !(explicit_request || allow_sender_locators),
+                await_trusted_copy: allow_mirror_wait
+                    && !(explicit_request || allow_sender_locators),
+                refund_delayed_mirror_lookup: allow_mirror_wait,
             })
         })
+    }
+
+    /// Park the rows still looking for a copy on a trusted server, so that
+    /// [`Self::resume_untrusted_host_attachments`] re-admits them at once
+    /// instead of at their next look, and clear stale delayed-mirror markers on
+    /// permission-paused or storage-parked rows now that sender locators are
+    /// allowed.
+    pub(crate) fn park_attachments_awaiting_copy(&self) -> StorageResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE attachment_acquisition SET state=4,due=NULL
+             WHERE state=2 AND untrusted_host_blocked=1 AND explicit_request=0",
+            [],
+        )
+        .storage()?;
+        conn.execute(
+            "UPDATE attachment_acquisition SET untrusted_host_blocked=0
+             WHERE untrusted_host_blocked=1 AND explicit_request=0
+               AND (state=5 OR (state=4 AND storage_blocked_headroom IS NOT NULL))",
+            [],
+        )
+        .storage()?;
+        Ok(())
     }
 
     /// Re-admit automatic rows parked for `UntrustedHost` after the account
@@ -1067,17 +1328,26 @@ impl SqliteAppStorage {
             if !matches_store(&conn, &job.reference)? {
                 return Ok(false);
             }
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             let parked = conn
                 .execute(
                     "UPDATE attachment_acquisition SET
                     storage_blocked_headroom=CASE WHEN permission_paused=1 THEN NULL ELSE ?3 END,
                     state=CASE WHEN permission_paused=1 THEN 5 ELSE 4 END,due=NULL,attempt=NULL,
+                    untrusted_host_blocked=CASE WHEN explicit_request=0
+                        AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?4)
+                        THEN untrusted_host_blocked ELSE 0 END,
                     storage_park_count=CASE WHEN permission_paused=1 THEN storage_park_count
                         ELSE min(storage_park_count+1,2147483647) END,
                     attempts=max(0,attempts-1),
                     acquisition_attempts=max(0,acquisition_attempts-automatic_history),body_completed=0
                     WHERE token=?1 AND state=1 AND attempt=?2",
-                    params![job.reference.token, job.attempt, u64_to_i64(headroom)?],
+                    params![
+                        job.reference.token,
+                        job.attempt,
+                        u64_to_i64(headroom)?,
+                        allow_sender
+                    ],
                 )
                 .storage()?
                 == 1;
@@ -1233,6 +1503,7 @@ impl SqliteAppStorage {
             // Free space left beyond the floor for the next job.
             let mut available = free.saturating_sub(floor).saturating_sub(pending);
             let mut readmitted = 0;
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
             for (token, target, received) in page {
                 let charge = u64::try_from(target)
                     .unwrap_or(u64::MAX)
@@ -1242,10 +1513,17 @@ impl SqliteAppStorage {
                 }
                 available -= charge;
                 conn.execute(
-                    "UPDATE attachment_acquisition SET state=0,storage_blocked_headroom=NULL,
-                    storage_readmitted=1,due=?2+CASE WHEN storage_park_count<=1 THEN 0 ELSE min(15*(1<<min(storage_park_count-2,8)),3600) END
-                    WHERE token=?1",
-                    params![token, u64_to_i64(now)?],
+                    "UPDATE attachment_acquisition
+                     SET state=CASE WHEN untrusted_host_blocked!=0
+                                    AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 2 ELSE 0 END,
+                         untrusted_host_blocked=CASE WHEN EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?3)
+                               THEN 0 ELSE untrusted_host_blocked END,
+                         storage_blocked_headroom=NULL,
+                         storage_readmitted=1,
+                         due=?2+CASE WHEN storage_park_count<=1 THEN 0 ELSE min(15*(1<<min(storage_park_count-2,8)),3600) END
+                     WHERE token=?1",
+                    params![token, u64_to_i64(now)?, allow_sender],
                 )
                 .storage()?;
                 conn.execute(
@@ -1427,6 +1705,7 @@ fn transfer_status_with_sender(
                     _ if r.get::<_,bool>(15)? && !r.get::<_,bool>(10)? => AttachmentTransferState::Paused,
                     4 => AttachmentTransferState::Failed,
                     _ if !automatic && !explicit => AttachmentTransferState::Paused,
+                    2 if !explicit && untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
                     0 => AttachmentTransferState::Queued,
                     1 => match phase {
                         2 => AttachmentTransferState::VerifyingCiphertext,

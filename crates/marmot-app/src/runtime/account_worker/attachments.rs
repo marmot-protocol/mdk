@@ -105,6 +105,26 @@ pub(super) struct Admission {
     /// reading the download policy and immediately before legacy migration.
     #[cfg(test)]
     housekeeping_post_policy_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds `run_transfer_pass` after
+    /// permission evaluation/lease acquisition and preparation, right before
+    /// entering `claim()`.
+    #[cfg(test)]
+    before_claim_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds `run_transfer_pass`
+    /// inside `run_claim` (after `while_allowed` checks approval and right
+    /// before executing the SQLite claim transaction).
+    #[cfg(test)]
+    before_sqlite_claim_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds the spawned blocking
+    /// task right before calling `attach_existing_body`.
+    #[cfg(test)]
+    before_attach_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds `attach_existing_body`
+    /// immediately after `media.attach_existing` returns
+    /// `PublishOutcome::Superseded` and before the follow-up SQLite ownership
+    /// check.
+    #[cfg(test)]
+    after_attach_superseded_gate: Option<Arc<HousekeepingBlockingGate>>,
 }
 
 #[cfg(test)]
@@ -1754,6 +1774,7 @@ pub(super) fn run_transfer_pass(
                 )?;
             if blocked.is_some() {
                 app_storage.park_attachment_permission(&candidate)?;
+                shared.attachment_updates.state_changed();
                 continue;
             }
             let Some(lease) = shared.attachment_permissions.lease_if_unchanged(
@@ -1764,6 +1785,7 @@ pub(super) fn run_transfer_pass(
                 policy_epoch,
             ) else {
                 app_storage.park_attachment_permission(&candidate)?;
+                shared.attachment_updates.state_changed();
                 continue;
             };
             Some(lease)
@@ -1775,16 +1797,35 @@ pub(super) fn run_transfer_pass(
         } else {
             LEASE_SECONDS
         });
+        #[cfg(test)]
+        let before_claim_gate = admission.before_claim_gate.clone();
+        #[cfg(test)]
+        let before_sqlite_claim_gate = admission.before_sqlite_claim_gate.clone();
         let claim = || -> Result<_, AppError> {
-            if permission.as_ref().is_some_and(|p| !p.allowed()) {
-                return Ok(None);
+            #[cfg(test)]
+            if let Some(gate) = before_claim_gate.as_ref() {
+                gate.arrive_and_wait();
             }
-            if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
-                app_storage.enable_attachment_automatic_history(&candidate)?;
-            }
-            let Some(job) =
-                app_storage.claim_attachment_acquisition(&candidate, now, lease_until)?
-            else {
+            let run_claim =
+                || -> Result<Option<storage_sqlite::AttachmentAcquisition>, AppError> {
+                    #[cfg(test)]
+                    if let Some(gate) = before_sqlite_claim_gate.as_ref() {
+                        gate.arrive_and_wait();
+                    }
+                    if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
+                        app_storage.enable_attachment_automatic_history(&candidate)?;
+                    }
+                    Ok(app_storage.claim_attachment_acquisition_matching(
+                        &candidate,
+                        now,
+                        lease_until,
+                        explicit,
+                    )?)
+                };
+            let Some(job) = (match permission.as_ref() {
+                Some(lease) => lease.while_allowed(run_claim)?,
+                None => run_claim()?,
+            }) else {
                 return Ok(None);
             };
             let media = client
@@ -1798,6 +1839,12 @@ pub(super) fn run_transfer_pass(
         // records the twin; the blocking task confirms its file is on disk.
         if app_storage.attachment_media_twin_recorded(&candidate)? {
             let Some((job, media)) = claim()? else {
+                if !explicit
+                    && (app_storage.attachment_request_is_explicit(&candidate)?
+                        || permission.as_ref().is_some_and(|p| !p.allowed()))
+                {
+                    return Ok(true);
+                }
                 continue;
             };
             let storage = storage.clone();
@@ -1805,6 +1852,12 @@ pub(super) fn run_transfer_pass(
             // Claimed: the row leaves Queued.
             updates.state_changed();
             let tasks = http.tasks.clone();
+            #[cfg(test)]
+            let before_attach_gate = admission.before_attach_gate.clone();
+            #[cfg(test)]
+            let after_attach_superseded_gate = admission.after_attach_superseded_gate.clone();
+            #[cfg(not(test))]
+            let after_attach_superseded_gate = ();
             spawn_media_http(
                 http,
                 permit,
@@ -1813,18 +1866,33 @@ pub(super) fn run_transfer_pass(
                         let job = job.clone();
                         let cancel = tasks.token();
                         tasks.spawn_blocking(move || {
-                            !cancel.is_cancelled()
-                                && attach_existing_body(&media, &storage.app_storage(), &job)
+                            #[cfg(test)]
+                            if let Some(gate) = before_attach_gate.as_ref() {
+                                gate.arrive_and_wait();
+                            }
+                            if cancel.is_cancelled() {
+                                ExistingBodyAttach::Missing
+                            } else {
+                                attach_existing_body(
+                                    &media,
+                                    &storage.app_storage(),
+                                    &job,
+                                    after_attach_superseded_gate,
+                                )
+                            }
                         })
                     };
-                    let result = if attached.await.unwrap_or(false) {
-                        Ok(crate::client::AcquiredMediaBody::Retained)
-                    } else {
-                        // The recorded file was gone and is now marked lost:
-                        // retry through the ordinary download path.
-                        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
-                            "retained attachment copy unavailable".to_owned(),
-                        )))
+                    let result = match attach_existing_outcome(
+                        attached.await.unwrap_or(ExistingBodyAttach::Missing),
+                    ) {
+                        Some(result) => result,
+                        None => {
+                            // The recorded file was gone and is now marked lost:
+                            // retry through the ordinary download path.
+                            Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+                                "retained attachment copy unavailable".to_owned(),
+                            )))
+                        }
                     };
                     // The twin is attached (Ready) or the job retries.
                     updates.state_changed();
@@ -1934,9 +2002,18 @@ pub(super) fn run_transfer_pass(
                 return Ok(more);
             }
         };
-        // A source change replaces the asset token. Claim rechecks the same
-        // token/source after preparation, so stale prepared material cannot run.
+        // A source change replaces the asset token, and a concurrent tap flips
+        // `explicit_request` from 0 to 1. `claim_attachment_acquisition_matching`
+        // refuses stale automatic claims without charging an attempt so the
+        // next pass admits the promoted row with explicit lease, size limit,
+        // and exclusive permits.
         let Some((job, media)) = claim()? else {
+            if !explicit
+                && (app_storage.attachment_request_is_explicit(&candidate)?
+                    || permission.as_ref().is_some_and(|p| !p.allowed()))
+            {
+                return Ok(true);
+            }
             continue;
         };
         let resume = crate::media::attachment_resume::AttachmentResume {
@@ -1954,6 +2031,12 @@ pub(super) fn run_transfer_pass(
             tasks: http.tasks.clone(),
         };
         let tasks = http.tasks.clone();
+        #[cfg(test)]
+        let before_attach_gate = admission.before_attach_gate.clone();
+        #[cfg(test)]
+        let after_attach_superseded_gate = admission.after_attach_superseded_gate.clone();
+        #[cfg(not(test))]
+        let after_attach_superseded_gate = ();
         let cancel = cancelled(
             tasks.clone(),
             storage.clone(),
@@ -1975,14 +2058,29 @@ pub(super) fn run_transfer_pass(
                     let (media, storage, job) = (media, storage.clone(), job.clone());
                     let cancel = tasks.token();
                     tasks.spawn_blocking(move || {
-                        !cancel.is_cancelled()
-                            && attach_existing_body(&media, &storage.app_storage(), &job)
+                        #[cfg(test)]
+                        if let Some(gate) = before_attach_gate.as_ref() {
+                            gate.arrive_and_wait();
+                        }
+                        if cancel.is_cancelled() {
+                            ExistingBodyAttach::Missing
+                        } else {
+                            attach_existing_body(
+                                &media,
+                                &storage.app_storage(),
+                                &job,
+                                after_attach_superseded_gate,
+                            )
+                        }
                     })
                 };
-                let result = if reuse.await.unwrap_or(false) {
-                    Ok(crate::client::AcquiredMediaBody::Retained)
-                } else {
-                    finish_or_cancel(prepared.run_acquisition(resume), cancel, finishing).await
+                let result = match attach_existing_outcome(
+                    reuse.await.unwrap_or(ExistingBodyAttach::Missing),
+                ) {
+                    Some(result) => result,
+                    None => {
+                        finish_or_cancel(prepared.run_acquisition(resume), cancel, finishing).await
+                    }
                 };
                 // The attempt ended, with or without a body.
                 updates.state_changed();
@@ -2024,25 +2122,99 @@ where
     }
 }
 
-/// Whether `job` was completed from a ready media file with the same content
-/// (or no longer needs a body). Blocking.
+#[cfg(test)]
+type AttachSupersededGate = Option<Arc<HousekeepingBlockingGate>>;
+#[cfg(not(test))]
+type AttachSupersededGate = ();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExistingBodyAttach {
+    Attached,
+    StillOwnedNeedsSettlement,
+    Superseded,
+    Missing,
+}
+
+/// Maps `attach_existing_body` results to an immediate transfer outcome when
+/// the body is already retained, superseded by another owner/state, or still
+/// owned in `state=1` and needing `fail_attachment_acquisition` settlement.
+///
+/// Both lease revocations (`set_automatic_fetch_policy`,
+/// `begin_network_class_update`) and durable download-policy switches
+/// (`set_attachment_download_policy`) set `permission_paused=1` in SQLite,
+/// which makes `publication_superseded` return true. Checking whether this
+/// attempt still owns an uncompleted `state=1` row (and failing closed to
+/// settlement if that follow-up read errors) also covers a concurrent user tap
+/// (`promote_attachment_demand` / `explicitly_retry_attachment`) clearing
+/// `permission_paused=0` right after `Superseded`: routing
+/// `StillOwnedNeedsSettlement` through `Retry` ensures
+/// `fail_attachment_acquisition` atomically parks or reschedules the row
+/// instead of leaving it stranded in `state=1` until lease expiry.
+fn attach_existing_outcome(
+    attached: ExistingBodyAttach,
+) -> Option<Result<crate::client::AcquiredMediaBody, AttachmentDownloadFailure>> {
+    match attached {
+        ExistingBodyAttach::Attached | ExistingBodyAttach::Superseded => {
+            Some(Ok(crate::client::AcquiredMediaBody::Retained))
+        }
+        ExistingBodyAttach::StillOwnedNeedsSettlement => {
+            Some(Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+                "attachment transfer cancelled".to_owned(),
+            ))))
+        }
+        ExistingBodyAttach::Missing => None,
+    }
+}
+
+/// Checks whether `job` can reuse an identical ready file in `media` without
+/// downloading, returning:
+/// - [`ExistingBodyAttach::Attached`] when `job` attached to a ready file;
+/// - [`ExistingBodyAttach::StillOwnedNeedsSettlement`] when
+///   `publication_superseded` refused reuse while `job` still owns an
+///   uncompleted `state=1` row (or the follow-up ownership read failed), so the
+///   attempt must settle through `fail_attachment_acquisition`;
+/// - [`ExistingBodyAttach::Superseded`] when `job` no longer owns an active
+///   uncompleted row (cancelled, removed, completed, or reclaimed);
+/// - [`ExistingBodyAttach::Missing`] when no reusable ready file is available,
+///   so the caller must download or retry.
+///
+/// Blocking.
 fn attach_existing_body(
     media: &AccountMediaStore,
     storage: &SqliteAppStorage,
     job: &AttachmentAcquisition,
-) -> bool {
+    after_superseded_gate: AttachSupersededGate,
+) -> ExistingBodyAttach {
+    #[cfg(not(test))]
+    let () = after_superseded_gate;
     let Ok(digest) = job.plaintext_digest() else {
-        return false;
+        return ExistingBodyAttach::Missing;
     };
     let clock = crate::unix_now_seconds;
-    matches!(
-        media.attach_existing(
-            &storage.attachment_publication(job, &clock),
-            Category::Retained,
-            &digest,
-        ),
-        Ok(Some(_))
-    )
+    match media.attach_existing(
+        &storage.attachment_publication(job, &clock),
+        Category::Retained,
+        &digest,
+    ) {
+        Ok(Some(
+            media_store::PublishOutcome::Existing(_) | media_store::PublishOutcome::Published(_),
+        )) => ExistingBodyAttach::Attached,
+        Ok(Some(media_store::PublishOutcome::Superseded)) => {
+            #[cfg(test)]
+            if let Some(gate) = after_superseded_gate.as_ref() {
+                gate.arrive_and_wait();
+            }
+            if storage
+                .attachment_attempt_still_owned_uncompleted(job)
+                .unwrap_or(true)
+            {
+                ExistingBodyAttach::StillOwnedNeedsSettlement
+            } else {
+                ExistingBodyAttach::Superseded
+            }
+        }
+        Ok(None) | Err(_) => ExistingBodyAttach::Missing,
+    }
 }
 
 /// Finishes a job inline. Blocking when it carries a body: production only
@@ -2118,8 +2290,10 @@ pub(super) fn complete_acquired_stored(
             app.block_attachment_size_policy(job, limit, now)?;
             return Ok(());
         }
-        Err(AttachmentDownloadFailure::UntrustedHost(_)) => {
-            app.block_attachment_untrusted_host(job, now)?;
+        Err(AttachmentDownloadFailure::UntrustedHost {
+            missing_on_trusted, ..
+        }) => {
+            app.block_attachment_untrusted_host_with_wait(job, now, missing_on_trusted)?;
             return Ok(());
         }
         // Disk, not the network, is the blocker: park with the checkpoint until
@@ -2128,7 +2302,11 @@ pub(super) fn complete_acquired_stored(
             app.block_attachment_storage(job, headroom, now)?;
             return Ok(());
         }
-        Err(AttachmentDownloadFailure::Stop(_) | AttachmentDownloadFailure::FileRequired) => {
+        Err(
+            AttachmentDownloadFailure::Stop(_)
+            | AttachmentDownloadFailure::MissingBlob(_)
+            | AttachmentDownloadFailure::FileRequired,
+        ) => {
             app.fail_attachment_acquisition(job, None)?;
             return Ok(());
         }

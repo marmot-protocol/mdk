@@ -506,7 +506,7 @@ impl EncryptedMediaUploadHttp {
                     .await
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
                 uploads.absorb(staged);
-                crate::media::outgoing::upload_staged(
+                let (result, mirrors) = crate::media::outgoing::upload_staged(
                     staging.media(),
                     sources?,
                     &targets,
@@ -514,11 +514,13 @@ impl EncryptedMediaUploadHttp {
                     self.media_secret.as_ref(),
                     policy,
                     &self.transport,
-                    control,
+                    control.clone(),
                     crate::media::UploadRules::File,
                     &tasks,
                 )
-                .await?
+                .await?;
+                uploads.set_mirror(mirrors.settle(control, &tasks).await?);
+                result
             }
             crate::media::file_transfer::MediaUploadPayload::Bytes(mut request) => {
                 crate::media::validate_media_upload_batch(&request.attachments)?;
@@ -570,14 +572,16 @@ impl EncryptedMediaUploadHttp {
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
                 uploads.absorb(reserved);
                 staged?;
-                upload_encrypted_media(
+                let (result, mirrors) = upload_encrypted_media(
                     request,
                     self.source_epoch,
                     self.media_secret.as_ref(),
                     policy,
                     &self.transport,
                 )
-                .await?
+                .await?;
+                uploads.set_mirror(mirrors.settle(Arc::default(), &tasks).await?);
+                result
             }
         };
         // Capture happened on the account worker with the exporter secret,
@@ -723,13 +727,15 @@ impl StagedReupload {
     async fn run_armed(
         self,
         previous: MediaUploadResult,
-        uploads: crate::media::outgoing::OutgoingUploads,
+        mut uploads: crate::media::outgoing::OutgoingUploads,
         tasks: crate::runtime::account_worker::WorkerTaskScope,
         control: Arc<crate::MediaFileTransferControl>,
         mut cancel_on_drop: CancelTransferOnDrop,
     ) -> Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError> {
+        // The first ciphertext is not sent, so its copy is no use.
+        uploads.set_mirror(None);
         let result = self
-            .upload(previous, uploads.tokens().to_vec(), control.clone(), &tasks)
+            .upload(previous, &mut uploads, control.clone(), &tasks)
             .await
             .and_then(|result| {
                 control.check()?;
@@ -750,11 +756,12 @@ impl StagedReupload {
     async fn upload(
         self,
         previous: MediaUploadResult,
-        tokens: Vec<Vec<u8>>,
+        uploads: &mut crate::media::outgoing::OutgoingUploads,
         control: Arc<crate::MediaFileTransferControl>,
         tasks: &crate::runtime::account_worker::WorkerTaskScope,
     ) -> Result<MediaUploadResult, AppError> {
         use crate::media::file_transfer::MEDIA_AEAD_TAG_BYTES;
+        let tokens = uploads.tokens().to_vec();
         if tokens.len() != previous.attachments.len() {
             return Err(AppError::InvalidEncryptedMedia(
                 "staged uploads do not match their descriptors".into(),
@@ -810,7 +817,7 @@ impl StagedReupload {
             })
             .await
             .map_err(|_| AppError::BlockingTask("media staging failed".into()))??;
-        let mut result = crate::media::outgoing::upload_staged(
+        let (mut result, mirrors) = crate::media::outgoing::upload_staged(
             &self.media,
             sources,
             &targets,
@@ -818,11 +825,12 @@ impl StagedReupload {
             self.media_secret.as_ref(),
             policy,
             &self.transport,
-            control,
+            control.clone(),
             self.rules,
             tasks,
         )
         .await?;
+        uploads.set_mirror(mirrors.settle(control, tasks).await?);
         for attachment in &mut result.attachments {
             attachment.reference.source_epoch_identity = Some(self.source_epoch_identity.clone());
         }
@@ -985,7 +993,8 @@ impl EncryptedMediaDownloadHttp {
         .await;
         if matches!(
             result,
-            Err(crate::media::AttachmentDownloadFailure::Stop(_))
+            Err(crate::media::AttachmentDownloadFailure::Stop(_)
+                | crate::media::AttachmentDownloadFailure::MissingBlob(_))
         ) {
             let _ = resume.clear(None).await;
         }
@@ -7690,6 +7699,7 @@ impl AppClient {
 
     /// Send already-uploaded attachments as one kind-9 chat that also carries
     /// application tags, such as NIP-30 `emoji` tags naming those attachments.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn send_tagged_media(
         &mut self,
         group_id: &GroupId,
@@ -7697,19 +7707,40 @@ impl AppClient {
         caption: Option<String>,
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
+        let mut admitted_or_unknown = false;
+        self.send_tagged_media_tracking_admission(
+            group_id,
+            attachments,
+            caption,
+            message_tags,
+            &mut admitted_or_unknown,
+        )
+        .await
+    }
+
+    async fn send_tagged_media_tracking_admission(
+        &mut self,
+        group_id: &GroupId,
+        attachments: Vec<MediaAttachmentReference>,
+        caption: Option<String>,
+        message_tags: Vec<Vec<String>>,
+        admitted_or_unknown: &mut bool,
+    ) -> Result<SendSummary, AppError> {
+        *admitted_or_unknown = false;
         let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("send_tagged_media", Some(group_id))
             .await?;
         self.validate_draft_media_references(group_id, &attachments)?;
         let (_event, summary) = self
-            .send_app_event(
+            .send_app_event_tracking_admission(
                 group_id,
                 AppMessageIntent::Media {
                     message_tags,
                     attachments,
                     caption,
                 },
+                admitted_or_unknown,
             )
             .await?;
         Ok(summary)
@@ -8019,7 +8050,7 @@ impl AppClient {
         &mut self,
         finish: EncryptedMediaUploadFinish,
         mut result: MediaUploadResult,
-        uploads: crate::media::outgoing::OutgoingUploads,
+        mut uploads: crate::media::outgoing::OutgoingUploads,
     ) -> Result<
         (
             MediaUploadResult,
@@ -8027,35 +8058,48 @@ impl AppClient {
         ),
         AppError,
     > {
+        if !finish.should_send {
+            if let Some(control) = &finish.control
+                && let Err(error) = control.check()
+            {
+                uploads.release().await;
+                return Err(error);
+            }
+            // Upload only: the host sends the references later, and admission
+            // then protects the bound uploads; unsent ones expire.
+            return Ok((result, Some(uploads)));
+        }
+        uploads.detach_mirror_host_cancel();
         if let Some(control) = &finish.control
             && let Err(error) = control.check()
         {
             uploads.release().await;
             return Err(error);
         }
-        if !finish.should_send {
-            // Upload only: the host sends the references later, and admission
-            // then protects the bound uploads; unsent ones expire.
-            return Ok((result, Some(uploads)));
-        }
-        let attachments = result
+        let attachments: Vec<_> = result
             .attachments
             .iter()
             .map(|attachment| attachment.reference.clone())
             .collect();
+        let mut admitted_or_unknown = false;
         let summary = match self
-            .send_tagged_media(
+            .send_tagged_media_tracking_admission(
                 &finish.group_id,
                 attachments,
                 finish.caption.clone(),
                 finish.message_tags.clone(),
+                &mut admitted_or_unknown,
             )
             .await
         {
             Ok(summary) => summary,
             Err(error) => {
-                // An admitted pending or canonical source keeps its uploads:
-                // the release leaves any upload a message still carries.
+                // Keep the background mirror alive whenever the send may have
+                // been admitted (including ambiguous transport/storage errors);
+                // definite pre-admission refusals drop the guard and cancel it.
+                if admitted_or_unknown {
+                    uploads.let_mirror_go();
+                }
                 uploads.release().await;
                 return Err(error);
             }

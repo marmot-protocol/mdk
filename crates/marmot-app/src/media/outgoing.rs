@@ -567,27 +567,25 @@ fn ciphertext_digest<C: MediaCatalog>(
 }
 
 /// The second pass, once per server attempt: the wire ciphertext streamed
-/// from the staged file by a blocking task, through a small bounded channel.
-/// A ciphertext that differs from the first pass ends the stream with an
-/// error before its last chunk. The task starts on the body's first read so
+/// from the body `open` reads by a blocking task, through a small bounded
+/// channel. A ciphertext that differs from the first pass ends the stream with
+/// an error before its last chunk. The task starts on the body's first read so
 /// a failed dial does not occupy a blocking thread for an unread body.
-fn stream_staged<C: MediaCatalog + 'static>(
-    media: MediaStore<C>,
-    file: FileId,
+fn stream_staged<R: Read + 'static>(
+    open: impl FnOnce() -> std::io::Result<R> + Send + 'static,
     len: u64,
     wire: WireKey,
     digest: [u8; 32],
     tasks: crate::runtime::account_worker::WorkerTaskScope,
 ) -> FileUploadStream {
     Box::pin(futures::StreamExt::flatten(futures::stream::once(
-        async move { produce_staged(media, file, len, wire, digest, tasks) },
+        async move { produce_staged(open, len, wire, digest, tasks) },
     )))
 }
 
 /// Start [`stream_staged`]'s blocking producer and return its receiving end.
-fn produce_staged<C: MediaCatalog + 'static>(
-    media: MediaStore<C>,
-    file: FileId,
+fn produce_staged<R: Read + 'static>(
+    open: impl FnOnce() -> std::io::Result<R> + Send + 'static,
     len: u64,
     wire: WireKey,
     digest: [u8; 32],
@@ -596,14 +594,8 @@ fn produce_staged<C: MediaCatalog + 'static>(
     let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(4);
     tasks.spawn_blocking(move || {
         let result = (|| -> std::io::Result<()> {
-            let reader = media
-                .open_staged_reader(&file)
-                .map_err(|error| std::io::Error::other(error.to_string()))?
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "staged media unavailable")
-                })?;
             let mut encrypted =
-                EncryptingReader::new(reader, len, &wire.key, &wire.nonce, &wire.aad)
+                EncryptingReader::new(open()?, len, &wire.key, &wire.nonce, &wire.aad)
                     .map_err(|_| std::io::Error::other("media encryption failed"))?;
             let mut hash = Sha256::new();
             // The last chunk waits for the digest check, so a changed body
@@ -650,10 +642,31 @@ fn produce_staged<C: MediaCatalog + 'static>(
     }))
 }
 
-/// Uploads every staged body with ordered server fallback and optional
-/// best-effort deployment mirroring, streaming each wire ciphertext from its
-/// staged file in two passes, under the `rules` of the payload the host handed
-/// over. The descriptors carry the staged digests; nothing is written to disk.
+/// One read, from its first byte, of a staged body held open for its deployment
+/// mirror, which may run after the upload was promoted or released and its
+/// staged file can't be opened again.
+struct HeldBodyReader<C> {
+    body: Arc<std::sync::Mutex<media_store::MediaReader<C>>>,
+    position: u64,
+}
+
+impl<C: MediaCatalog> Read for HeldBodyReader<C> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = self
+            .body
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_at(self.position, out)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+/// Uploads every staged body with ordered server fallback, streaming each wire
+/// ciphertext from its staged file in two passes, under the `rules` of the
+/// payload the host handed over. The descriptors carry the staged digests;
+/// nothing is written to disk. The caller settles the returned mirror batch.
 #[expect(
     clippy::too_many_arguments,
     reason = "store, sources, targets and upload controls are separate inputs"
@@ -669,7 +682,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     control: Arc<MediaFileTransferControl>,
     rules: super::UploadRules,
     tasks: &crate::runtime::account_worker::WorkerTaskScope,
-) -> Result<MediaUploadResult, AppError> {
+) -> Result<(MediaUploadResult, super::mirror::MirrorBatch), AppError> {
     use rand::RngCore;
     if !super::locator_kind_allowed(
         cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1,
@@ -679,7 +692,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
             "media locator kind is not allowed by the group policy".into(),
         ));
     }
-    let mut mirror_budget = super::BatchMirrorBudget::new();
+    let mut mirrors = super::mirror::MirrorBatch::new(transport, rules, policy.allow_loopback_http);
     let mut attachments = Vec::with_capacity(sources.len());
     for source in sources {
         control.check()?;
@@ -712,21 +725,33 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
         let digest = digest?;
         let ciphertext_sha256 = hex::encode(digest);
         let len = source.len + MEDIA_AEAD_TAG_BYTES;
-        let (stream_media, file, plaintext_len, stream_tasks) =
-            (media.clone(), source.file, source.len, tasks.clone());
-        let body = FileUploadBody {
-            len,
-            digest,
-            open: Box::new(move || {
-                Ok(stream_staged(
-                    stream_media.clone(),
-                    file,
-                    plaintext_len,
-                    wire.clone(),
-                    digest,
-                    stream_tasks.clone(),
-                ))
-            }),
+        let (file, plaintext_len) = (source.file, source.len);
+        let body = {
+            let (media, wire, tasks) = (media.clone(), wire.clone(), tasks.clone());
+            FileUploadBody {
+                len,
+                digest,
+                open: Box::new(move || {
+                    let media = media.clone();
+                    Ok(stream_staged(
+                        move || {
+                            media
+                                .open_staged_reader(&file)
+                                .map_err(|error| std::io::Error::other(error.to_string()))?
+                                .ok_or_else(|| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::NotFound,
+                                        "staged media unavailable",
+                                    )
+                                })
+                        },
+                        plaintext_len,
+                        wire.clone(),
+                        digest,
+                        tasks.clone(),
+                    ))
+                }),
+            }
         };
         // One identity for this ciphertext across primary failover and deployment mirroring.
         let upload_keys = nostr::prelude::Keys::generate();
@@ -784,65 +809,52 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 return Err(passes.into_error());
             }
         };
-        let mirror_servers = mirror_budget.candidates(
-            winning_server,
-            &tried_keys,
-            &targets.mirror_trusted,
-            policy.allow_loopback_http,
-        );
-        if !mirror_servers.is_empty() {
-            let mut mirrored = false;
-            let mut attempted = 0usize;
-            for (idx, (server, key)) in mirror_servers.iter().enumerate() {
-                control.check()?;
-                let Some(deadline) =
-                    mirror_budget.attempt_deadline(len, mirror_servers.len() - idx)
-                else {
-                    break;
-                };
-                attempted += 1;
-                let started = tokio::time::Instant::now();
-                let outcome = super::blossom::upload_blossom_file_mirror(
-                    server,
-                    &body,
-                    &upload_keys,
-                    transport,
-                    control.clone(),
-                    rules,
-                    deadline,
-                )
-                .await;
-                mirror_budget.consume(started.elapsed());
-                match outcome {
-                    Ok(_) => {
-                        mirrored = true;
-                        break;
-                    }
-                    Err(_) => {
-                        control.check()?;
-                        mirror_budget.mark_failed(key.clone());
-                    }
-                }
+        let held = {
+            let (media, tasks) = (media.clone(), tasks.clone());
+            async move {
+                let reader = tasks
+                    .spawn_blocking(move || open_staged(&media, &file))
+                    .await
+                    .map_err(|_| AppError::BlockingTask("media staging failed".into()))??;
+                let held = Arc::new(std::sync::Mutex::new(reader));
+                Ok(FileUploadBody {
+                    len,
+                    digest,
+                    open: Box::new(move || {
+                        let body = held.clone();
+                        Ok(stream_staged(
+                            move || Ok(HeldBodyReader { body, position: 0 }),
+                            plaintext_len,
+                            wire.clone(),
+                            digest,
+                            tasks.clone(),
+                        ))
+                    }),
+                })
             }
-            if !mirrored && attempted > 0 {
-                tracing::warn!(
-                    target: "marmot_app::media",
-                    method = "mirror_staged_media_to_trusted_servers",
-                    attempted,
-                    "best-effort deployment media mirror failed; continuing with primary upload"
-                );
-            }
-        }
+        };
+        mirrors
+            .push(
+                winning_server,
+                &tried_keys,
+                &targets.mirror_trusted,
+                upload_keys,
+                held,
+            )
+            .await;
         attachments.push(MediaUploadAttachmentResult {
             reference,
             encrypted_size_bytes: len,
         });
     }
     control.check()?;
-    Ok(MediaUploadResult {
-        attachments,
-        sent: None,
-    })
+    Ok((
+        MediaUploadResult {
+            attachments,
+            sent: None,
+        },
+        mirrors,
+    ))
 }
 
 /// The uploads of one send until message admission takes them over. Dropping
@@ -855,6 +867,9 @@ pub(crate) struct OutgoingUploads {
     handles: Option<(SqliteAccountStorage, AccountMediaStore)>,
     tasks: crate::runtime::account_worker::WorkerTaskScope,
     tokens: Vec<Vec<u8>>,
+    /// The batch's background copy. It stops when this is dropped or replaced
+    /// without being let go.
+    mirror: Option<super::mirror::BackgroundMirror>,
 }
 
 impl OutgoingUploads {
@@ -867,6 +882,7 @@ impl OutgoingUploads {
             handles: Some((storage, media)),
             tasks,
             tokens: Vec::new(),
+            mirror: None,
         }
     }
 
@@ -881,6 +897,7 @@ impl OutgoingUploads {
             handles,
             tasks: crate::runtime::account_worker::WorkerTaskScope::new(),
             tokens: Vec::new(),
+            mirror: None,
         }
     }
 
@@ -892,6 +909,7 @@ impl OutgoingUploads {
             handles: self.handles.clone(),
             tasks: self.tasks.clone(),
             tokens: Vec::new(),
+            mirror: None,
         }
     }
 
@@ -908,13 +926,45 @@ impl OutgoingUploads {
         &self.tokens
     }
 
+    /// Replaces the batch's background copy, stopping an earlier one.
+    pub(crate) fn set_mirror(&mut self, mirror: Option<super::mirror::BackgroundMirror>) {
+        self.mirror = mirror;
+    }
+
+    /// Transfers ownership of the batch's background copy without disarming it.
+    pub(crate) fn take_mirror(&mut self) -> Option<super::mirror::BackgroundMirror> {
+        self.mirror.take()
+    }
+
+    /// Stops observing the host's cancellation token immediately before the
+    /// final pre-admission cancellation check, while keeping the drop guard
+    /// armed so a cancelled check or definite pre-admission error still cancels
+    /// the copy.
+    pub(crate) fn detach_mirror_host_cancel(&self) {
+        if let Some(mirror) = &self.mirror {
+            mirror.detach_host_cancel();
+        }
+    }
+
+    /// Lets the background copy outlive the uploads.
+    pub(crate) fn let_mirror_go(&mut self) {
+        if let Some(mirror) = self.mirror.take() {
+            mirror.let_go();
+        }
+    }
+
     /// Hands the uploads on, bound, to message admission.
     pub(crate) fn into_tokens(mut self) -> Vec<Vec<u8>> {
+        self.let_mirror_go();
         std::mem::take(&mut self.tokens)
     }
 
     /// Releases every upload not owned by an admitted message.
     pub(crate) async fn release(mut self) {
+        // Cancel any still-armed background mirror immediately before awaiting
+        // SQLite cleanup so a database lock cannot delay cancellation. Callers
+        // that want the mirror to continue call `let_mirror_go()` first.
+        drop(self.mirror.take());
         let tokens = std::mem::take(&mut self.tokens);
         let Some((storage, media)) = self.handles.take() else {
             return;

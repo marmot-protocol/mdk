@@ -5678,3 +5678,912 @@ async fn begin_network_and_permission_updates_fail_closed_on_pause_failure() {
         runtime.shutdown_and_close().await.unwrap();
     }
 }
+
+/// mdk#5255: if automatic permission is revoked in SQLite between the
+/// in-memory lease check and `begin_attachment_network_attempt`, `before_network`
+/// must return `Retry` (not `Stop`, which file downloads convert into
+/// `UntrustedHost` with `missing_on_trusted = false` and spend attempt 4).
+/// When `network_attempts >= 64`, `before_network` must still return `Stop` so
+/// the network cap holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn before_network_revocation_between_checks_returns_retry_while_network_cap_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"before-network body");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+    let msg_id = automatic_target().message_id_hex;
+    let now = crate::unix_now_seconds();
+    admit_demands(&app_storage, now, true).unwrap();
+    let candidate = app_storage
+        .attachment_transfer_candidates(now, 8, true)
+        .unwrap()
+        .remove(0);
+    app_storage
+        .enable_attachment_automatic_history(&candidate)
+        .unwrap();
+    let conn = retention_fault_connection(&app);
+    conn.execute(
+        "UPDATE attachment_acquisition
+         SET state=2, due=?1, untrusted_host_blocked=1, attempts=3,
+             acquisition_attempts=3, network_attempts=5
+         WHERE message_id_hex=?2",
+        rusqlite::params![now as i64, &msg_id],
+    )
+    .unwrap();
+    let job = app_storage
+        .claim_attachment_acquisition(&candidate, now, now + 60)
+        .unwrap()
+        .expect("claim delayed lookup");
+    // Revoke permission in SQLite while leaving the in-memory `permission`
+    // lease unrevoked (`None`), reproducing revocation between the two checks.
+    app_storage.pause_automatic_attachments(now).unwrap();
+
+    let media = app.account_media_store("alice", &storage).unwrap();
+    let resume = crate::media::attachment_resume::AttachmentResume {
+        storage: storage.clone(),
+        job: job.clone(),
+        ciphertext_digest: [0x11; 32],
+        media: media.clone(),
+        directory: dir.path().to_path_buf(),
+        policy: storage_sqlite::AttachmentDownloadPolicy {
+            automatic: true,
+            retained_bytes: 128 * 1024 * 1024,
+            disk_reserve: 0,
+            transfer_limit: 64 * 1024 * 1024,
+        },
+        automatic: true,
+        explicit_permission: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        permission: None,
+        finishing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        updates: None,
+        tasks: crate::runtime::account_worker::WorkerTaskScope::new(),
+    };
+    let err = resume
+        .before_network()
+        .await
+        .expect_err("revoked SQLite permission must reject admission");
+    assert!(
+        matches!(err, crate::media::AttachmentDownloadFailure::Retry(_)),
+        "revocation between checks must yield Retry so settlement takes the refund path, got {err:?}"
+    );
+
+    // Control: when `network_attempts >= 64` AND permission is paused on that
+    // same active lease, the network cap must still hold (`Stop`, not `Retry`).
+    conn.execute(
+        "UPDATE attachment_acquisition SET network_attempts=64 WHERE message_id_hex=?1",
+        [&msg_id],
+    )
+    .unwrap();
+    let cap_err = resume
+        .before_network()
+        .await
+        .expect_err("exhausted network cap must reject admission");
+    assert!(
+        matches!(cap_err, crate::media::AttachmentDownloadFailure::Stop(_)),
+        "exhausted network cap must still yield Stop even when permission is paused, got {cap_err:?}"
+    );
+
+    // Restore network_attempts < 64 and settle the Retry: refunds both
+    // counters into state=5 while preserving untrusted_host_blocked=1.
+    conn.execute(
+        "UPDATE attachment_acquisition SET network_attempts=5 WHERE message_id_hex=?1",
+        [&msg_id],
+    )
+    .unwrap();
+    assert!(
+        app_storage
+            .fail_attachment_acquisition(&job, Some(now + 30))
+            .unwrap()
+    );
+    let row: (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT state, untrusted_host_blocked, attempts, acquisition_attempts
+             FROM attachment_acquisition WHERE message_id_hex=?1",
+            [&msg_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (5, 1, 3, 3));
+}
+
+/// mdk#5255: a waiting mirror lookup (`PolicyBlocked(UntrustedHost)` with a
+/// future `retry_at`) must overlay the effective permission reason when policy
+/// changes AND notify active subscribers when the worker parks it without any
+/// other transfer driving a refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_mirror_lookup_overlays_permission_reason_and_notifies_subscriber_on_park() {
+    use crate::{AutoFetchNetworkRule, AutomaticFetchPolicy, RuntimeNetworkClass};
+    use storage_sqlite::{AttachmentTransferState, PolicyBlockReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime = app.runtime();
+    let client = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let group = GroupId::new(hex::decode(GROUP).unwrap());
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"waiting-mirror body");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+    let now = crate::unix_now_seconds();
+    admit_demands(&app_storage, now, true).unwrap();
+    let conn = retention_fault_connection(&app);
+    // Put the row in a waiting mirror lookup (`state=2, untrusted_host_blocked=1, due=now+60`).
+    assert_eq!(
+        conn.execute(
+            "UPDATE attachment_acquisition
+             SET state=2, due=?1, untrusted_host_blocked=1, attempts=1, acquisition_attempts=1
+             WHERE message_id_hex=?2",
+            rusqlite::params![(now + 60) as i64, &automatic_target().message_id_hex],
+        )
+        .unwrap(),
+        1
+    );
+
+    // Subscribe to ONLY this waiting mirror lookup (no other transfer).
+    let stream = runtime
+        .subscribe_attachment_transfers("alice", &group, vec![automatic_target()])
+        .await
+        .unwrap();
+    let initial = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(initial.state, AttachmentTransferState::PolicyBlocked);
+    assert_eq!(
+        initial.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedHost)
+    );
+    assert_eq!(initial.retry_at, None);
+
+    // Policy change to images = Never overlays Paused(Disabled) immediately on
+    // the subscriber without needing the worker to run first.
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                images: AutoFetchNetworkRule::Never,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let overlaid = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(overlaid.state, AttachmentTransferState::Paused);
+    assert_eq!(
+        overlaid.policy_block_reason,
+        Some(PolicyBlockReason::NetworkOrCategory)
+    );
+    assert_eq!(overlaid.retry_at, None);
+
+    // Restore images = Always, re-arm due=now so the worker pass itself sees
+    // the row when network class is Offline, and verify worker parking wakes
+    // the subscriber even with no other transfer driving a refresh.
+    runtime
+        .set_automatic_fetch_policy("alice", AutomaticFetchPolicy::default())
+        .await
+        .unwrap();
+    let restored = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(restored.state, AttachmentTransferState::PolicyBlocked);
+    assert_eq!(
+        restored.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedHost)
+    );
+
+    // Make the waiting lookup due now, switch sender_audience to TrustedOnly
+    // (keeping automatic=true so the worker evaluates the candidate and parks
+    // it via `park_attachment_permission`), and verify worker parking notifies
+    // attachment subscribers even with no other transfer driving a refresh.
+    conn.execute(
+        "UPDATE attachment_acquisition SET due=?1 WHERE message_id_hex=?2",
+        rusqlite::params![now as i64, &automatic_target().message_id_hex],
+    )
+    .unwrap();
+    let net_gen = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", net_gen, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                sender_audience: crate::AutoFetchSenderAudience::TrustedOnly,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let untrusted_frame = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(untrusted_frame.state, AttachmentTransferState::Paused);
+    assert_eq!(
+        untrusted_frame.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedSender)
+    );
+    let updates_rx = runtime.shared.attachment_updates.subscribe();
+    let before_changes = *updates_rx.borrow();
+    let (http, _completions) = context();
+    let mut admission = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission,
+    )
+    .unwrap();
+    assert!(
+        *updates_rx.borrow() > before_changes,
+        "worker parking a waiting mirror lookup must notify attachment subscribers"
+    );
+    let stored_state: i64 = conn
+        .query_row(
+            "SELECT state FROM attachment_acquisition WHERE message_id_hex=?1",
+            [&automatic_target().message_id_hex],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_state, 5);
+    drop(conn);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// mdk#5255: revoking automatic fetch permission (via `set_automatic_fetch_policy`
+/// or `begin_network_class_update`) after the worker's in-memory permission check
+/// and before its SQLite claim must never spend slot 4 on an unpaused waiting
+/// mirror lookup (`state=2, untrusted_host_blocked=1, attempts=3,
+/// acquisition_attempts=3`), even when `attachment_download_policy.automatic`
+/// remains true. Restoring permission must then admit slot 4 cleanly, and a
+/// revocation immediately after `while_allowed` claims slot 4 must pause the
+/// claimed row so settlement refunds it back to 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_mirror_fourth_slot()
+{
+    use storage_sqlite::{AutoFetchNetworkRule, AutomaticFetchPolicy, RuntimeNetworkClass};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime = app.runtime();
+    let mut client = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"waiting-mirror-slot-4");
+    reference.locators = vec![
+        crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!("http://127.0.0.1:9/{}", reference.ciphertext_sha256),
+        },
+        crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+        },
+    ];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+    client.state.groups.push(projection(&reference));
+    cache_epoch_secret(&storage);
+    let now = crate::unix_now_seconds();
+    admit_demands(&app_storage, now, true).unwrap();
+
+    let candidates = app_storage
+        .attachment_transfer_candidates(now, 16, true)
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    let candidate = candidates[0].clone();
+    app_storage
+        .enable_attachment_automatic_history(&candidate)
+        .unwrap();
+
+    let conn = retention_fault_connection(&app);
+    let row_state = |conn: &rusqlite::Connection| -> (i64, i64, i64, i64, i64, i64) {
+        conn.query_row(
+            "SELECT state, untrusted_host_blocked, permission_paused, attempts, acquisition_attempts, network_attempts
+             FROM attachment_acquisition WHERE message_id_hex=?1",
+            [&automatic_target().message_id_hex],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        conn.execute(
+            "UPDATE attachment_acquisition
+             SET state=2, due=?1, untrusted_host_blocked=1, permission_paused=0,
+                 attempts=3, acquisition_attempts=3, network_attempts=0
+             WHERE message_id_hex=?2",
+            rusqlite::params![now as i64, &automatic_target().message_id_hex],
+        )
+        .unwrap(),
+        1
+    );
+
+    // 1. Exercise the real worker claim path (`run_transfer_pass`) with a
+    //    policy tightening landing between permission approval / preparation
+    //    and `claim()` while `attachment_download_policy.automatic` stays true.
+    let (before_claim_gate, mut before_claim_guard) = HousekeepingBlockingGate::new();
+    let (http1, mut completions1) = context();
+    let shared1 = runtime.shared.clone();
+    let permit1 = runtime
+        .shared
+        .attachment_transfer
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let pass1 = tokio::task::spawn_blocking(move || {
+        let mut admission = Admission {
+            permit: Some(permit1),
+            before_claim_gate: Some(before_claim_gate),
+            ..Admission::default()
+        };
+        let more = run_transfer_pass(
+            TransferPass::Scheduled(&client),
+            &shared1,
+            &http1,
+            &mut admission,
+        )
+        .unwrap();
+        (client, more)
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut before_claim_guard.arrived,
+    )
+    .await
+    .expect("worker must reach before_claim_gate after permission approval")
+    .unwrap();
+
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                images: AutoFetchNetworkRule::Never,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Waiting mirror row stays unpaused in state 2 after policy tightening.
+    assert_eq!(row_state(&conn), (2, 1, 0, 3, 3, 0));
+
+    before_claim_guard.gate.release();
+    let (client, more1) = pass1.await.unwrap();
+    assert!(
+        more1,
+        "refused worker claim after concurrent revocation must request an immediate follow-up pass"
+    );
+    assert!(
+        completions1.try_recv().is_err(),
+        "revoked worker pass must not spawn a transfer"
+    );
+    assert_eq!(
+        row_state(&conn),
+        (2, 1, 0, 3, 3, 0),
+        "refused worker claim must preserve state=2, untrusted_host_blocked=1, and 3/4 counters"
+    );
+
+    // Follow-up worker pass under the tightened policy parks the row without spending slot 4.
+    let (http_park, _completions_park) = context();
+    let mut admission_park = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http_park,
+        &mut admission_park,
+    )
+    .unwrap();
+    assert_eq!(row_state(&conn), (5, 1, 1, 3, 3, 0));
+
+    // 2. Restore automatic image fetches, resume the parked row, and race a
+    //    policy update right inside the worker's `run_claim` (between
+    //    permission confirmation and `claim_attachment_acquisition_matching`).
+    //    Because `while_allowed` holds the permissions mutex across the SQLite
+    //    claim, `set_automatic_fetch_policy` must serialize behind the claim,
+    //    then set `permission_paused=1` on the newly claimed `state=1` row so
+    //    settlement refunds slot 4 back to 3 instead of exhausting it.
+    //    Restoring a separate unlocked check-then-claim fails both the lock
+    //    serialization check and the refunded-settlement check.
+    runtime
+        .set_automatic_fetch_policy("alice", AutomaticFetchPolicy::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments(now, [true; 4])
+            .unwrap(),
+        1
+    );
+    assert_eq!(row_state(&conn), (2, 1, 0, 3, 3, 0));
+
+    let (before_sqlite_gate, mut before_sqlite_guard) = HousekeepingBlockingGate::new();
+    let (before_attach_gate, mut before_attach_guard) = HousekeepingBlockingGate::new();
+    let (http2, mut completions2) = context();
+    let shared2 = runtime.shared.clone();
+    let permit2 = runtime
+        .shared
+        .attachment_transfer
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let pass2 = tokio::task::spawn_blocking(move || {
+        let mut admission = Admission {
+            permit: Some(permit2),
+            before_sqlite_claim_gate: Some(before_sqlite_gate),
+            before_attach_gate: Some(before_attach_gate),
+            ..Admission::default()
+        };
+        let more = run_transfer_pass(
+            TransferPass::Scheduled(&client),
+            &shared2,
+            &http2,
+            &mut admission,
+        )
+        .unwrap();
+        (client, more, http2)
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut before_sqlite_guard.arrived,
+    )
+    .await
+    .expect("worker must enter run_claim before SQLite claim")
+    .unwrap();
+    assert!(
+        runtime.shared.attachment_permissions.is_locked_for_test(),
+        "worker claim path must hold permissions lock across SQLite claim"
+    );
+
+    let policy_runtime = runtime.clone();
+    let policy_task = tokio::spawn(async move {
+        policy_runtime
+            .set_automatic_fetch_policy(
+                "alice",
+                AutomaticFetchPolicy {
+                    images: AutoFetchNetworkRule::Never,
+                    ..AutomaticFetchPolicy::default()
+                },
+            )
+            .await
+    });
+
+    before_sqlite_guard.gate.release();
+    let (client, _, _http2) = pass2.await.unwrap();
+    // Hold the spawned blocking attach check until revocation has committed
+    // `permission_paused=1` in SQLite, proving
+    // `ExistingBodyAttach::StillOwnedNeedsSettlement` deterministically without
+    // racing against network startup.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut before_attach_guard.arrived,
+    )
+    .await
+    .expect("spawned transfer must reach before_attach_gate")
+    .unwrap();
+    policy_task.await.unwrap().unwrap();
+    assert_eq!(
+        row_state(&conn),
+        (1, 1, 1, 4, 4, 0),
+        "serialized revocation after claim must mark the claimed slot 4 row permission_paused=1"
+    );
+    before_attach_guard.gate.release();
+
+    let MediaHttpCompletion::Attachment {
+        job,
+        result,
+        background_permit: _permit,
+    } = tokio::time::timeout(std::time::Duration::from_secs(5), completions2.recv())
+        .await
+        .expect("revoked transfer completes promptly")
+        .unwrap()
+        .completion
+    else {
+        panic!("expected attachment completion");
+    };
+    assert!(
+        matches!(result, Err(AttachmentDownloadFailure::Retry(_))),
+        "revoked lease must settle via Retry, got err={:?}",
+        result.as_ref().err()
+    );
+    complete_acquired(&client, &job, result).unwrap();
+    assert_eq!(
+        row_state(&conn),
+        (5, 1, 1, 3, 3, 0),
+        "settlement must refund slot 4 back to 3 and preserve untrusted_host_blocked=1"
+    );
+
+    // 3. Restoring permission again allows slot 4 to be claimed cleanly via
+    //    `begin_network_class_update` + `Unmetered`, and a network revocation
+    //    right after claim also pauses and refunds slot 4.
+    runtime
+        .set_automatic_fetch_policy("alice", AutomaticFetchPolicy::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments(now + 2, [true; 4])
+            .unwrap(),
+        1
+    );
+    assert_eq!(row_state(&conn), (2, 1, 0, 3, 3, 0));
+
+    let net_gen = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", net_gen, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let store_id = app_storage.attachment_store_identity().unwrap();
+    let mode = app.inner.config.attachment_acquisition_mode;
+    let epoch_live = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let live_lease = runtime
+        .shared
+        .attachment_permissions
+        .lease_if_unchanged(
+            &store_id,
+            mode,
+            AutomaticFetchPolicy::default(),
+            "image/png",
+            epoch_live,
+        )
+        .expect("lease valid on Unmetered");
+    let claim_now: i64 = conn
+        .query_row(
+            "SELECT due FROM attachment_acquisition WHERE message_id_hex=?1",
+            [&automatic_target().message_id_hex],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let claim_now = (claim_now as u64).max(now + 2);
+    let claimed = live_lease
+        .while_allowed(|| {
+            app_storage.claim_attachment_acquisition_matching(
+                &candidate,
+                claim_now,
+                claim_now + 60,
+                false,
+            )
+        })
+        .unwrap()
+        .expect("restored policy must allow claiming slot 4");
+    assert_eq!(row_state(&conn), (1, 1, 0, 4, 4, 0));
+
+    let net_gen2 = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(!live_lease.allowed());
+    assert_eq!(row_state(&conn), (1, 1, 1, 4, 4, 0));
+    assert!(
+        app_storage
+            .fail_attachment_acquisition(&claimed, Some(now + 17))
+            .unwrap()
+    );
+    assert_eq!(row_state(&conn), (5, 1, 1, 3, 3, 0));
+
+    // 4. Durable `set_attachment_download_policy(automatic: false)` after
+    //    worker claim pauses the SQLite row without invalidating the in-memory
+    //    `PermissionLease`. Holding `before_attach_gate` until the durable
+    //    policy write commits proves `attach_existing_body` inspects SQLite's
+    //    `permission_paused` flag and settles via `Retry` (parking and
+    //    refunding slot 4) instead of treating `Superseded` as `Retained`.
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", net_gen2, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments(now + 20, [true; 4])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "UPDATE attachment_acquisition SET due=?1 WHERE message_id_hex=?2",
+            rusqlite::params![now as i64, &automatic_target().message_id_hex],
+        )
+        .unwrap(),
+        1
+    );
+    let (durable_attach_gate, mut durable_attach_guard) = HousekeepingBlockingGate::new();
+    let (http4, mut completions4) = context();
+    let shared4 = runtime.shared.clone();
+    let permit4 = runtime
+        .shared
+        .attachment_transfer
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let pass4 = tokio::task::spawn_blocking(move || {
+        let mut admission = Admission {
+            permit: Some(permit4),
+            before_attach_gate: Some(durable_attach_gate),
+            ..Admission::default()
+        };
+        let more = run_transfer_pass(
+            TransferPass::Scheduled(&client),
+            &shared4,
+            &http4,
+            &mut admission,
+        )
+        .unwrap();
+        (client, more, http4)
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut durable_attach_guard.arrived,
+    )
+    .await
+    .expect("step 4 transfer must reach before_attach_gate")
+    .unwrap();
+    let (client, _, _http4) = pass4.await.unwrap();
+    assert_eq!(row_state(&conn), (1, 1, 0, 4, 4, 0));
+
+    let mut disabled_policy =
+        crate::runtime::attachment_controls::default_policy(&app.inner.config);
+    disabled_policy.automatic = false;
+    runtime
+        .set_attachment_download_policy("alice", disabled_policy)
+        .await
+        .unwrap();
+    assert_eq!(row_state(&conn), (1, 1, 1, 4, 4, 0));
+    durable_attach_guard.gate.release();
+
+    let MediaHttpCompletion::Attachment {
+        job: job4,
+        result: result4,
+        background_permit: _permit4,
+    } = tokio::time::timeout(std::time::Duration::from_secs(5), completions4.recv())
+        .await
+        .expect("durable-policy-paused transfer completes promptly")
+        .unwrap()
+        .completion
+    else {
+        panic!("expected attachment completion");
+    };
+    assert!(
+        matches!(result4, Err(AttachmentDownloadFailure::Retry(_))),
+        "durable download-policy pause must settle via Retry, got err={:?}",
+        result4.as_ref().err()
+    );
+    complete_acquired(&client, &job4, result4).unwrap();
+    assert_eq!(
+        row_state(&conn),
+        (5, 1, 1, 3, 3, 0),
+        "durable download-policy pause must park and refund slot 4 back to 3"
+    );
+
+    // 5. User tap (`promote_attachment_demand`) landing between
+    //    `media.attach_existing` returning `PublishOutcome::Superseded` (from
+    //    `permission_paused=1`) and the follow-up ownership check in
+    //    `attach_existing_body`. Clearing `permission_paused=0` while the
+    //    attempt still owns `state=1, body_completed=0` must still settle via
+    //    `Retry` -> `fail_attachment_acquisition` (refunding slot 4 and leaving
+    //    the promoted row in `state=2` for explicit admission) instead of
+    //    misclassifying `Superseded` as `Retained` and stranding `state=1`
+    //    until lease expiry.
+    let enabled_policy = crate::runtime::attachment_controls::default_policy(&app.inner.config);
+    runtime
+        .set_attachment_download_policy("alice", enabled_policy)
+        .await
+        .unwrap();
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments(now + 40, [true; 4])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "UPDATE attachment_acquisition SET due=?1 WHERE message_id_hex=?2",
+            rusqlite::params![now as i64, &automatic_target().message_id_hex],
+        )
+        .unwrap(),
+        1
+    );
+    let (tap_before_attach_gate, mut tap_before_attach_guard) = HousekeepingBlockingGate::new();
+    let (tap_after_superseded_gate, mut tap_after_superseded_guard) =
+        HousekeepingBlockingGate::new();
+    let (http5, mut completions5) = context();
+    let shared5 = runtime.shared.clone();
+    let permit5 = runtime
+        .shared
+        .attachment_transfer
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let pass5 = tokio::task::spawn_blocking(move || {
+        let mut admission = Admission {
+            permit: Some(permit5),
+            before_attach_gate: Some(tap_before_attach_gate),
+            after_attach_superseded_gate: Some(tap_after_superseded_gate),
+            ..Admission::default()
+        };
+        let more = run_transfer_pass(
+            TransferPass::Scheduled(&client),
+            &shared5,
+            &http5,
+            &mut admission,
+        )
+        .unwrap();
+        (client, more, http5)
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut tap_before_attach_guard.arrived,
+    )
+    .await
+    .expect("step 5 transfer must reach before_attach_gate")
+    .unwrap();
+    let (client, _, _http5) = pass5.await.unwrap();
+    assert_eq!(row_state(&conn), (1, 1, 0, 4, 4, 0));
+
+    let mut disabled_policy =
+        crate::runtime::attachment_controls::default_policy(&app.inner.config);
+    disabled_policy.automatic = false;
+    runtime
+        .set_attachment_download_policy("alice", disabled_policy)
+        .await
+        .unwrap();
+    assert_eq!(row_state(&conn), (1, 1, 1, 4, 4, 0));
+    tap_before_attach_guard.gate.release();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut tap_after_superseded_guard.arrived,
+    )
+    .await
+    .expect("step 5 transfer must observe PublishOutcome::Superseded before follow-up read")
+    .unwrap();
+    assert!(
+        app_storage
+            .promote_attachment_demand(&candidate, now + 41)
+            .unwrap(),
+        "user tap must promote the paused active attempt in place"
+    );
+    assert_eq!(
+        row_state(&conn),
+        (1, 1, 0, 4, 4, 0),
+        "tap clears permission_paused=0 while keeping state=1 and untrusted_host_blocked=1"
+    );
+    tap_after_superseded_guard.gate.release();
+
+    let MediaHttpCompletion::Attachment {
+        job: job5,
+        result: result5,
+        background_permit: _permit5,
+    } = tokio::time::timeout(std::time::Duration::from_secs(5), completions5.recv())
+        .await
+        .expect("tapped superseded transfer completes promptly")
+        .unwrap()
+        .completion
+    else {
+        panic!("expected attachment completion");
+    };
+    assert!(
+        matches!(result5, Err(AttachmentDownloadFailure::Retry(_))),
+        "tap after PublishOutcome::Superseded must still settle via Retry instead of Retained, got err={:?}",
+        result5.as_ref().err()
+    );
+    complete_acquired(&client, &job5, result5).unwrap();
+    assert_eq!(
+        row_state(&conn),
+        (2, 0, 0, 3, 3, 0),
+        "settlement after mid-attach tap must clear state=1 and refund slot 4 back to 3"
+    );
+    assert!(
+        app_storage
+            .attachment_request_is_explicit(&candidate)
+            .unwrap(),
+        "tapped row must retain explicit_request=1 for explicit admission"
+    );
+
+    // 6. If the follow-up ownership read itself errors after
+    //    `PublishOutcome::Superseded`, `attach_existing_body` must fail closed
+    //    to `StillOwnedNeedsSettlement` rather than assuming `Superseded`.
+    drop(conn);
+    drop(client);
+    let media = app.account_media_store("alice", &storage).unwrap();
+    let (err_gate, mut err_guard) = HousekeepingBlockingGate::new();
+    let check_storage = storage.clone();
+    let err_check = tokio::task::spawn_blocking(move || {
+        attach_existing_body(&media, &check_storage.app_storage(), &job5, Some(err_gate))
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut err_guard.arrived)
+        .await
+        .expect("err check must reach after_superseded_gate")
+        .unwrap();
+    storage.close().unwrap();
+    err_guard.gate.release();
+    assert_eq!(
+        err_check.await.unwrap(),
+        ExistingBodyAttach::StillOwnedNeedsSettlement,
+        "storage error during follow-up ownership check must fail closed to settlement"
+    );
+
+    runtime.shutdown_and_close().await.unwrap();
+}

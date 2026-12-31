@@ -2643,12 +2643,16 @@ the winning primary server is not in the sender's receiver-fetchable
 2,048 bytes), MDK runs a bounded, best-effort mirror of the same ciphertext and
 upload key to a receiver-fetchable deployment server (preferring one also in
 group endpoints; skipped when the primary is already receiver-fetchable in that
-deployment; non-fatal on mirror failure). Under `TrustedServersOnly`, automatic
+deployment; non-fatal on mirror failure). A file upload with more than 8 MiB to
+mirror returns without waiting for the mirror, unless two such uploads of the
+account are still being mirrored. Under `TrustedServersOnly`, automatic
 fetch requires a server trusted by the receiver's deployment to hold the
 ciphertext (alongside the receiver's category, network, sender, and size rules);
 when trusted servers terminally miss the blob and another usable locator exists,
 the attachment parks at `UntrustedHost` until explicit tap (whereas transient
-trusted-server failures retain normal retry behavior). See
+trusted-server failures retain normal retry behavior). For a new message, MDK
+asks the trusted servers a few more times while the attachment already shows as
+`UntrustedHost`, so it may start downloading without a tap. See
 [Encrypted media endpoints](../marmot-app/README.md#encrypted-media-endpoints)
 for full routing, batch budget, and mirror metadata/retention details. A server
 rejection or invalid descriptor (including an unsafe or overlong locator URL)

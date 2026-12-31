@@ -607,6 +607,8 @@ pub(crate) async fn download_file(
     let mut failures = Vec::new();
     let mut retryable = false;
     let mut size_failure = None;
+    let mut saw_not_found = false;
+    let mut saw_other_terminal = false;
     let deadline = tokio::time::Instant::now() + transport.transfer_timeout();
     let expected_locator_hash = hex::encode(cipher_hash);
     for (index, url) in urls.iter().enumerate() {
@@ -659,7 +661,13 @@ pub(crate) async fn download_file(
                     }
                     // Disk pressure is not locator-specific; park with the checkpoint.
                     super::AttachmentDownloadFailure::StorageBlocked { .. } => return Err(error),
-                    _ => {}
+                    super::AttachmentDownloadFailure::MissingBlob(_) => {
+                        saw_not_found = true;
+                    }
+                    super::AttachmentDownloadFailure::Stop(_) => {
+                        saw_other_terminal = true;
+                    }
+                    _ => saw_other_terminal = true,
                 }
                 failures.push(format!(
                     "locator {}: {}",
@@ -701,10 +709,13 @@ pub(crate) async fn download_file(
             Ok(()) => {
                 return Ok(DownloadedFileBody::new(encrypted, *key, nonce, aad));
             }
-            Err(_) => failures.push(format!(
-                "locator {}: file integrity verification failed",
-                index + 1
-            )),
+            Err(_) => {
+                saw_other_terminal = true;
+                failures.push(format!(
+                    "locator {}: file integrity verification failed",
+                    index + 1
+                ));
+            }
         }
     }
     let error = AppError::MediaDownloadFailed(format!(
@@ -728,7 +739,10 @@ pub(crate) async fn download_file(
             })
         });
         if all_urls.len() > urls.len() {
-            super::AttachmentDownloadFailure::UntrustedHost(error)
+            super::AttachmentDownloadFailure::UntrustedHost {
+                error,
+                missing_on_trusted: saw_not_found && !saw_other_terminal,
+            }
         } else {
             super::AttachmentDownloadFailure::Stop(error)
         }

@@ -2976,6 +2976,27 @@ impl AccountManager {
         group_id: &GroupId,
         request: crate::media::file_transfer::MediaUploadPayload,
     ) -> Result<MediaUploadResult, AppError> {
+        let (result, mirror) = self
+            .upload_media_payload_with_mirror(account, group_id, request)
+            .await?;
+        if let Some(mirror) = mirror {
+            mirror.let_go();
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn upload_media_payload_with_mirror(
+        &self,
+        account: AccountSummary,
+        group_id: &GroupId,
+        request: crate::media::file_transfer::MediaUploadPayload,
+    ) -> Result<
+        (
+            MediaUploadResult,
+            Option<crate::media::mirror::BackgroundMirror>,
+        ),
+        AppError,
+    > {
         let (command, admission) = self
             .media_worker_commands_for_account(account.clone())
             .await?;
@@ -3001,7 +3022,7 @@ impl AccountManager {
         // worker wait. Keep ownership until completion; HTTP bounds each attempt.
         // Byte uploads keep one outer wait sized for the initial upload plus
         // bounded epoch re-uploads (mdk#2158).
-        let result = if file_backed {
+        let (result, mirror) = if file_backed {
             response.await.map_err(|_| AppError::TransportClosed)??
         } else {
             super::account_worker_response_with_wait(
@@ -3014,7 +3035,7 @@ impl AccountManager {
         if result.sent.is_some() {
             self.schedule_audit_log_tracker_update("upload_media_send");
         }
-        Ok(result)
+        Ok((result, mirror))
     }
 
     pub(crate) async fn build_media_imeta_tag(

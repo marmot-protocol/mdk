@@ -83,10 +83,7 @@ pub(crate) struct PermissionLease {
 }
 
 impl PermissionLease {
-    /// Check the captured approval immediately before polling network work.
-    /// No permission lock is held while external futures execute.
-    pub(crate) fn allowed(&self) -> bool {
-        let map = self.permissions.lock();
+    fn allowed_locked(&self, map: &HashMap<Vec<u8>, Permission>) -> bool {
         let Some(p) = map.get(&self.store) else {
             // If no entry exists (e.g., after poison clear or account forget),
             // a lease with a generation or non-zero revocation epoch is revoked.
@@ -105,6 +102,30 @@ impl PermissionLease {
         }
         let network = effective_network_class_for(Some(p), self.mode);
         allows_category_with_policy(self.policy, network, p.legacy_override, self.category)
+    }
+
+    /// Check the captured approval immediately before polling network work.
+    /// No permission lock is held while external futures execute.
+    pub(crate) fn allowed(&self) -> bool {
+        let map = self.permissions.lock();
+        self.allowed_locked(&map)
+    }
+
+    /// Confirm approval and run `claim` while holding the permissions lock
+    /// (preserving the permission-before-SQLite lock order used by
+    /// `with_policy_revocation`, `begin_network_class_update`, and
+    /// `begin_attachment_permission_update`) so no concurrent policy, network,
+    /// or trust revocation can land between checking `allowed()` and executing
+    /// the SQLite claim transaction.
+    pub(super) fn while_allowed<T, E>(
+        &self,
+        claim: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let map = self.permissions.lock();
+        if !self.allowed_locked(&map) {
+            return Ok(None);
+        }
+        claim()
     }
 }
 
@@ -196,8 +217,9 @@ impl Permissions {
     ///
     /// Do not hold this mutex across SQLite work except where the epoch fence
     /// requires it (`with_policy_revocation`, `with_conditional_policy_revocation`,
-    /// and the `HostManaged` holders): `PermissionLease::allowed()` acquires it
-    /// on Tokio worker threads.
+    /// `PermissionLease::while_allowed`, `begin_network_class_update`, and the
+    /// `HostManaged` holders): `PermissionLease::allowed()` acquires it on
+    /// Tokio worker threads.
     fn lock(&self) -> MutexGuard<'_, HashMap<Vec<u8>, Permission>> {
         match self.0.lock() {
             Ok(map) => map,
@@ -658,8 +680,8 @@ impl MarmotAppRuntime {
                         revocation_epoch: next_epoch,
                     },
                 );
+                storage.app_storage().pause_automatic_attachments(now)?;
             }
-            storage.app_storage().pause_automatic_attachments(now)?;
             refresh_avatar_policy(&shared, app, &storage, &store, account, now)?;
             Ok(generation)
         })

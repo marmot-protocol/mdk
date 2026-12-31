@@ -251,20 +251,25 @@ impl AttachmentResume {
             return Err(retry("automatic attachment permission revoked"));
         }
         let this = self.clone();
-        let allowed = self
+        let outcome = self
             .tasks
             .spawn_blocking(move || {
                 this.storage
                     .app_storage()
-                    .begin_attachment_network_attempt(&this.job, crate::unix_now_seconds())
+                    .begin_attachment_network_attempt_outcome(&this.job, crate::unix_now_seconds())
             })
             .await
             .map_err(|_| stop("attachment admission task failed"))?
             .map_err(|_| stop("attachment admission failed"))?;
-        if !allowed {
-            return Err(stop("attachment network attempt not admitted"));
+        match outcome {
+            storage_sqlite::AttachmentNetworkAdmission::Admitted => Ok(()),
+            storage_sqlite::AttachmentNetworkAdmission::PermissionPaused => {
+                Err(retry("automatic attachment permission revoked"))
+            }
+            storage_sqlite::AttachmentNetworkAdmission::Refused => {
+                Err(stop("attachment network attempt not admitted"))
+            }
         }
-        Ok(())
     }
     /// Final progress keeps ciphertext units; only the receipt uses plaintext
     /// length. The ciphertext is on disk now (its wire checkpoint, or `held`
