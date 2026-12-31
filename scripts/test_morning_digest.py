@@ -616,6 +616,149 @@ class MorningDigestTest(unittest.TestCase):
     def test_invalid_now_cli_exits_2(self) -> None:
         self.assertEqual(md.main(["--now", "not-a-timestamp", "--skip-github"]), 2)
 
+    def test_v2_workflow_cohorts_coverage_and_regression_reporting(self) -> None:
+        # Prior 6d baseline PRs (5 clean app|c=1|warm runs) + 24h regressed PRs (3 runs with +40% test_secs)
+        # + 2 legacy/untagged PRs to verify backward compatibility and cohort separation.
+        prs: list[dict[str, object]] = []
+        for idx in range(5):
+            prs.append({
+                "number": 10 + idx,
+                "title": f"fix: baseline app {idx}",
+                "mergedAt": f"2026-12-17T1{idx}:00:00Z",
+                "additions": 20,
+                "deletions": 5,
+                "labels": {"nodes": []},
+                "body": (
+                    '<!-- mdk-metrics: {"tier":"0a","build_secs":80,"test_secs":300,"review_rounds":1,'
+                    '"review_secs":60,"total_secs":500,"schema":2,"workload":"app","concurrency":1,'
+                    '"cache_state":"warm","spent_cpu_secs":2000,"peak_mem_mib":4200,'
+                    '"target_growth_mib":800,"target_gib_hours":1.5,"queue_secs":10,"retries":0,"interrupted":0} -->'
+                ),
+            })
+        for idx in range(3):
+            prs.append({
+                "number": 20 + idx,
+                "title": f"fix: recent regressed app {idx}",
+                "mergedAt": f"2026-12-20T1{idx}:00:00Z",
+                "additions": 25,
+                "deletions": 10,
+                "labels": {"nodes": []},
+                "body": (
+                    '<!-- mdk-metrics: {"tier":"0a","build_secs":80,"test_secs":420,"review_rounds":2,'
+                    '"review_secs":70,"total_secs":680,"schema":2,"workload":"app","concurrency":1,'
+                    '"cache_state":"warm","spent_cpu_secs":2900,"peak_mem_mib":5100,'
+                    '"target_growth_mib":1200,"target_gib_hours":2.3,"queue_secs":25,"retries":1,"interrupted":1} -->'
+                ),
+            })
+        prs.extend([
+            {
+                "number": 30,
+                "title": "fix: legacy v1 pr",
+                "mergedAt": "2026-12-20T09:00:00Z",
+                "additions": 10,
+                "deletions": 2,
+                "labels": {"nodes": []},
+                "body": '<!-- mdk-metrics: {"tier":"0a","build_secs":null,"test_secs":350,"review_rounds":1,"review_secs":null,"total_secs":null} -->',
+            },
+            {
+                "number": 31,
+                "title": "docs: untagged pr",
+                "mergedAt": "2026-12-20T08:00:00Z",
+                "additions": 5,
+                "deletions": 1,
+                "labels": {"nodes": []},
+                "body": "No metrics comment.",
+            },
+        ])
+
+        vel = md.summarize_mdk_merged_prs(prs, self.now)
+        v7 = vel["window_7d"]
+        self.assertEqual(v7["merged_count"], 10)
+        self.assertEqual(v7["metrics_count"], 9)
+        self.assertIsNotNone(v7["p95_total_secs"])
+        cohorts = v7["workflow"]["cohorts"]
+        self.assertIn("app / c=1 / warm", cohorts)
+        self.assertIn("unspecified / c=? / unknown", cohorts)
+        self.assertTrue(cohorts["app / c=1 / warm"]["reliable"])
+        self.assertIn("small_sample", cohorts["unspecified / c=? / unknown"]["quality_flags"])
+
+        cmp = vel["workflow_comparison"]
+        self.assertEqual(cmp["baseline_source"], "prior_6d")
+        self.assertEqual(cmp["overall"]["target_assessment"]["elapsed"]["status"], "regressed")
+        self.assertTrue(any(r["metric"] == "test_secs" and r["cohort"] == "app / c=1 / warm" for r in cmp["regressions"]))
+
+        rendered = md.render_markdown({
+            "generated_at": "2026-12-20T14:00:00Z",
+            "git": {
+                "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+                "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+                "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+                "latest_rc": None,
+            },
+            "github": {
+                "mdk_velocity": vel,
+                "mdk_merged_truncated": False,
+                "mdk_issue_burn": {},
+                "ecosystem": [],
+                "ecosystem_available": True,
+                "action_queue": {},
+            },
+            "notes": [],
+            "warnings": [],
+        })
+        self.assertIn("Agent Workflow Telemetry, Cohorts & Regressions (7d)", rendered)
+        self.assertIn("`app / c=1 / warm`", rendered)
+        self.assertIn("Workflow regressions flagged:", rendered)
+        self.assertIn("test_secs", rendered)
+
+        # Unmodified `workflow_metrics.py report --format json` output must load cleanly as `--baseline`.
+        with tempfile.TemporaryDirectory() as tmp:
+            base_file = Path(tmp) / "baseline.json"
+            base_file.write_text(
+                md.json.dumps({"report": v7["workflow"], "comparison": None}),
+                encoding="utf-8",
+            )
+            loaded = md.workflow_metrics.load_summary_file(base_file)
+            self.assertEqual(loaded["overall"]["total_changes"], 10)
+
+        # Morning digest renderer must explicitly surface `incomparable cohorts` when windows do not overlap.
+        disj_vel = dict(vel)
+        disj_vel["workflow_comparison"] = {
+            **md.workflow_metrics.compare_reports(
+                md.workflow_metrics.summarize_by_cohort([
+                    {"schema": 2, "tier": "0a", "workload": "wide", "concurrency": 1, "cache_state": "warm",
+                     "total_secs": 3000.0, "spent_cpu_secs": 9000.0}
+                    for _ in range(3)
+                ]),
+                md.workflow_metrics.summarize_by_cohort([
+                    {"schema": 2, "tier": "0a", "workload": "docs-scripts", "concurrency": 1, "cache_state": "warm",
+                     "total_secs": 300.0, "spent_cpu_secs": 100.0}
+                    for _ in range(3)
+                ]),
+            ),
+            "baseline_source": "prior_6d",
+        }
+        rendered_disj = md.render_markdown({
+            "generated_at": "2026-12-20T14:00:00Z",
+            "git": {
+                "tree_state": {"state": "green", "reason": "ok", "updated_at": "2026-12-20T10:00:00Z"},
+                "canary_branch": {"master_sha": "abc123456", "canary_sha": "abc123456", "lag_commits": 0},
+                "canary_telemetry": md.summarize_flake_feed({"runs": []}, self.now),
+                "latest_rc": None,
+            },
+            "github": {
+                "mdk_velocity": disj_vel,
+                "mdk_merged_truncated": False,
+                "mdk_issue_burn": {},
+                "ecosystem": [],
+                "ecosystem_available": True,
+                "action_queue": {},
+            },
+            "notes": [],
+            "warnings": [],
+        })
+        self.assertIn("[incomparable cohorts]", rendered_disj)
+
 
 if __name__ == "__main__":
     unittest.main()

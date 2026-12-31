@@ -22,9 +22,15 @@ import subprocess
 import sys
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import workflow_metrics  # noqa: E402
+
 MDK_REPO = "marmot-protocol/mdk"
 
-METRICS_RE = re.compile(r"<!--\s*mdk-metrics:\s*(\{.*?\})\s*-->", re.DOTALL)
+METRICS_RE = workflow_metrics.METRICS_RE
 RC_BUMP_RE = re.compile(
     r"\b(?:mdk|marmotkit|marmot[-_ ]?c)\b.*\b(?:v?\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?|rc\.\d+)\b"
     r"|\b(?:v?\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?|rc\.\d+)\b.*\b(?:mdk|marmotkit|marmot[-_ ]?c)\b"
@@ -42,7 +48,7 @@ ACTION_LABELS = (
     "tree-fix",
 )
 
-KNOWN_TIERS = ("0a", "0b", "1")
+KNOWN_TIERS = workflow_metrics.KNOWN_TIERS
 DEFAULT_MAX_MERGED_PRS = 500
 DEFAULT_MAX_LIST_ITEMS = 200
 STALE_PR_HOURS = 48
@@ -124,29 +130,7 @@ def median_or_none(values: list[float | int]) -> float | None:
 
 
 def parse_mdk_metrics(body: str | None) -> dict[str, Any] | None:
-    if not body:
-        return None
-    match = METRICS_RE.search(body)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(1))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-
-    out: dict[str, Any] = {}
-    tier_raw = parsed.get("tier")
-    if isinstance(tier_raw, str):
-        norm = tier_raw.strip().lower()
-        if norm in KNOWN_TIERS:
-            out["tier"] = norm
-    for num_key in ("build_secs", "test_secs", "review_secs", "total_secs", "review_rounds"):
-        val = parsed.get(num_key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
-            out[num_key] = float(val) if num_key.endswith("_secs") else int(val)
-    return out
+    return workflow_metrics.parse_mdk_metrics(body)
 
 
 def is_revert_pr(title: str | None, labels: list[str]) -> bool:
@@ -289,11 +273,16 @@ def summarize_flake_feed(
     }
 
 
-def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
+def summarize_mdk_merged_prs(
+    prs: list[dict[str, Any]],
+    now: datetime,
+    *,
+    baseline_workflow: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     cutoff_24h = now - timedelta(hours=24)
     cutoff_7d = now - timedelta(days=7)
 
-    def summarize(cutoff: datetime) -> dict[str, Any]:
+    def summarize(cutoff_start: datetime, cutoff_end: datetime | None, window_hours: float) -> dict[str, Any]:
         by_tier: dict[str, int] = {"0a": 0, "0b": 0, "1": 0, "untagged": 0}
         reverts = 0
         additions = 0
@@ -303,6 +292,7 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
         review_sec_vals: list[float] = []
         total_vals: list[float] = []
         round_vals: list[int] = []
+        parsed_records: list[dict[str, Any] | None] = []
         metrics_count = 0
         total = 0
 
@@ -310,7 +300,9 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
             if not isinstance(pr, dict):
                 continue
             merged_at = parse_iso_utc(pr.get("mergedAt"))
-            if merged_at is None or merged_at < cutoff:
+            if merged_at is None or merged_at < cutoff_start:
+                continue
+            if cutoff_end is not None and merged_at >= cutoff_end:
                 continue
             total += 1
             labels = _extract_labels(pr)
@@ -324,6 +316,7 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
                 deletions += dele
 
             metrics = parse_mdk_metrics(pr.get("body"))
+            parsed_records.append(metrics)
             if metrics is not None:
                 metrics_count += 1
                 tier = metrics.get("tier", "untagged")
@@ -341,6 +334,7 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
             else:
                 by_tier["untagged"] += 1
 
+        workflow_summary = workflow_metrics.summarize_by_cohort(parsed_records, window_hours=window_hours)
         return {
             "merged_count": total,
             "by_tier": by_tier,
@@ -351,10 +345,15 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
             "net_loc": additions - deletions,
             "metrics_count": metrics_count,
             "p50_build_secs": median_or_none(build_vals),
+            "p95_build_secs": workflow_metrics.percentile(build_vals, 0.95),
             "p50_test_secs": median_or_none(test_vals),
+            "p95_test_secs": workflow_metrics.percentile(test_vals, 0.95),
             "p50_review_secs": median_or_none(review_sec_vals),
+            "p95_review_secs": workflow_metrics.percentile(review_sec_vals, 0.95),
             "p50_total_secs": median_or_none(total_vals),
+            "p95_total_secs": workflow_metrics.percentile(total_vals, 0.95),
             "p50_review_rounds": median_or_none(round_vals),
+            "p95_review_rounds": workflow_metrics.percentile(round_vals, 0.95),
             "measured_counts": {
                 "build_secs": len(build_vals),
                 "test_secs": len(test_vals),
@@ -362,11 +361,30 @@ def summarize_mdk_merged_prs(prs: list[dict[str, Any]], now: datetime) -> dict[s
                 "total_secs": len(total_vals),
                 "review_rounds": len(round_vals),
             },
+            "workflow": workflow_summary,
+        }
+
+    win_24h = summarize(cutoff_24h, None, 24.0)
+    win_7d = summarize(cutoff_7d, None, 168.0)
+    prior_6d = summarize(cutoff_7d, cutoff_24h, 144.0)
+
+    if baseline_workflow is not None:
+        comparison = {
+            "baseline_source": "file",
+            "current_window": "window_7d",
+            **workflow_metrics.compare_reports(baseline_workflow, win_7d["workflow"]),
+        }
+    else:
+        comparison = {
+            "baseline_source": "prior_6d",
+            "current_window": "window_24h",
+            **workflow_metrics.compare_reports(prior_6d["workflow"], win_24h["workflow"]),
         }
 
     return {
-        "window_24h": summarize(cutoff_24h),
-        "window_7d": summarize(cutoff_7d),
+        "window_24h": win_24h,
+        "window_7d": win_7d,
+        "workflow_comparison": comparison,
     }
 
 
@@ -575,7 +593,13 @@ def _only_datawav_requested_changes(pr: dict[str, Any]) -> bool:
     return requesters == {"datawav"}
 
 
-def collect_github_data(now: datetime, warnings: list[str], notes: list[str] | None = None) -> dict[str, Any]:
+def collect_github_data(
+    now: datetime,
+    warnings: list[str],
+    notes: list[str] | None = None,
+    *,
+    baseline_workflow: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     since_7d = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     stale_pr_cutoff_str = (now - timedelta(hours=STALE_PR_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -853,7 +877,7 @@ query {{
     stale_tracking.sort(key=lambda x: str(x.get("updatedAt") or ""))
 
     return {
-        "mdk_velocity": summarize_mdk_merged_prs(mdk_merged_prs, now),
+        "mdk_velocity": summarize_mdk_merged_prs(mdk_merged_prs, now, baseline_workflow=baseline_workflow),
         "mdk_merged_truncated": mdk_merged_truncated,
         "mdk_issue_burn": mdk_issue_burn,
         "ecosystem": ecosystem,
@@ -1129,15 +1153,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         def _metrics_str(v: dict[str, Any]) -> str:
             if not v.get("metrics_count"):
                 return "n/a (0 PRs)"
+            merged_n = v.get("merged_count") or 0
+            mc = v.get("measured_counts") or {}
             parts_m = [
-                f"build={format_duration(v.get('p50_build_secs'))}",
-                f"test={format_duration(v.get('p50_test_secs'))}",
-                f"review={format_duration(v.get('p50_review_secs'))}",
-                f"total={format_duration(v.get('p50_total_secs'))}",
+                f"build={format_duration(v.get('p50_build_secs'))} ({mc.get('build_secs', 0)}/{merged_n})",
+                f"test={format_duration(v.get('p50_test_secs'))} ({mc.get('test_secs', 0)}/{merged_n})",
+                f"review={format_duration(v.get('p50_review_secs'))} ({mc.get('review_secs', 0)}/{merged_n})",
+                f"total={format_duration(v.get('p50_total_secs'))}/{format_duration(v.get('p95_total_secs'))} ({mc.get('total_secs', 0)}/{merged_n})",
             ]
             rounds = v.get("p50_review_rounds")
             rounds_txt = f"{rounds:g}" if rounds is not None else "n/a"
-            return f"{v['metrics_count']} PRs (rounds p50={rounds_txt}; " + ", ".join(parts_m) + ")"
+            return f"{v['metrics_count']}/{merged_n} PRs (rounds p50={rounds_txt}; " + ", ".join(parts_m) + ")"
 
         lines.append(f"| Merged PRs (by tier) | {_tier_str(v24)} | {_tier_str(v7)} |")
         lines.append(
@@ -1145,7 +1171,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {v7.get('revert_count', 0)} ({v7.get('revert_pct', 0.0)}%) |"
         )
         lines.append(f"| Net PR LOC delta | {_loc_str(v24)} | {_loc_str(v7)} |")
-        lines.append(f"| Local `mdk-metrics` p50 | {_metrics_str(v24)} | {_metrics_str(v7)} |")
+        lines.append(f"| Local `mdk-metrics` p50/p95 | {_metrics_str(v24)} | {_metrics_str(v7)} |")
         o24, c24 = burn.get("opened_24h"), burn.get("closed_24h")
         o7, c7 = burn.get("opened_7d"), burn.get("closed_7d")
         lines.append(
@@ -1156,6 +1182,105 @@ def render_markdown(report: dict[str, Any]) -> str:
         if gh_data.get("mdk_merged_truncated"):
             lines.append("")
             lines.append(f"*Note: MDK 7d merged-PR sample capped at {DEFAULT_MAX_MERGED_PRS} PRs.*")
+
+        wf7 = (v7.get("workflow") or {})
+        wf7_ov = wf7.get("overall") or {}
+        wf_cmp = vel.get("workflow_comparison") or {}
+        if wf7_ov.get("total_changes"):
+            wm = wf7_ov.get("metrics") or {}
+            wflags = ", ".join(wf7_ov.get("quality_flags") or []) or "ok"
+            tp7 = wf7_ov.get("throughput_changes_per_hour")
+            tp24 = ((v24.get("workflow") or {}).get("overall") or {}).get("throughput_changes_per_hour")
+            tp_txt = f"24h={tp24:.2f}/h, 7d={tp7:.2f}/h" if (tp24 is not None and tp7 is not None) else "n/a"
+            lines.extend(["", "### Agent Workflow Telemetry, Cohorts & Regressions (7d)", ""])
+            lines.append(
+                f"- **Coverage & throughput:** {wf7_ov.get('metrics_count', 0)}/{wf7_ov.get('total_changes', 0)} PRs "
+                f"({wf7_ov.get('metrics_coverage_pct', 0.0):.1f}%), throughput {tp_txt}, quality `{wflags}`"
+            )
+            res_bits = [
+                f"CPU/change={workflow_metrics.format_p50_p95(wm.get('spent_cpu_secs') or {}, unit='cpu')}",
+                f"peak mem={workflow_metrics.format_p50_p95(wm.get('peak_mem_mib') or {}, unit='mib')}",
+                f"target growth={workflow_metrics.format_p50_p95(wm.get('target_growth_mib') or {}, unit='mib')}",
+                f"target GiB-h={workflow_metrics.format_p50_p95(wm.get('target_gib_hours') or {}, unit='gibh')}",
+                f"queue={workflow_metrics.format_p50_p95(wm.get('queue_secs') or {}, unit='s')}",
+            ]
+            lines.append("- **Resources (p50 / p95):** " + "; ".join(res_bits))
+            ret = wf7_ov.get("retries") or {}
+            if ret.get("measured"):
+                lines.append(
+                    f"- **Retries & interruptions:** {ret.get('total_retries', 0)} retries across "
+                    f"{ret.get('changes_with_retries', 0)}/{ret['measured']} measured PRs "
+                    f"({ret.get('retry_rate_pct', 0.0):.1f}%), "
+                    f"{ret.get('total_interrupted', 0)} interrupted, "
+                    f"{ret.get('total_failed_attempts', 0)} failed attempts"
+                )
+            cohorts = wf7.get("cohorts") or {}
+            if cohorts:
+                lines.extend([
+                    "",
+                    "| Cohort (`workload / conc / cache`) | n | Elapsed p50 / p95 | Test p50 / p95 | CPU p50 | Flags |",
+                    "| --- | ---: | --- | --- | --- | --- |",
+                ])
+                for clabel, cinfo in cohorts.items():
+                    cm = cinfo.get("metrics") or {}
+                    cflags = ", ".join(cinfo.get("quality_flags") or []) or "ok"
+                    cpu_d = cm.get("spent_cpu_secs") or {}
+                    cpu_s = f"{cpu_d['p50']:.0f}s" if cpu_d.get("p50") is not None else "n/a"
+                    el_d = cm.get("total_secs") or {}
+                    if not el_d.get("measured") and (cm.get("local_elapsed_secs") or {}).get("measured"):
+                        el_d = cm["local_elapsed_secs"]
+                        el_txt = f"{workflow_metrics.format_p50_p95(el_d, unit='s')} [local]"
+                    else:
+                        el_txt = workflow_metrics.format_p50_p95(el_d, unit="s")
+                    lines.append(
+                        f"| `{clabel}` | {cinfo.get('total_changes', 0)} | "
+                        f"{el_txt} | "
+                        f"{workflow_metrics.format_p50_p95(cm.get('test_secs') or {}, unit='s')} | "
+                        f"{cpu_s} | `{cflags}` |"
+                    )
+            if wf_cmp:
+                src = wf_cmp.get("baseline_source", "prior_6d")
+                ov_cmp = wf_cmp.get("overall") or {}
+                incomp = bool(ov_cmp.get("incomparable_cohorts"))
+                ta = ov_cmp.get("target_assessment") or {}
+                el = ta.get("elapsed") or {}
+                cp = ta.get("cpu") or {}
+                el_dp = f"{el['delta_pct']:+.1f}%" if el.get("delta_pct") is not None else "n/a"
+                cp_dp = f"{cp['delta_pct']:+.1f}%" if cp.get("delta_pct") is not None else "n/a"
+                el_incomp = bool(el.get("incomparable_cohorts")) or (incomp and not el.get("matched_cohorts"))
+                cp_incomp = bool(cp.get("incomparable_cohorts")) or (incomp and not cp.get("matched_cohorts"))
+                el_note = (
+                    " [incomparable cohorts]"
+                    if (el_incomp and el.get("status") == "insufficient_data")
+                    else (" [baseline-weighted avg of matched cohort p50s]" if el.get("aggregation") == "baseline_weighted_cohort_p50" else "")
+                )
+                cp_note = (
+                    " [incomparable cohorts]"
+                    if (cp_incomp and cp.get("status") == "insufficient_data")
+                    else (" [baseline-weighted avg of matched cohort p50s]" if cp.get("aggregation") == "baseline_weighted_cohort_p50" else "")
+                )
+                tgt_pct = el.get("target_delta_pct")
+                tgt_txt = f"{tgt_pct:g}% p50 goal" if isinstance(tgt_pct, (int, float)) else "-30% p50 goal"
+                lines.append(
+                    f"- **Target vs `{src}` ({tgt_txt}):** elapsed (`{el.get('metric')}`) `{el.get('status')}` ({el_dp}){el_note}, "
+                    f"CPU (`{cp.get('metric')}`) `{cp.get('status')}` ({cp_dp}){cp_note}"
+                )
+                regs = wf_cmp.get("regressions") or []
+                if regs:
+                    lines.append("- **Workflow regressions flagged:**")
+                    for reg in regs[:8]:
+                        ntag = " [noisy/small cohort]" if reg.get("noisy_cohort") else ""
+                        lines.append(
+                            f"  - `{reg['cohort']}` `{reg['metric']}` {reg['stat']}: {reg['baseline']} -> {reg['current']} "
+                            f"({reg['delta_pct']:+.1f}%, n={reg['baseline_n']}->{reg['current_n']}){ntag}"
+                        )
+                shifts = wf_cmp.get("cost_shifts") or []
+                if shifts:
+                    lines.append("- **Phase cost shifts:**")
+                    for sh in shifts[:5]:
+                        imp = ", ".join(f"{x['metric']} ({x['delta_pct']:+.1f}%)" for x in sh["improved"])
+                        rg = ", ".join(f"{x['metric']} ({x['delta_pct']:+.1f}%)" for x in sh["regressed"])
+                        lines.append(f"  - `{sh['cohort']}`: improved [{imp}] while regressed [{rg}]")
 
         lines.extend(["", "## 3. Ecosystem Pulse", ""])
         lines.append("| Repo | Role | Merged 24h | Merged 7d | Open PRs (RC bumps) | Open Issues (7d + / -) | Notes |")
@@ -1280,14 +1405,23 @@ def build_report(
     skip_github: bool = False,
     now: datetime | None = None,
     proposals_file: Path | None = None,
+    baseline_file: Path | None = None,
 ) -> dict[str, Any]:
     now_dt = now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
     warnings: list[str] = []
     notes: list[str] = []
+    baseline_workflow: dict[str, Any] | None = None
+    if baseline_file is not None:
+        try:
+            baseline_workflow = workflow_metrics.load_summary_file(baseline_file)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            warnings.append(f"could not load baseline workflow report {baseline_file}: {exc}")
     if fetch:
         fetch_git_refs(repo_dir, warnings)
     git_meta = collect_git_metadata(repo_dir, now_dt, warnings)
-    gh_data = None if skip_github else collect_github_data(now_dt, warnings, notes=notes)
+    gh_data = None if skip_github else collect_github_data(
+        now_dt, warnings, notes=notes, baseline_workflow=baseline_workflow
+    )
     prop_path = proposals_file if proposals_file is not None else DEFAULT_PROPOSALS_PATH
     tier0b_proposals = load_tier0b_proposals(prop_path, notes=notes)
     return {
@@ -1313,6 +1447,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=f"Optional local Tier 0b proposals JSONL path (default: {DEFAULT_PROPOSALS_PATH}).",
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Optional saved workflow_metrics or morning_digest JSON baseline for regression/target comparison.",
+    )
     args = parser.parse_args(argv)
 
     now_dt: datetime | None = None
@@ -1328,6 +1468,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_github=args.skip_github,
         now=now_dt,
         proposals_file=args.proposals_file,
+        baseline_file=args.baseline,
     )
     if args.format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
