@@ -23,6 +23,8 @@ from .classifier import (
     extract_bare_metal_signals,
     extract_hosted_signal,
     extract_hosted_signals,
+    hosted_job_replay_priority,
+    is_infra_failure,
     is_non_linux_job,
     match_issue_by_title,
     normalize_log_text,
@@ -625,9 +627,12 @@ class BisectController:
         if remote_status in {"error", "absent"}:
             return remote_status, False, ""
         if remote_status == "green":
-            changed = self.state.tree_state != "green" or bool(self.state.active_incidents)
+            alert_keys_present = any(k.startswith("meltdown_alert:") for k in self.state.seen_runs)
+            changed = self.state.tree_state != "green" or bool(self.state.active_incidents) or alert_keys_present
             self.state.tree_state = "green"
             self.state.active_incidents = {}
+            if alert_keys_present:
+                self.state.seen_runs = [k for k in self.state.seen_runs if not k.startswith("meltdown_alert:")]
             if changed:
                 self._persist()
             return "green", False, remote_rev
@@ -821,6 +826,8 @@ class BisectController:
 
         if not manual_freeze:
             self.state.active_incidents = remaining
+            alert_prefix = f"meltdown_alert:{source}:"
+            self.state.seen_runs = [k for k in self.state.seen_runs if not k.startswith(alert_prefix)]
         self.state.mark_seen(seen_key)
         if would_clear_tree:
             self.state.tree_state = "green"
@@ -1089,10 +1096,24 @@ class BisectController:
                 )
         return "still_broken", detail
 
+    @staticmethod
+    def _explained_compile_keys(signal: FailureSignal, attempt_key: str) -> tuple[str, ...]:
+        return tuple(
+            f"explained_compile:{signal.source}:{attempt_key}:{crate}"
+            for crate in signal.failed_compile_crates
+        )
+
+    def _mark_seen_and_persist(self, seen_key: str, extra_keys: tuple[str, ...] = ()) -> None:
+        self.state.mark_seen(seen_key)
+        for key in extra_keys:
+            self.state.mark_seen(key)
+        self._persist()
+
     def _check_covered_by_open_revert_pr(
         self,
         signal: FailureSignal,
         seen_key: str,
+        eff_attempt: str,
     ) -> tuple[ClassificationResult, BisectOutcome] | None:
         """Short-circuit before classification/bisect when an open revert PR already covers this failure.
 
@@ -1130,8 +1151,7 @@ class BisectController:
                     ),
                 )
             if existing:
-                self.state.mark_seen(seen_key)
-                self._persist()
+                self._mark_seen_and_persist(seen_key, self._explained_compile_keys(signal, eff_attempt))
                 return (
                     ClassificationResult(
                         bucket=Bucket.DETERMINISTIC_REGRESSION,
@@ -1158,6 +1178,7 @@ class BisectController:
         culprit_sha: str | None,
         notified: list[str],
         seen_key: str,
+        extra_seen_keys: tuple[str, ...] = (),
         issue_title: str | None = None,
         issue_body: str | None = None,
     ) -> bool:
@@ -1165,7 +1186,10 @@ class BisectController:
 
         Re-hydrates authoritative remote state first and binds the push with compare-and-swap
         (`expected_rev`) so removed incidents are never resurrected and an operator's manual
-        freeze is never overwritten with an agent-clearable incident.
+        freeze is never overwritten with an agent-clearable incident. Separates writing
+        `origin/tree-state` from sending notifications so repeated target failures on the same
+        tip neither push redundant commits nor spam MELTDOWN alerts, while newly isolated
+        culprits still open issues and alert their authors.
         """
         clean_reason = sanitize_single_line(reason, max_len=240)
         remote_status, manual_freeze, remote_rev = self._hydrate_remote_incidents()
@@ -1177,25 +1201,38 @@ class BisectController:
             )
             return False
 
-        if manual_freeze:
-            # Remote already holds a manual/operator freeze; keep it intact so a subsequent
-            # automated green can never clear it, while still recording alerts/issues.
-            self.state.tree_state = "red"
-            self.state.mark_seen(seen_key)
-            self._persist()
-            if issue_title and issue_body:
-                self.github.open_or_comment_issue(title=issue_title, body=issue_body)
-            ref_suffix = f" Run: {signal.run_url}" if signal.run_url else ""
-            self.alerter.notify_authors(
-                notified,
-                f"MELTDOWN (MDK tree-state=RED [manual freeze preserved], {signal.source}): {clean_reason}. "
-                f"Culprit: {culprit_sha[:9] if culprit_sha else 'unknown'}.{ref_suffix}",
-            )
-            return True
-
         next_incidents = dict(self.state.active_incidents)
-        existing = next_incidents.get(signal.source)
-        if existing is None or commit_ancestry(self.repo, existing.tip_sha, signal.tip_sha) is not False:
+        existing = None if manual_freeze else next_incidents.get(signal.source)
+        is_new_incident = (not manual_freeze) and (existing is None)
+        if is_new_incident:
+            # A fresh incident for this source must never inherit alert suppression from a
+            # prior incident that already cleared (e.g. via operator reset or green recovery).
+            alert_prefix = f"meltdown_alert:{signal.source}:"
+            self.state.seen_runs = [k for k in self.state.seen_runs if not k.startswith(alert_prefix)]
+        is_older_tip = (
+            existing is not None
+            and signal.tip_sha != existing.tip_sha
+            and commit_ancestry(self.repo, existing.tip_sha, signal.tip_sha) is False
+        )
+        advances_tip = existing is not None and signal.tip_sha != existing.tip_sha and not is_older_tip
+        updates_incident_culprit = (
+            existing is not None
+            and existing.culprit_sha is None
+            and culprit_sha is not None
+            and signal.tip_sha == existing.tip_sha
+        )
+        should_write_tree_state = (not manual_freeze) and (
+            is_new_incident or advances_tip or updates_incident_culprit
+        )
+
+        if culprit_sha is not None:
+            alert_key = f"meltdown_alert:{signal.source}:culprit:{culprit_sha}"
+            should_alert = alert_key not in self.state.seen_runs
+        else:
+            alert_key = f"meltdown_alert:{signal.source}:tip:{signal.tip_sha}"
+            should_alert = (not is_older_tip) and (alert_key not in self.state.seen_runs)
+
+        if should_write_tree_state:
             next_incidents[signal.source] = IncidentRecord(
                 started_at=existing.started_at if existing is not None else self.now_fn(),
                 reason=clean_reason,
@@ -1206,40 +1243,51 @@ class BisectController:
                 issue_number=existing.issue_number if existing else None,
                 escalated_at=existing.escalated_at if existing is not None else None,
             )
+            expected_rev = remote_rev if (live_tree_state and remote_rev) else None
+            try:
+                self.tree_state.set_state(
+                    "red",
+                    reason=clean_reason,
+                    run_url=signal.run_url or None,
+                    incidents=self._serialize_incidents(next_incidents),
+                    expected_rev=expected_rev,
+                )
+            except Exception as exc:
+                self.alerter.notify_engineering_group(
+                    f"MDK ops alert: FAILED to set tree-state=RED ({signal.source} @ {signal.tip_sha[:9]}): "
+                    f"{sanitize_single_line(str(exc))}"
+                )
+                return False
+            # Persist active incident immediately so remote and local freeze state stay aligned,
+            # while leaving `seen_key` / `alert_key` unmarked until notification completes.
+            self.state.tree_state = "red"
+            self.state.active_incidents = next_incidents
+            self._persist()
 
-        expected_rev = remote_rev if (live_tree_state and remote_rev) else None
-        try:
-            self.tree_state.set_state(
-                "red",
-                reason=clean_reason,
-                run_url=signal.run_url or None,
-                incidents=self._serialize_incidents(next_incidents),
-                expected_rev=expected_rev,
+        if should_alert:
+            if issue_title and issue_body:
+                issue_number = self.github.open_or_comment_issue(title=issue_title, body=issue_body)
+                if (
+                    issue_number is not None
+                    and not manual_freeze
+                    and signal.source in self.state.active_incidents
+                    and (should_write_tree_state or self.state.active_incidents[signal.source].issue_number is None)
+                ):
+                    self.state.active_incidents[signal.source].issue_number = issue_number
+            ref_suffix = f" Run: {signal.run_url}" if signal.run_url else ""
+            manual_tag = " [manual freeze preserved]" if manual_freeze else ""
+            sent_before = len(self.alerter.sent)
+            self.alerter.notify_authors(
+                notified,
+                f"MELTDOWN (MDK tree-state=RED{manual_tag}, {signal.source}): {clean_reason}. "
+                f"Culprit: {culprit_sha[:9] if culprit_sha else 'unknown'}.{ref_suffix}",
             )
-        except Exception as exc:
-            self.alerter.notify_engineering_group(
-                f"MDK ops alert: FAILED to set tree-state=RED ({signal.source} @ {signal.tip_sha[:9]}): "
-                f"{sanitize_single_line(str(exc))}"
-            )
-            return False
+            attempts = self.alerter.sent[sent_before:]
+            if not attempts or any(r.get("accepted") for r in attempts):
+                self.state.mark_seen(alert_key)
 
         self.state.tree_state = "red"
-        self.state.active_incidents = next_incidents
-        self.state.mark_seen(seen_key)
-        self._persist()
-
-        if issue_title and issue_body:
-            issue_number = self.github.open_or_comment_issue(title=issue_title, body=issue_body)
-            if issue_number is not None and signal.source in self.state.active_incidents:
-                self.state.active_incidents[signal.source].issue_number = issue_number
-                self._persist()
-
-        ref_suffix = f" Run: {signal.run_url}" if signal.run_url else ""
-        self.alerter.notify_authors(
-            notified,
-            f"MELTDOWN (MDK tree-state=RED, {signal.source}): {clean_reason}. "
-            f"Culprit: {culprit_sha[:9] if culprit_sha else 'unknown'}.{ref_suffix}",
-        )
+        self._mark_seen_and_persist(seen_key, extra_seen_keys)
         return True
 
     def _reset_unreproducible_counters(self, source: str, *, enabled: bool) -> None:
@@ -1365,10 +1413,11 @@ class BisectController:
     ) -> tuple[ClassificationResult, BisectOutcome | None]:
         """Classify and respond to a single Canary failure signal."""
         seen_key = f"fail:{signal.source}:{signal.run_id}"
-        covered = self._check_covered_by_open_revert_pr(signal, seen_key)
+        eff_attempt = attempt_key or self._attempt_key_from_run_id(signal.run_id)
+        compile_seen_keys = self._explained_compile_keys(signal, eff_attempt)
+        covered = self._check_covered_by_open_revert_pr(signal, seen_key, eff_attempt)
         if covered is not None:
             return covered
-        eff_attempt = attempt_key or self._attempt_key_from_run_id(signal.run_id)
         open_issues = self.github.open_flake_issues()
         effective_deadline = poll_deadline if poll_deadline is not None else (self.now_fn() + self.bisect_budget_secs)
         tracker = _RevisionVerdictTracker()
@@ -1549,8 +1598,7 @@ class BisectController:
                     return _on_contradiction()
                 if recheck_status == "healed":
                     self._reset_unreproducible_counters(signal.source, enabled=reset_sibling_counters)
-                    self.state.mark_seen(seen_key)
-                    self._persist()
+                    self._mark_seen_and_persist(seen_key, compile_seen_keys)
                     return classification, BisectOutcome(
                         culprit_sha=None,
                         already_healed=True,
@@ -1637,8 +1685,7 @@ class BisectController:
                             return _on_contradiction()
                         if recheck_status == "healed":
                             self._reset_unreproducible_counters(signal.source, enabled=reset_sibling_counters)
-                            self.state.mark_seen(seen_key)
-                            self._persist()
+                            self._mark_seen_and_persist(seen_key, compile_seen_keys)
                             return classification, BisectOutcome(
                                 culprit_sha=culprit_sha,
                                 revert_branch=branch_name,
@@ -1669,6 +1716,7 @@ class BisectController:
                         culprit_sha=culprit_sha,
                         notified=[author] if author else [],
                         seen_key=seen_key,
+                        extra_seen_keys=compile_seen_keys,
                         issue_title=f"Meltdown: {signal.failed_job} still fails on {branch_name}",
                         issue_body=(
                             f"Bisect Agent isolated `{culprit_sha}` for `{signal.failed_job}`, "
@@ -1688,8 +1736,7 @@ class BisectController:
                     )
             self._reset_unreproducible_counters(signal.source, enabled=reset_sibling_counters)
             self._record_open_revert_command(culprit_sha, signal.command)
-            self.state.mark_seen(seen_key)
-            self._persist()
+            self._mark_seen_and_persist(seen_key, compile_seen_keys)
             return classification, BisectOutcome(
                 culprit_sha=culprit_sha,
                 clean_revert=True,
@@ -1726,8 +1773,7 @@ class BisectController:
             return _on_contradiction()
         if outcome.already_healed:
             self._reset_unreproducible_counters(signal.source, enabled=reset_sibling_counters)
-            self.state.mark_seen(seen_key)
-            self._persist()
+            self._mark_seen_and_persist(seen_key, compile_seen_keys)
             return classification, outcome
 
         if outcome.pr_creation_failed:
@@ -1741,11 +1787,10 @@ class BisectController:
         self._reset_unreproducible_counters(signal.source, enabled=reset_sibling_counters)
         author = self.github.commit_author_login(culprit_sha) or outcome.culprit_author_login
         if outcome.clean_revert and outcome.revert_verified:
-            self.state.mark_seen(seen_key)
             if outcome.revert_pr_url:
                 self.state.open_revert_prs[culprit_sha] = outcome.revert_pr_url
                 self._record_open_revert_command(culprit_sha, signal.command)
-            self._persist()
+            self._mark_seen_and_persist(seen_key, compile_seen_keys)
             run_line = f"\n- Canary run: {signal.run_url}" if signal.run_url else ""
             self.github.open_or_comment_issue(
                 title=f"Reverted {culprit_sha[:9]}: {outcome.culprit_subject}",
@@ -1772,6 +1817,7 @@ class BisectController:
             culprit_sha=culprit_sha,
             notified=[author] if author else [],
             seen_key=seen_key,
+            extra_seen_keys=compile_seen_keys,
             issue_title=f"Meltdown: {signal.failed_job} failed on {culprit_sha[:9]}",
             issue_body=(
                 f"Bisect Agent isolated `{culprit_sha}` (`{outcome.culprit_subject}`) "
@@ -2065,13 +2111,31 @@ class BisectController:
                     jobs_to_process = (
                         sorted(
                             failed_jobs,
-                            key=lambda j: (int(j.get("id") or 0), str(j.get("name") or "")),
+                            key=lambda j: (
+                                hosted_job_replay_priority(
+                                    str(j.get("name") or ""),
+                                    first_failed_step_name(j),
+                                ),
+                                int(j.get("id") or 0),
+                                str(j.get("name") or ""),
+                            ),
                         )
                         if failed_jobs
                         else [{"id": 0, "name": workflow, "conclusion": conclusion}]
                     )
                     prev_green = self._resolve_hosted_baseline(ordered, head_sha)
+                    superseded_key = f"superseded:{source}:{attempt_key}"
+                    defer_key = f"defer_repro:{source}:{attempt_key}"
+                    reproducible_pending = False
                     job_seen_keys: list[str] = []
+                    # Pass 2 queue: `(job_seen_key, all_sig_seen_keys, [(sig_seen_key, signal), ...])`
+                    # for signals without local replay commands, plus priority-2 jobs whose logs
+                    # have not been fetched yet.
+                    pass2_signals: list[tuple[str, list[str], list[tuple[str, FailureSignal]]]] = []
+                    pass2_jobs: list[tuple[dict[str, Any], str, str, str, str]] = []
+
+                    # Pass 1: run every locally reproducible signal across all priority 0/1 jobs
+                    # before any non-reproducible signal can request a rerun or trigger Meltdown.
                     for idx, job in enumerate(jobs_to_process):
                         job_id = int(job.get("id") or 0)
                         job_key = f"{attempt_key}:job:{job_id if job_id else idx}"
@@ -2079,7 +2143,12 @@ class BisectController:
                         job_seen_keys.append(job_seen_key)
                         if job_seen_key in self.state.seen_runs:
                             continue
+                        job_name = str(job.get("name") or workflow)
                         failed_step = first_failed_step_name(job)
+                        job_priority = hosted_job_replay_priority(job_name, failed_step)
+                        if job_priority == 2:
+                            pass2_jobs.append((job, job_key, job_seen_key, job_name, failed_step))
+                            continue
                         if raw_id.isdigit() and job_id:
                             if hasattr(self.github, "job_log"):
                                 log_text = self.github.job_log(int(raw_id), job_id)
@@ -2089,11 +2158,12 @@ class BisectController:
                             log_text = ""
                         if log_text is None:
                             # Unavailable job log: leave job and run attempt unseen so next poll retries.
+                            reproducible_pending = True
                             actions.append(
                                 {
                                     "source": workflow,
                                     "run_id": attempt_key,
-                                    "job": str(job.get("name") or workflow),
+                                    "job": job_name,
                                     "result": "job_log_error",
                                 }
                             )
@@ -2104,18 +2174,21 @@ class BisectController:
                             run_url=run_url,
                             tip_sha=head_sha,
                             baseline_sha=prev_green,
-                            failed_job=str(job.get("name") or workflow),
+                            failed_job=job_name,
                             failed_step=failed_step,
                             log_text=log_text,
                             conclusion=str(job.get("conclusion") or conclusion),
                         )
-                        sig_seen_keys: list[str] = []
-                        for signal in signals:
-                            sig_seen_key = f"fail:{source}:{signal.run_id}"
-                            sig_seen_keys.append(sig_seen_key)
+                        sig_seen_keys = [f"fail:{source}:{s.run_id}" for s in signals]
+                        queued_unrepro: list[tuple[str, FailureSignal]] = []
+                        for signal, sig_seen_key in zip(signals, sig_seen_keys):
                             if sig_seen_key in self.state.seen_runs:
                                 continue
-                            if budget_exhausted and signal.reproducible_locally:
+                            if not (signal.reproducible_locally and signal.command):
+                                queued_unrepro.append((sig_seen_key, signal))
+                                continue
+                            if budget_exhausted:
+                                reproducible_pending = True
                                 actions.append(
                                     {
                                         "source": workflow,
@@ -2140,6 +2213,8 @@ class BisectController:
                                 and "budget exceeded" in outcome.reason
                             ):
                                 budget_exhausted = True
+                            if sig_seen_key not in self.state.seen_runs:
+                                reproducible_pending = True
                             actions.append(
                                 {
                                     "source": workflow,
@@ -2152,16 +2227,153 @@ class BisectController:
                                     "meltdown": outcome.meltdown_triggered if outcome else False,
                                 }
                             )
+                        if queued_unrepro:
+                            pass2_signals.append((job_seen_key, sig_seen_keys, queued_unrepro))
+                        elif all(key in self.state.seen_runs for key in sig_seen_keys):
+                            if job_seen_key not in self.state.seen_runs:
+                                self.state.mark_seen(job_seen_key)
+                                self._persist()
+
+                    # Pass 2: handle non-reproducible signals (unparsed priority-1 shards and
+                    # priority-2 non-Linux/unmapped targets). Defer at most one poll when a
+                    # reproducible sibling is pending so a permanently stuck reproducible job
+                    # can never block a Meltdown freeze indefinitely.
+                    explained_prefix = f"explained_compile:{source}:{attempt_key}:"
+                    should_defer_for_repro = reproducible_pending and (defer_key not in self.state.seen_runs)
+                    deferred_any_unrepro = False
+
+                    def _is_explained_compile_fallout(sig: FailureSignal) -> bool:
+                        if not sig.failed_compile_crates:
+                            return False
+                        if sig.infra_hint or sig.failed_test or is_infra_failure(sig.log_excerpt, sig.conclusion):
+                            return False
+                        return all(f"{explained_prefix}{crate}" in self.state.seen_runs for crate in sig.failed_compile_crates)
+
+                    def _handle_pass2_signal(signal: FailureSignal, sig_seen_key: str) -> None:
+                        nonlocal deferred_any_unrepro
+                        if _is_explained_compile_fallout(signal):
+                            self._mark_seen_and_persist(sig_seen_key, (superseded_key,))
+                            actions.append(
+                                {
+                                    "source": workflow,
+                                    "run_id": attempt_key,
+                                    "job": signal.failed_job,
+                                    "test": signal.failed_test,
+                                    "result": "superseded_by_deterministic_regression",
+                                }
+                            )
+                            return
+                        if should_defer_for_repro:
+                            deferred_any_unrepro = True
+                            actions.append(
+                                {
+                                    "source": workflow,
+                                    "run_id": attempt_key,
+                                    "job": signal.failed_job,
+                                    "test": signal.failed_test,
+                                    "result": "deferred_for_reproducible_job",
+                                }
+                            )
+                            return
+                        classification, outcome = self.handle_failure(
+                            signal,
+                            master_ref=master_ref,
+                            poll_deadline=poll_deadline,
+                            fetch_remote=fetch_remote,
+                            attempt_key=attempt_key,
+                            reset_sibling_counters=False,
+                        )
+                        actions.append(
+                            {
+                                "source": workflow,
+                                "run_id": attempt_key,
+                                "job": signal.failed_job,
+                                "test": signal.failed_test,
+                                "bucket": classification.bucket.value,
+                                "reason": classification.reason,
+                                "culprit": outcome.culprit_sha if outcome else None,
+                                "meltdown": outcome.meltdown_triggered if outcome else False,
+                            }
+                        )
+
+                    for job_seen_key, sig_seen_keys, queued_unrepro in pass2_signals:
+                        for sig_seen_key, signal in queued_unrepro:
+                            if sig_seen_key in self.state.seen_runs:
+                                continue
+                            _handle_pass2_signal(signal, sig_seen_key)
                         if all(key in self.state.seen_runs for key in sig_seen_keys):
                             if job_seen_key not in self.state.seen_runs:
                                 self.state.mark_seen(job_seen_key)
                                 self._persist()
+
+                    has_explained_compile = any(k.startswith(explained_prefix) for k in self.state.seen_runs)
+                    for job, job_key, job_seen_key, job_name, failed_step in pass2_jobs:
+                        if job_seen_key in self.state.seen_runs:
+                            continue
+                        if should_defer_for_repro and not has_explained_compile:
+                            deferred_any_unrepro = True
+                            actions.append(
+                                {
+                                    "source": workflow,
+                                    "run_id": attempt_key,
+                                    "job": job_name,
+                                    "test": None,
+                                    "result": "deferred_for_reproducible_job",
+                                }
+                            )
+                            continue
+                        job_id = int(job.get("id") or 0)
+                        if raw_id.isdigit() and job_id:
+                            if hasattr(self.github, "job_log"):
+                                log_text = self.github.job_log(int(raw_id), job_id)
+                            else:
+                                log_text = self.github.job_log_tail(int(raw_id), job_id)
+                        else:
+                            log_text = ""
+                        if log_text is None:
+                            actions.append(
+                                {
+                                    "source": workflow,
+                                    "run_id": attempt_key,
+                                    "job": job_name,
+                                    "result": "job_log_error",
+                                }
+                            )
+                            continue
+                        signals = extract_hosted_signals(
+                            source=source,
+                            run_id=job_key,
+                            run_url=run_url,
+                            tip_sha=head_sha,
+                            baseline_sha=prev_green,
+                            failed_job=job_name,
+                            failed_step=failed_step,
+                            log_text=log_text,
+                            conclusion=str(job.get("conclusion") or conclusion),
+                        )
+                        sig_seen_keys = [f"fail:{source}:{s.run_id}" for s in signals]
+                        for signal, sig_seen_key in zip(signals, sig_seen_keys):
+                            if sig_seen_key in self.state.seen_runs:
+                                continue
+                            _handle_pass2_signal(signal, sig_seen_key)
+                        if all(key in self.state.seen_runs for key in sig_seen_keys):
+                            if job_seen_key not in self.state.seen_runs:
+                                self.state.mark_seen(job_seen_key)
+                                self._persist()
+
+                    if deferred_any_unrepro:
+                        self.state.mark_seen(defer_key)
+                        self._persist()
+
                     # Mark the run attempt seen ONLY after every failed job (and every signal in it) has a disposition.
                     if all(key in self.state.seen_runs for key in job_seen_keys):
                         if self.state.last_infra_attempt.get(source) != attempt_key:
                             self.state.consecutive_infra_failures[source] = 0
                             self.state.last_infra_attempt.pop(source, None)
-                        if self.state.last_unreproducible_attempt.get(source) != attempt_key:
+                        if (
+                            superseded_key not in self.state.seen_runs
+                            and self.state.last_unreproducible_attempt.get(source) != attempt_key
+                        ):
                             self.state.consecutive_unreproducible_reds[source] = 0
                             self.state.last_unreproducible_attempt.pop(source, None)
                         self.state.mark_seen(f"fail:{source}:{attempt_key}")

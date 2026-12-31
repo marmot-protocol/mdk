@@ -47,6 +47,7 @@ class FailureSignal:
     conclusion: str = "failure"
     reproducible_locally: bool = True
     infra_hint: bool = False
+    failed_compile_crates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
