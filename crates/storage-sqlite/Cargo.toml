@@ -45,13 +45,16 @@ media-store-benchmarks = ["dep:libc"]
 test-conformance-replay = []
 # Test-only hooks for dependents' tests: database page caps, checkpoint byte
 # counts, stores that skip SQLCipher's memory security and full fsync, and
-# in-memory stores copied from a migrated template. The hooks are inert
-# helpers: nothing happens unless a test calls one, and non-test code must
-# never call them. Workspace-wide `--all-targets` dev builds enable this
-# feature through marmot-app's dev-dependency, and the conformance simulator
-# enables it; release and artifact recipes build single packages without
-# dev-dependencies, so it is never compiled into them.
-test-support = ["rusqlite/backup"]
+# in-memory stores copied from a migrated template. Also forwards
+# `media-store/test-support` (equally inert unless called) so SQLite-backed
+# test builds (`marmot-app`, `cgka-conformance-simulator`, `wn-cli`) share
+# `media-store`, `storage-sqlite`, and `marmot-session` compilation units.
+# The hooks are inert helpers: nothing happens unless a test calls one, and
+# non-test code must never call them. Workspace-wide `--all-targets` dev builds
+# enable this feature through marmot-app's dev-dependency, and the conformance
+# simulator enables it; release and artifact recipes build single packages
+# without dev-dependencies, so it is never compiled into them.
+test-support = ["rusqlite/backup", "media-store/test-support"]
 
 [[example]]
 name = "media_store_bench"

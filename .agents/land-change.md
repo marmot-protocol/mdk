@@ -91,7 +91,10 @@ every applicable row of the table below.
 By default `just dependents-nextest` runs in **fast mode**: `nextest` suites on
 every directly changed crate (with Canary's test features, skipping
 `marmot-app`'s handful of >=20s serialized/`num-cpus` real-time retry tests
-unless your diff touches their owning modules) plus `cargo check --locked --lib
+unless your diff touches their owning modules and omitting
+`cgka-engine/test-crash-hooks` on fast `marmot-app`-only runs and matching
+`just flake-stress marmot-app` so the CLI smoke reuses `cgka-engine` and
+`marmot-session`) plus `cargo check --locked --lib
 --bins --tests` with default features on shipped reverse-dependent crates
 (skipping offline `marmot-fuzz` and `convergence-campaign-runner` harnesses
 unless directly touched or on simulator-only edits; feature-gated

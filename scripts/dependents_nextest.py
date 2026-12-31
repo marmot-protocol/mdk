@@ -3,7 +3,10 @@
 
 Team PRs compile nothing in CI, while bare-metal Canary continuously runs the
 full workspace suite after merge. By default (fast mode) this script runs full
-`nextest` on the directly changed crates (with Canary's test features) and
+`nextest` on the directly changed crates (with Canary's test features, omitting
+`cgka-engine/test-crash-hooks` only for fast `marmot-app`-only runs and matching
+`just flake-stress marmot-app`, since `test_crash_hooks` is `pub(crate)` in
+`cgka-engine` and unused by `marmot-app`) and
 `cargo check --lib --bins --tests` with default features on shipped
 reverse-dependent crates (skipping heavy offline `marmot-fuzz` and
 `convergence-campaign-runner` harnesses unless directly touched or when no
@@ -47,6 +50,11 @@ FAST_CHECK_EXCLUDED_PACKAGES = frozenset({"marmot-fuzz", "convergence-campaign-r
 # reverse dependents into fast-mode nextest so `cargo nextest` runs real tests
 # instead of exiting nonzero with "no tests to run".
 TESTLESS_CRATES = frozenset({"marmot-ffi-runtime", "marmot-uniffi-macros", "workspace-hack"})
+# Features omitted only for fast `marmot-app`-only runs (and matching `just flake-stress marmot-app`):
+# `cgka-engine::test_crash_hooks` is `pub(crate)` and exercised only by `cgka-engine`'s own crash-recovery
+# suite, so omitting it lets the CLI smoke reuse `cgka-engine` and `marmot-session`. Preserved for
+# `cgka-engine`, `marmot-session`, mixed-package runs, shared build inputs, `--full`, and Canary.
+FAST_APP_OMITTED_FEATURES = frozenset({"cgka-engine/test-crash-hooks"})
 TEST_FILTER = "not (package(wn-cli) & binary(cli))"
 # Slow `marmot-app` tests (>= 20s real-time retry timers, serialized `max-threads = 1`
 # groups, or `threads-required = "num-cpus"` tests) skipped in fast mode unless the
@@ -198,10 +206,24 @@ def _selected_packages(files: list[str], metadata: dict) -> tuple[list[str], lis
     return direct, dependents_only, deps
 
 
-def _kept_features(packages: list[str], deps: dict[str, set[str]], features: list[str]) -> list[str]:
+def _kept_features(
+    packages: list[str],
+    deps: dict[str, set[str]],
+    features: list[str],
+    *,
+    full: bool = False,
+) -> list[str]:
     # Cargo accepts `pkg/feature` only for a selected package or a direct dependency of one.
+    # For fast `marmot-app`-only selection (and matching `flake-stress marmot-app`), drop
+    # `FAST_APP_OMITTED_FEATURES` while preserving all other requested features and modes.
     in_scope = set(packages).union(*(deps[name] for name in packages))
-    return [f for f in features if f.split("/", 1)[0] in in_scope]
+    drop_fast_app_only = (not full) and packages == ["marmot-app"]
+    return [
+        f
+        for f in features
+        if f.split("/", 1)[0] in in_scope
+        and not (drop_fast_app_only and f in FAST_APP_OMITTED_FEATURES)
+    ]
 
 
 def stress_features(crate: str, metadata: dict, features: list[str]) -> list[str]:
@@ -210,7 +232,7 @@ def stress_features(crate: str, metadata: dict, features: list[str]) -> list[str
     # `just simulator-smoke` builds the simulator, with default features. Cargo itself rejects an unknown crate.
     if crate in EXCLUDED_PACKAGES or crate not in deps:
         return []
-    return _kept_features([crate], deps, features)
+    return _kept_features([crate], deps, features, full=False)
 
 
 def check_commands(
@@ -245,7 +267,7 @@ def nextest_commands(
         return []
 
     def run(packages: list[str], wanted: list[str] = features) -> list[str]:
-        kept = _kept_features(packages, deps, wanted)
+        kept = _kept_features(packages, deps, wanted, full=full)
         command = ["cargo", "nextest", "run", "--locked", "--profile", "ci", "--no-fail-fast"]
         for name in packages:
             command += ["-p", name]

@@ -240,7 +240,8 @@ just dependents-nextest                                                        #
 
 - `just dependents-nextest` runs fast local verification by default: nextest suites on every crate you changed
   (with Canary's test features, skipping `marmot-app`'s handful of >=20s serialized/`num-cpus` timer tests unless your
-  diff touches their owning modules) plus `cargo check --locked --lib --bins --tests` with default features on shipped
+  diff touches their owning modules and omitting `cgka-engine/test-crash-hooks` on fast `marmot-app`-only runs and
+  matching `just flake-stress marmot-app` so the CLI smoke reuses `cgka-engine` and `marmot-session`) plus `cargo check --locked --lib --bins --tests` with default features on shipped
   reverse-dependent crates (skipping offline `marmot-fuzz` and `convergence-campaign-runner` harnesses unless directly
   touched or on simulator-only edits; feature-gated `test-policy-overrides` code in reverse dependents is checked under
   `--full` and post-merge Canary). In fast mode, edits to `crates/marmot-app/src/{config,deployment,notifications}.rs`
