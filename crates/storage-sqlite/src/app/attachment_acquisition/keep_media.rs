@@ -60,7 +60,6 @@ impl AttachmentKeepMedia {
 fn keep_window_predicate() -> String {
     format!(
         "q.keep_age IS NOT NULL
-         AND (q.state=3 OR (q.explicit_request=0 AND q.keep_from IS NULL))
          AND q.keep_age<?2
          AND ({} OR (q.state<>3 AND q.explicit_request=0 AND q.keep_from IS NULL))",
         super::storage_usage::retained("?1")

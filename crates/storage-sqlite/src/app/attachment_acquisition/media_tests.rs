@@ -1690,16 +1690,25 @@ fn empty_keep_media_sweep_uses_keep_age_index_and_skips_write_transaction() {
 
     // Hold the RW write transaction on this thread and verify an empty sweep on
     // another thread completes immediately on the WAL read-only companion.
+    // Release the held transaction before joining on timeout so a regression
+    // fails promptly instead of hanging.
     let sweep_app = fixture.store.app_storage();
-    let removal = fixture
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (handle, outcome) = fixture
         .store
         .connection
         .with_transaction::<_, StorageError, _>(|| {
             let handle = std::thread::spawn(move || {
-                sweep_app.clean_attachments_past_keep_window(now).unwrap()
+                let res = sweep_app.clean_attachments_past_keep_window(now);
+                let _ = tx.send(res);
             });
-            Ok(handle.join().unwrap())
+            let outcome = rx.recv_timeout(std::time::Duration::from_secs(10));
+            Ok((handle, outcome))
         })
+        .unwrap();
+    handle.join().unwrap();
+    let removal = outcome
+        .expect("empty sweep blocked on active write transaction")
         .unwrap();
     assert_eq!(removal, AttachmentRemoval::default());
 }
@@ -1971,23 +1980,41 @@ fn keep_media_sweep_rechecks_setting_and_keep_from_after_probe() {
     // without blocking, sees the committed eligible rows, and then parks
     // waiting on the RW write transaction (`transaction_waiters() == 1`). We
     // then run `mutate` inside our RW transaction and commit before joining.
+    // Uses a bounded deadline and exits the transaction before joining on
+    // failure so a regression never hangs the test runner.
     let race_after_probe = |mutate: &dyn Fn()| -> AttachmentRemoval {
         let sweep_app = fixture.store.app_storage();
-        let handle = fixture
+        let (handle, parked) = fixture
             .store
             .connection
             .with_transaction::<_, StorageError, _>(|| {
                 let handle = std::thread::spawn(move || {
                     sweep_app.clean_attachments_past_keep_window(now).unwrap()
                 });
-                while fixture.store.connection.transaction_waiters() == 0 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut parked = false;
+                while std::time::Instant::now() < deadline {
+                    if fixture.store.connection.transaction_waiters() > 0 {
+                        parked = true;
+                        break;
+                    }
+                    if handle.is_finished() {
+                        break;
+                    }
                     std::thread::yield_now();
                 }
-                mutate();
-                Ok(handle)
+                if parked {
+                    mutate();
+                }
+                Ok((handle, parked))
             })
             .unwrap();
-        handle.join().unwrap()
+        let removal = handle.join().unwrap();
+        assert!(
+            parked,
+            "sweep thread never parked for the write transaction"
+        );
+        removal
     };
 
     // Case 1: concurrent switch to Forever before write-time re-check.

@@ -2418,8 +2418,10 @@ fn keep_media_empty_sweep_and_backlog_query_work() {
                  VALUES ('aa', 'fixture', 0, 0);",
             )
             .unwrap();
-            // Recent retained acquisitions (all at or after CUTOFF) plus stale
-            // cleaned history rows (old received_at, no acquisition) plus old
+            // Recent retained acquisitions (all at or after CUTOFF), stale
+            // cleaned history rows (old received_at, no acquisition), old
+            // hidden completed acquisitions (blocked sender, visible=0), old
+            // body-less completed acquisitions (corrupt/lost body), and old
             // unfinished explicit requests (ineligible for Keep media sweep).
             conn.execute(
                 "INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
@@ -2428,6 +2430,12 @@ fn keep_media_empty_sweep_and_backlog_query_work() {
                      'received', 'sender', '', 9, '[]', ?1 + x, ?1 + x FROM fixture_numbers
                  UNION ALL
                  SELECT 'aa', printf('s%063x', x), printf('s%063x', x),
+                     'received', 'sender', '', 9, '[]', x, x FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('h%063x', x), printf('h%063x', x),
+                     'received', 'blocked', '', 9, '[]', x, x FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('l%063x', x), printf('l%063x', x),
                      'received', 'sender', '', 9, '[]', x, x FROM fixture_numbers
                  UNION ALL
                  SELECT 'aa', printf('e%063x', x), printf('e%063x', x),
@@ -2445,6 +2453,12 @@ fn keep_media_empty_sweep_and_backlog_query_work() {
                  SELECT 'aa', printf('s%063x', x), 0, printf('s%063x', x), 1, 'sender',
                      x, x, 0, x, 0, x, '[]', 1 FROM fixture_numbers
                  UNION ALL
+                 SELECT 'aa', printf('h%063x', x), 0, printf('h%063x', x), 1, 'blocked',
+                     x, x, 0, x, 0, x, '[]', 0 FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('l%063x', x), 0, printf('l%063x', x), 1, 'sender',
+                     x, x, 0, x, 0, x, '[]', 1 FROM fixture_numbers
+                 UNION ALL
                  SELECT 'aa', printf('e%063x', x), 0, printf('e%063x', x), 1, 'sender',
                      x, x, 0, x, 0, x, '[]', 1 FROM fixture_numbers WHERE x <= 64",
                 [CUTOFF],
@@ -2458,6 +2472,18 @@ fn keep_media_empty_sweep_and_backlog_query_work() {
                      printf('r%063x', x), 1, '[]', zeroblob(32), 3, NULL FROM fixture_numbers;
                  INSERT INTO retained_attachment_bytes(token, byte_len, bytes)
                  SELECT CAST(printf('r%015x', x) AS BLOB), 1, x'01' FROM fixture_numbers;
+                 INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due)
+                 SELECT CAST(printf('h%015x', x) AS BLOB), 'aa', printf('h%063x', x), 0,
+                     printf('h%063x', x), 1, '[]', zeroblob(32), 3, NULL FROM fixture_numbers;
+                 INSERT INTO retained_attachment_bytes(token, byte_len, bytes)
+                 SELECT CAST(printf('h%015x', x) AS BLOB), 1, x'03' FROM fixture_numbers;
+                 INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due)
+                 SELECT CAST(printf('l%015x', x) AS BLOB), 'aa', printf('l%063x', x), 0,
+                     printf('l%063x', x), 1, '[]', zeroblob(32), 3, NULL FROM fixture_numbers;
                  INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
                      attachment_index, source_message_id_hex, source_epoch, slot_json,
                      plaintext_digest, state, due, explicit_request, keep_from)

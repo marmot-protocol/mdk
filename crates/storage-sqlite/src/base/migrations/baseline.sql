@@ -2411,8 +2411,7 @@ CREATE INDEX idx_sibling_recovery_group_commits_group_time
              ON sibling_recovery_group_commits (group_id_hex, commit_started_at);
 CREATE INDEX attachment_acquisition_keep_age
              ON attachment_acquisition(keep_age,group_id_hex,message_id_hex,attachment_index)
-             WHERE keep_age IS NOT NULL
-               AND (state=3 OR (explicit_request=0 AND keep_from IS NULL));
+             WHERE keep_age IS NOT NULL;
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
@@ -3631,68 +3630,368 @@ CREATE TRIGGER avatar_approved_owner_blocked
 CREATE TRIGGER attachment_acquisition_keep_age_insert
          AFTER INSERT ON attachment_acquisition BEGIN
              UPDATE attachment_acquisition
-             SET keep_age=max(
-                 coalesce(NEW.keep_from,0),
-                 (SELECT h.received_at FROM attachment_history h
-                  WHERE h.group_id_hex=NEW.group_id_hex
-                    AND h.message_id_hex=NEW.message_id_hex
-                    AND h.attachment_index=NEW.attachment_index)
-             )
-             WHERE token=NEW.token;
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=NEW.token
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
          END;
 CREATE TRIGGER attachment_acquisition_keep_age_update
-         AFTER UPDATE OF keep_from,group_id_hex,message_id_hex,attachment_index
+         AFTER UPDATE OF token,state,explicit_request,keep_from,
+             group_id_hex,message_id_hex,attachment_index,
+             source_message_id_hex,source_epoch,slot_json
          ON attachment_acquisition
-         WHEN OLD.keep_from IS NOT NEW.keep_from
+         WHEN OLD.token IS NOT NEW.token
+           OR OLD.state IS NOT NEW.state
+           OR OLD.explicit_request IS NOT NEW.explicit_request
+           OR OLD.keep_from IS NOT NEW.keep_from
            OR OLD.group_id_hex IS NOT NEW.group_id_hex
            OR OLD.message_id_hex IS NOT NEW.message_id_hex
            OR OLD.attachment_index IS NOT NEW.attachment_index
+           OR OLD.source_message_id_hex IS NOT NEW.source_message_id_hex
+           OR OLD.source_epoch IS NOT NEW.source_epoch
+           OR OLD.slot_json IS NOT NEW.slot_json
          BEGIN
              UPDATE attachment_acquisition
-             SET keep_age=max(
-                 coalesce(NEW.keep_from,0),
-                 (SELECT h.received_at FROM attachment_history h
-                  WHERE h.group_id_hex=NEW.group_id_hex
-                    AND h.message_id_hex=NEW.message_id_hex
-                    AND h.attachment_index=NEW.attachment_index)
-             )
-             WHERE token=NEW.token;
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=NEW.token
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
          END;
 CREATE TRIGGER attachment_history_keep_age_insert
          AFTER INSERT ON attachment_history BEGIN
              UPDATE attachment_acquisition
-             SET keep_age=max(coalesce(keep_from,0),NEW.received_at)
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
              WHERE group_id_hex=NEW.group_id_hex
                AND message_id_hex=NEW.message_id_hex
-               AND attachment_index=NEW.attachment_index;
+               AND attachment_index=NEW.attachment_index
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
          END;
 CREATE TRIGGER attachment_history_keep_age_update
-         AFTER UPDATE OF group_id_hex,message_id_hex,attachment_index,received_at
+         AFTER UPDATE OF group_id_hex,message_id_hex,attachment_index,
+             source_message_id_hex,source_epoch,slot_json,visible,received_at
          ON attachment_history
-         WHEN OLD.received_at IS NOT NEW.received_at
-           OR OLD.group_id_hex IS NOT NEW.group_id_hex
+         WHEN OLD.group_id_hex IS NOT NEW.group_id_hex
            OR OLD.message_id_hex IS NOT NEW.message_id_hex
            OR OLD.attachment_index IS NOT NEW.attachment_index
+           OR OLD.source_message_id_hex IS NOT NEW.source_message_id_hex
+           OR OLD.source_epoch IS NOT NEW.source_epoch
+           OR OLD.slot_json IS NOT NEW.slot_json
+           OR OLD.visible IS NOT NEW.visible
+           OR OLD.received_at IS NOT NEW.received_at
          BEGIN
              UPDATE attachment_acquisition
-             SET keep_age=max(
-                 coalesce(keep_from,0),
-                 (SELECT h.received_at FROM attachment_history h
-                  WHERE h.group_id_hex=attachment_acquisition.group_id_hex
-                    AND h.message_id_hex=attachment_acquisition.message_id_hex
-                    AND h.attachment_index=attachment_acquisition.attachment_index)
-             )
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
              WHERE group_id_hex=OLD.group_id_hex
                AND message_id_hex=OLD.message_id_hex
                AND attachment_index=OLD.attachment_index
                AND (OLD.group_id_hex IS NOT NEW.group_id_hex
                     OR OLD.message_id_hex IS NOT NEW.message_id_hex
-                    OR OLD.attachment_index IS NOT NEW.attachment_index);
+                    OR OLD.attachment_index IS NOT NEW.attachment_index)
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
              UPDATE attachment_acquisition
-             SET keep_age=max(coalesce(keep_from,0),NEW.received_at)
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
              WHERE group_id_hex=NEW.group_id_hex
                AND message_id_hex=NEW.message_id_hex
-               AND attachment_index=NEW.attachment_index;
+               AND attachment_index=NEW.attachment_index
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
          END;
 CREATE TRIGGER attachment_history_keep_age_delete
          AFTER DELETE ON attachment_history BEGIN
@@ -3702,4 +4001,540 @@ CREATE TRIGGER attachment_history_keep_age_delete
                AND message_id_hex=OLD.message_id_hex
                AND attachment_index=OLD.attachment_index
                AND keep_age IS NOT NULL;
+         END;
+CREATE TRIGGER retained_attachment_bytes_keep_age_insert
+         AFTER INSERT ON retained_attachment_bytes BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=NEW.token AND state=3
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
+         END;
+CREATE TRIGGER retained_attachment_bytes_keep_age_update
+         AFTER UPDATE OF token ON retained_attachment_bytes
+         WHEN OLD.token IS NOT NEW.token BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token IN (OLD.token,NEW.token) AND state=3
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
+         END;
+CREATE TRIGGER retained_attachment_bytes_keep_age_delete
+         AFTER DELETE ON retained_attachment_bytes BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=OLD.token AND state=3
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
+         END;
+CREATE TRIGGER media_file_refs_keep_age_insert
+         AFTER INSERT ON media_file_refs BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=NEW.token AND state=3
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
+         END;
+CREATE TRIGGER media_file_refs_keep_age_update
+         AFTER UPDATE OF token,file_id ON media_file_refs
+         WHEN OLD.token IS NOT NEW.token OR OLD.file_id IS NOT NEW.file_id BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=OLD.token AND state=3 AND OLD.token IS NOT NEW.token
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=NEW.token AND state=3
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
+         END;
+CREATE TRIGGER media_file_refs_keep_age_delete
+         AFTER DELETE ON media_file_refs BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE token=OLD.token AND state=3
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
+         END;
+CREATE TRIGGER media_files_keep_age_update
+         AFTER UPDATE OF state ON media_files
+         WHEN (OLD.state=1)<>(NEW.state=1) BEGIN
+             UPDATE attachment_acquisition
+             SET keep_age=CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END
+             WHERE state=3 AND token IN (SELECT token FROM media_file_refs WHERE file_id=NEW.id)
+               AND keep_age IS NOT (CASE
+    WHEN state=3 THEN (
+        CASE
+            WHEN (
+                EXISTS(SELECT 1 FROM retained_attachment_bytes rb WHERE rb.token=attachment_acquisition.token)
+                OR EXISTS(SELECT 1 FROM media_file_refs mr JOIN media_files mf ON mf.id=mr.file_id
+                          WHERE mr.token=attachment_acquisition.token AND mf.state=1)
+            )
+            THEN max(
+                coalesce(keep_from,0),
+                (SELECT h.received_at FROM attachment_history h
+                 WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+                   AND h.message_id_hex=attachment_acquisition.message_id_hex
+                   AND h.attachment_index=attachment_acquisition.attachment_index
+                   AND h.source_message_id_hex=attachment_acquisition.source_message_id_hex
+                   AND h.source_epoch=attachment_acquisition.source_epoch
+                   AND h.slot_json=attachment_acquisition.slot_json
+                   AND h.visible=1)
+            )
+            ELSE NULL
+        END
+    )
+    WHEN explicit_request=0 AND keep_from IS NULL THEN max(
+        0,
+        (SELECT h.received_at FROM attachment_history h
+         WHERE h.group_id_hex=attachment_acquisition.group_id_hex
+           AND h.message_id_hex=attachment_acquisition.message_id_hex
+           AND h.attachment_index=attachment_acquisition.attachment_index)
+    )
+    ELSE NULL
+END);
          END;
