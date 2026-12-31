@@ -2389,3 +2389,183 @@ fn staged_recovery_usage_query_work() {
         }
     }
 }
+
+/// Finite Keep media sweeps must seek the indexed effective keep-age on
+/// `attachment_acquisition` so empty sweeps and bounded 64-row backlog drains
+/// stay independent of both recent retained acquisitions and stale cleaned
+/// `attachment_history` rows (mdk#5202).
+#[test]
+fn keep_media_empty_sweep_and_backlog_query_work() {
+    const DAY: i64 = 86_400;
+    const NOW: i64 = 400 * DAY;
+    const CUTOFF: i64 = NOW - 30 * DAY;
+    const BACKLOG: i64 = 150;
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let mut prev_empty_steps = None;
+    let mut prev_backlog_batch_steps = None;
+
+    for count in [256_i64, 4_096_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        app.set_attachment_keep_media(crate::AttachmentKeepMedia::ThirtyDays)
+            .unwrap();
+        {
+            let conn = store.lock().unwrap();
+            seed_fixture_numbers(&conn, count);
+            conn.execute_batch(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at, pending_confirmation)
+                 VALUES ('aa', 'fixture', 0, 0);",
+            )
+            .unwrap();
+            // Recent retained acquisitions (all at or after CUTOFF), stale
+            // cleaned history rows (old received_at, no acquisition), old
+            // hidden completed acquisitions (blocked sender, visible=0), old
+            // body-less completed acquisitions (corrupt/lost body), and old
+            // unfinished explicit requests (ineligible for Keep media sweep).
+            conn.execute(
+                "INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                     direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+                 SELECT 'aa', printf('r%063x', x), printf('r%063x', x),
+                     'received', 'sender', '', 9, '[]', ?1 + x, ?1 + x FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('s%063x', x), printf('s%063x', x),
+                     'received', 'sender', '', 9, '[]', x, x FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('h%063x', x), printf('h%063x', x),
+                     'received', 'blocked', '', 9, '[]', x, x FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('l%063x', x), printf('l%063x', x),
+                     'received', 'sender', '', 9, '[]', x, x FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('e%063x', x), printf('e%063x', x),
+                     'received', 'sender', '', 9, '[]', x, x FROM fixture_numbers WHERE x <= 64",
+                [CUTOFF],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachment_history(group_id_hex, message_id_hex, attachment_index,
+                     source_message_id_hex, source_epoch, sender, timeline_at, received_at,
+                     order_class, order_primary, order_phase, order_at, slot_json, visible)
+                 SELECT 'aa', printf('r%063x', x), 0, printf('r%063x', x), 1, 'sender',
+                     ?1 + x, ?1 + x, 0, ?1 + x, 0, ?1 + x, '[]', 1 FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('s%063x', x), 0, printf('s%063x', x), 1, 'sender',
+                     x, x, 0, x, 0, x, '[]', 1 FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('h%063x', x), 0, printf('h%063x', x), 1, 'blocked',
+                     x, x, 0, x, 0, x, '[]', 0 FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('l%063x', x), 0, printf('l%063x', x), 1, 'sender',
+                     x, x, 0, x, 0, x, '[]', 1 FROM fixture_numbers
+                 UNION ALL
+                 SELECT 'aa', printf('e%063x', x), 0, printf('e%063x', x), 1, 'sender',
+                     x, x, 0, x, 0, x, '[]', 1 FROM fixture_numbers WHERE x <= 64",
+                [CUTOFF],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due)
+                 SELECT CAST(printf('r%015x', x) AS BLOB), 'aa', printf('r%063x', x), 0,
+                     printf('r%063x', x), 1, '[]', zeroblob(32), 3, NULL FROM fixture_numbers;
+                 INSERT INTO retained_attachment_bytes(token, byte_len, bytes)
+                 SELECT CAST(printf('r%015x', x) AS BLOB), 1, x'01' FROM fixture_numbers;
+                 INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due)
+                 SELECT CAST(printf('h%015x', x) AS BLOB), 'aa', printf('h%063x', x), 0,
+                     printf('h%063x', x), 1, '[]', zeroblob(32), 3, NULL FROM fixture_numbers;
+                 INSERT INTO retained_attachment_bytes(token, byte_len, bytes)
+                 SELECT CAST(printf('h%015x', x) AS BLOB), 1, x'03' FROM fixture_numbers;
+                 INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due)
+                 SELECT CAST(printf('l%015x', x) AS BLOB), 'aa', printf('l%063x', x), 0,
+                     printf('l%063x', x), 1, '[]', zeroblob(32), 3, NULL FROM fixture_numbers;
+                 INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due, explicit_request, keep_from)
+                 SELECT CAST(printf('e%015x', x) AS BLOB), 'aa', printf('e%063x', x), 0,
+                     printf('e%063x', x), 1, '[]', zeroblob(32), 4, NULL, 1, x
+                 FROM fixture_numbers WHERE x <= 64;
+                 DROP TABLE fixture_numbers;",
+            )
+            .unwrap();
+        }
+
+        let (empty, empty_steps) = measure(&store, || {
+            app.clean_attachments_past_keep_window(NOW as u64).unwrap()
+        });
+        assert_eq!(empty.removed, 0);
+        assert!(!empty.more);
+        assert!(
+            empty_steps < 400,
+            "empty Keep media sweep must stay bounded (count={count}, steps={empty_steps})"
+        );
+        if let Some(prev) = prev_empty_steps.replace(empty_steps) {
+            assert_eq!(
+                empty_steps, prev,
+                "empty Keep media sweep VM work must not grow with recent acquisitions or stale history"
+            );
+        }
+
+        // Seed a >64-row expired backlog on top of the recent retained rows and
+        // stale history rows.
+        {
+            let conn = store.lock().unwrap();
+            seed_fixture_numbers(&conn, BACKLOG);
+            conn.execute_batch(
+                "INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                     direction, sender, plaintext, kind, tags_json, recorded_at, received_at)
+                 SELECT 'aa', printf('b%063x', x), printf('b%063x', x),
+                     'received', 'sender', '', 9, '[]', 1000 + x, 1000 + x FROM fixture_numbers;
+                 INSERT INTO attachment_history(group_id_hex, message_id_hex, attachment_index,
+                     source_message_id_hex, source_epoch, sender, timeline_at, received_at,
+                     order_class, order_primary, order_phase, order_at, slot_json, visible)
+                 SELECT 'aa', printf('b%063x', x), 0, printf('b%063x', x), 1, 'sender',
+                     1000 + x, 1000 + x, 0, 1000 + x, 0, 1000 + x, '[]', 1 FROM fixture_numbers;
+                 INSERT INTO attachment_acquisition(token, group_id_hex, message_id_hex,
+                     attachment_index, source_message_id_hex, source_epoch, slot_json,
+                     plaintext_digest, state, due)
+                 SELECT CAST(printf('b%015x', x) AS BLOB), 'aa', printf('b%063x', x), 0,
+                     printf('b%063x', x), 1, '[]', zeroblob(32), 3, NULL FROM fixture_numbers;
+                 INSERT INTO retained_attachment_bytes(token, byte_len, bytes)
+                 SELECT CAST(printf('b%015x', x) AS BLOB), 1, x'02' FROM fixture_numbers;
+                 DROP TABLE fixture_numbers;",
+            )
+            .unwrap();
+        }
+
+        let (batch1, batch1_steps) = measure(&store, || {
+            app.clean_attachments_past_keep_window(NOW as u64).unwrap()
+        });
+        assert_eq!(batch1.removed, crate::ATTACHMENT_REMOVAL_BATCH);
+        assert!(batch1.more);
+        if let Some(prev) = prev_backlog_batch_steps.replace(batch1_steps) {
+            assert_eq!(
+                batch1_steps, prev,
+                "64-row backlog batch VM work must not grow with recent acquisitions or stale history"
+            );
+        }
+
+        // Drain the rest of the backlog and confirm empty sweep returns to flat O(log N).
+        let batch2 = app.clean_attachments_past_keep_window(NOW as u64).unwrap();
+        assert_eq!(batch2.removed, crate::ATTACHMENT_REMOVAL_BATCH);
+        assert!(batch2.more);
+        let batch3 = app.clean_attachments_past_keep_window(NOW as u64).unwrap();
+        assert_eq!(
+            batch3.removed,
+            (BACKLOG as usize) - 2 * crate::ATTACHMENT_REMOVAL_BATCH
+        );
+        assert!(!batch3.more);
+
+        let (post_empty, post_empty_steps) = measure(&store, || {
+            app.clean_attachments_past_keep_window(NOW as u64).unwrap()
+        });
+        assert_eq!(post_empty.removed, 0);
+        assert!(!post_empty.more);
+        assert_eq!(post_empty_steps, empty_steps);
+    }
+}

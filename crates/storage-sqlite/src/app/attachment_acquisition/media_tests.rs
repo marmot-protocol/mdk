@@ -1531,3 +1531,532 @@ fn attachment_debug_output_names_no_identifier() {
         assert_eq!(debug, expected);
     }
 }
+
+/// Both the read-only probe and the bounded batch selection use the partial
+/// `attachment_acquisition_keep_age` index without a table scan or temp
+/// B-tree sort, and an empty sweep never opens a write transaction or blocks
+/// behind an active writer on a WAL database (mdk#5202).
+#[test]
+fn empty_keep_media_sweep_uses_keep_age_index_and_skips_write_transaction() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACED_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn record_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(stmt, _) = event {
+            TRACED_SQL.with_borrow_mut(|sqls| sqls.push(stmt.sql().into_owned()));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal-keep-media.sqlite");
+    let store =
+        SqliteAccountStorage::open_encrypted(&path, &crate::SqlCipherKey::raw([0x5a; 32])).unwrap();
+    assert!(store.connection.has_read_only_companion());
+    let media = MediaStore::new(
+        dir.path().join(MEDIA_DIRECTORY),
+        SqliteMediaCatalog::new(store.app_storage()),
+    );
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0)",
+            [GROUP],
+        )
+        .unwrap();
+    let fixture = Fixture {
+        _dir: dir,
+        store,
+        media,
+    };
+    let app = fixture.store.app_storage();
+    let now = 400 * DAY;
+    let cutoff = now - 30 * DAY;
+
+    // Seed recent retained rows (both file-backed and legacy), stale cleaned
+    // history rows with no acquisition, and an old unfinished explicit request.
+    let recent_file = sized(4_000, 1);
+    let recent_file_job = fixture.claimed_in(GROUP, &"a".repeat(64), &recent_file, cutoff);
+    fixture.publish_new(&recent_file_job, &recent_file);
+
+    let recent_legacy = sized(2_000, 2);
+    let recent_legacy_job = fixture.claimed_in(GROUP, &"b".repeat(64), &recent_legacy, now);
+    fixture.legacy(&recent_legacy_job, &recent_legacy);
+
+    let stale_history_body = sized(1_000, 3);
+    let _stale_entry = fixture.recorded(&"c".repeat(64), &stale_history_body, 10);
+
+    let old_explicit_body = sized(1_500, 4);
+    let old_explicit_entry = fixture.recorded(&"d".repeat(64), &old_explicit_body, 10);
+    let AttachmentDemand::Requested(_) = app
+        .request_explicit_attachment(GROUP, &old_explicit_entry, digest(&old_explicit_body), 20)
+        .unwrap()
+    else {
+        panic!("explicit request must succeed");
+    };
+
+    app.set_attachment_keep_media(AttachmentKeepMedia::ThirtyDays)
+        .unwrap();
+
+    // Verify EXPLAIN QUERY PLAN for both probe and select before and after ANALYZE.
+    let assert_plans = |conn: &rusqlite::Connection, label: &str| {
+        let probe_plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                *keep_media::KEEP_WINDOW_PROBE_SQL
+            ))
+            .unwrap()
+            .query_map(params![now as i64, cutoff as i64], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            probe_plan.iter().any(|line| line.starts_with("SEARCH")
+                && line.contains("attachment_acquisition_keep_age")),
+            "{label} probe plan must seek attachment_acquisition_keep_age: {probe_plan:?}"
+        );
+        assert!(
+            !probe_plan
+                .iter()
+                .any(|line| line.contains("SCAN attachment_acquisition")),
+            "{label} probe plan must not scan attachment_acquisition: {probe_plan:?}"
+        );
+
+        let select_plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                *keep_media::KEEP_WINDOW_SELECT_SQL
+            ))
+            .unwrap()
+            .query_map(
+                params![
+                    now as i64,
+                    cutoff as i64,
+                    (ATTACHMENT_REMOVAL_BATCH + 1) as i64
+                ],
+                |r| r.get(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            select_plan.iter().any(|line| line.starts_with("SEARCH")
+                && line.contains("attachment_acquisition_keep_age")),
+            "{label} select plan must seek attachment_acquisition_keep_age: {select_plan:?}"
+        );
+        assert!(
+            !select_plan
+                .iter()
+                .any(|line| line.contains("SCAN attachment_acquisition")
+                    || line.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "{label} select plan must not scan or sort in a temp B-tree: {select_plan:?}"
+        );
+    };
+    {
+        let conn = fixture.store.lock().unwrap();
+        assert_plans(&conn, "before ANALYZE");
+        conn.execute_batch("ANALYZE;").unwrap();
+        assert_plans(&conn, "after ANALYZE");
+    }
+
+    // Trace an empty sweep: zero write transactions or DML statements.
+    TRACED_SQL.with_borrow_mut(Vec::clear);
+    fixture
+        .store
+        .connection
+        .trace_v2_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_sql))
+        .unwrap();
+    let empty = app.clean_attachments_past_keep_window(now).unwrap();
+    fixture
+        .store
+        .connection
+        .trace_v2_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert_eq!(empty, AttachmentRemoval::default());
+    let sqls = TRACED_SQL.with_borrow_mut(std::mem::take);
+    assert!(
+        !sqls.iter().any(|s| {
+            let u = s.to_ascii_uppercase();
+            u.contains("BEGIN IMMEDIATE")
+                || u.contains("DELETE ")
+                || u.contains("INSERT ")
+                || u.contains("UPDATE ")
+        }),
+        "empty sweep must not open a write transaction or mutate rows: {sqls:?}"
+    );
+
+    // Hold the RW write transaction on this thread and verify an empty sweep on
+    // another thread completes immediately on the WAL read-only companion.
+    // Release the held transaction before joining on timeout so a regression
+    // fails promptly instead of hanging.
+    let sweep_app = fixture.store.app_storage();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (handle, outcome) = fixture
+        .store
+        .connection
+        .with_transaction::<_, StorageError, _>(|| {
+            let handle = std::thread::spawn(move || {
+                let res = sweep_app.clean_attachments_past_keep_window(now);
+                let _ = tx.send(res);
+            });
+            let outcome = rx.recv_timeout(std::time::Duration::from_secs(10));
+            Ok((handle, outcome))
+        })
+        .unwrap();
+    handle.join().unwrap();
+    let removal = outcome
+        .expect("empty sweep blocked on active write transaction")
+        .unwrap();
+    assert_eq!(removal, AttachmentRemoval::default());
+}
+
+/// Mixed-age acquisitions (legacy inline, file-backed, explicitly re-kept
+/// `keep_from`, unfinished automatic, unfinished explicit), stale history rows
+/// with no acquisition, Forever early-exit, and >64-row backlogs preserve exact
+/// retention rules, oldest-first `(keep_age, group, message, index)` order, and
+/// the 64-row batch cap.
+#[test]
+fn keep_media_sweep_mixed_ages_stale_history_and_backlog_ordering() {
+    let fixture = Fixture::new();
+    let app = fixture.store.app_storage();
+    let now = 400 * DAY;
+    let cutoff = now - 30 * DAY;
+
+    // 1. Stale attachment_history rows with no acquisition must be untouched.
+    for i in 0..10_u32 {
+        let content = sized(500, i as u8);
+        let _ = fixture.recorded(&format!("0000{i:060x}"), &content, 5 + u64::from(i));
+    }
+
+    // 2. Recent rows (must survive): file-backed at exact cutoff, legacy inline
+    //    past cutoff, explicitly re-kept old attachment, and unfinished recent auto.
+    let keep_edge_body = sized(1_200, 10);
+    let keep_edge_msg = format!("f1{:062x}", 1);
+    let keep_edge_job = fixture.claimed_in(GROUP, &keep_edge_msg, &keep_edge_body, cutoff);
+    fixture.publish_new(&keep_edge_job, &keep_edge_body);
+
+    let keep_legacy_body = sized(1_200, 11);
+    let keep_legacy_msg = format!("f2{:062x}", 2);
+    let keep_legacy_job = fixture.claimed_in(GROUP, &keep_legacy_msg, &keep_legacy_body, now);
+    fixture.legacy(&keep_legacy_job, &keep_legacy_body);
+
+    let rekept_recent_body = sized(1_200, 12);
+    let rekept_recent_msg = format!("f3{:062x}", 3);
+    let rekept_recent_entry = fixture.recorded(&rekept_recent_msg, &rekept_recent_body, 10);
+    let AttachmentDemand::Requested(rekept_recent_ref) = app
+        .request_explicit_attachment(
+            GROUP,
+            &rekept_recent_entry,
+            digest(&rekept_recent_body),
+            cutoff,
+        )
+        .unwrap()
+    else {
+        panic!("explicit request");
+    };
+    let rekept_recent_job = app
+        .claim_attachment_acquisition(&rekept_recent_ref, cutoff, cutoff + LEASE)
+        .unwrap()
+        .unwrap();
+    fixture.publish_new(&rekept_recent_job, &rekept_recent_body);
+
+    let recent_auto_body = sized(1_200, 13);
+    let recent_auto_msg = format!("f4{:062x}", 4);
+    let recent_auto_entry = fixture.recorded(&recent_auto_msg, &recent_auto_body, cutoff);
+    let AttachmentDemand::Requested(recent_auto_ref) = app
+        .request_automatic_acquisition(GROUP, &recent_auto_entry, digest(&recent_auto_body), cutoff)
+        .unwrap()
+    else {
+        panic!("automatic request");
+    };
+
+    // 3. Old unfinished explicit request (explicit_request=1 and keep_from<cutoff)
+    //    must NOT be removed by the Keep media sweep.
+    let old_explicit_body = sized(1_200, 14);
+    let old_explicit_msg = format!("f5{:062x}", 5);
+    let old_explicit_entry = fixture.recorded(&old_explicit_msg, &old_explicit_body, 5);
+    let AttachmentDemand::Requested(old_explicit_ref) = app
+        .request_explicit_attachment(GROUP, &old_explicit_entry, digest(&old_explicit_body), 15)
+        .unwrap()
+    else {
+        panic!("explicit request");
+    };
+
+    // 4. Expired backlog of 70 mixed rows across distinct keep_ages AND tied
+    //    keep_ages:
+    //    - 30 file-backed retained rows (keep_age = 1_000..1_029, or tied buckets)
+    //    - 30 legacy inline retained rows
+    //    - 5 explicitly re-kept rows whose received_at is 1 but keep_from is 5_000+i
+    //      (so they must expire AFTER the keep_age < 5_000 rows, ordered by keep_from!)
+    //    - 5 unfinished automatic downloads (keep_age = 500 + i, oldest of all!)
+    let mut expected_order: Vec<(u64, String)> = Vec::new();
+    let mut expected_released = Vec::new();
+
+    for i in 0..5_u64 {
+        let body = sized(800, (40 + i) as u8);
+        let msg = format!("a0{:062x}", i);
+        let entry = fixture.recorded(&msg, &body, 500 + i);
+        let AttachmentDemand::Requested(_) = app
+            .request_automatic_acquisition(GROUP, &entry, digest(&body), 500 + i)
+            .unwrap()
+        else {
+            panic!("auto request");
+        };
+        expected_order.push((500 + i, msg));
+    }
+
+    for i in 0..30_u64 {
+        let keep_age = 1_000 + (i / 3) * 10; // intentional ties of 3 per keep_age
+        let body = sized(2_000, (60 + i) as u8);
+        // Reverse message hex relative to i so slot order != insert order.
+        let msg = format!("b0{:062x}", 100 - i);
+        let job = fixture.claimed_in(GROUP, &msg, &body, keep_age);
+        let file_id = fixture.publish_new(&job, &body);
+        expected_released.push((keep_age, msg.clone(), file_id));
+        expected_order.push((keep_age, msg));
+    }
+
+    for i in 0..30_u64 {
+        let keep_age = 2_000 + (i / 2) * 10;
+        let body = sized(900, (120 + i) as u8);
+        let msg = format!("c0{:062x}", 100 - i);
+        let job = fixture.claimed_in(GROUP, &msg, &body, keep_age);
+        fixture.legacy(&job, &body);
+        expected_order.push((keep_age, msg));
+    }
+
+    for i in 0..5_u64 {
+        let keep_from = 5_000 + i;
+        let body = sized(1_500, (180 + i) as u8);
+        let msg = format!("d0{:062x}", 10 - i);
+        let entry = fixture.recorded(&msg, &body, 1);
+        let AttachmentDemand::Requested(reference) = app
+            .request_explicit_attachment(GROUP, &entry, digest(&body), keep_from)
+            .unwrap()
+        else {
+            panic!("explicit request");
+        };
+        let job = app
+            .claim_attachment_acquisition(&reference, keep_from, keep_from + LEASE)
+            .unwrap()
+            .unwrap();
+        let file_id = fixture.publish_new(&job, &body);
+        expected_released.push((keep_from, msg.clone(), file_id));
+        expected_order.push((keep_from, msg));
+    }
+
+    expected_order.sort();
+
+    // Forever early-exit removes nothing.
+    assert_eq!(
+        app.clean_attachments_past_keep_window(now).unwrap(),
+        AttachmentRemoval::default()
+    );
+
+    app.set_attachment_keep_media(AttachmentKeepMedia::ThirtyDays)
+        .unwrap();
+
+    // Batch 1 removes exactly the 64 oldest rows in (keep_age, group, message, index) order.
+    let first = app.clean_attachments_past_keep_window(now).unwrap();
+    assert_eq!(first.removed, ATTACHMENT_REMOVAL_BATCH);
+    assert!(first.more);
+
+    for (_, msg) in &expected_order[..ATTACHMENT_REMOVAL_BATCH] {
+        assert_eq!(
+            fixture.status(GROUP, msg),
+            AttachmentTransferState::CleanedBySetting,
+            "expected {msg} cleaned in batch 1"
+        );
+    }
+    for (_, msg) in &expected_order[ATTACHMENT_REMOVAL_BATCH..] {
+        assert_ne!(
+            fixture.status(GROUP, msg),
+            AttachmentTransferState::CleanedBySetting,
+            "expected {msg} deferred to batch 2"
+        );
+    }
+
+    // Batch 2 drains the remaining 6 rows (including all 5 re-kept keep_from=5000+i rows).
+    let second = app.clean_attachments_past_keep_window(now).unwrap();
+    assert_eq!(
+        second.removed,
+        expected_order.len() - ATTACHMENT_REMOVAL_BATCH
+    );
+    assert!(!second.more);
+
+    let mut all_released = first.released_files;
+    all_released.extend(second.released_files);
+    all_released.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut expected_file_ids: Vec<_> =
+        expected_released.into_iter().map(|(_, _, id)| id).collect();
+    expected_file_ids.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    assert_eq!(all_released, expected_file_ids);
+
+    // Every non-eligible row survived intact.
+    assert_eq!(fixture.read(&keep_edge_job).unwrap(), keep_edge_body);
+    assert_eq!(fixture.read(&keep_legacy_job).unwrap(), keep_legacy_body);
+    assert_eq!(
+        fixture.read(&rekept_recent_job).unwrap(),
+        rekept_recent_body
+    );
+    assert!(
+        app.claim_attachment_acquisition(&recent_auto_ref, now, now + LEASE)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        app.claim_attachment_acquisition(&old_explicit_ref, now, now + LEASE)
+            .unwrap()
+            .is_some()
+    );
+    let stale_history_count: i64 = fixture
+        .store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM attachment_history WHERE message_id_hex LIKE '0000%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale_history_count, 10);
+}
+
+/// Concurrent Keep media setting changes (to Forever or a wider window) or
+/// explicit keep (`keep_from`) updates that land between the read-only probe
+/// and write-time acquisition are honored on re-check inside the write
+/// transaction (mdk#5202).
+#[test]
+fn keep_media_sweep_rechecks_setting_and_keep_from_after_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal-keep-media-race.sqlite");
+    let store =
+        SqliteAccountStorage::open_encrypted(&path, &crate::SqlCipherKey::raw([0x6b; 32])).unwrap();
+    assert!(store.connection.has_read_only_companion());
+    let media = MediaStore::new(
+        dir.path().join(MEDIA_DIRECTORY),
+        SqliteMediaCatalog::new(store.app_storage()),
+    );
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0)",
+            [GROUP],
+        )
+        .unwrap();
+    let fixture = Fixture {
+        _dir: dir,
+        store,
+        media,
+    };
+    let app = fixture.store.app_storage();
+    let now = 400 * DAY;
+    let sixty_days_ago = now - 60 * DAY;
+
+    let retained_body = sized(4_000, 71);
+    let retained_msg = "a".repeat(64);
+    let retained_job = fixture.claimed_in(GROUP, &retained_msg, &retained_body, sixty_days_ago);
+    fixture.publish_new(&retained_job, &retained_body);
+
+    let queued_body = sized(2_000, 72);
+    let queued_msg = "b".repeat(64);
+    let queued_entry = fixture.recorded(&queued_msg, &queued_body, sixty_days_ago);
+    let AttachmentDemand::Requested(queued_ref) = app
+        .request_automatic_acquisition(GROUP, &queued_entry, digest(&queued_body), sixty_days_ago)
+        .unwrap()
+    else {
+        panic!("automatic request");
+    };
+
+    app.set_attachment_keep_media(AttachmentKeepMedia::ThirtyDays)
+        .unwrap();
+
+    // Helper: hold a RW write transaction while a worker thread runs
+    // `clean_attachments_past_keep_window(now)`. Its WAL read-only probe runs
+    // without blocking, sees the committed eligible rows, and then parks
+    // waiting on the RW write transaction (`transaction_waiters() == 1`). We
+    // then run `mutate` inside our RW transaction and commit before joining.
+    // Uses a bounded deadline and exits the transaction before joining on
+    // failure so a regression never hangs the test runner.
+    let race_after_probe = |mutate: &dyn Fn()| -> AttachmentRemoval {
+        let sweep_app = fixture.store.app_storage();
+        let (handle, parked) = fixture
+            .store
+            .connection
+            .with_transaction::<_, StorageError, _>(|| {
+                let handle = std::thread::spawn(move || {
+                    sweep_app.clean_attachments_past_keep_window(now).unwrap()
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut parked = false;
+                while std::time::Instant::now() < deadline {
+                    if fixture.store.connection.transaction_waiters() > 0 {
+                        parked = true;
+                        break;
+                    }
+                    if handle.is_finished() {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                if parked {
+                    mutate();
+                }
+                Ok((handle, parked))
+            })
+            .unwrap();
+        let removal = handle.join().unwrap();
+        assert!(
+            parked,
+            "sweep thread never parked for the write transaction"
+        );
+        removal
+    };
+
+    // Case 1: concurrent switch to Forever before write-time re-check.
+    let removed = race_after_probe(&|| {
+        app.set_attachment_keep_media(AttachmentKeepMedia::Forever)
+            .unwrap();
+    });
+    assert_eq!(removed, AttachmentRemoval::default());
+    assert_eq!(fixture.read(&retained_job).unwrap(), retained_body);
+
+    // Case 2: concurrent widening from 30 days to 1 year (60-day-old items now in window).
+    app.set_attachment_keep_media(AttachmentKeepMedia::ThirtyDays)
+        .unwrap();
+    let removed = race_after_probe(&|| {
+        app.set_attachment_keep_media(AttachmentKeepMedia::OneYear)
+            .unwrap();
+    });
+    assert_eq!(removed, AttachmentRemoval::default());
+    assert_eq!(fixture.read(&retained_job).unwrap(), retained_body);
+
+    // Case 3: concurrent explicit keep (`keep_from = now`) on both eligible rows.
+    app.set_attachment_keep_media(AttachmentKeepMedia::ThirtyDays)
+        .unwrap();
+    let removed = race_after_probe(&|| {
+        assert!(app.promote_attachment_demand(&queued_ref, now).unwrap());
+        fixture
+            .store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE attachment_acquisition SET keep_from=?1
+                 WHERE group_id_hex=?2 AND message_id_hex=?3 AND attachment_index=0",
+                params![now as i64, GROUP, retained_msg],
+            )
+            .unwrap();
+    });
+    assert_eq!(removed, AttachmentRemoval::default());
+    assert_eq!(fixture.read(&retained_job).unwrap(), retained_body);
+    assert!(
+        app.claim_attachment_acquisition(&queued_ref, now, now + LEASE)
+            .unwrap()
+            .is_some(),
+        "promoted explicit download must survive the sweep"
+    );
+}
