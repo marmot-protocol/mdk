@@ -201,8 +201,11 @@ pub(crate) enum WelcomeRoute {
         expected_coordinator_key_hash: [u8; 32],
         expected_old_device_key_hash: [u8; 32],
         expected_local_state_token: Option<[u8; 32]>,
-        expires_at: Option<u64>,
+        kp_not_after: u64,
+        ratchet_tree_available_until: Option<u64>,
         allow_auto_install: bool,
+        require_local_assurance: bool,
+        require_epoch_advance_above: Option<EpochId>,
     },
 }
 
@@ -2135,13 +2138,49 @@ impl<S: StorageProvider> Engine<S> {
                 else {
                     continue;
                 };
+                let now = self.wall_clock.now().0;
+                let active_grant = self
+                    .active_sibling_recovery_grant(&candidate.group_id)
+                    .ok()
+                    .flatten();
+                let Some(grant) = active_grant else {
+                    continue;
+                };
                 if offer.group_id != candidate.group_id
-                    || self.wall_clock.now().0 >= offer.expires_at
-                    || live_token.as_slice() != offer.local_state_token.as_slice()
+                    || offer.request_id != grant.request_id
+                    || offer.key_package_ref != grant.key_package_ref
+                    || now >= offer.kp_not_after
+                    || now >= grant.kp_not_after
+                    || offer
+                        .ratchet_tree
+                        .as_ref()
+                        .is_some_and(|rt| now >= rt.available_until)
+                    || self
+                        .storage
+                        .disband_tombstone(&candidate.group_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    || self.epoch_manager.is_disbanded(&candidate.group_id)
+                    || self
+                        .has_reinit_tombstone(&candidate.group_id)
+                        .unwrap_or(false)
+                    || self.epoch_manager.is_reinitialized(&candidate.group_id)
                 {
                     continue;
                 }
-                rejoin.local_state_token = offer.local_state_token.to_vec();
+                let Ok(Some(record)) = self.stored_group_record(&candidate.group_id) else {
+                    continue;
+                };
+                if record.disbanded.is_some()
+                    || record.reinitialized.is_some()
+                    || (record.removed
+                        && !grant.covered_by_active_commit
+                        && !grant.covered_by_retained_pair)
+                {
+                    continue;
+                }
+                rejoin.local_state_token = live_token;
             } else {
                 rejoin.local_state_token = live_token;
             }
@@ -2174,6 +2213,16 @@ impl<S: StorageProvider> Engine<S> {
     pub fn has_retryable_rejoin_offers(&self) -> Result<bool, EngineError> {
         for candidate in self.storage.list_welcomes()? {
             if candidate.rejoin.is_none() {
+                continue;
+            }
+            // Stored `kind 479` sibling recovery offers are ONLY created when
+            // explicit confirmation is required; never auto-retry them via
+            // `rejoin_retry` even if Commit-first set `group.removed = true` or
+            // the group became `Unrecoverable`.
+            if let Ok(welcome) =
+                serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
+                && welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE
+            {
                 continue;
             }
             let group = match self.stored_group_record(&candidate.group_id) {
@@ -2222,12 +2271,16 @@ impl<S: StorageProvider> Engine<S> {
         if (!group.removed && !group.unrecoverable) || group.disbanded.is_some() {
             return Ok(None);
         }
-        let Ok(welcome) = serde_json::from_slice(&candidate.welcome_bytes) else {
+        let Ok(welcome) = serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
+        else {
             self.storage.take_welcome(&candidate.message_id)?;
             tracing::debug!(target: "cgka_engine::group_lifecycle",
                 method = "prepare_rejoin_after_trusted_removal", "retired an undecodable offer");
             return Ok(None);
         };
+        if welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE {
+            return Ok(None);
+        }
         if self.ensure_hydrated(&candidate.group_id).is_err()
             || self.quarantined_reason(&candidate.group_id).is_some()
         {
@@ -2315,7 +2368,39 @@ impl<S: StorageProvider> Engine<S> {
         unsealed: cgka_traits::ingest::PeeledMessage,
         ratchet_tree: Option<&[u8]>,
     ) -> Result<GroupId, EngineError> {
-        let candidate = self.consented_rejoin_offer(welcome_id, local_state_token)?;
+        let candidate = match self.consented_rejoin_offer(welcome_id, local_state_token) {
+            Ok(candidate) => candidate,
+            Err(EngineError::GroupRecoverySourceMismatch { group_id }) => {
+                // Confirmation never bypasses refusal: if a stored sibling
+                // recovery offer matched the active grant and hit a refusal
+                // condition (expired `kp_not_after`/`available_until`,
+                // Disbanded, Reinitialized, unrelated-removed), discard the
+                // active grant and its unused private keys.
+                if let Ok(Some(offer_row)) = self
+                    .storage
+                    .list_welcomes()
+                    .map(|list| list.into_iter().find(|c| &c.message_id == welcome_id))
+                    && let Ok(welcome) =
+                        serde_json::from_slice::<TransportMessage>(&offer_row.welcome_bytes)
+                    && welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE
+                    && let Ok(offer) = crate::sibling_recovery::StoredSiblingRecoveryOffer::decode(
+                        &welcome.payload,
+                    )
+                    && self
+                        .active_sibling_recovery_grant(&group_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|grant| {
+                            grant.request_id == offer.request_id
+                                && grant.key_package_ref == offer.key_package_ref
+                        })
+                {
+                    let _ = self.discard_sibling_recovery_grant(&group_id);
+                }
+                return Err(EngineError::GroupRecoverySourceMismatch { group_id });
+            }
+            Err(error) => return Err(error),
+        };
         self.ensure_hydrated(&candidate.group_id)?;
         // Recheck the live token inside the replacement transaction below.
         let welcome: TransportMessage = serde_json::from_slice(&candidate.welcome_bytes)
@@ -2378,6 +2463,87 @@ impl<S: StorageProvider> Engine<S> {
             .rejoin
             .as_ref()
             .ok_or(EngineError::InvalidWelcome)?;
+        let is_sibling_recovery =
+            serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
+                .ok()
+                .filter(|welcome| welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE);
+        if let Some(welcome) = is_sibling_recovery {
+            let offer =
+                crate::sibling_recovery::StoredSiblingRecoveryOffer::decode(&welcome.payload)
+                    .map_err(|_| EngineError::InvalidWelcome)?;
+            let now = self.wall_clock.now().0;
+            let active_grant = self.active_sibling_recovery_grant(&candidate.group_id)?;
+            let Some(grant) = active_grant else {
+                return Err(EngineError::GroupRecoverySourceMismatch {
+                    group_id: candidate.group_id.clone(),
+                });
+            };
+            if offer.group_id != candidate.group_id
+                || offer.request_id != grant.request_id
+                || offer.key_package_ref != grant.key_package_ref
+                || now >= offer.kp_not_after
+                || now >= grant.kp_not_after
+                || offer
+                    .ratchet_tree
+                    .as_ref()
+                    .is_some_and(|rt| now >= rt.available_until)
+                || self
+                    .storage
+                    .disband_tombstone(&candidate.group_id)?
+                    .is_some()
+                || self.epoch_manager.is_disbanded(&candidate.group_id)
+                || self.has_reinit_tombstone(&candidate.group_id)?
+                || self.epoch_manager.is_reinitialized(&candidate.group_id)
+            {
+                return Err(EngineError::GroupRecoverySourceMismatch {
+                    group_id: candidate.group_id.clone(),
+                });
+            }
+            let Some(record) = self.stored_group_record(&candidate.group_id)? else {
+                return Err(EngineError::GroupRecoverySourceMismatch {
+                    group_id: candidate.group_id.clone(),
+                });
+            };
+            if record.disbanded.is_some()
+                || record.reinitialized.is_some()
+                || (record.removed
+                    && !grant.covered_by_active_commit
+                    && !grant.covered_by_retained_pair)
+            {
+                return Err(EngineError::GroupRecoverySourceMismatch {
+                    group_id: candidate.group_id.clone(),
+                });
+            }
+            // Confirmation never bypasses hold (`PendingPublish`/`Merging`/`Recovering`).
+            if self
+                .epoch_manager
+                .state(&candidate.group_id)
+                .is_some_and(|state| {
+                    matches!(
+                        state,
+                        cgka_traits::engine_state::EpochState::PendingPublish { .. }
+                            | cgka_traits::engine_state::EpochState::Merging { .. }
+                            | cgka_traits::engine_state::EpochState::Recovering { .. }
+                    )
+                })
+            {
+                return Err(EngineError::GroupRecoveryUnsettled {
+                    group_id: candidate.group_id.clone(),
+                });
+            }
+            let group = self.load_mls_group(&candidate.group_id)?;
+            if group.pending_commit().is_some() {
+                return Err(EngineError::GroupRecoveryUnsettled {
+                    group_id: candidate.group_id.clone(),
+                });
+            }
+            if Sha256::digest(group.epoch_authenticator().as_slice()).as_slice()
+                != local_state_token
+            {
+                return Err(rejoin_confirmation_required());
+            }
+            return Ok(candidate);
+        }
         // The load refuses a group whose rewind restore failed: its local
         // branch is a retained anchor's until the next open (mdk#3272), so no
         // token can consent to discarding it. The offer stays stored and is
@@ -2386,34 +2552,37 @@ impl<S: StorageProvider> Engine<S> {
         if Sha256::digest(group.epoch_authenticator().as_slice()).as_slice() != local_state_token {
             return Err(rejoin_confirmation_required());
         }
-        if let Ok(welcome) = serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
-            && welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE
-        {
-            let offer =
-                crate::sibling_recovery::StoredSiblingRecoveryOffer::decode(&welcome.payload)
-                    .map_err(|_| EngineError::InvalidWelcome)?;
-            if offer.group_id != candidate.group_id
-                || self.wall_clock.now().0 >= offer.expires_at
-                || offer.local_state_token.as_slice() != local_state_token
-            {
-                return Err(EngineError::GroupRecoverySourceMismatch {
-                    group_id: candidate.group_id.clone(),
-                });
-            }
-        }
         Ok(candidate)
     }
 
     /// Reject only the selected offer. Redelivery cannot re-open it.
     pub fn decline_group_rejoin(&mut self, welcome_id: &MessageId) -> Result<(), EngineError> {
-        self.storage.with_transaction(|storage| {
+        let cleared_leave_group = self.storage.with_transaction(|storage| {
             let candidate = storage
                 .list_welcomes()?
                 .into_iter()
                 .find(|offer| &offer.message_id == welcome_id);
             crate::welcome_content::decline_rejoin_offer(storage, welcome_id)?;
-            Self::cleanup_retired_sibling_recovery_offer_kp(storage, candidate)
-        })
+            if let Some(ref candidate) = candidate
+                && let Ok(welcome) =
+                    serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
+                && welcome.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE
+            {
+                let cleared =
+                    Self::discard_sibling_recovery_grant_in(storage, &candidate.group_id)?;
+                // Also ensure any orphan KP from an offer without an active
+                // grant row is cleaned up.
+                Self::cleanup_retired_sibling_recovery_offer_kp(storage, Some(candidate.clone()))?;
+                return Ok::<_, EngineError>(cleared.then(|| candidate.group_id.clone()));
+            }
+            Self::cleanup_retired_sibling_recovery_offer_kp(storage, candidate)?;
+            Ok(None)
+        })?;
+        if let Some(group_id) = cleared_leave_group {
+            self.leave_requests.remove(&group_id);
+            self.leaving_groups.remove(&group_id);
+        }
+        Ok(())
     }
 
     /// Retire an expired external-tree rejoin offer without recording a content
@@ -2591,10 +2760,21 @@ impl<S: StorageProvider> Engine<S> {
         expected_local_state_token: Option<&[u8]>,
         peeled_to_match: Option<&cgka_traits::ingest::PeeledMessage>,
     ) -> Result<WelcomeRoute, EngineError> {
+        let now = self.wall_clock.now().0;
+        let Some(active_grant) = self.active_sibling_recovery_grant(group_id)? else {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            });
+        };
         if offer.group_id != *group_id
-            || self.wall_clock.now().0 >= offer.expires_at
-            || expected_local_state_token
-                .is_some_and(|token| offer.local_state_token.as_slice() != token)
+            || offer.request_id != active_grant.request_id
+            || offer.key_package_ref != active_grant.key_package_ref
+            || now >= offer.kp_not_after
+            || now >= active_grant.kp_not_after
+            || offer
+                .ratchet_tree
+                .as_ref()
+                .is_some_and(|rt| now >= rt.available_until)
         {
             return Err(EngineError::GroupRecoverySourceMismatch {
                 group_id: group_id.clone(),
@@ -2607,15 +2787,26 @@ impl<S: StorageProvider> Engine<S> {
                 _ => return Err(EngineError::InvalidWelcome),
             }
         }
+        let token_arr: Option<[u8; 32]> = expected_local_state_token
+            .map(|tok| {
+                tok.try_into()
+                    .map_err(|_| EngineError::GroupRecoverySourceMismatch {
+                        group_id: group_id.clone(),
+                    })
+            })
+            .transpose()?;
         Ok(WelcomeRoute::SiblingRecovery {
             from: offer.coordinator_slot,
             key_package_ref: offer.key_package_ref,
             expected_group_id: offer.group_id,
             expected_coordinator_key_hash: offer.coordinator_key_hash,
             expected_old_device_key_hash: offer.old_device_key_hash,
-            expected_local_state_token: Some(offer.local_state_token),
-            expires_at: Some(offer.expires_at),
-            allow_auto_install: true,
+            expected_local_state_token: token_arr,
+            kp_not_after: offer.kp_not_after,
+            ratchet_tree_available_until: offer.ratchet_tree.map(|rt| rt.available_until),
+            allow_auto_install: false,
+            require_local_assurance: false,
+            require_epoch_advance_above: None,
         })
     }
 
@@ -3902,78 +4093,98 @@ impl<S: StorageProvider> Engine<S> {
                         Some(group) => {
                             if let WelcomeRoute::SiblingRecovery {
                                 expected_local_state_token,
-                                expires_at,
+                                kp_not_after,
+                                ratchet_tree_available_until,
+                                allow_auto_install,
+                                require_local_assurance,
                                 ..
                             } = &route
                             {
-                                if expires_at.is_some_and(|exp| self.wall_clock.now().0 >= exp) {
+                                let now = self.wall_clock.now().0;
+                                if now >= *kp_not_after
+                                    || ratchet_tree_available_until.is_some_and(|u| now >= u)
+                                {
                                     return Err(EngineError::GroupRecoverySourceMismatch {
                                         group_id: group_id.clone(),
                                     });
                                 }
-                                if let Some(expected_tok) = expected_local_state_token {
+                                let old = self
+                                    .load_mls_group_in(provider.storage(), &group_id)?
+                                    .ok_or_else(|| {
+                                        EngineError::UnknownGroup(group_id.clone())
+                                    })?;
+                                if old.pending_commit().is_some() {
+                                    return Err(EngineError::GroupRecoveryUnsettled {
+                                        group_id: group_id.clone(),
+                                    });
+                                }
+                                let live_tok: [u8; 32] =
+                                    Sha256::digest(old.epoch_authenticator().as_slice()).into();
+                                if let Some(expected_tok) = expected_local_state_token
+                                    && &live_tok != expected_tok
+                                {
+                                    return Err(EngineError::GroupRecoverySourceMismatch {
+                                        group_id: group_id.clone(),
+                                    });
+                                }
+                                if let Some((expected_group, expected_token)) = consent {
+                                    if expected_group != &group_id
+                                        || expected_token != live_tok.as_slice()
+                                    {
+                                        return Err(rejoin_confirmation_required());
+                                    }
+                                } else if !*allow_auto_install
+                                    || (*require_local_assurance
+                                        && !crate::sibling_recovery::usable_copy_allows_sibling_recovery_auto_install(
+                                            storage,
+                                            &group_id,
+                                        )?)
+                                {
+                                    confirmation_token = Some(live_tok.to_vec());
+                                }
+                                (true, group.unrecoverable)
+                            } else {
+                                let copy_is_member = crate::identity::local_copy_is_member(
+                                    group,
+                                    self.identity.self_id(),
+                                );
+                                let self_is_recorded_member = group
+                                    .members
+                                    .iter()
+                                    .any(|member| &member.id == self.identity.self_id());
+                                if self_is_recorded_member && !group.unrecoverable {
                                     let old = self
                                         .load_mls_group_in(provider.storage(), &group_id)?
                                         .ok_or_else(|| {
                                             EngineError::UnknownGroup(group_id.clone())
                                         })?;
-                                    let live_tok: [u8; 32] =
-                                        Sha256::digest(old.epoch_authenticator().as_slice()).into();
-                                    if &live_tok != expected_tok {
-                                        return Err(EngineError::GroupRecoverySourceMismatch {
-                                            group_id: group_id.clone(),
-                                        });
+                                    if old.pending_commit().is_some() {
+                                        return Err(rejoin_confirmation_required());
+                                    }
+                                    let trusted_removal = group.removed && !old.is_active();
+                                    if trusted_removal && consent.is_some() {
+                                        return Err(rejoin_confirmation_required());
+                                    }
+                                    if !trusted_removal {
+                                        let token =
+                                            Sha256::digest(old.epoch_authenticator().as_slice())
+                                                .to_vec();
+                                        if let Some((expected_group, expected_token)) = consent {
+                                            if expected_group != &group_id
+                                                || expected_token != token
+                                            {
+                                                return Err(rejoin_confirmation_required());
+                                            }
+                                        } else {
+                                            confirmation_token = Some(token);
+                                        }
                                     }
                                 }
-                            }
-                            let copy_is_member = crate::identity::local_copy_is_member(
-                                group,
-                                self.identity.self_id(),
-                            );
-                            let self_is_recorded_member = group
-                                .members
-                                .iter()
-                                .any(|member| &member.id == self.identity.self_id());
-                            if self_is_recorded_member && !group.unrecoverable {
-                                let old = self
-                                    .load_mls_group_in(provider.storage(), &group_id)?
-                                    .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
-                                if old.pending_commit().is_some() {
+                                if consent.is_some() && (!copy_is_member || group.unrecoverable) {
                                     return Err(rejoin_confirmation_required());
                                 }
-                                let trusted_removal = group.removed && !old.is_active();
-                                if trusted_removal && consent.is_some() {
-                                    return Err(rejoin_confirmation_required());
-                                }
-                                if !trusted_removal {
-                                    let token =
-                                        Sha256::digest(old.epoch_authenticator().as_slice())
-                                            .to_vec();
-                                    let sibling_recovery_auto = matches!(
-                                        route,
-                                        WelcomeRoute::SiblingRecovery {
-                                            allow_auto_install: true,
-                                            ..
-                                        }
-                                    );
-                                    if let Some((expected_group, expected_token)) = consent {
-                                        if expected_group != &group_id || expected_token != token {
-                                            return Err(rejoin_confirmation_required());
-                                        }
-                                    } else if !sibling_recovery_auto
-                                        || !crate::sibling_recovery::usable_copy_allows_sibling_recovery_auto_install(
-                                            storage,
-                                            &group_id,
-                                        )?
-                                    {
-                                        confirmation_token = Some(token);
-                                    }
-                                }
+                                (true, group.unrecoverable)
                             }
-                            if consent.is_some() && (!copy_is_member || group.unrecoverable) {
-                                return Err(rejoin_confirmation_required());
-                            }
-                            (true, group.unrecoverable)
                         }
                         None => {
                             if matches!(route, WelcomeRoute::SiblingRecovery { .. }) {
@@ -4161,7 +4372,7 @@ impl<S: StorageProvider> Engine<S> {
                 local_state_is_stale,
                 repaired_unrecoverable,
                 discarded,
-                confirmation_token,
+                mut confirmation_token,
                 reinit_origin,
                 predecessors_to_settle,
                 is_reinit_epoch1,
@@ -4333,6 +4544,20 @@ impl<S: StorageProvider> Engine<S> {
                     return Err(EngineError::GroupRecoverySourceMismatch {
                         group_id: group_id.clone(),
                     });
+                }
+                // Automatic usable-copy sibling recovery requires
+                // `GroupContext.epoch > probe.epoch`, even on Commit-first
+                // delivery; otherwise require fresh explicit confirmation.
+                if consent.is_none()
+                    && confirmation_token.is_none()
+                    && let WelcomeRoute::SiblingRecovery {
+                        require_epoch_advance_above: Some(probe_epoch),
+                        expected_local_state_token: Some(live_tok),
+                        ..
+                    } = &route
+                    && EpochId(mls_group.epoch().as_u64()) <= *probe_epoch
+                {
+                    confirmation_token = Some(live_tok.to_vec());
                 }
             }
 
@@ -4530,6 +4755,58 @@ impl<S: StorageProvider> Engine<S> {
             };
             storage.put_pending_application_event(&group_joined_event)?;
 
+            let mut preserved_disband_or_leave = false;
+            let mut restored_leave_request: Option<cgka_traits::storage::LeaveRequest> = None;
+            let mut cleared_reinit_gate = false;
+            if matches!(route, WelcomeRoute::SiblingRecovery { .. }) {
+                if let Some(grant_store) = storage.sibling_recovery_grant_storage() {
+                    grant_store.delete_active_sibling_recovery_grant(&group_id)?;
+                }
+                for offer in storage.list_welcomes()? {
+                    if offer.group_id == group_id
+                        && offer.message_id != welcome_id
+                        && let Ok(msg) =
+                            serde_json::from_slice::<TransportMessage>(&offer.welcome_bytes)
+                        && msg.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE
+                    {
+                        let _ = storage.take_welcome(&offer.message_id)?;
+                    }
+                }
+                // Outcome (2) of post-grant `Disbanding`/`Leaving` gates:
+                // preserve the gate on the repaired state, clear stale
+                // prepared epochs / candidates / leave blocks, and suppress
+                // post-join self-update while the gate remains active.
+                if let Some(mut request) = storage.disband_request(&group_id)?
+                    && request.status == cgka_traits::storage::DisbandRequestStatus::Pending
+                {
+                    preserved_disband_or_leave = true;
+                    request.last_prepared_epoch = None;
+                    storage.put_disband_request(&request)?;
+                    storage.clear_disband_candidates(&group_id)?;
+                }
+                if let Some(mut request) = storage.leave_request(&group_id)? {
+                    preserved_disband_or_leave = true;
+                    request.last_proposed_epoch = None;
+                    request.blocked = None;
+                    storage.put_leave_request(&request)?;
+                    restored_leave_request = Some(request);
+                }
+                if preserved_disband_or_leave
+                    && let Some(maintenance) = storage.maintenance_storage()
+                {
+                    for ob in maintenance.list_maintenance_obligations()? {
+                        if ob.group_id == group_id && ob.trigger == MaintenanceTrigger::PostJoin {
+                            maintenance.delete_maintenance_obligation(&ob.id)?;
+                        }
+                    }
+                }
+                // Installing a competing non-`ReInit` sibling recovery branch
+                // clears any post-grant `Reinitializing` gate (`persist_new_group_maintenance`
+                // below resets `reinit_request` and `reinit_candidates`).
+                crate::reinit::delete_local_reinit_offers_for_group(storage, &group_id)?;
+                cleared_reinit_gate = true;
+            }
+
             let own_leaf_baseline_hash = mls_group
                 .own_leaf_node()
                 .ok_or(EngineError::InvalidWelcome)?
@@ -4540,7 +4817,11 @@ impl<S: StorageProvider> Engine<S> {
                 storage,
                 &group_id,
                 joined_at,
-                Some((&welcome_id, sampled_jitter_ms)),
+                if preserved_disband_or_leave {
+                    None
+                } else {
+                    Some((&welcome_id, sampled_jitter_ms))
+                },
                 Some(own_leaf_baseline_hash),
             )?;
             if reinit_offer_record.is_none()
@@ -4587,6 +4868,9 @@ impl<S: StorageProvider> Engine<S> {
                 reopen_refused_rows_at_or_above,
                 settled_predecessors,
                 recorded_reinit_predecessor,
+                preserved_disband_or_leave,
+                restored_leave_request,
+                cleared_reinit_gate,
             ))
         });
         if let Some(deferred) = pending_reinit_deferred {
@@ -4715,7 +4999,20 @@ impl<S: StorageProvider> Engine<S> {
             reopen_refused_rows_at_or_above,
             settled_predecessors,
             recorded_reinit_predecessor,
+            preserved_disband_or_leave,
+            restored_leave_request,
+            cleared_reinit_gate,
         ) = result?;
+        if cleared_reinit_gate {
+            if let Some(guards) = self.reinit_guard_groups.as_mut() {
+                guards.remove(&group_id);
+            }
+            self.reevaluate_deferred_reinit_welcomes(&group_id);
+        }
+        if let Some(leave_request) = restored_leave_request {
+            self.leave_requests.insert(group_id.clone(), leave_request);
+            self.leaving_groups.insert(group_id.clone());
+        }
         for old_gid in &settled_predecessors {
             if let Some(guards) = self.reinit_guard_groups.as_mut() {
                 guards.remove(old_gid);
@@ -4803,6 +5100,9 @@ impl<S: StorageProvider> Engine<S> {
         // conditional, a group with no retained work schedules nothing, and
         // that leaves no re-join shape to reason about separately.
         self.schedule_drain_for_retained_outbound_intents(&group_id);
+        if preserved_disband_or_leave {
+            self.schedule_pending_convergence_group(&group_id);
+        }
 
         // 9. Emit event + register for in-process dedup.
         self.events_buf.push_back(group_joined_event);
@@ -5813,7 +6113,9 @@ mod tests {
                 old_device_key_hash: [0x88; 32],
                 key_package_ref: kp_ref.clone(),
                 local_state_token: [0x66; 32],
-                expires_at: 9_999_999_999,
+                grant_expires_at: 9_999_999_999,
+                kp_not_after: 9_999_999_999,
+                offer_corroborated: true,
                 corroborated_by_other_account: true,
                 welcome: vec![0x01],
                 ratchet_tree: None,

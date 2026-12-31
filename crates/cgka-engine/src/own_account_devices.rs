@@ -929,10 +929,17 @@ impl<S: StorageProvider> Engine<S> {
                     self.update_stored_message_state(&id, MessageState::Failed)?;
                 }
             }
-            // Also discard every reserved `SiblingRecovery` private KeyPackage
-            // across all slots (including recovery-only slots invisible to
-            // `issued_private_key_packages()`), so no pre-cut recovery key
-            // remains usable after a device-group trust cut.
+            // Also discard every active sibling recovery grant (resolving any
+            // covered Disbanding/Leaving gates) and every reserved
+            // `SiblingRecovery` private KeyPackage across all slots (including
+            // recovery-only slots invisible to `issued_private_key_packages()`),
+            // so no pre-cut recovery key remains usable after a device-group
+            // trust cut.
+            if let Some(grant_store) = store.sibling_recovery_grant_storage() {
+                for grant in grant_store.list_active_sibling_recovery_grants()? {
+                    let _ = Self::discard_sibling_recovery_grant_in(store, &grant.group_id)?;
+                }
+            }
             if let Some(private) = store.private_key_package_storage() {
                 for record in private.list_issued_private_key_packages()? {
                     if matches!(

@@ -103,6 +103,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("cgka_released_transport_receipts", Side::Protocol, TableClass::Truth),
     ("cgka_roster_tag_keys", Side::Protocol, TableClass::Truth),
     ("cgka_sibling_adds", Side::Protocol, TableClass::Truth),
+    ("cgka_sibling_recovery_grants", Side::Protocol, TableClass::Truth),
     ("cgka_transport_fanout", Side::Protocol, TableClass::Truth),
     ("cgka_transport_group_routes", Side::Protocol, TableClass::Truth),
     ("cgka_welcome_delivery_ledger", Side::Protocol, TableClass::Truth),

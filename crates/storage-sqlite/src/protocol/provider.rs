@@ -80,6 +80,12 @@ impl StorageProvider for SqliteAccountStorage {
         Some(self)
     }
 
+    fn sibling_recovery_grant_storage(
+        &self,
+    ) -> Option<&dyn cgka_traits::storage::SiblingRecoveryGrantStorage> {
+        Some(self)
+    }
+
     fn group_replay_state_fingerprint(
         &self,
         group_id: &cgka_traits::types::GroupId,

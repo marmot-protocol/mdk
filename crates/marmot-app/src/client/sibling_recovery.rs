@@ -615,6 +615,7 @@ impl AppClient {
         group_id: &GroupId,
         episode: &SiblingRecoveryEpisodeRecord,
     ) {
+        let _ = self.runtime.discard_sibling_recovery_grant(group_id);
         if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
             let _ = self
                 .runtime
@@ -2437,6 +2438,11 @@ impl AppClient {
                         grant_expires_at,
                         &episode.local_state_token,
                         &kp,
+                        marmot_session::SiblingRecoveryGrantOptions {
+                            offer_corroborated: winner.corroborated_by_other_account,
+                            user_confirmed: false,
+                            confirm_supersede_retained_signer: false,
+                        },
                     ) {
                         Ok(msg) => msg,
                         Err(error) => {
@@ -2789,6 +2795,15 @@ impl AppClient {
                 )
                 .await;
             match join_result {
+                Ok(SiblingRecoveryJoinOutcome::PendingSettlement { .. }) => {
+                    self.reconcile_rejoin_offer_changes(offers_before)?;
+                    self.device_group_work_changed = true;
+                    tracing::debug!(
+                        target: TRACE_TARGET,
+                        method = "join_stashed_sibling_recovery_welcomes",
+                        "retained stashed sibling recovery welcome while group is unsettled"
+                    );
+                }
                 Ok(outcome) => {
                     self.settle_sibling_recovery_join_outcome(
                         &group_id,
@@ -2858,6 +2873,7 @@ impl AppClient {
                 );
                 Ok(true)
             }
+            SiblingRecoveryJoinOutcome::PendingSettlement { .. } => Ok(false),
             SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id, .. } => {
                 episode.phase = SiblingRecoveryEpisodePhase::AwaitingConfirmation;
                 episode.pending_offer_welcome_id_hex = Some(hex::encode(welcome_id.as_slice()));
@@ -3301,6 +3317,52 @@ impl AppClient {
                                         None,
                                     );
                                 }
+                                Ok(SiblingRecoveryPublishOutcome::CorroborationLost) => {
+                                    let now_after = self.wall_now_seconds();
+                                    mark_coordinator_offer_status(
+                                        &mut coord,
+                                        Some(grant.request_id),
+                                        false,
+                                        true,
+                                        now_after,
+                                    );
+                                    clear_pending_grant(&mut coord);
+                                    snapshot.compensate(
+                                        &storage,
+                                        &mut coord,
+                                        &reservation_id,
+                                        now_after,
+                                    )?;
+                                    self.record_coordinator_audit(
+                                        &group_id,
+                                        SiblingRecoveryStage::Refused,
+                                        Some(grant.request_id),
+                                        Some(SiblingRecoveryReason::Uncorroborated),
+                                    );
+                                }
+                                Ok(SiblingRecoveryPublishOutcome::Undeliverable) => {
+                                    let now_after = self.wall_now_seconds();
+                                    mark_coordinator_offer_status(
+                                        &mut coord,
+                                        Some(grant.request_id),
+                                        false,
+                                        true,
+                                        now_after,
+                                    );
+                                    clear_pending_grant(&mut coord);
+                                    snapshot.compensate(
+                                        &storage,
+                                        &mut coord,
+                                        &reservation_id,
+                                        now_after,
+                                    )?;
+                                    self.record_coordinator_audit(
+                                        &group_id,
+                                        SiblingRecoveryStage::Failed,
+                                        Some(grant.request_id),
+                                        Some(SiblingRecoveryReason::PublishFailed),
+                                    );
+                                }
                                 Ok(SiblingRecoveryPublishOutcome::Ineligible(reason)) => {
                                     let now_after = self.wall_now_seconds();
                                     mark_coordinator_offer_status(
@@ -3413,7 +3475,8 @@ impl AppClient {
                             );
                         }
                     }
-                    SiblingRecoveryCommitStatus::Pending => {}
+                    SiblingRecoveryCommitStatus::Pending
+                    | SiblingRecoveryCommitStatus::Deferred => {}
                     SiblingRecoveryCommitStatus::RolledBackUnexposed => {
                         let reservation_id = coord.commit_rate_cap_reservation_id.take();
                         coord.commit_id = None;
@@ -3425,7 +3488,7 @@ impl AppClient {
                             reservation_id.as_ref(),
                         )?;
                     }
-                    SiblingRecoveryCommitStatus::FailedOrWithdrawn => {
+                    SiblingRecoveryCommitStatus::TerminallyInvalidated => {
                         coord.commit_id = None;
                         coord.commit_rate_cap_reservation_id = None;
                         coord.delta_history_queued = false;

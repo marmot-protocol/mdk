@@ -577,6 +577,7 @@ impl<S: StorageProvider> Engine<S> {
                             &group_id,
                             &previous_membership,
                             &after,
+                            None,
                         )?);
                 }
                 indexed_route =

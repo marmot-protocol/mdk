@@ -1683,6 +1683,30 @@ pub fn private_key_package_halfway(not_before: u64, not_after: u64) -> u64 {
     not_before + not_after.saturating_sub(not_before) / 2
 }
 
+/// Durable requester-side active `kind 479` sibling recovery grants
+/// (`cgka_sibling_recovery_grants`, migration 0278, `marmot#574`, `mdk#5252`).
+///
+/// Outside every snapshot so convergence rewinds never lose active grants,
+/// cancellation marks, Commit-first coverage, or carried-forward superseded
+/// public pairs. At most one active grant exists per `group_id`.
+pub trait SiblingRecoveryGrantStorage {
+    fn put_active_sibling_recovery_grant(
+        &self,
+        grant: &crate::sibling_recovery::ActiveSiblingRecoveryGrant,
+    ) -> StorageResult<()>;
+
+    fn active_sibling_recovery_grant(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<crate::sibling_recovery::ActiveSiblingRecoveryGrant>>;
+
+    fn list_active_sibling_recovery_grants(
+        &self,
+    ) -> StorageResult<Vec<crate::sibling_recovery::ActiveSiblingRecoveryGrant>>;
+
+    fn delete_active_sibling_recovery_grant(&self, group_id: &GroupId) -> StorageResult<()>;
+}
+
 /// The private KeyPackages this device issued to its siblings.
 pub trait PrivateKeyPackageStorage {
     fn put_issued_private_key_package(&self, record: &IssuedPrivateKeyPackage)
@@ -2337,6 +2361,12 @@ pub trait StorageProvider:
     /// Optional store of the sibling devices this device's own Commits added
     /// (mdk#2628 D76). A backend without one records none.
     fn sibling_add_storage(&self) -> Option<&dyn SiblingAddStorage> {
+        None
+    }
+
+    /// Optional store of requester-side active `kind 479` sibling recovery
+    /// grants (`marmot#574`, `mdk#5252`). A backend without one stores none.
+    fn sibling_recovery_grant_storage(&self) -> Option<&dyn SiblingRecoveryGrantStorage> {
         None
     }
 

@@ -1407,6 +1407,11 @@ impl AppClient {
                     )
                     .await;
                 return match join_result {
+                    Ok(SiblingRecoveryJoinOutcome::PendingSettlement { .. }) => {
+                        self.reconcile_rejoin_offer_changes(offers_before)?;
+                        self.device_group_work_changed = true;
+                        Ok(SiblingV4Disposition::Held)
+                    }
                     Ok(outcome) => {
                         let installed =
                             matches!(outcome, SiblingRecoveryJoinOutcome::Installed { .. });
@@ -2368,6 +2373,17 @@ impl AppClient {
                     )
                     .await;
                 match join {
+                    Ok(SiblingRecoveryJoinOutcome::PendingSettlement { .. }) => {
+                        self.reconcile_rejoin_offer_changes(offers_before)?;
+                        let now = self.wall_now_seconds();
+                        let _ = storage.record_held_ratchet_tree_attempt(
+                            &row.delivery_id_hex,
+                            row.attempts.saturating_add(1),
+                            now.saturating_add(5),
+                        )?;
+                        self.note_ratchet_tree_fetch_changed();
+                        Ok(false)
+                    }
                     Ok(outcome) => {
                         let installed = self
                             .settle_sibling_recovery_join_outcome(

@@ -4519,7 +4519,9 @@ impl<S: StorageProvider> Engine<S> {
                 .unsealed_welcomes_for_evolution(group_id, source_epoch, &message_id)
                 .map_err(|_| PendingCommitRecoveryFailed)?;
             let mut active_staged_sibling_recovery = 0usize;
+            let mut active_staged_sibling_recovery_expired = false;
             let mut retired_staged_sibling_recovery = 0usize;
+            let hydrate_now = self.wall_clock.now();
             for row in self
                 .storage
                 .list_openmls_messages_in_states(
@@ -4531,16 +4533,18 @@ impl<S: StorageProvider> Engine<S> {
                 .map_err(|_| PendingCommitRecoveryFailed)?
             {
                 if row.epoch == source_epoch
-                    && matches!(
-                        StoredMessagePayload::decode(&row.payload),
-                        Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
-                            ref origin_commit_id,
-                            ..
-                        }) if origin_commit_id == &message_id
-                    )
+                    && let Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                        ref origin_commit_id,
+                        deliver_until,
+                        ..
+                    }) = StoredMessagePayload::decode(&row.payload)
+                    && origin_commit_id == &message_id
                 {
                     if row.state == MessageState::Sent {
                         active_staged_sibling_recovery += 1;
+                        if hydrate_now >= deliver_until {
+                            active_staged_sibling_recovery_expired = true;
+                        }
                     } else {
                         retired_staged_sibling_recovery += 1;
                     }
@@ -4553,10 +4557,10 @@ impl<S: StorageProvider> Engine<S> {
             }
             // If an active ExternalReference sibling recovery Commit crashed
             // BEFORE its ratchet-tree blob received upload locators (or its
-            // blob was condemned), do NOT push it into AutoPublish — doing so
-            // would publish a tree-less Commit whose Welcome cannot be joined.
-            // Roll back the unpublished staged Commit cleanly so the group
-            // returns to Stable and a fresh recovery attempt can proceed.
+            // blob was condemned), OR if `Lifetime.not_after` passed before
+            // first publication of a never-attempted Commit (`marmot#574`),
+            // abandon the staged Commit cleanly and condemn its blob so the
+            // group returns to Stable without publishing an unusable Commit.
             if active_staged_sibling_recovery > 0 {
                 let unuploaded_blob = self
                     .storage
@@ -4567,8 +4571,21 @@ impl<S: StorageProvider> Engine<S> {
                             || blob.state
                                 == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned
                     });
-                if unuploaded_blob {
-                    let now = self.wall_clock.now();
+                let never_attempted_expired = active_staged_sibling_recovery_expired
+                    && self
+                        .storage
+                        .outbound_fanout(&message_id)
+                        .map_err(|_| PendingCommitRecoveryFailed)?
+                        .is_none_or(|fanout| {
+                            fanout.outcome().accepted_targets == 0 && !fanout.possible_exposure()
+                        });
+                if unuploaded_blob || never_attempted_expired {
+                    let now = hydrate_now;
+                    let condemn_reason = if unuploaded_blob {
+                        "unuploaded_on_restart"
+                    } else {
+                        "kp_expired_before_publish"
+                    };
                     let retention_secs = self.ratchet_tree_custody_policy.retention_secs;
                     self.storage
                         .with_transaction(|storage| {
@@ -4585,7 +4602,7 @@ impl<S: StorageProvider> Engine<S> {
                                 storage,
                                 group_id,
                                 &message_id,
-                                "unuploaded_on_restart",
+                                condemn_reason,
                                 true,
                                 now.0,
                             )?;
@@ -4702,6 +4719,13 @@ impl<S: StorageProvider> Engine<S> {
         stored_message_records: &[cgka_traits::message::MessageRecord],
     ) -> Result<Option<LeaveRequest>, StorageError> {
         if !crate::identity::local_copy_is_member(group, self.identity.self_id()) {
+            // `marmot#574`: after a Commit-first covered removal, preserve an
+            // active `Leaving` gate across restarts and `grant.expires_at`
+            // until replacement installs or the grant is discarded / reaches
+            // `Lifetime.not_after`.
+            if self.has_live_covered_sibling_recovery_grant_in(self.storage.as_ref(), group_id)? {
+                return self.storage.leave_request(group_id);
+            }
             self.storage.clear_leave_request(group_id)?;
             return Ok(None);
         }

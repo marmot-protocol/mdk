@@ -92,11 +92,13 @@ pub use session::{
     encrypt_ratchet_tree_blob, key_package_metadata, padded_len, private_key_package_metadata,
 };
 pub use session::{
-    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
-    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
-    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WELCOME_SOURCE,
-    SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrant, SiblingRecoveryIneligibleReason,
-    SiblingRecoveryJoinOutcome, SiblingRecoveryMessage, SiblingRecoveryOffer, SiblingRecoveryProbe,
+    ActiveSiblingRecoveryGrant, ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY,
+    MAX_RETAINED_SIBLING_RECOVERY_SUPERSEDED_PAIRS, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, RetainedSiblingRecoveryPair,
+    SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS, SIBLING_RECOVERY_MAX_SEND_TTL_SECS,
+    SIBLING_RECOVERY_WELCOME_SOURCE, SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrant,
+    SiblingRecoveryGrantOptions, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
+    SiblingRecoveryMessage, SiblingRecoveryOffer, SiblingRecoveryProbe,
     SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeTip, SiblingRecoveryStageOutcome,
     SiblingRecoveryWelcome,
 };

@@ -2072,6 +2072,10 @@ CREATE TABLE sibling_recovery_coordinator_state (
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (group_id_hex, requester_slot_hex)
          );
+CREATE TABLE cgka_sibling_recovery_grants (
+             group_id BLOB PRIMARY KEY REFERENCES cgka_groups(id) ON DELETE CASCADE,
+             record BLOB NOT NULL
+         );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message

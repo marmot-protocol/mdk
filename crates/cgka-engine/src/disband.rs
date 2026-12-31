@@ -260,6 +260,14 @@ impl<S: StorageProvider> Engine<S> {
             self.fail_disband_request(request, DisbandFailureReason::NoLongerMember)?;
             return Ok(None);
         };
+        // `marmot#574`: after Commit-first covered removal, pause `Disbanding`
+        // while the live active sibling recovery grant awaits its Welcome
+        // (resolving on replacement install or on grant discard/expiry).
+        if !mls_group.is_active()
+            && self.has_live_covered_sibling_recovery_grant_in(self.storage.as_ref(), group_id)?
+        {
+            return Ok(None);
+        }
         if crate::app_components::lifecycle_of_group(&mls_group)? != Some(GroupLifecycleV1::Active)
         {
             return Ok(None);
@@ -526,11 +534,36 @@ impl<S: StorageProvider> Engine<S> {
                         }
                     }
                 }
+                let recovery_signers = crate::private_key_packages::collect_group_recovery_signers(
+                    storage,
+                    std::slice::from_ref(group_id),
+                );
+                if let Some(grant_store) = storage.sibling_recovery_grant_storage() {
+                    grant_store.delete_active_sibling_recovery_grant(group_id)?;
+                }
+                if let Some(private) = storage.private_key_package_storage() {
+                    for kp in private.list_issued_private_key_packages()? {
+                        let matches_group = matches!(
+                            &kp.kind,
+                            cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery {
+                                group_id: target,
+                                ..
+                            }
+                            | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery {
+                                group_id: target,
+                            } if target == group_id
+                        );
+                        if matches_group {
+                            crate::private_key_packages::delete_issued(storage, &kp)?;
+                        }
+                    }
+                }
                 let tx_provider =
                     EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
                 mls_group.delete(tx_provider.storage()).map_err(|error| {
                     EngineError::Backend(format!("delete MLS group: {error:?}"))
                 })?;
+                crate::private_key_packages::reclaim_unused_signers(storage, &recovery_signers)?;
                 Ok(retired_deferred_rows)
             },
         )?;

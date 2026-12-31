@@ -227,6 +227,23 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
             {
                 MessageState::Failed
             } else if state == MessageState::Sent {
+                // `marmot#574`: if `grant.key_package`'s `Lifetime.not_after`
+                // (`deliver_until`) passed before release, MUST NOT release
+                // `recovery_welcome` and MUST condemn/delete any uploaded tree
+                // blob under ordinary custody rules.
+                if now >= *deliver_until {
+                    crate::ratchet_tree_custody::condemn_blob_for_commit(
+                        storage,
+                        group_id,
+                        staged_origin_commit_id,
+                        "kp_expired_before_release",
+                        true,
+                        now.0,
+                    )?;
+                    record.state = MessageState::Failed;
+                    storage.put_message(&record)?;
+                    continue;
+                }
                 let blob_opt = storage
                     .find_outbound_ratchet_tree_blob_by_commit(group_id, staged_origin_commit_id)?;
                 match blob_opt {

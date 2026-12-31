@@ -1821,7 +1821,24 @@ async fn mid_recovery_crash_restart_preserves_grant_enforces_offer_deadline_and_
     let expired_offer = st.rejoin_invitations[0].clone();
 
     drop(devices.phone);
+    // `marmot#574`: `grant.expires_at` (`GRANT_TTL_SECS`) stops coordinator
+    // staging only; a stored `recovery_welcome` offer remains installable
+    // until `Lifetime.not_after` (`MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS`).
     clock.advance_secs(GRANT_TTL_SECS + 10);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .rejoin_invitations
+            .len(),
+        1,
+        "stored sibling recovery offer must survive grant.expires_at while Lifetime.not_after has not passed"
+    );
+
+    drop(devices.phone);
+    clock.advance_secs(cgka_engine::MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS + 10);
     devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
     let st_after_downtime = devices.phone.group_recovery_status(&chat).unwrap();
     assert!(
@@ -3386,6 +3403,11 @@ async fn refused_coordinator_commit_clears_pending_tracking_and_restores_cooldow
     // advancing 5s and clearing Phone's episode lets Laptop serve immediately
     // while only 15s have elapsed since the refused publish (< 600s)!
     devices
+        .phone
+        .runtime
+        .discard_sibling_recovery_grant(&chat)
+        .unwrap();
+    devices
         .phone_app
         .account_storage("alice")
         .unwrap()
@@ -3955,6 +3977,11 @@ async fn second_recovery_preserves_new_cooldown_and_delta_handoff_and_fallback_r
     let mut ep = phone_storage
         .sibling_recovery_episode(&chat_hex)
         .unwrap()
+        .unwrap();
+    devices
+        .phone
+        .runtime
+        .discard_sibling_recovery_grant(&chat)
         .unwrap();
     ep.phase = storage_sqlite::SiblingRecoveryEpisodePhase::FallbackNip59;
     ep.unrecoverable = true;
@@ -5911,6 +5938,11 @@ async fn phase2_coordinator_rate_cap_uses_independent_reservations_and_enforces_
                 now + GRANT_TTL_SECS,
                 &tok,
                 &kp,
+                marmot_session::SiblingRecoveryGrantOptions {
+                    offer_corroborated: true,
+                    user_confirmed: false,
+                    confirm_supersede_retained_signer: true,
+                },
             )
             .unwrap();
         let grant_ev = phone
@@ -6025,6 +6057,11 @@ async fn phase2_coordinator_rate_cap_uses_independent_reservations_and_enforces_
     // so BOTH `pending_grant_json` rows are queued concurrently. A single
     // coordinator pass must allow ONLY 1 commit (count -> 3) and atomically
     // refuse the 2nd at staging time with `group_commit_rate_cap`!
+    devices
+        .phone
+        .runtime
+        .discard_sibling_recovery_grant(&chat)
+        .unwrap();
     boxed(|| {
         deliver_excluding_group(
             &mut devices.phone,
@@ -7307,6 +7344,11 @@ async fn fresh_signer_sibling_recovery_then_nip59_inbox_recovery_and_expiry_swee
             exp,
             &local_token,
             &kp_fresh,
+            marmot_session::SiblingRecoveryGrantOptions {
+                offer_corroborated: corroborated_by_other_account,
+                user_confirmed: false,
+                confirm_supersede_retained_signer: false,
+            },
         )
         .unwrap()
     else {
