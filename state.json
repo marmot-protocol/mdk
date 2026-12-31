@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "state": "red",
-  "updated_at": "2026-12-31T12:31:45Z",
-  "reason": "2 consecutive red hosted_canary runs on non-Linux job `MarmotKit Release Profile / Build Apple candidate input (macos)` (step `Build one Apple candidate input`)",
+  "updated_at": "2026-12-31T12:31:53Z",
+  "reason": "2 consecutive red hosted_canary runs on unreproducible job `MarmotKit Release Profile / Build Android candidate input (kotlin)` (step `Build one Android candidate input`)",
   "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52954273572",
   "incidents": {
     "hosted_canary": {
       "source": "hosted_canary",
       "tip_sha": "0f05592913721aca568237b12b076543b407113b",
       "started_at": 1798720304.2543006,
-      "reason": "2 consecutive red hosted_canary runs on non-Linux job `MarmotKit Release Profile / Build Apple candidate input (macos)` (step `Build one Apple candidate input`)",
+      "reason": "2 consecutive red hosted_canary runs on unreproducible job `MarmotKit Release Profile / Build Android candidate input (kotlin)` (step `Build one Android candidate input`)",
       "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52954273572",
       "culprit_sha": null
     }
