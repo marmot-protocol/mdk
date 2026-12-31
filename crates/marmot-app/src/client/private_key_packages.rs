@@ -1479,28 +1479,19 @@ impl AppClient {
                 .send_device_group_event_at(&exchange.group_id, event, Some(exchange.pin))
                 .await;
             if matches!(result, Ok(true)) {
-                self.sibling_welcome_retry_at.remove(&owed.id);
                 sent += 1;
                 continue;
             }
-            self.sibling_welcome_carriers.remove(&carrier);
+            let removed_in_flight = self.sibling_welcome_carriers.remove(&carrier);
             self.runtime
                 .sibling_welcome_send_failed(&owed.id, &carrier)?;
             if matches!(result, Ok(false)) {
-                // All device-group relays refused this 461 (for example,
-                // `too-large` or temporary rejection). Pace retries with
-                // exponential backoff (60 s -> 4 m -> 16 m -> 1 h) instead of
-                // republishing every 15 s until KeyPackage expiry (mdk#5231).
-                let attempts = self
-                    .sibling_welcome_retry_at
-                    .get(&owed.id)
-                    .map_or(0, |&(attempts, _)| attempts)
-                    .saturating_add(1);
-                let shift = attempts.saturating_sub(1).min(3).saturating_mul(2);
-                let delay = (60u64 << shift).min(60 * 60);
-                let retry_at = self.wall_now_seconds().saturating_add(delay);
-                self.sibling_welcome_retry_at
-                    .insert(owed.id.clone(), (attempts, retry_at));
+                // `settle_sibling_welcome_carriers` already recorded backoff if
+                // `observe_drained_session_events` succeeded; only record here
+                // when that earlier settlement did not run for this carrier.
+                if removed_in_flight {
+                    self.record_sibling_welcome_refusal_backoff(&owed.id);
+                }
                 continue;
             }
             // Refused before anything was encrypted: the epoch moved or is
@@ -1699,6 +1690,23 @@ impl AppClient {
         Some(DeviceGroupEffectCarriers { published, failed })
     }
 
+    fn record_sibling_welcome_refusal_backoff(&mut self, id: &MessageId) {
+        // All device-group relays refused this 461 (for example, `too-large` or
+        // temporary rejection). Pace retries with exponential backoff
+        // (60 s -> 4 m -> 16 m -> 1 h) instead of republishing every 15 s until
+        // KeyPackage expiry (mdk#5231).
+        let attempts = self
+            .sibling_welcome_retry_at
+            .get(id)
+            .map_or(0, |&(attempts, _)| attempts)
+            .saturating_add(1);
+        let shift = attempts.saturating_sub(1).min(3).saturating_mul(2);
+        let delay = (60u64 << shift).min(60 * 60);
+        let retry_at = self.wall_now_seconds().saturating_add(delay);
+        self.sibling_welcome_retry_at
+            .insert(id.clone(), (attempts, retry_at));
+    }
+
     /// Settle every sibling Welcome a 461 in `effects` carried: delivered
     /// once published, owed again once it reached no one. A 461 goes only
     /// to the device group this device tags from, so effects from other
@@ -1739,8 +1747,10 @@ impl AppClient {
                             )?;
                         }
                         self.runtime.sibling_welcome_delivered(&id, &carrier)?;
+                        self.sibling_welcome_retry_at.remove(&id);
                     } else if failed.contains(&carrier) {
                         self.runtime.sibling_welcome_send_failed(&id, &carrier)?;
+                        self.record_sibling_welcome_refusal_backoff(&id);
                     }
                 }
                 Ok(())

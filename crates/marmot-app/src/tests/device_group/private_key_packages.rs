@@ -1505,12 +1505,16 @@ async fn a_sibling_welcome_whose_461_reached_no_one_is_sent_again() {
     // A relay-refused 461 backs off instead of retrying every 15 s: an
     // immediate pass publishes nothing, and `has_sendable_owed_sibling_welcomes`
     // reports the backoff timestamp via `at` instead of `owed`.
-    let (_, retry_at) = devices
+    let (attempts, retry_at) = devices
         .laptop
         .sibling_welcome_retry_at
         .get(&pending.id)
         .copied()
         .expect("refused 461 must record retry backoff");
+    assert_eq!(
+        attempts, 1,
+        "immediate refusal must record exactly one attempt without double-counting"
+    );
     assert_eq!(
         devices
             .laptop
@@ -1744,6 +1748,21 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
             .await
             .unwrap();
     }
+    // Delayed refusal backed off `rows[1]`; an immediate pass waits for the
+    // backoff window instead of republishing right away, and sends once due.
+    assert!(
+        devices
+            .laptop
+            .sibling_welcome_retry_at
+            .contains_key(&rows[1].0),
+        "delayed refusal must record retry backoff for the refused Welcome"
+    );
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(group_messages_since(&devices.relay, before), 0);
+    devices
+        .laptop
+        .sibling_welcome_retry_at
+        .insert(rows[1].0.clone(), (1, 0));
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert_eq!(group_messages_since(&devices.relay, before), 1);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
@@ -1944,7 +1963,7 @@ async fn a_refused_pinned_sibling_welcome_is_sent_by_the_next_pass() {
     assert!(devices.laptop.sibling_welcome_carriers.is_empty());
     assert!(
         devices.laptop.device_group_work_changed,
-        "AppMessageEpochUnsettled must mark device_group_work_changed so the Welcome retries once settled"
+        "resolving-local-publish guard must mark device_group_work_changed so the Welcome retries once settled"
     );
     assert!(
         !devices
@@ -4125,4 +4144,253 @@ async fn owed_sibling_welcomes_report_due_and_recover_from_epoch_mismatch() {
     phone.run_due_maintenance().await.unwrap();
     assert!(phone.state_group_record(&chat_a).is_some());
     assert!(phone.state_group_record(&chat_b).is_some());
+}
+
+/// When the device group is `Stable` (not `ResolvingLocalPublish`) but has
+/// pending convergence inputs buffered in the quiescence window, sending a
+/// pinned 461 reaches the engine's `AppMessageEpochUnsettled` refusal arm
+/// directly, marks `device_group_work_changed`, leaves the Welcome owed with
+/// no carrier, and sends it once convergence settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_welcome_refused_by_unsettled_convergence_marks_device_group_work_changed() {
+    let (mut devices, group, [chat]) = tagging_devices_with_chats::<1>().await;
+    add_the_phone_unpublished(&mut devices, &chat).await;
+
+    // Phone publishes a device-group SelfUpdate, then laptop reopens with a
+    // long quiescence window so ingesting that commit leaves the device group
+    // `Stable` with pending convergence inputs (bypassing
+    // `is_resolving_local_publish()`).
+    devices
+        .phone
+        .runtime
+        .send(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+
+    let Devices {
+        _dirs,
+        relay,
+        laptop_app,
+        laptop,
+        mut phone,
+        ..
+    } = devices;
+    drop(laptop);
+    laptop_app.close_storage().unwrap();
+    drop(laptop_app);
+
+    let laptop_app = MarmotApp::with_relay_and_config(
+        _dirs[1].path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(60_000)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true),
+    )
+    .with_test_relay_client(relay.clone());
+    let mut laptop = laptop_app.client("alice").await.unwrap();
+    deliver_all(&mut laptop, &relay).await;
+
+    assert!(
+        matches!(
+            laptop.runtime.epoch_state(&group),
+            Some(cgka_traits::EpochState::Stable { .. })
+        ),
+        "device group must remain Stable so is_resolving_local_publish() does not intercept"
+    );
+    assert!(
+        laptop
+            .runtime
+            .has_pending_convergence_inputs(&group)
+            .unwrap(),
+        "buffered peer commit must leave pending convergence inputs"
+    );
+
+    laptop.device_group_work_changed = false;
+    laptop.send_owed_sibling_welcomes(&[]).await;
+
+    let [waiting] = <[_; 1]>::try_from(owed(&laptop)).unwrap();
+    assert_eq!(waiting.carrier, None);
+    assert!(laptop.sibling_welcome_carriers.is_empty());
+    assert!(
+        laptop.device_group_work_changed,
+        "AppMessageEpochUnsettled must mark device_group_work_changed so the Welcome retries once convergence settles"
+    );
+
+    // Once convergence advances past the quiescence window, the next pass
+    // sends the Welcome cleanly.
+    drop(laptop);
+    laptop_app.close_storage().unwrap();
+    drop(laptop_app);
+
+    let laptop_app = MarmotApp::with_relay_and_config(
+        _dirs[1].path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true),
+    )
+    .with_test_relay_client(relay.clone());
+    let mut laptop = laptop_app.client("alice").await.unwrap();
+    laptop
+        .advance_convergence_after_runtime_sync(&group)
+        .await
+        .unwrap();
+    laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(owed(&laptop).is_empty());
+    deliver_all(&mut phone, &relay).await;
+    assert_eq!(stashed(&phone), 1);
+    phone.run_due_maintenance().await.unwrap();
+    assert!(phone.state_group_record(&chat).is_some());
+}
+
+/// When a 461 publish stays pending on its first drain (`Ok(true)`) and only
+/// later settles as terminally refused via `settle_sibling_welcome_carriers`,
+/// backoff history is preserved across the pending send, recorded on delayed
+/// refusal (60 s -> 240 s), and cleared only once a carrier is actually
+/// published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_relay_refusal_of_sibling_welcome_backs_off_and_preserves_history_across_pending_send()
+ {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _group, [chat]) =
+        tagging_devices_with_chats_and_clock::<1>(Some(clock.clone())).await;
+    add_the_phone_unpublished(&mut devices, &chat).await;
+    let [pending] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+
+    // First send stays unresolved (unavailable relay leaves the carrier in
+    // flight; `send_owed_sibling_welcomes` sees `Ok(true)` without delivering
+    // or failing yet).
+    devices.relay.fail_publishes_as_unavailable();
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    let [carried] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    let carrier1 = carried
+        .carrier
+        .clone()
+        .expect("unavailable publish must leave carrier in flight");
+    assert!(devices.laptop.sibling_welcome_carriers.contains(&carrier1));
+    assert!(
+        !devices
+            .laptop
+            .sibling_welcome_retry_at
+            .contains_key(&pending.id),
+        "in-flight send has not yet failed terminally"
+    );
+
+    // Advance past fanout backoff so a later drain actually hits the relay and
+    // receives a terminal refusal for `carrier1`: `observe_drained_session_events`
+    // -> `settle_sibling_welcome_carriers` must release the carrier and record
+    // attempt 1 backoff (60 s).
+    clock.advance_secs(60);
+    devices.relay.allow_publishes();
+    devices.relay.reject_next_publish();
+    let before_first_refusal = devices.laptop.wall_now_seconds();
+    let resumed1 = boxed(|| devices.laptop.runtime.resume_outbound_fanouts())
+        .await
+        .unwrap();
+    assert!(
+        devices
+            .laptop
+            .observe_drained_session_events(&resumed1)
+            .await
+            .is_err(),
+        "terminal relay refusal reports publish failure while still settling the carrier"
+    );
+    let (attempts1, retry_at1) = devices
+        .laptop
+        .sibling_welcome_retry_at
+        .get(&pending.id)
+        .copied()
+        .expect("delayed refusal must record attempt 1 backoff");
+    assert_eq!(attempts1, 1);
+    assert_eq!(retry_at1, before_first_refusal.saturating_add(60));
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (false, Some(retry_at1)),
+        "backed-off delayed refusal must report wake timestamp instead of owed"
+    );
+    let published_during_backoff = published_count(&devices.relay);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&devices.relay),
+        published_during_backoff,
+        "immediate pass during delayed-refusal backoff must not republish"
+    );
+
+    // Advance past the 60 s backoff window, then send again with another
+    // unavailable first drain: delay history `(1, ...)` must NOT be cleared by
+    // the unresolved `Ok(true)`.
+    clock.advance_secs(60);
+    devices.relay.fail_publishes_as_unavailable();
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        devices
+            .laptop
+            .sibling_welcome_retry_at
+            .get(&pending.id)
+            .map(|&(a, _)| a),
+        Some(1),
+        "unresolved pending send must preserve prior refusal attempt count"
+    );
+    let [carried2] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
+    assert!(
+        carried2.carrier.is_some(),
+        "second unavailable publish must leave carrier in flight"
+    );
+
+    // Second delayed refusal escalates to attempt 2 (240 s).
+    clock.advance_secs(60);
+    devices.relay.allow_publishes();
+    devices.relay.reject_next_publish();
+    let before_second_refusal = devices.laptop.wall_now_seconds();
+    let resumed2 = boxed(|| devices.laptop.runtime.resume_outbound_fanouts())
+        .await
+        .unwrap();
+    assert!(
+        devices
+            .laptop
+            .observe_drained_session_events(&resumed2)
+            .await
+            .is_err(),
+        "second terminal relay refusal reports publish failure while still settling the carrier"
+    );
+    let (attempts2, retry_at2) = devices
+        .laptop
+        .sibling_welcome_retry_at
+        .get(&pending.id)
+        .copied()
+        .expect("second delayed refusal must record attempt 2 backoff");
+    assert_eq!(attempts2, 2);
+    assert_eq!(retry_at2, before_second_refusal.saturating_add(240));
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (false, Some(retry_at2)),
+        "second delayed refusal must report 240 s wake timestamp"
+    );
+
+    // Advance past the 240 s backoff window and let the publish succeed:
+    // delivery clears `sibling_welcome_retry_at`.
+    clock.advance_secs(240);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(owed(&devices.laptop).is_empty());
+    assert!(
+        !devices
+            .laptop
+            .sibling_welcome_retry_at
+            .contains_key(&pending.id),
+        "successful publish must clear sibling_welcome_retry_at"
+    );
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    assert_eq!(stashed(&devices.phone), 1);
+    devices.phone.run_due_maintenance().await.unwrap();
+    assert!(devices.phone.state_group_record(&chat).is_some());
 }
