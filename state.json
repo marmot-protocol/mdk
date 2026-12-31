@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "state": "red",
-  "updated_at": "2026-12-31T12:32:51Z",
-  "reason": "2 consecutive red hosted_canary runs on non-Linux job `MarmotKit Release Profile / Build Apple candidate input (ios-device)` (step `Build one Apple candidate input`)",
+  "updated_at": "2026-12-31T12:40:11Z",
+  "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / C bindings smoke` (step `Prebuild C host bindings`)",
   "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52954273572",
   "incidents": {
     "hosted_canary": {
       "source": "hosted_canary",
       "tip_sha": "0f05592913721aca568237b12b076543b407113b",
       "started_at": 1798720304.2543006,
-      "reason": "2 consecutive red hosted_canary runs on non-Linux job `MarmotKit Release Profile / Build Apple candidate input (ios-device)` (step `Build one Apple candidate input`)",
+      "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / C bindings smoke` (step `Prebuild C host bindings`)",
       "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52954273572",
       "culprit_sha": null
     }
