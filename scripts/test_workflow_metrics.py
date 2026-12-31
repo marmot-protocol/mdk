@@ -393,6 +393,35 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(s_one_sided["timing"]["local_elapsed_secs"], 200.0)
         self.assertEqual(s_one_sided["timing"]["total_secs"], 400.0)
 
+        # Finish-only local `review` event (no start/duration) still advances `local_elapsed_secs`
+        # while leaving `review_secs` unknown (`None`), and stays stable across `merge` backfill.
+        verify_10m = {
+            "attempt_id": 1, "step_id": "t", "phase": "test", "status": "succeeded",
+            "started_epoch": 0.0, "finished_epoch": 600.0, "wall_secs": 600.0, "cpu_secs": 900.0,
+        }
+        s_fin_review = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[verify_10m],
+            events=[
+                {"kind": "phase", "phase": "plan", "started_epoch": 0.0},
+                {"kind": "phase", "phase": "review", "round": 1, "finished_epoch": 1800.0},
+            ],
+        )
+        self.assertEqual(s_fin_review["timing"]["local_elapsed_secs"], 1800.0)
+        self.assertIsNone(s_fin_review["timing"]["review_secs"])
+        self.assertIsNone(s_fin_review["timing"]["total_secs"])
+
+        s_fin_review_merged = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[verify_10m],
+            events=[
+                {"kind": "phase", "phase": "plan", "started_epoch": 0.0},
+                {"kind": "phase", "phase": "review", "round": 1, "finished_epoch": 1800.0},
+                {"kind": "phase", "phase": "merge", "finished_epoch": 2400.0},
+            ],
+        )
+        self.assertEqual(s_fin_review_merged["timing"]["local_elapsed_secs"], 1800.0)
+        self.assertEqual(s_fin_review_merged["timing"]["total_secs"], 2400.0)
+        self.assertIsNone(s_fin_review_merged["timing"]["review_secs"])
+
         # Reversed one-sided events (bare `finished_epoch` on `plan`, bare `started_epoch` on `merge`)
         # MUST NOT fabricate start/end boundaries!
         s_wrong_sided = wm.summarize_task_metrics(

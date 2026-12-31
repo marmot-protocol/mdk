@@ -686,6 +686,7 @@ def summarize_task_metrics(
     has_explicit_queue = bool(unlocated_queue_attempts)
     start_boundary_ts: float | None = None
     end_boundary_ts: float | None = None
+    local_point_end_timestamps: list[float] = []
     event_tier: str | None = None
 
     for ev in events:
@@ -734,6 +735,12 @@ def summarize_task_metrics(
 
         if iv is not None:
             phase_intervals[phase].append(iv)
+        elif phase in LOCAL_PHASES:
+            # Preserve an explicit finish timestamp on a local phase for `local_elapsed_secs`
+            # even when duration/start was omitted (while leaving that phase's duration unknown).
+            local_fin = _end_boundary_ts(ev)
+            if local_fin is not None:
+                local_point_end_timestamps.append(local_fin)
         elif phase == "queue" and _is_nonneg_number(ev.get("duration_secs")):
             explicit_queue_durations += float(ev["duration_secs"])
             has_explicit_queue = True
@@ -815,7 +822,7 @@ def summarize_task_metrics(
         iv[1]
         for p in LOCAL_PHASES
         for iv in phase_intervals[p]
-    ]
+    ] + local_point_end_timestamps
     latest_local_ts = max(local_end_candidates, default=None)
     earliest_any_ts = min(
         [iv[0] for iv in all_recorded_intervals]

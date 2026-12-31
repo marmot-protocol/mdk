@@ -1322,8 +1322,8 @@ def execute_plan(
 
         # Reconcile ALL unjournaled step records (both stale `running` records from SIGKILL
         # and terminal records written just before a crash ahead of `attempts.jsonl` append)
-        # under `run.lock` BEFORE allocating any new `attempt_id`, guaranteeing exactly-once
-        # attempt history with no ID collision.
+        # under `run.lock` before allocating any new `attempt_id`. Narrow error suppression
+        # strictly to reading/decoding prior records so recovery write failures propagate.
         existing_attempts = _read_jsonl(state_dir / "attempts.jsonl")
         seen_attempt_ids = {int(a["attempt_id"]) for a in existing_attempts if isinstance(a.get("attempt_id"), int)}
         seen_fallback_keys = {(a.get("step_id"), a.get("started_at")) for a in existing_attempts}
@@ -1333,48 +1333,50 @@ def execute_plan(
             for rec_path in sorted(steps_dir.glob("*.json")):
                 if rec_path.is_symlink() or not rec_path.is_file():
                     continue
-                with suppress(OSError, json.JSONDecodeError):
+                try:
                     prior_rec = json.loads(rec_path.read_text(encoding="utf-8"))
-                    if not isinstance(prior_rec, dict):
-                        continue
-                    prior_status = prior_rec.get("status")
-                    if prior_status not in ("running", "succeeded", "failed", "interrupted", "uncertain"):
-                        continue
-                    prior_sid = prior_rec.get("step_id")
-                    if prior_status == "running" and isinstance(prior_sid, str) and _is_lock_held(
-                        steps_dir / f"{_safe_filename(prior_sid)}.lock"
-                    ):
-                        continue
-                    prior_aid = prior_rec.get("attempt_id")
-                    already_logged = (
-                        (isinstance(prior_aid, int) and prior_aid in seen_attempt_ids)
-                        or (prior_aid is None and (prior_sid, prior_rec.get("started_at")) in seen_fallback_keys)
-                    )
-                    if already_logged:
-                        continue
-                    if not isinstance(prior_aid, int):
-                        prior_aid = next_attempt_id
-                        next_attempt_id += 1
-                    else:
-                        next_attempt_id = max(next_attempt_id, prior_aid + 1)
-                    seen_attempt_ids.add(prior_aid)
-                    seen_fallback_keys.add((prior_sid, prior_rec.get("started_at")))
-                    if prior_status == "running":
-                        reconciled_rec = {
-                            **prior_rec,
-                            "attempt_id": prior_aid,
-                            "status": "interrupted",
-                            "cleanup_confirmed": False,
-                            "uncertain_reason": prior_rec.get("uncertain_reason")
-                            or "prior runner exited abnormally before writing completion record",
-                        }
-                        _append_private_jsonl(state_dir / "attempts.jsonl", reconciled_rec)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(prior_rec, dict):
+                    continue
+                prior_status = prior_rec.get("status")
+                if prior_status not in ("running", "succeeded", "failed", "interrupted", "uncertain"):
+                    continue
+                prior_sid = prior_rec.get("step_id")
+                if prior_status == "running" and isinstance(prior_sid, str) and _is_lock_held(
+                    steps_dir / f"{_safe_filename(prior_sid)}.lock"
+                ):
+                    continue
+                prior_aid = prior_rec.get("attempt_id")
+                already_logged = (
+                    (isinstance(prior_aid, int) and prior_aid in seen_attempt_ids)
+                    or (prior_aid is None and (prior_sid, prior_rec.get("started_at")) in seen_fallback_keys)
+                )
+                if already_logged:
+                    continue
+                if not isinstance(prior_aid, int):
+                    prior_aid = next_attempt_id
+                    next_attempt_id += 1
+                else:
+                    next_attempt_id = max(next_attempt_id, prior_aid + 1)
+                seen_attempt_ids.add(prior_aid)
+                seen_fallback_keys.add((prior_sid, prior_rec.get("started_at")))
+                if prior_status == "running":
+                    reconciled_rec = {
+                        **prior_rec,
+                        "attempt_id": prior_aid,
+                        "status": "interrupted",
+                        "cleanup_confirmed": False,
+                        "uncertain_reason": prior_rec.get("uncertain_reason")
+                        or "prior runner exited abnormally before writing completion record",
+                    }
+                    _append_private_jsonl(state_dir / "attempts.jsonl", reconciled_rec)
+                    _atomic_write_json(rec_path, reconciled_rec)
+                else:
+                    reconciled_rec = {**prior_rec, "attempt_id": prior_aid}
+                    _append_private_jsonl(state_dir / "attempts.jsonl", reconciled_rec)
+                    if prior_rec.get("attempt_id") != prior_aid:
                         _atomic_write_json(rec_path, reconciled_rec)
-                    else:
-                        reconciled_rec = {**prior_rec, "attempt_id": prior_aid}
-                        _append_private_jsonl(state_dir / "attempts.jsonl", reconciled_rec)
-                        if prior_rec.get("attempt_id") != prior_aid:
-                            _atomic_write_json(rec_path, reconciled_rec)
 
         results, overall_rc, drift_aborted = [], 0, False
         for idx, step in enumerate(steps, 1):
@@ -1723,8 +1725,47 @@ def cmd_record(args: argparse.Namespace) -> int:
         e_epoch = now_epoch
         s_epoch = now_epoch - float(args.duration_secs)
     elif s_epoch is None and e_epoch is None:
-        s_epoch = now_epoch
-        e_epoch = now_epoch
+        # Phase-specific contract for bare calls (no timestamps and no duration):
+        # - Start boundary (`plan`/`edit`) records a start-only marker at `now` (never a 0s interval).
+        # - Terminal boundary (`merge`/`cleanup`) records a finish-only marker at `now` (never a 0s interval).
+        # - Non-boundary phases (`review`/`verify`/`ci`/`queue`) require a complete interval.
+        if args.phase in workflow_metrics.START_BOUNDARY_PHASES:
+            s_epoch = now_epoch
+        elif args.phase in workflow_metrics.END_BOUNDARY_PHASES:
+            e_epoch = now_epoch
+        else:
+            print(
+                f"verify-plan: phase {args.phase!r} requires a complete interval "
+                "(--started-at and --finished-at, or --duration-secs)",
+                file=sys.stderr,
+            )
+            return 2
+
+    # Enforce phase-specific one-sided timestamp rules so malformed inputs fail at the CLI boundary.
+    if args.phase in workflow_metrics.START_BOUNDARY_PHASES:
+        if s_epoch is None:
+            print(
+                f"verify-plan: start boundary phase {args.phase!r} cannot use bare --finished-at "
+                "without --started-at or --duration-secs",
+                file=sys.stderr,
+            )
+            return 2
+    elif args.phase in workflow_metrics.END_BOUNDARY_PHASES:
+        if e_epoch is None:
+            print(
+                f"verify-plan: terminal boundary phase {args.phase!r} cannot use bare --started-at "
+                "without --finished-at or --duration-secs",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        if s_epoch is None or e_epoch is None:
+            print(
+                f"verify-plan: phase {args.phase!r} requires a complete interval "
+                "(--started-at and --finished-at, or --duration-secs)",
+                file=sys.stderr,
+            )
+            return 2
 
     if s_epoch is not None and e_epoch is not None and e_epoch < s_epoch:
         print("verify-plan: --finished-at cannot be earlier than --started-at", file=sys.stderr)
@@ -1872,6 +1913,9 @@ def _metrics_plan_evaluation(
     """
     saved_steps, saved_fps, saved_plan = _saved_plan_evaluation(state_dir, task_id)
     if post_merge:
+        saved_snap = saved_plan.get("snapshot") if isinstance(saved_plan, dict) else None
+        if not isinstance(saved_snap, dict) or saved_snap.get("working_tree_dirty") is not False:
+            return saved_steps, {}, None
         return saved_steps, saved_fps, None
 
     steps, expected_fps, live_snapshot = _live_plan_evaluation(root, state_dir, task_id)
@@ -1974,7 +2018,11 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument(
                 "--post-merge",
                 action="store_true",
-                help="Validate confirmed steps against saved plan.json fingerprints after merge/cleanup (works after worktree removal).",
+                help=(
+                    "Validate confirmed steps against the saved clean plan.json fingerprints and log "
+                    "checksums after merge/cleanup (works after worktree removal; does not re-verify "
+                    "against the deleted checkout, so run verification on the final commit before merging)."
+                ),
             )
         p.set_defaults(func=fn)
     return parser

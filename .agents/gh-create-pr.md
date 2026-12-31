@@ -28,8 +28,10 @@ automatically with `python3 scripts/verify_plan.py metrics --task <id>`:
 - Pass a consistent external `--state-dir` (e.g., `${XDG_STATE_HOME:-$HOME/.local/state}/mdk-verify-plan/<id>`)
   to `plan`, `run`, `record`, and `metrics` when measuring through post-merge worktree/`target/` cleanup so
   deleting `target/` does not remove the task's evidence.
-- Record explicit lifecycle boundaries with `verify_plan.py record --phase <plan|edit|review|ci|merge|cleanup> ...`
-  (start boundaries require a start time or duration; terminal boundaries require a finish time or duration).
+- Record explicit lifecycle boundaries with `verify_plan.py record --phase <plan|edit|review|ci|merge|cleanup> ...`:
+  - `plan` / `edit` accept a complete interval, `--started-at`, or a bare call (records a start-only marker at `now` with no invented `0s` duration); bare `--finished-at` without duration is rejected.
+  - `merge` / `cleanup` accept a complete interval, `--finished-at`, or a bare call (records a finish-only marker at `now` with no invented `0s` duration); bare `--started-at` without duration is rejected.
+  - Non-boundary phases (`review`, `verify`, `ci`, `queue`) require a complete interval (`--started-at` + `--finished-at`, or `--duration-secs`).
 - At PR creation (including after `.agents/land-change.md` §3's same-tree signed trailer amend), `metrics`
   populates `local_elapsed_secs` (planning through the last local `plan`/`edit`/`verify`/`review` phase) and
   all measured verification/review/resource fields while keeping `total_secs: null` until `merge`/`cleanup`
@@ -37,7 +39,9 @@ automatically with `python3 scripts/verify_plan.py metrics --task <id>`:
 - After merge and cleanup (even from another checkout once the worktree is removed), run
   `python3 scripts/verify_plan.py metrics --task <id> --state-dir <dir> --post-merge` and update the PR body's
   `<!-- mdk-metrics: ... -->` comment (`gh pr edit <pr>`) to backfill end-to-end `total_secs` without losing
-  confirmed verification metrics or altering `local_elapsed_secs`.
+  confirmed verification metrics or altering `local_elapsed_secs`. `--post-merge` validates against the saved
+  clean `plan.json` snapshot and private log checksums (it rejects dirty-tree plans and cannot re-verify
+  against a deleted worktree, so always complete `verify_plan.py run` on the final commit before merging).
 - Published metrics preserve the six legacy fields with `null` for unmeasured values, append optional
   v2 scalars (`schema`, `workload`, `cache_state`, `concurrency`, `active_secs`, `local_elapsed_secs`,
   `queue_secs`, `spent_wall_secs`, `cpu_secs`, `spent_cpu_secs`, `peak_mem_mib`, `mem_metric`,

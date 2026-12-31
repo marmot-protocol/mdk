@@ -1158,6 +1158,31 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         # `status` stays strictly bound to `head_oid`.
         self.assertTrue(all(not row["fresh_for_current_inputs"] for row in json.loads(buf_st.getvalue())["steps"]))
 
+        # Negative same-tree amend guards:
+        # (1) An uncommitted dirty edit on the amended commit MUST invalidate `cmd_metrics`.
+        dirty_file = wt_repo / "crates" / "marmot-app" / "src" / "external_signer.rs"
+        orig_bytes = dirty_file.read_bytes()
+        dirty_file.write_bytes(orig_bytes + b"// dirty\n")
+        buf_dirty = io.StringIO()
+        with mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"), mock.patch("sys.stdout", buf_dirty):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state), "--json"]),
+                0,
+            )
+        self.assertEqual(json.loads(buf_dirty.getvalue())["completed_planned_steps"], 0)
+
+        # (2) A content-changing commit (new `head_tree_oid`) MUST invalidate `cmd_metrics`.
+        _git(wt_repo, "add", "crates/marmot-app/src/external_signer.rs")
+        _git(wt_repo, "commit", "-m", "unverified content edit")
+        buf_changed = io.StringIO()
+        with mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"), mock.patch("sys.stdout", buf_changed):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(wt_repo), "--task", "t-life", "--state-dir", str(ext_state), "--json"]),
+                0,
+            )
+        self.assertEqual(json.loads(buf_changed.getvalue())["completed_planned_steps"], 0)
+        _git(wt_repo, "reset", "--hard", "HEAD~1")
+
         # (b) `--post-merge` fails closed before any `merge`/`cleanup` event is recorded.
         with mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(
@@ -1189,6 +1214,66 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertIsNotNone(pm_metrics["timing"]["total_secs"])
         self.assertEqual(pm_metrics["timing"]["local_elapsed_secs"], local_before_merge)
 
+        # (d) `--post-merge` MUST reject a saved dirty-tree `plan.json`.
+        dirty_plan_path = ext_state / "plan.json"
+        dirty_plan = json.loads(dirty_plan_path.read_text(encoding="utf-8"))
+        dirty_plan["snapshot"]["working_tree_dirty"] = True
+        verify_plan._atomic_write_json(dirty_plan_path, dirty_plan)
+        buf_pm_dirty = io.StringIO()
+        with mock.patch("sys.stdout", buf_pm_dirty):
+            self.assertEqual(
+                verify_plan.main(["metrics", "--root", str(self.repo), "--task", "t-life", "--state-dir", str(ext_state), "--post-merge", "--json"]),
+                0,
+            )
+        self.assertEqual(json.loads(buf_pm_dirty.getvalue())["completed_planned_steps"], 0)
+
+    def test_cmd_record_enforces_phase_specific_timestamp_contract(self) -> None:
+        rec_state = self.tmp / "record-contract-state"
+        base_argv = ["record", "--root", str(self.repo), "--task", "t-rec", "--state-dir", str(rec_state)]
+
+        # Reject bare and one-sided non-boundary phases, plus reversed boundary endpoints.
+        for bad_args in (
+            ["--phase", "review", "--round", "1"],
+            ["--phase", "review", "--round", "1", "--finished-at", "2026-12-31T10:30:00Z"],
+            ["--phase", "review", "--round", "1", "--started-at", "2026-12-31T10:00:00Z"],
+            ["--phase", "verify"],
+            ["--phase", "ci"],
+            ["--phase", "queue"],
+            ["--phase", "plan", "--finished-at", "2026-12-31T10:00:00Z"],
+            ["--phase", "edit", "--finished-at", "2026-12-31T10:00:00Z"],
+            ["--phase", "merge", "--started-at", "2026-12-31T10:00:00Z"],
+            ["--phase", "cleanup", "--started-at", "2026-12-31T10:00:00Z"],
+        ):
+            with self.subTest(bad_args=bad_args), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(verify_plan.main(base_argv + bad_args), 2)
+
+        # Bare start boundary (`plan`) records start-only marker (no invented 0s duration).
+        buf_plan = io.StringIO()
+        with mock.patch("sys.stdout", buf_plan):
+            self.assertEqual(verify_plan.main(base_argv + ["--phase", "plan", "--json"]), 0)
+        ev_plan = json.loads(buf_plan.getvalue())
+        self.assertIsNotNone(ev_plan["started_epoch"])
+        self.assertIsNone(ev_plan["finished_epoch"])
+        self.assertIsNone(ev_plan["duration_secs"])
+
+        # Bare terminal boundary (`merge`) records finish-only marker (no invented 0s duration).
+        buf_merge = io.StringIO()
+        with mock.patch("sys.stdout", buf_merge):
+            self.assertEqual(verify_plan.main(base_argv + ["--phase", "merge", "--json"]), 0)
+        ev_merge = json.loads(buf_merge.getvalue())
+        self.assertIsNone(ev_merge["started_epoch"])
+        self.assertIsNotNone(ev_merge["finished_epoch"])
+        self.assertIsNone(ev_merge["duration_secs"])
+
+        # Non-boundary `review` with duration succeeds and records a complete interval.
+        buf_rev = io.StringIO()
+        with mock.patch("sys.stdout", buf_rev):
+            self.assertEqual(verify_plan.main(base_argv + ["--phase", "review", "--round", "1", "--duration-secs", "45", "--json"]), 0)
+        ev_rev = json.loads(buf_rev.getvalue())
+        self.assertEqual(ev_rev["duration_secs"], 45.0)
+        self.assertIsNotNone(ev_rev["started_epoch"])
+        self.assertIsNotNone(ev_rev["finished_epoch"])
+
     def test_crash_between_terminal_step_write_and_attempts_journal_recovers_exactly_once(self) -> None:
         steps = _fake_steps(self.counter)
         real_append = verify_plan._append_private_jsonl
@@ -1207,6 +1292,18 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         # `steps/fmt-check.json` has `status == "succeeded"` with attempt_id=1, while `attempts.jsonl` is absent/empty!
         self.assertEqual(verify_plan._read_jsonl(self.state_dir / "attempts.jsonl"), [])
         self.assertEqual(verify_plan.inspect_step_state(self.state_dir, "fmt-check")["effective_status"], "succeeded")
+
+        # If recovery's own journal append fails, the OSError MUST propagate instead of being
+        # silently suppressed and overwriting the only surviving step record.
+        def fail_recovery_append(path: Path, payload: dict) -> None:
+            if path.name == "attempts.jsonl":
+                raise OSError("disk full during recovery")
+            real_append(path, payload)
+
+        with mock.patch.object(verify_plan, "_append_private_jsonl", side_effect=fail_recovery_append):
+            with self.assertRaisesRegex(OSError, "disk full during recovery"):
+                self._run(steps=steps, resume=False, task_id="t-crash-win")
+        self.assertEqual(verify_plan.inspect_step_state(self.state_dir, "fmt-check")["record"]["attempt_id"], 1)
 
         # Subsequent non-resume rerun MUST reconcile attempt_id=1 into `attempts.jsonl` exactly once
         # BEFORE allocating new IDs, so total attempts = 1 (reconciled) + 3 (new run) = 4 with unique IDs!
