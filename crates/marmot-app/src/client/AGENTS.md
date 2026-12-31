@@ -11,6 +11,7 @@ Nested and sibling module rules:
 - Backups & manual restore (`backups.rs`, `backup_writer.rs`, `backup_restore.rs`): [`../backup_archive/AGENTS.md`](../backup_archive/AGENTS.md)
 - Sealed history delivery & imports (`chat_history.rs`, `history_delivery.rs`, `history_imports.rs`): [`../history_bundle/AGENTS.md`](../history_bundle/AGENTS.md)
 - Forensic audit capture (`audit_v5_probe.rs`, `audit_recovery.rs`): [`../audit_log/AGENTS.md`](../audit_log/AGENTS.md)
+- Upload maintenance holds (`upload_holds.rs`): [`../media/AGENTS.md`](../media/AGENTS.md)
 - Inbox relay checks (`relay_checks.rs`): [`../../AGENTS.md#code-map-crate-root-and-shared-dependencies`](../../AGENTS.md#code-map-crate-root-and-shared-dependencies)
 
 ## Client seams and steady-state sync

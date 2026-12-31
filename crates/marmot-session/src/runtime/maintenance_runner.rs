@@ -658,7 +658,8 @@ where
     /// [`Self::run_due_maintenance`], but no new self-update commit is
     /// authored for a `held` group. The caller holds a group it knows has
     /// moved past this device's local epoch: a commit from that epoch forks the
-    /// group (mdk#2258). A held obligation stays owed and retries on a later
+    /// group (mdk#2258). It also holds a group it uploads media for, which a
+    /// commit would make it upload again (mdk#4161). A held obligation stays owed and retries on a later
     /// sweep; publication of an already-staged commit is not held.
     pub async fn run_due_maintenance_holding(
         &mut self,
@@ -1136,7 +1137,7 @@ where
             }
             if held.contains(&obligation.group_id) {
                 obligation.phase = MaintenancePhase::Retry;
-                obligation.last_failure_code = Some("epoch_gap_hold".into());
+                obligation.last_failure_code = Some("caller_hold".into());
                 self.persist_if_changed(&original, &obligation)?;
                 continue;
             }

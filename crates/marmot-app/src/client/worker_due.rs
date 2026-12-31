@@ -272,7 +272,7 @@ impl AppClient {
 impl AppClient {
     /// When session maintenance (`run_due_maintenance`) next has work
     /// (mdk#3265): the session's own deadlines, each held self-update at
-    /// the end of its epoch-gap hold, private KeyPackage expiries, and the
+    /// the end of its epoch-gap or upload hold, private KeyPackage expiries, and the
     /// app's retries, which with no stored time are owed every 15 s while
     /// they last. It reads every live group, so the worker runs it once per
     /// wake. A failed read counts as owed with no stored time: maintenance
@@ -330,7 +330,9 @@ impl AppClient {
         &self,
     ) -> Result<marmot_session::MaintenanceDue, super::AppError> {
         let EpochGapHolds { held, group_unread } = self.epoch_gap_hold_ends()?;
-        let mut due = self.runtime.maintenance_due(&held)?;
+        let mut session_held = held.clone();
+        super::upload_holds::merge_holds(&mut session_held, self.upload_held_groups());
+        let mut due = self.runtime.maintenance_due(&session_held)?;
         let mut at = |at: u64| {
             due.at = Some(due.at.map_or(cgka_traits::Timestamp(at), |earliest| {
                 earliest.min(cgka_traits::Timestamp(at))

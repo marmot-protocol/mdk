@@ -57,7 +57,7 @@ where
 {
     /// When [`Self::run_due_maintenance_holding`] next has work. `held` gives
     /// each group the caller holds from new self-updates and when that hold
-    /// ends (mdk#2258): a held group's owed self-update is due then, not
+    /// ends (mdk#2258, mdk#4161): a held group's owed self-update is due then, not
     /// every 15 s. It reads every live group's maintenance state and every
     /// obligation, so the caller runs it once per wake, not per loop turn.
     pub fn maintenance_due(&self, held: &[(GroupId, Timestamp)]) -> AccountResult<MaintenanceDue> {

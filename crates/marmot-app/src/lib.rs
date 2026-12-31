@@ -3071,6 +3071,8 @@ impl MarmotApp {
             relay_plane: relay_plane.clone(),
             transport_signer: open.signer,
             blossom_http_transport: open.blossom_http_transport,
+            upload_holds: Default::default(),
+            requested_rotations: Default::default(),
             state: open.state,
             seen_events_index,
             inbox_relay_checks: Default::default(),
