@@ -10413,6 +10413,58 @@ async fn directory_relay_persistence_preserves_newer_signed_empty_lists() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_account_reads_count_each_outbox_once_toward_the_limit() {
+    let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
+    let id = &accounts[0].account_id_hex;
+    let last_outbox = "wss://outbox-31.example";
+    let outboxes = std::iter::once("wss://outbox-0.example/".into())
+        .chain((0..32).map(|index| format!("wss://outbox-{index}.example")));
+    let relay_list = NostrTransportEvent::new_unsigned(
+        id.clone(),
+        KIND_NIP65_RELAY_LIST,
+        outboxes
+            .map(|url| vec!["r".into(), url, "write".into()])
+            .collect(),
+        String::new(),
+        &cgka_traits::SystemWallClock,
+    );
+    let inbox = NostrTransportEvent::new_unsigned(
+        id.clone(),
+        KIND_MARMOT_INBOX_RELAY_LIST,
+        vec![vec!["relay".into(), "wss://inbox.example".into()]],
+        String::new(),
+        &cgka_traits::SystemWallClock,
+    );
+    let package = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == *id)
+        .unwrap()
+        .clone();
+    let package_event_id = package.id.clone();
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".into(), vec![relay_list]),
+        (last_outbox.into(), vec![inbox, package]),
+    ]);
+
+    let directory = app.directory();
+    let bootstrap = vec![TransportEndpoint("wss://directory.example".into())];
+    let status = directory
+        .resolve_account_relay_list_status_for_account_id(id, bootstrap.clone())
+        .await;
+    let fetched = directory
+        .fetch_latest_key_package_for_account_id(id, bootstrap)
+        .await;
+    assert!(
+        matches!(&status, Ok(lists) if lists.inbox.relays == ["wss://inbox.example"])
+            && matches!(&fetched, Ok(package) if package.key_package_event_id == package_event_id),
+        "expected the inbox and KeyPackage from {last_outbox}: {status:?}, {fetched:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_outboxes_past_the_read_limit_without_inbox_remain_unknown() {
     let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let id = &accounts[0].account_id_hex;

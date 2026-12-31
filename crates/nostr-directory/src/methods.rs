@@ -21,7 +21,9 @@ use super::Directory;
 use super::observer::{DirectoryObservation, DirectoryObserver, ObservedFamily, ObservedUnit};
 use super::resources::DirectoryResources;
 use crate::ids::parse_account_id_hex;
-use crate::member_key_packages::ListedRelayRead;
+use crate::member_key_packages::{
+    ListedRelayRead, distinct_relay_endpoints, listed_relays_to_read,
+};
 use crate::published_records::{
     AccountKeyPackageSlots, KEY_PACKAGE_READ_PAGE,
     account_key_package_slots_from_records_with_secondary, fresh_or_cached_key_package,
@@ -202,8 +204,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             fresh_relay_list_status_from_records(&account_id_hex, records.clone(), freshness).value;
         let observed_outboxes = first_observed.nip65.created_at > 0;
         let first_hop = merge_relay_list_status(cached.clone(), first_observed);
-        let outbox_relays =
-            self.safe_discovered_relays(&first_hop.nip65.relays, "account inbox outbox discovery");
+        let outbox_relays = distinct_relay_endpoints(
+            self.safe_discovered_relays(&first_hop.nip65.relays, "account inbox outbox discovery"),
+        );
         let mut complete = first.complete;
         if !outbox_relays.is_empty() {
             // A caller can cancel during the outbox read (for example the
@@ -521,8 +524,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let relay_lists = self
             .persist_relay_lists(account_id_hex, relay_lists)
             .await?;
-        let mut source_relays =
-            self.safe_discovered_relays(&relay_lists.nip65.relays, "key package directory fetch");
+        let mut source_relays = distinct_relay_endpoints(
+            self.safe_discovered_relays(&relay_lists.nip65.relays, "key package directory fetch"),
+        );
         let listed_source = !source_relays.is_empty();
         if !listed_source {
             source_relays = self.directory_source_relays(&[]);
@@ -575,7 +579,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let mut records = self
             .recover_key_package_records(super::key_package_recovery::KeyPackageRecoveryRequest {
                 account: account_id_hex,
-                searched: super::member_key_packages::listed_relays_to_read(&source_relays),
+                searched: listed_relays_to_read(&source_relays),
                 observed: outcome.records,
                 hints: Vec::new(),
                 primary_complete: outcome.complete,

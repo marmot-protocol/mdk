@@ -1265,6 +1265,20 @@ pub struct ResolvedFoundingMemberKeyPackages {
     pub member_outcomes: Vec<MemberResolutionOutcome>,
 }
 
+/// Keep the first admitted spelling of each relay before applying the listed
+/// route limit. Identical relay URLs can differ by an optional root slash.
+pub(super) fn distinct_relay_endpoints(
+    endpoints: impl IntoIterator<Item = TransportEndpoint>,
+) -> Vec<TransportEndpoint> {
+    let mut identities = BTreeSet::new();
+    endpoints
+        .into_iter()
+        .filter(|endpoint| {
+            RelayUrl::parse(endpoint.as_str()).is_ok_and(|relay| identities.insert(relay))
+        })
+        .collect()
+}
+
 pub(super) fn listed_relays_to_read(endpoints: &[TransportEndpoint]) -> &[TransportEndpoint] {
     &endpoints[..endpoints.len().min(LISTED_RELAY_LIMIT)]
 }
@@ -1874,17 +1888,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         if primary.is_empty() {
             primary = defaults.to_vec();
         }
-        // A list can name one relay twice, spelled the same or with an
-        // optional root slash, and added outboxes can repeat the primary
-        // routes. Each relay is read once and counts once toward the limit.
-        let mut named = BTreeSet::new();
-        primary
-            .into_iter()
-            .chain(safe(&target.added_outboxes))
-            .filter(|endpoint| {
-                RelayUrl::parse(endpoint.as_str()).is_ok_and(|relay| named.insert(relay))
-            })
-            .collect()
+        distinct_relay_endpoints(primary.into_iter().chain(safe(&target.added_outboxes)))
     }
 
     /// Journals what a read returned for an account, then fences selection
