@@ -1,17 +1,8 @@
 {
   "schema_version": 1,
-  "state": "red",
-  "updated_at": "2026-12-31T13:14:03Z",
-  "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Build simulator tests` (step `Verify simulator smoke shard coverage`)",
-  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52954273572",
-  "incidents": {
-    "hosted_canary": {
-      "source": "hosted_canary",
-      "tip_sha": "0f05592913721aca568237b12b076543b407113b",
-      "started_at": 1798720304.2543006,
-      "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Build simulator tests` (step `Verify simulator smoke shard coverage`)",
-      "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52954273572",
-      "culprit_sha": null
-    }
-  }
+  "state": "green",
+  "updated_at": "2026-12-31T13:27:23Z",
+  "reason": "hosted_canary recovered green on fffe15f69",
+  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/52963297821",
+  "incidents": {}
 }
