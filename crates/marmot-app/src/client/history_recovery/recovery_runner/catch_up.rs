@@ -21,10 +21,10 @@
 //! - **Fetch + drain + early exit.** Opens or refreshes `group_id`'s epoch-gap
 //!   visit, fetches single-route quanta (`OwedBound::Repair(requested)` so
 //!   events inside a standing live tail are also checked), drains `group_id`'s
-//!   staged events oldest-first below its frontier, and returns as soon as the
-//!   group's epoch advances / gap clears (`CaughtUp`), no actionable work
-//!   remains (`StillBehind`), the budget expires (`TimedOut`), or cancellation /
-//!   shutdown begins (`Cancelled`).
+//!   staged events oldest-first below its frontier, and returns as soon as no
+//!   epoch-gap catch-up hold remains at the current epoch (`CaughtUp`), no
+//!   actionable work remains (`StillBehind`), the budget expires (`TimedOut`),
+//!   or cancellation / shutdown begins (`Cancelled`).
 //! - **Scoped cleanup.** Clears durable per-route pacing/budget only for
 //!   `group_id`'s routes on exit so catch-up traffic never leaves the group
 //!   throttled afterward while sparing unrelated groups and the account-wide
@@ -133,36 +133,17 @@ impl AppClient {
                 CatchUpEnd::NeedsSettle {
                     exhausted_units: next_exhausted,
                     cut_units: next_cut,
-                } => {
-                    // Settle already-admitted target work before opening
-                    // another potentially slow relay fetch.
-                    let outcome = self
-                        .settle_group_convergence_within(&group_id, &bound)
-                        .await?;
-                    match outcome {
-                        GroupCatchUpOutcome::StillBehind
-                            if !bound.stop.is_cancelled()
-                                && Instant::now() < runner_bound.deadline =>
-                        {
-                            start_epoch = self.runtime.group_record(&group_id)?.epoch;
-                            reopen_gap = false;
-                            exhausted_units = next_exhausted;
-                            cut_units = next_cut;
-                        }
-                        GroupCatchUpOutcome::StillBehind if !bound.stop.is_cancelled() => {
-                            return self
-                                .settle_ready_group_convergence_only(&group_id, &bound)
-                                .await;
-                        }
-                        other => return Ok(other),
-                    }
                 }
-                CatchUpEnd::CaughtUp => {
-                    // An admitted Commit may have advanced `local_epoch` before
-                    // `finish_epoch_gap_handoff` re-armed the gap at the new
-                    // epoch (e.g. under 0 ms quiescence). Settle convergence
-                    // and handoff, and keep searching remaining relays only if
-                    // a durable hold is now active at the new epoch.
+                | CatchUpEnd::CaughtUp {
+                    exhausted_units: next_exhausted,
+                    cut_units: next_cut,
+                } => {
+                    // Settle already-admitted target work and any due
+                    // epoch-gap handoff before opening another relay fetch.
+                    // Continue only when a durable hold is active at the
+                    // current epoch (preventing any spin if a handoff could
+                    // not finish), preserving `exhausted_units` and `cut_units`
+                    // so failed or cut relays are never retried out of order.
                     let outcome = self
                         .settle_group_convergence_within(&group_id, &bound)
                         .await?;
@@ -178,8 +159,8 @@ impl AppClient {
                             }
                             start_epoch = next_epoch;
                             reopen_gap = false;
-                            exhausted_units = BTreeSet::new();
-                            cut_units = BTreeSet::new();
+                            exhausted_units = next_exhausted;
+                            cut_units = next_cut;
                         }
                         GroupCatchUpOutcome::StillBehind if !bound.stop.is_cancelled() => {
                             return self
@@ -547,7 +528,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Some(Ok(prepared)) => prepared,
         };
         let (requested, routes) = match prepared {
-            PrepareCatchUp::CaughtUp => return CatchUpEnd::CaughtUp,
+            PrepareCatchUp::CaughtUp => {
+                return CatchUpEnd::CaughtUp {
+                    exhausted_units,
+                    cut_units,
+                };
+            }
             PrepareCatchUp::StillBehind => return CatchUpEnd::StillBehind,
             PrepareCatchUp::Ready { requested, routes } => (requested, routes),
         };
@@ -594,7 +580,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             };
 
             match step {
-                CatchUpStep::CaughtUp => break CatchUpEnd::CaughtUp,
+                CatchUpStep::CaughtUp => {
+                    break CatchUpEnd::CaughtUp {
+                        exhausted_units,
+                        cut_units,
+                    };
+                }
                 CatchUpStep::NoWork => break CatchUpEnd::StillBehind,
                 CatchUpStep::Admit => match self.admit_group_batch(group_id, &catch_up_bound).await
                 {
