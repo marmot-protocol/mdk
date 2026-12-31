@@ -1243,9 +1243,7 @@ impl AppClient {
                 last_request_id: Some(probe.request_id),
                 last_probe_epoch: probe.tip.map(|t| t.epoch.0),
                 last_probe_authenticator_hash: probe.tip.map(|t| t.epoch_authenticator_hash),
-                last_probe_expires_at: Some(probe.expires_at),
                 last_probe_old_device_key_hash: Some(probe.old_device_key_hash),
-                last_offer_expires_at: Some(offer_expires_at),
                 last_offer_coordinator_key_hash: Some(coordinator_key_hash),
                 last_offer_already_converged: already_converged,
                 last_offer_corroborated: corroborated_by_other_account,
@@ -1461,9 +1459,7 @@ impl AppClient {
         coord.last_request_id = Some(offer.request_id);
         coord.last_probe_epoch = offer.probe_epoch;
         coord.last_probe_authenticator_hash = offer.probe_authenticator_hash;
-        coord.last_probe_expires_at = Some(offer.probe_expires_at);
         coord.last_probe_old_device_key_hash = Some(offer.probe_old_device_key_hash);
-        coord.last_offer_expires_at = Some(offer.offer_expires_at);
         coord.last_offer_coordinator_key_hash = Some(offer.offer_coordinator_key_hash);
         coord.last_offer_already_converged = offer.already_converged;
         coord.last_offer_corroborated = offer.corroborated;

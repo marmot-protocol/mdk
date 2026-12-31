@@ -2407,9 +2407,20 @@ fn merged_transport_timestamp(
 /// keeps concurrent operations from observing a temporary `ON` value.
 pub(crate) fn run_with_secure_delete_immediate_tx<T>(
     connection: &SharedConnection,
-    op: impl Fn(&rusqlite::Transaction<'_>) -> StorageResult<T>,
+    op: impl Fn(&rusqlite::Connection) -> StorageResult<T>,
 ) -> StorageResult<T> {
-    run_with_secure_delete_immediate_tx_with_commit(connection, op, |_| {})
+    if connection.current_thread_owns_transaction() {
+        return connection.with_savepoint(|| {
+            let conn = connection.lock()?;
+            if secure_delete_pragma(&conn)? == 0 {
+                return Err(StorageError::Backend(
+                    "secure-delete wipe requires PRAGMA secure_delete = ON before BEGIN".into(),
+                ));
+            }
+            op(&conn)
+        });
+    }
+    run_with_secure_delete_immediate_tx_with_commit(connection, |tx| op(tx), |_| {})
 }
 
 fn run_with_secure_delete_immediate_tx_with_commit<T>(

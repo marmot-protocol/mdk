@@ -1485,6 +1485,13 @@ impl SharedConnection {
         }
     }
 
+    pub(crate) fn current_thread_owns_transaction(&self) -> bool {
+        let current = std::thread::current().id();
+        lock_unpoisoned(&self.inner.transaction_owner)
+            .as_ref()
+            .is_some_and(|owner| owner == &current)
+    }
+
     pub(crate) fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
     where
         E: From<StorageError>,
@@ -1493,7 +1500,28 @@ impl SharedConnection {
         self.with_transaction_mode(false, f)
     }
 
+    pub(crate) fn with_secure_delete_transaction<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<StorageError>,
+        F: FnOnce() -> Result<T, E>,
+    {
+        self.with_transaction_mode_inner(false, true, f)
+    }
+
     pub(crate) fn with_transaction_mode<T, E, F>(&self, deferred: bool, f: F) -> Result<T, E>
+    where
+        E: From<StorageError>,
+        F: FnOnce() -> Result<T, E>,
+    {
+        self.with_transaction_mode_inner(deferred, false, f)
+    }
+
+    fn with_transaction_mode_inner<T, E, F>(
+        &self,
+        deferred: bool,
+        secure_delete: bool,
+        f: F,
+    ) -> Result<T, E>
     where
         E: From<StorageError>,
         F: FnOnce() -> Result<T, E>,
@@ -1516,16 +1544,66 @@ impl SharedConnection {
             // already active and owns rollback/commit.
             if owner.as_ref().is_some_and(|owner| owner == &current) {
                 drop(owner);
-                if self.inner.connection.lock()?.is_autocommit() {
+                let conn = self.inner.connection.lock()?;
+                if conn.is_autocommit() {
                     return Err(E::from(rolled_back_by_sqlite()));
                 }
+                if secure_delete {
+                    let current_sd: i64 = conn
+                        .query_row_cached("PRAGMA secure_delete", [], |row| row.get(0))
+                        .storage()?;
+                    if current_sd == 0 {
+                        return Err(E::from(StorageError::Backend(
+                            "secure-delete transaction cannot nest inside a non-secure-delete transaction"
+                                .into(),
+                        )));
+                    }
+                }
+                drop(conn);
                 return f();
             }
 
             *owner = Some(current);
             drop(owner);
 
+            let saved_secure_delete = if secure_delete {
+                let setup = (|| -> StorageResult<i64> {
+                    let conn = self.inner.connection.lock()?;
+                    let original: i64 = conn
+                        .query_row_cached("PRAGMA secure_delete", [], |row| row.get(0))
+                        .storage()?;
+                    conn.execute_batch("PRAGMA secure_delete = ON;").storage()?;
+                    Ok(original)
+                })();
+                match setup {
+                    Ok(original) => Some(original),
+                    Err(err) => {
+                        self.clear_transaction_owner();
+                        return Err(E::from(err));
+                    }
+                }
+            } else {
+                None
+            };
+
+            let restore_secure_delete = |committed: bool| {
+                if let Some(original) = saved_secure_delete {
+                    let restore = self.inner.connection.lock().and_then(|conn| {
+                        conn.execute_batch(&format!("PRAGMA secure_delete = {original};"))
+                            .storage()
+                    });
+                    if committed && restore.is_err() {
+                        tracing::warn!(
+                            target: "storage_sqlite::base::connection",
+                            method = "with_transaction_mode_inner",
+                            "secure-delete pragma restoration failed after committed transaction"
+                        );
+                    }
+                }
+            };
+
             if let Err(err) = self.begin_with_retry(deferred) {
+                restore_secure_delete(false);
                 self.clear_transaction_owner();
                 return Err(E::from(err));
             }
@@ -1537,52 +1615,57 @@ impl SharedConnection {
             let result = match (result, self.transaction_unusable_error()) {
                 (Ok(Ok(_)), Some(err)) => {
                     let _ = self.rollback_boundary_with_retry();
+                    restore_secure_delete(false);
                     return Err(E::from(err));
                 }
                 (result, _) => result,
             };
             match result {
-            Ok(Ok(value)) => match self.execute_transaction_boundary_with_retry("COMMIT") {
-                Ok(()) => {
-                    let callbacks = self.take_post_commit();
-                    self.clear_transaction_owner();
-                    for callback in callbacks {
-                        callback();
-                    }
-                    Ok(value)
-                }
-                Err(commit_err) => match self.rollback_boundary_with_retry() {
+                Ok(Ok(value)) => match self.execute_transaction_boundary_with_retry("COMMIT") {
                     Ok(()) => {
+                        let callbacks = self.take_post_commit();
+                        restore_secure_delete(true);
                         self.clear_transaction_owner();
-                        Err(E::from(commit_err))
+                        for callback in callbacks {
+                            callback();
+                        }
+                        Ok(value)
+                    }
+                    Err(commit_err) => match self.rollback_boundary_with_retry() {
+                        Ok(()) => {
+                            restore_secure_delete(false);
+                            self.clear_transaction_owner();
+                            Err(E::from(commit_err))
+                        }
+                        Err(rollback_err) => Err(E::from(self.mark_transaction_unusable(format!(
+                            "sqlite transaction COMMIT failed ({commit_err}); ROLLBACK after failed COMMIT also failed ({rollback_err}); connection marked unusable",
+                        )))),
+                    },
+                },
+                Ok(Err(err)) => match self.rollback_boundary_with_retry() {
+                    Ok(()) => {
+                        restore_secure_delete(false);
+                        self.clear_transaction_owner();
+                        Err(err)
                     }
                     Err(rollback_err) => Err(E::from(self.mark_transaction_unusable(format!(
-                        "sqlite transaction COMMIT failed ({commit_err}); ROLLBACK after failed COMMIT also failed ({rollback_err}); connection marked unusable",
+                        "sqlite transaction ROLLBACK failed after callback error ({rollback_err}); connection marked unusable",
                     )))),
                 },
-            },
-            Ok(Err(err)) => match self.rollback_boundary_with_retry() {
-                Ok(()) => {
-                    self.clear_transaction_owner();
-                    Err(err)
-                }
-                Err(rollback_err) => Err(E::from(self.mark_transaction_unusable(format!(
-                    "sqlite transaction ROLLBACK failed after callback error ({rollback_err}); connection marked unusable",
-                )))),
-            },
-            Err(payload) => match self.rollback_boundary_with_retry() {
-                Ok(()) => {
-                    self.clear_transaction_owner();
-                    std::panic::resume_unwind(payload);
-                }
-                Err(rollback_err) => {
-                    let _ = self.mark_transaction_unusable(format!(
-                        "sqlite transaction ROLLBACK failed during panic cleanup ({rollback_err}); connection marked unusable",
-                    ));
-                    std::panic::resume_unwind(payload);
-                }
-            },
-        }
+                Err(payload) => match self.rollback_boundary_with_retry() {
+                    Ok(()) => {
+                        restore_secure_delete(false);
+                        self.clear_transaction_owner();
+                        std::panic::resume_unwind(payload);
+                    }
+                    Err(rollback_err) => {
+                        let _ = self.mark_transaction_unusable(format!(
+                            "sqlite transaction ROLLBACK failed during panic cleanup ({rollback_err}); connection marked unusable",
+                        ));
+                        std::panic::resume_unwind(payload);
+                    }
+                },
+            }
         })();
         if let Some((observer, started)) = timing {
             observer(

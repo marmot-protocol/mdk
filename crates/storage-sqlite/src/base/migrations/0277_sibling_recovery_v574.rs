@@ -60,9 +60,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
              last_request_id BLOB CHECK(last_request_id IS NULL OR length(last_request_id) = 32),
              last_probe_epoch INTEGER,
              last_probe_authenticator_hash BLOB CHECK(last_probe_authenticator_hash IS NULL OR length(last_probe_authenticator_hash) = 32),
-             last_probe_expires_at INTEGER,
              last_probe_old_device_key_hash BLOB CHECK(last_probe_old_device_key_hash IS NULL OR length(last_probe_old_device_key_hash) = 32),
-             last_offer_expires_at INTEGER,
              last_offer_coordinator_key_hash BLOB CHECK(last_offer_coordinator_key_hash IS NULL OR length(last_offer_coordinator_key_hash) = 32),
              last_offer_already_converged INTEGER NOT NULL DEFAULT 0,
              last_offer_corroborated INTEGER NOT NULL DEFAULT 0,
@@ -295,9 +293,9 @@ mod tests {
         conn.execute(
             "INSERT INTO sibling_recovery_coordinator_state (
                  group_id_hex, requester_slot_hex, last_request_id, last_probe_epoch,
-                 last_probe_authenticator_hash, last_probe_expires_at, last_probe_old_device_key_hash,
-                 last_offer_expires_at, last_offer_coordinator_key_hash, updated_at
-             ) VALUES (?1, ?2, ?3, NULL, NULL, 2020, ?4, 2020, ?5, 2001)",
+                 last_probe_authenticator_hash, last_probe_old_device_key_hash,
+                 last_offer_coordinator_key_hash, updated_at
+             ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 2001)",
             params![
                 &group_hex,
                 &slot_hex,

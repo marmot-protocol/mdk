@@ -202,9 +202,7 @@ pub struct SiblingRecoveryCoordinatorRecord {
     pub last_request_id: Option<[u8; 32]>,
     pub last_probe_epoch: Option<u64>,
     pub last_probe_authenticator_hash: Option<[u8; 32]>,
-    pub last_probe_expires_at: Option<u64>,
     pub last_probe_old_device_key_hash: Option<[u8; 32]>,
-    pub last_offer_expires_at: Option<u64>,
     pub last_offer_coordinator_key_hash: Option<[u8; 32]>,
     pub last_offer_already_converged: bool,
     pub last_offer_corroborated: bool,
@@ -245,12 +243,11 @@ const AUTO_STATE_COLUMNS: &str = "group_id_hex, stalled_epoch, local_state_token
     gap_revision, attempts_used, next_due_at, active_request_id, parked_reason, updated_at";
 
 const COORDINATOR_COLUMNS: &str = "group_id_hex, requester_slot_hex, last_request_id, \
-    last_probe_epoch, last_probe_authenticator_hash, last_probe_expires_at, \
-    last_probe_old_device_key_hash, last_offer_expires_at, last_offer_coordinator_key_hash, \
-    last_offer_already_converged, last_offer_corroborated, last_offer_staged, \
-    last_offer_refused, commit_started_at, commit_id, commit_rate_cap_reservation_id, \
-    delta_history_queued, pending_grant_json, pending_grant_expires_at, active_offers_json, \
-    updated_at";
+    last_probe_epoch, last_probe_authenticator_hash, last_probe_old_device_key_hash, \
+    last_offer_coordinator_key_hash, last_offer_already_converged, last_offer_corroborated, \
+    last_offer_staged, last_offer_refused, commit_started_at, commit_id, \
+    commit_rate_cap_reservation_id, delta_history_queued, pending_grant_json, \
+    pending_grant_expires_at, active_offers_json, updated_at";
 
 const STASHED_COLUMNS: &str = "message_id_hex, group_id_hex, request_id, sender_slot_hex, \
     content_json, created_at, received_at";
@@ -362,17 +359,17 @@ fn decode_coordinator_row(
         .map(|b| blob_32(b, "last_probe_authenticator_hash"))
         .transpose()?;
     let last_probe_old_device_key_hash = row
-        .get::<_, Option<Vec<u8>>>(6)
+        .get::<_, Option<Vec<u8>>>(5)
         .storage()?
         .map(|b| blob_32(b, "last_probe_old_device_key_hash"))
         .transpose()?;
     let last_offer_coordinator_key_hash = row
-        .get::<_, Option<Vec<u8>>>(8)
+        .get::<_, Option<Vec<u8>>>(6)
         .storage()?
         .map(|b| blob_32(b, "last_offer_coordinator_key_hash"))
         .transpose()?;
     let commit_rate_cap_reservation_id = row
-        .get::<_, Option<Vec<u8>>>(15)
+        .get::<_, Option<Vec<u8>>>(13)
         .storage()?
         .map(|b| blob_32(b, "commit_rate_cap_reservation_id"))
         .transpose()?;
@@ -386,38 +383,28 @@ fn decode_coordinator_row(
             .map(i64_to_u64)
             .transpose()?,
         last_probe_authenticator_hash,
-        last_probe_expires_at: row
-            .get::<_, Option<i64>>(5)
-            .storage()?
-            .map(i64_to_u64)
-            .transpose()?,
         last_probe_old_device_key_hash,
-        last_offer_expires_at: row
-            .get::<_, Option<i64>>(7)
-            .storage()?
-            .map(i64_to_u64)
-            .transpose()?,
         last_offer_coordinator_key_hash,
-        last_offer_already_converged: row.get::<_, i64>(9).storage()? != 0,
-        last_offer_corroborated: row.get::<_, i64>(10).storage()? != 0,
-        last_offer_staged: row.get::<_, i64>(11).storage()? != 0,
-        last_offer_refused: row.get::<_, i64>(12).storage()? != 0,
+        last_offer_already_converged: row.get::<_, i64>(7).storage()? != 0,
+        last_offer_corroborated: row.get::<_, i64>(8).storage()? != 0,
+        last_offer_staged: row.get::<_, i64>(9).storage()? != 0,
+        last_offer_refused: row.get::<_, i64>(10).storage()? != 0,
         commit_started_at: row
-            .get::<_, Option<i64>>(13)
+            .get::<_, Option<i64>>(11)
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
-        commit_id: row.get(14).storage()?,
+        commit_id: row.get(12).storage()?,
         commit_rate_cap_reservation_id,
-        delta_history_queued: row.get::<_, i64>(16).storage()? != 0,
-        pending_grant_json: row.get(17).storage()?,
+        delta_history_queued: row.get::<_, i64>(14).storage()? != 0,
+        pending_grant_json: row.get(15).storage()?,
         pending_grant_expires_at: row
-            .get::<_, Option<i64>>(18)
+            .get::<_, Option<i64>>(16)
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
-        active_offers_json: row.get(19).storage()?,
-        updated_at: i64_to_u64(row.get::<_, i64>(20).storage()?)?,
+        active_offers_json: row.get(17).storage()?,
+        updated_at: i64_to_u64(row.get::<_, i64>(18).storage()?)?,
     })
 }
 
@@ -574,14 +561,12 @@ fn put_sibling_recovery_coordinator_state_conn(
         &format!(
             "INSERT INTO sibling_recovery_coordinator_state ({COORDINATOR_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                     ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(group_id_hex, requester_slot_hex) DO UPDATE SET
                  last_request_id = excluded.last_request_id,
                  last_probe_epoch = excluded.last_probe_epoch,
                  last_probe_authenticator_hash = excluded.last_probe_authenticator_hash,
-                 last_probe_expires_at = excluded.last_probe_expires_at,
                  last_probe_old_device_key_hash = excluded.last_probe_old_device_key_hash,
-                 last_offer_expires_at = excluded.last_offer_expires_at,
                  last_offer_coordinator_key_hash = excluded.last_offer_coordinator_key_hash,
                  last_offer_already_converged = excluded.last_offer_already_converged,
                  last_offer_corroborated = excluded.last_offer_corroborated,
@@ -605,12 +590,10 @@ fn put_sibling_recovery_coordinator_state_conn(
                 .last_probe_authenticator_hash
                 .as_ref()
                 .map(|h| h.as_slice()),
-            record.last_probe_expires_at.map(u64_to_i64).transpose()?,
             record
                 .last_probe_old_device_key_hash
                 .as_ref()
                 .map(|h| h.as_slice()),
-            record.last_offer_expires_at.map(u64_to_i64).transpose()?,
             record
                 .last_offer_coordinator_key_hash
                 .as_ref()
@@ -1231,9 +1214,7 @@ mod tests {
             last_request_id: Some([0x11; 32]),
             last_probe_epoch: Some(5),
             last_probe_authenticator_hash: Some([0x22; 32]),
-            last_probe_expires_at: Some(1_700_000_600),
             last_probe_old_device_key_hash: Some([0x77; 32]),
-            last_offer_expires_at: Some(1_700_000_600),
             last_offer_coordinator_key_hash: Some([0x88; 32]),
             last_offer_already_converged: false,
             last_offer_corroborated: true,
@@ -1323,9 +1304,7 @@ mod tests {
             last_request_id: Some([0x11; 32]),
             last_probe_epoch: Some(7),
             last_probe_authenticator_hash: Some([0x22; 32]),
-            last_probe_expires_at: Some(1_600),
             last_probe_old_device_key_hash: Some([0x77; 32]),
-            last_offer_expires_at: Some(1_600),
             last_offer_coordinator_key_hash: Some([0x88; 32]),
             last_offer_already_converged: false,
             last_offer_corroborated: true,

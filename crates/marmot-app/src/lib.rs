@@ -7456,16 +7456,6 @@ impl MarmotApp {
         {
             return Err(AppError::GroupDisbanding(group_id_hex.to_owned()));
         }
-        let chain_hops: Vec<GroupId> = storage
-            .app_storage()
-            .reinit_lineage_chain_hex(&normalized_group_id_hex)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|h| hex::decode(h).ok().map(GroupId::new))
-            .chain(hex::decode(&normalized_group_id_hex).ok().map(GroupId::new))
-            .collect();
-        let candidate_signers =
-            marmot_session::collect_group_recovery_signers(&storage, &chain_hops);
         let policy = self.timeline_read_policy(label);
         let deleted = policy.commit_timeline_change(|| {
             let stitched = storage
@@ -7481,12 +7471,6 @@ impl MarmotApp {
             }
             Ok::<_, AppError>(result?.did_delete())
         })?;
-        if deleted && !candidate_signers.is_empty() {
-            use cgka_traits::StorageProvider as _;
-            let _ = storage.with_transaction(|tx| {
-                marmot_session::reclaim_unused_signers(tx, &candidate_signers)
-            });
-        }
         self.inner.presentation_signals.wake_account(label);
         self.account_context(label)
             .open

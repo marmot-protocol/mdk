@@ -5627,15 +5627,23 @@ impl<S: StorageProvider> Engine<S> {
             .map(|k| k.created_at.0)
             .max()
             .unwrap_or(0);
-        let candidate_recovery_signers =
-            crate::private_key_packages::collect_group_recovery_signers(
-                self.storage.as_ref(),
-                &all_hops,
-            );
         let reset_at = cgka_traits::Timestamp(self.wall_clock.now().0.max(max_existing_wrap));
-        let changed = self
-            .storage
-            .forget_group_local(primary_group_id, reset_at)?;
+        // Wipe the group(s) and reclaim any newly unreferenced per-group
+        // recovery signers inside ONE atomic secure-delete transaction so a
+        // crash or failed cleanup cannot leave private signing keys orphaned
+        // after the group rows that named them are deleted.
+        let changed = self.storage.with_secure_delete_transaction(|tx| {
+            let candidate_recovery_signers =
+                crate::private_key_packages::collect_group_recovery_signers(tx, &all_hops);
+            let changed = tx.forget_group_local(primary_group_id, reset_at)?;
+            if !candidate_recovery_signers.is_empty() {
+                crate::private_key_packages::reclaim_unused_signers(
+                    tx,
+                    &candidate_recovery_signers,
+                )?;
+            }
+            Ok::<_, EngineError>(changed)
+        })?;
         for hop in &all_hops {
             self.epoch_manager.forget_group(hop);
             self.unhydrated_groups.remove(hop);
@@ -5729,24 +5737,6 @@ impl<S: StorageProvider> Engine<S> {
                     "reinit offer sweep after a committed forget failed"
                 );
             }
-        }
-        if !candidate_recovery_signers.is_empty()
-            && self
-                .storage
-                .with_transaction(|tx| {
-                    crate::private_key_packages::reclaim_unused_signers(
-                        tx,
-                        &candidate_recovery_signers,
-                    )
-                })
-                .is_err()
-        {
-            tracing::warn!(
-                target: "cgka_engine::engine",
-                method = "forget_group_chain_local",
-                error_kind = "reclaim_unused_recovery_signers_failed",
-                "unused recovery signer cleanup after a committed forget failed"
-            );
         }
         Ok(changed)
     }

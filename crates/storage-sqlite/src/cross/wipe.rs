@@ -428,7 +428,7 @@ impl SqliteAccountStorage {
 /// Removal/failed-link cleanup is terminal; a Move has already cut old
 /// trust. Neither owns this deliberate active-copy reset's extra cleanup.
 fn active_trusted_device_group_forget(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     group_hex: &str,
     group_id: &[u8],
 ) -> StorageResult<bool> {
@@ -467,7 +467,7 @@ fn active_trusted_device_group_forget(
 /// group. Keep ordinary-chat admitted work, issued private key material,
 /// consumed-reference tombstones and all shared values/security decisions.
 fn retire_device_sync_preparations(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     at: cgka_traits::Timestamp,
 ) -> StorageResult<()> {
     tx.execute_batch(
@@ -505,7 +505,7 @@ fn retire_device_sync_preparations(
 }
 
 fn wipe_hop_app_tables_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     hop_hex: &str,
     hop_bytes: &[u8],
     include_account_groups: bool,
@@ -564,7 +564,7 @@ fn wipe_hop_app_tables_tx(
 }
 
 fn wipe_terminal_hop_state_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     hop_hex: &str,
     hop_bytes: &[u8],
 ) -> StorageResult<usize> {
@@ -611,7 +611,7 @@ fn wipe_terminal_hop_state_tx(
 }
 
 fn collect_forget_hops_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     group_id_hex: &str,
     group_id: &[u8],
 ) -> StorageResult<Vec<(String, Vec<u8>)>> {
@@ -641,7 +641,7 @@ fn collect_forget_hops_tx(
 }
 
 fn forget_single_hop_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     at: cgka_traits::Timestamp,
     hop_hex: &str,
     hop_bytes: &[u8],
@@ -754,7 +754,7 @@ fn forget_single_hop_tx(
 }
 
 fn mark_reinit_predecessor_detached_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     pred_hex: &str,
 ) -> StorageResult<()> {
     tx.execute_cached(
@@ -766,7 +766,7 @@ fn mark_reinit_predecessor_detached_tx(
     Ok(())
 }
 
-fn cleanup_hop_continuity_tx(tx: &rusqlite::Transaction<'_>, hop_hex: &str) -> StorageResult<()> {
+fn cleanup_hop_continuity_tx(tx: &rusqlite::Connection, hop_hex: &str) -> StorageResult<()> {
     tx.execute_cached(
         "DELETE FROM app_group_reinit_continuity
          WHERE predecessor_group_id_hex = ?1 OR successor_group_id_hex = ?1",
@@ -777,7 +777,7 @@ fn cleanup_hop_continuity_tx(tx: &rusqlite::Transaction<'_>, hop_hex: &str) -> S
 }
 
 fn reanchor_surviving_head_read_state_after_prefix_detach_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     head_hex: &str,
     chain_before: &[String],
     chain_after: &[String],

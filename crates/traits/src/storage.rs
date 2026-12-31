@@ -2356,6 +2356,19 @@ pub trait StorageProvider:
         E: From<StorageError>,
         F: FnOnce(&Self) -> Result<T, E>;
 
+    /// Like [`Self::with_transaction`], but enables backend secure deletion
+    /// before the transaction begins when supported so deletions inside `f`
+    /// (such as local group forgets paired with private signer reclamation)
+    /// commit or roll back atomically in one secure-delete unit.
+    fn with_secure_delete_transaction<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        Self: Sized,
+        E: From<StorageError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        self.with_transaction(f)
+    }
+
     /// Observe a successful write only after its owning storage unit commits.
     ///
     /// An implementation must defer `callback` through the outermost transaction

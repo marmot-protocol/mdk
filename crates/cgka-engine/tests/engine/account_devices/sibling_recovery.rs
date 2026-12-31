@@ -7643,7 +7643,41 @@ fn forget_group_local_reclaims_unreferenced_fresh_recovery_signer_across_reopen(
         .is_some()
     );
 
-    // Forget `gid`, close storage, and reopen!
+    // Simulate a cleanup failure/interrupt AFTER the wipe runs inside the same
+    // secure-delete transaction: SQLite MUST roll back BOTH the group wipe AND
+    // the private KP deletion atomically so no torn write can strand the fresh
+    // signers, and retrying `forget_group_local` still rediscovers and reclaims
+    // both fresh signers cleanly!
+    let aborted = bob2.storage.with_secure_delete_transaction(|tx| {
+        let candidates = cgka_engine::private_key_packages::collect_group_recovery_signers(
+            tx,
+            std::slice::from_ref(&gid),
+        );
+        assert_eq!(candidates.len(), 2);
+        assert!(tx.forget_group_local(&gid, Timestamp(now_secs())).unwrap());
+        Err::<(), cgka_traits::storage::StorageError>(cgka_traits::storage::StorageError::Backend(
+            "injected cleanup interrupt".into(),
+        ))
+    });
+    assert!(aborted.is_err());
+    assert!(
+        !bob2.storage.is_group_forgotten(&gid).unwrap(),
+        "failed signer-cleanup transaction must roll back the group wipe atomically"
+    );
+    assert!(
+        bob2.storage.get_group(&gid).is_ok(),
+        "group row must survive rolled-back forget so retry still discovers its fresh signer"
+    );
+    assert!(
+        bob2.storage
+            .issued_private_key_package(&_unused_ref)
+            .unwrap()
+            .is_some(),
+        "issued private KeyPackage row must survive rolled-back forget"
+    );
+
+    // Retry `forget_group_local(&gid)` -> commits wipe + signer reclamation
+    // atomically in one secure-delete transaction, then close and reopen!
     assert!(bob2.engine.forget_group_local(&gid).unwrap());
     drop(bob2);
     bob2_storage.close().unwrap();

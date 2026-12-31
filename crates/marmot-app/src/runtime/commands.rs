@@ -1599,27 +1599,21 @@ impl AccountManager {
                         .filter_map(|h| hex::decode(h).ok().map(GroupId::new))
                         .chain(std::iter::once(resolved.clone()))
                         .collect();
-                    let candidate_signers =
-                        marmot_session::collect_group_recovery_signers(&storage, &chain_hops);
                     let reset_at =
                         cgka_traits::Timestamp(crate::unix_now_seconds().max(max_existing_wrap));
-                    let changed = storage.forget_group_local(&resolved, reset_at)?;
-                    if !candidate_signers.is_empty() {
-                        use cgka_traits::StorageProvider as _;
-                        if storage
-                            .with_transaction(|tx| {
-                                marmot_session::reclaim_unused_signers(tx, &candidate_signers)
-                            })
-                            .is_err()
-                        {
-                            tracing::warn!(
-                                target: "marmot_app::runtime",
-                                method = "forget_group_local",
-                                error_kind = "reclaim_unused_recovery_signers_failed",
-                                "unused recovery signer cleanup after workerless forget failed"
-                            );
+                    use cgka_traits::StorageProvider as _;
+                    let changed = storage.with_secure_delete_transaction(|tx| {
+                        let candidate_signers =
+                            marmot_session::collect_group_recovery_signers(tx, &chain_hops);
+                        let changed = tx.forget_group_local(&resolved, reset_at)?;
+                        if !candidate_signers.is_empty() {
+                            marmot_session::reclaim_unused_signers(tx, &candidate_signers)
+                                .map_err(|err| {
+                                    cgka_traits::storage::StorageError::Backend(err.to_string())
+                                })?;
                         }
-                    }
+                        Ok::<_, cgka_traits::storage::StorageError>(changed)
+                    })?;
                     Ok((changed, resolved))
                 })
                 .await?

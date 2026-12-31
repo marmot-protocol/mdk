@@ -95,6 +95,14 @@ impl StorageProvider for SqliteAccountStorage {
         self.connection.with_transaction(|| f(self))
     }
 
+    fn with_secure_delete_transaction<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<StorageError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        self.connection.with_secure_delete_transaction(|| f(self))
+    }
+
     fn after_commit(&self, callback: Box<dyn FnOnce() + Send + 'static>) {
         self.connection.after_commit(callback);
     }
