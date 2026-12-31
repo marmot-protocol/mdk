@@ -350,7 +350,7 @@ async fn catch_up_group_bypasses_all_backoffs_only_for_target_group_and_preserve
         .await
         .expect("runner answers CatchUpGroup");
     assert!(
-        matches!(end, CatchUpEnd::CaughtUp),
+        matches!(end, CatchUpEnd::CaughtUp { .. }),
         "expected CaughtUp after bypassing all backoffs for target group"
     );
 
@@ -1020,7 +1020,7 @@ async fn catch_up_group_refreshes_in_progress_visit_covered_through_original_vis
         .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
         .await;
     assert!(
-        matches!(end, CatchUpEnd::CaughtUp),
+        matches!(end, CatchUpEnd::CaughtUp { .. }),
         "expected CaughtUp after refreshing healthy relay covered through original visit_until"
     );
     assert!(
@@ -1453,7 +1453,7 @@ async fn catch_up_group_retries_slow_cut_relay_with_remaining_budget_and_admits_
         .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
         .await;
     assert!(
-        matches!(end, CatchUpEnd::CaughtUp),
+        matches!(end, CatchUpEnd::CaughtUp { .. }),
         "slow-but-healthy Relay A must receive remaining budget after Relay B answers"
     );
     assert_eq!(
@@ -1572,7 +1572,7 @@ async fn catch_up_group_retries_a_relay_cut_mid_reply_and_adds_no_strike() {
             (asked[0].since, asked[0].until)
         );
         if recovers {
-            assert!(matches!(end, CatchUpEnd::CaughtUp));
+            assert!(matches!(end, CatchUpEnd::CaughtUp { .. }));
         } else {
             assert!(matches!(end, CatchUpEnd::TimedOut));
             assert_eq!(relay_a.requests(), 2);
@@ -1647,7 +1647,7 @@ async fn catch_up_group_retries_cut_healthy_relay_when_final_cooling_sibling_han
         .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
         .await;
     assert!(
-        matches!(end, CatchUpEnd::CaughtUp),
+        matches!(end, CatchUpEnd::CaughtUp { .. }),
         "cut healthy Relay A must be retried instead of letting hung cooling Relay B consume the remaining budget"
     );
     assert_eq!(
@@ -1753,7 +1753,7 @@ async fn catch_up_group_refreshes_in_progress_visit_despite_older_standing_live_
         .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
         .await;
     assert!(
-        matches!(end, CatchUpEnd::CaughtUp),
+        matches!(end, CatchUpEnd::CaughtUp { .. }),
         "older standing live tail must not suppress continued-visit refresh under repair bound"
     );
     assert!(
@@ -1864,7 +1864,7 @@ async fn catch_up_group_refreshes_in_progress_visit_with_live_tail_starting_insi
         .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
         .await;
     assert!(
-        matches!(end, CatchUpEnd::CaughtUp),
+        matches!(end, CatchUpEnd::CaughtUp { .. }),
         "live subscription starting inside the visit window must not prevent refreshing the finished relay"
     );
     assert!(
@@ -1975,7 +1975,7 @@ async fn catch_up_group_refreshes_retained_prior_route_capped_by_goal_until() {
         .catch_up_group(&target_group, 1, &PassBound::within(Duration::from_secs(5)))
         .await;
     assert!(
-        matches!(end, CatchUpEnd::CaughtUp),
+        matches!(end, CatchUpEnd::CaughtUp { .. }),
         "retained prior route capped by goal_until must still reopen on continued visit"
     );
     assert!(

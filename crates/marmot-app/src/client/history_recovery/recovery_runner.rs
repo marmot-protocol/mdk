@@ -826,8 +826,13 @@ pub(crate) enum RepairEnd {
 /// ([`RecoveryRunner::catch_up_group`]). Not `Debug`.
 pub(crate) enum CatchUpEnd {
     /// The group's local epoch advanced past the stalled epoch or its
-    /// epoch-gap catch-up hold cleared.
-    CaughtUp,
+    /// epoch-gap catch-up hold cleared (preserving `exhausted_units` and
+    /// `cut_units` in case settling a deferred-peel handoff re-arms a hold at
+    /// the new epoch).
+    CaughtUp {
+        exhausted_units: BTreeSet<UnitKey>,
+        cut_units: BTreeSet<UnitKey>,
+    },
     /// Staged events for `group_id` were admitted and may have entered a
     /// collecting/ready convergence pass; settle them before fetching another
     /// relay (preserving `exhausted_units` and `cut_units` across continuation

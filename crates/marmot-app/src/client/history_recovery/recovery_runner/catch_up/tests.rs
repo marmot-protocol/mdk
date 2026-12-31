@@ -50,6 +50,7 @@ struct HoldGroupSweeps {
     hold: Arc<AtomicBool>,
     reached: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    history_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl QueryPolicy for HoldGroupSweeps {
@@ -71,6 +72,7 @@ impl QueryPolicy for HoldGroupSweeps {
             if !self.hold.load(Ordering::SeqCst) || query.until.is_none() || query.ids.is_some() {
                 return QueryPolicyResult::Accept;
             }
+            self.history_queries.fetch_add(1, Ordering::SeqCst);
             let released = self.release.notified();
             tokio::pin!(released);
             released.as_mut().enable();
@@ -1585,5 +1587,943 @@ async fn settle_group_convergence_within_returns_cancelled_when_unprogressed_pas
 
     drop(alice);
     drop(bob);
+    relay.shutdown();
+}
+
+/// Write policy that deduplicates and records kind-445 group events accepted by
+/// any relay in a multi-relay fixture so the test reliably captures Commit 1,
+/// Commit 2, and all N + 2 app messages regardless of which relay ACKed first.
+#[derive(Clone, Debug, Default)]
+struct RecordGroupWrites {
+    accepted_group_events: Arc<std::sync::Mutex<Vec<nostr_sdk::prelude::Event>>>,
+}
+
+impl nostr_sdk::local_relay::WritePolicy for RecordGroupWrites {
+    fn admit_event<'a>(
+        &'a self,
+        event: &'a nostr_sdk::prelude::Event,
+        _addr: &'a std::net::SocketAddr,
+    ) -> BoxFuture<'a, nostr_sdk::local_relay::WritePolicyResult> {
+        if event.kind == Kind::Custom(445) {
+            let mut events = self.accepted_group_events.lock().unwrap();
+            if !events.iter().any(|existing| existing.id == event.id) {
+                events.push(event.clone());
+            }
+        }
+        Box::pin(async { nostr_sdk::local_relay::WritePolicyResult::Accept })
+    }
+}
+
+/// Query policy that hides live group subscriptions and restricts historical
+/// group sweeps to a configured subset of event IDs (simulating split relay
+/// availability where Relay A holds Commit 1 and Relay B holds Commit 2 or
+/// nothing).
+#[derive(Clone, Debug, Default)]
+struct CatchUpSplitQueryPolicy {
+    hide_live: Arc<AtomicBool>,
+    history_allow_ids: Arc<std::sync::Mutex<Option<Vec<EventId>>>>,
+}
+
+impl QueryPolicy for CatchUpSplitQueryPolicy {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut Filter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> BoxFuture<'a, QueryPolicyResult> {
+        let is_group_req = query
+            .kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.contains(&Kind::Custom(445)));
+        let is_live = query.until.is_none();
+        if is_group_req {
+            if is_live && self.hide_live.load(Ordering::SeqCst) {
+                query.ids = Some([EventId::from_byte_array([0u8; 32])].into_iter().collect());
+            } else if !is_live
+                && let Some(allowed) = self.history_allow_ids.lock().unwrap().as_ref()
+            {
+                let ids = if allowed.is_empty() {
+                    [EventId::from_byte_array([0u8; 32])].into_iter().collect()
+                } else {
+                    allowed.iter().copied().collect()
+                };
+                query.ids = Some(ids);
+            }
+        }
+        Box::pin(async { QueryPolicyResult::Accept })
+    }
+}
+
+/// Regression for #5130: Bob is two commits behind in a managed runtime with
+/// `>= 8` undecryptable deferred messages at `N + 2`, Relay A holds Commit 1,
+/// and cooling Relay B holds Commit 2 (or nothing when `relay_b_serves_commit_2`
+/// is `false`). After Commit 1 settles (`N -> N + 1`), `catch_up_group` must
+/// run `finish_epoch_gap_handoff` before deciding `CaughtUp`:
+/// - when cooling Relay B holds Commit 2, `catch_up_group` keeps searching,
+///   fetches Commit 2 from Relay B, reaches `N + 2`, returns `CaughtUp`, and
+///   the follow-up group change succeeds without `GroupCatchingUp`;
+/// - when no relay holds Commit 2, `catch_up_group` returns `StillBehind`
+///   (never `CaughtUp`) while leaving the group hold armed at `N + 1`.
+async fn run_two_commit_partial_catch_up_handoff_case(relay_b_serves_commit_2: bool) {
+    let write_a = RecordGroupWrites::default();
+    let query_a = CatchUpSplitQueryPolicy::default();
+    let relay_a = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(write_a.clone())
+        .query_policy(query_a.clone())
+        .build();
+    relay_a.run().await.unwrap();
+    let relay_a_url = relay_a.url().await.to_string();
+
+    let query_b = CatchUpSplitQueryPolicy::default();
+    let relay_b = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(write_a.clone())
+        .query_policy(query_b.clone())
+        .build();
+    relay_b.run().await.unwrap();
+    let relay_b_url = relay_b.url().await.to_string();
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = crate::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+
+    // Non-zero quiescence ensures Commit 1 enters a real `Collecting` pass
+    // during `catch_up_group` settlement rather than advancing synchronously
+    // on ingest.
+    let config = MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_dev_settlement_quiescence_ms(20);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), &relay_a_url, config.clone())
+            .with_unvouched_relay_replies_for_test();
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_a_url, config);
+
+    let mut bob_direct = bob_app.client(&bob_acc.label).await.unwrap();
+    bob_direct.publish_key_package().await.unwrap();
+    let mut alice_direct = alice_app.client(&alice_acc.label).await.unwrap();
+    alice_direct.publish_key_package().await.unwrap();
+    let group_id = alice_direct
+        .create_group_with_options(
+            "two-commit-handoff",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![bob_acc.account_id_hex.clone()],
+                relays: Some(vec![relay_a_url.clone(), relay_b_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob_direct.sync().await;
+            if bob_direct.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the two-relay group");
+    let _ = bob_direct.accept_group_invite(&group_id);
+
+    let alice_route = alice_direct
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(group_id.as_slice()))
+        .expect("Alice has group route")
+        .route;
+    let alice_epoch_before = alice_direct
+        .runtime
+        .group_record(&group_id)
+        .unwrap()
+        .epoch
+        .0;
+
+    // 1. Bob publishes Commit 1 (N -> N + 1).
+    let before_commit_1 = write_a.accepted_group_events.lock().unwrap().len();
+    bob_direct
+        .update_group_profile(&group_id, Some("bob-commit-1"), Some(""))
+        .await
+        .unwrap();
+    let commit_1_events: Vec<nostr_sdk::prelude::Event> = write_a
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_commit_1)
+        .cloned()
+        .collect();
+    assert!(!commit_1_events.is_empty(), "expected Commit 1 event");
+    for event in &commit_1_events {
+        let _ = relay_a.add_event(event.clone()).await;
+    }
+    let commit_1_ids: Vec<EventId> = commit_1_events.iter().map(|event| event.id).collect();
+
+    // 2. Bob publishes Commit 2 (N + 1 -> N + 2).
+    let before_commit_2 = write_a.accepted_group_events.lock().unwrap().len();
+    bob_direct
+        .update_group_profile(&group_id, Some("bob-commit-2"), Some(""))
+        .await
+        .unwrap();
+    let commit_2_events: Vec<nostr_sdk::prelude::Event> = write_a
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_commit_2)
+        .cloned()
+        .collect();
+    assert!(!commit_2_events.is_empty(), "expected Commit 2 event");
+    for event in &commit_2_events {
+        let _ = relay_b.add_event(event.clone()).await;
+    }
+    let commit_2_ids: Vec<EventId> = commit_2_events.iter().map(|event| event.id).collect();
+
+    // 3. Bob sends nine app messages at N + 2; ingest them into Alice while
+    //    Alice is still at N so Alice retains >= 8 undecryptable deferred
+    //    peels eligible for stall handoff.
+    let before_messages = write_a.accepted_group_events.lock().unwrap().len();
+    for idx in 0..9 {
+        bob_direct
+            .send(&group_id, format!("future-message-{idx}").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(bob_direct);
+
+    let future_events: Vec<nostr_sdk::prelude::Event> = write_a
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_messages)
+        .cloned()
+        .collect();
+    assert_eq!(future_events.len(), 9, "expected 9 N+2 app messages");
+    for event in &future_events {
+        let transport_event: transport_nostr_peeler::NostrTransportEvent =
+            serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap();
+        let delivery = cgka_traits::TransportDelivery {
+            account_id: alice_direct.runtime.session().self_id(),
+            group_id_hint: None,
+            message: transport_event.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::Group,
+                endpoint: Some(cgka_traits::TransportEndpoint(relay_a_url.clone())),
+                subscription_id: None,
+                wire: None,
+            },
+        };
+        let outcome = alice_direct
+            .runtime
+            .ingest_delivery(&delivery)
+            .await
+            .unwrap()
+            .outcome;
+        assert!(
+            matches!(
+                outcome,
+                cgka_traits::ingest::IngestOutcome::TransportDeferred { .. }
+            ),
+            "N+2 app message at epoch N must defer, got {outcome:?}"
+        );
+    }
+    let evidence = alice_direct
+        .runtime
+        .deferred_stall_evidence(&group_id, 8)
+        .unwrap();
+    assert_eq!(
+        evidence.rows.len(),
+        8,
+        "Alice must retain at least 8 undecryptable N+2 deferred-peel rows"
+    );
+    assert_eq!(
+        alice_direct
+            .runtime
+            .group_record(&group_id)
+            .unwrap()
+            .epoch
+            .0,
+        alice_epoch_before,
+        "Alice must remain at N after ingesting undecryptable N+2 messages"
+    );
+    drop(alice_direct);
+
+    // Arm the epoch gap at N, put it in long backoff, mark both relays
+    // covered, and place Relay B into active durable cooldown so Relay A is
+    // always tried first.
+    let now = unix_now_seconds();
+    let alice_storage = alice_app
+        .account_storage(&alice_acc.label)
+        .unwrap()
+        .app_storage();
+    alice_storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: alice_epoch_before,
+        }])
+        .unwrap();
+    let gap = alice_storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .expect("epoch gap armed at N");
+    assert_eq!(gap.stalled_epoch, alice_epoch_before);
+    let both_relays = vec![relay_a_url.clone(), relay_b_url.clone()];
+    alice_storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &alice_route,
+                since_seconds: now.saturating_sub(600),
+                relays: &both_relays,
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    alice_storage
+        .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+    for relay_url in [&relay_a_url, &relay_b_url] {
+        alice_storage
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route: &alice_route,
+                    relay: relay_url,
+                    since_seconds: now.saturating_sub(3_600),
+                    until_seconds: now + 60,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                now,
+            )
+            .unwrap();
+    }
+    let unit_policy = super::super::RecoveryRunnerPolicy::default().unit;
+    for step in 0..unit_policy.cooldown_after_unreachable {
+        let at = now.saturating_sub(20) + u64::from(step);
+        alice_storage
+            .begin_recovery_unit_attempt(&alice_route, &relay_b_url, None, at)
+            .unwrap();
+        alice_storage
+            .settle_recovery_unit(
+                &alice_route,
+                &relay_b_url,
+                storage_sqlite::RecoveryUnitOutcome::Unreachable,
+                &unit_policy,
+                at,
+            )
+            .unwrap();
+    }
+
+    // Relay A serves ONLY Commit 1; Relay B serves ONLY Commit 2 (or nothing).
+    query_a.hide_live.store(true, Ordering::SeqCst);
+    *query_a.history_allow_ids.lock().unwrap() = Some(commit_1_ids);
+    query_b.hide_live.store(true, Ordering::SeqCst);
+    *query_b.history_allow_ids.lock().unwrap() = Some(if relay_b_serves_commit_2 {
+        commit_2_ids
+    } else {
+        Vec::new()
+    });
+
+    let alice_runtime = alice_app.runtime();
+    alice_runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&alice_runtime, &alice_acc.label)
+        .await
+        .unwrap();
+
+    let refused = alice_runtime
+        .update_group_profile(
+            &alice_acc.label,
+            &group_id,
+            Some("alice-renamed".to_owned()),
+            Some(String::new()),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(AppError::GroupCatchingUp(_))),
+        "expected GroupCatchingUp before catch-up, got {refused:?}"
+    );
+
+    let outcome = alice_runtime
+        .catch_up_group(&alice_acc.label, &group_id, Some(Duration::from_secs(15)))
+        .await
+        .unwrap();
+
+    if relay_b_serves_commit_2 {
+        assert_eq!(
+            outcome,
+            GroupCatchUpOutcome::CaughtUp,
+            "catch_up_group must continue to cooling Relay B after Commit 1 and reach N + 2"
+        );
+        let group_after_catch_up = alice_app
+            .group(&alice_acc.label, &hex::encode(group_id.as_slice()))
+            .unwrap()
+            .expect("Alice group record after catch-up");
+        assert_eq!(
+            group_after_catch_up.profile.name, "bob-commit-2",
+            "Alice must have applied Commit 2 from cooling Relay B before CaughtUp returned"
+        );
+        let messages = alice_app.messages(&alice_acc.label).unwrap();
+        for idx in 0..9 {
+            let expected = format!("future-message-{idx}");
+            assert!(
+                messages.iter().any(|message| message.plaintext == expected),
+                "deferred N + 2 message {expected} must decrypt once Commit 2 settles"
+            );
+        }
+        alice_runtime
+            .update_group_profile(
+                &alice_acc.label,
+                &group_id,
+                Some("alice-renamed-after-two-commits".to_owned()),
+                Some(String::new()),
+            )
+            .await
+            .expect("group change must succeed after CaughtUp without GroupCatchingUp");
+    } else {
+        assert_eq!(
+            outcome,
+            GroupCatchUpOutcome::StillBehind,
+            "catch_up_group must not return CaughtUp while N + 2 deferred messages still hold the group at N + 1"
+        );
+        let gap_after = alice_storage
+            .recovery_epoch_gap(group_id.as_slice())
+            .unwrap()
+            .expect("epoch gap must remain armed after partial catch-up");
+        assert_eq!(
+            gap_after.stalled_epoch,
+            alice_epoch_before + 1,
+            "epoch gap must hand off from N to N + 1"
+        );
+        let still_refused = alice_runtime
+            .update_group_profile(
+                &alice_acc.label,
+                &group_id,
+                Some("alice-renamed-too-early".to_owned()),
+                Some(String::new()),
+            )
+            .await;
+        assert!(
+            matches!(still_refused, Err(AppError::GroupCatchingUp(_))),
+            "group change must still be refused with GroupCatchingUp after StillBehind, got {still_refused:?}"
+        );
+    }
+
+    alice_runtime.shutdown().await;
+    relay_a.shutdown();
+    relay_b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_advances_across_two_commits_when_second_is_on_cooling_relay() {
+    run_two_commit_partial_catch_up_handoff_case(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_returns_still_behind_when_second_commit_is_absent() {
+    run_two_commit_partial_catch_up_handoff_case(false).await;
+}
+
+/// Regression for #5130 review: under 0 ms quiescence, admitting Commit 1
+/// advances `local_epoch` synchronously inside `catch_up_group_pass` and
+/// returns `CatchUpEnd::CaughtUp`. Continuing to remaining relays after
+/// `finish_epoch_gap_handoff` re-arms `N + 1` must preserve `cut_units` (and
+/// `exhausted_units`) so a hung relay cut by its sibling-fairness sub-deadline
+/// in pass 1 stays behind untried Relay B instead of being retried first and
+/// starving Commit 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_catch_up_group_zero_quiescence_preserves_cut_relay_across_two_commits() {
+    let write_a = RecordGroupWrites::default();
+    let sweeps_slow = HoldGroupSweeps::default();
+    let relay_slow = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(write_a.clone())
+        .query_policy(sweeps_slow.clone())
+        .build();
+    relay_slow.run().await.unwrap();
+    let relay_slow_url = relay_slow.url().await.to_string();
+
+    let query_a = CatchUpSplitQueryPolicy::default();
+    let relay_a = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(write_a.clone())
+        .query_policy(query_a.clone())
+        .build();
+    relay_a.run().await.unwrap();
+    let relay_a_url = relay_a.url().await.to_string();
+
+    let query_b = CatchUpSplitQueryPolicy::default();
+    let relay_b = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(write_a.clone())
+        .query_policy(query_b.clone())
+        .build();
+    relay_b.run().await.unwrap();
+    let relay_b_url = relay_b.url().await.to_string();
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = crate::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+
+    let config = MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_dev_settlement_quiescence_ms(0);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), &relay_a_url, config.clone())
+            .with_unvouched_relay_replies_for_test();
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_a_url, config);
+
+    let mut bob_direct = bob_app.client(&bob_acc.label).await.unwrap();
+    bob_direct.publish_key_package().await.unwrap();
+    let mut alice_direct = alice_app.client(&alice_acc.label).await.unwrap();
+    alice_direct.publish_key_package().await.unwrap();
+    let group_id = alice_direct
+        .create_group_with_options(
+            "zero-quiescence-handoff",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![bob_acc.account_id_hex.clone()],
+                relays: Some(vec![
+                    relay_slow_url.clone(),
+                    relay_a_url.clone(),
+                    relay_b_url.clone(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob_direct.sync().await;
+            if bob_direct.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the three-relay group");
+    let _ = bob_direct.accept_group_invite(&group_id);
+
+    let alice_route = alice_direct
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(group_id.as_slice()))
+        .expect("Alice has group route")
+        .route;
+    let alice_epoch_before = alice_direct
+        .runtime
+        .group_record(&group_id)
+        .unwrap()
+        .epoch
+        .0;
+
+    let before_commit_1 = write_a.accepted_group_events.lock().unwrap().len();
+    bob_direct
+        .update_group_profile(&group_id, Some("bob-zero-q-1"), Some(""))
+        .await
+        .unwrap();
+    let commit_1_events: Vec<nostr_sdk::prelude::Event> = write_a
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_commit_1)
+        .cloned()
+        .collect();
+    assert!(!commit_1_events.is_empty(), "expected Commit 1 event");
+    for event in &commit_1_events {
+        let _ = relay_a.add_event(event.clone()).await;
+    }
+    let commit_1_ids: Vec<EventId> = commit_1_events.iter().map(|event| event.id).collect();
+
+    let before_commit_2 = write_a.accepted_group_events.lock().unwrap().len();
+    bob_direct
+        .update_group_profile(&group_id, Some("bob-zero-q-2"), Some(""))
+        .await
+        .unwrap();
+    let commit_2_events: Vec<nostr_sdk::prelude::Event> = write_a
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_commit_2)
+        .cloned()
+        .collect();
+    assert!(!commit_2_events.is_empty(), "expected Commit 2 event");
+    for event in &commit_2_events {
+        let _ = relay_b.add_event(event.clone()).await;
+    }
+    let commit_2_ids: Vec<EventId> = commit_2_events.iter().map(|event| event.id).collect();
+
+    let before_messages = write_a.accepted_group_events.lock().unwrap().len();
+    for idx in 0..9 {
+        bob_direct
+            .send(&group_id, format!("zero-q-msg-{idx}").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(bob_direct);
+
+    let future_events: Vec<nostr_sdk::prelude::Event> = write_a
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_messages)
+        .cloned()
+        .collect();
+    assert_eq!(future_events.len(), 9, "expected 9 N+2 app messages");
+    for event in &future_events {
+        let transport_event: transport_nostr_peeler::NostrTransportEvent =
+            serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap();
+        let delivery = cgka_traits::TransportDelivery {
+            account_id: alice_direct.runtime.session().self_id(),
+            group_id_hint: None,
+            message: transport_event.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::Group,
+                endpoint: Some(cgka_traits::TransportEndpoint(relay_a_url.clone())),
+                subscription_id: None,
+                wire: None,
+            },
+        };
+        let outcome = alice_direct
+            .runtime
+            .ingest_delivery(&delivery)
+            .await
+            .unwrap()
+            .outcome;
+        assert!(matches!(
+            outcome,
+            cgka_traits::ingest::IngestOutcome::TransportDeferred { .. }
+        ));
+    }
+    drop(alice_direct);
+
+    let now = unix_now_seconds();
+    let alice_storage = alice_app
+        .account_storage(&alice_acc.label)
+        .unwrap()
+        .app_storage();
+    alice_storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: alice_epoch_before,
+        }])
+        .unwrap();
+    let gap = alice_storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .expect("epoch gap armed");
+    let all_relays = vec![
+        relay_slow_url.clone(),
+        relay_a_url.clone(),
+        relay_b_url.clone(),
+    ];
+    alice_storage
+        .begin_recovery_epoch_gap_retry_scoped(
+            gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &alice_route,
+                since_seconds: now.saturating_sub(600),
+                relays: &all_relays,
+            }],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+    alice_storage
+        .finish_recovery_epoch_gap_retry(gap.ticket, 1, now.saturating_sub(10), 3_600, false)
+        .unwrap();
+    for relay_url in &all_relays {
+        alice_storage
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route: &alice_route,
+                    relay: relay_url,
+                    since_seconds: now.saturating_sub(3_600),
+                    until_seconds: now + 60,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                now,
+            )
+            .unwrap();
+    }
+    // Place all three relays in durable cooldown (off the admission frontier,
+    // so Relay A's Commit 1 admits immediately without waiting on hung
+    // `relay_slow`) with strictly ordered `last_served_at` timestamps:
+    // `relay_slow` (oldest) -> `relay_a` -> `relay_b` (newest).
+    let unit_policy = super::super::RecoveryRunnerPolicy::default().unit;
+    for (relay_url, base_offset) in [
+        (&relay_slow_url, 60u64),
+        (&relay_a_url, 40u64),
+        (&relay_b_url, 20u64),
+    ] {
+        for step in 0..unit_policy.cooldown_after_unreachable {
+            let at = now.saturating_sub(base_offset) + u64::from(step);
+            alice_storage
+                .begin_recovery_unit_attempt(&alice_route, relay_url, None, at)
+                .unwrap();
+            alice_storage
+                .settle_recovery_unit(
+                    &alice_route,
+                    relay_url,
+                    storage_sqlite::RecoveryUnitOutcome::Unreachable,
+                    &unit_policy,
+                    at,
+                )
+                .unwrap();
+        }
+    }
+
+    sweeps_slow.hide_live.store(true, Ordering::SeqCst);
+    sweeps_slow.hold.store(true, Ordering::SeqCst);
+    query_a.hide_live.store(true, Ordering::SeqCst);
+    *query_a.history_allow_ids.lock().unwrap() = Some(commit_1_ids);
+    query_b.hide_live.store(true, Ordering::SeqCst);
+    *query_b.history_allow_ids.lock().unwrap() = Some(commit_2_ids);
+
+    let alice_runtime = alice_app.runtime();
+    alice_runtime.start().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&alice_runtime, &alice_acc.label)
+        .await
+        .unwrap();
+    alice_runtime
+        .pause_maintenance(&alice_acc.label)
+        .await
+        .unwrap();
+    sweeps_slow.history_queries.store(0, Ordering::SeqCst);
+
+    let outcome = alice_runtime
+        .catch_up_group(&alice_acc.label, &group_id, Some(Duration::from_secs(15)))
+        .await
+        .unwrap();
+    assert_eq!(outcome, GroupCatchUpOutcome::CaughtUp);
+    assert_eq!(
+        sweeps_slow.history_queries.load(Ordering::SeqCst),
+        1,
+        "hung relay cut in pass 1 must stay in cut_units behind untried Relay B after 0 ms CaughtUp continuation"
+    );
+    let group_after = alice_app
+        .group(&alice_acc.label, &hex::encode(group_id.as_slice()))
+        .unwrap()
+        .expect("Alice group record");
+    assert_eq!(group_after.profile.name, "bob-zero-q-2");
+    let messages = alice_app.messages(&alice_acc.label).unwrap();
+    for idx in 0..9 {
+        let expected = format!("zero-q-msg-{idx}");
+        assert!(
+            messages.iter().any(|message| message.plaintext == expected),
+            "deferred message {expected} must decrypt"
+        );
+    }
+
+    sweeps_slow.hold.store(false, Ordering::SeqCst);
+    sweeps_slow.release.notify_waiters();
+    alice_runtime.shutdown().await;
+    relay_slow.shutdown();
+    relay_a.shutdown();
+    relay_b.shutdown();
+}
+
+/// Regression for #5130 review: `settle_ready_group_convergence_only` must run
+/// `finish_epoch_gap_handoff` before checking `caught_up` so a partial advance
+/// (`N -> N + 1`) with `>= 8` deferred `N + 2` messages returns `TimedOut`
+/// (never `CaughtUp`) and moves the durable epoch-gap row to `N + 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_ready_group_convergence_only_runs_handoff_and_returns_timed_out_when_still_behind()
+{
+    let write = RecordGroupWrites::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(write.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = crate::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+
+    let config = MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_dev_settlement_quiescence_ms(0);
+    let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), &relay_url, config.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_url, config);
+
+    let mut bob_direct = bob_app.client(&bob_acc.label).await.unwrap();
+    bob_direct.publish_key_package().await.unwrap();
+    let mut alice_direct = alice_app.client(&alice_acc.label).await.unwrap();
+    alice_direct.publish_key_package().await.unwrap();
+    let group_id = alice_direct
+        .create_group_with_options(
+            "ready-only-handoff",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![bob_acc.account_id_hex.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob_direct.sync().await;
+            if bob_direct.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the group");
+    let _ = bob_direct.accept_group_invite(&group_id);
+
+    let epoch_n = alice_direct
+        .runtime
+        .group_record(&group_id)
+        .unwrap()
+        .epoch
+        .0;
+    let before_commit_1 = write.accepted_group_events.lock().unwrap().len();
+    bob_direct
+        .update_group_profile(&group_id, Some("bob-commit-1"), Some(""))
+        .await
+        .unwrap();
+    let commit_1_event = write
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .get(before_commit_1)
+        .cloned()
+        .expect("Commit 1 event");
+
+    bob_direct
+        .update_group_profile(&group_id, Some("bob-commit-2"), Some(""))
+        .await
+        .unwrap();
+    let before_messages = write.accepted_group_events.lock().unwrap().len();
+    for idx in 0..9 {
+        bob_direct
+            .send(&group_id, format!("ready-only-msg-{idx}").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(bob_direct);
+
+    let future_events: Vec<nostr_sdk::prelude::Event> = write
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_messages)
+        .cloned()
+        .collect();
+    let ingest = |client: &crate::AppClient, event: &nostr_sdk::prelude::Event| {
+        let transport_event: transport_nostr_peeler::NostrTransportEvent =
+            serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap();
+        cgka_traits::TransportDelivery {
+            account_id: client.runtime.session().self_id(),
+            group_id_hint: None,
+            message: transport_event.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::Group,
+                endpoint: Some(cgka_traits::TransportEndpoint(relay_url.clone())),
+                subscription_id: None,
+                wire: None,
+            },
+        }
+    };
+    for event in &future_events {
+        let delivery = ingest(&alice_direct, event);
+        assert!(matches!(
+            alice_direct
+                .runtime
+                .ingest_delivery(&delivery)
+                .await
+                .unwrap()
+                .outcome,
+            cgka_traits::ingest::IngestOutcome::TransportDeferred { .. }
+        ));
+    }
+
+    let storage = alice_app
+        .account_storage(&alice_acc.label)
+        .unwrap()
+        .app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: epoch_n,
+        }])
+        .unwrap();
+
+    // Advance Alice by only Commit 1 (N -> N + 1) without running handoff yet.
+    let commit_1_delivery = ingest(&alice_direct, &commit_1_event);
+    alice_direct
+        .runtime
+        .ingest_delivery(&commit_1_delivery)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_direct
+            .runtime
+            .group_record(&group_id)
+            .unwrap()
+            .epoch
+            .0,
+        epoch_n + 1
+    );
+
+    let bound = super::PassBound {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        stop: tokio_util::sync::CancellationToken::new(),
+        repair_until: Some(unix_now_seconds()),
+    };
+    let outcome = alice_direct
+        .settle_ready_group_convergence_only(&group_id, &bound)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        GroupCatchUpOutcome::TimedOut,
+        "settle_ready_group_convergence_only must return TimedOut (never CaughtUp) when handoff re-arms N + 1"
+    );
+    let gap_after = storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .expect("epoch gap must remain armed");
+    assert_eq!(
+        gap_after.stalled_epoch,
+        epoch_n + 1,
+        "handoff must advance the durable epoch-gap row to N + 1"
+    );
+
+    drop(alice_direct);
     relay.shutdown();
 }
