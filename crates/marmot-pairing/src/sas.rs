@@ -16,7 +16,7 @@
 use cgka_traits::app_components::encode_quic_varint;
 use cgka_traits::{EntropySource, OsEntropy};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -195,7 +195,7 @@ impl SharedSecret {
         Hkdf::<Sha256>::new(None, self.0.as_ref())
             .expand(&info, key.as_mut())
             .expect("32 bytes is a valid HKDF-SHA256 length");
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_ref())
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_ref())
             .expect("HMAC-SHA256 takes any key length");
         let mut message = Vec::with_capacity(item_value.len() + 2);
         put_var_bytes(item_value, &mut message);

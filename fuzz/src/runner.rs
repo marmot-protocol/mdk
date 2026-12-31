@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use fs_private::{create_dir_all_private, open_private_truncate, write_private};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::privacy::{
@@ -781,9 +781,9 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
         if (step as usize) < seed_inputs.len() {
             buf.extend_from_slice(&seed_inputs[step as usize]);
         } else {
-            let base = &seed_inputs[rng.gen_range(0..seed_inputs.len())];
+            let base = &seed_inputs[rng.random_range(0..seed_inputs.len())];
             buf.extend_from_slice(base);
-            let passes = rng.gen_range(1..=4);
+            let passes = rng.random_range(1..=4);
             for _ in 0..passes {
                 mutate_buffer(&mut buf, &seed_inputs, tokens, &mut rng);
             }
@@ -1312,8 +1312,8 @@ fn load_seed_buffers(corpus_root: &Path, target: TargetId) -> Result<Vec<Vec<u8>
 
 fn mutate_buffer(buf: &mut Vec<u8>, seeds: &[Vec<u8>], tokens: &[&[u8]], rng: &mut StdRng) {
     if buf.is_empty() {
-        let sample = if rng.gen_bool(0.5) && !tokens.is_empty() {
-            tokens[rng.gen_range(0..tokens.len())]
+        let sample = if rng.random_bool(0.5) && !tokens.is_empty() {
+            tokens[rng.random_range(0..tokens.len())]
         } else {
             b"\x00\x01{}\"\""
         };
@@ -1321,54 +1321,54 @@ fn mutate_buffer(buf: &mut Vec<u8>, seeds: &[Vec<u8>], tokens: &[&[u8]], rng: &m
         return;
     }
 
-    match rng.gen_range(0..8) {
+    match rng.random_range(0..8) {
         0 => {
             // Single bit flip.
-            let pos = rng.gen_range(0..buf.len());
-            buf[pos] ^= 1_u8 << rng.gen_range(0..8);
+            let pos = rng.random_range(0..buf.len());
+            buf[pos] ^= 1_u8 << rng.random_range(0..8);
         }
         1 => {
             // Interesting byte value overwrite.
             const INTERESTING: [u8; 8] = [0x00, 0x01, 0x20, 0x22, 0x5b, 0x7b, 0x7f, 0xff];
-            let pos = rng.gen_range(0..buf.len());
-            buf[pos] = if rng.gen_bool(0.5) {
-                INTERESTING[rng.gen_range(0..INTERESTING.len())]
+            let pos = rng.random_range(0..buf.len());
+            buf[pos] = if rng.random_bool(0.5) {
+                INTERESTING[rng.random_range(0..INTERESTING.len())]
             } else {
-                rng.r#gen()
+                rng.random()
             };
         }
         2 => {
             // Delete a bounded slice while avoiding shrinking completely on every step.
             if buf.len() > 2 {
-                let start = rng.gen_range(0..buf.len());
+                let start = rng.random_range(0..buf.len());
                 let max_del = (buf.len() - start).clamp(1, 64);
-                let del_len = rng.gen_range(1..=max_del);
+                let del_len = rng.random_range(1..=max_del);
                 buf.drain(start..(start + del_len).min(buf.len()));
             }
         }
         3 => {
             // Insert small random or token slice.
-            let pos = rng.gen_range(0..=buf.len());
-            if !tokens.is_empty() && rng.gen_bool(0.6) {
-                let tok = tokens[rng.gen_range(0..tokens.len())];
+            let pos = rng.random_range(0..=buf.len());
+            if !tokens.is_empty() && rng.random_bool(0.6) {
+                let tok = tokens[rng.random_range(0..tokens.len())];
                 let room = MAX_INPUT_BYTES.saturating_sub(buf.len());
                 let insert_len = tok.len().min(room);
                 buf.splice(pos..pos, tok[..insert_len].iter().copied());
             } else {
                 let count = rng
-                    .gen_range(1..=16)
+                    .random_range(1..=16)
                     .min(MAX_INPUT_BYTES.saturating_sub(buf.len()));
-                let extra: Vec<u8> = (0..count).map(|_| rng.r#gen()).collect();
+                let extra: Vec<u8> = (0..count).map(|_| rng.random()).collect();
                 buf.splice(pos..pos, extra);
             }
         }
         4 => {
             // Duplicate a short sub-slice (stresses duplicate tag / repeated element handling).
             let max_chunk = buf.len().min(64);
-            let chunk_len = rng.gen_range(1..=max_chunk);
-            let src = rng.gen_range(0..=(buf.len() - chunk_len));
+            let chunk_len = rng.random_range(1..=max_chunk);
+            let src = rng.random_range(0..=(buf.len() - chunk_len));
             let slice = buf[src..src + chunk_len].to_vec();
-            let dst = rng.gen_range(0..=buf.len());
+            let dst = rng.random_range(0..=buf.len());
             let room = MAX_INPUT_BYTES.saturating_sub(buf.len());
             let insert_len = slice.len().min(room);
             buf.splice(dst..dst, slice[..insert_len].iter().copied());
@@ -1376,11 +1376,11 @@ fn mutate_buffer(buf: &mut Vec<u8>, seeds: &[Vec<u8>], tokens: &[&[u8]], rng: &m
         5 => {
             // Splice from another seed in corpus.
             if seeds.len() > 1 {
-                let other = &seeds[rng.gen_range(0..seeds.len())];
+                let other = &seeds[rng.random_range(0..seeds.len())];
                 if !other.is_empty() {
-                    let src_start = rng.gen_range(0..other.len());
-                    let src_len = rng.gen_range(1..=(other.len() - src_start).min(128));
-                    let dst = rng.gen_range(0..=buf.len());
+                    let src_start = rng.random_range(0..other.len());
+                    let src_len = rng.random_range(1..=(other.len() - src_start).min(128));
+                    let dst = rng.random_range(0..=buf.len());
                     let room = MAX_INPUT_BYTES.saturating_sub(buf.len());
                     let take = src_len.min(room);
                     buf.splice(dst..dst, other[src_start..src_start + take].iter().copied());
@@ -1390,15 +1390,15 @@ fn mutate_buffer(buf: &mut Vec<u8>, seeds: &[Vec<u8>], tokens: &[&[u8]], rng: &m
         6 => {
             // Overwrite small slice with seam-specific token.
             if !tokens.is_empty() {
-                let tok = tokens[rng.gen_range(0..tokens.len())];
-                let pos = rng.gen_range(0..buf.len());
+                let tok = tokens[rng.random_range(0..tokens.len())];
+                let pos = rng.random_range(0..buf.len());
                 let copy_len = tok.len().min(buf.len() - pos);
                 buf[pos..pos + copy_len].copy_from_slice(&tok[..copy_len]);
             }
         }
         _ => {
             // Mutate leading sub-mode byte without breaking seed tail structure.
-            buf[0] = rng.r#gen();
+            buf[0] = rng.random();
         }
     }
 }

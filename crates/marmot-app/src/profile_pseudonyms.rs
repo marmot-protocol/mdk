@@ -7,7 +7,7 @@
 //! [`crate::account_id_hex_from_ref`] first so the seed is the lowercase
 //! canonical hex account id.
 
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 
 const DEFAULT_PROFILE_ADJECTIVES: &[&str] = &[
@@ -180,10 +180,10 @@ pub fn default_profile_pseudonym(account_id_hex: &str) -> String {
 /// [`default_profile_pseudonym`]. This does not generate a signing key or
 /// create an account. Collisions are permitted.
 pub fn random_profile_pseudonym() -> String {
-    random_profile_pseudonym_with_rng(&mut rand::thread_rng())
+    random_profile_pseudonym_with_rng(&mut rand::rng())
 }
 
-fn random_profile_pseudonym_with_rng<R: RngCore>(rng: &mut R) -> String {
+fn random_profile_pseudonym_with_rng<R: Rng>(rng: &mut R) -> String {
     let mut bytes = [0u8; 32];
     rng.fill_bytes(&mut bytes);
     default_profile_pseudonym(&hex::encode(bytes))
@@ -206,7 +206,7 @@ mod tests {
         DEFAULT_PROFILE_ADJECTIVES, DEFAULT_PROFILE_NOUNS, default_profile_pseudonym,
         is_known_profile_pseudonym, random_profile_pseudonym, random_profile_pseudonym_with_rng,
     };
-    use rand::RngCore;
+    use rand::Rng;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 

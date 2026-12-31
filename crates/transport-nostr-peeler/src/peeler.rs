@@ -13,7 +13,7 @@ use cgka_traits::peeler::{GroupMessageMetadata, PreparedGroupMessage, TransportP
 use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
 use cgka_traits::types::GroupId;
 use cgka_traits::{EntropySource, OsEntropy, SystemWallClock, WallClock};
-use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use nostr::prelude::{
     EventBuilder, FinalizeUnsignedEvent, Keys, Kind, SecretKey, Tag, Timestamp as NostrTimestamp,
@@ -132,10 +132,10 @@ impl NostrMlsPeeler {
         framed.extend_from_slice(&nonce);
         framed.extend_from_slice(&payload.ciphertext);
         let tag = cipher
-            .encrypt_in_place_detached(
-                Nonce::from_slice(&nonce),
+            .encrypt_inout_detached(
+                (&nonce).into(),
                 GROUP_AAD,
-                &mut framed[NONCE_LEN..],
+                (&mut framed[NONCE_LEN..]).into(),
             )
             .map_err(|_| PeelerError::WrapFailed("group encryption failed".into()))?;
         framed.extend_from_slice(&tag);
@@ -243,9 +243,12 @@ impl TransportPeeler for NostrMlsPeeler {
         let key = self.group_key(ctx)?;
         let cipher =
             ChaCha20Poly1305::new_from_slice(key).map_err(|_| PeelerError::DecryptFailed)?;
+        let nonce: Nonce = nonce
+            .try_into()
+            .map_err(|_| PeelerError::Malformed("prepared content is too short".into()))?;
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(nonce),
+                &nonce,
                 Payload {
                     msg: ciphertext,
                     aad: GROUP_AAD,
@@ -330,7 +333,7 @@ mod tests {
     use cgka_traits::ingest::PeeledContent;
     use cgka_traits::types::EpochId;
     use nostr::prelude::FinalizeEvent;
-    use rand::{RngCore, SeedableRng, rngs::StdRng};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::collections::HashMap;
     use std::sync::Mutex;
 

@@ -11,7 +11,7 @@ use std::fmt;
 
 use cgka_traits::app_components::{DeviceRosterV1, DeviceSlotId};
 
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use storage_sqlite::{
@@ -91,7 +91,7 @@ fn new_pin_index(_pinned: &[String]) -> usize {
 /// 16 bytes from the operating system's secure random source: a change id.
 pub(crate) fn random_id() -> [u8; 16] {
     let mut id = [0; 16];
-    OsRng.fill_bytes(&mut id);
+    UnwrapErr(SysRng).fill_bytes(&mut id);
     id
 }
 

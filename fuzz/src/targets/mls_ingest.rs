@@ -61,7 +61,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use fs_private::create_new_private;
 use nostr::prelude::{FinalizeEvent, Keys, SecretKey};
 use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 #[cfg(test)]
 use rusqlite::types::ValueRef;
 use serde::{Deserialize, Serialize};
@@ -211,7 +211,7 @@ fn seal_group_bytes(plaintext: &[u8], ctx: &GroupContextSnapshot) -> Result<Vec<
     let nonce = seal_nonce(plaintext);
     let ciphertext = epoch_cipher(ctx)?
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: b"",
@@ -229,9 +229,10 @@ fn unseal_group_bytes(sealed: &[u8], ctx: &GroupContextSnapshot) -> Result<Vec<u
         return Err(PeelerError::DecryptFailed);
     }
     let (nonce, ciphertext) = sealed.split_at(SEAL_NONCE_LEN);
+    let nonce: Nonce = nonce.try_into().map_err(|_| PeelerError::DecryptFailed)?;
     epoch_cipher(ctx)?
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad: b"",

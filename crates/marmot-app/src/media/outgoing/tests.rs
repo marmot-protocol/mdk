@@ -10,7 +10,7 @@ use crate::media::tests::{
 };
 use crate::runtime::account_worker::WorkerTaskScope;
 use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use media_store::memory::MemoryCatalog;
 use std::path::PathBuf;
 use transport_nostr_peeler::MarmotNostrSigner;
@@ -57,7 +57,7 @@ fn stage_generated(
 fn wire_bytes(plain: &[u8], key: &[u8; 32], nonce: &[u8; 12], aad: &[u8]) -> Vec<u8> {
     ChaCha20Poly1305::new_from_slice(key)
         .unwrap()
-        .encrypt(Nonce::from_slice(nonce), Payload { msg: plain, aad })
+        .encrypt(nonce.into(), Payload { msg: plain, aad })
         .unwrap()
 }
 

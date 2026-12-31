@@ -1,7 +1,8 @@
 //! Opt-in, bounded product observations. No account, message or transport identities enter this module.
 
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -415,7 +416,7 @@ impl AnalyticsClock for SystemClock {
 /// session and batch ids.
 pub(crate) fn generate_telemetry_install_id() -> String {
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let encoded = hex::encode(bytes);

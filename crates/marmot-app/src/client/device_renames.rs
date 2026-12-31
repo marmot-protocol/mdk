@@ -15,8 +15,9 @@ use cgka_traits::app_components::{
     DEVICE_ROSTER_TEXT_MAX_LEN, DeviceEntryV1, DeviceRenameId, DeviceSettingsV1, DeviceSlotId,
 };
 use marmot_session::{AccountResult, DeviceRosterEdit, DeviceRosterEditBlocked, PendingResolution};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use storage_sqlite::DeviceRenameRecord;
 
 use super::AppClient;
@@ -55,7 +56,7 @@ fn standing(record: &DeviceRenameRecord, rename_id: Option<DeviceRenameId>) -> S
 /// only when a fork brings back an earlier state.
 pub(crate) fn fresh_rename_id() -> DeviceRenameId {
     let mut id = DeviceRenameId::default();
-    OsRng.fill_bytes(&mut id);
+    UnwrapErr(SysRng).fill_bytes(&mut id);
     id
 }
 

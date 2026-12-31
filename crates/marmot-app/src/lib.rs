@@ -56,8 +56,9 @@ use marmot_session::{
 use nostr_sdk::prelude::{
     EventBuilder, FinalizeUnsignedEvent, Kind, PublicKey, Tag, Timestamp as NostrTimestamp,
 };
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use storage_sqlite::{
@@ -6972,7 +6973,7 @@ impl MarmotApp {
                 // databases fail closed even when no private bundles remain:
                 // they may have published under an unrecoverable `d`.
                 let mut slot = [0u8; 32];
-                OsRng.fill_bytes(&mut slot);
+                UnwrapErr(SysRng).fill_bytes(&mut slot);
                 storage.put_key_package_lifecycle(
                     cgka_traits::DEFAULT_CIPHERSUITE_ID,
                     &empty_key_package_lifecycle(hex::encode(slot)),
@@ -9345,7 +9346,7 @@ impl MarmotApp {
 
     fn new_nostr_routing(&self, relays: Option<Vec<String>>) -> Result<NostrRoutingV1, AppError> {
         let mut nostr_group_id = [0_u8; 32];
-        OsRng.fill_bytes(&mut nostr_group_id);
+        UnwrapErr(SysRng).fill_bytes(&mut nostr_group_id);
         let relays = self
             .inner
             .config

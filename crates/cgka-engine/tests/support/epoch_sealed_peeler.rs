@@ -89,7 +89,7 @@ pub fn seal_group_payload(
     let nonce = seal_nonce(plaintext);
     let ciphertext = cipher(ctx)?
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: SEAL_AAD,
@@ -115,9 +115,10 @@ pub fn unseal_group_payload(
         return Err(PeelerError::DecryptFailed);
     }
     let (nonce, ciphertext) = sealed.split_at(NONCE_LEN);
+    let nonce: Nonce = nonce.try_into().map_err(|_| PeelerError::DecryptFailed)?;
     cipher(ctx)?
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad: SEAL_AAD,

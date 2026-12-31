@@ -107,7 +107,7 @@ pub fn encrypt_ratchet_tree_blob(
     let cipher = ChaCha20Poly1305::new(key.as_bytes().into());
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plain.as_slice(),
                 aad: RATCHET_TREE_AEAD_AAD,
@@ -136,11 +136,14 @@ pub fn decrypt_and_verify_ratchet_tree_blob(
         return Err(RatchetTreeBlobError::HashOrSizeMismatch);
     }
     let (nonce, ciphertext) = blob.split_at(BLOB_NONCE_LEN);
+    let nonce: Nonce = nonce
+        .try_into()
+        .map_err(|_| RatchetTreeBlobError::InvalidBlob("invalid_nonce_len"))?;
     let cipher = ChaCha20Poly1305::new(key.as_bytes().into());
     let plain = Zeroizing::new(
         cipher
             .decrypt(
-                Nonce::from_slice(nonce),
+                &nonce,
                 Payload {
                     msg: ciphertext,
                     aad: RATCHET_TREE_AEAD_AAD,

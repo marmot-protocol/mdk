@@ -57,8 +57,8 @@ use marmot_session::{
     SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeResponse, SiblingRecoveryPublishOutcome,
     SiblingRecoveryWelcome,
 };
-use rand::rngs::OsRng;
-use rand::{Rng as _, RngCore as _};
+use rand::rngs::SysRng;
+use rand::{Rng as _, RngExt as _, rand_core::UnwrapErr};
 use serde::{Deserialize, Serialize};
 use storage_sqlite::{
     SIBLING_RECOVERY_FORK_UNDELIVERED_REASON, SiblingRecoveryAutoParkedReason,
@@ -237,7 +237,7 @@ fn map_trigger_to_audit(trigger: SiblingRecoveryTriggerKind) -> SiblingRecoveryT
 }
 
 fn sample_inclusive_secs(min_secs: u64, max_secs: u64) -> u64 {
-    OsRng.gen_range(min_secs..=max_secs)
+    UnwrapErr(SysRng).random_range(min_secs..=max_secs)
 }
 
 fn coordinator_group_commit_rate_capped(
@@ -833,7 +833,7 @@ impl AppClient {
         trigger_kind: SiblingRecoveryTriggerKind,
     ) -> Result<bool, AppError> {
         let mut request_id = [0u8; 32];
-        OsRng.fill_bytes(&mut request_id);
+        UnwrapErr(SysRng).fill_bytes(&mut request_id);
         self.start_sibling_recovery_episode_with_request_id(group_id, trigger_kind, request_id)
             .await
     }
@@ -1962,7 +1962,7 @@ impl AppClient {
                             .group_record(&group_id)
                             .map_or(0, |group| group.epoch.0);
                         let mut request_id = [0u8; 32];
-                        OsRng.fill_bytes(&mut request_id);
+                        UnwrapErr(SysRng).fill_bytes(&mut request_id);
                         let fallback = NewEpisode {
                             group_id_hex: group_id_hex.clone(),
                             request_id,
@@ -2208,7 +2208,7 @@ impl AppClient {
                     // sending the probe so a crash or restart can never rearm
                     // the A21 episode budget or misbind the probe outcome.
                     let mut request_id = [0u8; 32];
-                    OsRng.fill_bytes(&mut request_id);
+                    UnwrapErr(SysRng).fill_bytes(&mut request_id);
                     auto_state.attempts_used = auto_state.attempts_used.saturating_add(1);
                     auto_state.next_due_at = None;
                     auto_state.active_request_id = Some(request_id);
@@ -3053,7 +3053,7 @@ impl AppClient {
                         // reuse can never alias or delete an earlier commit's slot.
                         let snapshot = CoordinatorCommitSnapshot::capture(&coord);
                         let mut reservation_id = [0u8; 32];
-                        OsRng.fill_bytes(&mut reservation_id);
+                        UnwrapErr(SysRng).fill_bytes(&mut reservation_id);
                         coord.commit_started_at = Some(now);
                         coord.commit_id = None;
                         coord.commit_rate_cap_reservation_id = Some(reservation_id);

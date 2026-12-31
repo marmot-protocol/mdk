@@ -342,9 +342,10 @@ pub(crate) fn open(
         return Ok(None);
     };
     let lease = {
-        use rand::RngCore;
+        use rand::Rng as _;
+        use rand::rand_core::UnwrapErr;
         let mut bytes = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut bytes);
         hex::encode(bytes)
     };
     // A handle held across account removal must not write into whatever

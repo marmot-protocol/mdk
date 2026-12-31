@@ -683,7 +683,8 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     rules: super::UploadRules,
     tasks: &crate::runtime::account_worker::WorkerTaskScope,
 ) -> Result<(MediaUploadResult, super::mirror::MirrorBatch), AppError> {
-    use rand::RngCore;
+    use rand::Rng as _;
+    use rand::rand_core::UnwrapErr;
     if !super::locator_kind_allowed(
         cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1,
         policy.allowed_locator_kinds,
@@ -697,7 +698,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     for source in sources {
         control.check()?;
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut nonce);
         let wire = WireKey {
             key: Zeroizing::new(super::crypto::derive_media_file_key(
                 media_secret,

@@ -36,8 +36,9 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -510,7 +511,7 @@ pub(crate) struct SealedHistoryBundle {
 
 pub(crate) fn seal_history_bundle(bundle: &HistoryBundle) -> Result<SealedHistoryBundle, AppError> {
     let mut key = Zeroizing::new([0_u8; 32]);
-    OsRng.fill_bytes(key.as_mut());
+    UnwrapErr(SysRng).fill_bytes(key.as_mut());
     seal_history_bundle_with_key(bundle, key)
 }
 

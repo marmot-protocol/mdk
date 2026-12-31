@@ -719,7 +719,7 @@ async fn check(journey: Journey) {
             "adapter": "marmot_app_runtime", "storage": "sqlcipher_per_participant",
             "relay_order": "native local Nostr relay", "debug_assertions": cfg!(debug_assertions),
             "settlement_policy": "default production policy; no test override requested",
-            "backlog_source_sha256": backlog_source.as_ref().map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+            "backlog_source_sha256": backlog_source.as_ref().map(|bytes| hex::encode(Sha256::digest(bytes))),
         }),
     )
     .unwrap();

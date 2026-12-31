@@ -30,8 +30,9 @@ use marmot_pairing::{
 };
 use nostr::nips::nip59::UnwrappedGift;
 use nostr::prelude::PublicKey;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use storage_sqlite::{DeviceGroupTrust, DeviceLinkOutcome, DeviceLinkRecord};
 use transport_nostr_adapter::pairing::{
     InboundPairingMessage, PairingEventError, read_pairing_rumor, wrap_pairing_message,
@@ -1627,7 +1628,7 @@ impl AppClient {
             .map(|(group_id, _)| group_id)
             .unwrap_or_else(|| {
                 let mut id = [0_u8; DEVICE_GROUP_ID_LEN];
-                OsRng.fill_bytes(&mut id);
+                UnwrapErr(SysRng).fill_bytes(&mut id);
                 GroupId::new(id.to_vec())
             });
         // This device's leaf key in the device group: its MLS signer never
@@ -2977,7 +2978,7 @@ fn end_reason(reason: &EndReason) -> DeviceLinkEndReason {
 /// before this client reopened names no prompt after it.
 fn new_prompt_id() -> String {
     let mut bytes = [0_u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     format!("link-{}", hex::encode(bytes))
 }
 

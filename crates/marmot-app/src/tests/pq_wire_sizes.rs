@@ -87,7 +87,10 @@ fn pq_engine(app: &MarmotApp) -> Engine<SqliteAccountStorage> {
     let keys = nostr::prelude::Keys::generate();
     let signer = AccountSigner::Local(keys.clone());
     let mut pq_seed = [0_u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut pq_seed);
+    rand::Rng::fill_bytes(
+        &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng),
+        &mut pq_seed,
+    );
     EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .identity(keys.public_key().to_bytes().to_vec())
         .account_identity_proof_signer(signer.as_proof_signer())

@@ -5,10 +5,11 @@
 use std::path::Path;
 
 use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use marmot_account::{NetworkPolicyKey, NetworkPolicyKeyStore};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use storage_sqlite::{
     NetworkPolicyKeyRef, NetworkPolicySealing, NetworkPolicySnapshot,
     SealedNetworkPolicyCredential, SqliteSharedStorage, StoredNetworkPolicy,
@@ -39,7 +40,7 @@ fn storage(root: &Path) -> Result<SqliteSharedStorage, AppError> {
 /// A fresh random identifier for a key or a save.
 fn random_id() -> String {
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 
@@ -350,7 +351,7 @@ fn sealing_key(
         service: keychain_service.trim().to_owned(),
     };
     let mut key = Zeroizing::new([0_u8; 32]);
-    OsRng.fill_bytes(key.as_mut_slice());
+    UnwrapErr(SysRng).fill_bytes(key.as_mut_slice());
     NetworkPolicyKeyStore::new(&key_ref.service)
         .and_then(|keys| keys.write(&key_ref.key_id, &key))
         .map_err(unavailable)?;
@@ -405,10 +406,11 @@ fn seal_credential(
         plaintext.extend_from_slice(field);
     }
     let mut nonce = [0_u8; 12];
-    OsRng.fill_bytes(&mut nonce);
-    let ciphertext = ChaCha20Poly1305::new(key.as_slice().into())
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
+    let ciphertext = ChaCha20Poly1305::new_from_slice(key.as_slice())
+        .map_err(|_| unavailable("the proxy credentials could not be sealed"))?
         .encrypt(
-            Nonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: &plaintext,
                 aad: &credential_aad(key_ref, stored),
@@ -426,9 +428,10 @@ fn open_credential(
 ) -> Result<proxy::Credentials, AppError> {
     let corrupt = || unavailable("the saved proxy credentials do not open with the root's key");
     let plaintext = Zeroizing::new(
-        ChaCha20Poly1305::new(key.as_slice().into())
+        ChaCha20Poly1305::new_from_slice(key.as_slice())
+            .map_err(|_| corrupt())?
             .decrypt(
-                Nonce::from_slice(&sealed.nonce),
+                (&sealed.nonce).into(),
                 Payload {
                     msg: &sealed.ciphertext,
                     aad: &credential_aad(key_ref, stored),

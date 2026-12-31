@@ -29,7 +29,7 @@ use nostr_directory::{
     MemberResolutionOutcome, MemberResolutionPolicy, MemberResolutionPurpose,
     MemberResolutionStatus, ResolvedMemberKeyPackages,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng as _, rand_core::UnwrapErr, rngs::SysRng};
 use storage_sqlite::{
     ActiveInvitePlanSchedule, StoredInvitePlan, StoredInvitePlanBatch, StoredInvitePlanHoldReason,
     StoredInvitePlanInFlight, StoredInvitePlanInFlightState, StoredInvitePlanMember,
@@ -502,7 +502,7 @@ fn now_ms() -> u64 {
 
 fn new_invite_plan_id() -> String {
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

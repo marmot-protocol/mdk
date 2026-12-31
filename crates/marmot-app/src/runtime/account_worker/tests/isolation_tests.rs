@@ -500,7 +500,7 @@ impl Chat<'_> {
         events: &mut broadcast::Receiver<MarmotAppEvent>,
         reads: &mut tokio::task::JoinSet<bool>,
     ) -> Exchange {
-        let text = format!("isolation-{:016x}", OsRng.next_u64());
+        let text = format!("isolation-{:016x}", UnwrapErr(SysRng).next_u64());
         let sent = Instant::now();
         let mut publication = None;
         let mut receipt = None;

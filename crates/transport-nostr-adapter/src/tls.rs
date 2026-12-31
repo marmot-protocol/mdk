@@ -1,25 +1,29 @@
 //! Explicit `rustls` configuration with `X25519MLKEM768` (`0x11EC`, RFC 10024).
 //!
-//! Combines `rustls`'s `ring` provider with pure-Rust `libcrux-ml-kem` (ML-KEM-768)
+//! Combines `rustls`'s `ring` provider with pure-Rust `ml-kem` (ML-KEM-768)
 //! and never mutates the process-global default `CryptoProvider`.
 
 use std::sync::{Arc, LazyLock};
 
-use libcrux_ml_kem::{ENCAPS_SEED_SIZE, KEY_GENERATION_SEED_SIZE, SHARED_SECRET_SIZE, mlkem768};
+use ml_kem::kem::{Decapsulate as _, KeyExport as _};
+use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey, EncapsulationKey};
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup, ring,
 };
 use rustls::ffdhe_groups::FfdheGroup;
 use rustls::{ClientConfig, Error, NamedGroup, PeerMisbehaved, ProtocolVersion, RootCertStore};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const INVALID_KEY_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare);
-const MLKEM768_ENCAP_KEY_LEN: usize = mlkem768::MlKem768PublicKey::len();
-const MLKEM768_CIPHERTEXT_LEN: usize = mlkem768::MlKem768Ciphertext::len();
+const MLKEM768_ENCAP_KEY_LEN: usize = 1184;
+const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+const MLKEM768_KEYGEN_SEED_LEN: usize = 64;
+const MLKEM768_ENCAPS_SEED_LEN: usize = 32;
+const MLKEM768_SHARED_SECRET_LEN: usize = 32;
 const X25519_PUB_KEY_LEN: usize = 32;
 
 /// RFC 10024 `X25519MLKEM768` (`0x11EC`) hybrid key exchange backed by
-/// `ring`'s `X25519` and `libcrux-ml-kem`'s ML-KEM-768.
+/// `ring`'s `X25519` and RustCrypto `ml-kem`'s ML-KEM-768.
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
 
 static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
@@ -83,17 +87,10 @@ fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
 #[derive(Debug)]
 struct X25519MlKem768;
 
-struct ZeroizingMlKem768PrivateKey(mlkem768::MlKem768PrivateKey);
-
-impl Drop for ZeroizingMlKem768PrivateKey {
-    fn drop(&mut self) {
-        self.0[0..].zeroize();
-    }
-}
-
 struct ActiveX25519MlKem768 {
     classical: Box<dyn ActiveKeyExchange>,
-    mlkem_sk: Box<ZeroizingMlKem768PrivateKey>,
+    /// `ml-kem`'s `zeroize` feature zeroes `dk_pke`, `d`, and `z` on drop.
+    mlkem_dk: Box<DecapsulationKey>,
     /// RFC 10024 client share: `ek_768 (1184 B) || x25519_pk (32 B)`.
     combined_pub_key: Vec<u8>,
 }
@@ -101,17 +98,18 @@ struct ActiveX25519MlKem768 {
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let classical = ring::kx_group::X25519.start()?;
-        let mut seed = Zeroizing::new([0u8; KEY_GENERATION_SEED_SIZE]);
+        let mut seed = Zeroizing::new([0u8; MLKEM768_KEYGEN_SEED_LEN]);
         fill_random(seed.as_mut())?;
-        let (sk, pk) = mlkem768::generate_key_pair(*seed).into_parts();
+        let mlkem_dk = DecapsulationKey::from_seed((*seed).into());
+        let ek_bytes = mlkem_dk.encapsulation_key().to_bytes();
 
         let mut combined_pub_key = Vec::with_capacity(MLKEM768_ENCAP_KEY_LEN + X25519_PUB_KEY_LEN);
-        combined_pub_key.extend_from_slice(pk.as_slice());
+        combined_pub_key.extend_from_slice(ek_bytes.as_slice());
         combined_pub_key.extend_from_slice(classical.pub_key());
 
         Ok(Box::new(ActiveX25519MlKem768 {
             classical,
-            mlkem_sk: Box::new(ZeroizingMlKem768PrivateKey(sk)),
+            mlkem_dk: Box::new(mlkem_dk),
             combined_pub_key,
         }))
     }
@@ -121,17 +119,15 @@ impl SupportedKxGroup for X25519MlKem768 {
             return Err(INVALID_KEY_SHARE);
         }
         let (mlkem_ek_bytes, x25519_pk_bytes) = client_share.split_at(MLKEM768_ENCAP_KEY_LEN);
-        let mlkem_ek =
-            mlkem768::MlKem768PublicKey::try_from(mlkem_ek_bytes).map_err(|_| INVALID_KEY_SHARE)?;
-        // FIPS 203 Section 7.2 modulus check: `encapsulate` does not validate `ek` on its own.
-        if !mlkem768::validate_public_key(&mlkem_ek) {
-            return Err(INVALID_KEY_SHARE);
-        }
+        // FIPS 203 Section 7.2 modulus check: `EncapsulationKey::new` validates
+        // every 12-bit coefficient (< q = 3329) via `EncryptionKey::from_bytes`.
+        let mlkem_ek_arr = mlkem_ek_bytes.try_into().map_err(|_| INVALID_KEY_SHARE)?;
+        let mlkem_ek = EncapsulationKey::new(mlkem_ek_arr).map_err(|_| INVALID_KEY_SHARE)?;
 
         let x25519_kx = ring::kx_group::X25519.start_and_complete(x25519_pk_bytes)?;
-        let mut randomness = Zeroizing::new([0u8; ENCAPS_SEED_SIZE]);
+        let mut randomness = Zeroizing::new([0u8; MLKEM768_ENCAPS_SEED_LEN]);
         fill_random(randomness.as_mut())?;
-        let (ct, mlkem_ss) = mlkem768::encapsulate(&mlkem_ek, *randomness);
+        let (ct, mlkem_ss) = mlkem_ek.encapsulate_deterministic(&(*randomness).into());
         let mlkem_ss = Zeroizing::new(mlkem_ss);
 
         let mut combined_pub_key = Vec::with_capacity(MLKEM768_CIPHERTEXT_LEN + X25519_PUB_KEY_LEN);
@@ -139,7 +135,7 @@ impl SupportedKxGroup for X25519MlKem768 {
         combined_pub_key.extend_from_slice(&x25519_kx.pub_key);
 
         let mut combined_secret =
-            Vec::with_capacity(SHARED_SECRET_SIZE + x25519_kx.secret.secret_bytes().len());
+            Vec::with_capacity(MLKEM768_SHARED_SECRET_LEN + x25519_kx.secret.secret_bytes().len());
         combined_secret.extend_from_slice(mlkem_ss.as_ref());
         combined_secret.extend_from_slice(x25519_kx.secret.secret_bytes());
 
@@ -173,14 +169,13 @@ impl ActiveKeyExchange for ActiveX25519MlKem768 {
             return Err(INVALID_KEY_SHARE);
         }
         let (mlkem_ct_bytes, x25519_pk_bytes) = peer_pub_key.split_at(MLKEM768_CIPHERTEXT_LEN);
-        let mlkem_ct = mlkem768::MlKem768Ciphertext::try_from(mlkem_ct_bytes)
-            .map_err(|_| INVALID_KEY_SHARE)?;
+        let mlkem_ct: &Ciphertext = mlkem_ct_bytes.try_into().map_err(|_| INVALID_KEY_SHARE)?;
 
         let x25519_ss = self.classical.complete(x25519_pk_bytes)?;
-        let mlkem_ss = Zeroizing::new(mlkem768::decapsulate(&self.mlkem_sk.0, &mlkem_ct));
+        let mlkem_ss = Zeroizing::new(self.mlkem_dk.decapsulate(mlkem_ct));
 
         let mut combined_secret =
-            Vec::with_capacity(SHARED_SECRET_SIZE + x25519_ss.secret_bytes().len());
+            Vec::with_capacity(MLKEM768_SHARED_SECRET_LEN + x25519_ss.secret_bytes().len());
         combined_secret.extend_from_slice(mlkem_ss.as_ref());
         combined_secret.extend_from_slice(x25519_ss.secret_bytes());
         Ok(SharedSecret::from(combined_secret))
@@ -795,5 +790,53 @@ mod tests {
             };
             assert_eq!(err, INVALID_KEY_SHARE);
         }
+    }
+
+    #[test]
+    fn mlkem768_matches_fips203_kat_and_implicit_rejection() {
+        use sha2::{Digest as _, Sha256};
+
+        // Independent FIPS 203 ML-KEM-768 KAT (64-byte d||z seed from
+        // draft-ietf-hpke-pq / OpenMLS cross-provider KATs; ek digest, ct
+        // digest, shared secret, and implicit-rejection secret independently
+        // verified against OpenSSL 4.1.1 ML-KEM-768 and SHAKE256(z || ct')).
+        let seed: [u8; MLKEM768_KEYGEN_SEED_LEN] = hex::decode(
+            "80008d036609972cf761d7e2d3b831e48d3e941cda94fbf9bae09bca87373f9b\
+             b7411f58fd3324ba1d0daa5a7b42768c5b53e1df29c28d4f5428a8233a905089",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let dk = DecapsulationKey::from_seed(seed.into());
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        assert_eq!(ek_bytes.len(), MLKEM768_ENCAP_KEY_LEN);
+        assert_eq!(
+            hex::encode(Sha256::digest(ek_bytes.as_slice())),
+            "80aabb142999e683475598517f3bca6b9b8c8f01109ec8f861b450d2a8b9148d"
+        );
+
+        // Deterministic encapsulate + decapsulate KAT and FIPS 203 implicit rejection.
+        let ek = EncapsulationKey::new(&ek_bytes).unwrap();
+        let m = [0x42u8; MLKEM768_ENCAPS_SEED_LEN];
+        let (ct, ss_enc) = ek.encapsulate_deterministic(&m.into());
+        assert_eq!(ct.len(), MLKEM768_CIPHERTEXT_LEN);
+        assert_eq!(
+            hex::encode(Sha256::digest(ct.as_slice())),
+            "12bae651e41e6ff3010dcbb63f09c389a8e7b5b995c04a2184c77a5087f7659a"
+        );
+        assert_eq!(
+            hex::encode(ss_enc.as_slice()),
+            "6494c7608e8fd159acbd3abd92fba818543fbf9ea2c6a3ad935d351da5ef739e"
+        );
+        let ss_dec = dk.decapsulate(&ct);
+        assert_eq!(ss_enc, ss_dec);
+
+        let mut tampered_ct = ct;
+        tampered_ct[0] ^= 0x01;
+        let ss_rejected = dk.decapsulate(&tampered_ct);
+        assert_eq!(
+            hex::encode(ss_rejected.as_slice()),
+            "0ab1ca01239fdf9ea779cb7bd32da2063f9136a640af423ecba2c5dd48915e98"
+        );
     }
 }

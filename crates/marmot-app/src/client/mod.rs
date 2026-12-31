@@ -24,8 +24,9 @@ use marmot_session::{
     AccountError, CompletedWelcomePublishTask, PreparedWelcomePublishTask, PublishWork,
     SessionEffects, TransportRoutingPolicy,
 };
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use storage_sqlite::{
     PreparedGroupImageUploadRecord, PreparedGroupImageUploadState, PreparedGroupImageUploadStatus,
 };
@@ -2865,7 +2866,7 @@ impl AppClient {
         let component = AppGroupImageComponent::new(prepared.input);
         let component_data = hex::decode(&component.data_hex)?;
         let mut id_bytes = [0_u8; 16];
-        OsRng.fill_bytes(&mut id_bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut id_bytes);
         let upload_id = hex::encode(id_bytes);
         let now = self.wall_now_seconds();
         let record = PreparedGroupImageUploadRecord {
@@ -3915,7 +3916,7 @@ impl AppClient {
         let (chosen_group_id, pre_persisted_plan_id) = match deferred_founding_plan {
             Some(plan) => {
                 let mut group_bytes = [0u8; 16];
-                OsRng.fill_bytes(&mut group_bytes);
+                UnwrapErr(SysRng).fill_bytes(&mut group_bytes);
                 let group_id = GroupId::new(group_bytes.to_vec());
                 let saved = self.persist_pre_commit_founding_invite_plan(&group_id, plan)?;
                 (Some(group_id), Some(saved.plan_id))

@@ -17,8 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::MemberId;
 use marmot_account::AccountSummary;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -280,7 +281,7 @@ fn parse_audit_device_id_hex(value: &str) -> Result<String, AppError> {
 
 fn generate_audit_device_id_hex() -> String {
     let mut bytes = [0u8; AUDIT_ID_BYTES];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

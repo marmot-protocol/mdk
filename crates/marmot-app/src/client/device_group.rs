@@ -68,8 +68,9 @@ use cgka_traits::{
     EpochId, Group, GroupCapabilities, GroupId, KeyPackage, Timestamp, TransportGroupSubscription,
 };
 use marmot_session::DeviceSelfReport;
-use rand::RngCore as _;
-use rand::rngs::OsRng;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use std::collections::BTreeMap;
 use storage_sqlite::{DeviceActivityRecord, DeviceGroupRecord, DeviceGroupTrust};
 
@@ -362,7 +363,7 @@ impl AppClient {
 
         let now = self.wall_now_seconds();
         let mut roster = DeviceRosterV1::default();
-        OsRng.fill_bytes(roster.leaf_tag_key.as_mut());
+        UnwrapErr(SysRng).fill_bytes(roster.leaf_tag_key.as_mut());
         // The founding roster lists only this device, its rejections and its
         // recovery key; the founding Add sets the new device's entry, as
         // every later Add does, so no entry ever names a device without its

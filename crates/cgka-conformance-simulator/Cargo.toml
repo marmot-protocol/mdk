@@ -62,7 +62,10 @@ serde_json.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
-rand.workspace = true
+# Pin rand 0.8 in the non-shipped simulator so seeded StdRng scenario
+# generators and offline_catchup_regression checkpoint hashes stay identical
+# without bumping every SCALING_CAMPAIGNS generator_version.
+rand = "0.8"
 nostr.workspace = true
 nostr-database.workspace = true
 nostr-memory.workspace = true
