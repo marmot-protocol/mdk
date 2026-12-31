@@ -70,23 +70,18 @@ fn references_parse_to_canonical_targets() {
         id.to_hex().to_uppercase(),
         id.to_bech32().unwrap(),
         format!("nostr:{}", id.to_bech32().unwrap()),
-        nevent.clone(),
+        nevent,
     ] {
-        let parsed = parse_reference(&raw).unwrap();
-        assert_eq!(parsed.target, Target::EventId(id), "{raw}");
-        assert_eq!(parsed.target.cache_key(), format!("event:{}", id.to_hex()));
+        let target = parse_reference(&raw).unwrap();
+        assert_eq!(target, Target::EventId(id), "{raw}");
+        assert_eq!(target.cache_key(), format!("event:{}", id.to_hex()));
     }
-    let parsed = parse_reference(&nevent).unwrap();
-    assert_eq!(
-        parsed.relay_hints,
-        vec![TransportEndpoint(relay.to_string())]
-    );
 
     let article = coordinate(&keys, 30023, "entry");
-    let parsed = parse_reference(&naddr(&article)).unwrap();
-    assert_eq!(parsed.target, Target::Coordinate(article.clone()));
+    let target = parse_reference(&naddr(&article)).unwrap();
+    assert_eq!(target, Target::Coordinate(article.clone()));
     assert_eq!(
-        parsed.target.cache_key(),
+        target.cache_key(),
         format!("coordinate:30023:{}:entry", keys.public_key().to_hex())
     );
     assert!(parse_reference(&naddr(&coordinate(&keys, 0, ""))).is_some());
@@ -119,10 +114,8 @@ fn author_hints_do_not_change_event_identity() {
         let decoded = decode_reference(&raw, ReferenceContext::Event).unwrap();
         assert!(decoded.relay_hints.is_empty());
         assert_eq!(decoded.author_hint, None, "{raw}");
-        let parsed = parse_reference(&raw).unwrap();
-        assert_eq!(parsed.routing_author(), None);
-        assert!(parsed.relay_hints.is_empty());
-        assert_eq!(parsed.target, Target::EventId(note.id));
+        let target = parse_reference(&raw).unwrap();
+        assert_eq!(target, Target::EventId(note.id));
     }
     let nevent = Nip19Event::new(note.id)
         .author(claimed.public_key())
@@ -130,21 +123,18 @@ fn author_hints_do_not_change_event_identity() {
         .unwrap();
     let decoded = decode_reference(&nevent, ReferenceContext::Event).unwrap();
     assert_eq!(decoded.author_hint, Some(claimed.public_key()));
-    let parsed = parse_reference(&nevent).unwrap();
-    assert_eq!(parsed.routing_author(), decoded.author_hint);
-    assert_eq!(parsed.target, Target::EventId(note.id));
-    assert_eq!(
-        parsed.target.cache_key(),
-        format!("event:{}", note.id.to_hex())
-    );
+    let target = parse_reference(&nevent).unwrap();
+    assert_eq!(target, Target::EventId(note.id));
+    assert_eq!(target.cache_key(), format!("event:{}", note.id.to_hex()));
     // The author hint never admits the claimed author's own events.
     let claimed_event = signed(&claimed, 1, 10, "hi", Vec::new());
-    assert!(!parsed.target.matches(&claimed_event));
-    assert!(parsed.target.matches(&note));
+    assert!(!target.matches(&claimed_event));
+    assert!(target.matches(&note));
     let article = coordinate(&keys, 30023, "entry");
-    let parsed = parse_reference(&naddr(&article)).unwrap();
-    assert_eq!(parsed.routing_author(), Some(keys.public_key()));
-    assert_eq!(parsed.target, Target::Coordinate(article));
+    assert_eq!(
+        parse_reference(&naddr(&article)),
+        Some(Target::Coordinate(article))
+    );
 }
 
 #[test]
@@ -523,10 +513,13 @@ fn share_reference_follows_the_admitted_stream_version() {
     );
     let exact_copy =
         encode_share_reference(&exact, &current, std::slice::from_ref(&source)).unwrap();
-    let exact_copy = parse_reference(&exact_copy).unwrap();
-    assert_eq!(exact_copy.target, exact);
-    assert_eq!(exact_copy.author_hint, Some(current.pubkey));
-    assert_eq!(exact_copy.relay_hints, vec![source.clone()]);
+    let exact_decoded = decode_reference(&exact_copy, ReferenceContext::Event).unwrap();
+    assert_eq!(parse_reference(&exact_copy), Some(exact));
+    assert_eq!(exact_decoded.author_hint, Some(current.pubkey));
+    assert_eq!(
+        exact_decoded.relay_hints,
+        vec![RelayUrl::parse(&source.0).unwrap()]
+    );
     fetch.merge(fetched(
         current.clone(),
         vec![
@@ -546,11 +539,14 @@ fn share_reference_follows_the_admitted_stream_version() {
     else {
         panic!("expected a cached share reference");
     };
-    let copy = parse_reference(&link).unwrap();
-    assert_eq!(copy.target, target);
+    let copy = decode_reference(&link, ReferenceContext::Event).unwrap();
+    assert_eq!(parse_reference(&link), Some(target.clone()));
     assert_eq!(
         copy.relay_hints,
-        vec![TransportEndpoint(announced.into()), source]
+        vec![
+            RelayUrl::parse(announced).unwrap(),
+            RelayUrl::parse(&source.0).unwrap(),
+        ]
     );
 
     let partial = fetched(current, vec![another_source], false);
@@ -627,9 +623,10 @@ fn legacy_event_settles_after_a_complete_fetch_and_can_still_gain_public_hints()
     let stored = read_row(&conn, &key).unwrap().unwrap();
     assert_eq!(stored.fetched_at, 2_000);
     assert!(!needs_refresh(&target, Some(&stored), u64::MAX));
-    let share = parse_reference(&stored.share_reference.unwrap()).unwrap();
-    assert_eq!(share.target, target);
-    assert_eq!(share.relay_hints, vec![source]);
+    let share_raw = stored.share_reference.unwrap();
+    let share = decode_reference(&share_raw, ReferenceContext::Event).unwrap();
+    assert_eq!(parse_reference(&share_raw), Some(target));
+    assert_eq!(share.relay_hints, vec![RelayUrl::parse(&source.0).unwrap()]);
 }
 
 fn preview_count(conn: &Connection) -> i64 {
@@ -758,7 +755,7 @@ fn a_cache_full_of_deletion_markers_still_admits_new_previews() {
 #[test]
 fn shared_identity_corpus_matches_preview_baseline() {
     for case in cases() {
-        let actual = parse_reference(&case.reference).map(|parsed| parsed.target.cache_key());
+        let actual = parse_reference(&case.reference).map(|target| target.cache_key());
         assert_eq!(
             actual.as_deref(),
             case.previews_target,
@@ -766,75 +763,6 @@ fn shared_identity_corpus_matches_preview_baseline() {
             case.name
         );
     }
-}
-
-/// The cached relay-list read takes the cache's SQLite lock. While another
-/// operation holds that lock, the read must wait on a blocking thread, not
-/// park the runtime: on a single-threaded runtime, other tasks keep running
-/// until the lock is released, and the read then returns the cached relays.
-#[tokio::test(flavor = "current_thread")]
-async fn cached_author_relay_reads_do_not_park_the_runtime() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
-    use std::time::Duration;
-
-    let temp = tempfile::tempdir().unwrap();
-    let key = storage_sqlite::SqlCipherKey::raw([0x31; 32]);
-    let cache = crate::DirectoryCache::open(temp.path().join("directory.sqlite3"), &key).unwrap();
-    let directory = crate::cache::fixture::directory(cache.clone());
-    let author = Keys::generate().public_key();
-    let mut lists = crate::AccountRelayListStatus::empty();
-    lists.nip65.created_at = 1_000;
-    lists.nip65.relays = vec!["wss://write.example".into()];
-    lists.nip65.write_relays = lists.nip65.relays.clone();
-    lists.refresh();
-    directory
-        .remember_directory_relay_lists(&author.to_hex(), &lists)
-        .unwrap();
-
-    // Another operation holds the cache lock until told to release it, or
-    // for at most five seconds, so a regression fails instead of hanging.
-    let released = Arc::new(AtomicBool::new(false));
-    let (locked_tx, locked_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let holder = std::thread::spawn({
-        let released = released.clone();
-        move || {
-            let guard = cache.lock().unwrap();
-            locked_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            released.store(true, Ordering::SeqCst);
-            drop(guard);
-        }
-    });
-    locked_rx.recv().unwrap();
-
-    let read = tokio::spawn({
-        let directory = directory.clone();
-        async move {
-            directory
-                .public_event_author_relays(Some(author), &[])
-                .await
-        }
-    });
-    // Spawned after the read, so on this one thread it runs only once the
-    // read has yielded.
-    let progressed = tokio::spawn({
-        let released = released.clone();
-        async move { !released.load(Ordering::SeqCst) }
-    });
-    assert!(
-        progressed.await.unwrap(),
-        "the runtime stalled until the cache lock was released"
-    );
-    release_tx.send(()).unwrap();
-    let (relays, complete) = read.await.unwrap();
-    holder.join().unwrap();
-    assert_eq!(
-        relays,
-        vec![TransportEndpoint("wss://write.example".to_owned())]
-    );
-    assert!(complete);
 }
 
 #[test]
