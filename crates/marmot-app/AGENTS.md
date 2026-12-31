@@ -267,8 +267,26 @@ Read the module `AGENTS.md` matching the files you edit (module paths inside the
 
 ## Verification
 
-Start from [`python3 scripts/verify_plan.py plan`](../../scripts/verify_plan.py) (with `--intended-path <path>` before
-editing or against your actual diff after editing) and reconcile with [`.agents/land-change.md`](../../.agents/land-change.md):
+Recommended low-friction path from task start through close-out using [`scripts/verify_plan.py`](../../scripts/verify_plan.py)
+(opt-in; auto-scopes private external state to the current branch under `${XDG_STATE_HOME:-$HOME/.local/state}/mdk-verify-plan/` so evidence survives `target/` and worktree removal without manual `--task`/`--state-dir` flags):
+
+```sh
+# 1. Start & plan (idempotent `plan` start boundary + commands, test owners, and manual judgments):
+python3 scripts/verify_plan.py plan --start --intended-path crates/marmot-app/src/<file>.rs
+# 2. Iterate on focused tests (`just flake-stress marmot-app 'test(<owner>)' 1`), commit signed, then run resumably:
+python3 scripts/verify_plan.py run --resume --require-clean
+# 3. Time each `review-local` round around bare skill script calls (`--cancel` if aborted; `--key <seat>` for parallel seats):
+python3 scripts/verify_plan.py record --phase review --round 1 --begin
+python3 scripts/verify_plan.py record --phase review --round 1 --end
+# 4. After same-tree signed trailer amend (`Local-Checks:` from `metrics --json`), write PR metrics & backfill post-merge:
+python3 scripts/verify_plan.py metrics --body-file /tmp/pr-body.md
+python3 scripts/verify_plan.py record --phase merge --measure-target   # before removing worktree
+# After worktree removal, from main checkout (`--apply` explicitly authorizes `gh pr edit` on your own merged PR):
+python3 scripts/verify_plan.py record --branch <branch> --phase cleanup --target-mib 0
+python3 scripts/verify_plan.py metrics --branch <branch> --post-merge --pr <n> --apply
+```
+
+Direct crate commands when iterating or checking opt-in features outside `verify_plan.py` (reconcile with [`.agents/land-change.md`](../../.agents/land-change.md)):
 
 ```sh
 cargo test -p marmot-app -p marmot-app-tests

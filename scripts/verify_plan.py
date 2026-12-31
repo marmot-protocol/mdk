@@ -9,11 +9,11 @@ logs and atomic state so interrupted runs resume only confirmed steps when the e
 commit and inputs still match.
 
 Usage:
-  python3 scripts/verify_plan.py plan [--base origin/master] [--full] [--intended-path PATH ...] [--json]
-  python3 scripts/verify_plan.py run  [--base origin/master] [--full] [--task TASK_ID] [--resume] [--wait-running]
-  python3 scripts/verify_plan.py record --phase plan|edit|verify|review|ci|merge|cleanup|queue [--task TASK_ID] ...
-  python3 scripts/verify_plan.py status [--task TASK_ID] [--state-dir DIR] [--json]
-  python3 scripts/verify_plan.py metrics [--task TASK_ID] [--state-dir DIR] [--json]
+  python3 scripts/verify_plan.py plan [--start] [--base origin/master] [--full] [--intended-path PATH ...] [--json]
+  python3 scripts/verify_plan.py run  [--base origin/master] [--full] [--task TASK_ID | --branch BRANCH] [--resume] [--wait-running]
+  python3 scripts/verify_plan.py record --phase plan|edit|verify|review|ci|merge|cleanup|queue [--begin | --end | --cancel] [--key KEY] ...
+  python3 scripts/verify_plan.py status [--task TASK_ID | --branch BRANCH] [--state-dir DIR] [--json]
+  python3 scripts/verify_plan.py metrics [--task TASK_ID | --branch BRANCH] [--state-dir DIR] [--post-merge] [--body-file PATH | --pr NUM [--apply]] [--json]
 """
 
 from __future__ import annotations
@@ -329,6 +329,8 @@ def _load_or_init_task_meta(
     workload: str | None = None,
     concurrency: int | None = None,
     tier: str | None = None,
+    branch: str | None = None,
+    pr_number: int | None = None,
 ) -> dict[str, Any]:
     meta_path = state_dir / "task_meta.json"
     meta: dict[str, Any] = {}
@@ -348,6 +350,9 @@ def _load_or_init_task_meta(
         meta["initial_cache_state"] = _detect_cache_state(target_dir)
         meta["created_at"] = _utc_now()
         changed = True
+    if branch and not meta.get("branch"):
+        meta["branch"] = branch
+        changed = True
     if workload and meta.get("workload") != workload:
         meta["workload"] = workload
         changed = True
@@ -358,6 +363,10 @@ def _load_or_init_task_meta(
     if tier in workflow_metrics.KNOWN_TIERS and meta.get("tier") != tier:
         meta["tier"] = tier
         changed = True
+    if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number >= 1:
+        if meta.get("pr_number") != pr_number:
+            meta["pr_number"] = pr_number
+            changed = True
     if changed:
         _atomic_write_json(meta_path, meta)
     return meta
@@ -470,8 +479,159 @@ def _target_dir(root: Path) -> Path:
     return root / "target"
 
 
+def _external_state_root() -> Path:
+    configured = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(configured).expanduser() if configured else (Path.home() / ".local" / "state")
+    return base / "mdk-verify-plan"
+
+
+def _normalize_remote_url(raw: str) -> str:
+    url = raw.strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    scheme_match = re.match(r"^(?:https?|ssh)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.+)$", url)
+    if scheme_match:
+        return f"{scheme_match.group(1).lower()}/{scheme_match.group(2)}"
+    scp_match = re.match(r"^(?:[^@/]+@)?([^:/]+):(.+)$", url)
+    if scp_match and "://" not in url:
+        return f"{scp_match.group(1).lower()}/{scp_match.group(2)}"
+    return url
+
+
+def _repo_key(root: Path) -> str:
+    """Stable key identifying this repository across linked worktrees, ovnfs checkouts, and post-merge cleanup."""
+    origin_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(root), "remote", "get-url", "origin"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+    )
+    origin = origin_proc.stdout.strip() if origin_proc.returncode == 0 else ""
+    if origin:
+        source = f"origin:{_normalize_remote_url(origin)}"
+    else:
+        common_proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--git-common-dir"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+        )
+        if common_proc.returncode == 0 and common_proc.stdout.strip():
+            common_path = Path(common_proc.stdout.strip())
+            if not common_path.is_absolute():
+                common_path = root / common_path
+            source = f"common:{common_path.resolve()}"
+        else:
+            source = f"root:{root.resolve()}"
+    return hashlib.sha256(source.encode("utf-8", errors="surrogateescape")).hexdigest()[:12]
+
+
+def _current_branch(root: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(root), "symbolic-ref", "--quiet", "--short", "HEAD"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+    )
+    if proc.returncode != 0:
+        return None
+    branch = proc.stdout.strip()
+    return branch or None
+
+
+def _branch_task_id(branch: str) -> str:
+    cleaned = branch.strip()
+    if not cleaned:
+        raise ValueError("branch name cannot be empty")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", cleaned)
+    slug = re.sub(r"\.\.+", "-", slug).strip(".-")[:48] or "branch"
+    digest = hashlib.sha256(cleaned.encode("utf-8", errors="surrogateescape")).hexdigest()[:10]
+    return f"br-{slug}-{digest}"
+
+
+def _checkout_task_id(root: Path) -> str:
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8", errors="surrogateescape")).hexdigest()[:12]
+    return f"wt-{digest}"
+
+
 def _default_state_dir(root: Path, task_id: str) -> Path:
-    return _target_dir(root) / "verify-plan" / _validate_id("task_id", task_id)
+    return _external_state_root() / _repo_key(root) / _validate_id("task_id", task_id)
+
+
+def _resolve_task_context(
+    root: Path,
+    *,
+    task: str | None = None,
+    branch: str | None = None,
+    state_dir: Path | None = None,
+) -> tuple[str, Path, str | None]:
+    """Resolve `(task_id, state_dir, branch_name)` consistently across worktrees and post-merge cleanup."""
+    if task is not None and branch is not None:
+        raise ValueError("pass either --task or --branch, not both")
+    if branch is not None:
+        branch_name: str | None = branch.strip()
+        if not branch_name:
+            raise ValueError("--branch cannot be empty")
+        task_id = _branch_task_id(branch_name)
+    elif task is not None:
+        task_id = _validate_id("task_id", task)
+        cur = _current_branch(root)
+        branch_name = cur if (cur and cur not in ("master", "main")) else None
+    else:
+        cur = _current_branch(root)
+        if cur and cur not in ("master", "main"):
+            task_id = _branch_task_id(cur)
+            branch_name = cur
+        else:
+            task_id = _checkout_task_id(root)
+            branch_name = cur
+    resolved_state = state_dir.resolve() if state_dir is not None else _default_state_dir(root, task_id)
+    return task_id, resolved_state, branch_name
+
+
+def _acquire_record_lock(state_dir: Path) -> int:
+    fd = _open_private_lock(state_dir / "record.lock")
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _release_lock_fd(fd: int) -> None:
+    try:
+        if fcntl is not None:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _load_open_phases(state_dir: Path) -> dict[str, dict[str, Any]]:
+    path = state_dir / "open_phases.json"
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    entries = loaded.get("open_phases")
+    if not isinstance(entries, dict):
+        return {}
+    return {str(k): v for k, v in entries.items() if isinstance(v, dict)}
+
+
+def _save_open_phases(state_dir: Path, entries: dict[str, dict[str, Any]]) -> None:
+    _atomic_write_json(
+        state_dir / "open_phases.json",
+        {"schema_version": SCHEMA_VERSION, "open_phases": entries, "updated_at": _utc_now()},
+    )
 
 
 def _validate_state_dir_not_tracked(root: Path, state_dir: Path) -> None:
@@ -837,6 +997,7 @@ def build_plan(
         (any(FRAGMENT_PATH_RE.search(f) or f.endswith("CHANGELOG.md") for f in files), "just changelog-gate", "AGENTS.md", "Changelog fragment or CHANGELOG.md touched"),
         (any(f in CI_POLICY_SCRIPTS or f.startswith(".github/workflows/") for f in files), "just ci-path-classifier-gate", "AGENTS.md", "CI workflow or verification script touched"),
         (any(f in {"scripts/morning_digest.py", "scripts/test_morning_digest.py", "scripts/workflow_metrics.py", "scripts/test_workflow_metrics.py"} for f in files), "just morning-digest-contract", "AGENTS.md", "Morning digest or workflow metrics script touched"),
+        (any(f.startswith("scripts/agent_rules/") or f == "AGENTS.md" or f.endswith("/AGENTS.md") or (f.startswith(".agents/") and f.endswith(".md")) for f in files), "just agent-rules-gate", "AGENTS.md", "Agent instructions, skill rules, or agent-rule module touched"),
         (bool(raw_changed & {"marmot-c", "marmot-c-bindgen"}) or any(f in {"scripts/check_c_binding_parity.py", "scripts/c_record_parity.py"} for f in files), "just c-parity-gate", "crates/marmot-c/AGENTS.md", "C binding or parity script touched"),
         (bool(raw_changed & {"marmot-c", "marmot-c-bindgen", "marmot-uniffi"}) or any(f in {"crates/marmot-c/API-GUIDE.md", "crates/marmot-uniffi/API-GUIDE.md", "scripts/check_binding_docs.py"} for f in files), "just binding-docs-gate", "land-change.md §2", "Binding crate or API guide touched"),
         (any(f.startswith("formal/liveness/") or f.endswith("lifecycle_model.rs") for f in files), "just tla-liveness tla-liveness-counterexample", "land-change.md §2", "TLA+ liveness model or mirror touched"),
@@ -1230,7 +1391,7 @@ def _compute_metrics_summary(
             if isinstance(plan_doc, dict):
                 eff_workload = plan_doc.get("workload")
 
-    return workflow_metrics.summarize_task_metrics(
+    summary = workflow_metrics.summarize_task_metrics(
         planned_steps=steps,
         confirmed_records=confirmed_records,
         attempts=_load_all_attempts(state_dir),
@@ -1241,6 +1402,14 @@ def _compute_metrics_summary(
         concurrency=concurrency_override if concurrency_override is not None else meta.get("concurrency"),
         tier=tier_override or meta.get("tier") or "0a",
     )
+    confirmed_cmds = [
+        shlex.join(confirmed_records[step["step_id"]]["command"])
+        for step in steps
+        if step["step_id"] in confirmed_records and isinstance(confirmed_records[step["step_id"]].get("command"), list)
+    ]
+    summary["confirmed_commands"] = confirmed_cmds
+    summary["local_checks"] = "; ".join(confirmed_cmds) if confirmed_cmds else None
+    return summary
 
 
 def _acquire_run_lock(state_dir: Path, *, wait_running: bool) -> tuple[int | None, float]:
@@ -1265,6 +1434,7 @@ def execute_plan(
     resume: bool, require_clean: bool, wait_running: bool,
     only_steps: list[str] | None = None, emit_json: bool = False,
     concurrency: int | None = None, tier: str | None = None,
+    branch: str | None = None,
 ) -> int:
     _validate_id("task_id", task_id)
     _validate_state_dir_not_tracked(root, state_dir)
@@ -1314,6 +1484,7 @@ def execute_plan(
             workload=plan.get("workload"),
             concurrency=concurrency,
             tier=tier,
+            branch=branch,
         )
         init_target_bytes = _measure_target_bytes(target_dir)
         if init_target_bytes is not None:
@@ -1633,12 +1804,96 @@ def _format_plan_text(plan: dict[str, Any], snapshot: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _has_confirmed_clean_plan(state_dir: Path, task_id: str) -> tuple[bool, dict[str, Any] | None]:
+    saved_steps, saved_fps, saved_plan = _saved_plan_evaluation(state_dir, task_id)
+    if saved_plan is None or not saved_steps or not saved_fps:
+        return False, None
+    saved_snap = saved_plan.get("snapshot")
+    if not isinstance(saved_snap, dict) or saved_snap.get("working_tree_dirty") is not False:
+        return False, None
+    for step in saved_steps:
+        fp = saved_fps.get(step["step_id"])
+        if fp and can_resume_step(state_dir=state_dir, task_id=task_id, step=step, expected_fingerprint=fp)[0]:
+            return True, saved_plan
+    return False, None
+
+
+VERIFY_PLAN_ROOT_FILES = (
+    "plan.json",
+    "task_meta.json",
+    "events.jsonl",
+    "attempts.jsonl",
+    "target_samples.jsonl",
+    "open_phases.json",
+)
+
+
+def _reset_task_state(state_dir: Path, expected_task_id: str) -> None:
+    """Remove only verify-plan-owned artifacts inside `state_dir` after verifying task ownership.
+
+    Caller must hold `record.lock` and an exclusive `run.lock` across reset and re-init.
+    """
+    meta_path = state_dir / "task_meta.json"
+    existing_entries = [p.name for p in state_dir.iterdir() if p.name not in ("record.lock", "run.lock")]
+    if existing_entries:
+        if not meta_path.is_file() or meta_path.is_symlink():
+            raise RuntimeError(
+                f"refusing to --reset {state_dir}: directory contains existing files without verify-plan task_meta.json"
+            )
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"refusing to --reset {state_dir}: unreadable task_meta.json ({exc})") from exc
+        if (
+            not isinstance(meta, dict)
+            or meta.get("schema_version") != SCHEMA_VERSION
+            or meta.get("task_id") != expected_task_id
+        ):
+            raise RuntimeError(
+                f"refusing to --reset {state_dir}: task_meta.json does not belong to task {expected_task_id!r}"
+            )
+    for rel in VERIFY_PLAN_ROOT_FILES:
+        target = state_dir / rel
+        if target.is_file() and not target.is_symlink():
+            target.unlink()
+    for sub, suffixes in (("steps", (".json", ".lock")), ("logs", (".log",))):
+        sub_dir = state_dir / sub
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        for child in list(sub_dir.iterdir()):
+            if child.is_file() and not child.is_symlink() and child.suffix in suffixes:
+                child.unlink()
+        with suppress(OSError):
+            sub_dir.rmdir()
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
+    if args.concurrency is not None and args.concurrency < 1:
+        print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
+        return 2
+    if args.reset and not args.start:
+        print("verify-plan: --reset requires --start", file=sys.stderr)
+        return 2
     plan_start_epoch = time.time()
     root = args.root.resolve()
+    persist = bool(args.start or args.task is not None or args.branch is not None or args.state_dir is not None)
+    task_id: str | None = None
+    state_dir: Path | None = None
+    branch_name: str | None = None
+    if persist:
+        try:
+            task_id, state_dir, branch_name = _resolve_task_context(
+                root, task=args.task, branch=args.branch, state_dir=args.state_dir
+            )
+            _validate_state_dir_not_tracked(root, state_dir)
+        except ValueError as exc:
+            print(f"verify-plan: {exc}", file=sys.stderr)
+            return 2
+
     snapshot = compute_worktree_snapshot(root, args.base)
-    state_dir = args.state_dir.resolve() if args.state_dir else (_default_state_dir(root, args.task) if args.task else None)
-    intended = list(args.intended_path) if args.intended_path else (_load_saved_intended_paths(state_dir) if state_dir else None)
+    intended = list(args.intended_path) if args.intended_path else (
+        None if args.reset else (_load_saved_intended_paths(state_dir) if state_dir else None)
+    )
     files_for_plan, plan_source = (snapshot["changed_files"], "actual_diff") if snapshot["changed_files"] else ((sorted(set(intended)), "intended_paths") if intended else ([], "actual_diff"))
     plan = build_plan(
         root=root, files=files_for_plan, metadata=cargo_metadata_no_deps(root),
@@ -1648,44 +1903,169 @@ def cmd_plan(args: argparse.Namespace) -> int:
     plan["plan_source"] = plan_source
     if intended is not None:
         plan["intended_paths"] = sorted(set(intended))
-    if state_dir is not None:
-        _validate_state_dir_not_tracked(root, state_dir)
+
+    start_recorded: bool | None = None
+    if state_dir is not None and task_id is not None:
         _ensure_private_dir(state_dir)
-        target_dir = _target_dir(root)
-        task_id = args.task or "default"
-        _load_or_init_task_meta(state_dir, task_id=task_id, target_dir=target_dir, workload=plan.get("workload"))
-        plan_end_epoch = time.time()
-        tb = _measure_target_bytes(target_dir)
-        _append_private_jsonl(
-            state_dir / "events.jsonl",
-            {
-                "schema_version": SCHEMA_VERSION,
-                "kind": "plan_invocation",
-                "phase": "verify",
-                "started_epoch": round(plan_start_epoch, 3),
-                "finished_epoch": round(plan_end_epoch, 3),
-                "duration_secs": round(max(0.0, plan_end_epoch - plan_start_epoch), 3),
-                "target_bytes": tb,
-                "recorded_at": _utc_now(),
-            },
-        )
-        if tb is not None:
-            _append_private_jsonl(state_dir / "target_samples.jsonl", {"ts": round(plan_end_epoch, 3), "bytes": tb, "tag": "plan"})
-        tools_fp = compute_tools_fingerprint(root)
-        env_fp, env_keys_present = compute_env_fingerprint()
-        expected_fps = {
-            s["step_id"]: compute_step_fingerprint(
-                task_id=task_id, step=s, snapshot=snapshot, tools_fingerprint=tools_fp, env_fingerprint=env_fp, full=args.full, cwd=root
+        reset_run_lock_fd: int | None = None
+        if args.reset:
+            # Hold `run.lock` exclusively across both reset and re-init so no runner can race in.
+            reset_run_lock_fd, _ = _acquire_run_lock(state_dir, wait_running=False)
+            if reset_run_lock_fd is None:
+                print(
+                    f"verify-plan: cannot --reset {state_dir}: a verification runner is currently active",
+                    file=sys.stderr,
+                )
+                return 2
+        lock_fd = _acquire_record_lock(state_dir)
+        try:
+            if args.start:
+                existing_events = _read_jsonl(state_dir / "events.jsonl")
+                if workflow_metrics._has_valid_terminal_boundary(existing_events):
+                    _, _, prev_plan = _saved_plan_evaluation(state_dir, task_id)
+                    prev_snap = prev_plan.get("snapshot", {}) if isinstance(prev_plan, dict) else {}
+                    same_tree_retry = bool(
+                        isinstance(prev_snap, dict)
+                        and prev_snap.get("head_tree_oid") == snapshot["head_tree_oid"]
+                        and prev_snap.get("merge_base_oid") == snapshot["merge_base_oid"]
+                    )
+                    if args.reset:
+                        try:
+                            _reset_task_state(state_dir, task_id)
+                        except RuntimeError as exc:
+                            print(f"verify-plan: {exc}", file=sys.stderr)
+                            return 2
+                        existing_events = []
+                    elif not same_tree_retry:
+                        print(
+                            f"verify-plan: task {task_id!r} already has a completed merge/cleanup boundary; "
+                            "pass --start --reset to start a fresh task on this branch or pass --task <new-id>",
+                            file=sys.stderr,
+                        )
+                        return 2
+                elif args.reset:
+                    try:
+                        _reset_task_state(state_dir, task_id)
+                    except RuntimeError as exc:
+                        print(f"verify-plan: {exc}", file=sys.stderr)
+                        return 2
+                    existing_events = []
+            target_dir = _target_dir(root)
+            _load_or_init_task_meta(
+                state_dir,
+                task_id=task_id,
+                target_dir=target_dir,
+                workload=plan.get("workload"),
+                concurrency=args.concurrency,
+                tier=args.tier,
+                branch=branch_name,
             )
-            for s in plan["steps"]
-        }
-        _atomic_write_json(state_dir / "plan.json", {
-            **plan, "task_id": task_id, "cwd": str(root.resolve()),
+            plan_end_epoch = time.time()
+            tb = _measure_target_bytes(target_dir)
+            if args.start:
+                has_plan_start = any(
+                    isinstance(ev, dict)
+                    and str(ev.get("kind") or "phase").strip().lower() == "phase"
+                    and str(ev.get("phase") or "").strip().lower() == "plan"
+                    and workflow_metrics._start_boundary_ts(ev) is not None
+                    for ev in existing_events
+                )
+                if not has_plan_start:
+                    _append_private_jsonl(
+                        state_dir / "events.jsonl",
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "kind": "phase",
+                            "phase": "plan",
+                            "started_epoch": round(plan_start_epoch, 3),
+                            "finished_epoch": None,
+                            "duration_secs": None,
+                            "round": None,
+                            "queue_secs": None,
+                            "concurrency": args.concurrency,
+                            "tier": args.tier,
+                            "target_bytes": tb,
+                            "idempotency_key": "phase:plan:start",
+                            "recorded_at": _utc_now(),
+                        },
+                    )
+                    start_recorded = True
+                else:
+                    start_recorded = False
+            else:
+                _append_private_jsonl(
+                    state_dir / "events.jsonl",
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "kind": "plan_invocation",
+                        "phase": "verify",
+                        "started_epoch": round(plan_start_epoch, 3),
+                        "finished_epoch": round(plan_end_epoch, 3),
+                        "duration_secs": round(max(0.0, plan_end_epoch - plan_start_epoch), 3),
+                        "target_bytes": tb,
+                        "recorded_at": _utc_now(),
+                    },
+                )
+                if tb is not None:
+                    _append_private_jsonl(
+                        state_dir / "target_samples.jsonl",
+                        {"ts": round(plan_end_epoch, 3), "bytes": tb, "tag": "plan"},
+                    )
+
+            # Never clobber an already confirmed clean `plan.json` snapshot when previewing on a
+            # dirty tree or after a same-tree signed trailer amend (preserves metrics & post-merge).
+            has_confirmed, saved_plan = _has_confirmed_clean_plan(state_dir, task_id)
+            saved_snap = saved_plan.get("snapshot", {}) if isinstance(saved_plan, dict) else {}
+            preserve_plan = bool(
+                has_confirmed
+                and (
+                    snapshot["working_tree_dirty"]
+                    or (
+                        saved_snap.get("head_tree_oid") == snapshot["head_tree_oid"]
+                        and saved_snap.get("merge_base_oid") == snapshot["merge_base_oid"]
+                    )
+                )
+            )
+            if not preserve_plan:
+                tools_fp = compute_tools_fingerprint(root)
+                env_fp, env_keys_present = compute_env_fingerprint()
+                expected_fps = {
+                    s["step_id"]: compute_step_fingerprint(
+                        task_id=task_id, step=s, snapshot=snapshot, tools_fingerprint=tools_fp, env_fingerprint=env_fp, full=args.full, cwd=root
+                    )
+                    for s in plan["steps"]
+                }
+                _atomic_write_json(state_dir / "plan.json", {
+                    **plan, "task_id": task_id, "cwd": str(root.resolve()),
+                    "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
+                    "tools_fingerprint": tools_fp, "env_fingerprint": env_fp, "env_keys_hashed": env_keys_present,
+                    "step_fingerprints": expected_fps, "updated_at": _utc_now(),
+                })
+        finally:
+            _release_lock_fd(lock_fd)
+            if reset_run_lock_fd is not None:
+                _release_lock_fd(reset_run_lock_fd)
+
+    if args.json:
+        payload: dict[str, Any] = {
+            "plan": plan,
             "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"},
-            "tools_fingerprint": tools_fp, "env_fingerprint": env_fp, "env_keys_hashed": env_keys_present,
-            "step_fingerprints": expected_fps, "updated_at": _utc_now(),
-        })
-    print(json.dumps({"plan": plan, "snapshot": {k: v for k, v in snapshot.items() if k != "changed_files"}}, indent=2, sort_keys=True) if args.json else _format_plan_text(plan, snapshot))
+        }
+        if task_id is not None and state_dir is not None:
+            payload["task_id"] = task_id
+            payload["state_dir"] = str(state_dir)
+            if start_recorded is not None:
+                payload["start_recorded"] = start_recorded
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(_format_plan_text(plan, snapshot))
+        if task_id is not None and state_dir is not None:
+            suffix = ""
+            if start_recorded is True:
+                suffix = " | start boundary recorded"
+            elif start_recorded is False:
+                suffix = " | start boundary already recorded"
+            print(f"\nTask state: task_id={task_id} | state_dir={state_dir}{suffix}")
     return 0
 
 
@@ -1693,21 +2073,92 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.concurrency is not None and args.concurrency < 1:
         print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
         return 2
-    root, task_id = args.root.resolve(), args.task or "default"
+    root = args.root.resolve()
+    try:
+        task_id, state_dir, branch_name = _resolve_task_context(
+            root, task=args.task, branch=args.branch, state_dir=args.state_dir
+        )
+    except ValueError as exc:
+        print(f"verify-plan: {exc}", file=sys.stderr)
+        return 2
     return execute_plan(
         root=root, base=args.base, full=args.full, task_id=task_id,
-        state_dir=args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id),
+        state_dir=state_dir,
         resume=args.resume, require_clean=args.require_clean, wait_running=args.wait_running,
         only_steps=args.only, emit_json=args.json,
-        concurrency=args.concurrency, tier=args.tier,
+        concurrency=args.concurrency, tier=args.tier, branch=branch_name,
     )
 
 
+def _find_duplicate_record_event(
+    existing_events: list[dict[str, Any]],
+    *,
+    phase: str,
+    idem_key: str | None,
+    bare_start: bool,
+    bare_end: bool,
+    started_epoch: float | None,
+    finished_epoch: float | None,
+    round_num: int | None,
+) -> dict[str, Any] | None:
+    for ev in existing_events:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("kind") or "phase").strip().lower() != "phase":
+            continue
+        if idem_key is not None and ev.get("idempotency_key") == idem_key:
+            return ev
+        if str(ev.get("phase") or "").strip().lower() != phase:
+            continue
+        if bare_start and workflow_metrics._start_boundary_ts(ev) is not None:
+            return ev
+        if bare_end and workflow_metrics._end_boundary_ts(ev) is not None:
+            return ev
+        if (
+            not bare_start
+            and not bare_end
+            and idem_key is None
+            and ev.get("started_epoch") == started_epoch
+            and ev.get("finished_epoch") == finished_epoch
+            and ev.get("round") == round_num
+        ):
+            return ev
+    return None
+
+
 def cmd_record(args: argparse.Namespace) -> int:
-    root, task_id = args.root.resolve(), args.task or "default"
-    _validate_id("task_id", task_id)
-    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
-    _validate_state_dir_not_tracked(root, state_dir)
+    root = args.root.resolve()
+    try:
+        task_id, state_dir, branch_name = _resolve_task_context(
+            root, task=args.task, branch=args.branch, state_dir=args.state_dir
+        )
+        _validate_state_dir_not_tracked(root, state_dir)
+        if args.key is not None:
+            _validate_id("key", args.key)
+    except ValueError as exc:
+        print(f"verify-plan: {exc}", file=sys.stderr)
+        return 2
+
+    mode_flags = sum(1 for flag in (args.begin, args.end, args.cancel) if flag)
+    if mode_flags > 1:
+        print("verify-plan: pass at most one of --begin, --end, or --cancel", file=sys.stderr)
+        return 2
+    if args.begin and (args.finished_at or args.duration_secs is not None or args.queue_secs is not None):
+        print("verify-plan: --begin cannot be combined with --finished-at, --duration-secs, or --queue-secs", file=sys.stderr)
+        return 2
+    if args.end and (args.started_at or args.duration_secs is not None):
+        print("verify-plan: --end cannot be combined with --started-at or --duration-secs", file=sys.stderr)
+        return 2
+    if args.cancel and (
+        args.started_at
+        or args.finished_at
+        or args.duration_secs is not None
+        or args.queue_secs is not None
+        or args.target_mib is not None
+        or args.measure_target
+    ):
+        print("verify-plan: --cancel cannot be combined with timestamp, duration, queue, or target flags", file=sys.stderr)
+        return 2
 
     started_dt = workflow_metrics.parse_iso_utc(args.started_at) if args.started_at else None
     finished_dt = workflow_metrics.parse_iso_utc(args.finished_at) if args.finished_at else None
@@ -1734,6 +2185,173 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 2
 
     now_epoch = time.time()
+    timer_key = f"timer:{args.phase}:r{args.round or ''}:k{args.key or ''}"
+
+    if args.cancel:
+        if not state_dir.is_dir():
+            if args.json:
+                print(json.dumps({"cancelled": False, "phase": args.phase, "round": args.round, "key": args.key}, indent=2, sort_keys=True))
+            else:
+                print(f"verify-plan: no open {args.phase} timer to cancel")
+            return 0
+        lock_fd = _acquire_record_lock(state_dir)
+        try:
+            open_phases = _load_open_phases(state_dir)
+            existed = timer_key in open_phases
+            if existed:
+                open_phases.pop(timer_key, None)
+                _save_open_phases(state_dir, open_phases)
+        finally:
+            _release_lock_fd(lock_fd)
+        if args.json:
+            print(json.dumps({"cancelled": existed, "phase": args.phase, "round": args.round, "key": args.key}, indent=2, sort_keys=True))
+        else:
+            print(f"verify-plan: {'cancelled open' if existed else 'no open'} {args.phase} timer")
+        return 0
+
+    if args.begin:
+        _ensure_private_dir(state_dir)
+        lock_fd = _acquire_record_lock(state_dir)
+        try:
+            target_dir = _target_dir(root)
+            _load_or_init_task_meta(
+                state_dir,
+                task_id=task_id,
+                target_dir=target_dir,
+                concurrency=args.concurrency,
+                tier=args.tier,
+                branch=branch_name,
+            )
+            existing_closed = _find_duplicate_record_event(
+                _read_jsonl(state_dir / "events.jsonl"),
+                phase=args.phase,
+                idem_key=timer_key,
+                bare_start=False,
+                bare_end=False,
+                started_epoch=None,
+                finished_epoch=None,
+                round_num=args.round,
+            )
+            if existing_closed is not None:
+                if args.json:
+                    print(json.dumps({**existing_closed, "already_recorded": True}, indent=2, sort_keys=True))
+                else:
+                    print(f"verify-plan: {args.phase} timer already completed (idempotent no-op)")
+                return 0
+            open_phases = _load_open_phases(state_dir)
+            if timer_key in open_phases:
+                entry = open_phases[timer_key]
+                already_open = True
+            else:
+                s_epoch = round(started_dt.timestamp() if started_dt is not None else now_epoch, 3)
+                target_bytes = _resolve_target_bytes(args, target_dir)
+                entry = {
+                    "schema_version": SCHEMA_VERSION,
+                    "phase": args.phase,
+                    "round": args.round,
+                    "key": args.key,
+                    "started_epoch": s_epoch,
+                    "concurrency": args.concurrency,
+                    "tier": args.tier,
+                    "target_bytes": target_bytes,
+                    "recorded_at": _utc_now(),
+                }
+                open_phases[timer_key] = entry
+                _save_open_phases(state_dir, open_phases)
+                if target_bytes is not None:
+                    _append_private_jsonl(
+                        state_dir / "target_samples.jsonl",
+                        {"ts": s_epoch, "bytes": target_bytes, "tag": f"{args.phase}_begin"},
+                    )
+                already_open = False
+        finally:
+            _release_lock_fd(lock_fd)
+        if args.json:
+            print(json.dumps({**entry, "already_open": already_open}, indent=2, sort_keys=True))
+        else:
+            print(f"verify-plan: {'kept existing' if already_open else 'started'} {args.phase} timer")
+        return 0
+
+    if args.end:
+        if not state_dir.is_dir():
+            print(
+                f"verify-plan: no open {args.phase} timer found in {state_dir}; start with --begin first",
+                file=sys.stderr,
+            )
+            return 2
+        lock_fd = _acquire_record_lock(state_dir)
+        try:
+            open_phases = _load_open_phases(state_dir)
+            existing_closed = _find_duplicate_record_event(
+                _read_jsonl(state_dir / "events.jsonl"),
+                phase=args.phase,
+                idem_key=timer_key,
+                bare_start=False,
+                bare_end=False,
+                started_epoch=None,
+                finished_epoch=None,
+                round_num=args.round,
+            )
+            if existing_closed is not None:
+                if timer_key in open_phases:
+                    open_phases.pop(timer_key, None)
+                    _save_open_phases(state_dir, open_phases)
+                if args.json:
+                    print(json.dumps({**existing_closed, "deduplicated": True}, indent=2, sort_keys=True))
+                else:
+                    print(f"verify-plan: {args.phase} event already recorded (duration={existing_closed.get('duration_secs')}s)")
+                return 0
+            entry = open_phases.get(timer_key)
+            if entry is None or not isinstance(entry.get("started_epoch"), (int, float)):
+                print(
+                    f"verify-plan: no open {args.phase} timer found for round={args.round} key={args.key}; start with --begin first",
+                    file=sys.stderr,
+                )
+                return 2
+            s_epoch = float(entry["started_epoch"])
+            e_epoch = finished_dt.timestamp() if finished_dt is not None else now_epoch
+            if e_epoch < s_epoch:
+                print("verify-plan: --finished-at cannot be earlier than timer start", file=sys.stderr)
+                return 2
+            target_dir = _target_dir(root)
+            eff_conc = args.concurrency if args.concurrency is not None else entry.get("concurrency")
+            eff_tier = args.tier if args.tier is not None else entry.get("tier")
+            _load_or_init_task_meta(
+                state_dir,
+                task_id=task_id,
+                target_dir=target_dir,
+                concurrency=eff_conc,
+                tier=eff_tier,
+                branch=branch_name,
+            )
+            target_bytes = _resolve_target_bytes(args, target_dir)
+            event = {
+                "schema_version": SCHEMA_VERSION,
+                "kind": "phase",
+                "phase": args.phase,
+                "started_epoch": round(s_epoch, 3),
+                "finished_epoch": round(e_epoch, 3),
+                "duration_secs": round(e_epoch - s_epoch, 3),
+                "round": args.round,
+                "queue_secs": args.queue_secs,
+                "concurrency": eff_conc,
+                "tier": eff_tier,
+                "target_bytes": target_bytes,
+                "idempotency_key": timer_key,
+                "recorded_at": _utc_now(),
+            }
+            _append_private_jsonl(state_dir / "events.jsonl", event)
+            open_phases.pop(timer_key, None)
+            _save_open_phases(state_dir, open_phases)
+        finally:
+            _release_lock_fd(lock_fd)
+        if args.json:
+            print(json.dumps(event, indent=2, sort_keys=True))
+        else:
+            print(f"verify-plan: recorded {args.phase} event (duration={event['duration_secs']}s)")
+        return 0
+
+    bare_call = args.started_at is None and args.finished_at is None and args.duration_secs is None
     s_epoch = started_dt.timestamp() if started_dt is not None else None
     e_epoch = finished_dt.timestamp() if finished_dt is not None else None
     if s_epoch is not None and e_epoch is None and args.duration_secs is not None:
@@ -1755,7 +2373,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         else:
             print(
                 f"verify-plan: phase {args.phase!r} requires a complete interval "
-                "(--started-at and --finished-at, or --duration-secs)",
+                "(--started-at and --finished-at, or --duration-secs, or --begin/--end)",
                 file=sys.stderr,
             )
             return 2
@@ -1781,7 +2399,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         if s_epoch is None or e_epoch is None:
             print(
                 f"verify-plan: phase {args.phase!r} requires a complete interval "
-                "(--started-at and --finished-at, or --duration-secs)",
+                "(--started-at and --finished-at, or --duration-secs, or --begin/--end)",
                 file=sys.stderr,
             )
             return 2
@@ -1791,36 +2409,68 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 2
 
     _ensure_private_dir(state_dir)
-    target_dir = _target_dir(root)
-    _load_or_init_task_meta(
-        state_dir,
-        task_id=task_id,
-        target_dir=target_dir,
-        concurrency=args.concurrency,
-        tier=args.tier,
-    )
+    lock_fd = _acquire_record_lock(state_dir)
+    try:
+        target_dir = _target_dir(root)
+        _load_or_init_task_meta(
+            state_dir,
+            task_id=task_id,
+            target_dir=target_dir,
+            concurrency=args.concurrency,
+            tier=args.tier,
+            branch=branch_name,
+        )
 
-    target_bytes: int | None = None
-    if args.target_mib is not None:
-        target_bytes = int(round(float(args.target_mib) * 1024 * 1024))
-    elif args.measure_target:
-        target_bytes = _measure_target_bytes(target_dir)
+        target_bytes = _resolve_target_bytes(args, target_dir)
 
-    event: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "phase",
-        "phase": args.phase,
-        "started_epoch": round(s_epoch, 3) if s_epoch is not None else None,
-        "finished_epoch": round(e_epoch, 3) if e_epoch is not None else None,
-        "duration_secs": round(e_epoch - s_epoch, 3) if (s_epoch is not None and e_epoch is not None) else args.duration_secs,
-        "round": args.round,
-        "queue_secs": args.queue_secs,
-        "concurrency": args.concurrency,
-        "tier": args.tier,
-        "target_bytes": target_bytes,
-        "recorded_at": _utc_now(),
-    }
-    _append_private_jsonl(state_dir / "events.jsonl", event)
+        s_rounded = round(s_epoch, 3) if s_epoch is not None else None
+        e_rounded = round(e_epoch, 3) if e_epoch is not None else None
+        duration_only = args.started_at is None and args.finished_at is None and args.duration_secs is not None
+        if args.key is not None:
+            idem_key: str | None = f"key:{args.phase}:r{args.round or ''}:k{args.key}"
+        elif duration_only:
+            idem_key = f"dur:{args.phase}:r{args.round or ''}:d{round(float(args.duration_secs), 3)}"
+        else:
+            idem_key = None
+        existing = _find_duplicate_record_event(
+            _read_jsonl(state_dir / "events.jsonl"),
+            phase=args.phase,
+            idem_key=idem_key,
+            bare_start=bare_call and args.phase in workflow_metrics.START_BOUNDARY_PHASES,
+            bare_end=bare_call and args.phase in workflow_metrics.END_BOUNDARY_PHASES,
+            started_epoch=s_rounded,
+            finished_epoch=e_rounded,
+            round_num=args.round,
+        )
+        if existing is not None:
+            if args.json:
+                print(json.dumps({**existing, "deduplicated": True}, indent=2, sort_keys=True))
+            else:
+                dur_txt = f"duration={existing['duration_secs']}s" if existing.get("duration_secs") is not None else "point marker"
+                key_hint = " (pass --key <id> or --round <n> to record a distinct interval)" if duration_only and args.key is None else ""
+                print(f"verify-plan: {args.phase} event already recorded ({dur_txt}){key_hint}")
+            return 0
+
+        event: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "phase",
+            "phase": args.phase,
+            "started_epoch": s_rounded,
+            "finished_epoch": e_rounded,
+            "duration_secs": round(e_epoch - s_epoch, 3) if (s_epoch is not None and e_epoch is not None) else args.duration_secs,
+            "round": args.round,
+            "queue_secs": args.queue_secs,
+            "concurrency": args.concurrency,
+            "tier": args.tier,
+            "target_bytes": target_bytes,
+            "recorded_at": _utc_now(),
+        }
+        if idem_key is not None:
+            event["idempotency_key"] = idem_key
+        _append_private_jsonl(state_dir / "events.jsonl", event)
+    finally:
+        _release_lock_fd(lock_fd)
+
     if args.json:
         print(json.dumps(event, indent=2, sort_keys=True))
     else:
@@ -1857,10 +2507,16 @@ def _live_plan_evaluation(root: Path, state_dir: Path, task_id: str) -> tuple[li
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    root, task_id = args.root.resolve(), args.task or "default"
-    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
+    root = args.root.resolve()
+    try:
+        task_id, state_dir, _ = _resolve_task_context(
+            root, task=args.task, branch=args.branch, state_dir=args.state_dir
+        )
+    except ValueError as exc:
+        print(f"verify-plan: {exc}", file=sys.stderr)
+        return 2
     if not state_dir.is_dir():
-        print(json.dumps({"state_dir": str(state_dir), "exists": False, "runner_active": False, "steps": []}, indent=2) if args.json else f"verify-plan: no recorded state in {state_dir}")
+        print(json.dumps({"task_id": task_id, "state_dir": str(state_dir), "exists": False, "runner_active": False, "steps": []}, indent=2) if args.json else f"verify-plan: no recorded state in {state_dir}")
         return 0
     runner_active, statuses = _is_lock_held(state_dir / "run.lock"), _collect_all_step_statuses(state_dir)
     planned_steps, expected_fps, live_snapshot = _live_plan_evaluation(root, state_dir, task_id)
@@ -1971,12 +2627,318 @@ def _metrics_plan_evaluation(
     return steps, expected_fps, live_snapshot
 
 
+def _atomic_write_text_preserve_mode(path: Path, text: str) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    encoded = text.encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(encoded)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+PR_METRICS_GRAPHQL_QUERY = (
+    "query($owner:String!,$repo:String!,$n:Int!){"
+    "repository(owner:$owner,name:$repo){"
+    "pullRequest(number:$n){"
+    "number url state body headRefName headRefOid viewerDidAuthor "
+    "commits(last:1){nodes{commit{oid tree{oid}}}}"
+    "}}}"
+)
+
+
+def _fetch_pr_for_metrics(root: Path, pr_number: int) -> dict[str, Any]:
+    proc = subprocess.run(
+        [
+            "gh",
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "repo={repo}",
+            "-F",
+            f"n={pr_number}",
+            "-f",
+            f"query={PR_METRICS_GRAPHQL_QUERY}",
+        ],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"gh api graphql for PR #{pr_number} failed (exit {proc.returncode})")
+    envelope = json.loads(proc.stdout)
+    if not isinstance(envelope, dict):
+        raise RuntimeError(f"unexpected gh api graphql response for PR #{pr_number}")
+    if envelope.get("errors"):
+        raise RuntimeError(f"gh api graphql returned errors for PR #{pr_number}: {envelope['errors']}")
+    repo_obj = (envelope.get("data") or {}).get("repository") if isinstance(envelope.get("data"), dict) else None
+    pr = repo_obj.get("pullRequest") if isinstance(repo_obj, dict) else None
+    if not isinstance(pr, dict):
+        raise RuntimeError(f"PR #{pr_number} not found in repository")
+    head_tree_oid: str | None = None
+    commits = pr.get("commits")
+    nodes = commits.get("nodes") if isinstance(commits, dict) else None
+    if isinstance(nodes, list) and nodes:
+        commit = nodes[-1].get("commit") if isinstance(nodes[-1], dict) else None
+        tree = commit.get("tree") if isinstance(commit, dict) else None
+        if (
+            isinstance(commit, dict)
+            and isinstance(tree, dict)
+            and commit.get("oid") == pr.get("headRefOid")
+            and isinstance(tree.get("oid"), str)
+        ):
+            head_tree_oid = tree["oid"]
+    return {
+        "number": pr.get("number"),
+        "url": pr.get("url"),
+        "state": pr.get("state"),
+        "body": pr.get("body") if isinstance(pr.get("body"), str) else "",
+        "headRefName": pr.get("headRefName"),
+        "headRefOid": pr.get("headRefOid"),
+        "headTreeOid": head_tree_oid,
+        "viewerDidAuthor": pr.get("viewerDidAuthor"),
+    }
+
+
+def _apply_pr_body_update(root: Path, state_dir: Path, pr_number: int, new_body: str) -> None:
+    _ensure_private_dir(state_dir)
+    fd, tmp_name = tempfile.mkstemp(prefix=".pr-body-", suffix=".md", dir=state_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        encoded = new_body.encode("utf-8")
+        view = memoryview(encoded)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        proc = subprocess.run(
+            ["gh", "pr", "edit", str(pr_number), "--body-file", str(tmp_path)],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"gh pr edit {pr_number} failed (exit {proc.returncode})")
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            tmp_path.unlink()
+
+
+def _resolve_target_bytes(args: argparse.Namespace, target_dir: Path) -> int | None:
+    if args.target_mib is not None:
+        return int(round(float(args.target_mib) * 1024 * 1024))
+    if args.measure_target:
+        return _measure_target_bytes(target_dir)
+    return None
+
+
+def _sync_pr_metrics(
+    *,
+    root: Path,
+    state_dir: Path,
+    task_id: str,
+    branch_name: str | None,
+    pr_number: int,
+    comment: str,
+    has_confirmed_steps: bool,
+    post_merge: bool,
+    apply: bool,
+) -> tuple[int, dict[str, Any]]:
+    meta_path = state_dir / "task_meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file() and not meta_path.is_symlink():
+        with suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+    _, _, saved_plan = _saved_plan_evaluation(state_dir, task_id)
+    if not meta and saved_plan is None:
+        print(
+            f"verify-plan: refusing to update PR #{pr_number}: no recorded task evidence in {state_dir}",
+            file=sys.stderr,
+        )
+        return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "missing_task_evidence"}
+
+    expected_branch = meta.get("branch") or (branch_name if not post_merge else None)
+    if not isinstance(expected_branch, str) or not expected_branch:
+        print(
+            f"verify-plan: refusing to update PR #{pr_number}: task has no recorded branch identity (pass --branch or record inside feature branch)",
+            file=sys.stderr,
+        )
+        return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "missing_branch_identity"}
+
+    saved_pr = meta.get("pr_number")
+    if isinstance(saved_pr, int) and saved_pr != pr_number:
+        print(
+            f"verify-plan: refusing to update PR #{pr_number}: task is already bound to PR #{saved_pr}",
+            file=sys.stderr,
+        )
+        return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "pr_number_mismatch"}
+
+    try:
+        pr = _fetch_pr_for_metrics(root, pr_number)
+    except (OSError, RuntimeError, json.JSONDecodeError) as exc:
+        print(f"verify-plan: could not inspect PR #{pr_number}: {exc}", file=sys.stderr)
+        return 1, {"pr": pr_number, "changed": False, "applied": False, "reason": "gh_view_failed"}
+
+    if pr.get("viewerDidAuthor") is not True:
+        print(
+            f"verify-plan: refusing to update PR #{pr_number}: authenticated viewer is not the PR author",
+            file=sys.stderr,
+        )
+        return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "not_pr_author"}
+
+    pr_branch = pr.get("headRefName")
+    if pr_branch != expected_branch:
+        print(
+            f"verify-plan: refusing to update PR #{pr_number}: PR head branch {pr_branch!r} != task branch {expected_branch!r}",
+            file=sys.stderr,
+        )
+        return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "branch_mismatch"}
+
+    if post_merge and pr.get("state") != "MERGED":
+        print(
+            f"verify-plan: refusing --post-merge update on PR #{pr_number}: PR state is {pr.get('state')!r}, expected 'MERGED'",
+            file=sys.stderr,
+        )
+        return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "pr_not_merged"}
+
+    saved_snap = saved_plan.get("snapshot") if isinstance(saved_plan, dict) else None
+    saved_tree = saved_snap.get("head_tree_oid") if isinstance(saved_snap, dict) else None
+    pr_head_oid = pr.get("headRefOid")
+    if has_confirmed_steps:
+        if not isinstance(saved_tree, str) or not saved_tree:
+            print(
+                f"verify-plan: refusing to update PR #{pr_number}: saved plan has no verified tree OID",
+                file=sys.stderr,
+            )
+            return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "tree_unverified"}
+        resolved_pr_tree = pr.get("headTreeOid") if isinstance(pr.get("headTreeOid"), str) and pr.get("headTreeOid") else None
+        if resolved_pr_tree is None and isinstance(pr_head_oid, str) and pr_head_oid:
+            probe = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{pr_head_oid}^{{tree}}"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                resolved_pr_tree = probe.stdout.strip()
+        if resolved_pr_tree is None:
+            print(
+                f"verify-plan: refusing to update PR #{pr_number}: could not verify PR head tree OID from GitHub or local git",
+                file=sys.stderr,
+            )
+            return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "tree_unverified"}
+        if resolved_pr_tree != saved_tree:
+            print(
+                f"verify-plan: refusing to update PR #{pr_number}: PR head tree does not match verified plan tree",
+                file=sys.stderr,
+            )
+            return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "tree_mismatch"}
+
+    current_body = pr.get("body") if isinstance(pr.get("body"), str) else ""
+    existing_live = workflow_metrics.parse_mdk_metrics(current_body, live_only=True)
+    proposed_live = workflow_metrics.parse_mdk_metrics(comment, live_only=True) or {}
+    if existing_live:
+        protected_keys = (
+            "build_secs",
+            "test_secs",
+            "check_secs",
+            "review_rounds",
+            "review_secs",
+            "local_elapsed_secs",
+            "total_secs",
+            "active_secs",
+            "queue_secs",
+            "first_feedback_secs",
+            "spent_wall_secs",
+            "cpu_secs",
+            "spent_cpu_secs",
+            "peak_mem_mib",
+            "target_peak_mib",
+            "target_growth_mib",
+            "target_lifetime_secs",
+            "target_gib_hours",
+        )
+        erased = [k for k in protected_keys if existing_live.get(k) is not None and proposed_live.get(k) is None]
+        if erased:
+            print(
+                f"verify-plan: refusing to update PR #{pr_number}: proposed metrics would erase previously measured field(s): {', '.join(erased)}",
+                file=sys.stderr,
+            )
+            return 2, {
+                "pr": pr_number,
+                "changed": False,
+                "applied": False,
+                "reason": "would_erase_measured_metrics",
+                "erased_fields": erased,
+            }
+
+    new_body, changed = workflow_metrics.upsert_mdk_metrics_comment(current_body, comment)
+    if not changed:
+        _load_or_init_task_meta(state_dir, task_id=task_id, target_dir=_target_dir(root), pr_number=pr_number)
+        return 0, {"pr": pr_number, "changed": False, "applied": False, "reason": "already_up_to_date"}
+
+    if not apply:
+        return 0, {"pr": pr_number, "changed": True, "applied": False, "reason": "dry_run_pass_apply"}
+
+    try:
+        _apply_pr_body_update(root, state_dir, pr_number, new_body)
+    except (OSError, RuntimeError) as exc:
+        print(f"verify-plan: failed to update PR #{pr_number}: {exc}", file=sys.stderr)
+        return 1, {"pr": pr_number, "changed": True, "applied": False, "reason": "gh_edit_failed"}
+
+    _load_or_init_task_meta(state_dir, task_id=task_id, target_dir=_target_dir(root), pr_number=pr_number)
+    return 0, {"pr": pr_number, "changed": True, "applied": True, "reason": "updated"}
+
+
 def cmd_metrics(args: argparse.Namespace) -> int:
     if args.concurrency is not None and args.concurrency < 1:
         print("verify-plan: --concurrency must be >= 1", file=sys.stderr)
         return 2
-    root, task_id = args.root.resolve(), args.task or "default"
-    state_dir = args.state_dir.resolve() if args.state_dir else _default_state_dir(root, task_id)
+    if args.apply and args.pr is None:
+        print("verify-plan: --apply requires --pr <number>", file=sys.stderr)
+        return 2
+    if args.body_file is not None and args.pr is not None:
+        print("verify-plan: pass either --body-file or --pr, not both", file=sys.stderr)
+        return 2
+    if args.pr is not None and args.pr < 1:
+        print("verify-plan: --pr must be >= 1", file=sys.stderr)
+        return 2
+
+    root = args.root.resolve()
+    try:
+        task_id, state_dir, branch_name = _resolve_task_context(
+            root, task=args.task, branch=args.branch, state_dir=args.state_dir
+        )
+    except ValueError as exc:
+        print(f"verify-plan: {exc}", file=sys.stderr)
+        return 2
+
     if args.post_merge:
         events = _read_jsonl(state_dir / "events.jsonl")
         if not workflow_metrics._has_valid_terminal_boundary(events):
@@ -1985,6 +2947,7 @@ def cmd_metrics(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+
     planned_steps, expected_fps, _ = _metrics_plan_evaluation(root, state_dir, task_id, post_merge=args.post_merge)
     summary = _compute_metrics_summary(
         state_dir,
@@ -1994,6 +2957,38 @@ def cmd_metrics(args: argparse.Namespace) -> int:
         concurrency_override=args.concurrency,
         tier_override=args.tier,
     )
+
+    if args.body_file is not None:
+        body_path = args.body_file.expanduser()
+        if body_path.is_symlink() or not body_path.is_file():
+            print(f"verify-plan: --body-file must point to an existing regular file: {body_path}", file=sys.stderr)
+            return 2
+        old_body = body_path.read_bytes().decode("utf-8")
+        new_body, changed = workflow_metrics.upsert_mdk_metrics_comment(old_body, summary["mdk_metrics_comment"])
+        if changed:
+            _atomic_write_text_preserve_mode(body_path, new_body)
+        summary["body_file_update"] = {"changed": changed}
+
+    if args.pr is not None:
+        rc, pr_update = _sync_pr_metrics(
+            root=root,
+            state_dir=state_dir,
+            task_id=task_id,
+            branch_name=branch_name,
+            pr_number=args.pr,
+            comment=summary["mdk_metrics_comment"],
+            has_confirmed_steps=summary["completed_planned_steps"] > 0,
+            post_merge=args.post_merge,
+            apply=args.apply,
+        )
+        summary["pr_update"] = pr_update
+        if args.json:
+            print(json.dumps(summary, indent=2, sort_keys=True))
+        elif rc == 0:
+            print(summary["mdk_metrics_comment"])
+            print(f"verify-plan: PR #{args.pr} ({pr_update['reason']})", file=sys.stderr)
+        return rc
+
     print(json.dumps(summary, indent=2, sort_keys=True) if args.json else summary["mdk_metrics_comment"])
     return 0
 
@@ -2010,7 +3005,8 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--root", type=Path, default=ROOT)
-        p.add_argument("--task", default=None if name == "plan" else "default")
+        p.add_argument("--task", default=None)
+        p.add_argument("--branch", default=None, help="Derive task identity from this branch name (for post-merge lookup after worktree removal).")
         p.add_argument("--state-dir", type=Path, default=None)
         p.add_argument("--json", action="store_true")
         if name in ("plan", "run"):
@@ -2018,6 +3014,10 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--full", action="store_true")
         if name == "plan":
             p.add_argument("--intended-path", action="append", default=None)
+            p.add_argument("--start", action="store_true", help="Initialize external task state and record an idempotent `plan` start boundary.")
+            p.add_argument("--reset", action="store_true", help="Reset prior state for this task/branch when reusing a branch name (requires --start).")
+            p.add_argument("--concurrency", type=int, default=None)
+            p.add_argument("--tier", choices=workflow_metrics.KNOWN_TIERS, default=None)
         if name == "run":
             p.add_argument("--resume", action="store_true")
             p.add_argument("--require-clean", action="store_true")
@@ -2029,7 +3029,16 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--phase", required=True, choices=workflow_metrics.LIFECYCLE_PHASES)
             p.add_argument("--started-at", default=None)
             p.add_argument("--finished-at", default=None)
-            p.add_argument("--duration-secs", type=float, default=None)
+            p.add_argument(
+                "--duration-secs",
+                type=float,
+                default=None,
+                help="Duration in seconds (without timestamps, retries with identical phase/round/duration collapse unless --key is set).",
+            )
+            p.add_argument("--begin", action="store_true", help="Start a private phase timer (idempotent; writes nothing to events.jsonl until --end).")
+            p.add_argument("--end", action="store_true", help="Stop a phase timer started with --begin and record the complete interval once.")
+            p.add_argument("--cancel", action="store_true", help="Discard an open phase timer started with --begin without recording a duration.")
+            p.add_argument("--key", default=None, help="Optional idempotency/seat key to deduplicate retries or separate parallel review seats.")
             p.add_argument("--round", type=int, default=None)
             p.add_argument("--queue-secs", type=float, default=None)
             p.add_argument("--concurrency", type=int, default=None)
@@ -2047,6 +3056,23 @@ def build_parser() -> argparse.ArgumentParser:
                     "checksums after merge/cleanup (works after worktree removal; does not re-verify "
                     "against the deleted checkout, so run verification on the final commit before merging)."
                 ),
+            )
+            p.add_argument(
+                "--body-file",
+                type=Path,
+                default=None,
+                help="Insert or update the single `<!-- mdk-metrics: ... -->` comment in a local PR body Markdown file.",
+            )
+            p.add_argument(
+                "--pr",
+                type=int,
+                default=None,
+                help="Inspect (or with --apply, update) the `<!-- mdk-metrics: ... -->` comment on your own GitHub PR.",
+            )
+            p.add_argument(
+                "--apply",
+                action="store_true",
+                help="Explicitly authorize updating the PR body via `gh pr edit` when combined with --pr (default is dry-run).",
             )
         p.set_defaults(func=fn)
     return parser

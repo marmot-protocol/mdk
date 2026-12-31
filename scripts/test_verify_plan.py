@@ -195,6 +195,16 @@ class PlannerContractTests(unittest.TestCase):
             "just tla-liveness tla-liveness-counterexample", "just simulator-smoke", "just tamarin",
         } <= not_run)
 
+        agent_docs = verify_plan.build_plan(
+            root=REPO_ROOT,
+            files=[".agents/land-change.md", "crates/marmot-app/AGENTS.md"],
+            metadata=WORKSPACE,
+            features=FEATURES,
+            full=False,
+            base="origin/master",
+        )
+        self.assertIn("just agent-rules-gate", {g["gate"] for g in agent_docs["additional_gates_not_run"]})
+
         sim_only = verify_plan.build_plan(
             root=REPO_ROOT,
             files=["crates/cgka-conformance-simulator/src/lib.rs"],
@@ -1436,6 +1446,530 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertEqual(len(set(aids)), 4)
         self.assertEqual(summary2["metrics"]["spent"]["total_attempts"], 4)
         self.assertEqual(summary2["metrics"]["spent"]["superseded_attempts"], 1)
+
+    def test_end_to_end_worktree_lifecycle_retries_cancellation_concurrency_and_post_merge(self) -> None:
+        """Exercise full #5364 lifecycle with temporary fixtures:
+        - Auto branch-scoped external XDG state (no manual --task / --state-dir flags)
+        - Concurrent linked git worktrees isolated with zero collision
+        - Idempotent `plan --start`, `record --begin/--end/--cancel`, and bare boundary retries
+        - Interruption/cancellation + `--resume`, signed same-tree trailer amend, and non-clobbering `plan`
+        - Missing evidence preserving `null` unknowns and refusing blind PR edits
+        - Local `--body-file` update, worktree removal, and opt-in post-merge `--pr --apply` backfill
+          with ownership/state/tree guards, privacy preservation, and idempotent retry (no duplicate edits)
+        """
+        xdg_home = self.tmp / "xdg-state"
+        main_fixture = self.tmp / "main-fixture"
+        main_fixture.mkdir()
+        main_repo = _init_temp_repo(main_fixture, create_target=False)
+        wt_a = self.tmp / "wt-alpha"
+        wt_b = self.tmp / "wt-beta"
+        _git(main_repo, "worktree", "add", "-b", "fix/app-alpha", str(wt_a), "base-ref")
+        _git(main_repo, "worktree", "add", "-b", "fix/app-beta", str(wt_b), "base-ref")
+
+        def _fake_plan_for(repo_dir: Path, steps: list[dict]) -> dict:
+            return {
+                "schema_version": verify_plan.SCHEMA_VERSION,
+                "base_ref": "base-ref",
+                "full": False,
+                "workload": "app",
+                "files": verify_plan.git_changed_files(repo_dir, "base-ref"),
+                "raw_changed_crates": ["marmot-app"],
+                "direct_test_crates": ["marmot-app"],
+                "reverse_dependent_check_crates": [],
+                "needs_c_host_tools": False,
+                "touches_core_stack": True,
+                "indicated_test_owners": [],
+                "path_drift": None,
+                "steps": steps,
+                "additional_gates_not_run": [],
+                "judgments": [],
+            }
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_home), "GITHUB_TOKEN": "ghp_DO_NOT_LEAK"}, clear=False),
+            mock.patch.object(verify_plan, "cargo_metadata_no_deps", return_value=WORKSPACE),
+            mock.patch.object(verify_plan, "compute_tools_fingerprint", return_value="tools-v1"),
+        ):
+            # 1. Start work in BOTH concurrent worktrees without passing --task or --state-dir.
+            buf_pa1, buf_pa2, buf_pb = io.StringIO(), io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", buf_pa1):
+                self.assertEqual(
+                    verify_plan.main(["plan", "--root", str(wt_a), "--base", "base-ref", "--start",
+                                      "--intended-path", "crates/marmot-app/src/external_signer.rs", "--json"]),
+                    0,
+                )
+            with mock.patch("sys.stdout", buf_pa2):
+                self.assertEqual(
+                    verify_plan.main(["plan", "--root", str(wt_a), "--base", "base-ref", "--start",
+                                      "--intended-path", "crates/marmot-app/src/external_signer.rs", "--json"]),
+                    0,
+                )
+            with mock.patch("sys.stdout", buf_pb):
+                self.assertEqual(
+                    verify_plan.main(["plan", "--root", str(wt_b), "--base", "base-ref", "--start",
+                                      "--intended-path", "crates/marmot-app/src/external_signer.rs", "--json"]),
+                    0,
+                )
+            pa1 = json.loads(buf_pa1.getvalue())
+            pa2 = json.loads(buf_pa2.getvalue())
+            pb = json.loads(buf_pb.getvalue())
+            self.assertTrue(pa1["start_recorded"])
+            self.assertFalse(pa2["start_recorded"])  # idempotent retry!
+            self.assertEqual(pa1["task_id"], pa2["task_id"])
+            self.assertEqual(pa1["state_dir"], pa2["state_dir"])
+            self.assertNotEqual(pa1["state_dir"], pb["state_dir"])  # concurrent worktrees isolated!
+            state_a = Path(pa1["state_dir"])
+            state_b = Path(pb["state_dir"])
+            self.assertTrue(state_a.is_relative_to(xdg_home))
+            self.assertEqual(stat.S_IMODE(state_a.stat().st_mode), 0o700)
+            self.assertEqual(len(verify_plan._read_jsonl(state_a / "events.jsonl")), 1)  # no duplicate plan start!
+
+            # 2. Edit & commit in wt_a (create target/ to verify target growth & post-cleanup lifetime).
+            (wt_a / "target").mkdir()
+            (wt_a / "target" / "blob.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+            (wt_a / "crates" / "marmot-app" / "src" / "external_signer.rs").write_text(
+                "pub fn f() -> u32 { 42 }\n#[cfg(test)]\nmod tests {}\n", encoding="utf-8"
+            )
+            _git(wt_a, "add", ".")
+            _git(wt_a, "commit", "-m", "fix(marmot-app): alpha change")
+
+            # Run step 1 + fail step 2, then fix step 2 and `--resume` (no --task / --state-dir needed!).
+            counter_a = self.tmp / "counter-a.log"
+            fail_steps = _fake_steps(counter_a, step2_code="import sys; sys.exit(1)")
+            pass_steps = _fake_steps(counter_a)
+            with mock.patch.object(verify_plan, "build_plan", return_value=_fake_plan_for(wt_a, fail_steps)), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["run", "--root", str(wt_a), "--base", "base-ref", "--require-clean", "--json"]), 1)
+            counter_a.write_text("", encoding="utf-8")
+            with mock.patch.object(verify_plan, "build_plan", return_value=_fake_plan_for(wt_a, pass_steps)), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["run", "--root", str(wt_a), "--base", "base-ref", "--resume", "--require-clean", "--json"]), 0)
+            # Step 1 (`fmt-check`) was resumed, only steps 2 & 3 executed.
+            self.assertEqual(counter_a.read_text(encoding="utf-8").splitlines(), ["clippy-default:marmot-app", "dependents-nextest"])
+
+            # 3. Review timing with `--begin` / `--end` / `--cancel` and retry idempotency:
+            #    - Cancelled open timer leaves events.jsonl untouched (preserves unknown if never finished).
+            #    - Parallel seats (`--key codex`, `--key claude`) in round 1 merge overlap without double-counting.
+            #    - Retrying `--begin` or `--end` produces ZERO duplicate records in events.jsonl.
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "9", "--begin"]), 0)
+                self.assertEqual(verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "9", "--cancel"]), 0)
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "9", "--end"]), 2)
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "1", "--key", "codex",
+                                      "--begin", "--started-at", "2026-12-31T10:00:00Z"]),
+                    0,
+                )
+                # Retry `--begin` preserves original start timestamp and does not duplicate.
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "1", "--key", "codex",
+                                      "--begin", "--started-at", "2026-12-31T10:00:30Z"]),
+                    0,
+                )
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "1", "--key", "claude",
+                                      "--begin", "--started-at", "2026-12-31T10:00:20Z"]),
+                    0,
+                )
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "1", "--key", "codex",
+                                      "--end", "--finished-at", "2026-12-31T10:01:00Z"]),
+                    0,
+                )
+                # Retry `--end` is idempotent (no duplicate event, exit 0).
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "1", "--key", "codex",
+                                      "--end", "--finished-at", "2026-12-31T10:02:00Z"]),
+                    0,
+                )
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(wt_a), "--phase", "review", "--round", "1", "--key", "claude",
+                                      "--end", "--finished-at", "2026-12-31T10:01:20Z"]),
+                    0,
+                )
+            review_evs = [e for e in verify_plan._read_jsonl(state_a / "events.jsonl") if e.get("phase") == "review"]
+            self.assertEqual(len(review_evs), 2)
+
+            # 4. Dirty-tree `plan` preview AND signed same-tree trailer amend + `plan --start`
+            #    MUST NOT clobber confirmed clean `plan.json` metrics!
+            src_a = wt_a / "crates" / "marmot-app" / "src" / "external_signer.rs"
+            orig_src_a = src_a.read_bytes()
+            src_a.write_bytes(orig_src_a + b"// temporary dirty preview\n")
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["plan", "--root", str(wt_a), "--base", "base-ref", "--start"]), 0)
+            src_a.write_bytes(orig_src_a)
+            buf_after_dirty = io.StringIO()
+            with mock.patch("sys.stdout", buf_after_dirty):
+                self.assertEqual(verify_plan.main(["metrics", "--root", str(wt_a), "--json"]), 0)
+            self.assertEqual(json.loads(buf_after_dirty.getvalue())["completed_planned_steps"], 3)
+
+            _git(wt_a, "commit", "--amend", "-m", "fix(marmot-app): alpha change\n\nLocal-Checks: verify_plan\nRelease-Impact: none")
+            amended_oid = _git(wt_a, "rev-parse", "HEAD").strip()
+            amended_tree_oid = _git(wt_a, "rev-parse", "HEAD^{tree}").strip()
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["plan", "--root", str(wt_a), "--base", "base-ref", "--start"]), 0)
+
+            # Update a local CRLF PR body file via `--body-file` (preserving CRLF bytes, prose & code fence; idempotent on retry).
+            body_file = self.tmp / "pr-body.md"
+            body_file.write_bytes(b"## Problem\r\nFixes alpha.\r\n\r\n```md\r\n<!-- mdk-metrics: {\"tier\":\"1\"} -->\r\n```\r\n")
+            buf_bf1, buf_bf2 = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", buf_bf1):
+                self.assertEqual(verify_plan.main(["metrics", "--root", str(wt_a), "--body-file", str(body_file), "--json"]), 0)
+            with mock.patch("sys.stdout", buf_bf2):
+                self.assertEqual(verify_plan.main(["metrics", "--root", str(wt_a), "--body-file", str(body_file), "--json"]), 0)
+            m_pre = json.loads(buf_bf1.getvalue())
+            m_pre_retry = json.loads(buf_bf2.getvalue())
+            self.assertTrue(m_pre["all_planned_steps_succeeded"])
+            self.assertEqual(m_pre["completed_planned_steps"], 3)
+            self.assertEqual(m_pre["timing"]["review_rounds"], 1)
+            self.assertEqual(m_pre["timing"]["review_secs"], 80.0)  # union of [0..60] & [20..80], not 60+60=120!
+            self.assertIsNone(m_pre["timing"]["total_secs"])
+            self.assertTrue(m_pre["body_file_update"]["changed"])
+            self.assertFalse(m_pre_retry["body_file_update"]["changed"])
+            self.assertIsNotNone(m_pre["local_checks"])
+            # Byte-level CRLF preservation through CLI `--body-file`.
+            body_raw = body_file.read_bytes()
+            self.assertIn(b"\r\n", body_raw)
+            self.assertNotIn(b"\n", body_raw.replace(b"\r\n", b""))
+            # Privacy: neither task_id, branch, state_dir, nor GITHUB_TOKEN ever enters published mdk_metrics or PR body.
+            body_text = body_raw.decode("utf-8")
+            for forbidden in ("ghp_DO_NOT_LEAK", "fix/app-alpha", str(xdg_home), pa1["task_id"]):
+                self.assertNotIn(forbidden, body_text)
+                self.assertNotIn(forbidden, m_pre["mdk_metrics_comment"])
+
+            # 5. Record merge before removing worktree (idempotent retry), remove wt_a completely, then finish from main_repo!
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["record", "--root", str(wt_a), "--phase", "merge", "--measure-target"]), 0)
+                self.assertEqual(verify_plan.main(["record", "--root", str(wt_a), "--phase", "merge", "--measure-target"]), 0)
+            merge_evs = [e for e in verify_plan._read_jsonl(state_a / "events.jsonl") if e.get("phase") == "merge"]
+            self.assertEqual(len(merge_evs), 1)
+
+            _git(main_repo, "worktree", "remove", "--force", str(wt_a))
+            self.assertFalse(wt_a.exists())
+
+            # Record cleanup from main_repo using ONLY `--branch fix/app-alpha` (zero manual state-dir!).
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(main_repo), "--branch", "fix/app-alpha", "--phase", "cleanup", "--target-mib", "0"]),
+                    0,
+                )
+                self.assertEqual(
+                    verify_plan.main(["record", "--root", str(main_repo), "--branch", "fix/app-alpha", "--phase", "cleanup", "--target-mib", "0"]),
+                    0,
+                )
+            cleanup_evs = [e for e in verify_plan._read_jsonl(state_a / "events.jsonl") if e.get("phase") == "cleanup"]
+            self.assertEqual(len(cleanup_evs), 1)
+
+            # 6. Post-merge `--pr` backfill safety & idempotency checks (real fake `gh` executable on PATH!):
+            pr_state_file = self.tmp / "fake-pr.json"
+            gh_log_file = self.tmp / "fake-gh-calls.jsonl"
+            pr_store = {
+                "number": 777,
+                "url": "https://github.com/marmot-protocol/mdk/pull/777",
+                "state": "MERGED",
+                "body": body_text,
+                "headRefName": "fix/app-alpha",
+                "headRefOid": amended_oid,
+                "headTreeOid": amended_tree_oid,
+                "viewerDidAuthor": True,
+            }
+            pr_state_file.write_text(json.dumps(pr_store), encoding="utf-8")
+            fake_bin = self.tmp / "fake-bin"
+            fake_bin.mkdir()
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, stat, sys\n"
+                f"state_path = pathlib.Path({str(pr_state_file)!r})\n"
+                f"log_path = pathlib.Path({str(gh_log_file)!r})\n"
+                "argv = sys.argv[1:]\n"
+                "with log_path.open('a', encoding='utf-8') as f: f.write(json.dumps(argv) + '\\n')\n"
+                "pr = json.loads(state_path.read_text(encoding='utf-8'))\n"
+                "if argv[:2] == ['api', 'graphql']:\n"
+                "  assert '-F' in argv and 'owner={owner}' in argv and 'repo={repo}' in argv\n"
+                "  tree_oid = pr.get('headTreeOid')\n"
+                "  nodes = [{'commit': {'oid': pr['headRefOid'], 'tree': {'oid': tree_oid}}}] if tree_oid else []\n"
+                "  resp = {'data': {'repository': {'pullRequest': {\n"
+                "    'number': pr['number'], 'url': pr['url'], 'state': pr['state'], 'body': pr['body'],\n"
+                "    'headRefName': pr['headRefName'], 'headRefOid': pr['headRefOid'],\n"
+                "    'viewerDidAuthor': pr['viewerDidAuthor'], 'commits': {'nodes': nodes}\n"
+                "  }}}}\n"
+                "  print(json.dumps(resp))\n"
+                "  sys.exit(0)\n"
+                "if argv[:2] == ['pr', 'edit']:\n"
+                "  idx = argv.index('--body-file')\n"
+                "  bf = pathlib.Path(argv[idx + 1])\n"
+                "  assert stat.S_IMODE(bf.stat().st_mode) == 0o600\n"
+                "  pr['body'] = bf.read_bytes().decode('utf-8')\n"
+                "  state_path.write_text(json.dumps(pr), encoding='utf-8')\n"
+                "  sys.exit(0)\n"
+                "sys.stderr.write(f'unexpected gh argv: {argv!r}\\n')\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o700)
+            fake_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            def _edit_count() -> int:
+                if not gh_log_file.is_file():
+                    return 0
+                return sum(1 for ln in gh_log_file.read_text(encoding="utf-8").splitlines() if json.loads(ln)[:2] == ["pr", "edit"])
+
+            with mock.patch.dict(os.environ, {"PATH": fake_path}, clear=False):
+                # (a) Refuse someone else's PR (`viewerDidAuthor=False`).
+                pr_state_file.write_text(json.dumps({**pr_store, "viewerDidAuthor": False}), encoding="utf-8")
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply"]),
+                        2,
+                    )
+                self.assertEqual(_edit_count(), 0)
+
+                # (b) Refuse mismatched branch PR.
+                pr_state_file.write_text(json.dumps({**pr_store, "headRefName": "fix/other-pr"}), encoding="utf-8")
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply"]),
+                        2,
+                    )
+                self.assertEqual(_edit_count(), 0)
+
+                # (c) Refuse `--post-merge` on an unmerged OPEN PR.
+                pr_state_file.write_text(json.dumps({**pr_store, "state": "OPEN"}), encoding="utf-8")
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply"]),
+                        2,
+                    )
+                self.assertEqual(_edit_count(), 0)
+
+                # (c2) Refuse when PR head tree differs from verified plan tree while confirmed steps > 0.
+                base_tree = _git(main_repo, "rev-parse", "base-ref^{tree}").strip()
+                pr_state_file.write_text(json.dumps({**pr_store, "headTreeOid": base_tree}), encoding="utf-8")
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply"]),
+                        2,
+                    )
+                self.assertEqual(_edit_count(), 0)
+
+                # (c3) Fail CLOSED when PR head commit is missing locally AND GitHub returns no tree OID!
+                pr_state_file.write_text(
+                    json.dumps({**pr_store, "headRefOid": "0" * 40, "headTreeOid": None}), encoding="utf-8"
+                )
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply"]),
+                        2,
+                    )
+                self.assertEqual(_edit_count(), 0)
+
+                # (d) Default `--pr` WITHOUT `--apply` is dry-run:
+                #     (d1) When headRefOid is absent locally, GraphQL `headTreeOid` verifies the tree cleanly.
+                pr_state_file.write_text(
+                    json.dumps({**pr_store, "headRefOid": "f" * 40, "headTreeOid": amended_tree_oid}), encoding="utf-8"
+                )
+                buf_dry = io.StringIO()
+                with mock.patch("sys.stdout", buf_dry):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--json"]),
+                        0,
+                    )
+                self.assertEqual(json.loads(buf_dry.getvalue())["pr_update"]["reason"], "dry_run_pass_apply")
+                self.assertEqual(_edit_count(), 0)
+
+                #     (d2) When GraphQL omits `headTreeOid`, local `git rev-parse <headRefOid>^{tree}` fallback succeeds.
+                pr_state_file.write_text(
+                    json.dumps({**pr_store, "headRefOid": amended_oid, "headTreeOid": None}), encoding="utf-8"
+                )
+                buf_dry_local = io.StringIO()
+                with mock.patch("sys.stdout", buf_dry_local):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--json"]),
+                        0,
+                    )
+                self.assertEqual(json.loads(buf_dry_local.getvalue())["pr_update"]["reason"], "dry_run_pass_apply")
+                self.assertEqual(_edit_count(), 0)
+
+                #     Restore GraphQL `headTreeOid` for authorized `--apply`.
+                pr_state_file.write_text(
+                    json.dumps({**pr_store, "headRefOid": "f" * 40, "headTreeOid": amended_tree_oid}), encoding="utf-8"
+                )
+
+                # (e) Authorized `--apply` updates PR body ONCE via real `gh pr edit --body-file`;
+                #     retry sees identical body and makes ZERO external edit calls!
+                buf_ap1, buf_ap2 = io.StringIO(), io.StringIO()
+                with mock.patch("sys.stdout", buf_ap1):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply", "--json"]),
+                        0,
+                    )
+                with mock.patch("sys.stdout", buf_ap2):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply", "--json"]),
+                        0,
+                    )
+                res_ap1 = json.loads(buf_ap1.getvalue())
+                res_ap2 = json.loads(buf_ap2.getvalue())
+                self.assertEqual(_edit_count(), 1)
+                self.assertTrue(res_ap1["pr_update"]["applied"])
+                self.assertEqual(res_ap2["pr_update"]["reason"], "already_up_to_date")
+                self.assertTrue(res_ap1["all_planned_steps_succeeded"])
+                self.assertIsNotNone(res_ap1["timing"]["total_secs"])
+                self.assertEqual(res_ap1["timing"]["local_elapsed_secs"], m_pre["timing"]["local_elapsed_secs"])
+                updated_pr_body = json.loads(pr_state_file.read_text(encoding="utf-8"))["body"]
+                # PR prose, CRLF endings, and code fence preserved verbatim; only one live metrics comment exists.
+                self.assertIn("## Problem\r\nFixes alpha.\r\n\r\n```md\r\n<!-- mdk-metrics: {\"tier\":\"1\"} -->\r\n```", updated_pr_body)
+                self.assertEqual(updated_pr_body.count("<!-- mdk-metrics:"), 2)  # 1 fence example + 1 live comment
+
+                # (f) Partial evidence loss after PR creation (delete `dependents-nextest.log` while
+                #     `fmt-check` and `clippy` remain confirmed) MUST refuse to erase measured `test_secs`!
+                nx_log = state_a / "logs" / "dependents-nextest.log"
+                nx_log_bytes = nx_log.read_bytes()
+                nx_log.unlink()
+                try:
+                    buf_partial = io.StringIO()
+                    with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", buf_partial):
+                        self.assertEqual(
+                            verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply", "--json"]),
+                            2,
+                        )
+                    partial_res = json.loads(buf_partial.getvalue())
+                    self.assertEqual(partial_res["pr_update"]["reason"], "would_erase_measured_metrics")
+                    self.assertIn("test_secs", partial_res["pr_update"]["erased_fields"])
+                    self.assertEqual(_edit_count(), 1)
+                finally:
+                    nx_log.write_bytes(nx_log_bytes)
+                    nx_log.chmod(0o600)
+
+                # 7. Missing evidence on sibling branch `fix/app-beta` (started, never ran `verify_plan.py run`)
+                #    preserves `null` unknowns, never inherits anything from `fix/app-alpha`, and refuses to
+                #    erase existing measured `build_secs`/`test_secs` on a PR with `null`, while allowing
+                #    append when the PR only mentions a metrics example inside a code fence!
+                buf_b = io.StringIO()
+                with mock.patch("sys.stdout", buf_b):
+                    self.assertEqual(verify_plan.main(["metrics", "--root", str(wt_b), "--json"]), 0)
+                m_b = json.loads(buf_b.getvalue())
+                self.assertEqual(m_b["completed_planned_steps"], 0)
+                self.assertIsNone(m_b["build_secs"])
+                self.assertIsNone(m_b["test_secs"])
+                self.assertIsNone(m_b["timing"]["review_secs"])
+                self.assertIsNone(m_b["timing"]["total_secs"])
+                pr_state_file.write_text(
+                    json.dumps({
+                        **pr_store,
+                        "number": 778,
+                        "state": "OPEN",
+                        "headRefName": "fix/app-beta",
+                        "body": '## Beta\n\n<!-- mdk-metrics: {"tier":"0a","build_secs":42,"test_secs":99,"review_rounds":1,"review_secs":null,"total_secs":null} -->\n',
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(wt_b), "--pr", "778", "--apply"]),
+                        2,
+                    )
+                self.assertEqual(_edit_count(), 1)
+                # PR with ONLY a fenced example (no live standalone comment) MUST NOT trip the overwrite guard!
+                pr_state_file.write_text(
+                    json.dumps({
+                        **pr_store,
+                        "number": 779,
+                        "state": "OPEN",
+                        "headRefName": "fix/app-beta",
+                        "body": '## Beta docs\n\n```md\n<!-- mdk-metrics: {"tier":"0a","build_secs":42,"test_secs":99,"review_rounds":1,"review_secs":null,"total_secs":null} -->\n```\n',
+                    }),
+                    encoding="utf-8",
+                )
+                buf_fenced_only = io.StringIO()
+                with mock.patch("sys.stdout", buf_fenced_only):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(wt_b), "--pr", "779", "--json"]),
+                        0,
+                    )
+                self.assertEqual(json.loads(buf_fenced_only.getvalue())["pr_update"]["reason"], "dry_run_pass_apply")
+                # And completely missing task state refuses `--pr --apply` rather than touching any PR.
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/never-started", "--pr", "777", "--apply"]),
+                        2,
+                    )
+
+            # 8. Duration-only retry at different clock times MUST deduplicate and NOT inflate `review_secs`.
+            with mock.patch("time.time", return_value=1_700_000_100.0), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["record", "--root", str(wt_b), "--phase", "review", "--round", "1", "--duration-secs", "60"]), 0)
+            with mock.patch("time.time", return_value=1_700_000_115.0), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["record", "--root", str(wt_b), "--phase", "review", "--round", "1", "--duration-secs", "60"]), 0)
+            b_rev_evs = [e for e in verify_plan._read_jsonl(state_b / "events.jsonl") if e.get("phase") == "review"]
+            self.assertEqual(len(b_rev_evs), 1)
+            buf_b2 = io.StringIO()
+            with mock.patch("sys.stdout", buf_b2):
+                self.assertEqual(verify_plan.main(["metrics", "--root", str(wt_b), "--json"]), 0)
+            self.assertEqual(json.loads(buf_b2.getvalue())["timing"]["review_secs"], 60.0)
+
+            # 9. Reusing a previously merged/cleaned-up branch name for a new commit fails closed on `plan --start`
+            #    until `--start --reset` is explicitly passed; `--reset` refuses active `run.lock`, refuses
+            #    unowned directories, and never deletes unrelated files!
+            wt_reuse = self.tmp / "wt-alpha-reuse"
+            _git(main_repo, "worktree", "add", str(wt_reuse), "fix/app-alpha")
+            (wt_reuse / "crates" / "marmot-app" / "src" / "external_signer.rs").write_text(
+                "pub fn f() -> u32 { 99 }\n#[cfg(test)]\nmod tests {}\n", encoding="utf-8"
+            )
+            _git(wt_reuse, "add", ".")
+            _git(wt_reuse, "commit", "-m", "new task on reused branch")
+            with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--start"]), 2)
+
+            # (9a) `--reset` refuses an arbitrary private directory that has unrelated files and no task_meta.json!
+            foreign_dir = self.tmp / "foreign-private"
+            (foreign_dir / "logs").mkdir(parents=True)
+            foreign_dir.chmod(0o700)
+            (foreign_dir / "logs" / "unrelated.txt").write_text("do not delete\n", encoding="utf-8")
+            with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(
+                    verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--state-dir", str(foreign_dir), "--start", "--reset"]),
+                    2,
+                )
+            self.assertTrue((foreign_dir / "logs" / "unrelated.txt").is_file())
+
+            # (9b) `--reset` refuses while `run.lock` is held by an active runner!
+            held_fd = verify_plan._open_private_lock(state_a / "run.lock")
+            self.assertTrue(verify_plan._try_flock_nb(held_fd))
+            try:
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--start", "--reset"]), 2)
+                self.assertTrue((state_a / "plan.json").is_file())
+            finally:
+                verify_plan._release_lock_fd(held_fd)
+
+            # (9c) Authorized `--start --reset` on owned state_a clears verify-plan files while keeping any non-log file!
+            keep_file = state_a / "logs" / "user-note.txt"
+            keep_file.write_text("keep me\n", encoding="utf-8")
+            buf_reset = io.StringIO()
+            with mock.patch("sys.stdout", buf_reset):
+                self.assertEqual(verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--start", "--reset", "--json"]), 0)
+            self.assertTrue(json.loads(buf_reset.getvalue())["start_recorded"])
+            self.assertEqual(len(verify_plan._read_jsonl(state_a / "events.jsonl")), 1)
+            self.assertTrue(keep_file.is_file())
+            self.assertEqual(list((state_a / "logs").glob("*.log")), [])
+            _git(main_repo, "worktree", "remove", "--force", str(wt_reuse))
+
+            # 10. Remote URL normalization agrees across SCP SSH, `ssh://`, and HTTPS forms.
+            norm_urls = {
+                verify_plan._normalize_remote_url(u)
+                for u in (
+                    "git@github.com:marmot-protocol/mdk.git",
+                    "ssh://git@github.com/marmot-protocol/mdk.git",
+                    "ssh://git@github.com:22/marmot-protocol/mdk",
+                    "https://github.com/marmot-protocol/mdk.git",
+                    "https://token@github.com/marmot-protocol/mdk/",
+                )
+            }
+            self.assertEqual(norm_urls, {"github.com/marmot-protocol/mdk"})
+
+            _git(main_repo, "worktree", "remove", "--force", str(wt_b))
 
 
 if __name__ == "__main__":

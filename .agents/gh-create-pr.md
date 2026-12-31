@@ -22,29 +22,53 @@ show in the PR:
   (never enter guessed or placeholder `0` values).
 - `review_rounds`: integer number of `review-local` rounds run.
 
-When `scripts/verify_plan.py` ran your local verification, derive this comment
-automatically with `python3 scripts/verify_plan.py metrics --task <id>`:
+When `scripts/verify_plan.py` tracks your task, derive and maintain this
+comment automatically without inventing task IDs or `--state-dir` paths:
 
-- Pass a consistent external `--state-dir` (e.g., `${XDG_STATE_HOME:-$HOME/.local/state}/mdk-verify-plan/<id>`)
-  to `plan`, `run`, `record`, and `metrics` when measuring through post-merge worktree/`target/` cleanup so
-  deleting `target/` does not remove the task's evidence.
-- Record explicit lifecycle boundaries with `verify_plan.py record --phase <plan|edit|review|ci|merge|cleanup> ...`:
-  - `plan` / `edit` accept a complete interval, `--started-at`, or a bare call (records a start-only marker at `now` with no invented `0s` duration); bare `--finished-at` without duration is rejected.
-  - `merge` / `cleanup` accept a complete interval, `--finished-at`, or a bare call (records a finish-only marker at `now` with no invented `0s` duration); bare `--started-at` without duration is rejected.
-  - Non-boundary phases (`review`, `verify`, `ci`, `queue`) require a complete interval (`--started-at` + `--finished-at`, or `--duration-secs`).
-- At PR creation (including after `.agents/land-change.md` §3's same-tree signed trailer amend), `metrics`
-  populates `local_elapsed_secs` (planning through the last local `plan`/`edit`/`verify`/`review` phase) and
-  all measured verification/review/resource fields while keeping `total_secs: null` until `merge`/`cleanup`
-  are recorded.
-- After merge and cleanup (even from another checkout once the worktree is removed), run
-  `python3 scripts/verify_plan.py metrics --task <id> --state-dir <dir> --post-merge` and update the PR body's
-  `<!-- mdk-metrics: ... -->` comment (`gh pr edit <pr>`) to backfill end-to-end `total_secs` without losing
-  confirmed verification metrics or altering `local_elapsed_secs`. `--post-merge` validates against the saved
-  clean `plan.json` snapshot and private log checksums (it rejects dirty-tree plans and cannot re-verify
-  against a deleted worktree, so always complete `verify_plan.py run` on the final commit before merging).
-- Published metrics preserve the six legacy fields with `null` for unmeasured values, append optional
-  v2 scalars (`schema`, `workload`, `cache_state`, `concurrency`, `active_secs`, `local_elapsed_secs`,
-  `queue_secs`, `spent_wall_secs`, `cpu_secs`, `spent_cpu_secs`, `peak_mem_mib`, `mem_metric`,
-  `target_growth_mib`, `target_gib_hours`, `retries`, `interrupted`, etc.) only when complete/measured,
-  and enforce a strict privacy allowlist so private logs, paths, environment values, and identifiers
+- By default, `scripts/verify_plan.py` derives a branch-scoped task identity
+  and stores private (`0o700`/`0o600`) evidence externally under
+  `${XDG_STATE_HOME:-$HOME/.local/state}/mdk-verify-plan/<repo>/<task>` so
+  concurrent worktrees stay isolated and deleting `target/` or the worktree
+  never destroys evidence. Pass `--task` or `--state-dir` only when you want an
+  override, and `--branch <branch>` when querying from another checkout after
+  worktree removal.
+- Start planning and record an idempotent `plan` boundary in one step with
+  `python3 scripts/verify_plan.py plan --start --intended-path <path>` (pass
+  `--start --reset` when deliberately reusing a previously merged branch name), run
+  resumable verification with `python3 scripts/verify_plan.py run --resume
+  --require-clean`, and time `review-local` rounds with `record --phase review
+  --round <n> --begin` / `--end` (`--cancel` if aborted; optional `--key` for
+  parallel seats or explicit idempotency). Bare `plan`/`edit` and
+  `merge`/`cleanup` boundary calls are idempotent on retry; non-boundary phases
+  (`review`, `verify`, `ci`, `queue`) require a complete interval or
+  `--begin`/`--end`.
+- At PR creation (including after `.agents/land-change.md` §3's same-tree
+  signed trailer amend), `python3 scripts/verify_plan.py metrics` (or
+  `--body-file <path>` to insert/update the comment in a PR body file while
+  preserving prose, code fences, and CRLF/LF) populates `local_elapsed_secs`
+  and all measured verification/review/resource fields while keeping
+  `total_secs: null` until `merge`/`cleanup` are recorded.
+- Before removing the worktree, record `python3 scripts/verify_plan.py record
+  --phase merge --measure-target`. After worktree removal, from the main
+  checkout run `python3 scripts/verify_plan.py record --branch <branch> --phase
+  cleanup --target-mib 0`, then explicitly backfill your own merged PR with
+  `python3 scripts/verify_plan.py metrics --branch <branch> --post-merge --pr
+  <n> --apply` (omitting `--apply` runs a dry-run; `--pr` verifies
+  `viewerDidAuthor`, matching branch/state/tree, skips `gh pr edit` on
+  idempotent retries, and preserves all existing PR text). `--post-merge`
+  validates against the saved clean `plan.json` snapshot and private log
+  checksums (always complete `verify_plan.py run` on the final commit before
+  merging).
+- Remaining manual decisions never automated by `scripts/verify_plan.py`:
+  autonomy tier / Tier 1 approvals, cross-crate `pub` API `--full` promotion,
+  platform targets (`wasm-check`, `android-check`, `ci:apple`, `ci:full`),
+  formal model correspondence, `just flake-stress` on added/edited tests, and
+  explicit authorization before publishing or updating a PR.
+- Published metrics preserve the six legacy fields with `null` for unmeasured
+  values, append optional v2 scalars (`schema`, `workload`, `cache_state`,
+  `concurrency`, `active_secs`, `local_elapsed_secs`, `queue_secs`,
+  `spent_wall_secs`, `cpu_secs`, `spent_cpu_secs`, `peak_mem_mib`,
+  `mem_metric`, `target_growth_mib`, `target_gib_hours`, `retries`,
+  `interrupted`, etc.) only when complete/measured, and enforce a strict
+  privacy allowlist so private logs, paths, environment values, and identifiers
   never enter published PR metrics.

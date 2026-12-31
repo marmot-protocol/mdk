@@ -397,25 +397,161 @@ def sanitize_published_metrics(raw: dict[str, Any], *, include_legacy_nulls: boo
     return ordered
 
 
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+# Standalone HTML comment carrying a single mdk-metrics object without crossing `<!--` or `-->`.
+# Rejects inline code spans (e.g. `` `<!-- mdk-metrics: {...} -->` ``) and prevents a malformed
+# unclosed opening comment from swallowing intervening PR prose up to a later valid comment.
+STANDALONE_METRICS_RE = re.compile(
+    r"^[ \t]*(<!--\s*mdk-metrics:\s*(\{(?:(?!-->|<!--).)*?\})\s*-->)[ \t]*\r?$",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _non_fenced_spans(body: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` character spans in `body` that lie outside Markdown fenced code blocks."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    seg_start: int | None = None
+    fence_char: str | None = None
+    fence_len = 0
+    for line in body.splitlines(keepends=True):
+        line_end = pos + len(line)
+        stripped = line.rstrip("\r\n")
+        if fence_char is None:
+            m = FENCE_OPEN_RE.match(stripped)
+            if m and not (m.group(1)[0] == "`" and "`" in stripped[m.end() :]):
+                if seg_start is not None and pos > seg_start:
+                    spans.append((seg_start, pos))
+                    seg_start = None
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+            elif seg_start is None:
+                seg_start = pos
+        else:
+            m_close = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped)
+            if m_close:
+                fence_char = None
+                fence_len = 0
+        pos = line_end
+    if fence_char is None and seg_start is not None and pos > seg_start:
+        spans.append((seg_start, pos))
+    return spans
+
+
+def _find_live_metrics_matches(body: str) -> list[tuple[int, int, str]]:
+    """Return `(comment_start, comment_end, json_str)` for valid standalone comments outside fences."""
+    matches: list[tuple[int, int, str]] = []
+    for seg_start, seg_end in _non_fenced_spans(body):
+        for m in STANDALONE_METRICS_RE.finditer(body, seg_start, seg_end):
+            raw_json = m.group(2)
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                matches.append((m.start(1), m.end(1), raw_json))
+    return matches
+
+
 def format_mdk_metrics_comment(raw: dict[str, Any]) -> str:
     """Serialize sanitized metrics into the single-line PR HTML comment format."""
     sanitized = sanitize_published_metrics(raw, include_legacy_nulls=True)
     return f"<!-- mdk-metrics: {json.dumps(sanitized, separators=(',', ':'))} -->"
 
 
-def parse_mdk_metrics(body: str | None) -> dict[str, Any] | None:
+def upsert_mdk_metrics_comment(body: str, comment_or_metrics: str | dict[str, Any]) -> tuple[str, bool]:
+    """Insert or replace the single live `<!-- mdk-metrics: ... -->` comment in `body`.
+
+    Preserves all existing PR prose, inline code spans, malformed comments, other HTML
+    comments, CRLF/LF line endings, and any example `mdk-metrics` comments inside Markdown
+    fenced code blocks. Re-sanitizes the metrics payload through `sanitize_published_metrics`
+    so private data cannot enter the output, and returns `(body, False)` when the PR body
+    already carries the exact comment.
+    """
+    if isinstance(comment_or_metrics, dict):
+        canonical = format_mdk_metrics_comment(comment_or_metrics)
+    elif isinstance(comment_or_metrics, str):
+        match = METRICS_RE.fullmatch(comment_or_metrics.strip())
+        if not match:
+            raise ValueError("comment must be a single `<!-- mdk-metrics: {...} -->` HTML comment")
+        try:
+            parsed = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid mdk-metrics JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("mdk-metrics payload must be a JSON object")
+        canonical = format_mdk_metrics_comment(parsed)
+    else:
+        raise TypeError("comment_or_metrics must be a dict or mdk-metrics HTML comment string")
+
+    matches = _find_live_metrics_matches(body)
+    if not matches:
+        nl = "\r\n" if "\r\n" in body else "\n"
+        if not body:
+            return f"{canonical}{nl}", True
+        if body.endswith(nl * 2):
+            return f"{body}{canonical}{nl}", True
+        if body.endswith(nl):
+            return f"{body}{nl}{canonical}{nl}", True
+        return f"{body}{nl}{nl}{canonical}{nl}", True
+
+    if len(matches) == 1:
+        start, end, _ = matches[0]
+        if body[start:end] == canonical:
+            return body, False
+        return body[:start] + canonical + body[end:], True
+
+    # Multiple live comments outside fences: keep a single canonical comment at the last
+    # occurrence and strip earlier duplicates cleanly without disturbing surrounding text.
+    parts: list[str] = []
+    cursor = 0
+    for idx, (start, end, _) in enumerate(matches):
+        if idx < len(matches) - 1:
+            line_start = body.rfind("\n", 0, start) + 1
+            after_nl = end
+            if body[end : end + 2] == "\r\n":
+                after_nl = end + 2
+            elif body[end : end + 1] == "\n":
+                after_nl = end + 1
+            if body[line_start:start].strip() == "" and after_nl > end:
+                parts.append(body[cursor:line_start])
+                cursor = after_nl
+            else:
+                parts.append(body[cursor:start])
+                cursor = end
+        else:
+            parts.append(body[cursor:start])
+            parts.append(canonical)
+            cursor = end
+    parts.append(body[cursor:])
+    updated = "".join(parts)
+    return updated, (updated != body)
+
+
+def parse_mdk_metrics(body: str | None, *, live_only: bool = False) -> dict[str, Any] | None:
     """Parse `<!-- mdk-metrics: {...} -->` from a PR body (compatible with v1 and v2).
 
-    Returns only validated, measured fields (omitting `null`/unknown/invalid values) so
-    older PRs and partial measurements degrade cleanly without fabricating zeros.
+    Prefers the last valid standalone `mdk-metrics` comment outside Markdown fenced code
+    blocks. When `live_only=False` (default, for doc-template compatibility), falls back to
+    the first raw match only if no standalone live comment exists outside fences; when
+    `live_only=True`, ignores fenced and inline examples completely.
+    Returns only validated, measured fields (omitting `null`/unknown/invalid values) so older
+    PRs and partial measurements degrade cleanly without fabricating zeros.
     """
     if not body:
         return None
-    match = METRICS_RE.search(body)
-    if not match:
+    matches = _find_live_metrics_matches(body)
+    if matches:
+        raw_json = matches[-1][2]
+    elif live_only:
         return None
+    else:
+        fallback = METRICS_RE.search(body)
+        if not fallback:
+            return None
+        raw_json = fallback.group(1)
     try:
-        parsed = json.loads(match.group(1))
+        parsed = json.loads(raw_json)
     except json.JSONDecodeError:
         return None
     if not isinstance(parsed, dict):

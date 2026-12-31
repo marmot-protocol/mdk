@@ -751,6 +751,92 @@ class WorkflowMetricsTests(unittest.TestCase):
             rep_payload = json.loads(rep_base_buf.getvalue())
             self.assertEqual(rep_payload["comparison"]["overall"]["target_assessment"]["elapsed"]["delta_pct"], -25.0)
 
+    def test_upsert_mdk_metrics_preserves_text_fences_crlf_privacy_and_idempotency(self) -> None:
+        # 1. Existing PR body with an example inside a Markdown code fence, another HTML comment,
+        #    and CRLF line endings: upsert MUST append a real comment without touching the fence!
+        fenced_body = (
+            "## Problem\r\n"
+            "Explain metrics format:\r\n\r\n"
+            "```markdown\r\n"
+            '<!-- mdk-metrics: {"tier":"0a","build_secs":1,"test_secs":2,"review_rounds":1,"review_secs":3,"total_secs":4} -->\r\n'
+            "```\r\n\r\n"
+            "<!-- unrelated reviewer note -->\r\n"
+        )
+        poisoned_comment = (
+            '<!-- mdk-metrics: {"tier":"0a","build_secs":20,"test_secs":null,"review_rounds":1,'
+            '"review_secs":35,"total_secs":null,"secret_token":"ghp_NOPE","task_id":"br-leak"} -->'
+        )
+        updated, changed = wm.upsert_mdk_metrics_comment(fenced_body, poisoned_comment)
+        self.assertTrue(changed)
+        self.assertNotIn("ghp_NOPE", updated)
+        self.assertNotIn("br-leak", updated)
+        # Code fence example, unrelated HTML comment, and CRLF endings stay intact.
+        self.assertIn(
+            '```markdown\r\n<!-- mdk-metrics: {"tier":"0a","build_secs":1,"test_secs":2,"review_rounds":1,"review_secs":3,"total_secs":4} -->\r\n```',
+            updated,
+        )
+        self.assertIn("<!-- unrelated reviewer note -->", updated)
+        self.assertTrue(updated.endswith("-->\r\n"))
+
+        # `parse_mdk_metrics` picks the real comment outside fences, NOT the code-fence example!
+        parsed = wm.parse_mdk_metrics(updated)
+        self.assertEqual(parsed, {"tier": "0a", "build_secs": 20.0, "review_rounds": 1, "review_secs": 35.0})
+
+        # 2. Exact retry is a pure no-op (`changed=False`, zero diff).
+        again, changed_again = wm.upsert_mdk_metrics_comment(updated, poisoned_comment)
+        self.assertFalse(changed_again)
+        self.assertEqual(again, updated)
+
+        # 3. Updating with post-merge `total_secs` replaces ONLY the live comment, leaving fence untouched.
+        post_merge_comment = wm.format_mdk_metrics_comment(
+            {"schema": 2, "tier": "0a", "build_secs": 20, "test_secs": None, "review_rounds": 1, "review_secs": 35, "total_secs": 180}
+        )
+        final_body, changed_final = wm.upsert_mdk_metrics_comment(updated, post_merge_comment)
+        self.assertTrue(changed_final)
+        self.assertEqual(final_body.count("<!-- mdk-metrics:"), 2)  # 1 example in fence + 1 live comment
+        self.assertEqual(wm.parse_mdk_metrics(final_body)["total_secs"], 180.0)
+        self.assertNotIn("test_secs", wm.parse_mdk_metrics(final_body))  # unknown null preserved!
+
+        # 4. Collapses accidental duplicate live comments outside fences into a single canonical comment.
+        dup_body = (
+            "Summary\n\n"
+            '<!-- mdk-metrics: {"tier":"0a","build_secs":1,"test_secs":null,"review_rounds":1,"review_secs":null,"total_secs":null} -->\n'
+            '<!-- mdk-metrics: {"tier":"0a","build_secs":2,"test_secs":null,"review_rounds":1,"review_secs":null,"total_secs":null} -->\n'
+        )
+        deduped, changed_dup = wm.upsert_mdk_metrics_comment(dup_body, post_merge_comment)
+        self.assertTrue(changed_dup)
+        self.assertEqual(deduped.count("<!-- mdk-metrics:"), 1)
+        self.assertTrue(deduped.startswith("Summary\n\n"))
+
+        # 5. Malformed opening comment + intervening prose + valid standalone comment:
+        #    MUST preserve the malformed text AND all intervening prose, replacing only the valid comment.
+        malformed_body = (
+            "## Notes\n"
+            "<!-- mdk-metrics: {unclosed or malformed\n"
+            "Important human prose that must never be deleted.\n"
+            '<!-- mdk-metrics: {"tier":"0a","build_secs":10,"test_secs":null,"review_rounds":1,"review_secs":null,"total_secs":null} -->\n'
+        )
+        fixed_malformed, changed_mal = wm.upsert_mdk_metrics_comment(malformed_body, post_merge_comment)
+        self.assertTrue(changed_mal)
+        self.assertIn("<!-- mdk-metrics: {unclosed or malformed\n", fixed_malformed)
+        self.assertIn("Important human prose that must never be deleted.\n", fixed_malformed)
+        self.assertEqual(wm.parse_mdk_metrics(fixed_malformed)["total_secs"], 180.0)
+
+        # 6. Inline code span explaining the format MUST NOT be treated as the live comment or deleted.
+        inline_prose = 'Document `<!-- mdk-metrics: {"tier":"1","total_secs":999} -->` inline.\n'
+        with_live, changed_inline = wm.upsert_mdk_metrics_comment(inline_prose, post_merge_comment)
+        self.assertTrue(changed_inline)
+        self.assertIn(inline_prose, with_live)
+        self.assertEqual(wm.parse_mdk_metrics(with_live)["total_secs"], 180.0)
+        # Updating again leaves inline code untouched and updates only the standalone comment.
+        with_live2, changed_inline2 = wm.upsert_mdk_metrics_comment(with_live, post_merge_comment)
+        self.assertFalse(changed_inline2)
+        self.assertEqual(with_live2, with_live)
+
+        # 7. Rejects malformed comment strings cleanly.
+        with self.assertRaises(ValueError):
+            wm.upsert_mdk_metrics_comment("Summary\n", "not a metrics comment")
+
 
 if __name__ == "__main__":
     unittest.main()

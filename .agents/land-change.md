@@ -39,6 +39,12 @@ on master itself, and run `just prune-checkouts` first to clean up the
 checkouts of PRs that merged since (see the root `AGENTS.md`, Local disk
 hygiene). Sign every commit as you make it: master rejects unsigned ones.
 
+To start resumable verification and lifecycle metrics with minimal friction,
+run `python3 scripts/verify_plan.py plan --start --intended-path <path>` once
+you know the files you expect to touch (opt-in; auto-scopes private external
+state to the current branch, records an idempotent `plan` start boundary, and
+lists planned whole commands, test owners, and manual judgments).
+
 The [design rules](../AGENTS.md#design-rules) decide when to remove code or
 redesign. They win over the skill's "Keep it surgical and small" and over
 section 3 of `karpathy-guidelines.md`: redesign working code when the new
@@ -73,6 +79,14 @@ cargo clippy -p <crate> --all-targets --locked -- -D warnings                  #
 cargo clippy -p <crate> --all-targets --all-features --locked -- -D warnings   # each crate you changed, all features
 just dependents-nextest                                                        # fast mode: changed crates' nextest + cargo check on all reverse dependents
 ```
+
+For common crate changes, `python3 scripts/verify_plan.py run --resume
+--require-clean` runs these exact whole commands (`fmt-check`, both Clippy
+profiles, `just dependents-nextest`, and both distinct e2e smokes when core
+crates change) with private `0o600` logs, fail-closed resume across
+interruptions, and automatic timing/resource capture. It never attests final
+approval: still run `just flake-stress`, any out-of-scope gate it lists, and
+every applicable row of the table below.
 
 By default `just dependents-nextest` runs in **fast mode**: `nextest` suites on
 every directly changed crate (with Canary's test features, skipping
@@ -185,7 +199,12 @@ Keep a list of every command you ran; it becomes the `Local-Checks:` trailer.
 
 Put the proposed `Release-Impact: none | patch | minor` trailer on the tip
 commit (or in the review context) **before** the final round, so both seats
-audit it alongside any `changelog.d/<slug>.md` fragments.
+audit it alongside any `changelog.d/<slug>.md` fragments. When tracking
+lifecycle metrics, bracket each round with `python3 scripts/verify_plan.py
+record --phase review --round <n> --begin` and `--end` (keeping the
+`review-local` script invocations bare); `verify_plan.py metrics` preserves
+confirmed verification steps across the same-tree signed trailer amend below
+and emits `local_checks` in `--json` to help populate `Local-Checks:`.
 
 **Re-verifying after a clean rebase.** The skill's two cases for keeping the
 verdicts apply. How much of step 2 to rerun depends on what the new `master`
@@ -339,4 +358,7 @@ There is no merge queue to look for. Any wait between green and the merge is
 time for another PR to land first.
 
 Post-merge Canary and the Bisect Agent take it from there: you do not wait for
-Canary. With a list of issues, move to the next one.
+Canary. When tracking lifecycle metrics, record `merge` before removing your
+checkout and `cleanup` + opt-in `--post-merge` PR backfill afterwards (see
+[close-out.md](close-out.md) and [gh-create-pr.md](gh-create-pr.md)). With a
+list of issues, move to the next one.
