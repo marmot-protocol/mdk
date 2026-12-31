@@ -6404,6 +6404,7 @@ dependencies = [
  "regex-syntax",
  "sec1",
  "secp256k1",
+ "secp256k1-sys",
  "serde",
  "serde_core",
  "serde_json",
