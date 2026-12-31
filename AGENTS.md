@@ -24,7 +24,7 @@ before adding behavior or bindings.
 | Account-device runtime and session lifecycle | `crates/marmot-session/AGENTS.md` (`tests/` has its own) |
 | Account homes, signing keys, secret storage | `crates/marmot-account/AGENTS.md` |
 | Device pairing (the code exchange that links a new device) | `crates/marmot-pairing/AGENTS.md` |
-| App runtime bridge | `crates/marmot-app/AGENTS.md` |
+| App runtime bridge | `crates/marmot-app/AGENTS.md` (routing table to module `AGENTS.md` files under `src/` and `tests/`) |
 | App message Markdown display parsing | `crates/marmot-markdown/AGENTS.md` |
 | Storage traits and shared types | `crates/traits/AGENTS.md` |
 | Private file/dir/socket creation helpers | `crates/fs-private/AGENTS.md` |
