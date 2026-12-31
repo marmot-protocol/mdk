@@ -10,7 +10,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import check_c_binding_parity as parity
 from c_record_parity import parity_errors, record_fields
@@ -696,6 +697,104 @@ class HostToolReuse(unittest.TestCase):
         ):
             self.assertEqual(parity.main(), 1)
         self.assertFalse(out_json_6.exists())
+
+    def test_incomplete_cached_snapshot_is_repaired_for_reuse(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "generated"
+        modules = [f"pub fn module_{i}() {{}}\n".encode() for i in range(len(parity.OUTPUTS))]
+        snapshot = root / parity._generated_modules_digest(modules)
+        kept = snapshot / parity.OUTPUTS[0]
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(modules[0])
+        os.utime(kept, (1_000_000, 1_000_000))
+        kept_mtime = kept.stat().st_mtime_ns
+        os.utime(snapshot, (1_000_000, 1_000_000))
+        old_snapshot_mtime = snapshot.stat().st_mtime_ns
+
+        published = parity._snapshot_generated_modules(modules, root)
+
+        self.assertEqual(published, snapshot.resolve())
+        self.assertEqual([(published / name).read_bytes() for name in parity.OUTPUTS], modules)
+        self.assertEqual(kept.stat().st_mtime_ns, kept_mtime)
+        self.assertGreater(snapshot.stat().st_mtime_ns, old_snapshot_mtime)
+        self.assertEqual(list(root.glob(".stage-*")), [])
+        self.assertEqual(parity._snapshot_generated_modules(modules, root), published)
+
+    def test_nested_snapshot_repair_is_locked_and_survives_the_next_prune(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "generated"
+        modules = [f"pub fn module_{i}() {{}}\n".encode() for i in range(len(parity.OUTPUTS))]
+        other_modules = [data.replace(b"module_", b"other_") for data in modules]
+        snapshot = root / parity._generated_modules_digest(modules)
+        missing_module = snapshot / parity.OUTPUTS[-1]
+        for name, data in zip(parity.OUTPUTS[:-1], modules[:-1], strict=True):
+            target = snapshot / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        old_time = 1_000_000
+        os.utime(snapshot, (old_time, old_time))
+        for index in range(parity._SNAPSHOT_RETENTION):
+            other = root / f"old-{index}"
+            other.mkdir()
+            os.utime(other, (old_time + 100, old_time + 100))
+
+        real_replace = os.replace
+        real_prune = parity._prune_old_snapshots
+
+        def assert_cache_lock_is_held():
+            with (root / ".snapshot.lock").open("a+b") as candidate:
+                with self.assertRaises(OSError) as raised:
+                    if parity.fcntl is None:
+                        import msvcrt
+
+                        candidate.seek(0)
+                        msvcrt.locking(candidate.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        parity.fcntl.flock(candidate.fileno(), parity.fcntl.LOCK_EX | parity.fcntl.LOCK_NB)
+                self.assertIn(raised.exception.errno, (errno.EACCES, errno.EAGAIN))
+
+        def replace_while_locked(source, target):
+            assert_cache_lock_is_held()
+            real_replace(source, target)
+
+        def prune_while_locked(*args, **kwargs):
+            assert_cache_lock_is_held()
+            real_prune(*args, **kwargs)
+
+        with (
+            patch.object(parity.os, "replace", side_effect=replace_while_locked),
+            patch.object(parity, "_prune_old_snapshots", side_effect=prune_while_locked),
+        ):
+            self.assertEqual(parity._snapshot_generated_modules(modules, root), snapshot.resolve())
+            # Publish a different digest before any cache hit can refresh the
+            # repaired snapshot. A nested-only repair leaves its root mtime old.
+            parity._snapshot_generated_modules(other_modules, root)
+
+        self.assertEqual([(snapshot / name).read_bytes() for name in parity.OUTPUTS], modules)
+        os.utime(missing_module, (old_time, old_time))
+        module_mtime = missing_module.stat().st_mtime_ns
+        self.assertEqual(parity._snapshot_generated_modules(modules, root), snapshot.resolve())
+        self.assertEqual(missing_module.stat().st_mtime_ns, module_mtime)
+
+    def test_windows_host_cache_lock_retries_only_lock_contention(self):
+        lock_path = Path(self.enterContext(TemporaryDirectory())) / "cache.lock"
+        windows_lock = Mock(side_effect=[OSError(errno.EACCES, "contention"), None, None])
+        runtime = SimpleNamespace(locking=windows_lock, LK_NBLCK=2, LK_UNLCK=0)
+        with (
+            patch.object(parity, "fcntl", None),
+            patch.dict(sys.modules, {"msvcrt": runtime}),
+            patch.object(parity.time, "sleep") as pause,
+        ):
+            with parity._host_cache_lock(lock_path):
+                self.assertEqual(windows_lock.call_count, 2)
+            fd = windows_lock.call_args.args[0]
+            self.assertEqual(windows_lock.call_args_list, [call(fd, 2, 1), call(fd, 2, 1), call(fd, 0, 1)])
+            pause.assert_called_once_with(0.1)
+
+            windows_lock.reset_mock(side_effect=True)
+            windows_lock.side_effect = OSError(errno.EINVAL, "invalid acquisition")
+            with self.assertRaisesRegex(OSError, "invalid acquisition"):
+                with parity._host_cache_lock(lock_path):
+                    self.fail("a failed acquisition cannot enter the lock")
+            windows_lock.assert_called_once()
 
     def test_snapshot_pruning_and_concurrent_publish_collision(self):
         tmp = Path(self.enterContext(TemporaryDirectory()))
