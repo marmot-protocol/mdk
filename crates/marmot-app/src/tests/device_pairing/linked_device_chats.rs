@@ -118,6 +118,16 @@ fn retention_chat(phone: &mut Device, title: &str) -> impl Future<Output = Group
     })
 }
 
+/// Once, each of `devices` in turn reads what the relay holds and runs a
+/// maintenance pass.
+async fn pass_once(relay: &ScriptedPushRelayClient, devices: &mut [&mut Device]) {
+    for device in devices.iter_mut() {
+        deliver_new(&mut device.client, relay, &mut device.cursor).await;
+        device.client.link_chat_add_due_at = None;
+        device.client.run_due_maintenance().await.unwrap();
+    }
+}
+
 /// `rounds` times, each of `devices` in turn reads what the relay holds and
 /// runs a maintenance pass.
 fn passes<'a>(
@@ -127,19 +137,14 @@ fn passes<'a>(
 ) -> impl std::future::Future<Output = ()> + 'a {
     crate::client::boxed(move || async move {
         for _ in 0..rounds {
-            for device in devices.iter_mut() {
-                deliver_new(&mut device.client, relay, &mut device.cursor).await;
-                device.client.link_chat_add_due_at = None;
-                device.client.run_due_maintenance().await.unwrap();
-            }
+            pass_once(relay, devices).await;
         }
     })
 }
 
 /// Hand off `sibling`'s private KeyPackages to `approver`, then drive real
 /// maintenance on `approver` and `sibling` until `sibling` has joined every
-/// chat in `chats`. Avoids minting unused reverse stock from `approver` to
-/// `sibling` when only `approver` adds `sibling` during setup.
+/// chat in `chats`.
 async fn onboard_sibling_to_chats(
     relay: &ScriptedPushRelayClient,
     approver: &mut Device,
@@ -151,7 +156,7 @@ async fn onboard_sibling_to_chats(
     passes_until(
         relay,
         &mut [approver],
-        chats.len() + 2,
+        chats.len() + 1,
         "approver adds sibling to setup chats",
         |devices| {
             chats
@@ -163,7 +168,7 @@ async fn onboard_sibling_to_chats(
     passes_until(
         relay,
         &mut [sibling],
-        3,
+        2,
         "sibling joins setup chats",
         |devices| chats.iter().all(|chat| joined(devices[0], chat)),
     )
@@ -184,11 +189,7 @@ fn passes_until<'a>(
             return;
         }
         for _ in 0..max_rounds {
-            for device in devices.iter_mut() {
-                deliver_new(&mut device.client, relay, &mut device.cursor).await;
-                device.client.link_chat_add_due_at = None;
-                device.client.run_due_maintenance().await.unwrap();
-            }
+            pass_once(relay, devices).await;
             if done(devices) {
                 return;
             }
@@ -379,10 +380,13 @@ fn held_from(device: &Device, issuer: &Device) -> usize {
         .count()
 }
 
-/// The phone asks for the laptop's KeyPackages, and holds them, before any
-/// add pass of its own runs. It then sends its small state, as a
-/// maintenance pass does before its Adds: an Add of a chat holding a
-/// decision waits for that (mdk#3556).
+/// Ensure `phone` holds `laptop`'s private KeyPackages before any add pass of
+/// `phone` runs: sends the account PQ seed (mdk#4174) and lets `laptop`'s
+/// maintenance proactively hand stock over on fresh links, falling back to an
+/// explicit request from `phone` on later iterations when `laptop` already
+/// holds counted stock. It then sends `phone`'s small state, as a maintenance
+/// pass does before its Adds: an Add of a chat holding a decision waits for
+/// that (mdk#3556).
 async fn hold_key_packages(
     relay: &ScriptedPushRelayClient,
     phone: &mut Device,
@@ -495,7 +499,7 @@ async fn the_approving_device_adds_a_new_device_to_its_chats() {
     passes_until(
         &relay,
         &mut [&mut phone, &mut laptop],
-        4,
+        2,
         "laptop joins first chat before restart",
         |devices| {
             taken_from(devices[0], devices[1]) >= 1
@@ -506,7 +510,7 @@ async fn the_approving_device_adds_a_new_device_to_its_chats() {
     passes_until(
         &relay,
         &mut [&mut phone],
-        chats.len() + 1,
+        chats.len(),
         "phone adds laptop to remaining chats",
         |devices| taken_from(devices[0], &laptop) == chats.len(),
     )
@@ -517,7 +521,7 @@ async fn the_approving_device_adds_a_new_device_to_its_chats() {
     passes_until(
         &relay,
         &mut [&mut laptop, &mut phone],
-        4,
+        2,
         "laptop joins all chats after reopen",
         |devices| chats.iter().all(|chat| joined(devices[0], chat)),
     )
@@ -658,7 +662,7 @@ async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
         passes_until(
             &relay,
             &mut [&mut phone, &mut laptop],
-            6,
+            5,
             "laptop joins chat with conflicting peer PQ pin alert",
             |devices| pending(devices[1]).is_some() && has_pin_alert(devices[1]),
         )
@@ -682,7 +686,7 @@ async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
         passes_until(
             &relay,
             &mut [&mut phone, &mut laptop],
-            4,
+            3,
             "laptop confirms forwarded acceptance after pin confirmation",
             |devices| pending(devices[1]) == Some(false),
         )
@@ -758,7 +762,7 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
             &unanswered,
         ];
         let mut seen = false;
-        for _ in 0..10 {
+        for _ in 0..9 {
             passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
             if !seen && let Some(group) = laptop.client.state_group_record(&accepted_unrecorded) {
                 seen = true;
@@ -768,6 +772,9 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
                 break;
             }
         }
+        // Run one post-join decision pass on `laptop` so even the last joined
+        // chat is checked after invitation-decision maintenance runs.
+        passes(&relay, &mut [&mut laptop], 1).await;
         assert!(seen);
 
         let invitation = |chat: &GroupId| {
@@ -840,7 +847,7 @@ async fn a_recorded_acceptance_holds_every_new_device_until_it_is_sent() {
     passes_until(
         &relay,
         &mut [&mut phone, &mut laptop, &mut tablet],
-        6,
+        4,
         "both linked devices join once recorded acceptance is sent",
         |devices| joined(devices[1], &chat) && joined(devices[2], &chat),
     )
@@ -897,7 +904,7 @@ async fn a_device_linked_soon_after_another_gets_an_accepted_chat_accepted() {
 
     link(&relay, &mut phone, &mut tablet, "Tablet").await;
     let mut seen = false;
-    for _ in 0..6 {
+    for _ in 0..5 {
         passes(&relay, &mut [&mut phone, &mut laptop, &mut tablet], 1).await;
         if let Some(group) = tablet.client.state_group_record(&chat) {
             seen = true;
@@ -909,6 +916,15 @@ async fn a_device_linked_soon_after_another_gets_an_accepted_chat_accepted() {
         }
     }
     assert!(seen, "the tablet joined from the phone's sibling Welcome");
+    passes(&relay, &mut [&mut tablet], 1).await;
+    assert!(
+        !tablet
+            .client
+            .state_group_record(&chat)
+            .expect("the tablet retains its joined chat")
+            .pending_confirmation,
+        "the tablet keeps the accepted chat confirmed on a subsequent pass"
+    );
 }
 
 /// An accepted chat's decision still owed to the siblings, as after an
@@ -2529,7 +2545,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
     passes_until(
         &relay,
         &mut [&mut phone],
-        3,
+        2,
         "returning approver observes tablet leaves in both chats",
         |devices| {
             chats
@@ -3229,7 +3245,7 @@ async fn recovering_a_quarantined_chat_wakes_gap_filling() {
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 1);
     phone.add_linked_devices_to_chats().await;
     let mut progress = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..2 {
         passes(&relay, &mut [&mut laptop], 1).await;
         progress = laptop.op(DeviceLinkOp::Read).await.chat_progress;
         if joined(&laptop, &chat)
@@ -3253,7 +3269,7 @@ async fn a_new_device_without_add_to_all_my_chats_is_added_to_none() {
     passes_until(
         &relay,
         &mut [&mut phone, &mut laptop],
-        4,
+        3,
         "phone holds laptop KeyPackages with old-chats off",
         |devices| held_from(devices[0], devices[1]) > 0,
     )
@@ -3332,6 +3348,9 @@ async fn a_device_that_answers_after_its_removal_is_dropped_is_added_to_no_chat(
     laptop.step(&relay).await;
     drop_a_removal_decided_elsewhere(&relay, &mut phone, &mut laptop, &group, true).await;
     assert_eq!(held_from(&phone, &laptop), 0);
+    // Explicitly ask the again-listed laptop for KeyPackages after the drop,
+    // exercising the post-drop request path named by this test.
+    phone.client.sibling_key_package_upkeep(&[]).await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
 
     phone.add_linked_devices_to_chats().await;
@@ -3446,7 +3465,7 @@ async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
     assert_eq!(listed(&mut phone), expected);
     let counts = |p: &LinkChatProgress| (p.total, p.remaining, p.closed);
     let mut converged = false;
-    for _ in 0..5 {
+    for _ in 0..4 {
         passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
         if joined(&laptop, &open) {
             let laptop_progress = laptop.op(DeviceLinkOp::Read).await.chat_progress;
@@ -3552,7 +3571,7 @@ async fn already_holds_case(classical_inviter: bool) {
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     assert_eq!(leaves_of(&phone, &laptop, &invited, &group), 1);
     let mut settled = false;
-    for _ in 0..5 {
+    for _ in 0..3 {
         passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
         if joined(&laptop, &alone)
             && phone
@@ -3616,11 +3635,14 @@ async fn gap_filling_covers_a_link_older_than_the_approvers_burst() {
     passes_until(
         &relay,
         &mut [&mut phone, &mut laptop],
-        4,
+        3,
         "gap filling adds laptop to chat",
         |devices| joined(devices[1], &chat),
     )
     .await;
+    // Explicit post-join stability round confirming gap filling does not spend
+    // another KeyPackage once the laptop is already in the chat.
+    passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
     assert!(joined(&laptop, &chat));
     assert_eq!(taken_from(&phone, &laptop), 1);
 }
@@ -3783,7 +3805,7 @@ async fn a_chat_busy_with_the_approving_devices_commit_waits_for_it() {
     passes_until(
         &relay,
         &mut [&mut phone, &mut laptop],
-        4,
+        3,
         "phone holds laptop KeyPackages while commit is staged",
         |devices| held_from(devices[0], devices[1]) > 0,
     )
@@ -3805,14 +3827,7 @@ async fn a_chat_busy_with_the_approving_devices_commit_waits_for_it() {
         .observe_drained_session_events(&effects)
         .await
         .unwrap();
-    passes_until(
-        &relay,
-        &mut [&mut phone, &mut laptop],
-        3,
-        "laptop joins chat after staged commit rollback",
-        |devices| joined(devices[1], &chat),
-    )
-    .await;
+    passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
     assert!(joined(&laptop, &chat));
     assert_eq!(taken_from(&phone, &laptop), 1);
 }
@@ -3859,7 +3874,7 @@ async fn a_pass_adds_the_new_device_to_at_most_its_cap_of_chats() {
         }]
     };
     let mut first_progress = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..2 {
         passes(&relay, &mut [&mut laptop], 1).await;
         first_progress = laptop.op(DeviceLinkOp::Read).await.chat_progress;
         if first_progress == expected(true, 1) {
@@ -3889,7 +3904,7 @@ async fn a_pass_adds_the_new_device_to_at_most_its_cap_of_chats() {
     passes_until(
         &relay,
         &mut [&mut laptop],
-        3,
+        2,
         "laptop joins remaining chats after reopen",
         |devices| chats.iter().all(|chat| joined(devices[0], chat)),
     )
@@ -3924,7 +3939,7 @@ async fn a_withdrawn_link_chat_inventory_is_repaired_after_reopen() {
     passes_until(
         &relay,
         &mut [&mut phone, &mut laptop],
-        4,
+        3,
         "laptop receives initial link-chat inventory page",
         |devices| current_opt(devices[1]).is_some(),
     )
@@ -3957,7 +3972,7 @@ async fn a_withdrawn_link_chat_inventory_is_repaired_after_reopen() {
     assert!(laptop.op(DeviceLinkOp::Read).await.chat_progress.is_empty());
     let mut phone = reopen(phone).await;
     let mut progress = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..2 {
         passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
         progress = laptop.op(DeviceLinkOp::Read).await.chat_progress;
         if !progress.is_empty() {
