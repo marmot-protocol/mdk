@@ -368,7 +368,9 @@ pub enum RecoveryRunnerOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryRunnerFetchEnd {
-    /// Every planned range finished.
+    /// The last completed request finished (every planned range finished on a
+    /// single-route quantum, or the last completed window finished before a
+    /// batched quantum stopped between windows while later debt remains).
     Finished,
     /// The quantum's deadline cut it.
     Deadline,
@@ -381,7 +383,10 @@ pub enum RecoveryRunnerFetchEnd {
     Withheld,
     /// A sweep met a second its relay cannot prove under its caps.
     SaturatedSecond,
-    /// A comparison met a second whose relay set reached the limit.
+    /// A comparison met a second whose relay set reached the limit, or a later
+    /// multi-second batched sweep reply failed its count proof (including
+    /// below the advertised cap when `more` is set or when no applicable cap
+    /// is available).
     SaturatedWindow,
     /// A sweep met a second whose answer was inconclusive.
     InconclusiveSecond,

@@ -1287,6 +1287,7 @@ struct LaneOutcome {
     probe_spent: bool,
     would_not_compare: bool,
     batch_suppression: quantum::BatchSuppression,
+    relay_wait_until: Option<Instant>,
     result: LaneResult,
 }
 
@@ -1299,8 +1300,14 @@ impl LaneOutcome {
             probe_spent: false,
             would_not_compare: false,
             batch_suppression: quantum::BatchSuppression::None,
+            relay_wait_until: None,
             result,
         }
+    }
+
+    fn with_relay_wait_until(mut self, relay_wait_until: Option<Instant>) -> Self {
+        self.relay_wait_until = relay_wait_until;
+        self
     }
 
     fn stopped(meta: LaneMeta) -> Self {
@@ -1416,14 +1423,24 @@ enum ReconnectApply {
 /// background lane planning.
 pub(super) enum PrepareExit {
     Stopped,
-    Idle { next_due: Option<u64> },
+    Idle {
+        next_due: Option<u64>,
+        next_wait: Option<Instant>,
+    },
 }
 
 impl PrepareExit {
+    pub(super) fn idle(next_due: Option<u64>) -> Self {
+        Self::Idle {
+            next_due,
+            next_wait: None,
+        }
+    }
+
     fn into_step(self) -> Step {
         match self {
             Self::Stopped => Step::Stopped,
-            Self::Idle { next_due } => Step::Idle { next_due },
+            Self::Idle { next_due, .. } => Step::Idle { next_due },
         }
     }
 }
@@ -1865,6 +1882,10 @@ impl<H: RunnerHost> LaneContext<H> {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lane metadata, entries, audits, bytes, routes, suppression, wait and start are distinct inputs"
+    )]
     async fn settle_proven_batch(
         &self,
         meta: LaneMeta,
@@ -1872,6 +1893,8 @@ impl<H: RunnerHost> LaneContext<H> {
         audits: Vec<Option<audit::FetchAudit>>,
         batch_bytes: u64,
         staged_routes: Vec<quantum::BatchRouteStage>,
+        suppression: quantum::BatchSuppression,
+        relay_wait_until: Option<Instant>,
         started: Instant,
     ) -> LaneOutcome {
         let policy = self.policy;
@@ -1914,6 +1937,7 @@ impl<H: RunnerHost> LaneContext<H> {
                             true
                         };
                         let mut outcomes = Vec::with_capacity(entries.len());
+                        let mut charged_account_bytes = 0u64;
                         for (entry, staged_input) in entries.iter().zip(&staged_routes) {
                             let res = turn.app.with_savepoint(|| {
                                 quantum::stage_and_settle_batch_route(
@@ -1924,7 +1948,17 @@ impl<H: RunnerHost> LaneContext<H> {
                                     &policy,
                                 )
                             });
+                            if !batch_bytes_charged && res.is_ok() {
+                                charged_account_bytes = charged_account_bytes
+                                    .saturating_add(staged_input.fetched_bytes);
+                            }
                             outcomes.push(res);
+                        }
+                        if !batch_bytes_charged {
+                            let unattributed = batch_bytes.saturating_sub(charged_account_bytes);
+                            if unattributed > 0 {
+                                charge_batch_bytes(turn, unattributed, &[]);
+                            }
                         }
                         Ok::<_, StorageError>(outcomes)
                     })
@@ -1932,9 +1966,9 @@ impl<H: RunnerHost> LaneContext<H> {
                 let fallback_for =
                     |staged_input: &quantum::BatchRouteStage| quantum::QuantumReport {
                         end: SweepEnd::SinkFailed,
-                        requests: 1,
-                        answers: staged_input.answers(),
-                        partial: staged_input.end != SweepEnd::Finished,
+                        requests: staged_input.requests,
+                        answers: staged_input.answers,
+                        partial: staged_input.partial,
                         rate_limited: false,
                         unstaged_bytes: 0,
                         fetched_bytes: staged_input.fetched_bytes,
@@ -1965,13 +1999,18 @@ impl<H: RunnerHost> LaneContext<H> {
                 {
                     let finish = |end| FetchAuditFinish {
                         audit: fetch_audit,
-                        end: audit::sweep_end(end),
+                        end,
                         duration_ms,
                         late_findings: 0,
                         raced,
                     };
                     let (report, outcome) = match outcomes.next() {
                         Some(Ok((report, outcome, after, escalation))) => {
+                            let audit_end = if report.end == SweepEnd::SinkFailed {
+                                marmot_forensics::RecoveryRunnerFetchEnd::SinkFailed
+                            } else {
+                                staged_input.audit_end
+                            };
                             finish_settled_debt(
                                 turn,
                                 &open,
@@ -1979,7 +2018,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 entry.candidate.group_id.as_deref(),
                                 &report,
                                 &Ok((outcome, after, escalation)),
-                                finish(report.end),
+                                finish(audit_end),
                             );
                             if escalation.relay_failure {
                                 escalations.push(escalation);
@@ -1996,7 +2035,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 &entry.plan.key,
                                 &fallback_for(&staged_input),
                                 None,
-                                finish(SweepEnd::SinkFailed),
+                                finish(marmot_forensics::RecoveryRunnerFetchEnd::SinkFailed),
                             );
                             (None, RecoveryUnitOutcome::LocalFailure)
                         }
@@ -2026,13 +2065,8 @@ impl<H: RunnerHost> LaneContext<H> {
                     .await;
             }
         }
-        let outcome = LaneOutcome::ran_units(
-            meta,
-            settled_units,
-            true,
-            false,
-            quantum::BatchSuppression::None,
-        );
+        let outcome = LaneOutcome::ran_units(meta, settled_units, true, false, suppression)
+            .with_relay_wait_until(relay_wait_until);
         if let LaneResult::Ran { primary, .. } = &outcome.result {
             tracing::debug!(
                 target: TARGET,
@@ -2512,6 +2546,8 @@ impl<H: RunnerHost> LaneContext<H> {
                 quantum::BatchExecution::Proven {
                     batch_bytes,
                     routes: staged_routes,
+                    suppression,
+                    relay_wait_until,
                 } => {
                     return self
                         .settle_proven_batch(
@@ -2520,6 +2556,8 @@ impl<H: RunnerHost> LaneContext<H> {
                             audits,
                             batch_bytes,
                             staged_routes,
+                            suppression,
+                            relay_wait_until,
                             started,
                         )
                         .await;
@@ -3081,6 +3119,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if outcome.would_not_compare {
             self.memory.would_not_compare(&outcome.meta.relay);
         }
+        if let Some(until) = outcome.relay_wait_until {
+            self.memory.hold_relay_until(&outcome.meta.relay, until);
+        }
         match &outcome.batch_suppression {
             quantum::BatchSuppression::None => {}
             quantum::BatchSuppression::Relay => {
@@ -3322,7 +3363,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
             was_paused = now_paused;
 
-            let next_due = if lanes.len() < max_lanes {
+            let (next_due, next_wait) = if lanes.len() < max_lanes {
                 match self
                     .plan_background_lanes(
                         &mut lanes,
@@ -3333,7 +3374,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     .await
                 {
                     PrepareExit::Stopped => break,
-                    PrepareExit::Idle { next_due } => {
+                    PrepareExit::Idle {
+                        next_due,
+                        next_wait,
+                    } => {
                         if !now_paused && *self.paused.borrow() {
                             continue;
                         }
@@ -3349,22 +3393,28 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             None
                         };
                         let next_due = sooner(next_due, fence_due);
-                        if now_paused && self.reconnect_failures == 0 {
+                        let next_due = if now_paused && self.reconnect_failures == 0 {
                             next_due
                         } else {
                             self.retry_reconnects_by_excluding(&in_flight.relays, next_due)
-                        }
+                        };
+                        (next_due, next_wait)
                     }
                 }
             } else {
-                None
+                (None, None)
             };
 
             let sleep = if lanes.len() < max_lanes {
-                next_due.map(|at| {
-                    Duration::from_secs(at.saturating_sub(self.host.now_seconds()))
-                        .min(policy::RUNNER_MAX_IDLE_SLEEP)
-                })
+                let due_sleep = next_due
+                    .map(|at| Duration::from_secs(at.saturating_sub(self.host.now_seconds())));
+                let wait_sleep =
+                    next_wait.map(|until| until.saturating_duration_since(Instant::now()));
+                match (due_sleep, wait_sleep) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+                .map(|d| d.min(policy::RUNNER_MAX_IDLE_SLEEP))
             } else {
                 None
             };
@@ -3539,8 +3589,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let background = pass.is_none();
         let base_scope = policy.effective_wake_scope(pass);
         let paused = self.paused.clone();
-        let local_holds =
-            background.then(|| self.memory.active_local_holds(self.host.now_seconds()));
+        let background_holds = background.then(|| {
+            (
+                self.memory.active_local_holds(self.host.now_seconds()),
+                self.memory.active_relay_waits(Instant::now()),
+            )
+        });
         let held_hints = self.hints.borrow().held.clone();
         let paused_catching_up_held = self.paused_catching_up_held.clone();
         let known_catching_up = Arc::clone(&self.known_catching_up);
@@ -3679,16 +3733,17 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     wake_scope,
                     Some(&held_hints),
                     pre_armed_held_frames,
-                    local_holds
-                        .as_ref()
-                        .map(|local_holds| select::BackgroundSurvey {
+                    background_holds.as_ref().map(|(local_holds, relay_waits)| {
+                        select::BackgroundSurvey {
                             visit_ends: &visits.visit_ends,
                             windows: &mut windows,
                             uncover_mark: &mut uncover_mark,
                             local_holds,
+                            relay_waits,
                             maintenance_paused,
                             status_refresh: &status_refresh,
-                        }),
+                        }
+                    }),
                 )?;
                 let mut open_holds = holds.lock().unwrap_or_else(PoisonError::into_inner);
                 if turn.audits {
@@ -3749,12 +3804,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 self.survey_failures = self.survey_failures.saturating_add(1);
                 log_failure("survey", error);
                 let hold = policy.local_failure_backoff_seconds(self.survey_failures);
-                return Err(PrepareExit::Idle {
-                    next_due: sooner(
-                        Some(self.host.now_seconds().saturating_add(hold)),
-                        admission_due,
-                    ),
-                });
+                return Err(PrepareExit::idle(sooner(
+                    Some(self.host.now_seconds().saturating_add(hold)),
+                    admission_due,
+                )));
             }
         };
         self.windows = windows;
@@ -3904,23 +3957,26 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             .max(1)
             .saturating_sub(lanes.len());
         if available_slots == 0 {
-            return Some(PrepareExit::Idle { next_due: None });
+            return Some(PrepareExit::idle(None));
         }
         let in_flight_groups = in_flight.group_keys();
         let mut plan = self.cached_rechecks.take()?;
-        let (picked, next_due) = match select::pick_rechecks_many(
+        let (picked, next_due, next_wait) = match select::pick_rechecks_many(
             &mut plan.rechecks,
             &mut self.memory,
             now,
             true,
             plan.probe_due,
+            None,
             &in_flight.relays,
             &in_flight_groups,
             available_slots,
         ) {
-            PickMany::Units { units, next_due } if !units.is_empty() => {
-                (units, sooner(next_due, plan.admission_due))
-            }
+            PickMany::Units {
+                units,
+                next_due,
+                next_wait,
+            } if !units.is_empty() => (units, sooner(next_due, plan.admission_due), next_wait),
             PickMany::Units { .. } | PickMany::Idle { .. } => {
                 // No more immediately eligible rechecks in the cached plan:
                 // drop the cache and let a fresh survey confirm no-work / due times.
@@ -3939,7 +3995,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             lane_cancel,
             quiet_lane_cancel,
         );
-        Some(PrepareExit::Idle { next_due })
+        Some(PrepareExit::Idle {
+            next_due,
+            next_wait,
+        })
     }
 
     async fn plan_background_lanes(
@@ -3969,7 +4028,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Err(exit) => return exit,
         };
         if wake_scope != self.effective_wake_scope(None) {
-            return PrepareExit::Idle { next_due: None };
+            return PrepareExit::idle(None);
         }
         self.paused_held_frame_demand = wake_scope == WakeScope::HeldFramesOnly
             && (!survey.candidates.is_empty() || !survey.rechecks.is_empty());
@@ -3979,7 +4038,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             .max(1)
             .saturating_sub(lanes.len());
         if available_slots == 0 {
-            return PrepareExit::Idle { next_due: None };
+            return PrepareExit::idle(None);
         }
         let can_cache_rechecks = wake_scope == WakeScope::AllDebt
             && survey.candidates.is_empty()
@@ -3992,7 +4051,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             && !self.pending_ended_tail_all
             && self.pending_capture_status_routes.is_empty();
         let in_flight_groups = in_flight.group_keys();
-        let (picked, next_due) = if can_cache_rechecks {
+        let (picked, next_due, next_wait) = if can_cache_rechecks {
             survey
                 .rechecks
                 .retain(|candidate| !in_flight.unit_keys.contains(&candidate.key));
@@ -4003,11 +4062,16 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 now,
                 true,
                 probe_due,
+                None,
                 &in_flight.relays,
                 &in_flight_groups,
                 available_slots,
             ) {
-                PickMany::Units { units, next_due } => {
+                PickMany::Units {
+                    units,
+                    next_due,
+                    next_wait,
+                } => {
                     if !survey.rechecks.is_empty() {
                         self.cached_rechecks = Some(CachedRecheckPlan {
                             rechecks: survey.rechecks,
@@ -4022,11 +4086,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             fence_due: self.host.next_fence_expiration(),
                         });
                     }
-                    (units, sooner(next_due, admission_due))
+                    (units, sooner(next_due, admission_due), next_wait)
                 }
-                PickMany::Idle { next_due } => {
+                PickMany::Idle {
+                    next_due,
+                    next_wait,
+                } => {
                     return PrepareExit::Idle {
                         next_due: sooner(next_due, admission_due),
+                        next_wait,
                     };
                 }
             }
@@ -4042,10 +4110,18 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 available_slots,
                 self.policy.max_quiet_sweep_batch_routes,
             ) {
-                PickMany::Units { units, next_due } => (units, sooner(next_due, admission_due)),
-                PickMany::Idle { next_due } => {
+                PickMany::Units {
+                    units,
+                    next_due,
+                    next_wait,
+                } => (units, sooner(next_due, admission_due), next_wait),
+                PickMany::Idle {
+                    next_due,
+                    next_wait,
+                } => {
                     return PrepareExit::Idle {
                         next_due: sooner(next_due, admission_due),
+                        next_wait,
                     };
                 }
             }
@@ -4058,7 +4134,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             lane_cancel,
             quiet_lane_cancel,
         );
-        PrepareExit::Idle { next_due }
+        PrepareExit::Idle {
+            next_due,
+            next_wait,
+        }
     }
 
     /// One caller's explicit request on the spawned task.
@@ -4175,7 +4254,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             self.policy.max_quiet_sweep_batch_routes,
         ) {
             PickMany::Units { mut units, .. } => units.pop().expect("pick_many returned non-empty"),
-            PickMany::Idle { next_due } => {
+            PickMany::Idle { next_due, .. } => {
                 return Step::Idle {
                     next_due: sooner(next_due, admission_due),
                 };
@@ -4342,7 +4421,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 if batch_failed {
                     self.reconnect_failures = self.reconnect_failures.saturating_add(1);
                 }
-                return Err(PrepareExit::Idle { next_due: None });
+                return Err(PrepareExit::idle(None));
             }
             let caps_outcome = match active.as_mut() {
                 Some((lanes, in_flight)) => {
@@ -4357,7 +4436,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                                 if changed.is_err() {
                                     interrupt_on_pause = false;
                                 } else if *paused.borrow_and_update() {
-                                    break Err(PrepareExit::Idle { next_due: None });
+                                    break Err(PrepareExit::idle(None));
                                 }
                             }
                             Some(joined) = lanes.join_next(), if !lanes.is_empty() => {
@@ -4383,7 +4462,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                                 if changed.is_err() {
                                     interrupt_on_pause = false;
                                 } else if *paused.borrow_and_update() {
-                                    break Err(PrepareExit::Idle { next_due: None });
+                                    break Err(PrepareExit::idle(None));
                                 }
                             }
                             outcome = &mut read => {
@@ -4391,7 +4470,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                                     .map(|caps| caps.map(recovery_caps))
                                     .map_err(|end| match end {
                                         BoundedEnd::Stopped => PrepareExit::Stopped,
-                                        BoundedEnd::PassEnded => PrepareExit::Idle { next_due: None },
+                                        BoundedEnd::PassEnded => PrepareExit::idle(None),
                                     });
                             }
                         }
@@ -4567,11 +4646,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
             Some(Ok(ReconnectOutcome::PassEnded)) => {
                 self.reconnected().insert(relay);
-                Err(PrepareExit::Idle { next_due: None })
+                Err(PrepareExit::idle(None))
             }
             Some(Ok(ReconnectOutcome::Paused)) => {
                 self.reconnected().insert(relay);
-                Err(PrepareExit::Idle { next_due: None })
+                Err(PrepareExit::idle(None))
             }
             Some(Ok(ReconnectOutcome::Deferred)) => {
                 self.reconnected().insert(relay);

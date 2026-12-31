@@ -47,6 +47,7 @@ use crate::runtime::account_worker::recovery_credits::{
     self, RecoveryCreditPool, available_credits, hold_all_credits_for_test,
 };
 
+mod active_chats;
 mod audit_rows;
 mod catch_up;
 mod comparison;
@@ -842,6 +843,7 @@ struct ModelRelay {
     /// What a comparison takes on top of `latency`.
     comparison_latency: Duration,
     requests: AtomicUsize,
+    request_times: Mutex<Vec<Instant>>,
     queries: Mutex<Vec<SliceQuery>>,
     seconds: Mutex<Vec<u64>>,
     gate: Gate,
@@ -871,6 +873,8 @@ struct ModelRelay {
     force_batch_more: AtomicBool,
     /// Force a non-rate-limit `CLOSED` on batched replies while set.
     force_batch_closed: AtomicBool,
+    /// Batched requests, by index, that get `CLOSED` back with this reason.
+    closed_batch_requests: (Range<usize>, &'static str),
 }
 
 impl ModelRelay {
@@ -894,6 +898,7 @@ impl ModelRelay {
             delivered: Mutex::new(Vec::new()),
             comparison_latency: Duration::ZERO,
             requests: AtomicUsize::new(0),
+            request_times: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             seconds: Mutex::new(Vec::new()),
             gate: Gate::new(),
@@ -910,11 +915,17 @@ impl ModelRelay {
             extra_batch_events: Mutex::new(Vec::new()),
             force_batch_more: AtomicBool::new(false),
             force_batch_closed: AtomicBool::new(false),
+            closed_batch_requests: (0..0, ""),
         }
     }
 
     fn with_group_batching(mut self) -> Self {
         self.group_batching = true;
+        self
+    }
+
+    fn closing_batch_requests(mut self, requests: Range<usize>, reason: &'static str) -> Self {
+        self.closed_batch_requests = (requests, reason);
         self
     }
 
@@ -1031,6 +1042,10 @@ impl ModelRelay {
         self.requests.load(Ordering::SeqCst)
     }
 
+    fn request_times(&self) -> Vec<Instant> {
+        self.request_times.lock().unwrap().clone()
+    }
+
     fn queries(&self) -> Vec<SliceQuery> {
         self.queries.lock().unwrap().clone()
     }
@@ -1098,6 +1113,7 @@ impl ModelRelay {
         self.unreported
             .fetch_add(self.read_before_reply, Ordering::SeqCst);
         let asked = tokio::time::Instant::now();
+        self.request_times.lock().unwrap().push(asked);
         let wait = async {
             self.gate.pass(index).await;
             if !latency.is_zero() {
@@ -1161,7 +1177,12 @@ impl ModelRelay {
         cut: &CancellationToken,
     ) -> SliceReply {
         let _flight = self.in_flight.enter();
-        self.batch_queries.lock().unwrap().push(query.clone());
+        let batch_index = {
+            let mut batch_queries = self.batch_queries.lock().unwrap();
+            let index = batch_queries.len();
+            batch_queries.push(query.clone());
+            index
+        };
         let interrupted = match self.arrive(cut).await {
             Some(ClosedOrUnreachable::Unreachable) => {
                 return SliceReply::Unreachable(UnreachableKind::TimedOut);
@@ -1178,6 +1199,9 @@ impl ModelRelay {
                 query.since,
                 query.until,
             ));
+        }
+        if self.closed_batch_requests.0.contains(&batch_index) {
+            return SliceReply::Closed(ClosedReason::from_message(self.closed_batch_requests.1));
         }
         if self.force_batch_closed.load(Ordering::SeqCst) {
             return SliceReply::Closed(ClosedReason::from_message("unsupported: multi-#h filter"));

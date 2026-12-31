@@ -2099,7 +2099,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 return Err(PrepareExit::Stopped);
             }
             if pass.is_some_and(PassBound::ended) {
-                return Err(PrepareExit::Idle { next_due: None });
+                return Err(PrepareExit::idle(None));
             }
             let now = self.host.now_seconds();
             if self.admission.paused_until > now {
@@ -2313,7 +2313,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 return Err(PrepareExit::Stopped);
             }
             if bound.ended() {
-                return Err(PrepareExit::Idle { next_due: None });
+                return Err(PrepareExit::idle(None));
             }
             let target = group_id.to_vec();
             let policy = self.policy;
