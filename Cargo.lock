@@ -3298,6 +3298,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha3",
  "shake",
+ "zeroize",
 ]
 
 [[package]]
@@ -5568,8 +5569,8 @@ dependencies = [
  "cgka-traits",
  "futures",
  "hex",
- "libcrux-ml-kem",
  "marmot-pairing",
+ "ml-kem",
  "nostr",
  "nostr-gossip",
  "nostr-memory",
@@ -6378,9 +6379,9 @@ dependencies = [
  "inout 0.2.2",
  "k256",
  "libc",
- "libcrux-ml-kem",
  "log",
  "memchr",
+ "ml-kem",
  "module-lattice",
  "nostr",
  "num",

@@ -120,7 +120,7 @@ tokio-socks = "0.5.2"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 webpki-roots = "1"
-libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["mlkem768"] }
+ml-kem = { version = "0.3.4", default-features = false, features = ["hazmat", "zeroize"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3.0", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
