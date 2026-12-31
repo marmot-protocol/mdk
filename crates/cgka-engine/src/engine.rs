@@ -18,7 +18,9 @@ pub use crate::outbound_welcomes::{
     WelcomeWithdrawal,
 };
 use crate::overlay_storage::OverlayStorage;
-pub use crate::own_account_devices::{OwedSiblingWelcome, SiblingWelcomeResendOutcome};
+pub use crate::own_account_devices::{
+    OwedSiblingWelcome, OwedSiblingWelcomePeek, SiblingWelcomeResendOutcome,
+};
 use crate::provider::{EngineCrypto, new_crypto};
 use crate::queued_intent_refusal::QueuedIntentRetirement;
 use cgka_traits::OutboundFanout;

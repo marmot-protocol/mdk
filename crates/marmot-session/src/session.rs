@@ -28,7 +28,8 @@ pub(crate) use cgka_engine::engine::{
     OutboundWelcomeStatus, OutboundWelcomeWork, WelcomeSettlement,
 };
 pub use cgka_engine::engine::{
-    OwedSiblingWelcome, SiblingWelcomeResendOutcome, WelcomeDeliveryIndex, WelcomeWithdrawal,
+    OwedSiblingWelcome, OwedSiblingWelcomePeek, SiblingWelcomeResendOutcome, WelcomeDeliveryIndex,
+    WelcomeWithdrawal,
 };
 pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
 pub use cgka_engine::ratchet_tree_custody::{
@@ -2782,6 +2783,14 @@ impl AccountDeviceSession {
     /// See [`cgka_engine::Engine::owed_sibling_welcomes`].
     pub fn owed_sibling_welcomes(&self, now: Timestamp) -> SessionResult<Vec<OwedSiblingWelcome>> {
         Ok(self.engine.owed_sibling_welcomes(now)?)
+    }
+
+    /// See [`cgka_engine::Engine::peek_owed_sibling_welcomes`].
+    pub fn peek_owed_sibling_welcomes(
+        &self,
+        now: Timestamp,
+    ) -> SessionResult<cgka_engine::OwedSiblingWelcomePeek> {
+        Ok(self.engine.peek_owed_sibling_welcomes(now)?)
     }
 
     /// See [`cgka_engine::Engine::rearm_sibling_welcome`]. Frozen targets of

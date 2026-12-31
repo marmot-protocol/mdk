@@ -302,6 +302,7 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
                         .iter()
                         .any(|kept| kept.id == welcome.id);
                     if !still_referenced {
+                        self.connection.note_cgka_message_write();
                         super::maintenance::compact_completed_welcome_fanout_on_connection(
                             &conn,
                             &welcome.id,
@@ -398,6 +399,7 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
                 )
                 .storage()?;
                 for welcome_id in &released_ids {
+                    self.connection.note_cgka_message_write();
                     super::maintenance::compact_completed_welcome_fanout_on_connection(
                         &conn, welcome_id,
                     )?;

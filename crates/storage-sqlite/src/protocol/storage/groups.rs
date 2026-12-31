@@ -153,6 +153,7 @@ impl GroupStorage for SqliteAccountStorage {
             let conn = self.lock()?;
             self.connection
                 .note_openmls_group_write(&mls_group_key(id)?);
+            self.connection.note_cgka_message_write();
             if delete_group_tx(&conn, id)? == 0 {
                 return Err(StorageError::NotFound);
             }

@@ -210,6 +210,9 @@ impl SqliteAccountStorage {
                     .storage()?
             };
             let promoted = rows.len();
+            if promoted > 0 {
+                self.connection.note_cgka_message_write();
+            }
             #[cfg(test)]
             let mut promoted_so_far = 0;
             for columns in rows {
@@ -284,6 +287,25 @@ impl SqliteAccountStorage {
         })
     }
 
+    /// Monotonic local `cgka_messages` write count paired with SQLite's
+    /// `PRAGMA data_version` so callers can detect both same-connection and
+    /// cross-connection `cgka_messages` mutations cheaply in read-only paths.
+    /// Returns `None` while a transaction is active on this connection so
+    /// callers never cache an uncommitted view that could be rolled back.
+    pub fn cgka_message_write_token(&self) -> StorageResult<Option<(u64, i64)>> {
+        let conn = self.lock()?;
+        if !conn.is_autocommit() {
+            return Ok(None);
+        }
+        let data_version: i64 = conn
+            .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+            .storage()?;
+        Ok(Some((
+            self.connection.cgka_message_write_generation(),
+            data_version,
+        )))
+    }
+
     fn write_message_transaction(
         &self,
         write: impl Fn() -> StorageResult<()>,
@@ -307,6 +329,7 @@ impl MessageStorage for SqliteAccountStorage {
             let write = || {
                 self.connection.with_transaction(|| {
                     let conn = self.lock()?;
+                    self.connection.note_cgka_message_write();
                     put_message_on_connection(&conn, None, record)?;
                     super::maintenance::compact_completed_welcome_fanout_on_connection(
                         &conn, &record.id,
@@ -317,6 +340,7 @@ impl MessageStorage for SqliteAccountStorage {
         }
         let write = || {
             let conn = self.lock()?;
+            self.connection.note_cgka_message_write();
             put_message_on_connection(&conn, None, record)
         };
         // Single autocommit statement: safe to retry as a complete unit on
@@ -363,7 +387,10 @@ impl MessageStorage for SqliteAccountStorage {
     }
 
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
-        self.with_immediate_write(|conn| delete_message_on_connection(conn, id))
+        self.with_immediate_write(|conn| {
+            self.connection.note_cgka_message_write();
+            delete_message_on_connection(conn, id)
+        })
     }
 
     fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()> {
@@ -374,6 +401,7 @@ impl MessageStorage for SqliteAccountStorage {
             // not have checkpointed yet, and inventory writes are best-effort.
             // A standalone engine has no app consumer and needs only deletion.
             if !crate::cross::release::app_owns_released_messages(&conn)? {
+                self.connection.note_cgka_message_write();
                 return delete_message_on_connection(&conn, &record.id);
             }
             // Bound journal metadata even if a host never consumes it. At the
@@ -399,13 +427,17 @@ impl MessageStorage for SqliteAccountStorage {
                 ));
             }
             crate::cross::release::retire_transport_receipts(&conn, &record.id)?;
+            self.connection.note_cgka_message_write();
             delete_message_on_connection(&conn, &record.id)
         };
         self.write_message_transaction(release)
     }
 
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
-        self.with_immediate_write(|conn| update_message_state_on_connection(conn, id, new_state))
+        self.with_immediate_write(|conn| {
+            self.connection.note_cgka_message_write();
+            update_message_state_on_connection(conn, id, new_state)
+        })
     }
 
     fn list_messages(

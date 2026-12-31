@@ -121,6 +121,15 @@ where
         Ok(self.session.owed_sibling_welcomes(now)?)
     }
 
+    /// Strictly read-only inspection of outbound sibling Welcomes for
+    /// scheduling due checks. See [`cgka_engine::Engine::peek_owed_sibling_welcomes`].
+    pub fn peek_owed_sibling_welcomes(
+        &self,
+        now: Timestamp,
+    ) -> AccountResult<cgka_engine::OwedSiblingWelcomePeek> {
+        Ok(self.session.peek_owed_sibling_welcomes(now)?)
+    }
+
     /// Re-owe an exact delivered carrier after the host's durable activity wait.
     pub fn rearm_sibling_welcome(
         &self,
@@ -186,6 +195,12 @@ where
     /// See [`cgka_engine::Engine::sibling_welcome_delivered`].
     pub fn sibling_welcome_delivered(&self, id: &MessageId, carrier: &[u8]) -> AccountResult<bool> {
         Ok(self.session.sibling_welcome_delivered(id, carrier)?)
+    }
+
+    /// Whether `carrier` still has an outstanding or accepted-but-not-yet-settled
+    /// durable fanout in flight.
+    pub fn sibling_welcome_carrier_in_flight(&self, carrier: &[u8]) -> AccountResult<bool> {
+        Ok(self.session.sibling_welcome_carrier_in_flight(carrier)?)
     }
 
     /// Clear the failed `carrier` from the sibling Welcome `id`, so it is

@@ -421,7 +421,8 @@ impl AppClient {
     ///
     /// Owed with no time: an invitation decision changed or held, and with a
     /// trusted device group device-group work stored unsent or undone, a
-    /// sibling added to a chat, a device-group event, a link this device
+    /// sendable outbound sibling Welcome (not in flight, backed off, or held),
+    /// a sibling added to a chat, a device-group event, a link this device
     /// made, a small-state edit or a pass's failure since the last run. Each
     /// retries 15 s after the last run.
     ///
@@ -461,10 +462,16 @@ impl AppClient {
         // keeps its decisions and edits unsent until it links. A sibling this
         // device added to a chat is owed that chat's history.
         if let Some(group_id) = self.trusted_device_group()? {
+            let (sibling_welcomes_owed, sibling_welcomes_at) =
+                self.has_sendable_owed_sibling_welcomes(held)?;
+            if let Some(next) = sibling_welcomes_at {
+                at(next);
+            }
             owed |= self.device_group_work_changed
                 || self.small_state_edited
                 || !self.pending_sibling_recovery_probe_responses.is_empty()
                 || storage.device_group_work_owed()?
+                || sibling_welcomes_owed
                 || !self
                     .app
                     .account_storage(&self.state.label)?

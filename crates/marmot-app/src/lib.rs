@@ -3185,6 +3185,8 @@ impl MarmotApp {
             announced_welcome_failures: HashSet::new(),
             announced_invite_deliveries: HashMap::new(),
             sibling_welcome_carriers: HashSet::new(),
+            sibling_welcome_retry_at: HashMap::new(),
+            sibling_welcomes_empty_token: std::sync::Mutex::new(None),
             sibling_welcome_retirement_cursor: None,
             sibling_recovery_welcome_carriers: HashSet::new(),
             pending_sibling_recovery_probe_responses: Vec::new(),
@@ -3206,6 +3208,8 @@ impl MarmotApp {
             fail_next_founding_invite_plan_persist: false,
             #[cfg(test)]
             fail_next_founding_sibling_claim: false,
+            #[cfg(test)]
+            fail_next_sibling_welcome_carrier_lookup: false,
             #[cfg(test)]
             test_fail_invite_plan_pre_batch_at_confirmed: None,
             #[cfg(test)]

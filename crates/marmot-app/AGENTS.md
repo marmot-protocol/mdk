@@ -450,13 +450,22 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   without scanning unrelated chats; a device-group read error defers it, and missing transport readiness leaves it owed.
   Pin each 461 to the device group's epoch and branch (`EpochPin`) whose tag was read
   (`send_device_group_event_at`), so the engine sends it there or refuses it (`AppMessageEpochUnsettled`,
-  `AppMessageEpochMismatch`) before anything is encrypted, and never queues it; a refused one clears its carrier at once
-  and stays owed, and the pass stops there. Record the 461's app event id on the Welcome before the send. A drain that
-  reports that 461 published marks it delivered (`settle_sibling_welcome_carriers`, from `retain_effect_projection`);
-  settlement locates carried rows independently of new-send eligibility, so a source chat held by convergence,
-  hydration, or a pending Commit still records its exact carrier's outcome without starting a new delivery;
-  one that reports it failed, or a send that errs, leaves it owed for the next pass. A carrier leaves the in-flight set
-  before the engine settles it. A carrier absent from that set still keeps its Welcome association while its durable
+  `AppMessageEpochMismatch`) before anything is encrypted, and never queues it; a refused one clears its carrier at once,
+  marks `device_group_work_changed` (and arms a prompt retry on `AppMessageEpochMismatch`), stays owed, and the pass
+  stops there. `device_group_due` includes sendable outbound sibling Welcomes via a strictly read-only peek
+  (`peek_owed_sibling_welcomes`, respecting epoch-gap holds and in-flight carriers). Record the 461's app event id on
+  the Welcome before the send. A drain that reports that 461 published marks it delivered
+  (`settle_sibling_welcome_carriers`, from `retain_effect_projection`); settlement locates carried rows independently of
+  new-send eligibility, so a source chat held by convergence, hydration, or a pending Commit still records its exact
+  carrier's outcome without starting a new delivery; one that reports it failed, or a send that errs, leaves it owed
+  for the next pass, while an all-relays-refused `Ok(false)` send backs off exponentially (`60 s -> 4 m -> 16 m -> 1 h`)
+  rather than retrying every 15 s. Each carrier stays in the in-flight set until its carrier lookup and settlement
+  succeed (`settle_sibling_welcome_carriers` adds every batch carrier before the fallible lookup so post-restart resumed
+  fanouts stay protected across lookup failures, and removes unmatched and settled carriers once lookup and settlement
+  succeed) or until the direct send caller handles `Ok(false)` (retaining the marker if clearing the stored carrier
+  fails so retained refusal bookkeeping replays) or `Err` (always removing the marker so a pre-publication error cannot
+  strand the Welcome), and refusal backoff is recorded once by whichever path clears the stored carrier. A carrier
+  absent from that set still keeps its Welcome association while its durable
   fanout has outstanding targets; only one with no outstanding fanout is cleared for another send. Never send a
   delivered one again before D100's heartbeat boundary. `sibling_welcome_resends` owns one timing row per original
   Welcome: the latest carrier's immutable first actual accepted-publication time and prepared-carrier high-water.

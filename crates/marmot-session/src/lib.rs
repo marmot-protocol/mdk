@@ -81,12 +81,12 @@ pub use session::{
     AccountIdentityProofV3Request, AccountIdentityProofV3Signer, CanonicalGroupMembership,
     CanonicalPushLeafV2, CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot,
     GroupLeafPqKeyInfo, GroupPushV2Context, KeyPackageMetadata, KeyPackageRequirements,
-    MlDsa44ProofKeyPair, OwedSiblingWelcome, PushRecordV2VerificationInput, RatchetTreeBlobError,
-    RatchetTreeBlobKey, RatchetTreeFetchInspection, RejoinRatchetTreeResolution,
-    SiblingWelcomeResendOutcome, SignedPushRecordV2, V1_SETTLEMENT_QUIESCENCE_MS,
-    VerifiedPushRecordV2, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
-    decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages, encrypt_ratchet_tree_blob,
-    key_package_metadata, padded_len, private_key_package_metadata,
+    MlDsa44ProofKeyPair, OwedSiblingWelcome, OwedSiblingWelcomePeek, PushRecordV2VerificationInput,
+    RatchetTreeBlobError, RatchetTreeBlobKey, RatchetTreeFetchInspection,
+    RejoinRatchetTreeResolution, SiblingWelcomeResendOutcome, SignedPushRecordV2,
+    V1_SETTLEMENT_QUIESCENCE_MS, VerifiedPushRecordV2, WelcomeDeliveryIndex, WelcomeWithdrawal,
+    application_message_len, decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages,
+    encrypt_ratchet_tree_blob, key_package_metadata, padded_len, private_key_package_metadata,
 };
 pub use session::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,

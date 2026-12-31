@@ -348,6 +348,7 @@ impl SqliteAccountStorage {
             }
             if let Some(at) = forgotten_at {
                 self.connection.note_openmls_write();
+                self.connection.note_cgka_message_write();
                 let forget_hops = collect_forget_hops_tx(tx, group_id_hex, &group_id)?;
                 for (hop_hex, hop_bytes) in &forget_hops {
                     deleted +=
