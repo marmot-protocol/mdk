@@ -1,7 +1,10 @@
 //! Many chats that catch up at the same time (mdk#5119).
 
+use marmot_forensics::{RecoveryRunnerFetchEnd, RecoveryRunnerOutcome};
+
 use super::comparison::spread;
 use super::*;
+use crate::history_notices::ledger_route_tag;
 
 /// The group routes 1 to `count` on one relay without NIP-77. Each owes an old
 /// day, `[floor, floor + DAY - 1]`, and the last 12 hours before the tail.
@@ -50,6 +53,29 @@ fn windows(relay: &ModelRelay) -> Vec<(u64, u64, usize)> {
         .batch_queries()
         .iter()
         .map(|query| (query.since, query.until, query.nostr_group_ids.len()))
+        .collect()
+}
+
+fn route_obligation(route: &Route) -> String {
+    hex::encode(ledger_route_tag(route))
+}
+
+fn fetched_audits(
+    host: &TestHost,
+) -> BTreeMap<String, (RecoveryRunnerOutcome, RecoveryRunnerFetchEnd, u64, u64)> {
+    host.take_audited()
+        .into_iter()
+        .filter_map(|(_, kind)| match kind {
+            AuditEventKind::RecoveryRunnerFetched {
+                obligation_id,
+                outcome,
+                end,
+                events_fetched,
+                events_staged,
+                ..
+            } => Some((obligation_id, (outcome, end, events_fetched, events_staged))),
+            _ => None,
+        })
         .collect()
 }
 
@@ -396,6 +422,25 @@ async fn a_later_request_that_fails_takes_nothing_back() {
             let schedule = gaps.account.schedule(route, &policy.unit, gaps.clock.now());
             assert_eq!(schedule.pacing.slow_streak, 0);
         }
+        assert_eq!(
+            gaps.account.staged_events(&gaps.routes[1]),
+            1,
+            "chat 2 keeps the earlier event from the first window"
+        );
+        assert_eq!(gaps.account.staged_events(&gaps.routes[2]), 0);
+        let audits = fetched_audits(&host);
+        let expected_end = match fault {
+            Fault::Saturated => RecoveryRunnerFetchEnd::Finished,
+            Fault::Partial => RecoveryRunnerFetchEnd::TimedOut,
+            Fault::Closed => RecoveryRunnerFetchEnd::Refused,
+            Fault::RateLimited => RecoveryRunnerFetchEnd::RateLimited,
+            Fault::Silent => RecoveryRunnerFetchEnd::Deadline,
+        };
+        for route in &gaps.routes {
+            let (outcome, end, _, _) = audits[&route_obligation(route)];
+            assert_eq!(outcome, RecoveryRunnerOutcome::Advanced);
+            assert_eq!(end, expected_end);
+        }
         let kept = gaps.account.staged_events(&gaps.routes[0]);
         let width = gaps
             .account
@@ -405,14 +450,31 @@ async fn a_later_request_that_fails_takes_nothing_back() {
         match fault {
             Fault::Saturated => {
                 assert_eq!(kept, 0);
-                ran(runner.step().await);
+                assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
                 let next = relay.batch_queries();
-                assert!(
-                    next[2..]
-                        .iter()
-                        .all(|query| !query.nostr_group_ids.contains(&[1; 32])),
-                    "the chat that filled the page is asked alone"
+                assert_eq!(next.len(), 3, "other chats continue to batch");
+                let mut batched = next[2].nostr_group_ids.clone();
+                batched.sort_unstable();
+                assert_eq!(batched, [[2; 32], [3; 32]]);
+                assert!(gaps.debt(&gaps.routes[1]).is_empty());
+                assert!(gaps.debt(&gaps.routes[2]).is_empty());
+                assert!(relay.queries().is_empty());
+
+                assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+                assert_eq!(
+                    relay.batch_queries().len(),
+                    3,
+                    "the busy chat retries alone rather than in a batch"
                 );
+                let solo = relay.queries();
+                assert!(!solo.is_empty());
+                assert!(solo.iter().all(|query| {
+                    query.route
+                        == SweepRoute::Group {
+                            nostr_group_id: [1; 32],
+                        }
+                }));
+                assert!(gaps.debt(&gaps.routes[0]).is_empty());
             }
             Fault::Partial => {
                 assert_eq!(kept, 12);
@@ -437,6 +499,100 @@ async fn a_later_request_that_fails_takes_nothing_back() {
                 );
             }
         }
+    }
+}
+
+/// A later `rate-limited:` reply close to the quantum deadline respects the
+/// quantum time cap, settles earlier progress, and carries the remaining relay
+/// wait across settlement so the next request arrives no sooner than the full
+/// configured backoff.
+#[tokio::test(start_paused = true)]
+async fn a_later_rate_limit_near_the_deadline_carries_its_wait_across_settlement() {
+    let make_policy = || {
+        let mut policy = test_policy();
+        policy.quantum = Duration::from_secs(2);
+        policy.sweep.min_request_interval = Duration::from_millis(1_500);
+        policy.sweep.rate_limit_backoff = Duration::from_secs(3);
+        policy
+    };
+
+    // Step-by-step check: quantum stops at its deadline, earlier progress
+    // settles immediately, and no next request runs before `t_rl + backoff`.
+    {
+        let gaps = TwoGaps::new(2);
+        let old = event([2; 32], gaps.floor + HOUR);
+        let recent = event([1; 32], gaps.t0 - HOUR);
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![old, recent])
+            .rate_limiting_requests(1..2)
+            .with_group_batching()
+            .build();
+        let host = gaps.host(&relay);
+        let policy = make_policy();
+        let (mut runner, _handle) = runner(&host, policy);
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        assert_eq!(
+            started.elapsed(),
+            policy.quantum,
+            "quantum time cap remains intact"
+        );
+        for route in &gaps.routes {
+            assert_eq!(gaps.debt(route), [range(gaps.recent(), gaps.t0 - 1)]);
+        }
+        assert_eq!(gaps.account.staged_events(&gaps.routes[1]), 1);
+        let audits = fetched_audits(&host);
+        for route in &gaps.routes {
+            let (outcome, end, _, _) = audits[&route_obligation(route)];
+            assert_eq!(outcome, RecoveryRunnerOutcome::Advanced);
+            assert_eq!(end, RecoveryRunnerFetchEnd::RateLimited);
+        }
+
+        // Remaining wait after the deadline is 2.5 s (1.5 s + 3 s - 2 s).
+        assert!(idle(runner.step().await).is_some());
+        assert_eq!(relay.requests(), 2);
+
+        tokio::time::advance(Duration::from_millis(2_499)).await;
+        assert!(idle(runner.step().await).is_some());
+        assert_eq!(relay.requests(), 2);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        let times = relay.request_times();
+        assert_eq!(times.len(), 3);
+        assert_eq!(times[1] - times[0], Duration::from_millis(1_500));
+        assert_eq!(times[2] - times[1], policy.sweep.rate_limit_backoff);
+        assert!(gaps.routes.iter().all(|route| gaps.debt(route).is_empty()));
+    }
+
+    // Background runner loop check: the spawned runner sleeps out the exact
+    // remaining wait and issues the next request at `t_rl + backoff`.
+    {
+        let gaps = TwoGaps::new(2);
+        let old = event([2; 32], gaps.floor + HOUR);
+        let recent = event([1; 32], gaps.t0 - HOUR);
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![old, recent])
+            .rate_limiting_requests(1..2)
+            .with_group_batching()
+            .build();
+        let host = gaps.host(&relay);
+        let policy = make_policy();
+        let (runner, handle) = runner(&host, policy);
+        let task = runner.spawn();
+
+        wait_until("catch-up after rate limit", Duration::from_secs(10), || {
+            gaps.routes.iter().all(|route| gaps.debt(route).is_empty())
+        })
+        .await;
+        handle.shutdown();
+        task.await.unwrap();
+
+        let times = relay.request_times();
+        assert_eq!(times.len(), 3);
+        assert_eq!(times[1] - times[0], Duration::from_millis(1_500));
+        assert_eq!(times[2] - times[1], policy.sweep.rate_limit_backoff);
     }
 }
 
@@ -468,6 +624,27 @@ async fn a_later_closed_for_one_chat_or_blocked_keeps_relay_batching() {
             relay.batch_queries()[1].nostr_group_ids.len(),
             if single_chat { 1 } else { 3 }
         );
+        let audits = fetched_audits(&host);
+        if single_chat {
+            for route in &gaps.routes[..2] {
+                assert_eq!(
+                    audits[&route_obligation(route)].1,
+                    RecoveryRunnerFetchEnd::Finished,
+                    "routes not asked in the failed later window keep Finished"
+                );
+            }
+            assert_eq!(
+                audits[&route_obligation(&gaps.routes[2])].1,
+                RecoveryRunnerFetchEnd::Refused
+            );
+        } else {
+            for route in &gaps.routes {
+                assert_eq!(
+                    audits[&route_obligation(route)].1,
+                    RecoveryRunnerFetchEnd::Refused
+                );
+            }
+        }
         if single_chat {
             gaps.clock.advance(60);
             let t1 = gaps.clock.now();
@@ -481,29 +658,192 @@ async fn a_later_closed_for_one_chat_or_blocked_keeps_relay_batching() {
     }
 }
 
-/// An event no subscription routes yet keeps its own window owed. The gap the
-/// batch proved before it stays covered.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// An event no subscription routes yet keeps its own window owed, preserves
+/// earlier coverage and events, and applies the local retry hold only to the
+/// affected route.
+#[tokio::test(start_paused = true)]
 async fn an_unrouted_event_of_a_later_window_takes_nothing_back() {
-    let gaps = TwoGaps::new(2);
-    let events: Vec<_> = (1..=2)
-        .map(|byte| event([byte; 32], gaps.t0 - HOUR))
-        .collect();
-    let lagging = events[1].id.to_bytes().to_vec();
-    let relay = ModelRelay::new(RELAY, caps(500, false))
+    let policy = test_policy();
+
+    // Affected route keeps Window 1 coverage and staged event, waits out the
+    // local retry hold, doubles its hold if still unrouted, and catches up
+    // once subscriptions catch up.
+    {
+        let gaps = TwoGaps::new(2);
+        let old = event([2; 32], gaps.floor + HOUR);
+        let recent_ok = event([1; 32], gaps.t0 - HOUR);
+        let recent_lagging = event([2; 32], gaps.t0 - HOUR);
+        let lagging = recent_lagging.id.to_bytes().to_vec();
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![old, recent_ok, recent_lagging])
+            .with_group_batching()
+            .build();
+        let host = gaps.host(&relay);
+        host.unrouted.lock().unwrap().insert(lagging);
+        let (mut runner, _handle) = runner(&host, policy);
+
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        assert_eq!(relay.batch_queries().len(), 2);
+        assert!(gaps.debt(&gaps.routes[0]).is_empty());
+        assert_eq!(
+            gaps.debt(&gaps.routes[1]),
+            [range(gaps.recent(), gaps.t0 - 1)]
+        );
+        assert_eq!(gaps.account.staged_events(&gaps.routes[0]), 1);
+        assert_eq!(
+            gaps.account.staged_events(&gaps.routes[1]),
+            1,
+            "affected route keeps its earlier staged event"
+        );
+        assert_eq!(gaps.account.unit(&gaps.routes[1], RELAY).no_progress, 0);
+
+        let audits = fetched_audits(&host);
+        assert_eq!(
+            audits[&route_obligation(&gaps.routes[0])],
+            (
+                RecoveryRunnerOutcome::Advanced,
+                RecoveryRunnerFetchEnd::Finished,
+                1,
+                1,
+            )
+        );
+        assert_eq!(
+            audits[&route_obligation(&gaps.routes[1])],
+            (
+                RecoveryRunnerOutcome::LocalFailure,
+                RecoveryRunnerFetchEnd::SinkFailed,
+                2,
+                1,
+            )
+        );
+
+        let due = idle(runner.step().await).expect("affected route waits out local retry hold");
+        assert_eq!(due, gaps.t0 + policy.local_failure_backoff_seconds(1));
+        assert_eq!(relay.batch_queries().len(), 2);
+        assert!(relay.queries().is_empty());
+
+        // Still lagging when the first hold expires: local hold backs off again.
+        gaps.clock.advance_to(due);
+        assert_eq!(ran(runner.step().await).outcome, Outcome::LocalFailure);
+        let due2 = idle(runner.step().await).expect("second local retry hold is armed");
+        assert_eq!(due2, due + policy.local_failure_backoff_seconds(2));
+
+        // Once subscriptions catch up, the retry clears the remaining window.
+        host.unrouted.lock().unwrap().clear();
+        gaps.clock.advance_to(due2);
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        assert!(gaps.debt(&gaps.routes[1]).is_empty());
+    }
+
+    // An unaffected sibling that still owes a third window is not held back by
+    // the affected route's local retry hold.
+    {
+        let (account, clock, t0) = timed_account();
+        let floor = t0 - 20 * DAY;
+        let routes = [1, 2, 3].map(group);
+        for route in &routes {
+            account.live_boundary(route, RELAY, floor + DAY, t0 - 5 * DAY - 1);
+        }
+        account.live_boundary(&routes[0], RELAY, t0 - 4 * DAY, t0 - 1);
+        account.live_boundary(&routes[1], RELAY, t0 - 4 * DAY, t0 - 1);
+        account.live_boundary(&routes[2], RELAY, t0 - 4 * DAY, t0 - DAY - 1);
+        let recent_lagging = event([2; 32], t0 - 5 * DAY + HOUR);
+        let lagging = recent_lagging.id.to_bytes().to_vec();
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![recent_lagging])
+            .with_group_batching()
+            .build();
+        let host = account.live_route_host(&clock, &routes.each_ref(), &relay, floor, t0);
+        host.unrouted.lock().unwrap().insert(lagging);
+        let mut policy = policy;
+        policy.sweep.initial_delta = DAY;
+        policy.sweep.max_delta = DAY;
+        let (mut runner, _handle) = runner(&host, policy);
+
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+        assert_eq!(relay.batch_queries().len(), 2);
+        assert!(account.debt(&routes[0], RELAY, t0 - 1).is_empty());
+        assert_eq!(
+            account.debt(&routes[1], RELAY, t0 - 1),
+            [range(t0 - 5 * DAY, t0 - 4 * DAY - 1)]
+        );
+        assert_eq!(
+            account.debt(&routes[2], RELAY, t0 - 1),
+            [range(t0 - DAY, t0 - 1)]
+        );
+
+        // Route 3 runs immediately while route 2 stays on its local retry hold.
+        let step = ran(runner.step().await);
+        assert_eq!(step.outcome, Outcome::Advanced);
+        assert_eq!(step.key.route, routes[2]);
+        assert!(account.debt(&routes[2], RELAY, t0 - 1).is_empty());
+        let due = idle(runner.step().await).expect("route 2 remains on its local retry hold");
+        assert_eq!(due, t0 + policy.local_failure_backoff_seconds(1));
+    }
+}
+
+/// Pre-clip `#h`-matched events count toward `events_fetched` in the fetch
+/// audit, while page budgeting counts only retained events so clipped events
+/// outside a route's remaining windows do not prematurely stop the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_audits_pre_clip_fetched_events_without_consuming_page_budget() {
+    let (account, clock, t0) = timed_account();
+    let floor = t0 - 3 * 60;
+    let routes = [1, 2].map(group);
+    // Cover the middle of windows 1 and 2 on chat 1 so returned events there
+    // are fetched and charged bytes, then clipped before staging.
+    account.live_boundary(&routes[0], RELAY, floor + 10, floor + 49);
+    account.live_boundary(&routes[0], RELAY, floor + 70, floor + 109);
+    let mut events = Vec::new();
+    // Window 1: 5 clipped events + 1 retained event for chat 1.
+    for offset in 0..5 {
+        events.push(event([1; 32], floor + 15 + offset));
+    }
+    events.push(event([1; 32], floor + 5));
+    // Window 2: 5 clipped events + 1 retained event for chat 1.
+    for offset in 0..5 {
+        events.push(event([1; 32], floor + 75 + offset));
+    }
+    events.push(event([1; 32], floor + 65));
+    // Window 3: 1 retained event for chat 2.
+    events.push(event([2; 32], floor + 125));
+
+    let relay = ModelRelay::new(RELAY, caps(8, false))
         .with_events(events)
         .with_group_batching()
         .build();
-    let host = gaps.host(&relay);
-    host.unrouted.lock().unwrap().insert(lagging);
-    let (mut runner, _handle) = runner(&host, test_policy());
+    let host = account.live_route_host(&clock, &routes.each_ref(), &relay, floor, t0);
+    let mut policy = test_policy();
+    policy.sweep.initial_delta = 60;
+    policy.sweep.max_delta = 60;
+    policy.sweep.grow_below = 1;
+    let (mut runner, _handle) = runner(&host, policy);
 
     assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
-    assert_eq!(relay.batch_queries().len(), 2);
-    assert!(gaps.debt(&gaps.routes[0]).is_empty());
+    // 12 fetched events across windows 1-2 exceed `limit = 8`, yet only 2 were
+    // retained, so page budgeting allows the batch to continue into window 3.
+    assert_eq!(relay.batch_queries().len(), 3);
+    for route in &routes {
+        assert!(account.debt(route, RELAY, t0 - 1).is_empty());
+    }
+    let audits = fetched_audits(&host);
     assert_eq!(
-        gaps.debt(&gaps.routes[1]),
-        [range(gaps.recent(), gaps.t0 - 1)]
+        audits[&route_obligation(&routes[0])],
+        (
+            RecoveryRunnerOutcome::Advanced,
+            RecoveryRunnerFetchEnd::Finished,
+            12,
+            2,
+        )
+    );
+    assert_eq!(
+        audits[&route_obligation(&routes[1])],
+        (
+            RecoveryRunnerOutcome::Advanced,
+            RecoveryRunnerFetchEnd::Finished,
+            1,
+            1,
+        )
     );
 }
 

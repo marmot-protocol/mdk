@@ -843,6 +843,7 @@ struct ModelRelay {
     /// What a comparison takes on top of `latency`.
     comparison_latency: Duration,
     requests: AtomicUsize,
+    request_times: Mutex<Vec<Instant>>,
     queries: Mutex<Vec<SliceQuery>>,
     seconds: Mutex<Vec<u64>>,
     gate: Gate,
@@ -897,6 +898,7 @@ impl ModelRelay {
             delivered: Mutex::new(Vec::new()),
             comparison_latency: Duration::ZERO,
             requests: AtomicUsize::new(0),
+            request_times: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             seconds: Mutex::new(Vec::new()),
             gate: Gate::new(),
@@ -1040,6 +1042,10 @@ impl ModelRelay {
         self.requests.load(Ordering::SeqCst)
     }
 
+    fn request_times(&self) -> Vec<Instant> {
+        self.request_times.lock().unwrap().clone()
+    }
+
     fn queries(&self) -> Vec<SliceQuery> {
         self.queries.lock().unwrap().clone()
     }
@@ -1107,6 +1113,7 @@ impl ModelRelay {
         self.unreported
             .fetch_add(self.read_before_reply, Ordering::SeqCst);
         let asked = tokio::time::Instant::now();
+        self.request_times.lock().unwrap().push(asked);
         let wait = async {
             self.gate.pass(index).await;
             if !latency.is_zero() {

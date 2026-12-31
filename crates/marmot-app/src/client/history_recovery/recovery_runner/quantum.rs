@@ -510,13 +510,19 @@ pub(super) struct BatchRouteStage {
     pub(super) requests: u32,
     pub(super) answers: u32,
     /// Routed deliveries strictly matching this route's `#h` tag and proven
-    /// subranges; `None` when a valid event routed nowhere yet (`Unrouted`).
+    /// subranges; `None` when a valid event of the first window routed nowhere
+    /// yet (`Unrouted`).
     pub(super) deliveries: Option<Vec<TransportDelivery>>,
     /// What the replies proved for this route: nothing for a partial one.
     pub(super) covered: Vec<RecoveryCoverageRange>,
-    /// When the batch's first reply was a partial one, [`SweepEnd::PartialReply`]
-    /// or what cut it, else [`SweepEnd::Finished`].
+    /// Settlement end for this route: [`SweepEnd::SinkFailed`] when an event
+    /// routed nowhere yet, [`SweepEnd::PartialReply`] or what cut it when the
+    /// batch's first reply was partial, else [`SweepEnd::Finished`].
     pub(super) end: SweepEnd,
+    /// How the last relay call naming this route ended, for the fetch audit.
+    pub(super) audit_end: SweepEnd,
+    /// Local stop reason when a reply could not be routed (`SinkStop::Unrouted`).
+    pub(super) stop: Option<SinkStop>,
     /// The last reply over a window this route owed was a partial one.
     pub(super) partial: bool,
     /// Share of the batch's fetched wire bytes attributed to this route from
@@ -598,6 +604,10 @@ pub(super) enum BatchExecution {
         batch_bytes: u64,
         routes: Vec<BatchRouteStage>,
         suppression: BatchSuppression,
+        /// Remaining rate-limit wait on the relay when a later rate-limited
+        /// reply happened too close to the deadline or cancellation to finish
+        /// sleeping inside the quantum.
+        relay_wait_until: Option<Instant>,
     },
     /// The first batched REQ was capped/saturated, closed, or unsupported: ZERO
     /// seconds were certified. Fall back cleanly to per-route sweep on primary
@@ -757,8 +767,11 @@ struct BatchMember {
     covered: Vec<RecoveryCoverageRange>,
     /// As [`BatchRouteStage::deliveries`].
     deliveries: Option<Vec<TransportDelivery>>,
-    /// Its events in every reply, kept or not.
-    events: u64,
+    /// Its `#h`-matched events in every reply before clipping to owed
+    /// subranges, for the fetch audit.
+    events_fetched: u64,
+    /// Retained events held in `deliveries` for staging, for page budgeting.
+    kept_events: u64,
     /// As [`BatchRouteStage::fetched_bytes`] and [`BatchRouteStage::uncovered_bytes`].
     fetched_bytes: u64,
     uncovered_bytes: u64,
@@ -766,8 +779,11 @@ struct BatchMember {
     delta: u64,
     requests: u32,
     answers: u32,
-    /// As [`BatchRouteStage::end`] and [`BatchRouteStage::partial`].
+    /// As [`BatchRouteStage::end`], [`BatchRouteStage::audit_end`],
+    /// [`BatchRouteStage::stop`], and [`BatchRouteStage::partial`].
     end: SweepEnd,
+    audit_end: SweepEnd,
+    stop: Option<SinkStop>,
     partial: bool,
 }
 
@@ -804,33 +820,46 @@ impl BatchMember {
             })
             .collect();
         let wanted = BTreeSet::from([self.id]);
-        let mut matched: Vec<Event> = events
-            .iter()
-            .filter(|event| {
-                let at = event.created_at.as_secs();
-                asked
-                    .iter()
-                    .any(|range| at >= range.since_seconds && at <= range.until_seconds)
-                    && !matching_group_h_tags(event, &wanted).is_empty()
-            })
-            .cloned()
-            .collect();
+        let mut fetched_count = 0u64;
+        let mut matched: Vec<Event> = Vec::new();
+        for event in events {
+            if matching_group_h_tags(event, &wanted).is_empty() {
+                continue;
+            }
+            fetched_count = fetched_count.saturating_add(1);
+            let at = event.created_at.as_secs();
+            if asked
+                .iter()
+                .any(|range| at >= range.since_seconds && at <= range.until_seconds)
+            {
+                matched.push(event.clone());
+            }
+        }
+        self.events_fetched = self.events_fetched.saturating_add(fetched_count);
         matched.sort_by_key(|event| (event.created_at, event.id));
         matched.dedup_by_key(|event| event.id);
         let count = matched.len() as u64;
-        self.events += count;
         match route_events(host, relay, matched).await {
             Some(routed) => {
                 if let Some(deliveries) = &mut self.deliveries {
                     deliveries.extend(routed);
+                    self.kept_events = self.kept_events.saturating_add(count);
                 }
             }
             // It stages nothing any more, so it is not asked for again.
             None if first => {
                 self.deliveries = None;
+                self.stop = Some(SinkStop::Unrouted);
+                self.end = SweepEnd::SinkFailed;
+                self.audit_end = SweepEnd::SinkFailed;
                 self.remaining.clear();
             }
-            None => return false,
+            None => {
+                self.stop = Some(SinkStop::Unrouted);
+                self.end = SweepEnd::SinkFailed;
+                self.audit_end = SweepEnd::SinkFailed;
+                return false;
+            }
         }
         if proven {
             self.proved_events += count;
@@ -1009,7 +1038,8 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 .collect(),
             covered: Vec::new(),
             deliveries: Some(Vec::new()),
-            events: 0,
+            events_fetched: 0,
+            kept_events: 0,
             fetched_bytes: 0,
             uncovered_bytes: 0,
             proved_events: 0,
@@ -1017,6 +1047,8 @@ pub(super) async fn run_batch<H: RunnerHost>(
             requests: 0,
             answers: 0,
             end: SweepEnd::Finished,
+            audit_end: SweepEnd::Finished,
+            stop: None,
             partial: false,
         });
     }
@@ -1026,6 +1058,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
         until: query_until,
     };
     let mut suppression = BatchSuppression::None;
+    let mut relay_wait_until: Option<Instant> = None;
     // The cap a later reply showed on a relay that publishes none.
     let mut later_cap = None;
     let mut first = true;
@@ -1095,13 +1128,20 @@ pub(super) async fn run_batch<H: RunnerHost>(
                     let member = &mut members[index];
                     member.answers += u32::from(answered);
                     let wanted = BTreeSet::from([member.id]);
-                    member.events += events
-                        .iter()
-                        .filter(|event| !matching_group_h_tags(event, &wanted).is_empty())
-                        .count() as u64;
+                    member.events_fetched = member.events_fetched.saturating_add(
+                        events
+                            .iter()
+                            .filter(|event| !matching_group_h_tags(event, &wanted).is_empty())
+                            .count() as u64,
+                    );
                     member.fetched_bytes = member.fetched_bytes.saturating_add(share);
                     if !first {
                         member.uncovered_bytes = member.uncovered_bytes.saturating_add(share);
+                        if window.since == window.until {
+                            member.audit_end = SweepEnd::SaturatedSecond {
+                                second: window.since,
+                            };
+                        }
                     }
                 }
                 if !first {
@@ -1154,6 +1194,9 @@ pub(super) async fn run_batch<H: RunnerHost>(
             }
             BatchReply::Unsupported => break,
             BatchReply::Closed(reason) => {
+                for &index in &asked {
+                    members[index].audit_end = SweepEnd::Refused(reason);
+                }
                 if asked.len() >= 2 && reason.0 != Some(TransportEndpointRejectionCategory::Blocked)
                 {
                     suppression = BatchSuppression::Relay;
@@ -1161,13 +1204,21 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 break;
             }
             BatchReply::Failed { end, .. } => {
-                // The progress so far clears the relay's rate limit, so what
-                // comes next would be asked at once.
+                for &index in &asked {
+                    members[index].audit_end = end;
+                }
+                // Settling earlier progress clears the relay's cooldown, so
+                // wait out the configured backoff within the quantum cap and
+                // carry any remaining wait across settlement.
                 if end == SweepEnd::RateLimited {
                     let until = Instant::now() + policy.sweep.rate_limit_backoff;
                     tokio::select! {
+                        biased;
                         () = cancel.cancelled() => {}
                         () = tokio::time::sleep_until(until.min(deadline)) => {}
+                    }
+                    if until > Instant::now() {
+                        relay_wait_until = Some(until);
                     }
                 }
                 break;
@@ -1207,8 +1258,12 @@ pub(super) async fn run_batch<H: RunnerHost>(
             routed &= member_routed;
             if let Some(narrowed) = narrowed {
                 member.delta = narrowed.min(member.delta);
-                if first {
-                    member.end = cut.unwrap_or(SweepEnd::PartialReply);
+                if member.stop.is_none() {
+                    let partial_end = cut.unwrap_or(SweepEnd::PartialReply);
+                    member.audit_end = partial_end;
+                    if first {
+                        member.end = partial_end;
+                    }
                 }
             } else if grows {
                 member.delta = member
@@ -1219,7 +1274,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             }
         }
 
-        let kept: u64 = members.iter().map(|member| member.events).sum();
+        let kept: u64 = members.iter().map(|member| member.kept_events).sum();
         if !proven || !routed || !grows || !quick || kept >= u64::from(limit) {
             break;
         }
@@ -1234,8 +1289,22 @@ pub(super) async fn run_batch<H: RunnerHost>(
         first = false;
         tokio::select! {
             biased;
-            () = cancel.cancelled() => break,
-            () = tokio::time::sleep_until(deadline) => break,
+            () = cancel.cancelled() => {
+                for member in &mut members {
+                    if !member.remaining.is_empty() {
+                        member.audit_end = SweepEnd::Cancelled;
+                    }
+                }
+                break;
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                for member in &mut members {
+                    if !member.remaining.is_empty() {
+                        member.audit_end = SweepEnd::DeadlineReached;
+                    }
+                }
+                break;
+            }
             () = tokio::time::sleep_until(started + policy.sweep.min_request_interval) => {}
         }
     }
@@ -1255,11 +1324,13 @@ pub(super) async fn run_batch<H: RunnerHost>(
             covered: member.covered,
             proved_events: member.proved_events,
             uncovered_bytes: member.uncovered_bytes,
-            events_fetched: member.events,
+            events_fetched: member.events_fetched,
             deliveries: member.deliveries,
             delta: member.delta,
             observed_cap: entry.plan.observed_cap.max(later_cap),
             end: member.end,
+            audit_end: member.audit_end,
+            stop: member.stop,
             partial: member.partial,
         });
     }
@@ -1268,6 +1339,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
         batch_bytes,
         routes,
         suppression,
+        relay_wait_until,
     }
 }
 
@@ -1337,7 +1409,7 @@ pub(super) fn stage_and_settle_batch_route(
         asked: plan.delta,
         delta: staged_input.delta,
         observed_cap: staged_input.observed_cap,
-        stop: None,
+        stop: staged_input.stop,
     };
 
     let (outcome, unit, escalation) = turn.app.with_transaction(|| {
@@ -1357,8 +1429,10 @@ pub(super) fn stage_and_settle_batch_route(
                 )?;
                 report.events_staged = staged.staged as u64;
                 if !staged_input.covered.is_empty() && !staged.covered {
-                    report.stop = Some(SinkStop::StaleMark);
-                    report.end = SweepEnd::SinkFailed;
+                    if report.stop.is_none() {
+                        report.stop = Some(SinkStop::StaleMark);
+                        report.end = SweepEnd::SinkFailed;
+                    }
                 } else {
                     report.newly_covered_seconds = staged.newly_covered_seconds;
                 }
@@ -1812,6 +1886,8 @@ mod tests {
             requests: 1,
             answers: 1,
             end: SweepEnd::Finished,
+            audit_end: SweepEnd::Finished,
+            stop: None,
             partial: false,
             deliveries: Some(Vec::new()),
             covered: vec![range(500, 509), range(520, 529)],

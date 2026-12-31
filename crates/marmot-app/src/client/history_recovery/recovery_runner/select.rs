@@ -19,6 +19,7 @@
 //! relays first and least recently served first.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use cgka_traits::storage::StorageResult;
 use marmot_forensics::RecoveryRunnerChange;
@@ -26,6 +27,7 @@ use storage_sqlite::{
     RecoveryCoverageMark, RecoveryRelayCaps, RecoveryRouteSchedule, RecoveryUnit,
     RecoveryUnitPolicy, RecoveryUnitState, SqliteAppStorage, TransportReconciliationRoute,
 };
+use tokio::time::Instant;
 use transport_nostr_adapter::sweep::{RelayCaps, SweepRange, SweepRoute};
 
 use super::admission::{Admission, Stalled};
@@ -143,20 +145,42 @@ pub(super) enum PickMany {
         /// partial lane fills (`units.len() < max_lanes`) still schedule a wake
         /// for cooling or backed-off relays while slow lanes stay in flight.
         next_due: Option<u64>,
+        /// Earliest unexpired sub-second monotonic relay wait (for example,
+        /// remaining rate-limit backoff carried across partial-progress
+        /// settlement).
+        next_wait: Option<Instant>,
     },
     Idle {
         next_due: Option<u64>,
+        next_wait: Option<Instant>,
     },
 }
 
 impl PickMany {
-    fn from_units(units: Vec<PickedWork>, next_due: Option<u64>) -> Self {
+    fn from_units(
+        units: Vec<PickedWork>,
+        next_due: Option<u64>,
+        next_wait: Option<Instant>,
+    ) -> Self {
         if units.is_empty() {
-            Self::Idle { next_due }
+            Self::Idle {
+                next_due,
+                next_wait,
+            }
         } else {
-            Self::Units { units, next_due }
+            Self::Units {
+                units,
+                next_due,
+                next_wait,
+            }
         }
     }
+}
+
+fn ceil_seconds(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0))
 }
 
 /// What the runner keeps in memory between steps. A restart forgets it,
@@ -206,6 +230,9 @@ pub(super) struct Memory {
     /// batched REQ, excluded from batching until their cooldown expires while
     /// quiet routes on the same relay continue batching.
     batch_suppressed_units: BTreeMap<UnitKey, u64>,
+    /// Relays waiting out the remainder of a rate-limit backoff that outlasted
+    /// a partial-progress quantum's deadline or cancellation.
+    relay_waits: BTreeMap<String, Instant>,
 }
 
 /// Duration to suppress multi-`#h` batching (relay-wide after a non-rate-limit
@@ -286,6 +313,26 @@ impl Memory {
 
     pub(super) fn active_local_holds(&self, now: u64) -> BTreeSet<UnitKey> {
         self.local.active_keys(now)
+    }
+
+    /// Hold `relay` back until `until` to finish a rate-limit wait carried
+    /// across partial-progress settlement.
+    pub(super) fn hold_relay_until(&mut self, relay: &str, until: Instant) {
+        let entry = self.relay_waits.entry(relay.to_owned()).or_insert(until);
+        if until > *entry {
+            *entry = until;
+        }
+    }
+
+    fn relay_wait_until(&self, relay: &str, now: Instant) -> Option<Instant> {
+        self.relay_waits
+            .get(relay)
+            .copied()
+            .filter(|&until| until > now)
+    }
+
+    fn prune_relay_waits(&mut self, now: Instant) {
+        self.relay_waits.retain(|_, &mut until| until > now);
     }
 
     /// Suppress multi-`#h` batching across `relay` until `until` after a
@@ -1464,12 +1511,18 @@ pub(super) fn pick_many(
     if let Some(until) = survey.paused_until {
         return PickMany::Idle {
             next_due: Some(until),
+            next_wait: None,
         };
     }
     let max_lanes = max_lanes.max(1);
     let max_batch_routes = max_batch_routes.max(1);
     // A pending probe's unit is blocked until a debt turn arms it.
     let mut next_due = survey.probe_due;
+    let mut next_wait: Option<Instant> = None;
+    let now_instant = (!memory.relay_waits.is_empty()).then(Instant::now);
+    if let Some(now_instant) = now_instant {
+        memory.prune_relay_waits(now_instant);
+    }
     let mut all_eligible = Vec::new();
     let mut rechecks = survey.rechecks;
     let fenced = survey.fenced;
@@ -1490,6 +1543,15 @@ pub(super) fn pick_many(
             next_due = Some(next_due.map_or(due, |next| next.min(due)));
             continue;
         }
+        if let Some(now_instant) = now_instant
+            && let Some(wait_until) = memory.relay_wait_until(&candidate.key.relay, now_instant)
+        {
+            next_wait = Some(next_wait.map_or(wait_until, |next| next.min(wait_until)));
+            let remaining = wait_until.saturating_duration_since(now_instant);
+            let wait_due = now.saturating_add(ceil_seconds(remaining));
+            next_due = Some(next_due.map_or(wait_due, |next| next.min(wait_due)));
+            continue;
+        }
         all_eligible.push(candidate);
     }
     if !new_round {
@@ -1497,12 +1559,13 @@ pub(super) fn pick_many(
         all_eligible.retain(|candidate| !memory.served.contains(&candidate.key));
     }
     if all_eligible.is_empty() {
-        return pick_rechecks_many(
+        return pick_rechecks_many_with_wait(
             &mut rechecks,
             memory,
             now,
             new_round,
             next_due,
+            next_wait,
             excluded_relays,
             in_flight_groups,
             max_lanes,
@@ -1628,7 +1691,7 @@ pub(super) fn pick_many(
             fenced: primary_fenced,
         });
     }
-    PickMany::from_units(picked, next_due)
+    PickMany::from_units(picked, next_due, next_wait)
 }
 
 /// Pick up to `max_lanes` due re-checks on distinct relays (excluding
@@ -1644,11 +1707,43 @@ pub(super) fn pick_rechecks_many(
     memory: &mut Memory,
     now: u64,
     new_round: bool,
-    mut next_due: Option<u64>,
+    next_due: Option<u64>,
     excluded_relays: &BTreeSet<String>,
     in_flight_groups: &BTreeSet<Vec<u8>>,
     max_lanes: usize,
 ) -> PickMany {
+    pick_rechecks_many_with_wait(
+        rechecks,
+        memory,
+        now,
+        new_round,
+        next_due,
+        None,
+        excluded_relays,
+        in_flight_groups,
+        max_lanes,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "candidates, memory, clock, waits and limits are separate pick inputs"
+)]
+fn pick_rechecks_many_with_wait(
+    rechecks: &mut Vec<Candidate>,
+    memory: &mut Memory,
+    now: u64,
+    new_round: bool,
+    mut next_due: Option<u64>,
+    mut next_wait: Option<Instant>,
+    excluded_relays: &BTreeSet<String>,
+    in_flight_groups: &BTreeSet<Vec<u8>>,
+    max_lanes: usize,
+) -> PickMany {
+    let now_instant = (!memory.relay_waits.is_empty()).then(Instant::now);
+    if let Some(now_instant) = now_instant {
+        memory.prune_relay_waits(now_instant);
+    }
     rechecks.sort_by(|left, right| {
         (
             left.route_demoted,
@@ -1685,6 +1780,16 @@ pub(super) fn pick_rechecks_many(
             remaining.push(candidate);
             continue;
         }
+        if let Some(now_instant) = now_instant
+            && let Some(wait_until) = memory.relay_wait_until(&candidate.key.relay, now_instant)
+        {
+            next_wait = Some(next_wait.map_or(wait_until, |next| next.min(wait_until)));
+            let wait_remaining = wait_until.saturating_duration_since(now_instant);
+            let wait_due = now.saturating_add(ceil_seconds(wait_remaining));
+            next_due = Some(next_due.map_or(wait_due, |next| next.min(wait_due)));
+            remaining.push(candidate);
+            continue;
+        }
         if picked.len() >= max_lanes
             || (candidate.route_demoted
                 && route_group_key(&candidate).is_some_and(|group| busy_groups.contains(&group)))
@@ -1708,7 +1813,7 @@ pub(super) fn pick_rechecks_many(
         });
     }
     *rechecks = remaining;
-    PickMany::from_units(picked, next_due)
+    PickMany::from_units(picked, next_due, next_wait)
 }
 
 /// What one debt quantum will fetch, planned in the begin turn. Not `Debug`.
@@ -2611,7 +2716,7 @@ mod tests {
                     assert_eq!(units[0].primary.key.route, recheck_route);
                     assert_eq!(units[0].primary.key.relay, RELAY_A);
                 }
-                PickMany::Idle { next_due } => {
+                PickMany::Idle { next_due, .. } => {
                     panic!(
                         "unrelated recheck starved while debt was locally held (next_due={next_due:?})"
                     );
