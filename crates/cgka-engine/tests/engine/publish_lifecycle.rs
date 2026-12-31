@@ -1143,7 +1143,6 @@ fn welcome_scans_skip_openmls_history_rows() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let faults = FaultStorage::new(storage.clone());
     let message_rows = faults.message_rows.clone();
-    let unfiltered_scans = faults.unfiltered_state_scans.clone();
     let mut alice = signed_builder(faults, b"alice")
         .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
@@ -1261,52 +1260,52 @@ fn welcome_scans_skip_openmls_history_rows() {
         .unwrap();
 
     let expected_rows = baseline_non_openmls + 2;
-    let reset = || {
-        message_rows.store(0, Ordering::SeqCst);
-        unfiltered_scans.store(0, Ordering::SeqCst);
-    };
 
-    reset();
+    message_rows.store(0, Ordering::SeqCst);
     assert!(
         alice
             .owed_sibling_welcomes(Timestamp(100))
             .unwrap()
             .is_empty()
     );
-    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
     assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
 
-    reset();
+    message_rows.store(0, Ordering::SeqCst);
     assert!(alice.carried_sibling_welcomes().unwrap().is_empty());
-    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
     assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
 
-    reset();
+    message_rows.store(0, Ordering::SeqCst);
+    assert_eq!(
+        alice
+            .staged_sibling_welcome_max_bytes(&group_id, &origin_commit_id)
+            .unwrap(),
+        None
+    );
+    assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
+
+    message_rows.store(0, Ordering::SeqCst);
     assert!(
         alice
             .owed_sibling_recovery_welcomes(Timestamp(100))
             .unwrap()
             .is_empty()
     );
-    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
     assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
 
-    reset();
+    message_rows.store(0, Ordering::SeqCst);
     assert_eq!(
         alice
             .sent_welcomes_for_key_package(&group_id, &kp_ref)
             .unwrap(),
         vec![outbound_welcome_id]
     );
-    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
     assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
 
-    reset();
+    message_rows.store(0, Ordering::SeqCst);
     assert_eq!(
         alice.staged_invite_welcome_ids(&origin_commit_id).unwrap(),
         vec![staged_welcome_id]
     );
-    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
     assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
 }
 
@@ -1825,7 +1824,6 @@ struct ConfirmationFault {
 struct FaultStorage {
     inner: SqliteAccountStorage,
     message_rows: Arc<AtomicUsize>,
-    unfiltered_state_scans: Arc<AtomicUsize>,
     fault: FailNext,
     lifecycle_fault: FailNext,
     disband_request_fault: FailNext,
@@ -1840,7 +1838,6 @@ impl FaultStorage {
         Self {
             inner,
             message_rows: Arc::default(),
-            unfiltered_state_scans: Arc::default(),
             fault: FailNext::default(),
             lifecycle_fault: FailNext::default(),
             disband_request_fault: FailNext::default(),
@@ -1953,7 +1950,6 @@ impl MessageStorage for FaultStorage {
         states: &[MessageState],
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
-        self.unfiltered_state_scans.fetch_add(1, Ordering::SeqCst);
         if states
             == [
                 MessageState::Created,

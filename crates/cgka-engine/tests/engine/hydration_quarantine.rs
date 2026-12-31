@@ -789,12 +789,11 @@ impl MessageStorage for FlakyGroupRecordStorage {
         ) -> StorageResult<()>;
         fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
         fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
-        fn list_openmls_messages_in_states(
+        fn list_messages_in_states(
             &self,
             group_id: &GroupId,
             states: &[MessageState],
             at_or_after_epoch: EpochId,
-            filter: cgka_traits::storage::OpenMlsContentFilter,
         ) -> StorageResult<Vec<MessageRecord>>;
         fn list_deferred_message_metadata(
             &self,
@@ -811,19 +810,23 @@ impl MessageStorage for FlakyGroupRecordStorage {
         self.list_messages_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list_messages(group_id, at_or_after_epoch)
     }
-    fn list_messages_in_states(
+    fn list_openmls_messages_in_states(
         &self,
         group_id: &GroupId,
         states: &[MessageState],
         at_or_after_epoch: EpochId,
+        filter: cgka_traits::storage::OpenMlsContentFilter,
     ) -> StorageResult<Vec<MessageRecord>> {
-        if states == [MessageState::Sent] && self.fail_welcome_read.swap(false, Ordering::SeqCst) {
+        if states == [MessageState::Sent]
+            && filter == cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage
+            && self.fail_welcome_read.swap(false, Ordering::SeqCst)
+        {
             return Err(StorageError::Backend(
                 "injected staged Welcome read failure".into(),
             ));
         }
         self.inner
-            .list_messages_in_states(group_id, states, at_or_after_epoch)
+            .list_openmls_messages_in_states(group_id, states, at_or_after_epoch, filter)
     }
     fn put_pending_application_event(
         &self,
@@ -3051,6 +3054,13 @@ fn self_update_reopens_exactly() {
     reopened.hydrate_all_stored_groups().unwrap();
     let retained = reopened.drain_auto_publish().into_iter().find(|work| work.msg == msg)
         .expect("ordinary restart must retain its exact publication rather than discard it for an unrelated Welcome read");
+
+    // Prove the injected Welcome-read fault stayed armed through SelfUpdate
+    // hydration and actively intercepts `collect_evolution_welcomes`.
+    assert!(
+        reopened.staged_invite_welcome_ids(&msg.id).is_err(),
+        "welcome-read fault must intercept collect_evolution_welcomes"
+    );
 
     // Restore the backend before acknowledging the retained publication.
     storage.fail_welcome_read.store(false, Ordering::SeqCst);
