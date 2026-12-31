@@ -9053,15 +9053,32 @@ impl AppClient {
     }
 
     /// Every group currently held by the same bounded epoch-gap predicate.
-    fn epoch_gap_held_groups(&self) -> Result<Vec<GroupId>, AppError> {
+    pub(crate) fn epoch_gap_held_groups(&self) -> Result<Vec<GroupId>, AppError> {
         #[cfg(test)]
         if self.test_fail_epoch_gap_read {
             return Err(AppError::TransportClosed);
         }
+        let gaps = self.app_storage()?.epoch_gap_recovery_open_sinces()?;
+        if gaps.is_empty() {
+            return Ok(Vec::new());
+        }
         let now_ms = recovery::wall_now_ms()?;
+        let mut live_groups: Option<HashSet<GroupId>> = None;
         let mut held = Vec::new();
-        for group_id in self.runtime.live_group_ids()? {
-            if self.epoch_gap_holds_group(&group_id, now_ms)? {
+        for gap in gaps {
+            if !self_update_waits_for_epoch_gap(gap.opened_at_ms, now_ms) {
+                continue;
+            }
+            let live = match live_groups.as_ref() {
+                Some(live) => live,
+                None => live_groups.insert(self.runtime.live_group_ids()?.into_iter().collect()),
+            };
+            let group_id = GroupId::new(gap.group_id);
+            if !live.contains(&group_id) {
+                continue;
+            }
+            let epoch = self.runtime.group_record(&group_id)?.epoch;
+            if gap.stalled_epoch >= epoch.0 {
                 held.push(group_id);
             }
         }

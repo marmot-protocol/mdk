@@ -36,6 +36,15 @@ pub struct RecoveryEpochGap {
     pub retired: bool,
 }
 
+/// One group's unresolved epoch-gap stall boundary and episode open timestamp
+/// (`account_recovery_epoch_gaps`). Not `Debug`: carries `group_id`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveryEpochGapOpenSince {
+    pub group_id: Vec<u8>,
+    pub stalled_epoch: u64,
+    pub opened_at_ms: u64,
+}
+
 /// The current missing epoch's return-visit state. No identities for logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryEpochGapRetry {
@@ -364,6 +373,32 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         let rows = active_gap_rows(&conn)?;
         rows.into_iter().map(decode_gap).collect()
+    }
+
+    /// Bulk-read every unresolved epoch gap's `(group_id, stalled_epoch,
+    /// opened_at_ms)` in one cached query, ordered by `group_id`. Includes
+    /// pending, parked (`exhausted = 1`), and user-retired (`retired = 1`)
+    /// rows, matching [`Self::epoch_gap_recovery_open_since`]: callers compare
+    /// `stalled_epoch >= local_epoch` against each live group's current epoch.
+    pub fn epoch_gap_recovery_open_sinces(&self) -> StorageResult<Vec<RecoveryEpochGapOpenSince>> {
+        let conn = self.lock()?;
+        let rows = crate::app::query_rows::<(Vec<u8>, i64, i64)>(
+            &conn,
+            "SELECT group_id, stalled_epoch, opened_at_ms
+                 FROM account_recovery_epoch_gaps
+                 ORDER BY group_id",
+            [],
+            |row| row.try_into(),
+        )?;
+        rows.into_iter()
+            .map(|(group_id, stalled_epoch, opened_at_ms)| {
+                Ok(RecoveryEpochGapOpenSince {
+                    group_id,
+                    stalled_epoch: i64_to_u64(stalled_epoch)?,
+                    opened_at_ms: i64_to_u64(opened_at_ms)?,
+                })
+            })
+            .collect()
     }
 
     /// Bulk-read every group whose epoch gap is parked (`exhausted = 1` or

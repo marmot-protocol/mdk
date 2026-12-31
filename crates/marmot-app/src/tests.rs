@@ -27221,6 +27221,308 @@ async fn the_app_due_read_holds_epoch_gaps_and_wakes_for_expiries() {
     assert_eq!(due.at, Some(cgka_traits::Timestamp(expiry)));
 }
 
+/// Regression test for batched epoch-gap open-since reads:
+/// 1. When `account_recovery_epoch_gaps` is empty, both `epoch_gap_held_groups`
+///    and `epoch_gap_hold_ends` execute a single cached SQLite read with zero
+///    `live_group_ids` / `group_record` lookups (even across multiple live groups
+///    or unhydrated deferred-open groups).
+/// 2. With mixed live groups (held, advanced past `stalled_epoch`, untouched)
+///    and non-live rows (unknown group id, disbanded group), both callers return
+///    the exact held live groups in `group_id` order without looking up untouched
+///    or non-live groups or raising `UnknownGroup` / spurious `group_unread`.
+/// 3. An unhydrated live group with an active within-window epoch gap still
+///    marks `group_unread` in `epoch_gap_hold_ends` and errors in
+///    `epoch_gap_held_groups`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epoch_gap_batch_reads_skip_group_lookups_when_empty_and_match_mixed_live_and_non_live_gaps()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, relay, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://relay.example"]).await;
+
+    let mut groups = Vec::new();
+    for name in ["g1", "g2", "g3", "g4", "g_removed"] {
+        groups.push(
+            client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("no members to resolve"),
+        );
+    }
+    let [g1, g2, g3, g4, g_removed]: [GroupId; 5] = groups.try_into().unwrap();
+    // Advance `g2` to epoch 1 so a gap armed at epoch 0 is already behind it.
+    client
+        .runtime
+        .send(cgka_traits::SendIntent::SelfUpdate {
+            group_id: g2.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(client.runtime.group_record(&g2).unwrap().epoch.0, 1);
+    // Mark `g_removed` as removed so it leaves `live_group_ids()` even though
+    // `group_record(&g_removed)` still succeeds.
+    let account_storage = app.account_storage("alice").unwrap();
+    {
+        use cgka_traits::storage::GroupStorage as _;
+        let mut removed_record = account_storage.get_group(&g_removed).unwrap();
+        removed_record.removed = true;
+        account_storage.put_group(&removed_record).unwrap();
+    }
+    assert!(
+        !client
+            .runtime
+            .live_group_ids()
+            .unwrap()
+            .contains(&g_removed)
+    );
+    assert!(client.runtime.group_record(&g_removed).is_ok());
+
+    let app_storage = account_storage.app_storage();
+    let app_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app_waits_counter = Arc::clone(&app_waits);
+    account_storage.set_timing_observer(Some(Arc::new(move |op, _, _| {
+        if op == storage_sqlite::SqliteTimingOperation::ConnectionWait {
+            app_waits_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    let engine_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine_waits_counter = Arc::clone(&engine_waits);
+    client
+        .engine_storage
+        .set_timing_observer(Some(Arc::new(move |op, _, _| {
+            if op == storage_sqlite::SqliteTimingOperation::ConnectionWait {
+                engine_waits_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })));
+
+    // 1. Empty table fast path: 1 app SQLite read, 0 engine group lookups.
+    app_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    engine_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(client.epoch_gap_held_groups().unwrap().is_empty());
+    assert_eq!(
+        app_waits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "empty epoch-gap table must take a single app SQLite read in epoch_gap_held_groups"
+    );
+    assert_eq!(
+        engine_waits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "empty epoch-gap table must do zero engine group lookups in epoch_gap_held_groups"
+    );
+
+    app_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    engine_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    let empty_ends = client.epoch_gap_hold_ends().unwrap();
+    assert!(empty_ends.held.is_empty());
+    assert!(!empty_ends.group_unread);
+    assert_eq!(
+        app_waits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "empty epoch-gap table must take a single app SQLite read in epoch_gap_hold_ends"
+    );
+    assert_eq!(
+        engine_waits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "empty epoch-gap table must do zero engine group lookups in epoch_gap_hold_ends"
+    );
+
+    // 2. Mixed open gaps:
+    //    - `g1`: live, active gap at current epoch -> held
+    //    - `g2`: live, gap armed at epoch 0 while local epoch is 1 -> NOT held
+    //    - `g3`: live, parked + user-retired gap at current epoch -> still held during 24 h window
+    //    - `g4`: live, no gap row -> untouched
+    //    - `g_removed`: non-live (removed) with stale row -> ignored
+    //    - `unknown_group`: non-live (unknown) with stale row -> ignored
+    let g1_epoch = client.runtime.group_record(&g1).unwrap().epoch.0;
+    let g3_epoch = client.runtime.group_record(&g3).unwrap().epoch.0;
+    let unknown_group = GroupId::new(vec![0xee; 16]);
+    app_storage
+        .arm_epoch_backfill_intents(&[
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g1.as_slice()),
+                stalled_epoch: g1_epoch,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g2.as_slice()),
+                stalled_epoch: 0,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g3.as_slice()),
+                stalled_epoch: g3_epoch,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g_removed.as_slice()),
+                stalled_epoch: 0,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(unknown_group.as_slice()),
+                stalled_epoch: 0,
+            },
+        ])
+        .unwrap();
+    // Park and retire `g3`'s gap to verify retired/parked rows still hold.
+    let g3_ticket = app_storage
+        .recovery_epoch_gap(g3.as_slice())
+        .unwrap()
+        .unwrap()
+        .ticket;
+    let g3_route = storage_sqlite::TransportReconciliationRoute::Group([0x33; 32]);
+    assert!(
+        app_storage
+            .begin_recovery_epoch_gap_retry_scoped(
+                g3_ticket,
+                &[storage_sqlite::RecoveryEpochGapScope {
+                    route: &g3_route,
+                    since_seconds: 100,
+                    relays: &[],
+                }],
+                1_000,
+            )
+            .unwrap()
+    );
+    assert!(
+        app_storage
+            .finish_recovery_epoch_gap_retry(g3_ticket, 1, 1_010, 30, true)
+            .unwrap()
+    );
+    let g3_parked = app_storage
+        .recovery_epoch_gap(g3.as_slice())
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        app_storage
+            .retire_parked_recovery_obligation(g3_parked.id, g3_parked.revision, 1_020_000)
+            .unwrap()
+    );
+
+    let mut expected_groups = vec![g1.clone(), g3.clone()];
+    expected_groups.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+    let expected_ends: Vec<(GroupId, cgka_traits::Timestamp)> = expected_groups
+        .iter()
+        .map(|gid| {
+            let epoch = client.runtime.group_record(gid).unwrap().epoch.0;
+            let since = app_storage
+                .epoch_gap_recovery_open_since(gid.as_slice(), epoch)
+                .unwrap()
+                .expect("armed gap is open");
+            (
+                gid.clone(),
+                cgka_traits::Timestamp((since + 24 * 60 * 60 * 1_000).div_ceil(1_000)),
+            )
+        })
+        .collect();
+
+    // 1 bulk app gap read + 1 engine live_group_ids read + 3 engine group_record
+    // reads (g1, g2, g3; g4 has no gap and g_removed / unknown_group are non-live).
+    app_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    engine_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(client.epoch_gap_held_groups().unwrap(), expected_groups);
+    assert_eq!(app_waits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        engine_waits.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "epoch_gap_held_groups must read live_group_ids once plus group_record only for live groups with gap rows"
+    );
+
+    app_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    engine_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    let ends = client.epoch_gap_hold_ends().unwrap();
+    assert_eq!(ends.held, expected_ends);
+    assert!(!ends.group_unread);
+    assert_eq!(app_waits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        engine_waits.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "epoch_gap_hold_ends must read live_group_ids once plus group_record only for live groups with gap rows"
+    );
+    let _ = g4;
+
+    // 3. Deferred-open unhydrated live groups:
+    //    - With active gap rows present, unhydrated live groups report `group_unread`
+    //      and fail `epoch_gap_held_groups` with `GroupNotHydrated`.
+    //    - Once all gap rows are cleared, empty fast path avoids touching unhydrated groups.
+    client.engine_storage.set_timing_observer(None);
+    drop(client);
+    let plane = MarmotRelayPlane::new(None, relay);
+    let deferred = app
+        .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
+        .await
+        .unwrap();
+    let deferred_engine_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let deferred_engine_counter = Arc::clone(&deferred_engine_waits);
+    deferred
+        .engine_storage
+        .set_timing_observer(Some(Arc::new(move |op, _, _| {
+            if op == storage_sqlite::SqliteTimingOperation::ConnectionWait {
+                deferred_engine_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })));
+    let deferred_ends = deferred.epoch_gap_hold_ends().unwrap();
+    assert!(deferred_ends.held.is_empty());
+    assert!(
+        deferred_ends.group_unread,
+        "unhydrated live group with an active epoch gap must mark group_unread"
+    );
+    assert!(matches!(
+        deferred
+            .epoch_gap_held_groups()
+            .unwrap_err()
+            .as_engine_error(),
+        Some(cgka_traits::error::EngineError::GroupNotHydrated(_))
+    ));
+
+    app_storage
+        .clear_epoch_backfill_intents(&[
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g1.as_slice()),
+                stalled_epoch: g1_epoch,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g2.as_slice()),
+                stalled_epoch: 0,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g3.as_slice()),
+                stalled_epoch: g3_epoch,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(g_removed.as_slice()),
+                stalled_epoch: 0,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(unknown_group.as_slice()),
+                stalled_epoch: 0,
+            },
+        ])
+        .unwrap();
+
+    app_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    deferred_engine_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    let cleared_ends = deferred.epoch_gap_hold_ends().unwrap();
+    assert!(cleared_ends.held.is_empty());
+    assert!(!cleared_ends.group_unread);
+    assert_eq!(app_waits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        deferred_engine_waits.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    app_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    deferred_engine_waits.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(deferred.epoch_gap_held_groups().unwrap().is_empty());
+    assert_eq!(app_waits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        deferred_engine_waits.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    deferred.engine_storage.set_timing_observer(None);
+    account_storage.set_timing_observer(None);
+}
+
 /// A manual rejoin offer on a healthy live group (awaiting explicit user
 /// confirmation) and a parked `Unrecoverable` group must not keep app-level
 /// `maintenance_due().retry_while_owed` permanently armed every 15 s.
