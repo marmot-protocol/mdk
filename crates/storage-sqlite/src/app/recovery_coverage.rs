@@ -21,7 +21,7 @@
 //! again except by loss, explicit repair or evidence (mdk#2660 row 11). Every
 //! goal or coverage write here names a [`CopyFloorReason`], and one clamp
 //! ([`copy_floor_tx`]) keeps it at or above the floor unless the reason is an
-//! exemption; evidence is the one-second un-cover alone ([`Reach::Evidence`]).
+//! exemption; evidence is the one-second un-cover alone ([`UncoverSpan::EvidenceSecond`]).
 //!
 //! The recovery runner schedules, retries, and fences on this ledger. Route ids
 //! and relay URLs are account-private and must never be logged.
@@ -319,37 +319,32 @@ fn record_range(
     Ok(())
 }
 
-/// How low one goal or coverage write may reach on its route.
+/// Which seconds an un-cover touches on a route, and whether it respects the
+/// copy floor or reaches below it as single-second evidence.
 #[derive(Clone, Copy)]
-enum Reach {
-    /// No lower than its caller's reason allows ([`copy_floor_tx`]).
-    Reason(CopyFloorReason),
+enum UncoverSpan {
+    /// A range from `since_seconds` through `until_seconds` (to the top when
+    /// `None`), clamped no lower than `reason` allows ([`copy_floor_tx`]).
+    /// With `reopen_settled`, settled history down to the clamped floor
+    /// reopens too.
+    Range {
+        since_seconds: u64,
+        until_seconds: Option<u64>,
+        reason: CopyFloorReason,
+        reopen_settled: bool,
+    },
     /// Evidence (mdk#2660 row 11): exactly one second, for an event this
     /// device held or a relay showed it: a released receipt, or a staged row
     /// given back, which is how the re-check's findings come back. It reaches
     /// below a rejoined copy's floor on purpose, so a message from before the
-    /// rejoin that the re-check finds is still fetched. Only
-    /// [`uncover_second_tx`] uses it, and [`uncover_on_route_tx`] refuses it
-    /// for a range.
-    Evidence,
-}
-
-/// The lowest second a write from `since_seconds` reaches on `route`.
-fn reach_tx(
-    conn: &Connection,
-    route: &TransportReconciliationRoute,
-    since_seconds: u64,
-    reach: Reach,
-) -> StorageResult<u64> {
-    Ok(match reach {
-        Reach::Reason(reason) => since_seconds.max(copy_floor_tx(conn, route, reason)?),
-        Reach::Evidence => since_seconds,
-    })
+    /// rejoin that the re-check finds is still fetched. Never a range and
+    /// never reopens settled history.
+    EvidenceSecond(u64),
 }
 
 /// Lower `route`'s goal to `since_seconds`; a lower goal stays. With
 /// `reopen_settled`, settled history down to it reopens too. Callers have
-/// applied their reach.
+/// applied their copy-floor clamp.
 fn goal_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
@@ -382,7 +377,7 @@ pub(crate) fn widen_goal(
     since_seconds: u64,
     reason: CopyFloorReason,
 ) -> StorageResult<()> {
-    let since = reach_tx(conn, route, since_seconds, Reach::Reason(reason))?;
+    let since = since_seconds.max(copy_floor_tx(conn, route, reason)?);
     goal_tx(conn, route, since, false)
 }
 
@@ -396,44 +391,44 @@ pub(crate) fn reopen_goal(
     floor_seconds: u64,
     reason: CopyFloorReason,
 ) -> StorageResult<()> {
-    let floor = reach_tx(conn, route, floor_seconds, Reach::Reason(reason))?;
+    let floor = floor_seconds.max(copy_floor_tx(conn, route, reason)?);
     goal_tx(conn, route, floor, true)
 }
 
-/// Un-cover `route` from `since_seconds` through `until_seconds` (to the top
-/// when `None`), no lower than `reach` allows: its coverage there goes, its
-/// goal widens to it (reopening settled history when `reopen_settled`), and
-/// the un-cover log records it, which reopens retired spans it overlaps
+/// Un-cover `span` on `route`: its coverage there goes, its goal widens to it
+/// (reopening settled history for ranges that ask for it), and the un-cover
+/// log records it, which reopens retired spans it overlaps
 /// ([`crate::app::recovery_units::probe_on_uncover_tx`]). Writes nothing when
-/// the reach leaves no range. Evidence is one second, never a range: when
-/// that second lies below a rejoined copy's floor and below the route's goal,
-/// the widening also opens the seconds between it and the lower of the two,
-/// which lay outside the goal and were never owed, so they retire as before
-/// the copy ([`retire_opened_before_copy_tx`]) and only the second is owed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each input bounds a different dimension of the un-covered window"
-)]
+/// clamping a range leaves no seconds. Evidence is one second, never a range:
+/// when that second lies below a rejoined copy's floor and below the route's
+/// goal, the widening also opens the seconds between it and the lower of the
+/// two, which lay outside the goal and were never owed, so they retire as
+/// before the copy ([`retire_opened_before_copy_tx`]) and only the second is
+/// owed.
 fn uncover_on_route_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
     relays: Option<&[String]>,
-    since_seconds: u64,
-    until_seconds: Option<u64>,
-    reach: Reach,
-    reopen_settled: bool,
+    span: UncoverSpan,
     now_seconds: u64,
 ) -> StorageResult<()> {
-    if matches!(reach, Reach::Evidence) && until_seconds != Some(since_seconds) {
-        return Err(invalid());
-    }
-    let since = reach_tx(conn, route, since_seconds, reach)?;
-    if until_seconds.is_some_and(|until| until < since) {
-        return Ok(());
-    }
-    let opened = match reach {
-        Reach::Evidence => evidence_opens_tx(conn, route, since)?,
-        Reach::Reason(_) => None,
+    let (since, until_seconds, reopen_settled, opened) = match span {
+        UncoverSpan::Range {
+            since_seconds,
+            until_seconds,
+            reason,
+            reopen_settled,
+        } => {
+            let since = since_seconds.max(copy_floor_tx(conn, route, reason)?);
+            if until_seconds.is_some_and(|until| until < since) {
+                return Ok(());
+            }
+            (since, until_seconds, reopen_settled, None)
+        }
+        UncoverSpan::EvidenceSecond(second) => {
+            let opened = evidence_opens_tx(conn, route, second)?;
+            (second, Some(second), false, opened)
+        }
     };
     let _route_local_uncover = crate::cross::handles::enter_route_local_uncover();
     remove_coverage_tx(conn, Some(route), relays, since, until_seconds)?;
@@ -741,10 +736,12 @@ pub(crate) fn uncover_route_relays_tx(
         conn,
         route,
         filter,
-        floor_seconds,
-        None,
-        Reach::Reason(reason),
-        true,
+        UncoverSpan::Range {
+            since_seconds: floor_seconds,
+            until_seconds: None,
+            reason,
+            reopen_settled: true,
+        },
         now_seconds,
     )
 }
@@ -776,8 +773,8 @@ pub(crate) fn uncover_released_event_tx(conn: &Connection, event_id: &[u8]) -> S
 /// changes nothing: its coverage stays until the prune drops it, so the prune
 /// parks no hole, and no goal widens and no parked or retired span reopens.
 /// Only loss parks debt from below the window. The second is evidence
-/// ([`Reach::Evidence`]), so it is owed again below a rejoined copy's floor
-/// too.
+/// ([`UncoverSpan::EvidenceSecond`]), so it is owed again below a rejoined
+/// copy's floor too.
 pub(crate) fn uncover_second_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
@@ -794,16 +791,7 @@ pub(crate) fn uncover_second_tx(
         params![kind, id, integer(second)?],
     )
     .storage()?;
-    uncover_on_route_tx(
-        conn,
-        route,
-        None,
-        second,
-        Some(second),
-        Reach::Evidence,
-        false,
-        now,
-    )
+    uncover_on_route_tx(conn, route, None, UncoverSpan::EvidenceSecond(second), now)
 }
 
 fn pruned_through_tx(conn: &Connection) -> StorageResult<i64> {
@@ -2835,10 +2823,12 @@ mod tests {
                     &*storage.lock()?,
                     &route,
                     None,
-                    100,
-                    Some(400),
-                    Reach::Reason(CopyFloorReason::Clamp),
-                    false,
+                    UncoverSpan::Range {
+                        since_seconds: 100,
+                        until_seconds: Some(400),
+                        reason: CopyFloorReason::Clamp,
+                        reopen_settled: false,
+                    },
                     1_000,
                 )
             })
@@ -2857,10 +2847,12 @@ mod tests {
                     &*storage.lock()?,
                     &route,
                     None,
-                    400,
-                    Some(600),
-                    Reach::Reason(CopyFloorReason::Clamp),
-                    false,
+                    UncoverSpan::Range {
+                        since_seconds: 400,
+                        until_seconds: Some(600),
+                        reason: CopyFloorReason::Clamp,
+                        reopen_settled: false,
+                    },
                     1_000,
                 )
             })

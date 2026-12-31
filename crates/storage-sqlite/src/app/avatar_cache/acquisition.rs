@@ -301,14 +301,14 @@ fn is_chat_accepted_by_owner_key_conn(conn: &Connection, owner_key: &str) -> Sto
     .storage()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "policy evaluation takes each orthogonal dimension explicitly"
-)]
+enum RemoteImageTarget<'a> {
+    OwnerKey(&'a str),
+    Group(&'a str),
+}
+
 fn evaluate_remote_image_policy_conn(
     conn: &Connection,
-    owner_key: Option<&str>,
-    group: Option<&str>,
+    target: RemoteImageTarget<'_>,
     owner_pubkey: Option<&str>,
     url: &str,
     explicit_request: bool,
@@ -368,12 +368,11 @@ fn evaluate_remote_image_policy_conn(
             restrict_redirects_to_trusted_origins: false,
         });
     }
-    let chat_accepted = if let Some(group) = group {
-        is_chat_accepted_by_group_conn(conn, group)?
-    } else if let Some(owner_key) = owner_key {
-        is_chat_accepted_by_owner_key_conn(conn, owner_key)?
-    } else {
-        false
+    let chat_accepted = match target {
+        RemoteImageTarget::Group(group) => is_chat_accepted_by_group_conn(conn, group)?,
+        RemoteImageTarget::OwnerKey(owner_key) => {
+            is_chat_accepted_by_owner_key_conn(conn, owner_key)?
+        }
     };
     if chat_accepted {
         return Ok(RemoteImagePolicyVerdict::Allowed {
@@ -682,8 +681,7 @@ impl SqliteAppStorage {
                         let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
                         let verdict = evaluate_remote_image_policy_conn(
                             &conn,
-                            Some(&owner_key),
-                            None,
+                            RemoteImageTarget::OwnerKey(&owner_key),
                             pk.as_deref(),
                             url,
                             explicit_request,
@@ -764,8 +762,7 @@ impl SqliteAppStorage {
         Ok(!matches!(
             evaluate_remote_image_policy_conn(
                 &conn,
-                None,
-                Some(group),
+                RemoteImageTarget::Group(group),
                 owner_pubkey.as_deref(),
                 url,
                 explicit_request,
@@ -1428,8 +1425,7 @@ impl SqliteAppStorage {
                     let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
                     match evaluate_remote_image_policy_conn(
                         &conn,
-                        Some(&owner_key),
-                        None,
+                        RemoteImageTarget::OwnerKey(&owner_key),
                         pk.as_deref(),
                         url,
                         explicit_request,
