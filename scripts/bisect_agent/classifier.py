@@ -77,6 +77,12 @@ STATIC_GATES_SUMMARY_RE = re.compile(
     re.MULTILINE,
 )
 
+# Cargo terminal compilation failure line: `error: could not compile `cgka-engine` (lib) due to 2 previous errors`
+RUST_COMPILE_CRATE_RE = re.compile(
+    r"^\s*error: could not compile `([^`]+)`(?:\s+\([^)]+\))?\s+due to ",
+    re.MULTILINE,
+)
+
 # Hosted job names that require macOS or Windows and cannot be reproduced on Linux mdk-ci-1.
 NON_LINUX_JOB_MARKERS: tuple[str, ...] = (
     "iOS keychain",
@@ -598,6 +604,7 @@ def extract_hosted_signals(
     excerpt = log_tail(cleaned)
     non_linux = is_non_linux_job(failed_job)
     parsed_failures = parse_nextest_failures(cleaned)
+    failed_compile_crates = tuple(sorted({m.group(1) for m in RUST_COMPILE_CRATE_RE.finditer(cleaned)}))
     base_run_id = str(run_id)
 
     if not non_linux and failed_step and failed_step in HOSTED_STEP_COMMANDS:
@@ -621,6 +628,7 @@ def extract_hosted_signals(
                 conclusion=conclusion,
                 reproducible_locally=True,
                 infra_hint=False if parsed_failures else is_infra_failure(excerpt, conclusion),
+                failed_compile_crates=failed_compile_crates,
             )
         ]
 
@@ -655,6 +663,7 @@ def extract_hosted_signals(
                     conclusion=conclusion,
                     reproducible_locally=(not non_linux and bool(cmd)),
                     infra_hint=False,
+                    failed_compile_crates=failed_compile_crates,
                 )
             )
         return signals
@@ -674,6 +683,7 @@ def extract_hosted_signals(
             conclusion=conclusion,
             reproducible_locally=False,
             infra_hint=is_infra_failure(excerpt, conclusion),
+            failed_compile_crates=failed_compile_crates,
         )
     ]
 

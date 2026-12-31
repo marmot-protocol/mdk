@@ -3194,18 +3194,190 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertEqual(len(alerter.sent), 2)
             self.assertEqual(state.active_incidents["hosted_canary"].tip_sha, c2)
 
-            # Under an operator manual freeze, multiple targets on the same (source, tip_sha) alert at most once.
+            # Under an operator manual freeze, multiple targets on the same (source, tip_sha) alert at most once,
+            # while each distinct newly isolated culprit alerts once.
             tree_ctrl.set_state("red", reason="operator freeze", incidents={}, allow_manual_override=True)
             alerter_manual = MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True)
-            ctrl.alerter = alerter_manual
-            gh.runs_by_workflow["canary.yml"].insert(
-                0,
-                {"id": 803, "run_attempt": 1, "conclusion": "failure", "head_sha": c2, "html_url": "https://example.com/803", "updated_at": "2026-12-31T12:30:00Z"},
+            state_manual = AgentState(
+                consecutive_unreproducible_reds={"hosted_canary": 1},
+                last_unreproducible_attempt={"hosted_canary": "802:1"},
             )
-            gh.failed_jobs_by_run[803] = targets
-            ctrl.poll_once(hosted_workflows=("canary.yml",), fetch_remote=False)
+            gh_manual = StubGitHub(
+                author="dev",
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 803, "run_attempt": 1, "conclusion": "failure", "head_sha": c2, "html_url": "https://example.com/803", "updated_at": "2026-12-31T12:30:00Z"},
+                        {"id": 799, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/799", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={803: targets},
+            )
+            ctrl_manual = BisectController(
+                repo=repo,
+                state=state_manual,
+                github=gh_manual,
+                alerter=alerter_manual,
+                tree_state=tree_ctrl,
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-manual",
+            )
+            ctrl_manual.poll_once(hosted_workflows=("canary.yml",), fetch_remote=False)
             self.assertEqual(len(alerter_manual.sent), 1)
             self.assertIn("manual freeze preserved", alerter_manual.sent[0]["message"])
+
+            for culprit_label, culprit_sha in (("culprit-a", c1), ("culprit-b", c2), ("culprit-b-dup", c2)):
+                ctrl_manual._trigger_meltdown(
+                    reason=f"manual tangled {culprit_label}",
+                    signal=FailureSignal(
+                        source="hosted_canary",
+                        run_id=f"803:1:{culprit_label}",
+                        run_url="https://example.com/803",
+                        tip_sha=c2,
+                        baseline_sha=c0,
+                        failed_job="Rust check and clippy",
+                    ),
+                    culprit_sha=culprit_sha,
+                    notified=["dev"],
+                    seen_key=f"fail:hosted_canary:803:1:{culprit_label}",
+                    issue_title=f"Meltdown: {culprit_label}",
+                    issue_body="body",
+                )
+            # 1 unknown-tip alert + 1 for c1 + 1 for c2 (duplicate c2 suppressed).
+            self.assertEqual(len(alerter_manual.sent), 3)
+
+            # Reset to a fresh agent freeze on c2 with unknown culprit to verify culprit upgrades,
+            # second distinct culprits, older-tip culprits, and crash-before-alert recovery.
+            tree_ctrl.set_state("green", reason="operator reset", allow_manual_override=True)
+            state_c = AgentState()
+            gh_c = StubGitHub(author="dev")
+            alerter_c = MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True)
+            ctrl_c = BisectController(
+                repo=repo,
+                state=state_c,
+                github=gh_c,
+                alerter=alerter_c,
+                tree_state=tree_ctrl,
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-c",
+            )
+            commits_before = int(_git(origin, "rev-list", "--count", "tree-state"))
+            # 1. Initial freeze on c2 with unknown culprit: 1 commit, 1 alert.
+            ctrl_c._trigger_meltdown(
+                reason="initial unknown",
+                signal=FailureSignal(source="hosted_canary", run_id="810:1", run_url="https://example.com/810", tip_sha=c2, baseline_sha=c0, failed_job="iOS"),
+                culprit_sha=None,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:810:1",
+            )
+            self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_before + 1)
+            self.assertEqual(len(alerter_c.sent), 1)
+
+            # 2. Older tip c1 with NO culprit: 0 extra commits, 0 extra alerts, tip_sha stays c2.
+            ctrl_c._trigger_meltdown(
+                reason="older unknown",
+                signal=FailureSignal(source="hosted_canary", run_id="809:1", run_url="https://example.com/809", tip_sha=c1, baseline_sha=c0, failed_job="iOS"),
+                culprit_sha=None,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:809:1",
+            )
+            self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_before + 1)
+            self.assertEqual(len(alerter_c.sent), 1)
+            self.assertEqual(state_c.active_incidents["hosted_canary"].tip_sha, c2)
+
+            # 3. Same tip c2 upgrades unknown -> culprit c2: 1 commit, 1 issue, 1 alert.
+            ctrl_c._trigger_meltdown(
+                reason="tangled c2",
+                signal=FailureSignal(source="hosted_canary", run_id="810:1:clippy", run_url="https://example.com/810", tip_sha=c2, baseline_sha=c0, failed_job="Rust check and clippy"),
+                culprit_sha=c2,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:810:1:clippy",
+                issue_title="Meltdown: clippy on c2",
+                issue_body="details",
+            )
+            self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_before + 2)
+            self.assertEqual(state_c.active_incidents["hosted_canary"].culprit_sha, c2)
+            self.assertEqual(len(alerter_c.sent), 2)
+            self.assertEqual(len(gh_c.issues), 1)
+
+            # 4. Second distinct culprit c1 on the SAME tip c2: 0 extra commits, opens issue & alerts ONCE.
+            ctrl_c._trigger_meltdown(
+                reason="tangled c1",
+                signal=FailureSignal(source="hosted_canary", run_id="810:1:shard", run_url="https://example.com/810", tip_sha=c2, baseline_sha=c0, failed_job="Rust tests (4/6)"),
+                culprit_sha=c1,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:810:1:shard",
+                issue_title="Meltdown: shard on c1",
+                issue_body="details",
+            )
+            ctrl_c._trigger_meltdown(
+                reason="tangled c1 dup",
+                signal=FailureSignal(source="hosted_canary", run_id="810:1:shard2", run_url="https://example.com/810", tip_sha=c2, baseline_sha=c0, failed_job="Rust tests (5/6)"),
+                culprit_sha=c1,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:810:1:shard2",
+                issue_title="Meltdown: shard2 on c1",
+                issue_body="details",
+            )
+            self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_before + 2)
+            self.assertEqual(len(alerter_c.sent), 3)
+            self.assertEqual(len(gh_c.issues), 2)
+
+            # 5. Culprit c0 isolated on OLDER tip c1: tip_sha never moves backwards, 0 extra commits,
+            # still opens issue & alerts once for culprit c0.
+            ctrl_c._trigger_meltdown(
+                reason="older run isolated c0",
+                signal=FailureSignal(source="hosted_canary", run_id="809:1:clippy", run_url="https://example.com/809", tip_sha=c1, baseline_sha=c0, failed_job="Rust check and clippy"),
+                culprit_sha=c0,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:809:1:clippy",
+                issue_title="Meltdown: older c0",
+                issue_body="details",
+            )
+            self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_before + 2)
+            self.assertEqual(state_c.active_incidents["hosted_canary"].tip_sha, c2)
+            self.assertEqual(len(alerter_c.sent), 4)
+            self.assertEqual(len(gh_c.issues), 3)
+
+            # 6. Crash after remote tree-state push before notification: next poll hydrates remote
+            # incident without pushing again, and still delivers the missing MELTDOWN alert.
+            tree_ctrl.set_state("green", reason="operator reset 2", allow_manual_override=True)
+            tree_ctrl.set_state(
+                "red",
+                reason="pushed before crash",
+                run_url="https://example.com/820",
+                incidents={
+                    "hosted_canary": {
+                        "source": "hosted_canary",
+                        "tip_sha": c2,
+                        "started_at": 100.0,
+                        "reason": "pushed before crash",
+                        "run_url": "https://example.com/820",
+                        "culprit_sha": None,
+                    }
+                },
+            )
+            commits_pre_crash = int(_git(origin, "rev-list", "--count", "tree-state"))
+            alerter_crash = MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True)
+            ctrl_crash = BisectController(
+                repo=repo,
+                state=AgentState(),  # alert_key not yet persisted before crash
+                github=StubGitHub(author="dev"),
+                alerter=alerter_crash,
+                tree_state=tree_ctrl,
+                dry_run=False,
+                sign_commits=False,
+            )
+            ctrl_crash._trigger_meltdown(
+                reason="pushed before crash",
+                signal=FailureSignal(source="hosted_canary", run_id="820:1", run_url="https://example.com/820", tip_sha=c2, baseline_sha=c0, failed_job="iOS"),
+                culprit_sha=None,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:820:1",
+            )
+            self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_pre_crash)
+            self.assertEqual(len(alerter_crash.sent), 1)
 
     def test_reproducible_linux_job_runs_before_unreproducible_targets_and_suppresses_false_meltdown(self):
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -3218,11 +3390,19 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             _git(repo, "push", "origin", "master")
             _seed_tree_state(tmp, origin, state="green")
 
+            compile_err_log = (
+                "error[E0061]: this method takes 3 arguments but 2 arguments were supplied\n"
+                "error: could not compile `cgka-engine` (lib) due to 2 previous errors\n"
+            )
+            # Clippy log with >80 trailing warning lines after the compile error (verifies full-log extraction).
+            clippy_compile_log = compile_err_log + ("warning: unused dependency\n" * 90)
+
             mixed_jobs = [
                 {"id": 101, "name": "MarmotKit Release Profile / Build Apple candidate input (macos)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
                 {"id": 102, "name": "MarmotKit Release Profile / Build Android candidate input (kotlin)", "conclusion": "failure", "steps": [{"name": "Build one Android candidate input", "conclusion": "failure"}]},
                 {"id": 900, "name": "Full cross-platform CI (6 shards) / Rust check and clippy", "conclusion": "failure", "steps": [{"name": "Run clippy", "conclusion": "failure"}]},
             ]
+            mixed_logs = {101: compile_err_log, 102: compile_err_log, 900: clippy_compile_log}
 
             def eval_app_txt(wt: Path, _cmd: tuple[str, ...]) -> tuple[RunVerdict, str]:
                 return (
@@ -3231,7 +3411,8 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                 )
 
             # 1. Master already healed (c2): higher-ID reproducible clippy runs BEFORE lower-ID Apple/Android jobs,
-            # confirms already_healed, and suppresses unreproducible fallout (no rerun, no counter bump, no meltdown).
+            # confirms already_healed, supersedes matching cgka-engine compile fallout (no rerun, no meltdown),
+            # and preserves an existing prior unreproducible count instead of wiping it to 0.
             gh1 = StubGitHub(
                 runs_by_workflow={
                     "canary.yml": [
@@ -3240,8 +3421,12 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                     ]
                 },
                 failed_jobs_by_run={900: mixed_jobs},
+                logs_by_job=mixed_logs,
             )
-            state1 = AgentState()
+            state1 = AgentState(
+                consecutive_unreproducible_reds={"hosted_canary": 1},
+                last_unreproducible_attempt={"hosted_canary": "898:1"},
+            )
             tree1 = TreeStateController(repo, dry_run=False, sign_commits=False)
             alerter1 = MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True)
             ctrl1 = BisectController(
@@ -3261,17 +3446,155 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertEqual(res1["actions"][1]["result"], "superseded_by_deterministic_regression")
             self.assertEqual(res1["actions"][2]["result"], "superseded_by_deterministic_regression")
             self.assertEqual(gh1.reruns, [])
-            self.assertEqual(state1.consecutive_unreproducible_reds.get("hosted_canary", 0), 0)
+            self.assertEqual(state1.consecutive_unreproducible_reds.get("hosted_canary", 0), 1)
             self.assertEqual(tree1.read_remote_status(), "green")
             self.assertEqual(alerter1.sent, [])
             self.assertIn("fail:hosted_canary:900:1", state1.seen_runs)
 
-            # 2. Reproducible job defers on budget exhaustion -> unreproducible siblings also defer
-            # instead of racing ahead to increment counters or trigger a Culprit: unknown freeze.
+            # 2. Cross-poll survival of atomically persisted explained_compile keys:
+            # Poll 1 resolves clippy while Apple log fails transiently; Poll 2 on reloaded state still supersedes Apple.
+            state_path = tmp / "cross-poll-state.json"
+            gh_cp = StubGitHub(
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 904, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/904", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={904: [mixed_jobs[0], mixed_jobs[2]]},
+                logs_by_job={101: None, 900: clippy_compile_log},
+            )
+            ctrl_cp1 = BisectController(
+                repo=repo,
+                state=AgentState(),
+                github=gh_cp,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=TreeStateController(repo, dry_run=True, sign_commits=False),
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-cp1",
+                on_state_change=lambda st: save_state(state_path, st),
+                run_in_wt=eval_app_txt,
+            )
+            res_cp1 = ctrl_cp1.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res_cp1["actions"][0]["bucket"], "deterministic_regression")
+            self.assertEqual(res_cp1["actions"][1]["result"], "job_log_error")
+            reloaded_cp = load_state(state_path)
+            gh_cp.logs_by_job[101] = compile_err_log
+            ctrl_cp2 = BisectController(
+                repo=repo,
+                state=reloaded_cp,
+                github=gh_cp,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=TreeStateController(repo, dry_run=True, sign_commits=False),
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-cp2",
+                run_in_wt=lambda _wt, _cmd: (_ for _ in ()).throw(AssertionError("clippy must not replay")),
+            )
+            res_cp2 = ctrl_cp2.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(len(res_cp2["actions"]), 1)
+            self.assertEqual(res_cp2["actions"][0]["result"], "superseded_by_deterministic_regression")
+            self.assertEqual(gh_cp.reruns, [])
+            self.assertIn("fail:hosted_canary:904:1", reloaded_cp.seen_runs)
+
+            # 3. Unrelated platform failure alongside a deterministic formatting/compile regression
+            # MUST NOT be suppressed, and infra classification is never bypassed.
+            gh_unrel = StubGitHub(
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 905, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/905", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={
+                    905: [
+                        {"id": 101, "name": "Full cross-platform CI (6 shards) / Windows filesystem contracts", "conclusion": "failure", "steps": [{"name": "Test account runtime units", "conclusion": "failure"}]},
+                        {"id": 102, "name": "Full cross-platform CI (6 shards) / iOS keychain and Swift cancellation", "conclusion": "failure", "steps": [{"name": "Check iOS account keychain code", "conclusion": "failure"}]},
+                        {"id": 900, "name": "Full cross-platform CI (6 shards) / Rust check and clippy", "conclusion": "failure", "steps": [{"name": "Run clippy", "conclusion": "failure"}]},
+                    ]
+                },
+                logs_by_job={
+                    101: "assertion failed: windows lease lock held\n",
+                    102: "No space left on device\n",
+                    900: clippy_compile_log,
+                },
+            )
+            state_unrel = AgentState()
+            ctrl_unrel = BisectController(
+                repo=repo,
+                state=state_unrel,
+                github=gh_unrel,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=TreeStateController(repo, dry_run=True, sign_commits=False),
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-unrel",
+                run_in_wt=eval_app_txt,
+            )
+            res_unrel = ctrl_unrel.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(
+                [(a["job"].rsplit("/ ", 1)[-1], a["bucket"]) for a in res_unrel["actions"]],
+                [
+                    ("Rust check and clippy", "deterministic_regression"),
+                    ("Windows filesystem contracts", "unreproducible"),
+                    ("iOS keychain and Swift cancellation", "infra_error"),
+                ],
+            )
+            self.assertEqual(state_unrel.consecutive_unreproducible_reds.get("hosted_canary", 0), 1)
+
+            # 4. Two Linux nextest shards (both priority 1) with an existing unreproducible count of 1:
+            # lower-ID shard 1 has no parseable nextest FAIL line (only compile error), higher-ID shard 4
+            # has a deterministic regression + compile error -> Pass 1 runs shard 4 BEFORE Pass 2 touches
+            # shard 1, so shard 1 is superseded instead of freezing the tree!
+            gh_shards = StubGitHub(
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 906, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/906", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={
+                    906: [
+                        {"id": 1001, "name": "Full cross-platform CI (6 shards) / Rust tests (1/6)", "conclusion": "failure", "steps": [{"name": "Run workspace tests", "conclusion": "failure"}]},
+                        {"id": 1004, "name": "Full cross-platform CI (6 shards) / Rust tests (4/6)", "conclusion": "failure", "steps": [{"name": "Run workspace tests", "conclusion": "failure"}]},
+                    ]
+                },
+                logs_by_job={
+                    1001: compile_err_log,
+                    1004: compile_err_log + "  FAIL [ 0.40s] cgka-engine::core deterministic_bug\n",
+                },
+            )
+            state_shards = AgentState(
+                consecutive_unreproducible_reds={"hosted_canary": 1},
+                last_unreproducible_attempt={"hosted_canary": "898:1"},
+            )
+            tree_shards = TreeStateController(repo, dry_run=False, sign_commits=False)
+            ctrl_shards = BisectController(
+                repo=repo,
+                state=state_shards,
+                github=gh_shards,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=tree_shards,
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-shards",
+                run_in_wt=eval_app_txt,
+            )
+            res_shards = ctrl_shards.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res_shards["actions"][0]["job"], "Full cross-platform CI (6 shards) / Rust tests (4/6)")
+            self.assertEqual(res_shards["actions"][0]["bucket"], "deterministic_regression")
+            self.assertEqual(res_shards["actions"][1]["job"], "Full cross-platform CI (6 shards) / Rust tests (1/6)")
+            self.assertEqual(res_shards["actions"][1]["result"], "superseded_by_deterministic_regression")
+            self.assertEqual(tree_shards.read_remote_status(), "green")
+
+            # 5. Bounded deferral on persistent budget overrun:
+            # Poll 1 defers unreproducible siblings; Poll 2 still exceeds budget -> siblings proceed so
+            # the tree can still freeze instead of stalling indefinitely.
             budget_clock = {"t": 100.0}
 
             def exhaust_budget(_wt: Path, _cmd: tuple[str, ...]) -> tuple[RunVerdict, str]:
-                budget_clock["t"] = 250.0
+                budget_clock["t"] += 200.0
                 return RunVerdict.INCONCLUSIVE, "bisect wall-clock budget exceeded"
 
             gh2 = StubGitHub(
@@ -3282,6 +3605,7 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                     ]
                 },
                 failed_jobs_by_run={901: mixed_jobs},
+                logs_by_job=mixed_logs,
             )
             state2 = AgentState()
             ctrl2 = BisectController(
@@ -3297,14 +3621,60 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                 worktree_root=tmp / "wts2",
                 run_in_wt=exhaust_budget,
             )
-            res2 = ctrl2.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
-            self.assertEqual(res2["actions"][1]["result"], "deferred_for_reproducible_job")
-            self.assertEqual(res2["actions"][2]["result"], "deferred_for_reproducible_job")
+            res2a = ctrl2.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res2a["actions"][1]["result"], "deferred_for_reproducible_job")
+            self.assertEqual(res2a["actions"][2]["result"], "deferred_for_reproducible_job")
             self.assertEqual(gh2.reruns, [])
             self.assertEqual(state2.consecutive_unreproducible_reds.get("hosted_canary", 0), 0)
-            self.assertNotIn("fail:hosted_canary:901:1", state2.seen_runs)
+            res2b = ctrl2.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res2b["actions"][1]["bucket"], "unreproducible")
+            self.assertEqual(res2b["actions"][2]["bucket"], "unreproducible")
+            self.assertEqual(len(gh2.reruns), 1)
+            self.assertEqual(state2.consecutive_unreproducible_reds.get("hosted_canary", 0), 1)
 
-            # 3. Linux job is a KNOWN_FLAKE (not a deterministic regression) -> unreproducible macOS
+            # 6. Bounded deferral on permanently missing log for a priority-1 shard:
+            # Poll 1 defers Apple; Poll 2 still gets job_log=None -> Apple proceeds normally and freezes on 2nd red.
+            gh_log = StubGitHub(
+                runs_by_workflow={
+                    "canary.yml": [
+                        {"id": 907, "run_attempt": 1, "conclusion": "failure", "head_sha": c1, "html_url": "https://example.com/907", "updated_at": "2026-12-31T11:44:00Z"},
+                        {"id": 899, "run_attempt": 1, "conclusion": "success", "head_sha": c0, "html_url": "https://example.com/899", "updated_at": "2026-12-31T10:13:00Z"},
+                    ]
+                },
+                failed_jobs_by_run={
+                    907: [
+                        {"id": 101, "name": "MarmotKit Release Profile / Build Apple candidate input (macos)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
+                        {"id": 900, "name": "Full cross-platform CI (6 shards) / Rust tests (3/6)", "conclusion": "failure", "steps": []},
+                    ]
+                },
+                logs_by_job={101: "apple failure\n", 900: None},
+            )
+            state_log = AgentState(
+                consecutive_unreproducible_reds={"hosted_canary": 1},
+                last_unreproducible_attempt={"hosted_canary": "906:1"},
+            )
+            tree_log = TreeStateController(repo, dry_run=False, sign_commits=False)
+            ctrl_log = BisectController(
+                repo=repo,
+                state=state_log,
+                github=gh_log,
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=tree_log,
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-log",
+            )
+            res_log1 = ctrl_log.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res_log1["actions"][0]["result"], "job_log_error")
+            self.assertEqual(res_log1["actions"][1]["result"], "deferred_for_reproducible_job")
+            self.assertEqual(tree_log.read_remote_status(), "green")
+            res_log2 = ctrl_log.poll_once(hosted_workflows=("canary.yml",), master_ref="origin/master", fetch_remote=False)
+            self.assertEqual(res_log2["actions"][1]["bucket"], "unreproducible")
+            self.assertTrue(res_log2["actions"][1]["meltdown"])
+            self.assertEqual(tree_log.read_remote_status(), "red")
+            tree_log.set_state("green", reason="reset", allow_manual_override=True)
+
+            # 7. Linux job is a KNOWN_FLAKE (not a deterministic regression) -> unreproducible macOS
             # job MUST NOT be suppressed and still gets handled normally.
             gh3 = StubGitHub(
                 open_issues=[{"number": 77, "title": "Flaky: cgka-engine::net::known_flake", "body": ""}],
@@ -3320,7 +3690,7 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                         {"id": 900, "name": "Full cross-platform CI (6 shards) / Rust tests (4/6)", "conclusion": "failure", "steps": [{"name": "Run workspace tests", "conclusion": "failure"}]},
                     ]
                 },
-                logs_by_job={900: "  FAIL [ 0.40s] cgka-engine::net known_flake\n"},
+                logs_by_job={900: "  FAIL [ 0.40s] cgka-engine::net known_flake\n", 101: compile_err_log},
             )
             state3 = AgentState()
             ctrl3 = BisectController(
@@ -3338,8 +3708,8 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertEqual([a["bucket"] for a in res3["actions"]], ["known_flake", "unreproducible"])
             self.assertEqual(state3.consecutive_unreproducible_reds.get("hosted_canary", 0), 1)
 
-            # 4. Master is STILL broken at c1 -> reproducible clippy opens 1 clean revert PR and
-            # suppresses lower-ID Apple/Android jobs (no rerun, no counter bump, tree stays green).
+            # 8. Master is STILL broken at c1 -> reproducible clippy opens 1 clean revert PR and
+            # suppresses lower-ID Apple/Android jobs with matching cgka-engine compile error.
             _git(repo, "reset", "--hard", c1)
             _git(repo, "push", "--force", "origin", "master")
             gh4 = StubGitHub(
@@ -3350,6 +3720,7 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                     ]
                 },
                 failed_jobs_by_run={903: mixed_jobs},
+                logs_by_job=mixed_logs,
             )
             state4 = AgentState()
             tree4 = TreeStateController(repo, dry_run=False, sign_commits=False)
