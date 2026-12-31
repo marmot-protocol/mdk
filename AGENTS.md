@@ -32,6 +32,7 @@ before adding behavior or bindings.
 | User directory (lookups, search, KeyPackage resolution, directory cache schema) | `crates/nostr-directory/AGENTS.md` |
 | Diagnostics exporters (relay-telemetry OTLP, product analytics and consent state, performance recorder, audit delivery HTTP, collector dial safety) | `crates/marmot-observability/AGENTS.md` |
 | SQLite storage | `crates/storage-sqlite/AGENTS.md` (`src/base/migrations/`, `src/protocol/openmls_storage/`, `src/protocol/storage/`, `src/protocol/storage/snapshots/` have their own) |
+| SQLCipher RustCrypto provider | `crates/sqlcipher-crypto/AGENTS.md` |
 | Nostr transport adapter | `crates/transport-nostr-adapter/AGENTS.md` |
 | Nostr relay plane (relay sessions, delivery, publish accounting, directory fetches) | `crates/transport-nostr/AGENTS.md` |
 | Nostr transport peeler | `crates/transport-nostr-peeler/AGENTS.md` |
@@ -260,8 +261,8 @@ just dependents-nextest                                                        #
   it (`MDK_TEST_TMPDIR=0` turns this off, `MDK_TEST_TMPDIR=<dir>` uses another place). A direct `cargo nextest run`
   keeps your own `TMPDIR`.
   On macOS dev hosts with Homebrew OpenSSL installed, exporting `OPENSSL_NO_VENDOR=1` and
-  `OPENSSL_DIR="$(brew --prefix openssl@3)"` skips the serial ~40s vendored `openssl-src` build in dev/test worktrees
-  (mirroring `flake.nix` on Linux while keeping CI and release builds vendored).
+  `OPENSSL_DIR="$(brew --prefix openssl@3)"` skips the vendored `openssl-src` build for `transport-nostr-adapter`'s
+  dev-only TLS interop test (mirroring `flake.nix` on Linux; shipped artifacts do not depend on OpenSSL).
   Also run any feature-gated suite the nearest `AGENTS.md` Verification section names.
 - Stress every test you added or edited, alone and without retries: `just flake-stress <crate> 'test(=<name>)' 5`.
   It adds the test features `just dependents-nextest` uses, so when only that crate changed, both run the same build. A

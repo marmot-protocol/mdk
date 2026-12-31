@@ -7,10 +7,11 @@ publish.workspace = true
 description = "Encrypted per-file media store for Marmot accounts: file format and file lifecycle, with metadata behind a catalog trait."
 
 [dependencies]
+chacha20poly1305.workspace = true
 fs-private.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 hkdf.workspace = true
-openssl.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

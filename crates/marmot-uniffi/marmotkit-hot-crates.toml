@@ -7,6 +7,7 @@
 # (enforced by `crates/marmot-uniffi/test-release-profile.py`).
 [profile.release.package]
 libsqlite3-sys = { opt-level = 3 }
+sqlcipher-crypto = { opt-level = 3 }
 openmls = { opt-level = 3 }
 openmls_libcrux_crypto = { opt-level = 3 }
 openmls_rust_crypto = { opt-level = 3 }
@@ -31,8 +32,10 @@ chacha20poly1305 = { opt-level = 3 }
 poly1305 = { opt-level = 3 }
 aes = { opt-level = 3 }
 aes-gcm = { opt-level = 3 }
+cbc = { opt-level = 3 }
 ghash = { opt-level = 3 }
 polyval = { opt-level = 3 }
+sha1 = { opt-level = 3 }
 sha2 = { opt-level = 3 }
 sha3 = { opt-level = 3 }
 keccak = { opt-level = 3 }

@@ -355,11 +355,13 @@ impl SqliteSharedStorage {
         // The shared cache is unencrypted, so file-level 0600 (including
         // sidecars) is the only thing keeping it from other local users.
         crate::base::connection::ensure_private_db_files(path)?;
+        sqlcipher_crypto::ensure_linked();
         let conn = rusqlite::Connection::open(path).storage()?;
         Self::from_connection(conn)
     }
 
     pub fn in_memory() -> StorageResult<Self> {
+        sqlcipher_crypto::ensure_linked();
         Self::from_connection(rusqlite::Connection::open_in_memory().storage()?)
     }
 

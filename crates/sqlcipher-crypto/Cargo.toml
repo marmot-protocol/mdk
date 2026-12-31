@@ -1,0 +1,24 @@
+[package]
+name = "sqlcipher-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Custom SQLCipher cryptographic provider backed by RustCrypto and getrandom."
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+pbkdf2.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+workspace-hack.workspace = true
+
+[lints]
+workspace = true

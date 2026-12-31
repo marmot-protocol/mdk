@@ -14,18 +14,19 @@ publish.workspace = true
 
 ### BEGIN HAKARI SECTION
 [dependencies]
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.11" }
 base16ct = { version = "1", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22" }
 bit-set = { version = "0.8" }
 bit-vec = { version = "0.8" }
-block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
-chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha", "zeroize"] }
+chacha20 = { version = "0.10", features = ["rng", "xchacha", "zeroize"] }
+cipher = { version = "0.5", default-features = false, features = ["stream-wrapper", "zeroize"] }
 clap = { version = "4", features = ["derive"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
 crypto-bigint = { version = "0.7", default-features = false, features = ["getrandom", "hybrid-array", "subtle", "zeroize"] }
-crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
+crypto-common = { version = "0.2", default-features = false, features = ["getrandom", "zeroize"] }
 ctutils = { version = "0.4", default-features = false, features = ["subtle"] }
 curve25519-dalek = { version = "5", default-features = false, features = ["precomputed-tables", "rand_core", "zeroize"] }
 der = { version = "0.8", default-features = false, features = ["oid", "pem", "std"] }
@@ -47,6 +48,7 @@ getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-f
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 group = { version = "0.14", default-features = false, features = ["alloc"] }
 hashbrown = { version = "0.17" }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 hpke-rs = { version = "0.8", features = ["hazmat", "serialization"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["alloc", "ctutils", "extra-sizes", "subtle", "zeroize"] }
 k256 = { version = "0.14", default-features = false, features = ["ecdh", "schnorr"] }
@@ -62,7 +64,9 @@ openmls_memory_storage = { git = "https://github.com/openmls/openmls.git", rev =
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 p256 = { version = "0.14", features = ["ecdh"] }
 p384 = { version = "0.14", features = ["ecdh"] }
+pbkdf2 = { version = "0.13" }
 percent-encoding = { version = "2" }
+poly1305 = { version = "0.9", default-features = false, features = ["zeroize"] }
 ppv-lite86 = { version = "0.2", default-features = false, features = ["simd", "std"] }
 primeorder = { version = "0.14", default-features = false, features = ["basepoint-table", "std"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -77,7 +81,7 @@ secp256k1 = { version = "0.30" }
 serde = { version = "1", features = ["alloc", "derive"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip"] }
-sha2 = { version = "0.11" }
+sha2 = { version = "0.11", features = ["zeroize"] }
 shake = { version = "0.1", default-features = false, features = ["zeroize"] }
 smallvec = { version = "1", default-features = false, features = ["const_generics"] }
 sponge-cursor = { version = "0.1", default-features = false, features = ["zeroize"] }
@@ -99,7 +103,8 @@ syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-trai
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
-cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding", "stream-wrapper"] }
+cbc = { version = "0.2", features = ["alloc", "zeroize"] }
+cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding"] }
 futures-io = { version = "0.3" }
 inout = { version = "0.2", default-features = false, features = ["block-padding"] }
 libc = { version = "0.2" }

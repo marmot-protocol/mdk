@@ -31,6 +31,11 @@
   through the `io.rs` writers.
 - g4-session-trace-target: marmot-session tracing targets are
   `marmot_session::<top-level module>`.
+- g4-no-shipped-openssl: shipped workspace crates must not depend on `openssl`,
+  `openssl-sys`, or `openssl-src` in normal/build dependencies, enable
+  `bundled-sqlcipher-vendored-openssl` in dependencies or `[features]`, or
+  reach any OpenSSL crate transitively through `Cargo.lock` from shipped
+  artifacts (`marmot-uniffi`, `marmot-c`, `wn-cli`).
 """
 
 from __future__ import annotations
@@ -437,6 +442,152 @@ def check_session_trace_target(root: Path) -> list[str]:
     return violations
 
 
+# --- g4-no-shipped-openssl --------------------------------------------------
+
+NON_SHIPPED_CRATES = {
+    "crates/cgka-conformance-simulator",
+    "crates/convergence-campaign-runner",
+    "crates/marmot-app/tests",
+    "crates/workspace-hack",
+    "fuzz",
+}
+SHIPPED_ROOT_PACKAGES = ("marmot-uniffi", "marmot-c", "wn-cli")
+FORBIDDEN_OPENSSL_DEPS = {"openssl", "openssl-sys", "openssl-src"}
+VENDORED_OPENSSL_FEATURE = "bundled-sqlcipher-vendored-openssl"
+
+
+def _lock_dep_parts(entry: str) -> tuple[str, str | None]:
+    parts = entry.split(" ")
+    name = parts[0]
+    version = parts[1] if len(parts) >= 2 else None
+    return name, version
+
+
+def _check_shipped_openssl_lockfile(
+    root: Path, ws_normal_deps: dict[str, set[str]]
+) -> list[str]:
+    lock_path = root / "Cargo.lock"
+    if not lock_path.is_file():
+        return []
+    lock = _load_toml(lock_path)
+    packages = lock.get("package", [])
+    if not packages:
+        return []
+
+    by_name: dict[str, list[dict]] = {}
+    by_name_ver: dict[tuple[str, str], list[dict]] = {}
+    for pkg in packages:
+        name = pkg.get("name")
+        version = pkg.get("version")
+        if isinstance(name, str):
+            by_name.setdefault(name, []).append(pkg)
+            if isinstance(version, str):
+                by_name_ver.setdefault((name, version), []).append(pkg)
+
+    violations = []
+    for root_pkg in SHIPPED_ROOT_PACKAGES:
+        root_entries = by_name.get(root_pkg)
+        if not root_entries:
+            continue
+        queue: list[tuple[tuple[str, str | None], list[str]]] = []
+        visited: set[tuple[str, str | None]] = set()
+        for entry in root_entries:
+            node = (root_pkg, entry.get("version"))
+            visited.add(node)
+            queue.append((node, [root_pkg]))
+        found_path: list[str] | None = None
+        while queue:
+            (current_name, current_ver), trail = queue.pop(0)
+            allowed = ws_normal_deps.get(current_name)
+            matching_pkgs = (
+                by_name_ver.get((current_name, current_ver), [])
+                if current_ver is not None
+                else by_name.get(current_name, [])
+            )
+            for pkg in matching_pkgs:
+                for raw_dep in pkg.get("dependencies", []):
+                    dep_name, dep_ver = _lock_dep_parts(raw_dep)
+                    if allowed is not None and dep_name not in allowed:
+                        continue
+                    if dep_name in FORBIDDEN_OPENSSL_DEPS:
+                        found_path = [*trail, dep_name]
+                        break
+                    dep_pkgs = (
+                        by_name_ver.get((dep_name, dep_ver), [])
+                        if dep_ver is not None
+                        else by_name.get(dep_name, [])
+                    )
+                    next_nodes = (
+                        [(dep_name, p.get("version")) for p in dep_pkgs]
+                        if dep_pkgs
+                        else [(dep_name, dep_ver)]
+                    )
+                    for next_node in next_nodes:
+                        if next_node not in visited:
+                            visited.add(next_node)
+                            queue.append((next_node, [*trail, dep_name]))
+                if found_path is not None:
+                    break
+            if found_path is not None:
+                break
+        if found_path is not None:
+            chain = " -> ".join(found_path)
+            violations.append(
+                f"Cargo.lock:1: shipped package `{root_pkg}` transitively reaches "
+                f"`{found_path[-1]}` ({chain}) [g4-no-shipped-openssl]"
+            )
+    return violations
+
+
+def check_no_shipped_openssl(root: Path) -> list[str]:
+    violations = []
+    root_manifest_path = root / "Cargo.toml"
+    root_manifest = _load_toml(root_manifest_path)
+    ws_deps = root_manifest.get("workspace", {}).get("dependencies", {})
+    for key, spec in ws_deps.items():
+        if isinstance(spec, dict) and VENDORED_OPENSSL_FEATURE in (spec.get("features") or []):
+            line = _line_of(root_manifest_path, re.escape(VENDORED_OPENSSL_FEATURE))
+            violations.append(
+                f"Cargo.toml:{line}: workspace dependency `{key}` must not enable "
+                f"`{VENDORED_OPENSSL_FEATURE}`; SQLCipher uses `sqlcipher-crypto` [g4-no-shipped-openssl]"
+            )
+
+    ws_normal_deps: dict[str, set[str]] = {}
+    for member in root_manifest.get("workspace", {}).get("members", []):
+        manifest_path = root / member / "Cargo.toml"
+        manifest = _load_toml(manifest_path)
+        pkg_name = manifest.get("package", {}).get("name")
+        normal_names = {name for _, name, _ in _deps(_normal_tables(manifest))}
+        if isinstance(pkg_name, str):
+            ws_normal_deps[pkg_name] = normal_names
+        if member in NON_SHIPPED_CRATES:
+            continue
+        for key, name, spec in _deps(_normal_tables(manifest)):
+            if name in FORBIDDEN_OPENSSL_DEPS:
+                line = _dep_line(manifest_path, key)
+                violations.append(
+                    f"{member}/Cargo.toml:{line}: shipped crate must not depend on `{name}` "
+                    "[g4-no-shipped-openssl]"
+                )
+            if isinstance(spec, dict) and VENDORED_OPENSSL_FEATURE in (spec.get("features") or []):
+                line = _line_of(manifest_path, re.escape(VENDORED_OPENSSL_FEATURE))
+                violations.append(
+                    f"{member}/Cargo.toml:{line}: shipped crate must not enable `{VENDORED_OPENSSL_FEATURE}` "
+                    "[g4-no-shipped-openssl]"
+                )
+        for feat_name, entries in (manifest.get("features") or {}).items():
+            for entry in entries or []:
+                if VENDORED_OPENSSL_FEATURE in entry:
+                    line = _line_of(manifest_path, re.escape(VENDORED_OPENSSL_FEATURE))
+                    violations.append(
+                        f"{member}/Cargo.toml:{line}: feature `{feat_name}` must not enable "
+                        f"`{VENDORED_OPENSSL_FEATURE}` [g4-no-shipped-openssl]"
+                    )
+
+    violations.extend(_check_shipped_openssl_lockfile(root, ws_normal_deps))
+    return violations
+
+
 def check(root: Path) -> list[str]:
     return [
         *check_crate_deps(root),
@@ -449,4 +600,5 @@ def check(root: Path) -> list[str]:
         *check_message_derived_columns(root),
         *check_account_home_writes(root),
         *check_session_trace_target(root),
+        *check_no_shipped_openssl(root),
     ]

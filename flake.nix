@@ -46,8 +46,9 @@
             tamarin-prover
             # TLC lifecycle-model checks run the downloaded tla2tools.jar.
             jre_headless
-            # Dev builds link this instead of compiling vendored OpenSSL, which
-            # otherwise heads every cold build's critical path.
+            # Test builds (transport-nostr-adapter TLS interop test) link this
+            # instead of compiling vendored OpenSSL; shipped artifacts do not
+            # depend on OpenSSL.
             openssl
           ];
         profile = ''
@@ -56,8 +57,9 @@
           export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
           export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
           export PATH=${pkgs.rustup}/bin:$PATH
-          # Skip openssl-src's serial ~1.5 minute build in dev shells; CI and
-          # release builds outside this shell keep the vendored OpenSSL.
+          # Skip openssl-src's serial build in dev/test shells (used only by
+          # transport-nostr-adapter's dev-dependency TLS interop test; shipped
+          # artifacts do not compile or link OpenSSL).
           export OPENSSL_NO_VENDOR=1
           # Keep workspace DWARF in per-object .dwo files instead of copying it
           # into each of the ~200 linked test binaries and archives. Set here,

@@ -137,6 +137,7 @@ scope, replaying a mismatch and updating the pin.
 | Engine | [`cgka-engine`](crates/cgka-engine/README.md) | OpenMLS-backed group state machine and commit convergence |
 | | [`traits`](crates/traits/README.md) (`cgka-traits`) | Shared traits and cross-boundary types |
 | Storage | [`storage-sqlite`](crates/storage-sqlite/README.md) | SQLCipher persistence for engine, session, and simulator |
+| | [`sqlcipher-crypto`](crates/sqlcipher-crypto/README.md) | Custom RustCrypto cryptographic provider for SQLCipher |
 | | [`fs-private`](crates/fs-private/README.md) | Owner-only file, directory, and socket creation |
 | | [`media-store`](crates/media-store/README.md) | Encrypted per-file media store: file format and file lifecycle |
 | Transport | [`transport-nostr-peeler`](crates/transport-nostr-peeler/README.md) | Nostr event ⇄ engine message boundary |
@@ -281,6 +282,23 @@ Notes:
 - **Stack size.** [`.cargo/config.toml`](.cargo/config.toml) sets `RUST_MIN_STACK=4194304` for Cargo-launched tests and
   debug binaries; unoptimized OpenMLS can overflow the default 2 MiB thread stack. Export the same value if you run a
   debug binary directly.
+- **SQLCipher crypto provider.** Bundled SQLCipher compiles through [`vendor/libsqlite3-sys`](vendor/libsqlite3-sys/README.md),
+  which defaults `bundled-sqlcipher` to [`sqlcipher-crypto`](crates/sqlcipher-crypto/README.md)'s pure-Rust RustCrypto
+  provider (`mdk_sqlcipher_provider_setup`) and skips OpenSSL/CommonCrypto linking (including under `cargo install --git`).
+  Downstream Rust workspaces that pull MDK crates as a Git dependency do not inherit MDK's `[patch.crates-io]` section
+  and must replace the `0.22.0` `rusqlite` `libsqlite3-sys` patch in their root `Cargo.toml` with MDK's patched crate:
+
+  ```toml
+  [patch.crates-io]
+  libsqlite3-sys = { git = "https://github.com/marmot-protocol/mdk.git", rev = "<mdk-commit-or-tag>" }
+  ```
+
+  No extra `LIBSQLITE3_FLAGS` environment variable is needed with that patch.
+  System-linked SQLite (`bindgen-bindings/`) and `bundled-sqlcipher` are
+  supported; plain non-SQLCipher `bundled` SQLite (`sqlite3/sqlite3.c`) is
+  omitted, and any binary enabling `bundled-sqlcipher` directly without
+  `storage-sqlite` must also link `sqlcipher-crypto` (or pass an explicit
+  `-DSQLCIPHER_CRYPTO_*` flag in `LIBSQLITE3_FLAGS`).
 - **WASM.** `just wasm-check` is a compile-only gate for `cgka-traits`, `cgka-engine`, and `transport-nostr-peeler` on
   `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`; set `CC_wasm32_unknown_unknown` to a Clang with a
   wasm32 backend if needed). It does not claim browser support for storage, the runtime, bindings, or the CLI.

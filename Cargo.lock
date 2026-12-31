@@ -48,6 +48,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpubits",
  "cpufeatures 0.3.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -715,9 +716,9 @@ dependencies = [
 
 [[package]]
 name = "chacha20"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d524456ba66e72eb8b115ff89e01e497f8e6d11d78b70b1aa13c0fbd97540a81"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
  "cipher 0.5.2",
@@ -746,7 +747,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
  "aead 0.6.1",
- "chacha20 0.10.1",
+ "chacha20 0.10.2",
  "cipher 0.5.2",
  "poly1305 0.9.1",
  "zeroize",
@@ -799,6 +800,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout 0.2.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2769,10 +2771,8 @@ dependencies = [
 [[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
-source = "git+https://github.com/rusqlite/rusqlite.git?rev=0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58#0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58"
 dependencies = [
  "cc",
- "openssl-sys",
  "pkg-config",
  "sqlcipher-src",
  "vcpkg",
@@ -2852,6 +2852,7 @@ dependencies = [
  "bytes",
  "cgka-engine",
  "cgka-traits",
+ "chacha20 0.10.2",
  "chacha20poly1305 0.11.0",
  "criterion",
  "fs-private",
@@ -2878,8 +2879,8 @@ dependencies = [
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
- "openssl",
  "parking_lot",
+ "poly1305 0.9.1",
  "psl",
  "rand 0.10.1",
  "reqwest",
@@ -3189,12 +3190,13 @@ dependencies = [
 name = "media-store"
 version = "0.26.0-dev"
 dependencies = [
+ "chacha20poly1305 0.11.0",
  "fs-private",
+ "getrandom 0.4.3",
  "hex",
  "hkdf",
  "libc",
  "miniz_oxide",
- "openssl",
  "sha2",
  "tempfile",
  "thiserror 2.0.18",
@@ -3920,6 +3922,7 @@ checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.0",
  "universal-hash 0.6.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -4168,7 +4171,7 @@ version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2e8e8bcc7961af1fdac401278c6a831614941f6164ee3bf4ce61b7edb162207"
 dependencies = [
- "chacha20 0.10.1",
+ "chacha20 0.10.2",
  "getrandom 0.4.3",
  "rand_core 0.10.1",
 ]
@@ -4830,6 +4833,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4963,6 +4977,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlcipher-crypto"
+version = "0.26.0-dev"
+dependencies = [
+ "aes 0.9.3",
+ "cbc 0.2.1",
+ "getrandom 0.4.3",
+ "hex",
+ "hmac",
+ "pbkdf2",
+ "sha1 0.11.0",
+ "sha2",
+ "workspace-hack",
+ "zeroize",
+]
+
+[[package]]
 name = "sqlcipher-src"
 version = "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5010,6 +5040,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlcipher-crypto",
  "syn 2.0.117",
  "tempfile",
  "thiserror 2.0.18",
@@ -5607,7 +5638,7 @@ dependencies = [
  "rand 0.9.4",
  "rustls",
  "rustls-pki-types",
- "sha1",
+ "sha1 0.10.6",
  "thiserror 2.0.18",
  "utf-8",
 ]
@@ -6302,14 +6333,15 @@ dependencies = [
 name = "workspace-hack"
 version = "0.26.0-dev"
 dependencies = [
+ "aes 0.9.3",
  "aes-gcm",
  "base16ct",
  "base64 0.22.1",
  "bit-set",
  "bit-vec",
  "bitflags",
- "block-buffer 0.12.1",
- "chacha20 0.10.1",
+ "cbc 0.2.1",
+ "chacha20 0.10.2",
  "cipher 0.5.2",
  "clap",
  "clap_builder",
@@ -6338,6 +6370,7 @@ dependencies = [
  "getrandom 0.4.3",
  "group",
  "hashbrown 0.17.0",
+ "hmac",
  "hpke-rs",
  "hybrid-array",
  "inout 0.2.2",
@@ -6357,7 +6390,9 @@ dependencies = [
  "openmls_traits",
  "p256",
  "p384",
+ "pbkdf2",
  "percent-encoding",
+ "poly1305 0.9.1",
  "ppv-lite86",
  "primeorder",
  "proc-macro2",

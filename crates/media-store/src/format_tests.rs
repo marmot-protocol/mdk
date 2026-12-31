@@ -389,3 +389,67 @@ fn reader_open_rejects_concurrent_truncation_below_header_length() {
         Err(MediaFormatError::InvalidLength)
     ));
 }
+
+/// Golden cross-implementation vectors sealed with the prior OpenSSL 3/4
+/// `EVP_chacha20_poly1305` writer (`file_key = [0x37; 32]`, `file_id = [0x91; 16]`,
+/// deterministic pattern `(i * 131 + 17) & 0xff`). Verifies `chacha20poly1305`
+/// seals to the exact same on-disk bytes and decrypts them back across segment
+/// boundaries.
+#[test]
+fn matches_golden_openssl_sealed_media_files_byte_for_byte() {
+    let file_key = FileKey::from_bytes([0x37; FILE_KEY_BYTES]);
+    let file_id = [0x91u8; FILE_ID_BYTES];
+    let cases: &[(usize, usize, &str)] = &[
+        (
+            0,
+            41,
+            "8a6686ab0e51f29ba86db2eab40cf6d912eaec131348c2cd0fbfb55279f3dcbe",
+        ),
+        (
+            1,
+            42,
+            "376d037eb3f37e710c9bf7b576355f72d06d34c54129f3c966a58a2f864397f3",
+        ),
+        (
+            65_535,
+            65_576,
+            "fb752cd8a97a18725d28040660ddfe0bd6001d3bd506a5a1604cbb36224d5f1e",
+        ),
+        (
+            65_536,
+            65_577,
+            "c40bf4069c9754c07c8a5b9248191912c7c10c17d20bfc5ed9c5e2ebad10fa93",
+        ),
+        (
+            65_537,
+            65_594,
+            "e2a83678b4f60af5473e660fde27bf4f662f06869af1b7dea6228673d27132e7",
+        ),
+        (
+            200_000,
+            200_089,
+            "9b0faf4246c5a938a503ac34b62f721da7f61fa8fd4c816f035841cc6984abec",
+        ),
+    ];
+
+    for &(len, expected_sealed_len, expected_sealed_sha256) in cases {
+        let pt: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+        let mut writer = MediaFileWriter::new(Vec::new(), &file_key, &file_id).unwrap();
+        writer.write_all(&pt).unwrap();
+        let sealed = writer.finish().unwrap();
+        assert_eq!(sealed.len(), expected_sealed_len, "len={len}");
+        assert_eq!(
+            hex::encode(Sha256::digest(&sealed)),
+            expected_sealed_sha256,
+            "sealed bytes drifted from OpenSSL golden vector for len={len}"
+        );
+
+        let mut reader = MediaFileReader::open(Cursor::new(sealed), &file_key, &file_id).unwrap();
+        assert_eq!(reader.plaintext_bytes(), len as u64);
+        let mut roundtrip = vec![0u8; len];
+        assert_eq!(reader.read_at(0, &mut roundtrip).unwrap(), len);
+        assert_eq!(roundtrip, pt, "roundtrip len={len}");
+    }
+}

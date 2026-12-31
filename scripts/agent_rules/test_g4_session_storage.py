@@ -267,5 +267,99 @@ class SessionTraceTarget(G4Case):
         self.assertEqual(rule_ids(g4.check_session_trace_target(self.tree.root)), ["g4-session-trace-target"])
 
 
+class NoShippedOpenSsl(G4Case):
+    def test_forbids_openssl_in_shipped_crates_and_allows_dev_only(self):
+        self.write(
+            "Cargo.toml",
+            '[workspace]\nmembers = ["crates/storage-sqlite", "crates/transport-nostr-adapter"]\n'
+            '[workspace.dependencies]\nrusqlite = { version = "0.41.0", features = ["bundled-sqlcipher"] }\n',
+        )
+        self.write(
+            "crates/storage-sqlite/Cargo.toml",
+            '[package]\nname = "storage-sqlite"\n[dependencies]\nrusqlite.workspace = true\n',
+        )
+        self.write(
+            "crates/transport-nostr-adapter/Cargo.toml",
+            '[package]\nname = "transport-nostr-adapter"\n[dev-dependencies]\nopenssl.workspace = true\n',
+        )
+        self.assertEqual(g4.check_no_shipped_openssl(self.tree.root), [])
+
+        self.write(
+            "crates/storage-sqlite/Cargo.toml",
+            '[package]\nname = "storage-sqlite"\n[dependencies]\nopenssl.workspace = true\n'
+            'rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }\n',
+        )
+        self.assertEqual(
+            rule_ids(g4.check_no_shipped_openssl(self.tree.root)),
+            ["g4-no-shipped-openssl", "g4-no-shipped-openssl"],
+        )
+
+        self.write(
+            "Cargo.toml",
+            '[workspace]\nmembers = ["crates/transport-nostr-adapter"]\n'
+            '[workspace.dependencies]\nrusqlite = { version = "0.41.0", features = ["bundled-sqlcipher-vendored-openssl"] }\n',
+        )
+        self.assertEqual(rule_ids(g4.check_no_shipped_openssl(self.tree.root)), ["g4-no-shipped-openssl"])
+
+    def test_catches_feature_and_transitive_lockfile_openssl(self):
+        self.write(
+            "Cargo.toml",
+            '[workspace]\nmembers = ["crates/marmot-uniffi", "crates/transport-nostr-adapter"]\n',
+        )
+        self.write(
+            "crates/marmot-uniffi/Cargo.toml",
+            '[package]\nname = "marmot-uniffi"\n[dependencies]\ntransport-nostr-adapter.workspace = true\n',
+        )
+        self.write(
+            "crates/transport-nostr-adapter/Cargo.toml",
+            '[package]\nname = "transport-nostr-adapter"\n[dev-dependencies]\nopenssl.workspace = true\n',
+        )
+        self.write(
+            "Cargo.lock",
+            'version = 4\n'
+            '[[package]]\nname = "marmot-uniffi"\ndependencies = ["transport-nostr-adapter"]\n'
+            '[[package]]\nname = "transport-nostr-adapter"\ndependencies = ["openssl"]\n'
+            '[[package]]\nname = "openssl"\ndependencies = ["openssl-sys"]\n',
+        )
+        # Dev-only openssl on transport-nostr-adapter is excluded from shipped normal graph.
+        self.assertEqual(g4.check_no_shipped_openssl(self.tree.root), [])
+
+        # Transitive third-party dependency reaching openssl-sys fails.
+        self.write(
+            "crates/marmot-uniffi/Cargo.toml",
+            '[package]\nname = "marmot-uniffi"\n[dependencies]\nthird-party = "1"\n'
+            '[features]\nbad = ["rusqlite/bundled-sqlcipher-vendored-openssl"]\n',
+        )
+        self.write(
+            "Cargo.lock",
+            'version = 4\n'
+            '[[package]]\nname = "marmot-uniffi"\ndependencies = ["third-party"]\n'
+            '[[package]]\nname = "third-party"\ndependencies = ["native-tls"]\n'
+            '[[package]]\nname = "native-tls"\ndependencies = ["openssl-sys 0.9.111"]\n',
+        )
+        violations = g4.check_no_shipped_openssl(self.tree.root)
+        self.assertEqual(rule_ids(violations), ["g4-no-shipped-openssl", "g4-no-shipped-openssl"])
+        self.assertTrue(any("Cargo.lock:1:" in v and "native-tls -> openssl-sys" in v for v in violations), violations)
+
+    def test_preserves_package_versions_when_walking_lockfile_edges(self):
+        self.write(
+            "Cargo.toml",
+            '[workspace]\nmembers = ["crates/marmot-uniffi"]\n',
+        )
+        self.write(
+            "crates/marmot-uniffi/Cargo.toml",
+            '[package]\nname = "marmot-uniffi"\n[dependencies]\nshared-dep = "2"\n[dev-dependencies]\ndev-only = "1"\n',
+        )
+        self.write(
+            "Cargo.lock",
+            'version = 4\n'
+            '[[package]]\nname = "marmot-uniffi"\nversion = "0.1.0"\ndependencies = ["shared-dep 2.0.0", "dev-only 1.0.0"]\n'
+            '[[package]]\nname = "shared-dep"\nversion = "2.0.0"\ndependencies = []\n'
+            '[[package]]\nname = "shared-dep"\nversion = "1.0.0"\ndependencies = ["openssl-sys 0.9.111"]\n'
+            '[[package]]\nname = "dev-only"\nversion = "1.0.0"\ndependencies = ["shared-dep 1.0.0"]\n',
+        )
+        self.assertEqual(g4.check_no_shipped_openssl(self.tree.root), [])
+
+
 if __name__ == "__main__":
     unittest.main()

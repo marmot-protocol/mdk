@@ -2431,6 +2431,7 @@ fn apply_sqlcipher_key(
     key: &SqlCipherKey,
     cipher_compatibility: u8,
 ) -> StorageResult<()> {
+    sqlcipher_crypto::ensure_linked();
     connection
         .pragma_update(None, "key", key.as_secret_str())
         .storage()?;

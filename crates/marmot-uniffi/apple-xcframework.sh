@@ -33,9 +33,10 @@ fi
 # rust-toolchain.toml is honored and Apple targets are visible.
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# Pin the deployment target so the bundled OpenSSL (via rusqlite's SQLCipher
-# feature) is built and linked against the same Apple OS version. Without this,
-# the build defaults to a very old minimum and links fail with missing symbols.
+# Pin the deployment target so bundled C libraries (SQLCipher via rusqlite,
+# secp256k1, ring) are built and linked against the same Apple OS version.
+# Without this, the build defaults to a very old minimum and links fail with
+# missing symbols.
 # Target-scoped rather than RUSTFLAGS: Cargo treats RUSTFLAGS as replacing
 # `[build] rustflags` from .cargo/config.toml rather than merging with it.
 # Native target builds use `--crate-type staticlib` (without `lib`), so Cargo

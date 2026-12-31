@@ -63,6 +63,15 @@ for member in members:
         sys.exit(f"error: invalid workspace member path in Cargo.toml: {member!r}")
     roots.add(parts[0])
 
+for source_patches in manifest.get("patch", {}).values():
+    if not isinstance(source_patches, dict):
+        continue
+    for spec in source_patches.values():
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+            parts = pathlib.PurePosixPath(spec["path"]).parts
+            if parts:
+                roots.add(parts[0])
+
 for root in sorted(roots):
     print(root)
 PY
