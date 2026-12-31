@@ -193,7 +193,8 @@ impl MarmotAppRuntime {
     /// used to invite. An alert from a Commit stays until its leaf goes or
     /// the user answers. Answers from the account's last published state, so
     /// it waits for no running work and can miss an alert that work raised
-    /// but has not published yet. Refresh on `PeerPqKeyAlertsChanged`.
+    /// but has not published yet. Until the opening account publishes its
+    /// first state, it waits for it. Refresh on `PeerPqKeyAlertsChanged`.
     pub async fn peer_pq_key_alerts(
         &self,
         account_ref: &str,
