@@ -443,6 +443,7 @@ jobs:
                   python3 scripts/test_dependents_nextest.py
                   python3 scripts/test_run_static_gates.py
                   python3 scripts/test_scale_tier.py
+                  python3 scripts/test_verify_plan.py
                   python3 scripts/test_with_verify_lock.py
                   python3 scripts/test_flake_report.py
                   python3 scripts/test_morning_digest.py

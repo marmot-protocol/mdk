@@ -269,6 +269,7 @@ ci-path-classifier-gate:
     python3 scripts/test_check_mutants.py
     python3 scripts/test_dependents_nextest.py
     python3 scripts/test_scale_tier.py
+    python3 scripts/test_verify_plan.py
     python3 scripts/test_with_verify_lock.py
 
 # Dedicated bare-metal / weekly scale and process-kill tier (heavy #[ignore] suites).
