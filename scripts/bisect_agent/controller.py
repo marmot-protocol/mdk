@@ -627,9 +627,12 @@ class BisectController:
         if remote_status in {"error", "absent"}:
             return remote_status, False, ""
         if remote_status == "green":
-            changed = self.state.tree_state != "green" or bool(self.state.active_incidents)
+            alert_keys_present = any(k.startswith("meltdown_alert:") for k in self.state.seen_runs)
+            changed = self.state.tree_state != "green" or bool(self.state.active_incidents) or alert_keys_present
             self.state.tree_state = "green"
             self.state.active_incidents = {}
+            if alert_keys_present:
+                self.state.seen_runs = [k for k in self.state.seen_runs if not k.startswith("meltdown_alert:")]
             if changed:
                 self._persist()
             return "green", False, remote_rev
@@ -823,6 +826,8 @@ class BisectController:
 
         if not manual_freeze:
             self.state.active_incidents = remaining
+            alert_prefix = f"meltdown_alert:{source}:"
+            self.state.seen_runs = [k for k in self.state.seen_runs if not k.startswith(alert_prefix)]
         self.state.mark_seen(seen_key)
         if would_clear_tree:
             self.state.tree_state = "green"
@@ -1199,6 +1204,11 @@ class BisectController:
         next_incidents = dict(self.state.active_incidents)
         existing = None if manual_freeze else next_incidents.get(signal.source)
         is_new_incident = (not manual_freeze) and (existing is None)
+        if is_new_incident:
+            # A fresh incident for this source must never inherit alert suppression from a
+            # prior incident that already cleared (e.g. via operator reset or green recovery).
+            alert_prefix = f"meltdown_alert:{signal.source}:"
+            self.state.seen_runs = [k for k in self.state.seen_runs if not k.startswith(alert_prefix)]
         is_older_tip = (
             existing is not None
             and signal.tip_sha != existing.tip_sha
@@ -1266,12 +1276,15 @@ class BisectController:
                     self.state.active_incidents[signal.source].issue_number = issue_number
             ref_suffix = f" Run: {signal.run_url}" if signal.run_url else ""
             manual_tag = " [manual freeze preserved]" if manual_freeze else ""
+            sent_before = len(self.alerter.sent)
             self.alerter.notify_authors(
                 notified,
                 f"MELTDOWN (MDK tree-state=RED{manual_tag}, {signal.source}): {clean_reason}. "
                 f"Culprit: {culprit_sha[:9] if culprit_sha else 'unknown'}.{ref_suffix}",
             )
-            self.state.mark_seen(alert_key)
+            attempts = self.alerter.sent[sent_before:]
+            if not attempts or any(r.get("accepted") for r in attempts):
+                self.state.mark_seen(alert_key)
 
         self.state.tree_state = "red"
         self._mark_seen_and_persist(seen_key, extra_seen_keys)

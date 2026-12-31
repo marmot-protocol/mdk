@@ -3379,6 +3379,64 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_pre_crash)
             self.assertEqual(len(alerter_crash.sent), 1)
 
+            # 7. Re-freezing on an already-alerted culprit after operator resets tree-state to green
+            # (reusing the SAME controller and AgentState) must push, alert, and open an issue again.
+            tree_ctrl.set_state("green", reason="operator reset 3", allow_manual_override=True)
+            commits_pre_refreeze = int(_git(origin, "rev-list", "--count", "tree-state"))
+            alerts_before = len(alerter_c.sent)
+            issues_before = len(gh_c.issues)
+            ctrl_c._trigger_meltdown(
+                reason="refreeze on c2",
+                signal=FailureSignal(source="hosted_canary", run_id="830:1:clippy", run_url="https://example.com/830", tip_sha=c2, baseline_sha=c0, failed_job="Rust check and clippy"),
+                culprit_sha=c2,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:830:1:clippy",
+                issue_title="Meltdown: refreeze c2",
+                issue_body="details",
+            )
+            self.assertEqual(int(_git(origin, "rev-list", "--count", "tree-state")), commits_pre_refreeze + 1)
+            self.assertEqual(len(alerter_c.sent), alerts_before + 1)
+            self.assertEqual(len(gh_c.issues), issues_before + 1)
+            self.assertIsNotNone(state_c.active_incidents["hosted_canary"].issue_number)
+
+            # 8. Failed alert delivery does not mark alert_key seen, so a subsequent retry delivers it.
+            tree_ctrl.set_state("green", reason="operator reset 4", allow_manual_override=True)
+            failing_alerter = MarmotAlerter(
+                Roster(engineering_group_id="eng", wn_bin="/nonexistent-wn-binary"),
+                dry_run=False,
+            )
+            state_fail_alert = AgentState()
+            ctrl_fail_alert = BisectController(
+                repo=repo,
+                state=state_fail_alert,
+                github=StubGitHub(author="dev"),
+                alerter=failing_alerter,
+                tree_state=tree_ctrl,
+                dry_run=False,
+                sign_commits=False,
+            )
+            ctrl_fail_alert._trigger_meltdown(
+                reason="wn outage",
+                signal=FailureSignal(source="hosted_canary", run_id="840:1", run_url="https://example.com/840", tip_sha=c2, baseline_sha=c0, failed_job="iOS"),
+                culprit_sha=None,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:840:1",
+            )
+            self.assertEqual(len(failing_alerter.sent), 1)
+            self.assertFalse(failing_alerter.sent[0]["accepted"])
+            self.assertNotIn(f"meltdown_alert:hosted_canary:tip:{c2}", state_fail_alert.seen_runs)
+            failing_alerter.dry_run = True
+            ctrl_fail_alert._trigger_meltdown(
+                reason="wn recovered",
+                signal=FailureSignal(source="hosted_canary", run_id="840:2", run_url="https://example.com/840", tip_sha=c2, baseline_sha=c0, failed_job="iOS"),
+                culprit_sha=None,
+                notified=["dev"],
+                seen_key="fail:hosted_canary:840:2",
+            )
+            self.assertEqual(len(failing_alerter.sent), 2)
+            self.assertTrue(failing_alerter.sent[1]["accepted"])
+            self.assertIn(f"meltdown_alert:hosted_canary:tip:{c2}", state_fail_alert.seen_runs)
+
     def test_reproducible_linux_job_runs_before_unreproducible_targets_and_suppresses_false_meltdown(self):
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -3498,8 +3556,12 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertEqual(gh_cp.reruns, [])
             self.assertIn("fail:hosted_canary:904:1", reloaded_cp.seen_runs)
 
-            # 3. Unrelated platform failure alongside a deterministic formatting/compile regression
-            # MUST NOT be suppressed, and infra classification is never bypassed.
+            # 3. Unrelated platform failure, multi-crate partial match (one explained + one unexplained crate),
+            # and infra error containing the explained crate MUST NOT be suppressed.
+            multi_crate_log = (
+                compile_err_log
+                + "error: could not compile `marmot-account` (lib) due to 1 previous error\n"
+            )
             gh_unrel = StubGitHub(
                 runs_by_workflow={
                     "canary.yml": [
@@ -3511,12 +3573,14 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                     905: [
                         {"id": 101, "name": "Full cross-platform CI (6 shards) / Windows filesystem contracts", "conclusion": "failure", "steps": [{"name": "Test account runtime units", "conclusion": "failure"}]},
                         {"id": 102, "name": "Full cross-platform CI (6 shards) / iOS keychain and Swift cancellation", "conclusion": "failure", "steps": [{"name": "Check iOS account keychain code", "conclusion": "failure"}]},
+                        {"id": 103, "name": "MarmotKit Release Profile / Build Apple candidate input (ios-device)", "conclusion": "failure", "steps": [{"name": "Build one Apple candidate input", "conclusion": "failure"}]},
                         {"id": 900, "name": "Full cross-platform CI (6 shards) / Rust check and clippy", "conclusion": "failure", "steps": [{"name": "Run clippy", "conclusion": "failure"}]},
                     ]
                 },
                 logs_by_job={
                     101: "assertion failed: windows lease lock held\n",
-                    102: "No space left on device\n",
+                    102: compile_err_log + "No space left on device\n",
+                    103: multi_crate_log,
                     900: clippy_compile_log,
                 },
             )
@@ -3539,9 +3603,44 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                     ("Rust check and clippy", "deterministic_regression"),
                     ("Windows filesystem contracts", "unreproducible"),
                     ("iOS keychain and Swift cancellation", "infra_error"),
+                    ("Build Apple candidate input (ios-device)", "unreproducible"),
                 ],
             )
             self.assertEqual(state_unrel.consecutive_unreproducible_reds.get("hosted_canary", 0), 1)
+
+            # 3b. Unisolatable failure (culprit_sha=None) MUST NOT record explained_compile keys.
+            state_uniso = AgentState()
+            ctrl_uniso = BisectController(
+                repo=repo,
+                state=state_uniso,
+                github=StubGitHub(author="dev"),
+                alerter=MarmotAlerter(Roster(engineering_group_id="eng"), dry_run=True),
+                tree_state=TreeStateController(repo, dry_run=True, sign_commits=False),
+                dry_run=False,
+                sign_commits=False,
+                worktree_root=tmp / "wts-uniso",
+                run_in_wt=lambda wt, _cmd: (
+                    RunVerdict.PASS if (wt / "app.txt").read_text(encoding="utf-8").strip() == "good" else RunVerdict.FAIL,
+                    "",
+                ),
+            )
+            with mock.patch("scripts.bisect_agent.controller.bisect_culprit", return_value=(None, "ambiguous")):
+                _, out_uniso = ctrl_uniso.handle_failure(
+                    FailureSignal(
+                        source="hosted_canary",
+                        run_id="908:1:job:900",
+                        run_url="https://example.com/908",
+                        tip_sha=c1,
+                        baseline_sha=c0,
+                        failed_job="Rust check and clippy",
+                        command=("just", "fmt-check"),
+                        failed_compile_crates=("cgka-engine",),
+                    ),
+                    fetch_remote=False,
+                )
+            assert out_uniso is not None
+            self.assertTrue(out_uniso.meltdown_triggered)
+            self.assertFalse(any(k.startswith("explained_compile:") for k in state_uniso.seen_runs))
 
             # 4. Two Linux nextest shards (both priority 1) with an existing unreproducible count of 1:
             # lower-ID shard 1 has no parseable nextest FAIL line (only compile error), higher-ID shard 4
