@@ -174,6 +174,15 @@ impl WelcomeRouteRetries {
             .map(|retry| retry.retry_at)
     }
 
+    /// The stored next directory-refresh timestamp for `recipient`, if paced
+    /// in `refresh_only` mode after all cached inbox relays failed.
+    fn refresh_retry_at(&self, recipient: &MemberId) -> Option<Timestamp> {
+        self.0
+            .get(recipient)
+            .filter(|retry| retry.refresh_only)
+            .map(|retry| retry.retry_at)
+    }
+
     /// Forget every recipient no owed Welcome is addressed to.
     fn retain(&mut self, owed: &HashSet<MemberId>) {
         self.0.retain(|recipient, _| owed.contains(recipient));
@@ -287,6 +296,18 @@ where
     pub(super) fn welcome_route_retry_at(&self, message: &TransportMessage) -> Option<Timestamp> {
         welcome_recipient(message)
             .and_then(|recipient| self.lock_welcome_route_retries().retry_at(&recipient))
+    }
+
+    /// When maintenance next refreshes inbox relays for `message` after all
+    /// cached targets failed (`refresh_only` pacing).
+    pub(super) fn welcome_route_refresh_retry_at(
+        &self,
+        message: &TransportMessage,
+    ) -> Option<Timestamp> {
+        welcome_recipient(message).and_then(|recipient| {
+            self.lock_welcome_route_retries()
+                .refresh_retry_at(&recipient)
+        })
     }
 
     /// Forget the pacing of every recipient no owed Welcome is addressed to.
@@ -476,9 +497,11 @@ mod tests {
         let owed = HashSet::from([recipient.clone()]);
 
         retries.all_targets_failed(&recipient, Timestamp(1_000));
-        // Refresh-only pacing must not hold fanout retries or report a route hold timer.
+        // Refresh-only pacing must not hold fanout retries or report a route hold timer,
+        // while still surfacing its refresh wake timestamp for maintenance_due().
         assert!(!retries.holds(&recipient, Timestamp(1_000)));
         assert_eq!(retries.retry_at(&recipient), None);
+        assert_eq!(retries.refresh_retry_at(&recipient), Some(Timestamp(1_600)));
         assert!(retries.lookup_owed());
         assert_eq!(retries.take_lookups(4, &[], &owed), vec![recipient.clone()]);
         assert!(!retries.lookup_owed());

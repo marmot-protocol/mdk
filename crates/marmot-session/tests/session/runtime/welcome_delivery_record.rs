@@ -1766,107 +1766,14 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
 }
 
 /// mdk#5185: `DurableTransportFanout` retires `TerminalRejected` Welcome
-/// targets (`invalid:`, `blocked:`, `too-large:`) immediately after the first
-/// rejection so maintenance stops resending to them, continues retrying
-/// transient `RetryableUnavailable` targets, and emits no `PublishFailure`
-/// once `accepted_total >= required_acks`.
+/// targets (`invalid:` including oversized refusals, `blocked:`) immediately
+/// after the first rejection so maintenance stops resending to them, continues
+/// retrying `TerminalRejected` + `Pow` and transient `RetryableUnavailable`
+/// targets, and emits no `PublishFailure` once
+/// `accepted_total >= required_acks`.
 #[tokio::test]
 async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publish_failure_after_quorum()
 {
-    type ScriptedOutcome = Result<
-        (),
-        (
-            TransportEndpointFailureKind,
-            Option<TransportEndpointRejectionCategory>,
-            &'static str,
-        ),
-    >;
-
-    #[derive(Clone, Default)]
-    struct ScriptedTerminalWelcomeAdapter {
-        attempts: Arc<Mutex<std::collections::HashMap<String, usize>>>,
-        outcomes: Arc<Mutex<std::collections::HashMap<String, ScriptedOutcome>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl TransportAdapter for ScriptedTerminalWelcomeAdapter {
-        async fn activate_account(
-            &self,
-            _activation: TransportAccountActivation,
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn sync_account_groups(
-            &self,
-            _sync: TransportGroupSync,
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn deactivate_account(
-            &self,
-            _account_id: &MemberId,
-        ) -> Result<(), TransportAdapterError> {
-            Ok(())
-        }
-
-        async fn publish(
-            &self,
-            request: TransportPublishRequest,
-        ) -> Result<TransportPublishReport, TransportAdapterError> {
-            let mut accepted = Vec::new();
-            let mut failed = Vec::new();
-            for endpoint in request.target.endpoints() {
-                *self
-                    .attempts
-                    .lock()
-                    .unwrap()
-                    .entry(endpoint.0.clone())
-                    .or_default() += 1;
-                match self.outcomes.lock().unwrap().get(&endpoint.0).cloned() {
-                    Some(Ok(())) => accepted.push(TransportEndpointReceipt {
-                        endpoint: endpoint.clone(),
-                        accepted_at: Some(Timestamp(300_000)),
-                        ack_kind: None,
-                    }),
-                    Some(Err((kind, rejection_category, reason))) => {
-                        failed.push(TransportEndpointFailure {
-                            pre_send: false,
-                            endpoint: endpoint.clone(),
-                            reason: reason.into(),
-                            kind,
-                            rejection_category,
-                            size_class: None,
-                            required_pow_difficulty: None,
-                        });
-                    }
-                    None => panic!("unexpected endpoint {}", endpoint.0),
-                }
-            }
-            if accepted.is_empty() && !failed.is_empty() {
-                return Err(TransportAdapterError::PublishEndpoints(
-                    cgka_traits::TransportPublishFailure {
-                        summary: "all attempted endpoints rejected or failed".into(),
-                        message_id: Some(request.message.id),
-                        endpoint_failures: failed,
-                        event_size_class: None,
-                    },
-                ));
-            }
-            Ok(TransportPublishReport {
-                message_id: request.message.id,
-                accepted,
-                failed,
-                required_acks: request.required_acks,
-            })
-        }
-
-        async fn receive(&self) -> Result<Option<cgka_traits::TransportDelivery>, TransportAdapterError> {
-            Ok(None)
-        }
-    }
-
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("mdk 5185 terminal rejected welcome key");
     let wall = Arc::new(TestWallClock::new(300_000));
@@ -1886,46 +1793,78 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
     let ok_ep = TransportEndpoint("wss://ok.example/".into());
     let invalid_ep = TransportEndpoint("wss://invalid.example/".into());
     let blocked_ep = TransportEndpoint("wss://blocked.example/".into());
+    let pow_ep = TransportEndpoint("wss://pow.example/".into());
     let ratelimited_ep = TransportEndpoint("wss://ratelimited.example/".into());
     let down_ep = TransportEndpoint("wss://down.example/".into());
 
-    let adapter = ScriptedTerminalWelcomeAdapter::default();
-    {
-        let mut outcomes = adapter.outcomes.lock().unwrap();
-        outcomes.insert(ok_ep.0.clone(), Ok(()));
-        outcomes.insert(
-            invalid_ep.0.clone(),
-            Err((
+    let scripted_failure = |ep: &TransportEndpoint,
+                            kind: TransportEndpointFailureKind,
+                            rejection_category: Option<TransportEndpointRejectionCategory>,
+                            reason: &str| TransportEndpointFailure {
+        pre_send: false,
+        endpoint: ep.clone(),
+        reason: reason.into(),
+        kind,
+        rejection_category,
+        size_class: None,
+        required_pow_difficulty: None,
+    };
+
+    let adapter = RecordingAdapter::default();
+    adapter.script_failures(
+        invalid_ep.clone(),
+        vec![scripted_failure(
+            &invalid_ep,
+            TransportEndpointFailureKind::TerminalRejected,
+            Some(TransportEndpointRejectionCategory::Invalid),
+            "invalid: event too large: 65536",
+        )],
+    );
+    adapter.script_failures(
+        blocked_ep.clone(),
+        vec![scripted_failure(
+            &blocked_ep,
+            TransportEndpointFailureKind::TerminalRejected,
+            Some(TransportEndpointRejectionCategory::Blocked),
+            "blocked: policy",
+        )],
+    );
+    adapter.script_failures(
+        pow_ep.clone(),
+        vec![
+            scripted_failure(
+                &pow_ep,
                 TransportEndpointFailureKind::TerminalRejected,
-                Some(TransportEndpointRejectionCategory::Invalid),
-                "invalid: event rejected",
-            )),
-        );
-        outcomes.insert(
-            blocked_ep.0.clone(),
-            Err((
-                TransportEndpointFailureKind::TerminalRejected,
-                Some(TransportEndpointRejectionCategory::Blocked),
-                "blocked: policy",
-            )),
-        );
-        outcomes.insert(
-            ratelimited_ep.0.clone(),
-            Err((
+                Some(TransportEndpointRejectionCategory::Pow),
+                "pow: difficulty 16 is less than 20",
+            );
+            4
+        ],
+    );
+    adapter.script_failures(
+        ratelimited_ep.clone(),
+        vec![
+            scripted_failure(
+                &ratelimited_ep,
                 TransportEndpointFailureKind::RetryableUnavailable,
                 Some(TransportEndpointRejectionCategory::RateLimited),
                 "rate-limited: slow down",
-            )),
-        );
-        outcomes.insert(
-            down_ep.0.clone(),
-            Err((
+            );
+            4
+        ],
+    );
+    adapter.script_failures(
+        down_ep.clone(),
+        vec![
+            scripted_failure(
+                &down_ep,
                 TransportEndpointFailureKind::RetryableUnavailable,
                 None,
                 "connection reset",
-            )),
-        );
-    }
+            );
+            4
+        ],
+    );
 
     let routing = pow_routing(
         bob_id.clone(),
@@ -1933,6 +1872,7 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
             ok_ep.clone(),
             invalid_ep.clone(),
             blocked_ep.clone(),
+            pow_ep.clone(),
             ratelimited_ep.clone(),
             down_ep.clone(),
         ],
@@ -1966,23 +1906,26 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
 
     let attempts = |ep: &TransportEndpoint| {
         adapter
-            .attempts
-            .lock()
-            .unwrap()
-            .get(&ep.0)
-            .copied()
-            .unwrap_or(0)
+            .publishes()
+            .into_iter()
+            .filter(|req| {
+                matches!(req.message.envelope, TransportEnvelope::Welcome { .. })
+                    && req.target.endpoints().contains(ep)
+            })
+            .count()
     };
     assert_eq!(attempts(&ok_ep), 1);
     assert_eq!(attempts(&invalid_ep), 1);
     assert_eq!(attempts(&blocked_ep), 1);
+    assert_eq!(attempts(&pow_ep), 1);
     assert_eq!(attempts(&ratelimited_ep), 1);
     assert_eq!(attempts(&down_ep), 1);
 
     // Advance past exponential backoff (30s -> 60s -> 120s) within the
     // secondary retention window and run maintenance twice:
-    // `invalid` and `blocked` must receive zero further attempts, while
-    // `ratelimited` and `down` continue retrying and no PublishFailure is emitted.
+    // `invalid` and `blocked` must receive zero further attempts, while `pow`
+    // (`TerminalRejected` + `Pow`), `ratelimited`, and `down` continue retrying
+    // and no PublishFailure is emitted.
     wall.set(wall.now().0 + 60);
     let pass1 = runtime.run_due_maintenance().await.unwrap();
     assert!(
@@ -2007,6 +1950,11 @@ async fn durable_welcome_fanout_retires_terminal_rejected_targets_and_skips_publ
         attempts(&blocked_ep),
         1,
         "TerminalRejected (blocked:) target must not be retried"
+    );
+    assert_eq!(
+        attempts(&pow_ep),
+        3,
+        "TerminalRejected + Pow target must keep retrying instead of retiring"
     );
     assert_eq!(
         attempts(&ratelimited_ep),
@@ -2090,6 +2038,11 @@ async fn all_terminal_rejected_welcome_retires_old_relay_across_reopen_and_deliv
 
     // Advance past backoff and run maintenance: refused relay must NOT be
     // retried, while the all-targets-failed branch keeps route refresh active.
+    // `run_due_maintenance` refreshes `component_migration_checked_at` at
+    // `300_120` (next component recheck at `300_720`), so unpaused
+    // `maintenance_due()` returning `300_600` proves `watched_welcomes_due`
+    // surfaces `refresh_only` `retry_at` independently of periodic timers,
+    // while pausing maintenance suppresses that lookup wake.
     wall.set(wall.now().0 + 120);
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
@@ -2097,6 +2050,19 @@ async fn all_terminal_rejected_welcome_retires_old_relay_across_reopen_and_deliv
         1,
         "scheduled maintenance must not retry terminally refused relay"
     );
+    let due_unpaused = runtime.maintenance_due(&[]).unwrap();
+    assert_eq!(
+        due_unpaused.at,
+        Some(Timestamp(300_000 + 600)),
+        "unpaused watched_welcomes_due must surface refresh_only retry_at before component recheck: {due_unpaused:?}"
+    );
+    runtime.pause_maintenance();
+    let due_paused = runtime.maintenance_due(&[]).unwrap();
+    assert!(
+        due_paused.at.is_none_or(|at| at > Timestamp(300_000 + 600)),
+        "paused maintenance_due must not wake for a refresh_only route lookup: {due_paused:?}"
+    );
+    runtime.resume_maintenance();
 
     // Reopen session/runtime with the same refused route: startup and
     // maintenance must still skip the terminally refused relay.

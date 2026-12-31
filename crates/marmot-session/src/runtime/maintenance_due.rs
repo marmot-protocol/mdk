@@ -102,7 +102,7 @@ where
         {
             due.owed();
         }
-        if !self.maintenance_is_paused() {
+        if !self.maintenance_is_paused() && !live_groups.is_empty() {
             let open_obligations = OpenObligationGroups::from_obligations(&obligations);
             let elapsed = self.monotonic_clock.elapsed();
             for group_id in live_groups {
@@ -474,7 +474,10 @@ where
     /// - A Welcome held by a durable `TransportFanout` uses the fanout's
     ///   backoff and expiry already recorded by [`Self::transport_fanouts_due`],
     ///   plus its Welcome delivery deadline; only an interrupted delivery mark
-    ///   (accepted count already meets `required_acks`) stays immediately owed.
+    ///   (accepted count already meets `required_acks`) stays immediately owed,
+    ///   and when maintenance is unpaused a non-empty fanout with zero accepted
+    ///   and every target settled also wakes at the recipient's `refresh_only`
+    ///   `retry_at`.
     /// - An unheld `Owed` Welcome whose recipient is paced by
     ///   `welcome_route_retries` wakes at `retry_at` (or its delivery deadline
     ///   if sooner).
@@ -515,8 +518,15 @@ where
                     }
                     match self.session.transport_fanout(id) {
                         Ok(Some(fanout)) => {
-                            if accepted_fanout_targets(&fanout) >= fanout.required_acks.max(1) {
+                            let accepted = accepted_fanout_targets(&fanout);
+                            if accepted >= fanout.required_acks.max(1) {
                                 due.owed();
+                            } else if !self.maintenance_is_paused()
+                                && accepted == 0
+                                && !fanout.targets.is_empty()
+                                && fanout.targets.iter().all(fanout_target_settled)
+                            {
+                                due.at_opt(self.welcome_route_refresh_retry_at(&message));
                             }
                         }
                         Ok(None) => match self.welcome_route_retry_at(&message) {

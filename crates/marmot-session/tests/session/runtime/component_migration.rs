@@ -785,7 +785,7 @@ async fn maintenance_due_and_runner_preserve_semantics_with_mixed_terminal_and_o
 
     // Seed terminal rows for `terminal_only_group` with an exact future
     // periodic rotation deadline (`start + 300`), and seed three terminal rows
-    // followed by one open Ready obligation for `mixed_open_group` whose
+    // followed by one open Retry obligation for `mixed_open_group` whose
     // stored periodic deadline is earlier (`start + 50`).
     for (tag, phase) in [
         (0x61, cgka_traits::MaintenancePhase::Complete),
@@ -838,7 +838,7 @@ async fn maintenance_due_and_runner_preserve_semantics_with_mixed_terminal_and_o
     mixed_state.next_periodic_rotation_at = Some(Timestamp(start + 50));
     runtime.session().put_group_maintenance(&mixed_state).unwrap();
 
-    // `mixed_open_group` has an open Ready obligation, so its earlier
+    // `mixed_open_group` has an open Retry obligation, so its earlier
     // `start + 50` periodic deadline is ignored; `terminal_only_group` has
     // only terminal rows, so its exact `start + 300` periodic deadline is
     // reported.
