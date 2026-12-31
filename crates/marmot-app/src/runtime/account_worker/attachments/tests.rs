@@ -6231,8 +6231,9 @@ async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_
     before_sqlite_guard.gate.release();
     let (client, _, _http2) = pass2.await.unwrap();
     // Hold the spawned blocking attach check until revocation has committed
-    // `permission_paused=1` in SQLite, proving `ExistingBodyAttach::PermissionPaused`
-    // deterministically without racing against network startup.
+    // `permission_paused=1` in SQLite, proving
+    // `ExistingBodyAttach::StillOwnedNeedsSettlement` deterministically without
+    // racing against network startup.
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         &mut before_attach_guard.arrived,
@@ -6436,6 +6437,153 @@ async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_
         "durable download-policy pause must park and refund slot 4 back to 3"
     );
 
+    // 5. User tap (`promote_attachment_demand`) landing between
+    //    `media.attach_existing` returning `PublishOutcome::Superseded` (from
+    //    `permission_paused=1`) and the follow-up ownership check in
+    //    `attach_existing_body`. Clearing `permission_paused=0` while the
+    //    attempt still owns `state=1, body_completed=0` must still settle via
+    //    `Retry` -> `fail_attachment_acquisition` (refunding slot 4 and leaving
+    //    the promoted row in `state=2` for explicit admission) instead of
+    //    misclassifying `Superseded` as `Retained` and stranding `state=1`
+    //    until lease expiry.
+    let enabled_policy = crate::runtime::attachment_controls::default_policy(&app.inner.config);
+    runtime
+        .set_attachment_download_policy("alice", enabled_policy)
+        .await
+        .unwrap();
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments(now + 40, [true; 4])
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "UPDATE attachment_acquisition SET due=?1 WHERE message_id_hex=?2",
+            rusqlite::params![now as i64, &automatic_target().message_id_hex],
+        )
+        .unwrap(),
+        1
+    );
+    let (tap_before_attach_gate, mut tap_before_attach_guard) = HousekeepingBlockingGate::new();
+    let (tap_after_superseded_gate, mut tap_after_superseded_guard) =
+        HousekeepingBlockingGate::new();
+    let (http5, mut completions5) = context();
+    let shared5 = runtime.shared.clone();
+    let permit5 = runtime
+        .shared
+        .attachment_transfer
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let pass5 = tokio::task::spawn_blocking(move || {
+        let mut admission = Admission {
+            permit: Some(permit5),
+            before_attach_gate: Some(tap_before_attach_gate),
+            after_attach_superseded_gate: Some(tap_after_superseded_gate),
+            ..Admission::default()
+        };
+        let more = run_transfer_pass(
+            TransferPass::Scheduled(&client),
+            &shared5,
+            &http5,
+            &mut admission,
+        )
+        .unwrap();
+        (client, more, http5)
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut tap_before_attach_guard.arrived,
+    )
+    .await
+    .expect("step 5 transfer must reach before_attach_gate")
+    .unwrap();
+    let (client, _, _http5) = pass5.await.unwrap();
+    assert_eq!(row_state(&conn), (1, 1, 0, 4, 4, 0));
+
+    let mut disabled_policy =
+        crate::runtime::attachment_controls::default_policy(&app.inner.config);
+    disabled_policy.automatic = false;
+    runtime
+        .set_attachment_download_policy("alice", disabled_policy)
+        .await
+        .unwrap();
+    assert_eq!(row_state(&conn), (1, 1, 1, 4, 4, 0));
+    tap_before_attach_guard.gate.release();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        &mut tap_after_superseded_guard.arrived,
+    )
+    .await
+    .expect("step 5 transfer must observe PublishOutcome::Superseded before follow-up read")
+    .unwrap();
+    assert!(
+        app_storage
+            .promote_attachment_demand(&candidate, now + 41)
+            .unwrap(),
+        "user tap must promote the paused active attempt in place"
+    );
+    assert_eq!(
+        row_state(&conn),
+        (1, 1, 0, 4, 4, 0),
+        "tap clears permission_paused=0 while keeping state=1 and untrusted_host_blocked=1"
+    );
+    tap_after_superseded_guard.gate.release();
+
+    let MediaHttpCompletion::Attachment {
+        job: job5,
+        result: result5,
+        background_permit: _permit5,
+    } = tokio::time::timeout(std::time::Duration::from_secs(5), completions5.recv())
+        .await
+        .expect("tapped superseded transfer completes promptly")
+        .unwrap()
+        .completion
+    else {
+        panic!("expected attachment completion");
+    };
+    assert!(
+        matches!(result5, Err(AttachmentDownloadFailure::Retry(_))),
+        "tap after PublishOutcome::Superseded must still settle via Retry instead of Retained, got err={:?}",
+        result5.as_ref().err()
+    );
+    complete_acquired(&client, &job5, result5).unwrap();
+    assert_eq!(
+        row_state(&conn),
+        (2, 0, 0, 3, 3, 0),
+        "settlement after mid-attach tap must clear state=1 and refund slot 4 back to 3"
+    );
+    assert!(
+        app_storage
+            .attachment_request_is_explicit(&candidate)
+            .unwrap(),
+        "tapped row must retain explicit_request=1 for explicit admission"
+    );
+
+    // 6. If the follow-up ownership read itself errors after
+    //    `PublishOutcome::Superseded`, `attach_existing_body` must fail closed
+    //    to `StillOwnedNeedsSettlement` rather than assuming `Superseded`.
     drop(conn);
+    drop(client);
+    let media = app.account_media_store("alice", &storage).unwrap();
+    let (err_gate, mut err_guard) = HousekeepingBlockingGate::new();
+    let check_storage = storage.clone();
+    let err_check = tokio::task::spawn_blocking(move || {
+        attach_existing_body(&media, &check_storage.app_storage(), &job5, Some(err_gate))
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut err_guard.arrived)
+        .await
+        .expect("err check must reach after_superseded_gate")
+        .unwrap();
+    storage.close().unwrap();
+    err_guard.gate.release();
+    assert_eq!(
+        err_check.await.unwrap(),
+        ExistingBodyAttach::StillOwnedNeedsSettlement,
+        "storage error during follow-up ownership check must fail closed to settlement"
+    );
+
     runtime.shutdown_and_close().await.unwrap();
 }

@@ -546,11 +546,11 @@ impl MarmotAppRuntime {
             attachments: upload.attachments.clone(),
         };
         let submission = async {
-            if let Some(control) = &control {
-                control.check()?;
-            }
             if let Some(mirror) = &mirror {
                 mirror.detach_host_cancel();
+            }
+            if let Some(control) = &control {
+                control.check()?;
             }
             request.media_upload_receipt_json =
                 Some(serde_json::to_string(&receipt).map_err(|_| {
@@ -1364,9 +1364,9 @@ mod tests {
         assert!(matches!(
             runtime
                 .admit_uploaded_media(
-                    owner,
+                    owner.clone(),
                     &group,
-                    upload,
+                    upload.clone(),
                     Some(mirror),
                     Default::default(),
                     [0; 32],
@@ -1385,6 +1385,32 @@ mod tests {
                 .attachment_upload_file(&tokens[0])
                 .unwrap()
                 .is_none()
+        );
+
+        let cancelled_mirror_stop = Arc::new(crate::MediaFileTransferControl::default());
+        let cancelled_mirror = crate::media::mirror::BackgroundMirror::from_control_for_test(
+            cancelled_mirror_stop.clone(),
+        );
+        let cancelled_control = Arc::new(crate::MediaFileTransferControl::default());
+        cancelled_control.cancel();
+        assert!(matches!(
+            runtime
+                .admit_uploaded_media(
+                    owner,
+                    &group,
+                    upload,
+                    Some(cancelled_mirror),
+                    Default::default(),
+                    [0; 32],
+                    "cancelled-token".into(),
+                    Some(cancelled_control),
+                )
+                .await,
+            Err(AppError::InvalidEncryptedMedia(_))
+        ));
+        assert!(
+            cancelled_mirror_stop.is_cancelled(),
+            "cancelled control check after detach_host_cancel must still cancel the mirror drop guard"
         );
         runtime.shutdown_and_close().await.unwrap();
     }

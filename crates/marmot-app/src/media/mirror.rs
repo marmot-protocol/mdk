@@ -293,9 +293,10 @@ impl BackgroundMirror {
         Self(Some((stop, Arc::new(AtomicBool::new(false)))))
     }
 
-    /// Stops observing the host's cancellation token once pre-admission checks
-    /// have passed and message publish/admission begins, while keeping the
-    /// drop guard armed so definite pre-admission errors still cancel the copy.
+    /// Stops observing the host's cancellation token immediately before the
+    /// final pre-admission cancellation check so a later cancel cannot stop the
+    /// copy of an admitted send, while keeping the drop guard armed so a
+    /// cancelled check or definite pre-admission error still cancels the copy.
     pub(crate) fn detach_host_cancel(&self) {
         if let Some((_, released)) = &self.0 {
             released.store(true, Ordering::Release);

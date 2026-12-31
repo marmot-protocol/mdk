@@ -936,9 +936,10 @@ impl OutgoingUploads {
         self.mirror.take()
     }
 
-    /// Stops observing the host's cancellation token once message publish
-    /// starts, while keeping the drop guard armed for definite pre-admission
-    /// errors.
+    /// Stops observing the host's cancellation token immediately before the
+    /// final pre-admission cancellation check, while keeping the drop guard
+    /// armed so a cancelled check or definite pre-admission error still cancels
+    /// the copy.
     pub(crate) fn detach_mirror_host_cancel(&self) {
         if let Some(mirror) = &self.mirror {
             mirror.detach_host_cancel();

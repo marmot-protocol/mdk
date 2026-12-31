@@ -119,6 +119,12 @@ pub(super) struct Admission {
     /// task right before calling `attach_existing_body`.
     #[cfg(test)]
     before_attach_gate: Option<Arc<HousekeepingBlockingGate>>,
+    /// Optional deterministic test barrier that holds `attach_existing_body`
+    /// immediately after `media.attach_existing` returns
+    /// `PublishOutcome::Superseded` and before the follow-up SQLite ownership
+    /// check.
+    #[cfg(test)]
+    after_attach_superseded_gate: Option<Arc<HousekeepingBlockingGate>>,
 }
 
 #[cfg(test)]
@@ -1848,6 +1854,10 @@ pub(super) fn run_transfer_pass(
             let tasks = http.tasks.clone();
             #[cfg(test)]
             let before_attach_gate = admission.before_attach_gate.clone();
+            #[cfg(test)]
+            let after_attach_superseded_gate = admission.after_attach_superseded_gate.clone();
+            #[cfg(not(test))]
+            let after_attach_superseded_gate = ();
             spawn_media_http(
                 http,
                 permit,
@@ -1863,7 +1873,12 @@ pub(super) fn run_transfer_pass(
                             if cancel.is_cancelled() {
                                 ExistingBodyAttach::Missing
                             } else {
-                                attach_existing_body(&media, &storage.app_storage(), &job)
+                                attach_existing_body(
+                                    &media,
+                                    &storage.app_storage(),
+                                    &job,
+                                    after_attach_superseded_gate,
+                                )
                             }
                         })
                     };
@@ -2018,6 +2033,10 @@ pub(super) fn run_transfer_pass(
         let tasks = http.tasks.clone();
         #[cfg(test)]
         let before_attach_gate = admission.before_attach_gate.clone();
+        #[cfg(test)]
+        let after_attach_superseded_gate = admission.after_attach_superseded_gate.clone();
+        #[cfg(not(test))]
+        let after_attach_superseded_gate = ();
         let cancel = cancelled(
             tasks.clone(),
             storage.clone(),
@@ -2046,7 +2065,12 @@ pub(super) fn run_transfer_pass(
                         if cancel.is_cancelled() {
                             ExistingBodyAttach::Missing
                         } else {
-                            attach_existing_body(&media, &storage.app_storage(), &job)
+                            attach_existing_body(
+                                &media,
+                                &storage.app_storage(),
+                                &job,
+                                after_attach_superseded_gate,
+                            )
                         }
                     })
                 };
@@ -2098,24 +2122,34 @@ where
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
+type AttachSupersededGate = Option<Arc<HousekeepingBlockingGate>>;
+#[cfg(not(test))]
+type AttachSupersededGate = ();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExistingBodyAttach {
     Attached,
-    PermissionPaused,
+    StillOwnedNeedsSettlement,
     Superseded,
     Missing,
 }
 
 /// Maps `attach_existing_body` results to an immediate transfer outcome when
-/// the body is already retained, permission-paused, or superseded.
+/// the body is already retained, superseded by another owner/state, or still
+/// owned in `state=1` and needing `fail_attachment_acquisition` settlement.
 ///
 /// Both lease revocations (`set_automatic_fetch_policy`,
 /// `begin_network_class_update`) and durable download-policy switches
 /// (`set_attachment_download_policy`) set `permission_paused=1` in SQLite,
-/// which makes `publication_superseded` return true. Routing
-/// `PermissionPaused` through `Retry` ensures `fail_attachment_acquisition`
-/// parks the row and refunds the interrupted attempt immediately instead of
-/// leaving it in `state=1` until lease expiry.
+/// which makes `publication_superseded` return true. Checking whether this
+/// attempt still owns an uncompleted `state=1` row (and failing closed to
+/// settlement if that follow-up read errors) also covers a concurrent user tap
+/// (`promote_attachment_demand` / `explicitly_retry_attachment`) clearing
+/// `permission_paused=0` right after `Superseded`: routing
+/// `StillOwnedNeedsSettlement` through `Retry` ensures
+/// `fail_attachment_acquisition` atomically parks or reschedules the row
+/// instead of leaving it stranded in `state=1` until lease expiry.
 fn attach_existing_outcome(
     attached: ExistingBodyAttach,
 ) -> Option<Result<crate::client::AcquiredMediaBody, AttachmentDownloadFailure>> {
@@ -2123,20 +2157,36 @@ fn attach_existing_outcome(
         ExistingBodyAttach::Attached | ExistingBodyAttach::Superseded => {
             Some(Ok(crate::client::AcquiredMediaBody::Retained))
         }
-        ExistingBodyAttach::PermissionPaused => Some(Err(AttachmentDownloadFailure::Retry(
-            AppError::BlobStore("attachment transfer cancelled".to_owned()),
-        ))),
+        ExistingBodyAttach::StillOwnedNeedsSettlement => {
+            Some(Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+                "attachment transfer cancelled".to_owned(),
+            ))))
+        }
         ExistingBodyAttach::Missing => None,
     }
 }
 
-/// Whether `job` was completed from a ready media file with the same content
-/// (or no longer needs a body). Blocking.
+/// Checks whether `job` can reuse an identical ready file in `media` without
+/// downloading, returning:
+/// - [`ExistingBodyAttach::Attached`] when `job` attached to a ready file;
+/// - [`ExistingBodyAttach::StillOwnedNeedsSettlement`] when
+///   `publication_superseded` refused reuse while `job` still owns an
+///   uncompleted `state=1` row (or the follow-up ownership read failed), so the
+///   attempt must settle through `fail_attachment_acquisition`;
+/// - [`ExistingBodyAttach::Superseded`] when `job` no longer owns an active
+///   uncompleted row (cancelled, removed, completed, or reclaimed);
+/// - [`ExistingBodyAttach::Missing`] when no reusable ready file is available,
+///   so the caller must download or retry.
+///
+/// Blocking.
 fn attach_existing_body(
     media: &AccountMediaStore,
     storage: &SqliteAppStorage,
     job: &AttachmentAcquisition,
+    after_superseded_gate: AttachSupersededGate,
 ) -> ExistingBodyAttach {
+    #[cfg(not(test))]
+    let () = after_superseded_gate;
     let Ok(digest) = job.plaintext_digest() else {
         return ExistingBodyAttach::Missing;
     };
@@ -2150,11 +2200,15 @@ fn attach_existing_body(
             media_store::PublishOutcome::Existing(_) | media_store::PublishOutcome::Published(_),
         )) => ExistingBodyAttach::Attached,
         Ok(Some(media_store::PublishOutcome::Superseded)) => {
+            #[cfg(test)]
+            if let Some(gate) = after_superseded_gate.as_ref() {
+                gate.arrive_and_wait();
+            }
             if storage
-                .attachment_attempt_permission_paused(job)
-                .unwrap_or(false)
+                .attachment_attempt_still_owned_uncompleted(job)
+                .unwrap_or(true)
             {
-                ExistingBodyAttach::PermissionPaused
+                ExistingBodyAttach::StillOwnedNeedsSettlement
             } else {
                 ExistingBodyAttach::Superseded
             }

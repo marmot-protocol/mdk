@@ -8058,17 +8058,23 @@ impl AppClient {
         ),
         AppError,
     > {
+        if !finish.should_send {
+            if let Some(control) = &finish.control
+                && let Err(error) = control.check()
+            {
+                uploads.release().await;
+                return Err(error);
+            }
+            // Upload only: the host sends the references later, and admission
+            // then protects the bound uploads; unsent ones expire.
+            return Ok((result, Some(uploads)));
+        }
+        uploads.detach_mirror_host_cancel();
         if let Some(control) = &finish.control
             && let Err(error) = control.check()
         {
             uploads.release().await;
             return Err(error);
-        }
-        uploads.detach_mirror_host_cancel();
-        if !finish.should_send {
-            // Upload only: the host sends the references later, and admission
-            // then protects the bound uploads; unsent ones expire.
-            return Ok((result, Some(uploads)));
         }
         let attachments: Vec<_> = result
             .attachments

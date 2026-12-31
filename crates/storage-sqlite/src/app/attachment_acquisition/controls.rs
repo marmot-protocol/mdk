@@ -929,9 +929,12 @@ impl SqliteAppStorage {
         partial::valid_attempt(&conn, job, now)
     }
 
-    /// Whether this claimed attempt is still owned in `state=1` and paused by a
-    /// concurrent permission or download-policy change before `body_completed`.
-    pub fn attachment_attempt_permission_paused(
+    /// Whether this claimed attempt still owns an active, uncompleted row in
+    /// `state=1` after `publication_superseded` refused reuse (for example when
+    /// `permission_paused=1`, including when a concurrent tap or retry cleared
+    /// `permission_paused` right after the refusal, or when source/lease/expiry
+    /// fences tripped while the row still awaits `fail_attachment_acquisition`).
+    pub fn attachment_attempt_still_owned_uncompleted(
         &self,
         job: &AttachmentAcquisition,
     ) -> StorageResult<bool> {
@@ -941,7 +944,7 @@ impl SqliteAppStorage {
         }
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM attachment_acquisition
-             WHERE token=?1 AND state=1 AND attempt=?2 AND permission_paused=1 AND body_completed=0)",
+             WHERE token=?1 AND state=1 AND attempt=?2 AND body_completed=0)",
             params![job.reference.token, job.attempt],
             |r| r.get(0),
         )
