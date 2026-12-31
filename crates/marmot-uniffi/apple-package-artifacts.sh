@@ -27,6 +27,7 @@ TOOL_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$TOOL_DIR/marmotkit-release-profile.env"
 WORKSPACE_DIR="${MARMOTKIT_WORKSPACE_DIR:-$(cd "$TOOL_DIR/../.." && pwd)}"
 CRATE_DIR="${MARMOTKIT_CRATE_DIR:-$WORKSPACE_DIR/crates/marmot-uniffi}"
+marmotkit_apply_source_panic_policy "$CRATE_DIR"
 
 if [[ "$APPLE_PLATFORM" == "ios" ]]; then
   OUTPUT_DIR="$CRATE_DIR/output"

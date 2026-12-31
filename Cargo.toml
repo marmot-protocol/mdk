@@ -296,6 +296,7 @@ keccak = { opt-level = 3 }
 shake = { opt-level = 3 }
 hkdf = { opt-level = 3 }
 hmac = { opt-level = 3 }
+salsa20 = { opt-level = 3 }
 scrypt = { opt-level = 3 }
 pbkdf2 = { opt-level = 3 }
 ml-dsa = { opt-level = 3 }

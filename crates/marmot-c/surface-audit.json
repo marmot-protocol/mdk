@@ -93,7 +93,7 @@
     "crates/marmot-uniffi/src/conversions/telemetry.rs": "c6ca09a58d99c7d5a8077949fcd7196de3698d34e19e265837042e07af41bafd",
     "crates/marmot-uniffi/src/conversions/timeline.rs": "8bff2d1222e217e89f9cf2fa5d7d8cdfa264c15bf86fe9c9a6d8747eb6194589",
     "crates/marmot-uniffi/src/deployment.rs": "3382245b6ef6d9627600ddb7b7196cf8b3331ee2d1d6321b25e7f01051c4a2d0",
-    "crates/marmot-uniffi/src/errors.rs": "eb5a7ba1d3418146771772fd956e3c4d9dbafadedd82c32ec88d50ae9af50214",
+    "crates/marmot-uniffi/src/errors.rs": "306ceb96f5e197c8bbe0cc08ab9fd38c1e898684105042976beedaff4b049aec",
     "crates/marmot-uniffi/src/external_signer.rs": "067ec49d22565f3ddb8a0a783143bb6f82899c2bafa1f171a3ef9b5e33b3885a",
     "crates/marmot-uniffi/src/lib.rs": "d2d6caba93845c5530eca10c2c7dd764753cf786c2cb3f8019a58abe7832d370",
     "crates/marmot-uniffi/src/markdown.rs": "54bc8accf2ef3d48b4177d50793a00a5d4f7cd917e98a24f498f486c86e82020",

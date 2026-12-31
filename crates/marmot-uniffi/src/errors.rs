@@ -2260,7 +2260,7 @@ mod screen_error_tests {
         let status = RustCallStatus {
             code: RustCallStatusCode::UnexpectedError,
             error_buf: std::mem::ManuallyDrop::new(<String as Lower<crate::UniFfiTag>>::lower(
-                "SecurityException: keystore locked".to_owned(),
+                "SecurityException: keystore locked (secret=nsec1testsentinel)".to_owned(),
             )),
         };
         let lifted =
@@ -2270,10 +2270,9 @@ mod screen_error_tests {
             );
         match lifted {
             Err(MarmotKitError::Runtime { details }) => {
-                assert!(
-                    details.contains("SecurityException: keystore locked"),
-                    "{details}"
-                );
+                assert_eq!(details, "host callback failed unexpectedly");
+                assert!(!details.contains("nsec1testsentinel"), "{details}");
+                assert!(!details.contains("SecurityException"), "{details}");
             }
             other => panic!("expected MarmotKitError::Runtime, got {other:?}"),
         }
@@ -2281,9 +2280,9 @@ mod screen_error_tests {
 }
 
 impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {
-    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+    fn from(_error: uniffi::UnexpectedUniFFICallbackError) -> Self {
         Self::Runtime {
-            details: format!("host callback failed unexpectedly: {error}"),
+            details: "host callback failed unexpectedly".to_owned(),
         }
     }
 }

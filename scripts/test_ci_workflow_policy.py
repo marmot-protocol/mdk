@@ -993,6 +993,7 @@ class RcReleasePolicyTests(unittest.TestCase):
             self.assertIn("ref: ${{ inputs.source_sha }}", text)
         sim_text = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
         self.assertNotIn("\n  schedule:\n", sim_text)
+        self.assertIn('CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"', sim_text)
 
     def test_nightly_pq_auto_upgrade_and_container_campaigns_stay_wired(self):
         justfile = (ROOT / "Justfile").read_text()
@@ -3029,6 +3030,7 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", scale_wf)
         self.assertIn("lane: ${{ fromJson(needs.plan.outputs.lanes) }}", scale_wf)
         for release_override in (
+            'CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"',
             'CARGO_PROFILE_RELEASE_LTO: "off"',
             'CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"',
             'CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"',
@@ -3058,6 +3060,10 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("Group=mdk-runner", active_service)
         self.assertIn("StateDirectory=mdk-scale-tier", active_service)
         self.assertIn("CacheDirectory=mdk-scale-tier", active_service)
+        self.assertIn("Environment=CARGO_PROFILE_RELEASE_OPT_LEVEL=3", active_service)
+        self.assertIn("Environment=CARGO_PROFILE_RELEASE_LTO=off", active_service)
+        self.assertIn("Environment=CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16", active_service)
+        self.assertIn("Environment=CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false", active_service)
         self.assertIn("LimitMEMLOCK=infinity", active_service)
         self.assertIn("/usr/bin/flock -n %S/mdk-scale-tier/scale-tier.lock", active_service)
         self.assertIn("--cargo-target-dir %C/mdk-scale-tier", active_service)

@@ -256,6 +256,7 @@ class ReleaseProfileTests(unittest.TestCase):
         for required in (
             "libsqlite3-sys", "openmls", "ring", "libcrux-ml-kem", "libcrux-ml-dsa",
             "libcrux-poly1305", "ml-dsa", "ml-kem", "ghash", "polyval",
+            "salsa20", "scrypt",
             "crypto-bigint", "primefield", "primeorder", "elliptic-curve",
         ):
             self.assertIn(required, hot_packages)
@@ -299,7 +300,9 @@ class ReleaseProfileTests(unittest.TestCase):
             any("embed-bitcode=no" in line for line in apple_code_lines),
             "Apple scripts must not pass -C embed-bitcode=no alongside real thin LTO",
         )
-        self.assertNotIn("CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS", apple)
+        self.assertIn("-C force-unwind-tables=yes", apple)
+        self.assertIn('marmotkit_apply_source_panic_policy "$CRATE_DIR"', apple)
+        self.assertIn('marmotkit_apply_source_panic_policy "$CRATE_DIR"', kotlin)
         self.assertIn("release-profile-archive.py\" --sanitize", apple)
         self.assertNotIn("whitelist", apple.lower())
         self.assertIn("Do not skip", apple)
@@ -353,7 +356,52 @@ class ReleaseProfileTests(unittest.TestCase):
             self.assertIn("apple-package-artifacts.sh", (HERE / name).read_text())
         text = (HERE / "apple-package-artifacts.sh").read_text()
         self.assertIn("release-profile-json.py", text)
+        self.assertIn('marmotkit_apply_source_panic_policy "$CRATE_DIR"', text)
+        self.assertLess(
+            text.index('marmotkit_apply_source_panic_policy "$CRATE_DIR"'),
+            text.index("release-profile-json.py"),
+        )
         self.assertNotIn("lto\": $CARGO_PROFILE_RELEASE_LTO", text)
+
+    def test_source_panic_policy_falls_back_to_unwind_on_older_sources(self):
+        old_crate = self.root / "panic-old/crates/marmot-uniffi"
+        (old_crate / "src").mkdir(parents=True)
+        (old_crate / "src/errors.rs").write_text("pub enum MarmotKitError {}\n")
+
+        new_crate = self.root / "panic-new/crates/marmot-uniffi"
+        (new_crate / "src").mkdir(parents=True)
+        (new_crate / "src/errors.rs").write_text(
+            "impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {\n"
+            "    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self { unimplemented!() }\n"
+            "}\n"
+        )
+
+        for crate_dir, expected_panic in (
+            (old_crate, "unwind"),
+            (new_crate, "abort"),
+            (HERE, "abort"),
+        ):
+            with self.subTest(crate_dir=crate_dir.name, expected_panic=expected_panic):
+                completed = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; marmotkit_apply_source_panic_policy "$2"; python3 "$3"',
+                        "--",
+                        str(HERE / "marmotkit-release-profile.env"),
+                        str(crate_dir),
+                        str(HERE / "release-profile-json.py"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                parsed = json.loads(completed.stdout)
+                self.assertEqual(parsed["panic"], expected_panic)
+                self.assertEqual(parsed["opt_level"], "s")
+                self.assertEqual(parsed["lto"], "thin")
 
     def test_archive_rejects_bitcode_and_keeps_duplicate_names(self):
         native = self.root / "native.a"
@@ -566,17 +614,19 @@ class ReleaseProfileTests(unittest.TestCase):
         host = [row for row in records if row["argv"][:1] == ["rustc"] and "--target" not in row["argv"]]
         android = [row for row in records if "--target" in row["argv"]]
         generate = [row for row in records if row["argv"][:1] == ["run"]]
+        # Older source without UnexpectedUniFFICallbackError conversion keeps panic=unwind
+        # while still receiving builder-owned opt-level=s, thin LTO, and hot-crate pins.
         self.assertEqual(len(host), 1)
         self.assertEqual(host[0]["strip"], "none")
         self.assertEqual(host[0]["opt_level"], "s")
-        self.assertEqual(host[0]["panic"], "abort")
+        self.assertEqual(host[0]["panic"], "unwind")
         self.assertEqual(host[0]["lto"], "thin")
         self.assertEqual(host[0]["codegen"], "1")
         self.assertEqual(len(android), 4)
         for row in android:
             self.assertEqual(row["strip"], "symbols")
             self.assertEqual(row["opt_level"], "s")
-            self.assertEqual(row["panic"], "abort")
+            self.assertEqual(row["panic"], "unwind")
             self.assertEqual(row["lto"], "thin")
             self.assertEqual(row["codegen"], "1")
         self.assertEqual(len(generate), 1)
@@ -606,10 +656,32 @@ class ReleaseProfileTests(unittest.TestCase):
                 self.assertNotIn("max-page-size", json.dumps(row))
                 self.assertFalse(row["rustflags"])
         self.assertTrue((crate / "output/android/kotlin/dev/ipf/marmotkit/marmot_uniffi.kt").is_file())
-        # Verify missing unwind tables fail validation for both 64-bit (.eh_frame) and 32-bit ARM (.ARM.exidx).
-        for abi, expected_section in (("arm64-v8a", ".eh_frame"), ("armeabi-v7a", ".ARM.exidx")):
-            with self.subTest(abi=abi, expected_section=expected_section):
-                write_executable(ndk / "llvm-readelf", "#!/bin/sh\necho 'There are 4 section headers .text'\n")
+        # Current source with UnexpectedUniFFICallbackError conversion uses panic=abort.
+        (crate / "src").mkdir(parents=True, exist_ok=True)
+        (crate / "src/errors.rs").write_text(
+            "impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {}\n"
+        )
+        log.write_text("")
+        subprocess.run(
+            [str(HERE / "kotlin-bindings.sh")],
+            check=True,
+            env=env | {"ANDROID_ABIS": "arm64-v8a"},
+            cwd=ROOT,
+        )
+        new_records = [json.loads(line) for line in log.read_text().splitlines() if line]
+        for row in new_records:
+            if row["argv"][:1] == ["rustc"]:
+                self.assertEqual(row["panic"], "abort")
+                self.assertEqual(row["opt_level"], "s")
+        # Verify missing unwind tables fail validation for both 64-bit (.eh_frame) and 32-bit ARM (.ARM.exidx),
+        # including when only .eh_frame_hdr is present without .eh_frame.
+        for abi, expected_section, fake_sections in (
+            ("arm64-v8a", ".eh_frame", "There are 4 section headers .text"),
+            ("arm64-v8a", ".eh_frame", "There are 4 section headers .text .eh_frame_hdr"),
+            ("armeabi-v7a", ".ARM.exidx", "There are 4 section headers .text"),
+        ):
+            with self.subTest(abi=abi, expected_section=expected_section, fake_sections=fake_sections):
+                write_executable(ndk / "llvm-readelf", f"#!/bin/sh\necho '{fake_sections}'\n")
                 failed = subprocess.run(
                     [str(HERE / "kotlin-bindings.sh"), "native"],
                     env=env | {"ANDROID_ABIS": abi},
@@ -772,7 +844,8 @@ class ReleaseProfileTests(unittest.TestCase):
         for row in records:
             self.assertEqual(row["strip"], "none")
             self.assertEqual(row["opt_level"], "s")
-            self.assertEqual(row["panic"], "abort")
+            # Older source without UnexpectedUniFFICallbackError conversion keeps panic=unwind.
+            self.assertEqual(row["panic"], "unwind")
             self.assertEqual(row["lto"], "thin")
             self.assertEqual(row["codegen"], "1")
             self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", " ".join(row["argv"]))
@@ -785,20 +858,39 @@ class ReleaseProfileTests(unittest.TestCase):
             self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib")
             self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
         for row in target_builds:
-            # Drop `lib` so Cargo applies real thin LTO and omits -C embed-bitcode=no.
+            # Drop `lib` so Cargo applies real thin LTO and omits -C embed-bitcode=no,
+            # while passing -C force-unwind-tables=yes on every Apple native slice.
             self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "staticlib")
             self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
             triple = row["argv"][row["argv"].index("--target") + 1]
             self.assertNotIn("embed-bitcode=no", row["ios_rustflags"] or "")
             self.assertNotIn("embed-bitcode=no", row["ios_sim_rustflags"] or "")
             self.assertNotIn("embed-bitcode=no", row["darwin_rustflags"] or "")
-            if triple == "aarch64-apple-darwin":
+            if triple == "aarch64-apple-ios":
+                self.assertIn("-C force-unwind-tables=yes", row["ios_rustflags"] or "")
+            elif triple == "aarch64-apple-ios-sim":
+                self.assertIn("-C force-unwind-tables=yes", row["ios_sim_rustflags"] or "")
+            elif triple == "aarch64-apple-darwin":
+                self.assertIn("-C force-unwind-tables=yes", row["darwin_rustflags"] or "")
                 self.assertIn("link-arg=-mmacosx-version-min=", row["darwin_rustflags"] or "")
         self.assertEqual(len(generate), 1)
         host_commands = [row for row in records if "--target" not in row["argv"]]
         for row in host_commands:
             self.assertNotIn("embed-bitcode=no", row["darwin_rustflags"] or "")
         self.assertTrue((crate / extras["output"]).exists())
+
+        # Current source with UnexpectedUniFFICallbackError conversion switches to panic=abort.
+        (crate / "src").mkdir(parents=True, exist_ok=True)
+        (crate / "src/errors.rs").write_text(
+            "impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {}\n"
+        )
+        log.write_text("")
+        subprocess.run([str(HERE / script)], check=True, env=env, cwd=ROOT)
+        new_records = [json.loads(line) for line in log.read_text().splitlines() if line]
+        self.assertTrue(new_records)
+        for row in new_records:
+            self.assertEqual(row["panic"], "abort")
+            self.assertEqual(row["opt_level"], "s")
 
     def test_candidate_profile_workflow_only_validates_candidate_packages(self):
         text = (ROOT / ".github/workflows/bindings-profile.yml").read_text()

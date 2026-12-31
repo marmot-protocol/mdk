@@ -301,7 +301,7 @@ class BuildPhases(unittest.TestCase):
         self.run_phase("xcframework-macos.sh", "native")
         native = self.commands()[-1]
         self.assertIn("--target", native["args"])
-        self.assertEqual(native["macos_flags"], "-C link-arg=-mmacosx-version-min=15.0")
+        self.assertEqual(native["macos_flags"], "-C force-unwind-tables=yes -C link-arg=-mmacosx-version-min=15.0")
         self.assertEqual(native["strip"], "none")
         self.log.unlink()
         self.run_phase("xcframework-macos.sh", "assemble")

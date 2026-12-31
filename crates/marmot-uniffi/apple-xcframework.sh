@@ -40,11 +40,16 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # `[build] rustflags` from .cargo/config.toml rather than merging with it.
 # Native target builds use `--crate-type staticlib` (without `lib`), so Cargo
 # runs real thin LTO that consumes workspace/dependency bitcode directly; do
-# not pass `-C embed-bitcode=no` (incompatible with `-C lto=thin`). Residual
-# `__LLVM,__bitcode` sections in prebuilt `compiler_builtins` objects are
-# stripped below by `release-profile-archive.py --sanitize`.
+# not pass `-C embed-bitcode=no` (incompatible with `-C lto=thin`). Apple
+# targets do not enable `default-uwtable` under `panic=abort`, so native slices
+# explicitly pass `-C force-unwind-tables=yes` to preserve unwind tables for
+# crash reporters. Residual `__LLVM,__bitcode` sections in prebuilt
+# `compiler_builtins` objects are stripped below by
+# `release-profile-archive.py --sanitize`.
 if [[ "$APPLE_PLATFORM" == "ios" ]]; then
   export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-18.0}"
+  IOS_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS }-C force-unwind-tables=yes"
+  IOS_SIM_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS }-C force-unwind-tables=yes"
   TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim)
   BUILD_SUBDIR="ios"
   OUT_SUBDIR=""
@@ -52,7 +57,7 @@ else
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
   export CFLAGS_aarch64_apple_darwin="${CFLAGS_aarch64_apple_darwin:--mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}}"
   export CXXFLAGS_aarch64_apple_darwin="${CXXFLAGS_aarch64_apple_darwin:--mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}}"
-  MACOS_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }-C link-arg=-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+  MACOS_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }-C force-unwind-tables=yes -C link-arg=-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
   TARGETS=(aarch64-apple-darwin)
   BUILD_SUBDIR="macos"
   OUT_SUBDIR="/macos"
@@ -63,6 +68,7 @@ TOOL_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$TOOL_DIR/marmotkit-release-profile.env"
 WORKSPACE_DIR="${MARMOTKIT_WORKSPACE_DIR:-$(cd "$TOOL_DIR/../.." && pwd)}"
 CRATE_DIR="${MARMOTKIT_CRATE_DIR:-$WORKSPACE_DIR/crates/marmot-uniffi}"
+marmotkit_apply_source_panic_policy "$CRATE_DIR"
 TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"
 if [[ "$TARGET_DIR" != /* ]]; then
   TARGET_DIR="$WORKSPACE_DIR/$TARGET_DIR"
@@ -92,8 +98,12 @@ build_target() {
   if [[ "$APPLE_PLATFORM" == "macos" ]]; then
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$MACOS_ARCHIVE_RUSTFLAGS" \
       cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  elif [[ "$target" == "aarch64-apple-ios" ]]; then
+    CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="$IOS_ARCHIVE_RUSTFLAGS" \
+      cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   else
-    cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="$IOS_SIM_ARCHIVE_RUSTFLAGS" \
+      cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   fi
 }
 

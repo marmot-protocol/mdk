@@ -2902,10 +2902,13 @@ primitive crates pinned to `opt-level=3` via both `Cargo.toml` and builder-passe
 `--config marmotkit-hot-crates.toml`), `debug=0`, `panic=abort`, and `strip=none`.
 Because packaged MarmotKit builds use `panic=abort`, any Rust panic terminates the host
 process immediately instead of unwinding across UniFFI; unexpected exceptions thrown by
-host `SecretStore` or `ExternalAccountSignerFfi` callbacks are mapped to
-`MarmotKitError::Runtime` rather than panicking. Default unwind tables (`.eh_frame` on
-64-bit and x86 targets; `.ARM.exidx` on 32-bit ARM) remain enabled so platform crash
-reporters symbolicate aborts against dSYMs or unstripped symbols.
+host `SecretStore` or `ExternalAccountSignerFfi` callbacks are mapped to a fixed,
+privacy-safe `MarmotKitError::Runtime` rather than panicking (older source checkouts
+without that conversion stay on `panic=unwind`). Android targets emit unwind tables by
+default (`.eh_frame` on 64-bit and x86 targets; `.ARM.exidx` on 32-bit ARM, verified by
+`kotlin-bindings.sh`), and Apple native target builds pass `-C force-unwind-tables=yes`
+so platform crash reporters can unwind and symbolicate aborts against dSYMs or unstripped
+symbols.
 
 Packaging scripts request only the single native crate type each platform ships
 (`--crate-type cdylib` for host bindgen and Android, `--crate-type staticlib` for Apple)

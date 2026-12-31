@@ -35,6 +35,7 @@ TOOL_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$TOOL_DIR/marmotkit-release-profile.env"
 WORKSPACE_DIR="${MARMOTKIT_WORKSPACE_DIR:-$(cd "$TOOL_DIR/../.." && pwd)}"
 CRATE_DIR="${MARMOTKIT_CRATE_DIR:-$WORKSPACE_DIR/crates/marmot-uniffi}"
+marmotkit_apply_source_panic_policy "$CRATE_DIR"
 TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"
 if [[ "$TARGET_DIR" != /* ]]; then
   TARGET_DIR="$WORKSPACE_DIR/$TARGET_DIR"
@@ -211,7 +212,7 @@ validate_stripped_android_library() {
   else
     unwind_section=".eh_frame"
   fi
-  if ! grep -Fq "$unwind_section" <<< "$sections"; then
+  if ! grep -Eq "(^|[[:space:]])${unwind_section//./\\.}([[:space:]]|$)" <<< "$sections"; then
     echo "error: Android JNI library missing $unwind_section unwind section: $library" >&2
     return 1
   fi
