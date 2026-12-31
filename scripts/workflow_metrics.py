@@ -397,21 +397,135 @@ def sanitize_published_metrics(raw: dict[str, Any], *, include_legacy_nulls: boo
     return ordered
 
 
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+
+
+def _non_fenced_spans(body: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` character spans in `body` that lie outside Markdown fenced code blocks."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    seg_start: int | None = None
+    fence_char: str | None = None
+    fence_len = 0
+    for line in body.splitlines(keepends=True):
+        line_end = pos + len(line)
+        stripped = line.rstrip("\r\n")
+        if fence_char is None:
+            m = FENCE_OPEN_RE.match(stripped)
+            if m and not (m.group(1)[0] == "`" and "`" in stripped[m.end() :]):
+                if seg_start is not None and pos > seg_start:
+                    spans.append((seg_start, pos))
+                    seg_start = None
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+            elif seg_start is None:
+                seg_start = pos
+        else:
+            m_close = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped)
+            if m_close:
+                fence_char = None
+                fence_len = 0
+        pos = line_end
+    if fence_char is None and seg_start is not None and pos > seg_start:
+        spans.append((seg_start, pos))
+    return spans
+
+
+def _find_live_metrics_matches(body: str) -> list[re.Match[str]]:
+    """Return all `METRICS_RE` matches outside Markdown fenced code blocks, in document order."""
+    matches: list[re.Match[str]] = []
+    for seg_start, seg_end in _non_fenced_spans(body):
+        matches.extend(METRICS_RE.finditer(body, seg_start, seg_end))
+    return matches
+
+
 def format_mdk_metrics_comment(raw: dict[str, Any]) -> str:
     """Serialize sanitized metrics into the single-line PR HTML comment format."""
     sanitized = sanitize_published_metrics(raw, include_legacy_nulls=True)
     return f"<!-- mdk-metrics: {json.dumps(sanitized, separators=(',', ':'))} -->"
 
 
+def upsert_mdk_metrics_comment(body: str, comment_or_metrics: str | dict[str, Any]) -> tuple[str, bool]:
+    """Insert or replace the single live `<!-- mdk-metrics: ... -->` comment in `body`.
+
+    Preserves all existing PR prose, other HTML comments, CRLF/LF line endings, and any
+    example `mdk-metrics` comments inside Markdown fenced code blocks. Re-sanitizes the
+    metrics payload through `sanitize_published_metrics` so private data cannot enter the
+    output, and returns `(body, False)` when the PR body already carries the exact comment.
+    """
+    if isinstance(comment_or_metrics, dict):
+        canonical = format_mdk_metrics_comment(comment_or_metrics)
+    elif isinstance(comment_or_metrics, str):
+        match = METRICS_RE.fullmatch(comment_or_metrics.strip())
+        if not match:
+            raise ValueError("comment must be a single `<!-- mdk-metrics: {...} -->` HTML comment")
+        try:
+            parsed = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid mdk-metrics JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("mdk-metrics payload must be a JSON object")
+        canonical = format_mdk_metrics_comment(parsed)
+    else:
+        raise TypeError("comment_or_metrics must be a dict or mdk-metrics HTML comment string")
+
+    matches = _find_live_metrics_matches(body)
+    if not matches:
+        nl = "\r\n" if "\r\n" in body else "\n"
+        if not body:
+            return f"{canonical}{nl}", True
+        if body.endswith(nl * 2):
+            return f"{body}{canonical}{nl}", True
+        if body.endswith(nl):
+            return f"{body}{nl}{canonical}{nl}", True
+        return f"{body}{nl}{nl}{canonical}{nl}", True
+
+    if len(matches) == 1:
+        m = matches[0]
+        if body[m.start() : m.end()] == canonical:
+            return body, False
+        return body[: m.start()] + canonical + body[m.end() :], True
+
+    # Multiple live comments outside fences: keep a single canonical comment at the last
+    # occurrence and strip earlier duplicates cleanly without disturbing surrounding text.
+    parts: list[str] = []
+    cursor = 0
+    for idx, m in enumerate(matches):
+        if idx < len(matches) - 1:
+            start, end = m.start(), m.end()
+            line_start = body.rfind("\n", 0, start) + 1
+            after_nl = end
+            if body[end : end + 2] == "\r\n":
+                after_nl = end + 2
+            elif body[end : end + 1] == "\n":
+                after_nl = end + 1
+            if body[line_start:start].strip() == "" and after_nl > end:
+                parts.append(body[cursor:line_start])
+                cursor = after_nl
+            else:
+                parts.append(body[cursor:start])
+                cursor = end
+        else:
+            parts.append(body[cursor : m.start()])
+            parts.append(canonical)
+            cursor = m.end()
+    parts.append(body[cursor:])
+    updated = "".join(parts)
+    return updated, (updated != body)
+
+
 def parse_mdk_metrics(body: str | None) -> dict[str, Any] | None:
     """Parse `<!-- mdk-metrics: {...} -->` from a PR body (compatible with v1 and v2).
 
-    Returns only validated, measured fields (omitting `null`/unknown/invalid values) so
-    older PRs and partial measurements degrade cleanly without fabricating zeros.
+    Prefers the last live `mdk-metrics` comment outside Markdown fenced code blocks (falling
+    back to the first raw match only when none appears outside fences, e.g. doc templates).
+    Returns only validated, measured fields (omitting `null`/unknown/invalid values) so older
+    PRs and partial measurements degrade cleanly without fabricating zeros.
     """
     if not body:
         return None
-    match = METRICS_RE.search(body)
+    matches = _find_live_metrics_matches(body)
+    match = matches[-1] if matches else METRICS_RE.search(body)
     if not match:
         return None
     try:
