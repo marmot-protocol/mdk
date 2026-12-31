@@ -1,8 +1,9 @@
 //! The local send submission queue: cross-account storage isolation, committed-deletion timing
 //! boundaries, and durable sends admitted before transport activation.
 
+use super::secondary_retry_scheduler_tests::{hold_database, hold_reader};
 use super::*;
-use cgka_traits::storage::{GroupStorage, StorageProvider};
+use cgka_traits::storage::GroupStorage;
 use marmot_account::AccountHomeError;
 
 fn runtime_op_snapshot(
@@ -143,20 +144,106 @@ async fn solo_group(app: &MarmotApp, label: &str, name: &str) -> GroupId {
         .expect("eligible fixture members")
 }
 
-struct HeldDatabase {
-    release: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// The worker asks for the next send on its own thread, so a draft save that
+/// holds the store does not hold the worker there (mdk#4187).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finding_the_next_send_does_not_wait_for_a_busy_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let group = solo_group(&app, &alice.label, "busy store").await;
+    let (accepted, _) = app
+        .admit_local_message_with_draft_policy_at(
+            &alice.label,
+            &group,
+            "waiting-token".into(),
+            crate::local_submissions::LocalMessageRequest {
+                content: "waiting send".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+            crate::unix_now_seconds(),
+        )
+        .unwrap();
+    let storage = app.account_storage(&alice.label).unwrap();
+    let look = || {
+        let (app, label) = (app.clone(), alice.label.clone());
+        let looking = tokio::task::spawn_blocking(move || {
+            next_local_submission_row(&app, &label, &tokio::sync::Mutex::new(()))
+                .map(|row| row.map(|row| (row.group_id_hex, row.message_id_hex)))
+        });
+        async move {
+            timeout(Duration::from_secs(5), looking)
+                .await
+                .expect("the worker waited for the store")
+                .unwrap()
+        }
+    };
+    let held = hold_database(storage.clone()).await;
+    let row = (hex::encode(group.as_slice()), accepted.message_id_hex);
+    assert_eq!(look().await, Ok(Some(row)));
+    // With a search under way too, it looks again soon.
+    let search = hold_reader(&storage.app_storage());
+    assert_eq!(look().await, Err(Duration::from_millis(100)));
+    drop((search, held));
 }
 
-impl Drop for HeldDatabase {
-    fn drop(&mut self) {
-        if let Some(release) = self.release.take() {
-            let _ = release.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+/// A long search holds the store's reader. Another account's send wakes this
+/// worker meanwhile, and a stop right after does not wait for the search
+/// (mdk#4187).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sibling_send_during_a_long_search_does_not_hold_up_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("searching").unwrap();
+    let bob = home.create_account("sending").unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    solo_group(&app, &alice.label, "searched group").await;
+    let bob_group = solo_group(&app, &bob.label, "sending group").await;
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    for account in [&alice, &bob] {
+        runtime
+            .accounts()
+            .wait_for_account_network_startup_to_settle(&account.label)
+            .await
+            .unwrap();
     }
+    let worker = runtime
+        .accounts()
+        .worker_commands(&alice.label)
+        .await
+        .unwrap();
+
+    // The send wakes alice's worker, which stops at the top of its loop, before
+    // it looks at its own queue.
+    let (entered, release) =
+        super::welcome_wave_tests::hold_after_notice_drain(&alice.account_id_hex);
+    runtime
+        .submit_text(
+            &bob.label,
+            &bob_group,
+            "from the sibling".into(),
+            "sibling-token".into(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the sibling's send wakes the worker");
+    let search = hold_reader(&app.account_storage(&alice.label).unwrap().app_storage());
+
+    release.notify_one();
+    runtime.shared_services().lifecycle().begin_shutdown();
+    let stopped = timeout(Duration::from_secs(10), worker.closed()).await;
+    drop(search);
+    runtime.shutdown_and_close().await.unwrap();
+    stopped.expect("the stop waited for the search");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -179,23 +266,7 @@ async fn blocked_account_admission_does_not_delay_sibling_send_or_resurrect_dele
             .unwrap();
     }
     let storage = app.account_storage(&alice.label).unwrap();
-    let (entered, entered_wait) = oneshot::channel();
-    let (release, release_wait) = std::sync::mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        StorageProvider::with_transaction(&storage, |_| {
-            entered.send(()).unwrap();
-            release_wait
-                .recv_timeout(Duration::from_secs(10))
-                .expect("fixture releases blocked database");
-            Ok::<_, AppError>(())
-        })
-        .unwrap();
-    });
-    let held = HeldDatabase {
-        release: Some(release),
-        thread: Some(thread),
-    };
-    entered_wait.await.unwrap();
+    let held = hold_database(storage).await;
     let account_gate = runtime
         .shared_services()
         .local_submission_gate(&alice.account_id_hex);

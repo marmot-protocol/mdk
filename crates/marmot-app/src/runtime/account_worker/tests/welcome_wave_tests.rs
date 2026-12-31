@@ -112,7 +112,7 @@ static HOLD_AFTER_NOTICE_DRAIN: std::sync::LazyLock<
 /// loop, right after it announced the delivery notices queued so far and
 /// before it takes its next command or turn. The first such hold after a
 /// start comes after the startup pass and before any wave or maintenance.
-fn hold_after_notice_drain(account_id_hex: &str) -> (Arc<Notify>, Arc<Notify>) {
+pub(super) fn hold_after_notice_drain(account_id_hex: &str) -> (Arc<Notify>, Arc<Notify>) {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     HOLD_AFTER_NOTICE_DRAIN.lock().unwrap().insert(

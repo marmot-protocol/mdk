@@ -896,6 +896,9 @@ pub(crate) struct PublishCounts {
     /// Whether the latest publish's recovery read saw an idle runner survey
     /// (`Some` empty set) with no later survey landed since.
     recovery_surveyed_idle: AtomicBool,
+    /// Set by a test that holds the store: the oracle reads it at every publish,
+    /// where the app may read nothing.
+    oracle_paused: AtomicBool,
     /// Woken at every publish.
     published: tokio::sync::Notify,
 }
@@ -958,6 +961,11 @@ impl PublishCounts {
     /// Whether the latest publish reflects a settled idle recovery survey.
     pub(crate) fn recovery_surveyed_idle(&self) -> bool {
         self.recovery_surveyed_idle.load(Ordering::Acquire)
+    }
+
+    /// Leaves out the oracle's own reads from here on.
+    pub(crate) fn pause_oracle(&self) {
+        self.oracle_paused.store(true, Ordering::Release);
     }
 
     /// Resolves at the next publish after it is called, or at once if
@@ -2421,6 +2429,10 @@ impl AppClient {
         // every publish: against a fresh read, unless its raw inputs are the
         // ones read before its build and the clock has reached none of their
         // lifetime bounds.
+        #[cfg(test)]
+        if publisher.counts.oracle_paused.load(Ordering::Acquire) {
+            return;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if oracle::enabled() {
             // The recovery answers, kept or rebuilt, at every publish

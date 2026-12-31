@@ -220,7 +220,11 @@ pass, a Welcome fanout, a repair) still ends some waits at once, as the read que
 describes: it answers a capture as not ready and a hydration request from the published read
 state. Startup sync and catch-up also refuse a group rejoin or an invite acceptance as busy, and
 every one but startup sync answers the subscription retry. A unit that awaits a relay holds the
-account for that wait.
+account for that wait. A waiting durable send runs after the commands queued by the time the worker sees
+it at the front of the outbox, and takes turns with convergence passes, live input, and recovery, avatar
+and presentation passes, so a backlog of those does not hold it. Every worker pass also serves one ready
+recovery turn and one short replay turn first, so a few of those can go ahead of it. A due scheduled block
+can too, and one long unit holds it for that unit.
 The over-budget counts name the units that held it longest; read their `duration_ms` beside the
 unit's own.
 

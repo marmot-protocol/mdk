@@ -75,11 +75,15 @@ yield a scheduled secondary retry that is already waiting on a relay. Direct com
 only after required acknowledgements and MLS confirmation are complete. Unfinished attempts remain conservatively
 recorded as possibly exposed and retry their exact saved bytes after backoff. The
 worker finishes its current local effects before servicing the new send; required publication and confirmation work
-is not cancelled. After a yielded pass or a catch-up slice, one durable submission receives service ahead of overdue secondary retry
-passes once the worker commands queued before it have run: commands that arrive later wait behind it, so a steady
-stream of reads cannot hold it back. Earlier blocked commands keep their ordering and do not delay it, and a
-temporarily unavailable submission keeps its existing retry deadline. Further submissions after that turn take the
-ordinary drain, which still waits for an empty command queue.
+is not cancelled. A waiting durable submission runs after the worker commands queued by the time the worker sees it at
+the front of the outbox: commands that arrive later wait behind it, so a steady stream of reads cannot hold it back.
+Earlier blocked commands keep their ordering and do not delay it, and a temporarily unavailable submission keeps its
+existing retry deadline. Outside catch-up, submissions take turns with convergence passes, live input, and recovery,
+avatar, presentation and scheduled work. A convergence pass between two submissions handles group updates and required
+publishes, but a secondary retry yields to the next queued submission without trying its relay. While one is overdue,
+its passes can take every one of those turns, so the retry, live input, and avatar and presentation work wait until no
+submission is queued. Each worker pass also serves one ready recovery-runner turn and one short native-replay turn
+before it looks for a submission. Usually four or five passes separate two submissions.
 
 For new durable admissions in the current runtime, `send_queue` and `outbound_message_queue_wait` measure the interval
 from the committed admission to its first worker execution. Execution and publication remain separate measurements.

@@ -1280,6 +1280,17 @@ async fn run_app_runtime_account_worker(
 
     let mut yield_to_convergence = false;
     let mut scheduled_starvation_turns: usize = 0;
+    // Turns the next durable send lets ready background work take first.
+    let mut submission_yield_turns: u8 = 0;
+    // The avatar pass ran after the last presentation pass. Every send makes both
+    // due again, so they alternate.
+    let mut avatar_ran_last = false;
+    // The row the owed turn belongs to. `None` for a turn a yielding unit owed,
+    // until the loop top reads its row. No send can use that turn before then.
+    let mut owed_submission: Option<SubmissionRow> = None;
+    // How long the loop top waits to look for that row again, after a look that
+    // failed. `None` while the last look stands.
+    let mut failed_look: Option<Duration> = None;
     let mut replay_changes = client.adapter.replay_changes().await;
     let mut admission_retry = ReplayAdmissionRetry::default();
     let mut frozen_startup_drain = if app.cursor_persistence() == crate::CursorPersistence::Frozen
@@ -1496,10 +1507,18 @@ async fn run_app_runtime_account_worker(
         // One recovery runner turn per pass of the loop, as native admission
         // gets one above, so ready commands and live input never starve the
         // runner (or a credit its quantum holds). What it admits publishes
-        // below.
+        // below. Neither counts as the unit a durable send lets go first, so a
+        // few of each can run between two sends (mdk#4187).
+        #[cfg(test)]
+        tests::secondary_retry_scheduler_tests::keep_recovery_busy(
+            &account_id_hex,
+            &client.routing,
+        );
         if !client.has_pending_effect_projections()
             && let Some(turn) = recovery_runner.as_mut().and_then(SpawnedRunner::ready_turn)
         {
+            #[cfg(test)]
+            tests::secondary_retry_scheduler_tests::record_recovery_turn(&account_id_hex);
             #[cfg(any(test, feature = "app-performance-telemetry"))]
             let _turn_unit = unit.time(UnitKind::RunnerTurn);
             let is_debt = turn.kind() == RunnerTurnKind::Debt;
@@ -1629,25 +1648,73 @@ async fn run_app_runtime_account_worker(
         // A changes with no write when a time-bound answer in it expires: wake
         // then, and the loop top publishes it (mdk#3273).
         let read_state_deadline = client.read_state_deadline();
-        let draining_relay = active_catch_up.is_some();
-        let submission_woke =
-            draining_relay && local_submission_wakeups.has_changed().unwrap_or(false);
+        let submission_woke = local_submission_wakeups.has_changed().unwrap_or(false);
         if submission_woke {
             local_submission_wakeups.borrow_and_update();
             local_submission_due = true;
         }
-        let local_submission_ready =
-            local_submission_due && TokioInstant::now() >= local_submission_retry_at;
-        // The first drain can inherit an outbox row whose wake preceded this
-        // watch. Give it the same finite turn as a send woken during a slice.
-        if submission_woke || (draining_relay && local_submission_ready) {
-            commands.owe_submission_turn(&mut pending);
+        // Read once: a send that is ready below has been looked at in this pass.
+        let looked_at = TokioInstant::now();
+        let local_submission_ready = local_submission_due && looked_at >= local_submission_retry_at;
+        // A waiting durable send is owed a turn, or live input would win every
+        // pass while a backlog lasts (mdk#4187). The turn fixes which commands
+        // go first, so it belongs to one row: a wake can be another account's, a
+        // drain stays due after the last row, and a command can drop the row it
+        // ran ahead of. A row whose wake preceded this watch counts too.
+        if submission_woke || local_submission_ready {
+            #[cfg(test)]
+            let held = tests::secondary_retry_scheduler_tests::before_look(&account_id_hex);
+            let gate = shared.local_submission_gate(&account_id_hex);
+            let look = next_local_submission_row(&app, &account_label, &gate);
+            #[cfg(test)]
+            tests::secondary_retry_scheduler_tests::after_look(
+                &account_id_hex,
+                held,
+                look.is_err(),
+                submission_woke,
+            );
+            if look.is_ok() && failed_look.take().is_some() {
+                // The answer that retry waits for. No drain asked for the wait.
+                local_submission_retry_at = looked_at;
+            }
+            match look {
+                Ok(Some(row)) => {
+                    if owed_submission.as_ref() != Some(&row) {
+                        commands.took_submission_turn();
+                        owed_submission = Some(row);
+                    }
+                    commands.owe_submission_turn(&mut pending);
+                }
+                Ok(None) => {
+                    commands.took_submission_turn();
+                    owed_submission = None;
+                    local_submission_due = false;
+                    submission_yield_turns = 0;
+                }
+                // Unknown: look again later, before any drain. An owed turn stands
+                // with its row and its place among the commands meanwhile, and a
+                // backoff already running keeps its deadline.
+                Err(delay) if local_submission_ready => {
+                    local_submission_retry_at = TokioInstant::now() + delay;
+                    failed_look = Some(delay);
+                }
+                Err(_) => {}
+            }
         }
+        let local_submission_ready = local_submission_due && looked_at >= local_submission_retry_at;
         let local_submission_service_owed = commands.submission_owed();
-        // A yielded slice or convergence pass gives the durable send a place
-        // after its existing command prefix, not after every future window read.
-        // During contention backoff keep admitting commands as usual.
-        let predecessors_only = local_submission_ready && local_submission_service_owed;
+        // A catch-up slice hands over to an owed send after its next delivery, so the
+        // send gives no further turn to background work.
+        let submission_turn_now = local_submission_service_owed
+            && !(submission_yield_turns > 0 && active_catch_up.is_none());
+        // The owed turn gives the durable send a place after its existing
+        // command prefix, not after every future window read. It keeps that place
+        // while a busy store delays the next look at its row by a moment. During
+        // any other backoff keep admitting commands as usual.
+        let busy_look = owed_submission.is_some()
+            && failed_look.is_some_and(|retry| retry < schedule::RETRY_WHILE_OWED);
+        let predecessors_only =
+            local_submission_service_owed && (local_submission_ready || busy_look);
         let ready_command = ready_command_index(
             &pending,
             &media_http,
@@ -2386,7 +2453,10 @@ async fn run_app_runtime_account_worker(
                                                     media_http: &media_http,
                                                     sign_in_held: sign_in_reads.holds_place(),
                                                     local_submission_due,
-                                                    local_submission_service_owed,
+                                                    // This catch-up ran ahead of an owed
+                                                    // send, which has not had its chance to
+                                                    // cut a slice short (mdk#4187).
+                                                    local_submission_service_owed: false,
                                                     local_submission_retry_at,
                                                 },
                                             )
@@ -2481,16 +2551,14 @@ async fn run_app_runtime_account_worker(
                     }
                 }
             }
-            // A completed optional retry owes durable admission one turn once
-            // its finite command predecessors have drained: the commands that
-            // arrived before the cutoff, blocked ones aside. Newer commands
-            // wait behind it.
-            _ = tokio::time::sleep_until(local_submission_retry_at),
-                if local_submission_service_owed && local_submission_due
+            // An owed durable send runs once its finite command predecessors
+            // have drained: the commands that arrived before the cutoff, blocked
+            // ones aside. Newer commands wait behind it.
+            _ = reached(local_submission_retry_at),
+                if submission_turn_now && local_submission_due
                     && ready_command.is_none()
                     && !buffered_predecessor
                     && !lifecycle.is_stopping() => {
-                client.open_read_state_unit();
                 // A media permit can become available while the timer is polled.
                 // No newly enqueued command can join the captured prefix.
                 if ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true, startup_draining).is_some()
@@ -2504,6 +2572,9 @@ async fn run_app_runtime_account_worker(
                 yield_to_convergence = false;
                 maintenance_due_dirty = true;
                 let Some(group_id) = scheduled_convergence.take_ready() else { continue };
+                submission_yield_turns = 0;
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::record_background(&account_id_hex, "convergence");
                 let local_submission_yield = waiting_send().shared();
                 let yield_observation = local_submission_yield.clone();
                 let (send_waiting, send_requested) = oneshot::channel();
@@ -2654,6 +2725,9 @@ async fn run_app_runtime_account_worker(
                 phase.finish(TelemetryOutcome::Success);
             }
             changed = wait_for_replay_change(&mut replay_changes) => {
+                submission_yield_turns = submission_yield_turns.saturating_sub(1);
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::record_background(&account_id_hex, "replay");
                 // Replay bookkeeping (cursors, coverage goals, the ledger) is no
                 // answer of A; the loss obligations it imports move the
                 // recovery-notice count, which a recheck checks (mdk#3805). A
@@ -2690,7 +2764,8 @@ async fn run_app_runtime_account_worker(
             // deliveries cannot starve catch-up completion (mdk#2356).
             _ = tokio::task::yield_now(), if active_catch_up.is_some()
                 && !lifecycle.is_stopping()
-                && !local_submission_can_run_now => {
+                && !local_submission_can_run_now
+                && !predecessors_only => {
                 client.open_read_state_unit();
                 maintenance_due_dirty = true;
                 let active = active_catch_up
@@ -2713,7 +2788,9 @@ async fn run_app_runtime_account_worker(
                             media_http: &media_http,
                             sign_in_held: sign_in_reads.holds_place(),
                             local_submission_due,
-                            local_submission_service_owed,
+                            // A send in a backoff has yet to cut the slice short.
+                            local_submission_service_owed: local_submission_ready
+                                && local_submission_service_owed,
                             local_submission_retry_at,
                         },
                     )
@@ -2758,6 +2835,12 @@ async fn run_app_runtime_account_worker(
                 }
             }
             received = client.receive_next_delivery(), if !client.has_pending_effect_projections() && active_catch_up.is_none() => {
+                submission_yield_turns = 0;
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::record_background(
+                    &account_id_hex,
+                    if client.received_from_spill() { "spilled" } else { "delivery" },
+                );
                 #[cfg(test)]
                 if let Ok(transport_nostr::AccountDeliveryReceive::Delivery(delivery)) = &received
                     && let (Ok(event_id), Some(subscription_id)) = (
@@ -3382,7 +3465,13 @@ async fn run_app_runtime_account_worker(
                 client.history_recovery.owe_recovery_status();
                 publish.account_changes(&mut client);
             }
-            _ = tokio::task::yield_now(), if avatar_due && !lifecycle.is_stopping() => {
+            _ = tokio::task::yield_now(), if avatar_due
+                && !(avatar_ran_last && presentation_due)
+                && !lifecycle.is_stopping() => {
+                avatar_ran_last = true;
+                submission_yield_turns = 0;
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::record_background(&account_id_hex, "avatar");
                 client.open_read_state_unit();
                 avatar_due = false;
                 let step = shared.observer.performance().observe(RuntimeOp::WorkerAvatarPass);
@@ -3412,10 +3501,54 @@ async fn run_app_runtime_account_worker(
                     );
                 }
             }
-            _ = local_submission_wakeups.changed() => { local_submission_due = true; }
-            _ = tokio::time::sleep_until(local_submission_retry_at),
-                if local_submission_due && !local_submission_service_owed => {
+            _ = tokio::task::yield_now(), if presentation_due => {
                 client.open_read_state_unit();
+                if lifecycle.is_stopping() { continue 'worker; }
+                avatar_ran_last = false;
+                submission_yield_turns = 0;
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::record_background(&account_id_hex, "presentation");
+                avatar_due = true;
+                let step = shared.observer.performance().observe(RuntimeOp::WorkerPresentationPass);
+                let presentation = presentation_maintenance.run(&client, &account_id_hex);
+                step.finish_app(&presentation);
+                let failed = presentation.is_err();
+                presentation_due = match presentation {
+                    Ok(more) => more,
+                    Err(_) => {
+                        tracing::warn!(target: "marmot_app::runtime", method = "chat_presentation_maintenance",
+                            "local chat presentation maintenance failed; retrying on the next wakeup or in 15 s");
+                        false
+                    }
+                };
+                if !presentation_due {
+                    schedule.arm(
+                        schedule::Job::PresentationPass,
+                        presentation_pass_next_at(&client, failed),
+                    );
+                }
+            }
+            _ = local_submission_wakeups.changed() => {
+                local_submission_due = true;
+                // Left for the loop top, which then looks even while a retry waits.
+                local_submission_wakeups.mark_changed();
+            }
+            // A due send with no owed turn, or one that yielded it with nothing
+            // above ready. Spilled deliveries pend once before they are ready,
+            // so a yielded send does too.
+            _ = async {
+                if submission_yield_turns > 0 {
+                    tokio::task::yield_now().await;
+                }
+                reached(local_submission_retry_at).await;
+            }, if local_submission_due && !submission_turn_now
+                    && (!local_submission_service_owed
+                        || (ready_command.is_none() && !buffered_predecessor)) => {
+                if local_submission_service_owed
+                    && ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true, startup_draining).is_some()
+                {
+                    continue 'worker;
+                }
                 run_local_submission = true;
             }
             result = presentation_wakeups.changed() => {
@@ -3469,29 +3602,6 @@ async fn run_app_runtime_account_worker(
                         // select loop cannot spin before cancellation fires.
                         storage_work_open = false;
                     }
-                }
-            }
-            _ = tokio::task::yield_now(), if presentation_due => {
-                client.open_read_state_unit();
-                if lifecycle.is_stopping() { continue 'worker; }
-                avatar_due = true;
-                let step = shared.observer.performance().observe(RuntimeOp::WorkerPresentationPass);
-                let presentation = presentation_maintenance.run(&client, &account_id_hex);
-                step.finish_app(&presentation);
-                let failed = presentation.is_err();
-                presentation_due = match presentation {
-                    Ok(more) => more,
-                    Err(_) => {
-                        tracing::warn!(target: "marmot_app::runtime", method = "chat_presentation_maintenance",
-                            "local chat presentation maintenance failed; retrying on the next wakeup or in 15 s");
-                        false
-                    }
-                };
-                if !presentation_due {
-                    schedule.arm(
-                        schedule::Job::PresentationPass,
-                        presentation_pass_next_at(&client, failed),
-                    );
                 }
             }
             more = attachment_admission.ready(), if attachment_admission.is_waiting() => {
@@ -3598,6 +3708,9 @@ async fn run_app_runtime_account_worker(
             // Idle wake only. The loop top already serves one queued recovery
             // turn before polling for sends and scheduled work.
             turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
+                submission_yield_turns = 0;
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::record_background(&account_id_hex, "recovery");
                 #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let _turn_unit = unit.time(UnitKind::RunnerTurn);
                 #[cfg(test)]
@@ -3615,14 +3728,55 @@ async fn run_app_runtime_account_worker(
                 .await;
             }
         }
+        #[cfg(test)]
+        let held = run_local_submission
+            .then(|| tests::secondary_retry_scheduler_tests::before_send(&account_id_hex));
+        // A backoff ran out in the `select!`, and the row at the front of the
+        // queue may be newer than the last look at it, or the store still busy.
+        // The loop top looks again first, and ties the turn to that row. No unit
+        // is open yet: closing one rebuilds the read state, which waits for a
+        // long search.
+        if run_local_submission && !local_submission_ready {
+            continue 'worker;
+        }
         if run_local_submission {
-            let retry = crate::client::boxed(|| {
-                publish_next_local_submission(&mut client, &app, &shared, &unit, publish)
+            let turn = crate::client::boxed(|| {
+                // The front row can change after the look, and a command can be
+                // queued before the one that is there now. The read waits for no
+                // other thread: the worker could not see a stop meanwhile.
+                publish_next_local_submission(
+                    &mut client,
+                    &app,
+                    &shared,
+                    &unit,
+                    publish,
+                    storage_sqlite::SqliteAppStorage::try_next_local_submission,
+                    |row| owed_submission.as_ref().is_some_and(|owed| owed.is(row)),
+                )
             })
             .await;
-            if local_submission_service_owed {
-                commands.took_submission_turn();
-            }
+            #[cfg(test)]
+            drop(held);
+            let retry = match turn {
+                Ok(retry) => {
+                    if local_submission_service_owed {
+                        commands.took_submission_turn();
+                    }
+                    owed_submission = None;
+                    retry
+                }
+                // Unread: the turn stands, as after a look that failed.
+                Err(delay) => {
+                    failed_look = Some(delay);
+                    Some(delay)
+                }
+            };
+            // Only a drain that finished its row returns zero.
+            submission_yield_turns = if retry == Some(Duration::ZERO) {
+                SUBMISSION_YIELD_TURNS
+            } else {
+                0
+            };
             local_submission_due = retry.is_some();
             if let Some(delay) = retry {
                 frozen_startup_drain = None;
@@ -3632,6 +3786,9 @@ async fn run_app_runtime_account_worker(
         }
         if run_scheduled {
             scheduled_starvation_turns = 0;
+            submission_yield_turns = 0;
+            #[cfg(test)]
+            tests::secondary_retry_scheduler_tests::record_background(&account_id_hex, "scheduled");
             client.open_read_state_unit();
             // These jobs ran inside the tick before, so reads queued behind
             // them still count as waiting behind maintenance.
@@ -4372,6 +4529,12 @@ const MAINTENANCE_DUE_READ_SPACING: Duration = Duration::from_secs(1);
 /// after shutdown. Batched jobs that re-arm immediately (`ContentBackfill`,
 /// `LegacyPromotion`) keep this bound engaged until their backlog drains.
 const SCHEDULED_FAIRNESS_TURN_LIMIT: usize = 8;
+
+/// Turns a durable send lets ready background work take before it, after another
+/// durable send ran (mdk#4187). A unit takes them all. A replay change takes one:
+/// it is bookkeeping, and the last send's own echo usually brings one, which
+/// would otherwise leave no turn for anything else while the outbox is full.
+const SUBMISSION_YIELD_TURNS: u8 = 2;
 
 /// When the last session maintenance run started: the wall second, which
 /// stored due times compare against, and the worker's clock, which spaces
@@ -5251,6 +5414,8 @@ async fn run_account_worker_catch_up_slice(
     mut shutdown: Option<&mut oneshot::Receiver<()>>,
     context: AccountWorkerCatchUpContext<'_>,
 ) -> CatchUpSliceOutcome {
+    #[cfg(test)]
+    tests::secondary_retry_scheduler_tests::record_slice(context.publish.account_id_hex);
     let _unit = context.unit.enter(if active.startup {
         WorkerUnit::StartupSync
     } else {
@@ -5365,6 +5530,10 @@ async fn run_account_worker_catch_up_slice(
                         if !*lifecycle_shutdown.borrow() {
                             local_submission_woke = true;
                         }
+                        #[cfg(test)]
+                        tests::secondary_retry_scheduler_tests::record_slice_saw_send(
+                            context.publish.account_id_hex,
+                        );
                         yield_signal.trigger();
                         None
                     }
@@ -5963,9 +6132,16 @@ async fn run_startup_hydration_pipeline(
                 if activation.is_none() {
                     // Do not install transport on behalf of an idle account
                     // just because another account woke the shared watch.
-                    match local_submission_pending(app, account_label, &gate) {
-                        Ok(true) => {}
-                        Ok(false) => {
+                    #[cfg(test)]
+                    let _held = tests::secondary_retry_scheduler_tests::before_look(account_id_hex);
+                    // Like the drain below, this waits for a busy store: a
+                    // retry would give up the send's place among the commands.
+                    match read_submission_queue(
+                        app, account_label, &gate,
+                        storage_sqlite::SqliteAppStorage::next_local_submission,
+                    ) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
                             context.commands.took_submission_turn();
                             next_submission = None;
                             continue;
@@ -5979,11 +6155,13 @@ async fn run_startup_hydration_pipeline(
                     true
                 } else {
                     publish_cadence.flush_before_work(client);
-                    client.open_read_state_unit();
                     context.commands.took_submission_turn();
                     let retry = crate::client::boxed(|| {
-                        publish_next_local_submission(client, app, shared, unit, publish)
-                    }).await;
+                        publish_next_local_submission(
+                            client, app, shared, unit, publish,
+                            storage_sqlite::SqliteAppStorage::next_local_submission, |_| true,
+                        )
+                    }).await.unwrap_or_else(Some);
                     next_submission = retry.map(|delay| TokioInstant::now() + delay);
                     continue;
                 }
@@ -8476,22 +8654,82 @@ fn wake_owed_submission(
     }
 }
 
+/// Ready at once when `at` has passed. A new `sleep_until` is not: it can stay
+/// pending until the runtime next turns its timer, and the arms below it in a
+/// biased `select!` would win meanwhile (mdk#4187).
+async fn reached(at: TokioInstant) {
+    if TokioInstant::now() < at {
+        tokio::time::sleep_until(at).await;
+    }
+}
+
 fn local_submission_pending(
     app: &MarmotApp,
     account_label: &str,
     gate: &tokio::sync::Mutex<()>,
 ) -> Result<bool, Duration> {
+    next_local_submission_row(app, account_label, gate).map(|row| row.is_some())
+}
+
+/// Which queued durable send a turn belongs to. The same text sent to two
+/// groups in one second has one message id, so the group counts too.
+#[derive(Debug, PartialEq, Eq)]
+struct SubmissionRow {
+    group_id_hex: String,
+    message_id_hex: String,
+}
+
+impl SubmissionRow {
+    fn is(&self, submission: &storage_sqlite::LocalSubmission) -> bool {
+        self.group_id_hex == submission.group_id_hex
+            && self.message_id_hex == submission.message_id_hex
+    }
+}
+
+/// The next queued durable send, or how long to wait before asking again. Every
+/// pass with a send ready asks, so this reads no payload and waits for no other
+/// thread, such as a draft save or a long search: the worker could not see a
+/// stop meanwhile.
+fn next_local_submission_row(
+    app: &MarmotApp,
+    account_label: &str,
+    gate: &tokio::sync::Mutex<()>,
+) -> Result<Option<SubmissionRow>, Duration> {
+    let row = read_submission_queue(
+        app,
+        account_label,
+        gate,
+        storage_sqlite::SqliteAppStorage::next_local_submission_identity,
+    )?;
+    Ok(row.map(|(group_id_hex, message_id_hex)| SubmissionRow {
+        group_id_hex,
+        message_id_hex,
+    }))
+}
+
+/// What `read` finds in the durable send queue, or how long to wait before
+/// asking again: a moment while an admission holds the gate.
+fn read_submission_queue<T>(
+    app: &MarmotApp,
+    account_label: &str,
+    gate: &tokio::sync::Mutex<()>,
+    read: impl FnOnce(&storage_sqlite::SqliteAppStorage) -> cgka_traits::storage::StorageResult<T>,
+) -> Result<T, Duration> {
     let _admission = gate.try_lock().map_err(|_| Duration::from_millis(100))?;
-    let submission = app
-        .account_storage(account_label)
-        .and_then(|storage| {
-            storage
-                .app_storage()
-                .next_local_submission()
-                .map_err(Into::into)
-        })
-        .map_err(|_| schedule::RETRY_WHILE_OWED)?;
-    Ok(submission.is_some())
+    app.account_storage(account_label)
+        .and_then(|storage| Ok(read(&storage.app_storage())?))
+        .map_err(|error| submission_read_retry(&error))
+}
+
+/// How long after `error` to read the durable send queue again: a moment while
+/// another thread uses the store. Any other failure retries in 15 s, as the
+/// maintenance tick retried it, rather than leaving the queue to the next wake
+/// (mdk#2923).
+fn submission_read_retry(error: &AppError) -> Duration {
+    match error {
+        AppError::Storage(error) if error.is_transient() => Duration::from_millis(100),
+        _ => schedule::RETRY_WHILE_OWED,
+    }
 }
 
 /// What a pass of this account's worker may give way to: each call returns a
@@ -8548,13 +8786,22 @@ async fn wait_for_local_submission_or_shutdown(
 
 /// Publishes one durable submission under the account owner and returns its next drain delay.
 /// Startup and steady state use the same completion, retry and projection boundary.
+/// `has_turn` answers for the row at the head of the queue: another row's
+/// turn must not carry it past commands queued before it. It then waits a moment,
+/// and the next pass owes it a turn of its own.
+/// `Err` when `read` could not read that row, or a held gate kept it from trying,
+/// with the delay before the next look.
 async fn publish_next_local_submission(
     client: &mut AppClient,
     app: &MarmotApp,
     shared: &RuntimeSharedServices,
     unit: &WorkerUnitGauge,
     publish: WorkerEvents<'_>,
-) -> Option<Duration> {
+    read: impl Fn(
+        &storage_sqlite::SqliteAppStorage,
+    ) -> cgka_traits::storage::StorageResult<Option<storage_sqlite::LocalSubmission>>,
+    has_turn: impl Fn(&storage_sqlite::LocalSubmission) -> bool,
+) -> Result<Option<Duration>, Duration> {
     let WorkerEvents {
         events,
         account_id_hex,
@@ -8568,17 +8815,16 @@ async fn publish_next_local_submission(
         // Account-local admission may be waiting on storage. Do not park this
         // executor thread or the worker's shutdown/read serving behind it.
         let gate = shared.local_submission_gate(account_id_hex);
-        let Ok(_admission) = gate.try_lock() else {
-            return Some(Duration::from_millis(100));
-        };
-        // A failed read retries in 15 s, as the maintenance tick retried it,
-        // rather than leaving the queue to the next wake (mdk#2923).
-        let read_failed = Some(schedule::RETRY_WHILE_OWED);
-        let Ok(storage) = app.account_storage(account_label) else {
-            return read_failed;
-        };
-        match storage.app_storage().next_local_submission() {
-            Ok(Some(submission)) => {
+        let _admission = gate.try_lock().map_err(|_| Duration::from_millis(100))?;
+        let next = app
+            .account_storage(account_label)
+            .and_then(|storage| Ok(read(&storage.app_storage())?))
+            .map_err(|error| submission_read_retry(&error))?;
+        match next {
+            Some(submission) if !has_turn(&submission) => {
+                return Ok(Some(Duration::from_millis(100)));
+            }
+            Some(submission) => {
                 #[cfg(any(test, feature = "app-performance-telemetry"))]
                 {
                     queued = shared
@@ -8591,16 +8837,21 @@ async fn publish_next_local_submission(
                             &submission.message_id_hex,
                         );
                 }
+                #[cfg(test)]
+                tests::secondary_retry_scheduler_tests::record_sent(
+                    account_id_hex,
+                    &submission.message_id_hex,
+                );
                 submission
             }
-            Ok(None) => return None,
-            Err(_) => return read_failed,
+            None => return Ok(None),
         }
     };
     #[cfg(any(test, feature = "app-performance-telemetry"))]
     if let Some(queued) = queued {
         queued.finish(shared.observer.performance());
     }
+    client.open_read_state_unit();
     let _unit = unit.enter(WorkerUnit::Send);
     let execution = shared
         .observer
@@ -8649,7 +8900,7 @@ async fn publish_next_local_submission(
         );
     }
     publish.pending(client);
-    Some(retry)
+    Ok(Some(retry))
 }
 
 #[expect(

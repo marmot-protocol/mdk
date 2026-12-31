@@ -33,6 +33,10 @@ impl std::fmt::Debug for LocalSubmission {
     }
 }
 
+fn next_local_submission(conn: &rusqlite::Connection) -> StorageResult<Option<LocalSubmission>> {
+    conn.query_row_cached(&format!("SELECT {COLUMNS} FROM local_message_submissions WHERE state=0 ORDER BY sequence LIMIT 1"), [], from_row).optional().storage()
+}
+
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalSubmission> {
     Ok(LocalSubmission {
         group_id_hex: row.get(0)?,
@@ -135,7 +139,21 @@ impl SqliteAppStorage {
     }
 
     pub fn next_local_submission(&self) -> StorageResult<Option<LocalSubmission>> {
-        self.lock()?.query_row_cached(&format!("SELECT {COLUMNS} FROM local_message_submissions WHERE state=0 ORDER BY sequence LIMIT 1"), [], from_row).optional().storage()
+        next_local_submission(&*self.lock()?)
+    }
+
+    /// [`Self::next_local_submission`] for a caller that must not wait for
+    /// another thread: [`StorageError::Busy`] while one writes. A send writes
+    /// next, so a free reader is not enough.
+    pub fn try_next_local_submission(&self) -> StorageResult<Option<LocalSubmission>> {
+        next_local_submission(&*self.connection.try_lock()?)
+    }
+
+    /// The group and message id of [`Self::next_local_submission`], without its
+    /// payload. Waits for no other thread: [`StorageError::Busy`] while one
+    /// reads and another writes.
+    pub fn next_local_submission_identity(&self) -> StorageResult<Option<(String, String)>> {
+        self.connection.try_lock_read_only()?.query_row_cached("SELECT group_id_hex, message_id_hex FROM local_message_submissions WHERE state=0 ORDER BY sequence LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional().storage()
     }
 
     /// The engine's durable queue/fanout owns accepted sends. Never re-enqueue
