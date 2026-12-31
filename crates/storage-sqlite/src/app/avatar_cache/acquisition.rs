@@ -884,116 +884,462 @@ impl SqliteAppStorage {
                 == 1)
         }
     }
+}
 
-    /// Synchronize `avatar_acquisition.policy_held` with `filter`, preserving
-    /// each row's `state` and `due` timestamp so network/policy transitions
-    /// never trigger immediate re-downloads of cached idle avatars or reset
+#[derive(Default)]
+struct PolicyHoldPlan {
+    to_hold: Vec<Vec<u8>>,
+    to_release: Vec<Vec<u8>>,
+    to_requeue: Vec<Vec<u8>>,
+}
+
+impl PolicyHoldPlan {
+    fn is_empty(&self) -> bool {
+        self.to_hold.is_empty() && self.to_release.is_empty() && self.to_requeue.is_empty()
+    }
+
+    fn classify(
+        &mut self,
+        token: Vec<u8>,
+        policy_held: bool,
+        state: i64,
+        restricted_refusal: bool,
+        verdict: RemoteImagePolicyVerdict,
+    ) {
+        if state == 4 && restricted_refusal {
+            if matches!(
+                verdict,
+                RemoteImagePolicyVerdict::Allowed {
+                    restrict_redirects_to_trusted_origins: false
+                }
+            ) {
+                self.to_requeue.push(token);
+            }
+            return;
+        }
+        let allowed = !matches!(verdict, RemoteImagePolicyVerdict::Disallowed);
+        if !allowed && !policy_held {
+            self.to_hold.push(token);
+        } else if allowed && policy_held {
+            self.to_release.push(token);
+        }
+    }
+}
+
+struct PendingRemotePolicyRow {
+    token: Vec<u8>,
+    url: String,
+    policy_held: bool,
+    user_approved: bool,
+    state: i64,
+    restricted_refusal: bool,
+    owner_pubkey: Option<String>,
+    canonical_pubkey: Option<String>,
+    chat_row_epoch: Option<Vec<u8>>,
+    needs_chat_peer_lookup: bool,
+}
+
+fn classify_matching_pending(
+    pending: &mut Vec<PendingRemotePolicyRow>,
+    plan: &mut PolicyHoldPlan,
+    verdict: RemoteImagePolicyVerdict,
+    predicate: impl Fn(&PendingRemotePolicyRow) -> bool,
+) {
+    let mut i = 0;
+    while i < pending.len() {
+        if predicate(&pending[i]) {
+            let row = pending.swap_remove(i);
+            plan.classify(
+                row.token,
+                row.policy_held,
+                row.state,
+                row.restricted_refusal,
+                verdict,
+            );
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn distinct_canonical_pubkeys(pending: &[PendingRemotePolicyRow]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    pending
+        .iter()
+        .filter_map(|row| row.canonical_pubkey.as_deref())
+        .filter(|pk| seen.insert(*pk))
+        .collect()
+}
+
+fn query_matching_text_keys(
+    conn: &Connection,
+    sql: &str,
+    keys: &[&str],
+) -> StorageResult<std::collections::HashSet<String>> {
+    let mut matched = std::collections::HashSet::new();
+    if keys.is_empty() {
+        return Ok(matched);
+    }
+    let key_array = crate::base::codec::text_array(keys.iter().copied());
+    let mut stmt = conn.prepare_cached(sql).storage()?;
+    let rows = stmt
+        .query_map(params![key_array], |row| row.get::<_, String>(0))
+        .storage()?;
+    for row in rows {
+        matched.insert(row.storage()?);
+    }
+    Ok(matched)
+}
+
+fn plan_avatar_policy_holds(
+    conn: &Connection,
+    filter: &AvatarWorkFilter,
+) -> StorageResult<PolicyHoldPlan> {
+    let mut plan = PolicyHoldPlan::default();
+    let mut pending: Vec<PendingRemotePolicyRow> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT q.token, q.descriptor, a.owner_key, q.policy_held,
+                        q.explicit_request, q.user_approved, q.state, q.restricted_refusal
+                 FROM avatar_acquisition q JOIN avatar_assets a USING(token)
+                 WHERE (q.policy_held = 0 AND q.state IN (0, 1, 3) AND q.due IS NOT NULL)
+                    OR q.policy_held = 1
+                    OR (q.state = 4 AND q.restricted_refusal = 1)",
+            )
+            .storage()?;
+        let mut rows = stmt.query([]).storage()?;
+        while let Some(r) = rows.next().storage()? {
+            let token: Vec<u8> = r.get(0).storage()?;
+            let bytes: Vec<u8> = r.get(1).storage()?;
+            let owner_key: String = r.get(2).storage()?;
+            let policy_held: bool = r.get(3).storage()?;
+            let explicit_request: bool = r.get(4).storage()?;
+            let user_approved: bool = r.get(5).storage()?;
+            let state: i64 = r.get(6).storage()?;
+            let restricted_refusal: bool = r.get(7).storage()?;
+            let Ok(env) = serde_json::from_slice::<DescriptorEnvelope>(&bytes) else {
+                continue;
+            };
+            if env.format != 1 {
+                continue;
+            }
+            let SelectedAvatar::RemoteImage { url, .. } = env.value else {
+                if policy_held {
+                    plan.to_release.push(token);
+                }
+                continue;
+            };
+            if !filter.acquire_public_avatars {
+                plan.classify(
+                    token,
+                    policy_held,
+                    state,
+                    restricted_refusal,
+                    RemoteImagePolicyVerdict::Disallowed,
+                );
+                continue;
+            }
+            if explicit_request || filter.allows_all_unfiltered_public() {
+                plan.classify(
+                    token,
+                    policy_held,
+                    state,
+                    restricted_refusal,
+                    RemoteImagePolicyVerdict::Allowed {
+                        restrict_redirects_to_trusted_origins: false,
+                    },
+                );
+                continue;
+            }
+            if !filter.include_public {
+                plan.classify(
+                    token,
+                    policy_held,
+                    state,
+                    restricted_refusal,
+                    RemoteImagePolicyVerdict::Disallowed,
+                );
+                continue;
+            }
+            let (owner_pubkey, chat_row_epoch, needs_chat_peer_lookup) =
+                if let Some(rest) = owner_key.strip_prefix("identity:") {
+                    let (chat_part, member) = match rest.rsplit_once(':') {
+                        Some((chat, member)) => (Some(chat), Some(member.to_owned())),
+                        None => (None, None),
+                    };
+                    (member, chat_part.and_then(decode_chat_row_epoch), false)
+                } else {
+                    let epoch = decode_chat_row_epoch(&owner_key);
+                    let needs_lookup = epoch.is_some();
+                    (None, epoch, needs_lookup)
+                };
+            pending.push(PendingRemotePolicyRow {
+                token,
+                url,
+                policy_held,
+                user_approved,
+                state,
+                restricted_refusal,
+                owner_pubkey,
+                canonical_pubkey: None,
+                chat_row_epoch,
+                needs_chat_peer_lookup,
+            });
+        }
+    }
+    if pending.is_empty() {
+        return Ok(plan);
+    }
+
+    let unrestricted = RemoteImagePolicyVerdict::Allowed {
+        restrict_redirects_to_trusted_origins: false,
+    };
+
+    // Resolve peer pubkeys for `chat:<row_epoch>` avatars in one cached query.
+    let mut peer_epochs_seen = std::collections::HashSet::new();
+    let peer_epochs: Vec<&[u8]> = pending
+        .iter()
+        .filter(|row| row.needs_chat_peer_lookup)
+        .filter_map(|row| row.chat_row_epoch.as_deref())
+        .filter(|epoch| peer_epochs_seen.insert(*epoch))
+        .collect();
+    if !peer_epochs.is_empty() {
+        let epoch_array = crate::base::codec::blob_array(peer_epochs.iter().copied());
+        let mut peer_by_epoch: std::collections::HashMap<Vec<u8>, String> =
+            std::collections::HashMap::with_capacity(peer_epochs.len());
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT r.presentation_row_epoch, d.member_id_hex
+                 FROM chat_list_rows r
+                 JOIN chat_presentation_dependencies d ON d.group_id_hex = r.group_id_hex
+                 WHERE r.presentation_row_epoch IN rarray(?1)
+                   AND (d.roles & 2) != 0",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map(params![epoch_array], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+            })
+            .storage()?;
+        for row in rows {
+            let (epoch, member_id_hex) = row.storage()?;
+            peer_by_epoch.entry(epoch).or_insert(member_id_hex);
+        }
+        for row in &mut pending {
+            if row.needs_chat_peer_lookup
+                && let Some(epoch) = row.chat_row_epoch.as_deref()
+                && let Some(member) = peer_by_epoch.get(epoch)
+            {
+                row.owner_pubkey = Some(member.clone());
+            }
+        }
+    }
+
+    if let Some(own) = filter.own_account_id_hex.as_deref() {
+        classify_matching_pending(&mut pending, &mut plan, unrestricted, |row| {
+            row.owner_pubkey
+                .as_deref()
+                .is_some_and(|pk| pk.eq_ignore_ascii_case(own))
+        });
+        if pending.is_empty() {
+            return Ok(plan);
+        }
+    }
+
+    for row in &mut pending {
+        row.canonical_pubkey = row
+            .owner_pubkey
+            .as_deref()
+            .and_then(|pk| crate::canonical_fetch_sender_pubkey(pk).ok());
+    }
+
+    let trusted_senders = query_matching_text_keys(
+        conn,
+        "SELECT public_key FROM trusted_fetch_senders WHERE public_key IN rarray(?1)",
+        &distinct_canonical_pubkeys(&pending),
+    )?;
+    if !trusted_senders.is_empty() {
+        classify_matching_pending(&mut pending, &mut plan, unrestricted, |row| {
+            row.canonical_pubkey
+                .as_deref()
+                .is_some_and(|pk| trusted_senders.contains(pk))
+        });
+        if pending.is_empty() {
+            return Ok(plan);
+        }
+    }
+
+    if filter.sender_audience == crate::AutoFetchSenderAudience::TrustedOnly {
+        for row in pending {
+            plan.classify(
+                row.token,
+                row.policy_held,
+                row.state,
+                row.restricted_refusal,
+                RemoteImagePolicyVerdict::Disallowed,
+            );
+        }
+        return Ok(plan);
+    }
+
+    classify_matching_pending(&mut pending, &mut plan, unrestricted, |row| {
+        row.user_approved
+            || row.owner_pubkey.as_deref().is_some_and(|pk| {
+                !filter.followed_accounts.is_empty()
+                    && filter.followed_accounts.contains(&pk.to_ascii_lowercase())
+            })
+    });
+    if pending.is_empty() {
+        return Ok(plan);
+    }
+
+    let approved_owners = query_matching_text_keys(
+        conn,
+        "SELECT public_key FROM approved_avatar_owners WHERE public_key IN rarray(?1)",
+        &distinct_canonical_pubkeys(&pending),
+    )?;
+    if !approved_owners.is_empty() {
+        classify_matching_pending(&mut pending, &mut plan, unrestricted, |row| {
+            row.canonical_pubkey
+                .as_deref()
+                .is_some_and(|pk| approved_owners.contains(pk))
+        });
+        if pending.is_empty() {
+            return Ok(plan);
+        }
+    }
+
+    let mut chat_epochs_seen = std::collections::HashSet::new();
+    let chat_epochs: Vec<&[u8]> = pending
+        .iter()
+        .filter_map(|row| row.chat_row_epoch.as_deref())
+        .filter(|epoch| chat_epochs_seen.insert(*epoch))
+        .collect();
+    if !chat_epochs.is_empty() {
+        let epoch_array = crate::base::codec::blob_array(chat_epochs.iter().copied());
+        let mut accepted_epochs = std::collections::HashSet::new();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT r.presentation_row_epoch
+                 FROM chat_list_rows r
+                 LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
+                 WHERE r.presentation_row_epoch IN rarray(?1)
+                   AND COALESCE(g.pending_confirmation, r.pending_confirmation) = 0
+                   AND COALESCE(g.self_membership, r.self_membership)
+                       NOT IN ('left', 'removed', 'device_removed')",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map(params![epoch_array], |r| r.get::<_, Vec<u8>>(0))
+            .storage()?;
+        for row in rows {
+            accepted_epochs.insert(row.storage()?);
+        }
+        if !accepted_epochs.is_empty() {
+            classify_matching_pending(&mut pending, &mut plan, unrestricted, |row| {
+                row.chat_row_epoch
+                    .as_deref()
+                    .is_some_and(|epoch| accepted_epochs.contains(epoch))
+            });
+            if pending.is_empty() {
+                return Ok(plan);
+            }
+        }
+    }
+
+    let accepted_members = crate::cross::trusted_rosters::accepted_chat_members_conn(
+        conn,
+        &distinct_canonical_pubkeys(&pending),
+    )?;
+    if !accepted_members.is_empty() {
+        classify_matching_pending(&mut pending, &mut plan, unrestricted, |row| {
+            row.canonical_pubkey
+                .as_deref()
+                .is_some_and(|pk| accepted_members.contains(pk))
+        });
+        if pending.is_empty() {
+            return Ok(plan);
+        }
+    }
+
+    for row in pending {
+        let verdict = if filter.host_policy == crate::AutoFetchHostPolicy::AllowSenderLocators {
+            unrestricted
+        } else if url_matches_trusted_origins(&row.url, &filter.trusted_origins) {
+            RemoteImagePolicyVerdict::Allowed {
+                restrict_redirects_to_trusted_origins: true,
+            }
+        } else {
+            RemoteImagePolicyVerdict::Disallowed
+        };
+        plan.classify(
+            row.token,
+            row.policy_held,
+            row.state,
+            row.restricted_refusal,
+            verdict,
+        );
+    }
+
+    Ok(plan)
+}
+
+fn apply_avatar_policy_holds(conn: &Connection, plan: &PolicyHoldPlan) -> StorageResult<bool> {
+    let mut changed = false;
+    for (tokens, held) in [(&plan.to_hold, true), (&plan.to_release, false)] {
+        if !tokens.is_empty() {
+            let token_array = crate::base::codec::blob_array(tokens.iter().map(Vec::as_slice));
+            changed |= conn
+                .execute_cached(
+                    "UPDATE avatar_acquisition SET policy_held = ?2 WHERE token IN rarray(?1)",
+                    params![token_array, held],
+                )
+                .storage()?
+                > 0;
+        }
+    }
+    if !plan.to_requeue.is_empty() {
+        let token_array = crate::base::codec::blob_array(plan.to_requeue.iter().map(Vec::as_slice));
+        changed |= conn
+            .execute_cached(
+                "UPDATE avatar_acquisition
+                 SET state = 1, due = 0, failures = 0, policy_held = 0, restricted_refusal = 0
+                 WHERE token IN rarray(?1) AND state = 4 AND restricted_refusal = 1",
+                params![token_array],
+            )
+            .storage()?
+            > 0;
+    }
+    Ok(changed)
+}
+
+impl SqliteAppStorage {
+    /// Re-evaluate `policy_held` on queued/held `RemoteImage` rows and requeue
+    /// redirect-restricted permanent refusals once policy becomes unrestricted.
+    ///
+    /// Probes under a read-only snapshot first so steady-state worker passes
+    /// with no transitions take zero SQLite write locks; when transitions exist,
+    /// re-evaluates inside a single write transaction for TOCTOU safety.
+    /// Never triggers immediate re-downloads of cached idle avatars or resets
     /// retry backoff. Returns whether any row changed state.
     pub fn sync_avatar_policy_holds(
         &self,
         _now: u64,
         filter: &AvatarWorkFilter,
     ) -> StorageResult<bool> {
+        if !self.connection.is_current_thread_transaction_owner() {
+            let plan = self
+                .connection
+                .with_deferred_read_only(|conn| plan_avatar_policy_holds(conn, filter))?;
+            if plan.is_empty() {
+                return Ok(false);
+            }
+        }
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let mut to_hold: Vec<Vec<u8>> = Vec::new();
-            let mut to_release: Vec<Vec<u8>> = Vec::new();
-            let mut to_requeue: Vec<Vec<u8>> = Vec::new();
-            {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT q.token, q.descriptor, a.owner_key, q.policy_held,
-                                q.explicit_request, q.user_approved, q.state, q.restricted_refusal
-                         FROM avatar_acquisition q JOIN avatar_assets a USING(token)
-                         WHERE (q.policy_held = 0 AND q.state IN (0, 1, 3) AND q.due IS NOT NULL)
-                            OR q.policy_held = 1
-                            OR (q.state = 4 AND q.restricted_refusal = 1)",
-                    )
-                    .storage()?;
-                let mut rows = stmt.query([]).storage()?;
-                while let Some(r) = rows.next().storage()? {
-                    let token: Vec<u8> = r.get(0).storage()?;
-                    let bytes: Vec<u8> = r.get(1).storage()?;
-                    let owner_key: String = r.get(2).storage()?;
-                    let policy_held: bool = r.get(3).storage()?;
-                    let explicit_request: bool = r.get(4).storage()?;
-                    let user_approved: bool = r.get(5).storage()?;
-                    let state: i64 = r.get(6).storage()?;
-                    let restricted_refusal: bool = r.get(7).storage()?;
-                    let Ok(env) = serde_json::from_slice::<DescriptorEnvelope>(&bytes) else {
-                        continue;
-                    };
-                    if env.format != 1 {
-                        continue;
-                    }
-                    let SelectedAvatar::RemoteImage { ref url, .. } = env.value else {
-                        if policy_held {
-                            to_release.push(token);
-                        }
-                        continue;
-                    };
-                    let verdict = if !filter.acquire_public_avatars {
-                        RemoteImagePolicyVerdict::Disallowed
-                    } else if explicit_request || filter.allows_all_unfiltered_public() {
-                        RemoteImagePolicyVerdict::Allowed {
-                            restrict_redirects_to_trusted_origins: false,
-                        }
-                    } else {
-                        let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
-                        evaluate_remote_image_policy_conn(
-                            &conn,
-                            Some(&owner_key),
-                            None,
-                            pk.as_deref(),
-                            url,
-                            explicit_request,
-                            user_approved,
-                            filter,
-                        )?
-                    };
-                    if state == 4 && restricted_refusal {
-                        if matches!(
-                            verdict,
-                            RemoteImagePolicyVerdict::Allowed {
-                                restrict_redirects_to_trusted_origins: false
-                            }
-                        ) {
-                            to_requeue.push(token);
-                        }
-                        continue;
-                    }
-                    let allowed = !matches!(verdict, RemoteImagePolicyVerdict::Disallowed);
-                    if !allowed && !policy_held {
-                        to_hold.push(token);
-                    } else if allowed && policy_held {
-                        to_release.push(token);
-                    }
-                }
-            }
-            let mut changed = false;
-            for (tokens, held) in [(to_hold, true), (to_release, false)] {
-                for token in tokens {
-                    changed |= conn
-                        .execute(
-                            "UPDATE avatar_acquisition SET policy_held = ?2 WHERE token = ?1",
-                            params![token, held],
-                        )
-                        .storage()?
-                        > 0;
-                }
-            }
-            for token in to_requeue {
-                changed |= conn
-                    .execute(
-                        "UPDATE avatar_acquisition
-                         SET state = 1, due = 0, failures = 0, policy_held = 0, restricted_refusal = 0
-                         WHERE token = ?1 AND state = 4 AND restricted_refusal = 1",
-                        [token],
-                    )
-                    .storage()?
-                    > 0;
-            }
-            Ok(changed)
+            let plan = plan_avatar_policy_holds(&conn, filter)?;
+            apply_avatar_policy_holds(&conn, &plan)
         })
     }
 

@@ -1354,3 +1354,484 @@ fn restricted_redirect_refusal_requeues_when_policy_becomes_unrestricted() {
             .is_none()
     );
 }
+
+#[test]
+fn sync_avatar_policy_holds_batches_queries_and_skips_write_tx_when_idle() {
+    use crate::base::test_support::sample_group;
+    use cgka_traits::storage::{CommittedMembers, CommittedRosterStorage};
+    use cgka_traits::types::{GroupId, MemberId};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACE_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn record_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            TRACE_SQL.with(|log| log.borrow_mut().push(sql.to_owned()));
+        }
+    }
+    let trace_call =
+        |store: &SqliteAccountStorage, run: &dyn Fn() -> bool| -> (bool, Vec<String>) {
+            TRACE_SQL.with(|log| log.borrow_mut().clear());
+            store
+                .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_sql))
+                .unwrap();
+            let changed = run();
+            store
+                .trace_queries_for_test(TraceEventCodes::empty(), None)
+                .unwrap();
+            let sqls = TRACE_SQL.with(|log| std::mem::take(&mut *log.borrow_mut()));
+            (changed, sqls)
+        };
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+
+    let own_pk = "01".repeat(32);
+    let trusted_pk = "02".repeat(32);
+    let approved_pk = "03".repeat(32);
+    let followed_pk = "04".repeat(32);
+    let committed_roster_pk = "05".repeat(32);
+    let pres_member_pk = "06".repeat(32);
+
+    app.set_trusted_fetch_sender(&trusted_pk, true, 1).unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO approved_avatar_owners(public_key, created_at) VALUES (?1, 1)",
+            [&approved_pk],
+        )
+        .unwrap();
+
+    // Seed two accepted anchor chats that carry committed-roster and
+    // presentation-member memberships for `committed_roster_pk` and `pres_member_pk`.
+    {
+        let conn = store.lock().unwrap();
+        for group_hex in ["aa01", "aa02"] {
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count, pending_confirmation)
+                 VALUES (?1, 'fixture', '', 7, 2, 0)",
+                [group_hex],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at, pending_confirmation)
+                 VALUES (?1, 19, 7, 0)",
+                [group_hex],
+            )
+            .unwrap();
+        }
+    }
+    let anchor_gid = GroupId::new(hex::decode("aa01").unwrap());
+    store
+        .put_group(&sample_group(anchor_gid.clone(), 1, 2))
+        .unwrap();
+    store
+        .put_committed_roster(
+            &anchor_gid,
+            &CommittedMembers::from_ids(vec![MemberId::new(
+                hex::decode(&committed_roster_pk).unwrap(),
+            )]),
+        )
+        .unwrap();
+    app.set_chat_presentation_members("aa02", &[own_pk.clone(), pres_member_pk.clone()])
+        .unwrap();
+
+    let version = ChatPresentationVersion {
+        store_epoch: vec![9; 16],
+        revision: 1,
+    };
+
+    // Seed 24 pending chats (12 chat-level avatars + 12 identity avatars)
+    // exercising every remote-image policy branch plus disallowed strangers.
+    let mut expected_held_by_owner: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let branch_cases: Vec<(String, String, bool)> = vec![
+        (
+            trusted_pk.clone(),
+            "https://stranger.example/trusted.png".into(),
+            false,
+        ),
+        (
+            own_pk.clone(),
+            "https://stranger.example/own.png".into(),
+            false,
+        ),
+        (
+            approved_pk.clone(),
+            "https://stranger.example/approved.png".into(),
+            false,
+        ),
+        (
+            followed_pk.clone(),
+            "https://stranger.example/followed.png".into(),
+            false,
+        ),
+        (
+            committed_roster_pk.clone(),
+            "https://stranger.example/roster.png".into(),
+            false,
+        ),
+        (
+            pres_member_pk.clone(),
+            "https://stranger.example/pres.png".into(),
+            false,
+        ),
+        (
+            "07".repeat(32),
+            "https://blossom.primal.net/trusted-origin.png".into(),
+            false,
+        ),
+    ];
+
+    for idx in 0u8..24 {
+        let group_hex = format!("b0{idx:02x}");
+        let is_accepted_chat = idx == 7;
+        let pending = i64::from(!is_accepted_chat);
+        let (member_pk, url, expected_held) = if let Some(case) = branch_cases.get(idx as usize) {
+            case.clone()
+        } else if is_accepted_chat {
+            (
+                "08".repeat(32),
+                "https://stranger.example/accepted-chat.png".into(),
+                false,
+            )
+        } else {
+            (
+                format!("{:02x}", 0x20 + idx).repeat(32),
+                format!("https://stranger.example/stranger-{idx}.png"),
+                true,
+            )
+        };
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count, pending_confirmation)
+                 VALUES (?1, 'fixture', '', 7, 2, ?2)",
+                params![group_hex, pending],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at, pending_confirmation)
+                 VALUES (?1, 19, 7, ?2)",
+                params![group_hex, pending],
+            )
+            .unwrap();
+        }
+        app.set_chat_presentation_members(&group_hex, &[own_pk.clone(), member_pk.clone()])
+            .unwrap();
+        let avatar = SelectedAvatar::RemoteImage {
+            url,
+            cache_key: format!("k:batch-{idx}"),
+        };
+        if idx % 2 == 0 {
+            let value = StoredChatPresentation {
+                presentation: ConversationPresentation {
+                    title: PresentationText::Literal(format!("Chat {idx}")),
+                    avatar: avatar.clone(),
+                    title_source: PresentationSource::PeerProfile,
+                    avatar_source: PresentationSource::PeerProfile,
+                    peer_id: Some(member_pk.clone()),
+                    resolution: PresentationResolution::Cached,
+                },
+                profile_version: Some(version.clone()),
+            };
+            let input = app.chat_presentation_input(&group_hex).unwrap().unwrap();
+            assert_eq!(
+                app.store_chat_presentation(&input, &value).unwrap(),
+                crate::ChatPresentationWrite::Applied
+            );
+            let target = app
+                .avatar_target_presentation(&group_hex, None, &avatar, 0)
+                .unwrap()
+                .unwrap()
+                .target;
+            let req = app
+                .request_avatar_target(&target, &avatar, None, 0)
+                .unwrap();
+            let token = req.reference.unwrap().token;
+            // Clear explicit_request / user_approved so automatic policy rules
+            // govern the queued row (and remove any auto-added approved owner).
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE avatar_acquisition SET state = 1, due = 0, explicit_request = 0, user_approved = 0 WHERE token = ?1",
+                [&token],
+            )
+            .unwrap();
+            if member_pk != approved_pk {
+                conn.execute(
+                    "DELETE FROM approved_avatar_owners WHERE public_key = ?1",
+                    [&member_pk],
+                )
+                .unwrap();
+            }
+            let owner_key: String = conn
+                .query_row(
+                    "SELECT owner_key FROM avatar_assets WHERE token = ?1",
+                    [&token],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            expected_held_by_owner.insert(owner_key, expected_held);
+        } else {
+            app.request_identity_avatar_acquisition(&group_hex, &member_pk, &avatar, &version)
+                .unwrap();
+            let conn = store.lock().unwrap();
+            let row_epoch: Vec<u8> = conn
+                .query_row(
+                    "SELECT presentation_row_epoch FROM chat_list_rows WHERE group_id_hex = ?1",
+                    [&group_hex],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let owner_key = format!("identity:chat:{}:{member_pk}", hex::encode(row_epoch));
+            conn.execute(
+                "UPDATE avatar_acquisition SET state = 1, due = 0 WHERE token = (SELECT token FROM avatar_assets WHERE owner_key = ?1)",
+                [&owner_key],
+            )
+            .unwrap();
+            expected_held_by_owner.insert(owner_key, expected_held);
+        }
+    }
+
+    let strict_filter = AvatarWorkFilter {
+        acquire_public_avatars: true,
+        include_public: true,
+        own_account_id_hex: Some(own_pk.clone()),
+        sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+        host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+        trusted_origins: vec!["https://blossom.primal.net".into()],
+        followed_accounts: std::collections::HashSet::from([followed_pk.clone()]),
+    };
+
+    // 1. Initial transition: holds the 16 disallowed stranger rows in one batched UPDATE.
+    let (changed, transition_sqls) = trace_call(&store, &|| {
+        app.sync_avatar_policy_holds(10, &strict_filter).unwrap()
+    });
+    assert!(changed);
+    let update_count = transition_sqls
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("UPDATE avatar_acquisition"))
+        .count();
+    assert_eq!(
+        update_count, 1,
+        "holding 16 rows must execute a single batched UPDATE, got: {transition_sqls:?}"
+    );
+    // Verify every single row's resulting policy_held bit.
+    {
+        let conn = store.lock().unwrap();
+        for (owner_key, expected_held) in &expected_held_by_owner {
+            let actual_held: bool = conn
+                .query_row(
+                    "SELECT q.policy_held
+                     FROM avatar_acquisition q JOIN avatar_assets a USING(token)
+                     WHERE a.owner_key = ?1",
+                    [owner_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                actual_held, *expected_held,
+                "unexpected policy_held for {owner_key}"
+            );
+        }
+    }
+
+    // 2. Steady-state idle pass: zero write transactions, zero UPDATEs, O(1) SELECTs.
+    let (changed_idle, idle_sqls) = trace_call(&store, &|| {
+        app.sync_avatar_policy_holds(20, &strict_filter).unwrap()
+    });
+    assert!(!changed_idle);
+    assert!(
+        !idle_sqls
+            .iter()
+            .any(|sql| sql.contains("BEGIN IMMEDIATE") || sql.trim_start().starts_with("UPDATE")),
+        "idle sync_avatar_policy_holds must not start a write tx or UPDATE: {idle_sqls:?}"
+    );
+    let idle_selects = idle_sqls
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("SELECT"))
+        .count();
+    assert!(
+        idle_selects <= 7,
+        "idle sync over 24 avatars must stay O(1) batched SELECTs (<= 7), got {idle_selects}: {idle_sqls:?}"
+    );
+
+    // 3. Disabling public avatars (`include_public = false`) short-circuits
+    //    before any secondary lookup: idle re-check takes exactly 1 SELECT and 0 writes.
+    let no_public_filter = AvatarWorkFilter {
+        include_public: false,
+        ..strict_filter.clone()
+    };
+    assert!(app.sync_avatar_policy_holds(30, &no_public_filter).unwrap());
+    let (changed_no_pub, no_pub_sqls) = trace_call(&store, &|| {
+        app.sync_avatar_policy_holds(40, &no_public_filter).unwrap()
+    });
+    assert!(!changed_no_pub);
+    assert!(
+        !no_pub_sqls
+            .iter()
+            .any(|sql| sql.contains("BEGIN IMMEDIATE") || sql.trim_start().starts_with("UPDATE")),
+        "idle include_public=false sync must skip write tx: {no_pub_sqls:?}"
+    );
+    let no_pub_selects = no_pub_sqls
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("SELECT"))
+        .count();
+    assert_eq!(
+        no_pub_selects, 1,
+        "include_public=false must short-circuit with 1 SELECT, got: {no_pub_sqls:?}"
+    );
+
+    // 4. Flipping back to strict_filter releases the 8 allowed rows in 1 batched UPDATE.
+    let (changed_release, release_sqls) = trace_call(&store, &|| {
+        app.sync_avatar_policy_holds(50, &strict_filter).unwrap()
+    });
+    assert!(changed_release);
+    let release_updates = release_sqls
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("UPDATE avatar_acquisition"))
+        .count();
+    assert_eq!(
+        release_updates, 1,
+        "releasing 8 rows must execute a single batched UPDATE, got: {release_sqls:?}"
+    );
+
+    // 5. TrustedOnly holds everyone except own + trusted_fetch_senders in 1 batched UPDATE
+    //    and short-circuits without querying approved_avatar_owners or committed rosters.
+    let trusted_only_filter = AvatarWorkFilter {
+        sender_audience: crate::AutoFetchSenderAudience::TrustedOnly,
+        ..strict_filter.clone()
+    };
+    let (changed_trusted_only, trusted_only_sqls) = trace_call(&store, &|| {
+        app.sync_avatar_policy_holds(60, &trusted_only_filter)
+            .unwrap()
+    });
+    assert!(changed_trusted_only);
+    assert!(
+        !trusted_only_sqls.iter().any(|sql| {
+            sql.contains("approved_avatar_owners") || sql.contains("cgka_committed_roster_members")
+        }),
+        "TrustedOnly must short-circuit before approved_avatar_owners/rosters: {trusted_only_sqls:?}"
+    );
+    let trusted_only_updates = trusted_only_sqls
+        .iter()
+        .filter(|sql| sql.trim_start().starts_with("UPDATE avatar_acquisition"))
+        .count();
+    assert_eq!(trusted_only_updates, 1);
+
+    // 6. Batched requeue of multiple restricted_refusal rows runs in a single UPDATE.
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "UPDATE avatar_acquisition
+             SET state = 4, due = NULL, policy_held = 0, restricted_refusal = 1
+             WHERE token IN (SELECT token FROM avatar_assets WHERE owner_key LIKE 'identity:%' LIMIT 3)",
+            [],
+        )
+        .unwrap();
+    }
+    let allow_all_filter = AvatarWorkFilter::allow_all_public();
+    let (changed_requeue, requeue_sqls) = trace_call(&store, &|| {
+        app.sync_avatar_policy_holds(70, &allow_all_filter).unwrap()
+    });
+    assert!(changed_requeue);
+    let requeue_updates = requeue_sqls
+        .iter()
+        .filter(|sql| sql.contains("SET state = 1, due = 0"))
+        .count();
+    assert_eq!(
+        requeue_updates, 1,
+        "requeuing 3 restricted refusals must use a single batched UPDATE: {requeue_sqls:?}"
+    );
+    let remaining_refusals: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM avatar_acquisition WHERE state = 4 AND restricted_refusal = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_refusals, 0);
+
+    // 7. File-backed WAL database: idle pass uses the read-only companion with zero write locks.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal-avatar-holds.sqlite");
+        let wal_store =
+            SqliteAccountStorage::open_encrypted(&path, &crate::SqlCipherKey::raw([0x42; 32]))
+                .unwrap();
+        let wal_app = wal_store.app_storage();
+        assert!(wal_store.connection.has_read_only_companion());
+        let (wal_changed, wal_sqls) = trace_call(&wal_store, &|| {
+            wal_app
+                .sync_avatar_policy_holds(10, &strict_filter)
+                .unwrap()
+        });
+        assert!(!wal_changed);
+        assert!(
+            !wal_sqls.iter().any(|sql| sql.contains("BEGIN IMMEDIATE")),
+            "file-backed WAL idle sync must not acquire a write transaction: {wal_sqls:?}"
+        );
+    }
+
+    // 8. Verify EXPLAIN QUERY PLAN for both accepted_chat_members_conn rarray queries uses indexes.
+    {
+        let conn = store.lock().unwrap();
+        let member_blobs =
+            crate::base::codec::blob_array([hex::decode(&committed_roster_pk).unwrap().as_slice()]);
+        let plan_committed: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT DISTINCT m.member_id
+                 FROM cgka_committed_roster_members AS m
+                 JOIN chat_list_rows AS r
+                   ON r.group_id_hex = lower(hex(m.group_id))
+                 LEFT JOIN account_groups AS g
+                   ON g.group_id_hex = r.group_id_hex
+                 WHERE m.member_id IN rarray(?1)
+                   AND COALESCE(g.pending_confirmation, r.pending_confirmation) = 0
+                   AND COALESCE(g.self_membership, r.self_membership)
+                       NOT IN ('left', 'removed', 'device_removed')",
+            )
+            .unwrap()
+            .query_map(params![member_blobs], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan_committed
+                .iter()
+                .any(|line| line.contains("cgka_committed_roster_members_member_idx")),
+            "expected indexed seek on cgka_committed_roster_members_member_idx: {plan_committed:?}"
+        );
+
+        let member_texts = crate::base::codec::text_array([pres_member_pk.as_str()]);
+        let plan_pres: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT DISTINCT m.member_id_hex
+                 FROM chat_presentation_members m
+                 JOIN chat_list_rows r ON r.group_id_hex = m.group_id_hex
+                 LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
+                 WHERE m.member_id_hex IN rarray(?1)
+                   AND COALESCE(g.pending_confirmation, r.pending_confirmation) = 0
+                   AND COALESCE(g.self_membership, r.self_membership)
+                       NOT IN ('left', 'removed', 'device_removed')",
+            )
+            .unwrap()
+            .query_map(params![member_texts], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan_pres
+                .iter()
+                .any(|line| line.contains("chat_presentation_members_member_idx")),
+            "expected indexed seek on chat_presentation_members_member_idx: {plan_pres:?}"
+        );
+    }
+}
