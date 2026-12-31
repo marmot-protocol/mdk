@@ -1632,6 +1632,14 @@ pub struct AppClient {
     /// settles. A carrier the engine holds that is not here was in flight
     /// when the app last stopped, so its Welcome is owed again.
     pub(crate) sibling_welcome_carriers: HashSet<Vec<u8>>,
+    /// Per-Welcome `(attempts, retry_at_secs)` backoff when a `kind:461`
+    /// publish returns `Ok(false)` (all relays refused), preventing a 15 s
+    /// resend loop for up to 30 days (mdk#5231).
+    pub(crate) sibling_welcome_retry_at: HashMap<cgka_traits::MessageId, (u32, u64)>,
+    /// Cached `(cgka_message_write_generation, PRAGMA data_version)` observed
+    /// when zero `OutboundSiblingWelcome` rows exist in `MessageState::Sent`,
+    /// keeping `device_group_due()` O(1) and strictly read-only when idle.
+    pub(crate) sibling_welcomes_empty_token: std::sync::Mutex<Option<(u64, i64)>>,
     pub(crate) sibling_welcome_retirement_cursor: Option<Vec<u8>>,
     /// The `kind 479` device-group events this process sent to carry sibling
     /// recovery Welcomes, until each settles.

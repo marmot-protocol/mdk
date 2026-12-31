@@ -3185,6 +3185,8 @@ impl MarmotApp {
             announced_welcome_failures: HashSet::new(),
             announced_invite_deliveries: HashMap::new(),
             sibling_welcome_carriers: HashSet::new(),
+            sibling_welcome_retry_at: HashMap::new(),
+            sibling_welcomes_empty_token: std::sync::Mutex::new(None),
             sibling_welcome_retirement_cursor: None,
             sibling_recovery_welcome_carriers: HashSet::new(),
             pending_sibling_recovery_probe_responses: Vec::new(),

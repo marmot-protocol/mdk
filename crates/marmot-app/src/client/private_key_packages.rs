@@ -1322,21 +1322,21 @@ impl AppClient {
         let Some(exchange) = self.device_group_exchange()? else {
             return Ok(());
         };
+        let now_ms = super::recovery::wall_now_ms()?;
         // Immediate post-create/post-Add callers have no precomputed hold
         // list. Read this device group directly even then; an error defers
         // sending through the outer error path, never treating unknown as
         // an empty hold. Other groups need not be hydrated to deliver a 461.
         if held.contains(&exchange.group_id)
             || !exchange.tagged
-            || self.epoch_gap_holds_group(&exchange.group_id, super::recovery::wall_now_ms()?)?
+            || self.epoch_gap_holds_group(&exchange.group_id, now_ms)?
         {
             return Ok(());
         }
         let account_storage = self.account_storage()?;
         let storage = account_storage.app_storage();
-        let now_ms = super::recovery::wall_now_ms()?;
         let mut gone = None;
-        for (id, carrier) in resends {
+        for (id, carrier) in &resends {
             use cgka_traits::message::{MessageState, StoredMessagePayload};
             use cgka_traits::storage::{MessageStorage as _, StorageError};
             let original_id = MessageId::new(id.clone());
@@ -1355,7 +1355,7 @@ impl AppClient {
                 Err(error) => return Err(error.into()),
             };
             if let Some(entry) = target.and_then(|slot| exchange.roster.devices.get(&slot))
-                && !storage.sibling_welcome_resend_is_due(&id, entry.linked_at)?
+                && !storage.sibling_welcome_resend_is_due(id, entry.linked_at)?
             {
                 continue;
             }
@@ -1367,7 +1367,7 @@ impl AppClient {
                     .runtime
                     .sibling_welcome_resend_has_ended(&original_id, Timestamp(now_ms / 1_000))?
                 {
-                    storage.delete_sibling_welcome_resend(&id)?;
+                    storage.delete_sibling_welcome_resend(id)?;
                     continue;
                 }
                 if gone.is_none() {
@@ -1379,12 +1379,12 @@ impl AppClient {
             }
             match self.runtime.rearm_sibling_welcome(
                 &original_id,
-                &carrier,
+                carrier,
                 Timestamp(now_ms / 1_000),
                 &exchange.roster,
             )? {
                 marmot_session::SiblingWelcomeResendOutcome::Complete => {
-                    storage.delete_sibling_welcome_resend(&id)?;
+                    storage.delete_sibling_welcome_resend(id)?;
                 }
                 marmot_session::SiblingWelcomeResendOutcome::Held
                 | marmot_session::SiblingWelcomeResendOutcome::Rearmed => {}
@@ -1392,10 +1392,39 @@ impl AppClient {
         }
         let excluded = self.excluded_sibling_slots(&exchange)?;
         let mut sent = 0usize;
-        for owed in self
+        let owed_list = self
             .runtime
-            .owed_sibling_welcomes(Timestamp(self.wall_now_seconds()))?
+            .owed_sibling_welcomes(Timestamp(self.wall_now_seconds()))?;
+        let owed_ids: std::collections::HashSet<&MessageId> =
+            owed_list.iter().map(|owed| &owed.id).collect();
         {
+            use cgka_traits::storage::MessageStorage as _;
+            self.sibling_welcome_retry_at.retain(|id, _| {
+                owed_ids.contains(id)
+                    || self
+                        .engine_storage
+                        .get_message(id)
+                        .is_ok_and(|record| record.state == cgka_traits::MessageState::Sent)
+            });
+        }
+        if !owed_list.is_empty()
+            && self
+                .runtime
+                .epoch_state(&exchange.group_id)
+                .is_some_and(|state| state.is_resolving_local_publish())
+        {
+            self.device_group_work_changed = true;
+            return Ok(());
+        }
+        let now_secs = self.wall_now_seconds();
+        for owed in owed_list {
+            if self
+                .sibling_welcome_retry_at
+                .get(&owed.id)
+                .is_some_and(|&(_, retry_at)| retry_at > now_secs)
+            {
+                continue;
+            }
             if let Some(carrier) = &owed.carrier
                 && (self.sibling_welcome_carriers.contains(carrier)
                     || !self
@@ -1404,27 +1433,9 @@ impl AppClient {
             {
                 continue;
             }
-            let Ok(welcome) = SiblingWelcome::decode(&owed.content) else {
+            let Some(welcome) = Self::sendable_sibling_welcome(&owed, &exchange, &excluded) else {
                 continue;
             };
-            if welcome.from != exchange.own_slot
-                || !exchange.is_sibling(&welcome.to)
-                || excluded.contains(&welcome.to)
-                || !exchange
-                    .roster
-                    .devices
-                    .get(&welcome.to)
-                    .is_some_and(|entry| {
-                        matches!(
-                            entry.status,
-                            cgka_traits::app_components::DeviceStatusV1::Active
-                                | cgka_traits::app_components::DeviceStatusV1::Inactive
-                        )
-                    })
-                || !exchange.link_made(&welcome.to)
-            {
-                continue;
-            }
             let mut event = self.device_group_event(
                 KIND_SIBLING_WELCOME,
                 base64::engine::general_purpose::STANDARD.encode(&owed.content),
@@ -1468,24 +1479,52 @@ impl AppClient {
                 .send_device_group_event_at(&exchange.group_id, event, Some(exchange.pin))
                 .await;
             if matches!(result, Ok(true)) {
+                self.sibling_welcome_retry_at.remove(&owed.id);
                 sent += 1;
                 continue;
             }
             self.sibling_welcome_carriers.remove(&carrier);
             self.runtime
                 .sibling_welcome_send_failed(&owed.id, &carrier)?;
+            if matches!(result, Ok(false)) {
+                // All device-group relays refused this 461 (for example,
+                // `too-large` or temporary rejection). Pace retries with
+                // exponential backoff (60 s -> 4 m -> 16 m -> 1 h) instead of
+                // republishing every 15 s until KeyPackage expiry (mdk#5231).
+                let attempts = self
+                    .sibling_welcome_retry_at
+                    .get(&owed.id)
+                    .map_or(0, |&(attempts, _)| attempts)
+                    .saturating_add(1);
+                let shift = attempts.saturating_sub(1).min(3).saturating_mul(2);
+                let delay = (60u64 << shift).min(60 * 60);
+                let retry_at = self.wall_now_seconds().saturating_add(delay);
+                self.sibling_welcome_retry_at
+                    .insert(owed.id.clone(), (attempts, retry_at));
+                continue;
+            }
             // Refused before anything was encrypted: the epoch moved or is
-            // about to, so the tag read is stale; the next pass reads it again.
-            if let Err(error) = &result
-                && matches!(
-                    error.as_engine_error(),
-                    Some(
-                        EngineError::AppMessageEpochUnsettled { .. }
-                            | EngineError::AppMessageEpochMismatch { .. }
-                    )
-                )
-            {
-                break;
+            // about to, so the tag read is stale. Stop this pass cleanly
+            // without queuing, and mark device-group work owed (with a prompt
+            // retry on a settled mismatch) so remaining Welcomes are never
+            // stranded.
+            if let Err(error) = &result {
+                match error.as_engine_error() {
+                    Some(EngineError::AppMessageEpochMismatch { .. }) => {
+                        self.device_group_work_changed = true;
+                        let retry_at = self.wall_now_seconds().saturating_add(1);
+                        self.device_group_retry_at = Some(
+                            self.device_group_retry_at
+                                .map_or(retry_at, |next| next.min(retry_at)),
+                        );
+                        break;
+                    }
+                    Some(EngineError::AppMessageEpochUnsettled { .. }) => {
+                        self.device_group_work_changed = true;
+                        break;
+                    }
+                    _ => {}
+                }
             }
             result?;
         }
@@ -1498,6 +1537,137 @@ impl AppClient {
             );
         }
         Ok(())
+    }
+
+    fn sendable_sibling_welcome(
+        owed: &marmot_session::OwedSiblingWelcome,
+        exchange: &Exchange,
+        excluded: &std::collections::HashSet<DeviceSlotId>,
+    ) -> Option<SiblingWelcome> {
+        let welcome = SiblingWelcome::decode(&owed.content).ok()?;
+        if welcome.from != exchange.own_slot
+            || !exchange.is_sibling(&welcome.to)
+            || excluded.contains(&welcome.to)
+            || !exchange
+                .roster
+                .devices
+                .get(&welcome.to)
+                .is_some_and(|entry| {
+                    matches!(
+                        entry.status,
+                        cgka_traits::app_components::DeviceStatusV1::Active
+                            | cgka_traits::app_components::DeviceStatusV1::Inactive
+                    )
+                })
+            || !exchange.link_made(&welcome.to)
+        {
+            return None;
+        }
+        Some(welcome)
+    }
+
+    /// Whether any outbound sibling Welcome is sendable now (not already
+    /// in-flight in this process, matching this device's slot and an active
+    /// or inactive made sibling). Strictly read-only (never persists withdrawn
+    /// retirements) and O(1) when no stored outbound sibling Welcomes exist.
+    /// Backed-off Welcomes (after `Ok(false)` relay refusal) and Welcomes
+    /// blocked by an epoch-gap hold report their wake time via `at` rather
+    /// than keeping `owed` armed every 15 s.
+    pub(crate) fn has_sendable_owed_sibling_welcomes(
+        &self,
+        held: &[(GroupId, Timestamp)],
+    ) -> Result<(bool, Option<u64>), AppError> {
+        let token = self.engine_storage.cgka_message_write_token()?;
+        if let Some(token) = token
+            && *self
+                .sibling_welcomes_empty_token
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                == Some(token)
+        {
+            return Ok((false, None));
+        }
+        let now_secs = self.wall_now_seconds();
+        let peek = self
+            .runtime
+            .peek_owed_sibling_welcomes(Timestamp(now_secs))?;
+        if !peek.has_stored_rows {
+            if let Some(token) = token
+                && self.engine_storage.cgka_message_write_token()? == Some(token)
+            {
+                *self
+                    .sibling_welcomes_empty_token
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+            }
+            return Ok((false, None));
+        }
+        let mut candidates = Vec::new();
+        for owed in peek.owed {
+            if let Some(carrier) = &owed.carrier
+                && (self.sibling_welcome_carriers.contains(carrier)
+                    || self.runtime.sibling_welcome_carrier_in_flight(carrier)?)
+            {
+                continue;
+            }
+            candidates.push(owed);
+        }
+        if candidates.is_empty() {
+            return Ok((false, None));
+        }
+        let Some(group_id) = self.trusted_device_group()? else {
+            return Ok((false, None));
+        };
+        let hold_until = held
+            .iter()
+            .find(|(group, _)| *group == group_id)
+            .map(|(_, until)| until.0);
+        let exchange = match self.loaded_device_group_exchange()? {
+            super::device_group::LoadedExchange::Ready(exchange) => exchange,
+            super::device_group::LoadedExchange::Unhydrated => {
+                // Device group not yet hydrated in memory: let the next pass
+                // hydrate and evaluate eligibility (respecting any active hold).
+                return Ok(match hold_until {
+                    Some(until) => (false, Some(until)),
+                    None => (true, None),
+                });
+            }
+            super::device_group::LoadedExchange::Ineligible => {
+                return Ok((false, None));
+            }
+        };
+        if !exchange.tagged {
+            return Ok((false, None));
+        }
+        let excluded = self.excluded_sibling_slots(&exchange)?;
+        let mut immediately_owed = false;
+        let mut earliest_at: Option<u64> = None;
+        for owed in &candidates {
+            if Self::sendable_sibling_welcome(owed, &exchange, &excluded).is_none() {
+                continue;
+            }
+            let retry_at = self
+                .sibling_welcome_retry_at
+                .get(&owed.id)
+                .map(|&(_, at)| at)
+                .filter(|&at| at > now_secs);
+            match (retry_at, hold_until) {
+                (Some(at), Some(hold)) => {
+                    let wake = at.max(hold);
+                    earliest_at = Some(earliest_at.map_or(wake, |prev| prev.min(wake)));
+                }
+                (Some(at), None) => {
+                    earliest_at = Some(earliest_at.map_or(at, |prev| prev.min(at)));
+                }
+                (None, Some(hold)) => {
+                    earliest_at = Some(earliest_at.map_or(hold, |prev| prev.min(hold)));
+                }
+                (None, None) => {
+                    immediately_owed = true;
+                }
+            }
+        }
+        Ok((immediately_owed, earliest_at))
     }
 
     /// Extract decoded published/failed app-event carrier ids for the

@@ -1502,6 +1502,36 @@ async fn a_sibling_welcome_whose_461_reached_no_one_is_sent_again() {
     deliver_all(&mut devices.phone, &devices.relay).await;
     assert_eq!(stashed(&devices.phone), 0);
 
+    // A relay-refused 461 backs off instead of retrying every 15 s: an
+    // immediate pass publishes nothing, and `has_sendable_owed_sibling_welcomes`
+    // reports the backoff timestamp via `at` instead of `owed`.
+    let (_, retry_at) = devices
+        .laptop
+        .sibling_welcome_retry_at
+        .get(&pending.id)
+        .copied()
+        .expect("refused 461 must record retry backoff");
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (false, Some(retry_at)),
+        "backed-off refused 461 must report wake timestamp instead of owed"
+    );
+    let published_before_backoff = published_count(&devices.relay);
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert_eq!(
+        published_count(&devices.relay),
+        published_before_backoff,
+        "immediate pass during backoff must not republish the refused 461"
+    );
+
+    // Once the backoff window elapses, the next pass retries the exact reserved carrier.
+    devices
+        .laptop
+        .sibling_welcome_retry_at
+        .insert(pending.id.clone(), (1, 0));
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert!(owed(&devices.laptop).is_empty());
     let record = group_storage(&devices.laptop)
@@ -1573,6 +1603,14 @@ async fn a_sibling_welcome_in_flight_is_not_sent_again() {
         .laptop
         .sibling_welcome_carriers
         .insert(vec![0xfe; 32]);
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (false, None),
+        "in-flight carried sibling Welcome must not report owed"
+    );
 
     devices.laptop.run_due_maintenance().await.unwrap();
     let [still] = &owed(&devices.laptop)[..] else {
@@ -1899,10 +1937,15 @@ async fn a_refused_pinned_sibling_welcome_is_sent_by_the_next_pass() {
         panic!("expected a group evolution")
     };
 
+    devices.laptop.device_group_work_changed = false;
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     let [waiting] = <[_; 1]>::try_from(owed(&devices.laptop)).unwrap();
     assert_eq!(waiting.carrier, None);
     assert!(devices.laptop.sibling_welcome_carriers.is_empty());
+    assert!(
+        devices.laptop.device_group_work_changed,
+        "AppMessageEpochUnsettled must mark device_group_work_changed so the Welcome retries once settled"
+    );
     assert!(
         !devices
             .laptop
@@ -3834,4 +3877,252 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
         })
     }
     scenario().await;
+}
+
+/// mdk#5231: `device_group_due` must account for sendable outbound sibling
+/// Welcomes (respecting epoch-gap holds), and `send_owed_sibling_welcomes`
+/// must mark device-group work changed and schedule a prompt retry on
+/// `AppMessageEpochMismatch` instead of breaking silently and stranding
+/// remaining Welcomes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owed_sibling_welcomes_report_due_and_recover_from_epoch_mismatch() {
+    use cgka_traits::storage::SiblingAddStorage as _;
+    let (mut devices, device_group, [chat_a, chat_b]) = tagging_devices_with_chats::<2>().await;
+    // Settle initial baseline device-group work (including startup sign-in
+    // jitter and the first device heartbeat) so `device_group_due` reflects
+    // only the sibling-Welcome timers asserted below.
+    devices.laptop.check_sign_ins_now().await.unwrap();
+    devices
+        .laptop
+        .device_heartbeat_upkeep(&[], crate::unix_now_seconds())
+        .await;
+    devices.laptop.drive_small_state().await;
+    devices.laptop.drive_changed_invitation_decisions().await;
+    devices.laptop.device_group_work_changed = false;
+    devices.laptop.small_state_edited = false;
+    devices.laptop.invitation_decisions_changed = false;
+    let laptop_app_storage = devices_storage(&devices.laptop);
+    assert!(
+        !laptop_app_storage.device_group_work_owed().unwrap(),
+        "baseline fixture must have no unrelated storage device-group work owed"
+    );
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (false, None),
+        "baseline fixture must have no sendable outbound sibling Welcomes"
+    );
+    assert!(
+        !devices.laptop.device_group_due(&[]).unwrap().owed,
+        "idle baseline must have device_group_due().owed == false"
+    );
+
+    add_the_phone_unpublished(&mut devices, &chat_a).await;
+    add_the_phone_unpublished(&mut devices, &chat_b).await;
+    assert_eq!(owed(&devices.laptop).len(), 2);
+
+    // Clear the unrelated `sibling_adds` rows created by the Adds so that
+    // ONLY the outbound sibling Welcomes can make `device_group_due().owed` true.
+    let laptop_storage = group_storage(&devices.laptop);
+    for add in laptop_storage.sibling_adds().unwrap() {
+        laptop_storage.forget_sibling_add(&add).unwrap();
+    }
+    assert!(laptop_storage.sibling_adds().unwrap().is_empty());
+
+    devices.laptop.device_group_work_changed = false;
+    devices.laptop.small_state_edited = false;
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (true, None),
+        "sendable outbound sibling Welcomes must be reported owed"
+    );
+    assert!(
+        devices.laptop.device_group_due(&[]).unwrap().owed,
+        "sendable outbound sibling Welcomes alone must mark device_group_due().owed"
+    );
+
+    // An active epoch-gap hold on the device group suppresses `owed` and
+    // schedules at hold expiry instead of busy-retrying every 15 s.
+    let hold_until = crate::unix_now_seconds().saturating_add(120);
+    assert_eq!(
+        devices
+            .laptop
+            .has_sendable_owed_sibling_welcomes(&[(device_group.clone(), Timestamp(hold_until))])
+            .unwrap(),
+        (false, Some(hold_until)),
+        "epoch-gap hold must suppress immediate owed retry and schedule hold expiry"
+    );
+    let held_due = devices
+        .laptop
+        .device_group_due(&[(device_group.clone(), Timestamp(hold_until))])
+        .unwrap();
+    assert!(
+        !held_due.owed,
+        "epoch-gap hold must clear device_group_due().owed when only held sibling Welcomes remain: {held_due:?}"
+    );
+    assert_eq!(
+        held_due.at,
+        Some(hold_until),
+        "epoch-gap hold must surface the exact sibling-Welcome hold expiry deadline"
+    );
+
+    // Deliver a peer commit on the device group while holding it in the
+    // convergence settlement window, then drop quiescence to 0 ms. When
+    // `send_owed_sibling_welcomes` sends the first Welcome under the pre-fold
+    // pin, the engine folds the retained peer commit and returns
+    // `AppMessageEpochMismatch`.
+    let settling = |ms| CanonicalizationPolicy {
+        settlement_quiescence_ms: ms,
+        ..CanonicalizationPolicy::default()
+    };
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(3_600_000))
+        .unwrap();
+    let epoch_before = devices
+        .laptop
+        .runtime
+        .group_record(&device_group)
+        .unwrap()
+        .epoch;
+    let mut cursor = published_count(&devices.relay);
+    devices
+        .phone
+        .runtime
+        .send(cgka_traits::SendIntent::SelfUpdate {
+            group_id: device_group.clone(),
+        })
+        .await
+        .unwrap();
+    deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
+    assert_eq!(
+        devices
+            .laptop
+            .runtime
+            .group_record(&device_group)
+            .unwrap()
+            .epoch,
+        epoch_before,
+        "retained peer commit must stay folded-pending until the send"
+    );
+
+    devices
+        .laptop
+        .runtime
+        .session_mut()
+        .set_convergence_policy(settling(0))
+        .unwrap();
+    devices.laptop.device_group_work_changed = false;
+    devices.laptop.device_group_retry_at = None;
+    let before_send = devices.laptop.wall_now_seconds();
+    devices.laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(
+        devices
+            .laptop
+            .runtime
+            .group_record(&device_group)
+            .unwrap()
+            .epoch
+            > epoch_before,
+        "retained peer commit must have been folded during the pinned send"
+    );
+    assert_eq!(
+        owed(&devices.laptop).len(),
+        2,
+        "AppMessageEpochMismatch must stop the pass cleanly without stranding carriers"
+    );
+    assert!(
+        owed(&devices.laptop)
+            .iter()
+            .all(|row| row.carrier.is_none()),
+        "refused Welcome must clear its carrier immediately"
+    );
+    assert!(
+        devices.laptop.device_group_work_changed,
+        "AppMessageEpochMismatch must mark device_group_work_changed instead of returning silently"
+    );
+    assert!(
+        devices
+            .laptop
+            .device_group_retry_at
+            .is_some_and(|at| at <= before_send.saturating_add(5)),
+        "AppMessageEpochMismatch must schedule a prompt retry, got {:?}",
+        devices.laptop.device_group_retry_at
+    );
+
+    // Even if `device_group_work_changed` is cleared, `device_group_due` still
+    // reports the remaining outbound Welcomes owed.
+    devices.laptop.device_group_work_changed = false;
+    let retry_due = devices.laptop.device_group_due(&[]).unwrap();
+    assert!(retry_due.owed);
+    assert_eq!(
+        retry_due.at, devices.laptop.device_group_retry_at,
+        "device_group_due must carry the exact prompt retry deadline"
+    );
+
+    // Seeded-but-unhydrated device group maps to `LoadedExchange::Unhydrated`
+    // (preserving owed wake on reopen), while a quarantined/unknown device
+    // group maps to `LoadedExchange::Ineligible` (never spinning every 15 s).
+    let Devices {
+        _dirs,
+        relay,
+        phone_app: _phone_app,
+        laptop_app,
+        mut phone,
+        laptop,
+        ..
+    } = devices;
+    drop(laptop);
+    let plane = MarmotRelayPlane::new(None, relay.clone());
+    let mut deferred_laptop = laptop_app
+        .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
+        .await
+        .unwrap();
+    // Hydrate only `chat_a` so its owed sibling Welcome is ready while
+    // `device_group` stays seeded-but-unhydrated (`GroupNotHydrated`).
+    deferred_laptop
+        .runtime
+        .ensure_group_hydrated(&chat_a)
+        .unwrap();
+    assert!(
+        matches!(
+            deferred_laptop.loaded_device_group_exchange().unwrap(),
+            crate::client::device_group::LoadedExchange::Unhydrated
+        ),
+        "unhydrated device group must classify as Unhydrated (GroupNotHydrated)"
+    );
+    assert_eq!(
+        deferred_laptop
+            .has_sendable_owed_sibling_welcomes(&[])
+            .unwrap(),
+        (true, None),
+        "unhydrated device group with owed sibling Welcomes must remain owed"
+    );
+    drop(deferred_laptop);
+
+    // Reopening hydrated reads the new pin and sends both Welcomes.
+    let mut laptop = laptop_app.client("alice").await.unwrap();
+    laptop.send_owed_sibling_welcomes(&[]).await;
+    assert!(
+        owed(&laptop).is_empty(),
+        "next pass must send both remaining Welcomes"
+    );
+    assert_eq!(
+        laptop.has_sendable_owed_sibling_welcomes(&[]).unwrap(),
+        (false, None),
+        "once sent and in flight, sibling Welcomes must not keep maintenance hot"
+    );
+
+    deliver_all(&mut phone, &relay).await;
+    assert_eq!(stashed(&phone), 2);
+    phone.run_due_maintenance().await.unwrap();
+    assert!(phone.state_group_record(&chat_a).is_some());
+    assert!(phone.state_group_record(&chat_b).is_some());
 }

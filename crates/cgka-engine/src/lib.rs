@@ -118,7 +118,8 @@ pub use convergence_clock::{
 };
 pub use engine::{
     Ciphersuite, DEFAULT_CIPHERSUITE, Engine, EngineBuilder, GroupLeafPqKeyInfo, OsEntropy,
-    OwedSiblingWelcome, SiblingWelcomeResendOutcome, SystemMonotonicClock, SystemWallClock,
+    OwedSiblingWelcome, OwedSiblingWelcomePeek, SiblingWelcomeResendOutcome, SystemMonotonicClock,
+    SystemWallClock,
 };
 pub use engine_metrics::{
     EngineMetrics, EngineMetricsSnapshot, HistogramBucket, HistogramSnapshot,

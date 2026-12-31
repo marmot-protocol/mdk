@@ -59,6 +59,18 @@ use tls_codec::Serialize as _;
 const ADD: &str = "AddOwnAccountDevices";
 const REMOVE: &str = "RemoveOwnAccountDevices";
 
+/// Read-only inspection of outbound sibling Welcomes for scheduling checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedSiblingWelcomePeek {
+    /// Ready, non-expired sibling Welcomes that may be sent now.
+    pub owed: Vec<OwedSiblingWelcome>,
+    /// Whether any `OutboundSiblingWelcome` row (ready, held, or unretired)
+    /// exists in `MessageState::Sent`. When `false`, no in-memory state
+    /// transition can make a sibling Welcome owed without a `cgka_messages`
+    /// storage write.
+    pub has_stored_rows: bool,
+}
+
 /// What every sibling Welcome of one Add carries besides its own fields,
 /// settled before anything is staged.
 pub(crate) struct SiblingWelcomePlan {
@@ -789,7 +801,26 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         now: Timestamp,
     ) -> Result<Vec<OwedSiblingWelcome>, EngineError> {
+        Ok(self.owed_sibling_welcomes_inner(now, true)?.owed)
+    }
+
+    /// Strictly read-only variant of [`Self::owed_sibling_welcomes`] for
+    /// scheduling due checks: never persists `MessageState::Failed` for
+    /// withdrawn Welcomes, leaving durable retirement to maintenance passes.
+    pub fn peek_owed_sibling_welcomes(
+        &self,
+        now: Timestamp,
+    ) -> Result<OwedSiblingWelcomePeek, EngineError> {
+        self.owed_sibling_welcomes_inner(now, false)
+    }
+
+    fn owed_sibling_welcomes_inner(
+        &self,
+        now: Timestamp,
+        persist_withdrawn: bool,
+    ) -> Result<OwedSiblingWelcomePeek, EngineError> {
         let mut owed = Vec::new();
+        let mut has_stored_rows = false;
         for group_id in self.storage.list_groups()? {
             for record in self.storage.list_openmls_messages_in_states(
                 &group_id,
@@ -807,7 +838,8 @@ impl<S: StorageProvider> Engine<S> {
                 else {
                     continue;
                 };
-                if self.check_sibling_welcome_origin(&record, &origin)?
+                has_stored_rows = true;
+                if self.check_sibling_welcome_origin(&record, &origin, persist_withdrawn)?
                     == SiblingWelcomeOriginState::Ready
                     && !self.sibling_welcome_expired(&welcome, deliver_until, now)
                 {
@@ -820,7 +852,10 @@ impl<S: StorageProvider> Engine<S> {
                 }
             }
         }
-        Ok(owed)
+        Ok(OwedSiblingWelcomePeek {
+            owed,
+            has_stored_rows,
+        })
     }
 
     fn sibling_welcome_expired(
@@ -936,7 +971,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(SiblingWelcomeResendOutcome::Complete);
         };
         if !matches!(record.state, MessageState::Processed | MessageState::Sent)
-            || self.check_sibling_welcome_origin(&record, &origin)?
+            || self.check_sibling_welcome_origin(&record, &origin, true)?
                 != SiblingWelcomeOriginState::Ready
         {
             return Ok(SiblingWelcomeResendOutcome::Held);
@@ -1025,7 +1060,7 @@ impl<S: StorageProvider> Engine<S> {
             self.update_stored_message_state(id, MessageState::Failed)?;
             return Ok(true);
         }
-        Ok(self.check_sibling_welcome_origin(&record, &origin)?
+        Ok(self.check_sibling_welcome_origin(&record, &origin, true)?
             == SiblingWelcomeOriginState::Withdrawn)
     }
 
@@ -1073,7 +1108,7 @@ impl<S: StorageProvider> Engine<S> {
                 if carriers.is_some_and(|ids| !ids.contains(&carrier.as_slice())) {
                     continue;
                 }
-                if self.check_sibling_welcome_origin(&record, &origin)?
+                if self.check_sibling_welcome_origin(&record, &origin, true)?
                     != SiblingWelcomeOriginState::Withdrawn
                 {
                     carried.push((record.id, carrier));
@@ -1090,6 +1125,7 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         record: &MessageRecord,
         origin: &SiblingWelcomeOrigin,
+        persist_withdrawn: bool,
     ) -> Result<SiblingWelcomeOriginState, EngineError> {
         use SiblingWelcomeOriginState::{Held, Ready, Withdrawn};
         if record.state == MessageState::Failed {
@@ -1125,7 +1161,9 @@ impl<S: StorageProvider> Engine<S> {
             }
         };
         if disposition == Withdrawn {
-            self.update_stored_message_state(&record.id, MessageState::Failed)?;
+            if persist_withdrawn {
+                self.update_stored_message_state(&record.id, MessageState::Failed)?;
+            }
             return Ok(Withdrawn);
         }
         if disposition == Held
@@ -1227,7 +1265,7 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(false);
         }
-        match self.check_sibling_welcome_origin(&record, &origin)? {
+        match self.check_sibling_welcome_origin(&record, &origin, true)? {
             SiblingWelcomeOriginState::Withdrawn => return Ok(false),
             SiblingWelcomeOriginState::Held if new_handoff => return Ok(false),
             _ => {}

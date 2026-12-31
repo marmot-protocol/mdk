@@ -123,13 +123,22 @@ impl Exchange {
     }
 }
 
+/// Outcome of reading the trusted device-group exchange without hydrating.
+pub(crate) enum LoadedExchange {
+    /// Device group is hydrated, active, and lists this device's slot.
+    Ready(Box<Exchange>),
+    /// Device group is not yet hydrated in memory.
+    Unhydrated,
+    /// Device group is absent, terminal, unreadable, or does not list this device.
+    Ineligible,
+}
+
 impl AppClient {
-    /// The exchange this device takes part in: the trusted device group's,
-    /// while the roster lists this device.
-    pub(crate) fn device_group_exchange(&mut self) -> Result<Option<Exchange>, AppError> {
-        let Some((group_id, roster)) = self.trusted_device_roster()? else {
-            return Ok(None);
-        };
+    fn exchange_from_roster(
+        &self,
+        group_id: GroupId,
+        roster: DeviceRosterV1,
+    ) -> Result<Option<Exchange>, AppError> {
         let Some(own_slot) = self
             .app
             .account_storage(&self.state.label)?
@@ -164,6 +173,59 @@ impl AppClient {
             pin,
             made,
         }))
+    }
+
+    /// The exchange this device takes part in: the trusted device group's,
+    /// while the roster lists this device.
+    pub(crate) fn device_group_exchange(&mut self) -> Result<Option<Exchange>, AppError> {
+        let Some((group_id, roster)) = self.trusted_device_roster()? else {
+            return Ok(None);
+        };
+        self.exchange_from_roster(group_id, roster)
+    }
+
+    /// Read-only view of the exchange when the trusted device group is already
+    /// hydrated in memory, distinguishing a seeded-but-unhydrated group
+    /// (`GroupNotHydrated`) from a quarantined/terminal/unlisted group
+    /// (`Ineligible`) while propagating transient storage errors.
+    pub(crate) fn loaded_device_group_exchange(&self) -> Result<LoadedExchange, AppError> {
+        let Some(group_id) = self.rostered_device_group()? else {
+            return Ok(LoadedExchange::Ineligible);
+        };
+        let record = match self.runtime.group_record(&group_id) {
+            Ok(record) => record,
+            Err(marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                cgka_traits::error::EngineError::GroupNotHydrated(_),
+            ))) => return Ok(LoadedExchange::Unhydrated),
+            Err(marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                cgka_traits::error::EngineError::UnknownGroup(_),
+            ))) => return Ok(LoadedExchange::Ineligible),
+            Err(error) => return Err(error.into()),
+        };
+        if record.is_terminal() {
+            return Ok(LoadedExchange::Ineligible);
+        }
+        let bytes = match self.runtime.app_component(
+            &group_id,
+            cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID,
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(LoadedExchange::Ineligible),
+            Err(marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                cgka_traits::error::EngineError::GroupNotHydrated(_),
+            ))) => return Ok(LoadedExchange::Unhydrated),
+            Err(marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                cgka_traits::error::EngineError::UnknownGroup(_),
+            ))) => return Ok(LoadedExchange::Ineligible),
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(roster) = cgka_traits::app_components::decode_device_roster_v1(&bytes) else {
+            return Ok(LoadedExchange::Ineligible);
+        };
+        match self.exchange_from_roster(group_id, roster)? {
+            Some(exchange) => Ok(LoadedExchange::Ready(Box::new(exchange))),
+            None => Ok(LoadedExchange::Ineligible),
+        }
     }
 
     /// Take a message from a device-group event and hand it to the feature

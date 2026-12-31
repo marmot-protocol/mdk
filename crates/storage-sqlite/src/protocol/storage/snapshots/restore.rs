@@ -103,6 +103,7 @@ fn rollback_with_scope(
     if store.connection.is_current_thread_transaction_owner() {
         let conn = store.lock()?;
         store.connection.note_openmls_write();
+        store.connection.note_cgka_message_write();
         return rollback_on_connection(&conn, group_id, name, scope);
     }
 
@@ -113,6 +114,7 @@ fn rollback_with_scope(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .storage()?;
         store.connection.note_openmls_write();
+        store.connection.note_cgka_message_write();
         rollback_snapshot(&tx, group_id, name, &mls_group_key, scope)?;
         tx.commit().storage()?;
         Ok(())
@@ -166,6 +168,7 @@ pub(crate) fn import_replay(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .storage()?;
         store.connection.note_openmls_write();
+        store.connection.note_cgka_message_write();
         restore_snapshot(
             &tx,
             group_id,

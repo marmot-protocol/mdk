@@ -812,6 +812,9 @@ struct SharedConnectionInner {
     /// Bumped before every write to `openmls_values` and on every rollback;
     /// see `StorageProvider::mls_write_generation`.
     openmls_writes: AtomicU64,
+    /// Bumped on every local `cgka_messages` write or snapshot restore/rollback
+    /// so read-only due checks can skip redundant scans when no message changed.
+    cgka_message_writes: AtomicU64,
     /// Bumped with `openmls_writes` on every write no single group's
     /// OpenMLS rows own (rollbacks, restores, wipes, raw deletes): it moves
     /// every group's `StorageProvider::mls_group_write_generation`.
@@ -904,6 +907,7 @@ impl SharedConnection {
                 transaction_waiters: std::sync::atomic::AtomicUsize::new(0),
                 post_commit: Mutex::new(Vec::new()),
                 openmls_writes: AtomicU64::new(0),
+                cgka_message_writes: AtomicU64::new(0),
                 openmls_global_invalidations: AtomicU64::new(0),
                 openmls_group_writes: Mutex::new(HashMap::new()),
                 openmls_foreign_epoch_cache: Mutex::new(None),
@@ -1225,6 +1229,16 @@ impl SharedConnection {
 
     pub(crate) fn openmls_write_generation(&self) -> u64 {
         self.inner.openmls_writes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_cgka_message_write(&self) {
+        self.inner
+            .cgka_message_writes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn cgka_message_write_generation(&self) -> u64 {
+        self.inner.cgka_message_writes.load(Ordering::Relaxed)
     }
 
     /// The writes that can have changed the group's loadable OpenMLS state
@@ -1690,6 +1704,7 @@ impl SharedConnection {
             };
             if matches!(sql, "ROLLBACK" | "ROLLBACK TO mdk_savepoint") {
                 self.note_openmls_write();
+                self.note_cgka_message_write();
             }
             conn.execute_cached(sql, [])
                 .map(|_| ())
