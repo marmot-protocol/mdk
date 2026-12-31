@@ -528,19 +528,23 @@ def upsert_mdk_metrics_comment(body: str, comment_or_metrics: str | dict[str, An
     return updated, (updated != body)
 
 
-def parse_mdk_metrics(body: str | None) -> dict[str, Any] | None:
+def parse_mdk_metrics(body: str | None, *, live_only: bool = False) -> dict[str, Any] | None:
     """Parse `<!-- mdk-metrics: {...} -->` from a PR body (compatible with v1 and v2).
 
     Prefers the last valid standalone `mdk-metrics` comment outside Markdown fenced code
-    blocks (falling back to the first raw match only when none appears outside fences, e.g.
-    doc templates). Returns only validated, measured fields (omitting `null`/unknown/invalid
-    values) so older PRs and partial measurements degrade cleanly without fabricating zeros.
+    blocks. When `live_only=False` (default, for doc-template compatibility), falls back to
+    the first raw match only if no standalone live comment exists outside fences; when
+    `live_only=True`, ignores fenced and inline examples completely.
+    Returns only validated, measured fields (omitting `null`/unknown/invalid values) so older
+    PRs and partial measurements degrade cleanly without fabricating zeros.
     """
     if not body:
         return None
     matches = _find_live_metrics_matches(body)
     if matches:
         raw_json = matches[-1][2]
+    elif live_only:
+        return None
     else:
         fallback = METRICS_RE.search(body)
         if not fallback:

@@ -1818,18 +1818,53 @@ def _has_confirmed_clean_plan(state_dir: Path, task_id: str) -> tuple[bool, dict
     return False, None
 
 
-def _reset_task_state(state_dir: Path) -> None:
-    """Remove prior task artifacts inside `state_dir` when explicitly resetting a reused branch."""
-    if _is_lock_held(state_dir / "run.lock"):
-        raise RuntimeError(f"cannot --reset {state_dir}: a verification runner is currently active")
-    for rel in ("plan.json", "task_meta.json", "events.jsonl", "attempts.jsonl", "target_samples.jsonl", "open_phases.json"):
+VERIFY_PLAN_ROOT_FILES = (
+    "plan.json",
+    "task_meta.json",
+    "events.jsonl",
+    "attempts.jsonl",
+    "target_samples.jsonl",
+    "open_phases.json",
+)
+
+
+def _reset_task_state(state_dir: Path, expected_task_id: str) -> None:
+    """Remove only verify-plan-owned artifacts inside `state_dir` after verifying task ownership.
+
+    Caller must hold `record.lock` and an exclusive `run.lock` across reset and re-init.
+    """
+    meta_path = state_dir / "task_meta.json"
+    existing_entries = [p.name for p in state_dir.iterdir() if p.name not in ("record.lock", "run.lock")]
+    if existing_entries:
+        if not meta_path.is_file() or meta_path.is_symlink():
+            raise RuntimeError(
+                f"refusing to --reset {state_dir}: directory contains existing files without verify-plan task_meta.json"
+            )
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"refusing to --reset {state_dir}: unreadable task_meta.json ({exc})") from exc
+        if (
+            not isinstance(meta, dict)
+            or meta.get("schema_version") != SCHEMA_VERSION
+            or meta.get("task_id") != expected_task_id
+        ):
+            raise RuntimeError(
+                f"refusing to --reset {state_dir}: task_meta.json does not belong to task {expected_task_id!r}"
+            )
+    for rel in VERIFY_PLAN_ROOT_FILES:
         target = state_dir / rel
-        if target.exists() or target.is_symlink():
+        if target.is_file() and not target.is_symlink():
             target.unlink()
-    for sub in ("steps", "logs"):
+    for sub, suffixes in (("steps", (".json", ".lock")), ("logs", (".log",))):
         sub_dir = state_dir / sub
-        if sub_dir.is_dir() and not sub_dir.is_symlink():
-            shutil.rmtree(sub_dir)
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        for child in list(sub_dir.iterdir()):
+            if child.is_file() and not child.is_symlink() and child.suffix in suffixes:
+                child.unlink()
+        with suppress(OSError):
+            sub_dir.rmdir()
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
@@ -1872,6 +1907,16 @@ def cmd_plan(args: argparse.Namespace) -> int:
     start_recorded: bool | None = None
     if state_dir is not None and task_id is not None:
         _ensure_private_dir(state_dir)
+        reset_run_lock_fd: int | None = None
+        if args.reset:
+            # Hold `run.lock` exclusively across both reset and re-init so no runner can race in.
+            reset_run_lock_fd, _ = _acquire_run_lock(state_dir, wait_running=False)
+            if reset_run_lock_fd is None:
+                print(
+                    f"verify-plan: cannot --reset {state_dir}: a verification runner is currently active",
+                    file=sys.stderr,
+                )
+                return 2
         lock_fd = _acquire_record_lock(state_dir)
         try:
             if args.start:
@@ -1886,7 +1931,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
                     )
                     if args.reset:
                         try:
-                            _reset_task_state(state_dir)
+                            _reset_task_state(state_dir, task_id)
                         except RuntimeError as exc:
                             print(f"verify-plan: {exc}", file=sys.stderr)
                             return 2
@@ -1900,7 +1945,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
                         return 2
                 elif args.reset:
                     try:
-                        _reset_task_state(state_dir)
+                        _reset_task_state(state_dir, task_id)
                     except RuntimeError as exc:
                         print(f"verify-plan: {exc}", file=sys.stderr)
                         return 2
@@ -1998,6 +2043,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
                 })
         finally:
             _release_lock_fd(lock_fd)
+            if reset_run_lock_fd is not None:
+                _release_lock_fd(reset_run_lock_fd)
 
     if args.json:
         payload: dict[str, Any] = {
@@ -2400,7 +2447,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 print(json.dumps({**existing, "deduplicated": True}, indent=2, sort_keys=True))
             else:
                 dur_txt = f"duration={existing['duration_secs']}s" if existing.get("duration_secs") is not None else "point marker"
-                print(f"verify-plan: {args.phase} event already recorded ({dur_txt})")
+                key_hint = " (pass --key <id> or --round <n> to record a distinct interval)" if duration_only and args.key is None else ""
+                print(f"verify-plan: {args.phase} event already recorded ({dur_txt}){key_hint}")
             return 0
 
         event: dict[str, Any] = {
@@ -2813,14 +2861,42 @@ def _sync_pr_metrics(
             return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "tree_mismatch"}
 
     current_body = pr.get("body") if isinstance(pr.get("body"), str) else ""
-    if not has_confirmed_steps:
-        existing_metrics = workflow_metrics.parse_mdk_metrics(current_body)
-        if existing_metrics and any(existing_metrics.get(k) is not None for k in ("build_secs", "test_secs")):
+    existing_live = workflow_metrics.parse_mdk_metrics(current_body, live_only=True)
+    proposed_live = workflow_metrics.parse_mdk_metrics(comment, live_only=True) or {}
+    if existing_live:
+        protected_keys = (
+            "build_secs",
+            "test_secs",
+            "check_secs",
+            "review_rounds",
+            "review_secs",
+            "local_elapsed_secs",
+            "total_secs",
+            "active_secs",
+            "queue_secs",
+            "first_feedback_secs",
+            "spent_wall_secs",
+            "cpu_secs",
+            "spent_cpu_secs",
+            "peak_mem_mib",
+            "target_peak_mib",
+            "target_growth_mib",
+            "target_lifetime_secs",
+            "target_gib_hours",
+        )
+        erased = [k for k in protected_keys if existing_live.get(k) is not None and proposed_live.get(k) is None]
+        if erased:
             print(
-                f"verify-plan: refusing to update PR #{pr_number}: local state has 0 confirmed steps and would overwrite measured build/test metrics with null",
+                f"verify-plan: refusing to update PR #{pr_number}: proposed metrics would erase previously measured field(s): {', '.join(erased)}",
                 file=sys.stderr,
             )
-            return 2, {"pr": pr_number, "changed": False, "applied": False, "reason": "would_erase_measured_verification"}
+            return 2, {
+                "pr": pr_number,
+                "changed": False,
+                "applied": False,
+                "reason": "would_erase_measured_metrics",
+                "erased_fields": erased,
+            }
 
     new_body, changed = workflow_metrics.upsert_mdk_metrics_comment(current_body, comment)
     if not changed:
@@ -2953,7 +3029,12 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--phase", required=True, choices=workflow_metrics.LIFECYCLE_PHASES)
             p.add_argument("--started-at", default=None)
             p.add_argument("--finished-at", default=None)
-            p.add_argument("--duration-secs", type=float, default=None)
+            p.add_argument(
+                "--duration-secs",
+                type=float,
+                default=None,
+                help="Duration in seconds (without timestamps, retries with identical phase/round/duration collapse unless --key is set).",
+            )
             p.add_argument("--begin", action="store_true", help="Start a private phase timer (idempotent; writes nothing to events.jsonl until --end).")
             p.add_argument("--end", action="store_true", help="Stop a phase timer started with --begin and record the complete interval once.")
             p.add_argument("--cancel", action="store_true", help="Discard an open phase timer started with --begin without recording a duration.")

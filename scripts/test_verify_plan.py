@@ -1765,8 +1765,8 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                     )
                 self.assertEqual(_edit_count(), 0)
 
-                # (d) Default `--pr` WITHOUT `--apply` is dry-run (even when headRefOid is absent locally,
-                #     GraphQL `headTreeOid` verifies the tree cleanly, and zero external edits run!).
+                # (d) Default `--pr` WITHOUT `--apply` is dry-run:
+                #     (d1) When headRefOid is absent locally, GraphQL `headTreeOid` verifies the tree cleanly.
                 pr_state_file.write_text(
                     json.dumps({**pr_store, "headRefOid": "f" * 40, "headTreeOid": amended_tree_oid}), encoding="utf-8"
                 )
@@ -1778,6 +1778,24 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                     )
                 self.assertEqual(json.loads(buf_dry.getvalue())["pr_update"]["reason"], "dry_run_pass_apply")
                 self.assertEqual(_edit_count(), 0)
+
+                #     (d2) When GraphQL omits `headTreeOid`, local `git rev-parse <headRefOid>^{tree}` fallback succeeds.
+                pr_state_file.write_text(
+                    json.dumps({**pr_store, "headRefOid": amended_oid, "headTreeOid": None}), encoding="utf-8"
+                )
+                buf_dry_local = io.StringIO()
+                with mock.patch("sys.stdout", buf_dry_local):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--json"]),
+                        0,
+                    )
+                self.assertEqual(json.loads(buf_dry_local.getvalue())["pr_update"]["reason"], "dry_run_pass_apply")
+                self.assertEqual(_edit_count(), 0)
+
+                #     Restore GraphQL `headTreeOid` for authorized `--apply`.
+                pr_state_file.write_text(
+                    json.dumps({**pr_store, "headRefOid": "f" * 40, "headTreeOid": amended_tree_oid}), encoding="utf-8"
+                )
 
                 # (e) Authorized `--apply` updates PR body ONCE via real `gh pr edit --body-file`;
                 #     retry sees identical body and makes ZERO external edit calls!
@@ -1805,9 +1823,30 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                 self.assertIn("## Problem\r\nFixes alpha.\r\n\r\n```md\r\n<!-- mdk-metrics: {\"tier\":\"1\"} -->\r\n```", updated_pr_body)
                 self.assertEqual(updated_pr_body.count("<!-- mdk-metrics:"), 2)  # 1 fence example + 1 live comment
 
+                # (f) Partial evidence loss after PR creation (delete `dependents-nextest.log` while
+                #     `fmt-check` and `clippy` remain confirmed) MUST refuse to erase measured `test_secs`!
+                nx_log = state_a / "logs" / "dependents-nextest.log"
+                nx_log_bytes = nx_log.read_bytes()
+                nx_log.unlink()
+                try:
+                    buf_partial = io.StringIO()
+                    with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", buf_partial):
+                        self.assertEqual(
+                            verify_plan.main(["metrics", "--root", str(main_repo), "--branch", "fix/app-alpha", "--post-merge", "--pr", "777", "--apply", "--json"]),
+                            2,
+                        )
+                    partial_res = json.loads(buf_partial.getvalue())
+                    self.assertEqual(partial_res["pr_update"]["reason"], "would_erase_measured_metrics")
+                    self.assertIn("test_secs", partial_res["pr_update"]["erased_fields"])
+                    self.assertEqual(_edit_count(), 1)
+                finally:
+                    nx_log.write_bytes(nx_log_bytes)
+                    nx_log.chmod(0o600)
+
                 # 7. Missing evidence on sibling branch `fix/app-beta` (started, never ran `verify_plan.py run`)
                 #    preserves `null` unknowns, never inherits anything from `fix/app-alpha`, and refuses to
-                #    erase existing measured `build_secs`/`test_secs` on a PR with `null`!
+                #    erase existing measured `build_secs`/`test_secs` on a PR with `null`, while allowing
+                #    append when the PR only mentions a metrics example inside a code fence!
                 buf_b = io.StringIO()
                 with mock.patch("sys.stdout", buf_b):
                     self.assertEqual(verify_plan.main(["metrics", "--root", str(wt_b), "--json"]), 0)
@@ -1833,6 +1872,24 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                         2,
                     )
                 self.assertEqual(_edit_count(), 1)
+                # PR with ONLY a fenced example (no live standalone comment) MUST NOT trip the overwrite guard!
+                pr_state_file.write_text(
+                    json.dumps({
+                        **pr_store,
+                        "number": 779,
+                        "state": "OPEN",
+                        "headRefName": "fix/app-beta",
+                        "body": '## Beta docs\n\n```md\n<!-- mdk-metrics: {"tier":"0a","build_secs":42,"test_secs":99,"review_rounds":1,"review_secs":null,"total_secs":null} -->\n```\n',
+                    }),
+                    encoding="utf-8",
+                )
+                buf_fenced_only = io.StringIO()
+                with mock.patch("sys.stdout", buf_fenced_only):
+                    self.assertEqual(
+                        verify_plan.main(["metrics", "--root", str(wt_b), "--pr", "779", "--json"]),
+                        0,
+                    )
+                self.assertEqual(json.loads(buf_fenced_only.getvalue())["pr_update"]["reason"], "dry_run_pass_apply")
                 # And completely missing task state refuses `--pr --apply` rather than touching any PR.
                 with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
                     self.assertEqual(
@@ -1853,7 +1910,8 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
             self.assertEqual(json.loads(buf_b2.getvalue())["timing"]["review_secs"], 60.0)
 
             # 9. Reusing a previously merged/cleaned-up branch name for a new commit fails closed on `plan --start`
-            #    until `--start --reset` is explicitly passed.
+            #    until `--start --reset` is explicitly passed; `--reset` refuses active `run.lock`, refuses
+            #    unowned directories, and never deletes unrelated files!
             wt_reuse = self.tmp / "wt-alpha-reuse"
             _git(main_repo, "worktree", "add", str(wt_reuse), "fix/app-alpha")
             (wt_reuse / "crates" / "marmot-app" / "src" / "external_signer.rs").write_text(
@@ -1863,11 +1921,39 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
             _git(wt_reuse, "commit", "-m", "new task on reused branch")
             with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
                 self.assertEqual(verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--start"]), 2)
+
+            # (9a) `--reset` refuses an arbitrary private directory that has unrelated files and no task_meta.json!
+            foreign_dir = self.tmp / "foreign-private"
+            (foreign_dir / "logs").mkdir(parents=True)
+            foreign_dir.chmod(0o700)
+            (foreign_dir / "logs" / "unrelated.txt").write_text("do not delete\n", encoding="utf-8")
+            with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(
+                    verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--state-dir", str(foreign_dir), "--start", "--reset"]),
+                    2,
+                )
+            self.assertTrue((foreign_dir / "logs" / "unrelated.txt").is_file())
+
+            # (9b) `--reset` refuses while `run.lock` is held by an active runner!
+            held_fd = verify_plan._open_private_lock(state_a / "run.lock")
+            self.assertTrue(verify_plan._try_flock_nb(held_fd))
+            try:
+                with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--start", "--reset"]), 2)
+                self.assertTrue((state_a / "plan.json").is_file())
+            finally:
+                verify_plan._release_lock_fd(held_fd)
+
+            # (9c) Authorized `--start --reset` on owned state_a clears verify-plan files while keeping any non-log file!
+            keep_file = state_a / "logs" / "user-note.txt"
+            keep_file.write_text("keep me\n", encoding="utf-8")
             buf_reset = io.StringIO()
             with mock.patch("sys.stdout", buf_reset):
                 self.assertEqual(verify_plan.main(["plan", "--root", str(wt_reuse), "--base", "base-ref", "--start", "--reset", "--json"]), 0)
             self.assertTrue(json.loads(buf_reset.getvalue())["start_recorded"])
             self.assertEqual(len(verify_plan._read_jsonl(state_a / "events.jsonl")), 1)
+            self.assertTrue(keep_file.is_file())
+            self.assertEqual(list((state_a / "logs").glob("*.log")), [])
             _git(main_repo, "worktree", "remove", "--force", str(wt_reuse))
 
             # 10. Remote URL normalization agrees across SCP SSH, `ssh://`, and HTTPS forms.
