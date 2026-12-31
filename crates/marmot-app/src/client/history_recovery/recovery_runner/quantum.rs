@@ -26,7 +26,7 @@
 //! request is no answer, unless its events were still arriving after a whole
 //! wait: they are staged and clear the limit ([`QuantumReport::answered`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -505,31 +505,32 @@ pub(super) async fn run<H: RunnerHost>(
 /// Per-route staging payload produced by a batched quiet sweep that was proven,
 /// or ran out of time while its events were still arriving.
 pub(super) struct BatchRouteStage {
+    /// The batch's REQs that named this route, and how many were answered: not
+    /// one that the quantum's end cut.
+    pub(super) requests: u32,
+    pub(super) answers: u32,
     /// Routed deliveries strictly matching this route's `#h` tag and proven
     /// subranges; `None` when a valid event routed nowhere yet (`Unrouted`).
     pub(super) deliveries: Option<Vec<TransportDelivery>>,
-    /// What the reply proved for this route: nothing for a partial one.
+    /// What the replies proved for this route: nothing for a partial one.
     pub(super) covered: Vec<RecoveryCoverageRange>,
-    /// [`SweepEnd::Finished`]; [`SweepEnd::PartialReply`], or what cut one.
+    /// When the batch's first reply was a partial one, [`SweepEnd::PartialReply`]
+    /// or what cut it, else [`SweepEnd::Finished`].
     pub(super) end: SweepEnd,
-    /// Share of the batched REQ's fetched wire bytes attributed to this route
-    /// from its demultiplexed events (shares sum to the exact batch total).
+    /// The last reply over a window this route owed was a partial one.
+    pub(super) partial: bool,
+    /// Share of the batch's fetched wire bytes attributed to this route from
+    /// its demultiplexed events. Shares sum to the batch total, less what a
+    /// request after the first read without an event: only the account pays.
     pub(super) fetched_bytes: u64,
+    /// Those of `fetched_bytes` that a request after the first brought without
+    /// covering anything. They do not make this route a slow one.
+    pub(super) uncovered_bytes: u64,
     pub(super) proved_seconds: u64,
     pub(super) proved_events: u64,
     pub(super) events_fetched: u64,
     pub(super) delta: u64,
     pub(super) observed_cap: Option<u32>,
-}
-
-impl BatchRouteStage {
-    /// The answers its reply counts as: none for one the quantum's end cut.
-    pub(super) fn answers(&self) -> u32 {
-        u32::from(matches!(
-            self.end,
-            SweepEnd::Finished | SweepEnd::PartialReply
-        ))
-    }
 }
 
 /// Split `total_bytes` across batched routes proportionally to their
@@ -588,14 +589,17 @@ pub(super) enum BatchSuppression {
 /// Outcome of attempting one multi-`#h` quiet sweep REQ for a batch of group
 /// routes on the same relay.
 pub(super) enum BatchExecution {
-    /// The single batched REQ proved completeness (`received < cap`, `!more`).
-    /// `batch_bytes` is the exact single wire-byte total for the batch (equal
-    /// to the sum of per-route `fetched_bytes` shares).
+    /// The first batched REQ proved completeness (`received < cap`, `!more`) or
+    /// was partial, and those after it added what they could. `batch_bytes` is
+    /// the exact wire-byte total for the batch (the sum of per-route
+    /// `fetched_bytes` shares, plus any bytes a later REQ read without an
+    /// event). `suppression` is what a later REQ showed.
     Proven {
         batch_bytes: u64,
         routes: Vec<BatchRouteStage>,
+        suppression: BatchSuppression,
     },
-    /// The batched REQ was capped/saturated, closed, or unsupported: ZERO
+    /// The first batched REQ was capped/saturated, closed, or unsupported: ZERO
     /// seconds were certified. Fall back cleanly to per-route sweep on primary
     /// and refund peers as `Unanswered`.
     ///
@@ -615,7 +619,7 @@ pub(super) enum BatchExecution {
         observed_cap: Option<u32>,
         suppression: BatchSuppression,
     },
-    /// The relay failed to answer (unreachable, busy, cancelled, or deadline):
+    /// The relay failed to answer the first REQ (unreachable, busy, cancelled, or deadline):
     /// settle primary with this end (charging `batch_bytes` once to the account
     /// budget without blaming primary's route quota) and refund peers as
     /// `Unanswered`.
@@ -647,8 +651,307 @@ impl BatchExecution {
     }
 }
 
-/// Run one multi-`#h` quiet-sweep REQ across `entries` (`len >= 2`, all group
-/// routes on the same relay) over `[query_since, query_until]`.
+/// What one REQ of a batched sweep came to.
+enum BatchReply {
+    /// `proven` when no event of the window can be missing.
+    Answered {
+        events: Vec<Event>,
+        received: u32,
+        more: bool,
+        proven: bool,
+    },
+    /// `cut` is what ended the request, when its partial reply is kept all the
+    /// same.
+    Partial {
+        events: Vec<Event>,
+        cut: Option<SweepEnd>,
+    },
+    /// The relay handle cannot batch: nothing was sent.
+    Unsupported,
+    Closed(ClosedReason),
+    Failed {
+        end: SweepEnd,
+        rate_limited: bool,
+    },
+}
+
+/// Ask for `ids` over `window` in one REQ, cut by `deadline` and `cancel`.
+async fn ask_batch(
+    metered: &Metered<'_>,
+    ids: Vec<[u8; 32]>,
+    window: SweepRange,
+    limit: u32,
+    observed_cap: Option<u32>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> BatchReply {
+    let mut cut = None;
+    let outcome = {
+        let request = metered.fetch_group_batch_slice(GroupBatchSliceQuery {
+            nostr_group_ids: ids,
+            since: window.since,
+            until: window.until,
+            limit: Some(limit),
+        });
+        tokio::pin!(request);
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(SweepEnd::Cancelled),
+            () = tokio::time::sleep_until(deadline) => Err(SweepEnd::DeadlineReached),
+            reply = &mut request => Ok(reply),
+        };
+        // As in a sweep, a cut request's reply is used only when it is partial.
+        match outcome {
+            Err(end) if metered.interrupt() => {
+                match tokio::time::timeout(INTERRUPT_GRACE, request).await {
+                    Ok(reply @ Some(SliceReply::Partial(_))) => {
+                        cut = Some(end);
+                        Ok(reply)
+                    }
+                    _ => Err(end),
+                }
+            }
+            outcome => outcome,
+        }
+    };
+    let meter = metered.meter;
+    meter
+        .bytes
+        .fetch_add(metered.relay.take_fetched_bytes(), Ordering::Relaxed);
+    let failed = |end| BatchReply::Failed {
+        end,
+        rate_limited: meter.rate_limited.load(Ordering::Relaxed),
+    };
+    match outcome {
+        Err(end) => failed(end),
+        Ok(None) => BatchReply::Unsupported,
+        Ok(Some(SliceReply::Unreachable(kind))) => failed(SweepEnd::Unreachable(kind)),
+        Ok(Some(SliceReply::Busy)) => failed(SweepEnd::LocalBusy),
+        Ok(Some(SliceReply::Closed(reason))) if is_rate_limit(&reason) => {
+            failed(SweepEnd::RateLimited)
+        }
+        Ok(Some(SliceReply::Closed(reason))) => BatchReply::Closed(reason),
+        Ok(Some(SliceReply::Answered {
+            events,
+            received,
+            more,
+        })) => {
+            let received = u32::try_from(received.max(events.len())).unwrap_or(u32::MAX);
+            let proven = slice_count_proof(metered.caps(), observed_cap, received, more).is_some();
+            BatchReply::Answered {
+                events,
+                received,
+                more,
+                proven,
+            }
+        }
+        Ok(Some(SliceReply::Partial(events))) => BatchReply::Partial { events, cut },
+    }
+}
+
+/// One route's part of a batched sweep, over the batch's REQs so far.
+struct BatchMember {
+    id: [u8; 32],
+    /// Owed and not proven yet, oldest first.
+    remaining: Vec<RecoveryCoverageRange>,
+    covered: Vec<RecoveryCoverageRange>,
+    /// As [`BatchRouteStage::deliveries`].
+    deliveries: Option<Vec<TransportDelivery>>,
+    /// Its events in every reply, kept or not.
+    events: u64,
+    /// As [`BatchRouteStage::fetched_bytes`] and [`BatchRouteStage::uncovered_bytes`].
+    fetched_bytes: u64,
+    uncovered_bytes: u64,
+    proved_events: u64,
+    delta: u64,
+    requests: u32,
+    answers: u32,
+    /// As [`BatchRouteStage::end`] and [`BatchRouteStage::partial`].
+    end: SweepEnd,
+    partial: bool,
+}
+
+impl BatchMember {
+    fn owes_in(&self, window: SweepRange) -> bool {
+        self.remaining
+            .iter()
+            .any(|range| range.since_seconds <= window.until && range.until_seconds >= window.since)
+    }
+
+    /// Take this route's events of a reply over `window`: those in seconds it
+    /// owes. A `proven` reply covers these seconds. `false` when an event of a
+    /// later window routed nowhere yet: that window stays owed, and what came
+    /// before it stands.
+    async fn take<H: RunnerHost>(
+        &mut self,
+        host: &H,
+        relay: &str,
+        window: SweepRange,
+        events: &[Event],
+        proven: bool,
+        first: bool,
+    ) -> bool {
+        let asked: Vec<RecoveryCoverageRange> = self
+            .remaining
+            .iter()
+            .filter_map(|range| {
+                let since_seconds = range.since_seconds.max(window.since);
+                let until_seconds = range.until_seconds.min(window.until);
+                (since_seconds <= until_seconds).then_some(RecoveryCoverageRange {
+                    since_seconds,
+                    until_seconds,
+                })
+            })
+            .collect();
+        let wanted = BTreeSet::from([self.id]);
+        let mut matched: Vec<Event> = events
+            .iter()
+            .filter(|event| {
+                let at = event.created_at.as_secs();
+                asked
+                    .iter()
+                    .any(|range| at >= range.since_seconds && at <= range.until_seconds)
+                    && !matching_group_h_tags(event, &wanted).is_empty()
+            })
+            .cloned()
+            .collect();
+        matched.sort_by_key(|event| (event.created_at, event.id));
+        matched.dedup_by_key(|event| event.id);
+        let count = matched.len() as u64;
+        self.events += count;
+        match route_events(host, relay, matched).await {
+            Some(routed) => {
+                if let Some(deliveries) = &mut self.deliveries {
+                    deliveries.extend(routed);
+                }
+            }
+            // It stages nothing any more, so it is not asked for again.
+            None if first => {
+                self.deliveries = None;
+                self.remaining.clear();
+            }
+            None => return false,
+        }
+        if proven {
+            self.proved_events += count;
+            self.remaining = std::mem::take(&mut self.remaining)
+                .into_iter()
+                .flat_map(|range| {
+                    let before = RecoveryCoverageRange {
+                        until_seconds: range.until_seconds.min(window.since.saturating_sub(1)),
+                        ..range
+                    };
+                    let after = RecoveryCoverageRange {
+                        since_seconds: range.since_seconds.max(window.until.saturating_add(1)),
+                        ..range
+                    };
+                    [
+                        (range.since_seconds < window.since).then_some(before),
+                        (range.until_seconds > window.until).then_some(after),
+                    ]
+                })
+                .flatten()
+                .collect();
+            for range in asked {
+                match self.covered.last_mut() {
+                    Some(last) if last.until_seconds.saturating_add(1) == range.since_seconds => {
+                        last.until_seconds = range.until_seconds;
+                    }
+                    _ => self.covered.push(range),
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The next window of a batched sweep, given each owing route's oldest range
+/// and slice width: from the oldest second on, as wide as the narrowest route
+/// in the window takes, and no further than the routes in it owe.
+pub(super) fn next_batch_window(heads: &[(RecoveryCoverageRange, u64)]) -> Option<SweepRange> {
+    let mut sorted: Vec<(RecoveryCoverageRange, u64)> = heads
+        .iter()
+        .map(|&(range, delta)| (range, delta.max(1)))
+        .collect();
+    sorted.sort_unstable_by_key(|&(range, delta)| (range.since_seconds, delta));
+    let &(first, width) = sorted.first()?;
+    let since = first.since_seconds;
+    let mut end = since.saturating_add(width - 1);
+    let mut owed = first.until_seconds;
+    for &(range, delta) in &sorted[1..] {
+        if range.since_seconds > end {
+            break;
+        }
+        let cand_end = since.saturating_add(delta - 1);
+        if range.since_seconds > cand_end {
+            end = end.min(range.since_seconds - 1);
+            break;
+        }
+        end = end.min(cand_end);
+        owed = owed.max(range.until_seconds);
+    }
+    Some(SweepRange {
+        since,
+        until: owed.min(end),
+    })
+}
+
+/// Split one reply's `reply_bytes` across the `asked` routes proportionally to
+/// their `#h`-matched `events` (before filtering to owed subranges), or evenly
+/// across `asked` when no event matched any of them.
+fn reply_route_shares(
+    members: &[BatchMember],
+    asked: &[usize],
+    events: &[Event],
+    reply_bytes: u64,
+) -> Vec<u64> {
+    if reply_bytes == 0 {
+        return vec![0; asked.len()];
+    }
+    let wanted: BTreeSet<[u8; 32]> = asked.iter().map(|&index| members[index].id).collect();
+    let mut weights = vec![0u64; asked.len()];
+    for event in events {
+        let matching = matching_group_h_tags(event, &wanted);
+        if !matching.is_empty() {
+            let bytes = event_bytes(std::slice::from_ref(event));
+            for (pos, &index) in asked.iter().enumerate() {
+                if matching.contains(&members[index].id) {
+                    weights[pos] = weights[pos].saturating_add(bytes);
+                }
+            }
+        }
+    }
+    allocate_batch_bytes(reply_bytes, &weights)
+}
+
+/// Routes that a reply over one window was too much for: those whose events
+/// filled it, or all of them when none matched.
+fn overfull_units(
+    entries: &[BegunBatchEntry],
+    members: &[BatchMember],
+    asked: &[usize],
+    events: &[Event],
+) -> Vec<UnitKey> {
+    let wanted: BTreeSet<[u8; 32]> = asked.iter().map(|&index| members[index].id).collect();
+    let filled: BTreeSet<[u8; 32]> = events
+        .iter()
+        .flat_map(|event| matching_group_h_tags(event, &wanted))
+        .collect();
+    asked
+        .iter()
+        .filter(|&&index| filled.is_empty() || filled.contains(&members[index].id))
+        .map(|&index| entries[index].plan.key.clone())
+        .collect()
+}
+
+/// Run one multi-`#h` quiet sweep across `entries` (`len >= 2`, all group
+/// routes on the same relay), starting with `[query_since, query_until]`.
+///
+/// Goes on to the routes' next owed window while replies are proven, small and
+/// quick, so an old empty gap does not make their recent messages wait for
+/// another round (mdk#5119). It keeps at most about two pages of events before
+/// the caller settles them. Only the first REQ can fail the batch: a later one
+/// ends it and takes nothing back.
 ///
 /// Never certifies any second unless `slice_count_proof` proves completeness.
 /// Strictly demuxes returned events by `kind == 445` and matching `#h` tag.
@@ -687,276 +990,284 @@ pub(super) async fn run_batch<H: RunnerHost>(
         .filter_map(|entry| entry.plan.observed_cap)
         .max();
     let limit = caps.max_limit.unwrap_or(policy.sweep.unknown_cap_limit);
-    let mut nostr_group_ids = Vec::with_capacity(entries.len());
+    let cap_for_growth = caps.max_limit.or(batch_observed_cap).unwrap_or(0);
+    let mut members = Vec::with_capacity(entries.len());
     for entry in entries {
         let SweepRoute::Group { nostr_group_id } = entry.plan.route else {
             return BatchExecution::fallback_without_answer(0, 0, BatchSuppression::None);
         };
-        nostr_group_ids.push(nostr_group_id);
-    }
-
-    let query = GroupBatchSliceQuery {
-        nostr_group_ids: nostr_group_ids.clone(),
-        since: query_since,
-        until: query_until,
-        limit: Some(limit),
-    };
-
-    let asked = Instant::now();
-    // What cut the request, when its partial reply is kept all the same.
-    let mut cut = None;
-    let raw_reply = {
-        let request = metered.fetch_group_batch_slice(query);
-        tokio::pin!(request);
-        let outcome = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(SweepEnd::Cancelled),
-            () = tokio::time::sleep_until(deadline) => Err(SweepEnd::DeadlineReached),
-            reply = &mut request => Ok(reply),
-        };
-        // As in a sweep, a cut request's reply is used only when it is partial.
-        let outcome = match outcome {
-            Err(end) if metered.interrupt() => {
-                match tokio::time::timeout(INTERRUPT_GRACE, request).await {
-                    Ok(reply @ Some(SliceReply::Partial(_))) => {
-                        cut = Some(end);
-                        Ok(reply)
-                    }
-                    _ => Err(end),
-                }
-            }
-            outcome => outcome,
-        };
-        match outcome {
-            Ok(reply) => reply,
-            Err(end) => {
-                meter
-                    .bytes
-                    .fetch_add(relay.take_fetched_bytes(), Ordering::Relaxed);
-                return BatchExecution::RelayFailed {
-                    end,
-                    batch_bytes: meter.bytes.load(Ordering::Relaxed),
-                    batch_requests: 1,
-                    rate_limited: meter.rate_limited.load(Ordering::Relaxed),
-                };
-            }
-        }
-    };
-
-    meter
-        .bytes
-        .fetch_add(relay.take_fetched_bytes(), Ordering::Relaxed);
-    let batch_bytes = meter.bytes.into_inner();
-    let failed = |end, rate_limited| BatchExecution::RelayFailed {
-        end,
-        batch_bytes,
-        batch_requests: 1,
-        rate_limited,
-    };
-    let (events, received, more, partial) = match raw_reply {
-        None => {
-            return BatchExecution::fallback_without_answer(batch_bytes, 0, BatchSuppression::None);
-        }
-        Some(SliceReply::Unreachable(kind)) => {
-            return failed(SweepEnd::Unreachable(kind), meter.rate_limited.into_inner());
-        }
-        Some(SliceReply::Busy) => return failed(SweepEnd::LocalBusy, false),
-        Some(SliceReply::Closed(reason)) if is_rate_limit(&reason) => {
-            return failed(SweepEnd::RateLimited, true);
-        }
-        Some(SliceReply::Closed(_)) => {
-            return BatchExecution::fallback_without_answer(
-                batch_bytes,
-                1,
-                BatchSuppression::Relay,
-            );
-        }
-        Some(SliceReply::Answered {
-            events,
-            received,
-            more,
-        }) => (events, received, more, false),
-        Some(SliceReply::Partial(events)) => (events, 0, false, true),
-    };
-    let received_u32 = u32::try_from(received.max(events.len())).unwrap_or(u32::MAX);
-    // One second cannot narrow: it says which routes are too much for a batch.
-    // A preempted one says nothing, so what came is kept and they stay in it.
-    let unprovable = if partial {
-        query_since == query_until && cut != Some(SweepEnd::Cancelled)
-    } else {
-        slice_count_proof(caps, batch_observed_cap, received_u32, more).is_none()
-    };
-    if unprovable {
-        // Capped / truncated / saturated / unproven: NEVER certify any second.
-        let learned_cap = (!partial && !more && caps.max_limit.is_none()).then_some(received_u32);
-        let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
-        let mut group_bytes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-        for event in &events {
-            let matching = matching_group_h_tags(event, &wanted);
-            if !matching.is_empty() {
-                let bytes = event_bytes(std::slice::from_ref(event));
-                for group_id in matching {
-                    let entry = group_bytes.entry(group_id).or_default();
-                    *entry = entry.saturating_add(bytes);
-                }
-            }
-        }
-        let raw_weights: Vec<u64> = nostr_group_ids
-            .iter()
-            .map(|id| group_bytes.get(id).copied().unwrap_or(0))
-            .collect();
-        let route_shares = allocate_batch_bytes(batch_bytes, &raw_weights);
-        let primary_batch_bytes = route_shares.first().copied().unwrap_or(0);
-        let route_bytes: Vec<(TransportReconciliationRoute, u64)> = entries
-            .iter()
-            .zip(route_shares)
-            .filter(|(_, bytes)| *bytes > 0)
-            .map(|(entry, bytes)| (entry.plan.key.route.clone(), bytes))
-            .collect();
-        let suppressed_units: Vec<UnitKey> = if group_bytes.is_empty() {
-            entries.iter().map(|entry| entry.plan.key.clone()).collect()
-        } else {
-            entries
-                .iter()
-                .zip(&nostr_group_ids)
-                .filter(|(_, group_id)| group_bytes.contains_key(*group_id))
-                .map(|(entry, _)| entry.plan.key.clone())
-                .collect()
-        };
-        return BatchExecution::FallbackToPrimary {
-            batch_bytes,
-            primary_batch_bytes,
-            route_bytes,
-            batch_requests: 1,
-            // Partial, it leaves the primary little time: only an answer of its
-            // own may count against it.
-            batch_answers: u32::from(!partial),
-            batch_events: meter.events.into_inner(),
-            rate_limited: meter.rate_limited.into_inner(),
-            observed_cap: learned_cap,
-            suppression: BatchSuppression::Units(suppressed_units),
-        };
-    }
-
-    // Proven complete, or a reply that ran out of time while its events were
-    // still arriving. That one proves nothing: every route keeps its own events
-    // of it and asks for a narrower window next time.
-    let narrowed = partial.then(|| {
-        narrowed_width(
-            SweepRange {
-                since: query_since,
-                until: query_until,
-            },
-            &events,
-        )
-    });
-    // Strictly demux events to their matching `#h` route.
-    let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
-    let mut by_group: BTreeMap<[u8; 32], Vec<Event>> = nostr_group_ids
-        .iter()
-        .copied()
-        .map(|id| (id, Vec::new()))
-        .collect();
-    for event in events {
-        let at = event.created_at.as_secs();
-        if at < query_since || at > query_until {
-            continue;
-        }
-        for group_id in matching_group_h_tags(&event, &wanted) {
-            if let Some(bucket) = by_group.get_mut(&group_id) {
-                bucket.push(event.clone());
-            }
-        }
-    }
-
-    let cap_for_growth = caps.max_limit.or(batch_observed_cap).unwrap_or(0);
-    let grows = (received_u32 == 0 || asked.elapsed() < policy.sweep.slow_answer)
-        && u64::from(received_u32) * u64::from(policy.sweep.grow_below.max(1))
-            < u64::from(cap_for_growth)
-        || received_u32 == 0;
-
-    let mut routes = Vec::with_capacity(entries.len());
-    let mut raw_weights = Vec::with_capacity(entries.len());
-    for (entry, group_id) in entries.iter().zip(nostr_group_ids) {
-        let mut covered: Vec<RecoveryCoverageRange> = entry
-            .plan
-            .ranges
-            .iter()
-            .filter_map(|range| {
-                let since = range.since.max(query_since);
-                let until = range.until.min(query_until);
-                (since <= until).then_some(RecoveryCoverageRange {
-                    since_seconds: since,
-                    until_seconds: until,
-                })
-            })
-            .collect();
-        let mut matched: Vec<Event> = by_group
-            .remove(&group_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|event| {
-                let at = event.created_at.as_secs();
-                covered
-                    .iter()
-                    .any(|range| at >= range.since_seconds && at <= range.until_seconds)
-            })
-            .collect();
-        matched.sort_by_key(|event| (event.created_at, event.id));
-        matched.dedup_by_key(|event| event.id);
-        let events_fetched = matched.len() as u64;
-        if partial {
-            covered.clear();
-        }
-        let proved_seconds = covered
-            .iter()
-            .map(|range| range.until_seconds - range.since_seconds + 1)
-            .fold(0u64, u64::saturating_add);
-        let proved_events = if partial { 0 } else { events_fetched };
-        raw_weights.push(event_bytes(&matched));
-
-        let deliveries = route_events(host, &entry.plan.key.relay, matched).await;
-
-        let delta = if let Some(narrowed) = narrowed {
-            narrowed.min(entry.plan.delta)
-        } else if grows {
-            entry
+        members.push(BatchMember {
+            id: nostr_group_id,
+            remaining: entry
                 .plan
-                .delta
-                .saturating_mul(2)
-                .min(policy.sweep.max_delta.max(1))
-                .max(entry.plan.delta)
-        } else {
-            entry.plan.delta
-        };
-
-        routes.push(BatchRouteStage {
-            deliveries,
-            covered,
+                .ranges
+                .iter()
+                .map(|range| RecoveryCoverageRange {
+                    since_seconds: range.since,
+                    until_seconds: range.until,
+                })
+                .collect(),
+            covered: Vec::new(),
+            deliveries: Some(Vec::new()),
+            events: 0,
             fetched_bytes: 0,
-            proved_seconds,
-            proved_events,
-            events_fetched,
-            delta,
-            observed_cap: entry.plan.observed_cap,
-            end: match cut {
-                Some(end) => end,
-                None if partial => SweepEnd::PartialReply,
-                None => SweepEnd::Finished,
-            },
+            uncovered_bytes: 0,
+            proved_events: 0,
+            delta: entry.plan.delta,
+            requests: 0,
+            answers: 0,
+            end: SweepEnd::Finished,
+            partial: false,
         });
     }
 
-    for (route, bytes) in routes
-        .iter_mut()
-        .zip(allocate_batch_bytes(batch_bytes, &raw_weights))
-    {
-        route.fetched_bytes = bytes;
+    let mut window = SweepRange {
+        since: query_since,
+        until: query_until,
+    };
+    let mut suppression = BatchSuppression::None;
+    // The cap a later reply showed on a relay that publishes none.
+    let mut later_cap = None;
+    let mut first = true;
+    loop {
+        let asked: Vec<usize> = (0..members.len())
+            .filter(|&index| first || members[index].owes_in(window))
+            .collect();
+        if asked.is_empty() {
+            break;
+        }
+        let started = Instant::now();
+        let batch_bytes = || meter.bytes.load(Ordering::Relaxed);
+        let read_before = batch_bytes();
+        let reply = ask_batch(
+            &metered,
+            asked.iter().map(|&index| members[index].id).collect(),
+            window,
+            limit,
+            batch_observed_cap,
+            deadline,
+            cancel,
+        )
+        .await;
+        let reply_bytes = batch_bytes() - read_before;
+        if !matches!(reply, BatchReply::Unsupported) {
+            for &index in &asked {
+                members[index].requests += 1;
+            }
+        }
+        let (events, received, proven, cut) = match reply {
+            BatchReply::Answered {
+                events,
+                received,
+                proven: true,
+                ..
+            } => (events, received, true, None),
+            // One second cannot narrow: it says which routes are too much for a
+            // batch. A preempted one says nothing, so what came is kept and
+            // they stay in it.
+            BatchReply::Partial { events, cut }
+                if !first || window.since < window.until || cut == Some(SweepEnd::Cancelled) =>
+            {
+                (events, 0, false, cut)
+            }
+            // Capped / truncated / saturated / unproven: NEVER certify any second.
+            reply @ (BatchReply::Answered { .. } | BatchReply::Partial { .. }) => {
+                let (events, answered, learned_cap) = match reply {
+                    BatchReply::Answered {
+                        events,
+                        received,
+                        more,
+                        ..
+                    } => {
+                        let unknown = !more && caps.max_limit.is_none();
+                        (events, true, unknown.then_some(received))
+                    }
+                    BatchReply::Partial { events, .. } => (events, false, None),
+                    _ => unreachable!("matched above"),
+                };
+                let units = overfull_units(entries, &members, &asked, &events);
+                let shares = if first || !events.is_empty() {
+                    reply_route_shares(&members, &asked, &events, reply_bytes)
+                } else {
+                    vec![0; asked.len()]
+                };
+                for (&index, share) in asked.iter().zip(shares) {
+                    let member = &mut members[index];
+                    member.answers += u32::from(answered);
+                    let wanted = BTreeSet::from([member.id]);
+                    member.events += events
+                        .iter()
+                        .filter(|event| !matching_group_h_tags(event, &wanted).is_empty())
+                        .count() as u64;
+                    member.fetched_bytes = member.fetched_bytes.saturating_add(share);
+                    if !first {
+                        member.uncovered_bytes = member.uncovered_bytes.saturating_add(share);
+                    }
+                }
+                if !first {
+                    suppression = BatchSuppression::Units(units);
+                    later_cap = learned_cap;
+                    break;
+                }
+                let batch_bytes = batch_bytes();
+                let shares: Vec<u64> = members.iter().map(|m| m.fetched_bytes).collect();
+                return BatchExecution::FallbackToPrimary {
+                    batch_bytes,
+                    primary_batch_bytes: shares.first().copied().unwrap_or(0),
+                    route_bytes: entries
+                        .iter()
+                        .zip(shares)
+                        .filter(|(_, bytes)| *bytes > 0)
+                        .map(|(entry, bytes)| (entry.plan.key.route.clone(), bytes))
+                        .collect(),
+                    batch_requests: 1,
+                    // Partial, it leaves the primary little time: only an answer
+                    // of its own may count against it.
+                    batch_answers: u32::from(answered),
+                    batch_events: meter.events.into_inner(),
+                    rate_limited: meter.rate_limited.into_inner(),
+                    observed_cap: learned_cap,
+                    suppression: BatchSuppression::Units(units),
+                };
+            }
+            BatchReply::Unsupported if first => {
+                return BatchExecution::fallback_without_answer(
+                    batch_bytes(),
+                    0,
+                    BatchSuppression::None,
+                );
+            }
+            BatchReply::Closed(_) if first => {
+                return BatchExecution::fallback_without_answer(
+                    batch_bytes(),
+                    1,
+                    BatchSuppression::Relay,
+                );
+            }
+            BatchReply::Failed { end, rate_limited } if first => {
+                return BatchExecution::RelayFailed {
+                    end,
+                    batch_bytes: batch_bytes(),
+                    batch_requests: 1,
+                    rate_limited,
+                };
+            }
+            BatchReply::Unsupported => break,
+            BatchReply::Closed(reason) => {
+                if asked.len() >= 2 && reason.0 != Some(TransportEndpointRejectionCategory::Blocked)
+                {
+                    suppression = BatchSuppression::Relay;
+                }
+                break;
+            }
+            BatchReply::Failed { end, .. } => {
+                // The progress so far clears the relay's rate limit, so what
+                // comes next would be asked at once.
+                if end == SweepEnd::RateLimited {
+                    let until = Instant::now() + policy.sweep.rate_limit_backoff;
+                    tokio::select! {
+                        () = cancel.cancelled() => {}
+                        () = tokio::time::sleep_until(until.min(deadline)) => {}
+                    }
+                }
+                break;
+            }
+        };
+
+        let quick = started.elapsed() < policy.sweep.slow_answer;
+        let small = u64::from(received) * u64::from(policy.sweep.grow_below.max(1))
+            < u64::from(cap_for_growth);
+        let grows = received == 0 || (quick && small);
+        if !proven && window.since == window.until && cut != Some(SweepEnd::Cancelled) {
+            suppression =
+                BatchSuppression::Units(overfull_units(entries, &members, &asked, &events));
+        }
+        // A reply that ran out of time while its events were still arriving
+        // proves nothing: every route keeps its own events of it and asks for a
+        // narrower window next time.
+        let shares = if first || !events.is_empty() {
+            reply_route_shares(&members, &asked, &events, reply_bytes)
+        } else {
+            vec![0; asked.len()]
+        };
+        let narrowed = (!proven).then(|| narrowed_width(window, &events));
+        let mut routed = true;
+        for (&index, share) in asked.iter().zip(shares) {
+            let member = &mut members[index];
+            // One that the quantum's end cut is no answer.
+            member.answers += u32::from(cut.is_none());
+            member.partial = !proven;
+            member.fetched_bytes = member.fetched_bytes.saturating_add(share);
+            let member_routed = member
+                .take(host, &primary.key.relay, window, &events, proven, first)
+                .await;
+            if !first && (!proven || !member_routed) {
+                member.uncovered_bytes = member.uncovered_bytes.saturating_add(share);
+            }
+            routed &= member_routed;
+            if let Some(narrowed) = narrowed {
+                member.delta = narrowed.min(member.delta);
+                if first {
+                    member.end = cut.unwrap_or(SweepEnd::PartialReply);
+                }
+            } else if grows {
+                member.delta = member
+                    .delta
+                    .saturating_mul(2)
+                    .min(policy.sweep.max_delta.max(1))
+                    .max(member.delta);
+            }
+        }
+
+        let kept: u64 = members.iter().map(|member| member.events).sum();
+        if !proven || !routed || !grows || !quick || kept >= u64::from(limit) {
+            break;
+        }
+        let heads: Vec<_> = members
+            .iter()
+            .filter_map(|member| Some((*member.remaining.first()?, member.delta)))
+            .collect();
+        let Some(next) = next_batch_window(&heads) else {
+            break;
+        };
+        window = next;
+        first = false;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep_until(deadline) => break,
+            () = tokio::time::sleep_until(started + policy.sweep.min_request_interval) => {}
+        }
+    }
+
+    let batch_bytes = meter.bytes.into_inner();
+    let mut routes = Vec::with_capacity(entries.len());
+    for (entry, member) in entries.iter().zip(members) {
+        routes.push(BatchRouteStage {
+            requests: member.requests,
+            answers: member.answers,
+            fetched_bytes: member.fetched_bytes,
+            proved_seconds: member
+                .covered
+                .iter()
+                .map(|range| range.until_seconds - range.since_seconds + 1)
+                .fold(0u64, u64::saturating_add),
+            covered: member.covered,
+            proved_events: member.proved_events,
+            uncovered_bytes: member.uncovered_bytes,
+            events_fetched: member.events,
+            deliveries: member.deliveries,
+            delta: member.delta,
+            observed_cap: entry.plan.observed_cap.max(later_cap),
+            end: member.end,
+            partial: member.partial,
+        });
     }
 
     BatchExecution::Proven {
         batch_bytes,
         routes,
+        suppression,
     }
 }
 
@@ -989,7 +1300,7 @@ fn matching_group_h_tags(event: &Event, wanted: &BTreeSet<[u8; 32]>) -> Vec<[u8;
 /// batch's wire total and per-route shares via
 /// `SqliteAppStorage::charge_recovery_batch_bytes`, so `stage_recovery_slice`
 /// receives `fetched_bytes = 0` while `report.fetched_bytes` still carries this
-/// route's share for low-yield pacing and audit reporting.
+/// route's share for low-yield pacing, without its `uncovered_bytes`.
 pub(super) fn stage_and_settle_batch_route(
     turn: &WorkerTurn<'_>,
     plan: &SweepPlan,
@@ -1010,19 +1321,19 @@ pub(super) fn stage_and_settle_batch_route(
     };
     let mut report = QuantumReport {
         end: staged_input.end,
-        requests: 1,
-        answers: staged_input.answers(),
-        partial: staged_input.end != SweepEnd::Finished,
+        requests: staged_input.requests,
+        answers: staged_input.answers,
+        partial: staged_input.partial,
         rate_limited: false,
         unstaged_bytes: 0,
-        fetched_bytes,
+        fetched_bytes: fetched_bytes.saturating_sub(staged_input.uncovered_bytes),
         newly_covered_seconds: 0,
         proved_seconds: staged_input.proved_seconds,
         proved_events: staged_input.proved_events,
         events_fetched: staged_input.events_fetched,
         events_staged: 0,
-        // A partial batch for a single second gets here only when it was
-        // preempted, which counts against no route.
+        // A batch whose first reply was a partial one for a single second gets
+        // here only when it was preempted, which counts against no route.
         asked: plan.delta,
         delta: staged_input.delta,
         observed_cap: staged_input.observed_cap,
@@ -1498,10 +1809,14 @@ mod tests {
             foreground: false,
         };
         let staged_input = BatchRouteStage {
+            requests: 1,
+            answers: 1,
             end: SweepEnd::Finished,
+            partial: false,
             deliveries: Some(Vec::new()),
             covered: vec![range(500, 509), range(520, 529)],
             fetched_bytes: 0,
+            uncovered_bytes: 0,
             proved_seconds: 20,
             proved_events: 0,
             events_fetched: 0,

@@ -1860,6 +1860,10 @@ impl<H: RunnerHost> LaneContext<H> {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lane metadata, entries, audits, bytes, routes, suppression and start are distinct inputs"
+    )]
     async fn settle_proven_batch(
         &self,
         meta: LaneMeta,
@@ -1867,6 +1871,7 @@ impl<H: RunnerHost> LaneContext<H> {
         audits: Vec<Option<audit::FetchAudit>>,
         batch_bytes: u64,
         staged_routes: Vec<quantum::BatchRouteStage>,
+        suppression: quantum::BatchSuppression,
         started: Instant,
     ) -> LaneOutcome {
         let policy = self.policy;
@@ -1927,9 +1932,9 @@ impl<H: RunnerHost> LaneContext<H> {
                 let fallback_for =
                     |staged_input: &quantum::BatchRouteStage| quantum::QuantumReport {
                         end: SweepEnd::SinkFailed,
-                        requests: 1,
-                        answers: staged_input.answers(),
-                        partial: staged_input.end != SweepEnd::Finished,
+                        requests: staged_input.requests,
+                        answers: staged_input.answers,
+                        partial: staged_input.partial,
                         rate_limited: false,
                         unstaged_bytes: 0,
                         fetched_bytes: staged_input.fetched_bytes,
@@ -2021,13 +2026,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     .await;
             }
         }
-        let outcome = LaneOutcome::ran_units(
-            meta,
-            settled_units,
-            true,
-            false,
-            quantum::BatchSuppression::None,
-        );
+        let outcome = LaneOutcome::ran_units(meta, settled_units, true, false, suppression);
         if let LaneResult::Ran { primary, .. } = &outcome.result {
             tracing::debug!(
                 target: TARGET,
@@ -2507,6 +2506,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 quantum::BatchExecution::Proven {
                     batch_bytes,
                     routes: staged_routes,
+                    suppression,
                 } => {
                     return self
                         .settle_proven_batch(
@@ -2515,6 +2515,7 @@ impl<H: RunnerHost> LaneContext<H> {
                             audits,
                             batch_bytes,
                             staged_routes,
+                            suppression,
                             started,
                         )
                         .await;
