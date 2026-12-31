@@ -47,18 +47,12 @@ use cgka_traits::storage::StorageError;
 use nostr::event::Event;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};
-#[cfg(test)]
-use nostr::prelude::PublicKey;
 use nostr::prelude::{EventId, Filter, Kind, RelayUrl};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use transport_nostr::{PublicEventFetch, RelayEndpointPolicy, RelaySafetyPolicy, canonical_relay};
 use transport_nostr_peeler::EventVersion;
-#[cfg(test)]
-use transport_nostr_peeler::NostrTransportEvent;
 use url::Url;
 
-#[cfg(test)]
-use super::published_records::relay_list_state_from_event;
 use super::resources::{DirectoryAccount, DirectoryResources};
 use super::search::SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR;
 use super::{Directory, unix_now_seconds};
@@ -82,10 +76,6 @@ const MAX_QUERY_RELAYS: usize = 6;
 /// Endpoints in the supplementary query: every discovery indexer first, then
 /// author write relays in the room left.
 const MAX_SUPPLEMENTARY_RELAYS: usize = 8;
-/// Kind-10002 versions each indexer returns for one author's relay list: the
-/// newest. The read's shared buffer holds one per indexer it asks.
-#[cfg(test)]
-const AUTHOR_RELAY_LIST_EVENTS_PER_INDEXER: usize = 1;
 /// Replies one relay may send for a filter without a limit. Every preview
 /// filter sets one; this only bounds a filter that might not.
 const MAX_FETCHED_EVENTS: usize = 64;
@@ -125,28 +115,6 @@ enum Target {
     Coordinate(Coordinate),
 }
 
-#[derive(Clone, Debug)]
-struct Reference {
-    target: Target,
-    #[cfg(test)]
-    relay_hints: Vec<TransportEndpoint>,
-    /// An `nevent` author hint for supplementary NIP-65 write-relay routing; it
-    /// never decides which event is admitted or which deletions count.
-    #[cfg(test)]
-    author_hint: Option<PublicKey>,
-}
-
-#[cfg(test)]
-impl Reference {
-    /// Whose NIP-65 write relays the supplementary query may ask.
-    fn routing_author(&self) -> Option<PublicKey> {
-        match &self.target {
-            Target::Coordinate(coordinate) => Some(coordinate.public_key),
-            Target::EventId(_) => self.author_hint,
-        }
-    }
-}
-
 fn first_d_tag(event: &Event) -> &str {
     event
         .tags
@@ -164,24 +132,13 @@ fn has_tag(event: &Event, name: &str, value: &str) -> bool {
     })
 }
 
-fn parse_reference(raw: &str) -> Option<Reference> {
+fn parse_reference(raw: &str) -> Option<Target> {
     let decoded = decode_reference(raw, ReferenceContext::Event).ok()?;
-    let target = match decoded.target {
-        ReferenceTarget::Event(id) => Target::EventId(id),
-        ReferenceTarget::Coordinate(coordinate) => Target::Coordinate(coordinate),
-        ReferenceTarget::Identity(_) => return None,
-    };
-    Some(Reference {
-        target,
-        #[cfg(test)]
-        relay_hints: decoded
-            .relay_hints
-            .iter()
-            .map(|relay| TransportEndpoint(relay.to_string()))
-            .collect(),
-        #[cfg(test)]
-        author_hint: decoded.author_hint,
-    })
+    match decoded.target {
+        ReferenceTarget::Event(id) => Some(Target::EventId(id)),
+        ReferenceTarget::Coordinate(coordinate) => Some(Target::Coordinate(coordinate)),
+        ReferenceTarget::Identity(_) => None,
+    }
 }
 
 impl Target {
@@ -903,7 +860,7 @@ impl<R: DirectoryResources> Directory<R> {
         }
         let keys = references
             .iter()
-            .map(|reference| parse_reference(reference).map(|parsed| parsed.target.cache_key()))
+            .map(|reference| parse_reference(reference).map(|target| target.cache_key()))
             .collect::<Vec<_>>();
         let mut found = HashMap::new();
         let mut unique = Vec::with_capacity(keys.len());
@@ -992,10 +949,10 @@ impl<R: DirectoryResources> Directory<R> {
             reference: reference.to_owned(),
             preview,
         };
-        let Some(parsed) = parse_reference(reference) else {
+        let Some(target) = parse_reference(reference) else {
             return Ok(read(PublicEventPreview::Unsupported));
         };
-        let key = parsed.target.cache_key();
+        let key = target.cache_key();
         let stored = {
             let resources = self.resources.clone();
             let account = account.clone();
@@ -1011,7 +968,7 @@ impl<R: DirectoryResources> Directory<R> {
             read(stored.map_or(PublicEventPreview::Missing, Stored::preview))
         };
         let cooldown_key = format!("{}\n{key}", account.label);
-        if !needs_refresh(&parsed.target, stored.as_ref(), unix_now_seconds())
+        if !needs_refresh(&target, stored.as_ref(), unix_now_seconds())
             || self.public_event_refresh_cooling_down(&cooldown_key)
         {
             return Ok(current(stored.as_ref()));
@@ -1021,14 +978,14 @@ impl<R: DirectoryResources> Directory<R> {
             .as_ref()
             .and_then(|stored| stored.row.event.as_deref());
         let (fetched, relays) = self
-            .fetch_public_event_reference(&parsed, stored_event, discovery_indexers)
+            .fetch_public_event_reference(&target, stored_event, discovery_indexers)
             .await;
         // One follow-up asks the verified author about deletions the first
         // query could not attribute, on every relay queried so far. If it does
         // not finish, nothing it should have covered is confirmed.
         let fetched = match fetched {
             Ok(mut fetched) => {
-                let filters = follow_up_deletions(&parsed.target, stored_event, &fetched.events);
+                let filters = follow_up_deletions(&target, stored_event, &fetched.events);
                 if !filters.is_empty() {
                     let max_events = read_capacity(&relays, &filters);
                     match self
@@ -1056,7 +1013,6 @@ impl<R: DirectoryResources> Directory<R> {
 
         let resources = self.resources.clone();
         let account = account.clone();
-        let target = parsed.target;
         let preview = blocking_directory_task(move || {
             // The account may have been removed or replaced during the fetch.
             if resources.account_id_for_label(&account.label)? != account.account_id_hex {
@@ -1096,21 +1052,18 @@ impl<R: DirectoryResources> Directory<R> {
     }
 
     /// The first query, then, only when it finished without the target, one
-    /// supplementary query to the discovery indexers and the author's write
-    /// relays. Returns the merged fetch and every relay queried, for the
-    /// deletion follow-up.
+    /// supplementary query to the configured discovery indexers. Returns the
+    /// merged fetch and every relay queried, for the deletion follow-up.
     ///
     /// The merged fetch is complete only when every query it took was. A
-    /// supplementary query that fails or stays partial never confirms absence,
-    /// and neither does skipping an author route whose relay list could not be
-    /// read in full.
+    /// supplementary query that fails or stays partial never confirms absence.
     async fn fetch_public_event_reference(
         &self,
-        parsed: &Reference,
+        target: &Target,
         stored_event: Option<&Event>,
         discovery_indexers: &[TransportEndpoint],
     ) -> (Result<Fetched, String>, Vec<TransportEndpoint>) {
-        let filters = parsed.target.filters(stored_event);
+        let filters = target.filters(stored_event);
         let relays = self.public_event_query_relays();
         let first = self
             .relay_plane
@@ -1121,12 +1074,10 @@ impl<R: DirectoryResources> Directory<R> {
             )
             .await
             .map(Fetched::from);
-        if first.as_ref().is_ok_and(|first| {
-            first
-                .events
-                .iter()
-                .any(|event| parsed.target.matches(event))
-        }) {
+        if first
+            .as_ref()
+            .is_ok_and(|first| first.events.iter().any(|event| target.matches(event)))
+        {
             return (first, relays);
         }
 
@@ -1162,86 +1113,6 @@ impl<R: DirectoryResources> Directory<R> {
             }
         };
         (merged, queried)
-    }
-
-    #[cfg(test)]
-    async fn public_event_author_relays(
-        &self,
-        author: Option<PublicKey>,
-        discovery_indexers: &[TransportEndpoint],
-    ) -> (Vec<TransportEndpoint>, bool) {
-        let Some(author) = author else {
-            return (Vec::new(), true);
-        };
-        // The cache read opens account caches and takes their SQLite locks, so
-        // it runs on a blocking thread: lock contention must not park a Tokio
-        // worker. A failed read is treated as uncached.
-        let directory = self.clone();
-        let author_hex = author.to_hex();
-        let cached =
-            blocking_directory_task(move || directory.cached_relay_list_status(&author_hex)).await;
-        if let Ok(cached) = cached
-            && cached.nip65.created_at > 0
-        {
-            return (
-                self.safe_author_write_relays(cached.nip65.write_relays),
-                true,
-            );
-        }
-        let mut indexers = distinct_relays(
-            self.relay_plane.retain_safe_discovered_endpoints(
-                discovery_indexers.to_vec(),
-                "public event indexer",
-            ),
-            &[],
-        );
-        indexers.truncate(MAX_SUPPLEMENTARY_RELAYS);
-        if indexers.is_empty() {
-            return (Vec::new(), true);
-        }
-        // Room for every indexer's reply keeps distinct current versions on
-        // different indexers from looking like a partial read; a relay that
-        // ignores the limit still does.
-        let filters = vec![
-            Filter::new()
-                .kind(Kind::RelayList)
-                .author(author)
-                .limit(AUTHOR_RELAY_LIST_EVENTS_PER_INDEXER),
-        ];
-        let max_events = read_capacity(&indexers, &filters);
-        let read = self
-            .relay_plane
-            .fetch_public_events(indexers, filters, max_events)
-            .await;
-        let read = match read {
-            Ok(read) if read.complete => read,
-            _ => return (Vec::new(), false),
-        };
-        // As everywhere in the directory, a version dated past the allowed
-        // clock skew is not current and cannot outrank one that is.
-        let max_created_at = self.directory_freshness().max_created_at;
-        let newest = read
-            .events
-            .iter()
-            .filter(|event| event.kind == Kind::RelayList && event.pubkey == author)
-            .filter(|event| event.created_at.as_secs() <= max_created_at)
-            .max_by_key(|event| EventVersion::from(*event));
-        let write_relays = newest
-            .and_then(|event| NostrTransportEvent::from_nostr_event(event).ok())
-            .and_then(|event| relay_list_state_from_event(&event))
-            .map(|state| state.write_relays)
-            .unwrap_or_default();
-        (self.safe_author_write_relays(write_relays), true)
-    }
-
-    /// An author's write relays are their own published data: each one passes
-    /// the discovered-endpoint safety rule, and one bad entry drops only itself.
-    #[cfg(test)]
-    fn safe_author_write_relays(&self, relays: Vec<String>) -> Vec<TransportEndpoint> {
-        self.relay_plane.retain_safe_discovered_endpoints(
-            relays.into_iter().map(TransportEndpoint).collect(),
-            "public event author write relay",
-        )
     }
 
     /// The supplementary query's endpoints: every safe discovery indexer, then
