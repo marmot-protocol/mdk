@@ -276,6 +276,27 @@ fn map_ineligible_reason_to_audit(
     }
 }
 
+fn terminal_failure_phase(trigger_kind: SiblingRecoveryTriggerKind) -> SiblingRecoveryEpisodePhase {
+    if trigger_kind == SiblingRecoveryTriggerKind::Unrecoverable {
+        SiblingRecoveryEpisodePhase::FallbackNip59
+    } else {
+        SiblingRecoveryEpisodePhase::Failed
+    }
+}
+
+fn mark_episode_healed(
+    storage: &storage_sqlite::SqliteAppStorage,
+    episode: &mut SiblingRecoveryEpisodeRecord,
+    now: u64,
+) -> Result<(), AppError> {
+    episode.phase = SiblingRecoveryEpisodePhase::Healed;
+    episode.pending_offer_welcome_id_hex = None;
+    episode.updated_at = now;
+    storage.put_sibling_recovery_episode(episode)?;
+    let _ = storage.delete_sibling_recovery_auto_state(&episode.group_id_hex);
+    Ok(())
+}
+
 fn episode_to_public_status(record: &SiblingRecoveryEpisodeRecord) -> SiblingChatRecoveryStatus {
     let state = match record.phase {
         SiblingRecoveryEpisodePhase::Probing => SiblingChatRecoveryState::Probing,
@@ -566,6 +587,39 @@ impl AppClient {
             None,
             outcome_reason,
         );
+    }
+
+    fn record_requester_grant_audit(
+        &self,
+        group_id: &GroupId,
+        episode: &SiblingRecoveryEpisodeRecord,
+        stage: SiblingRecoveryStage,
+        missing_own_count: Option<u64>,
+        outcome_reason: Option<SiblingRecoveryReason>,
+    ) {
+        self.record_sibling_recovery_audit(
+            group_id,
+            SiblingRecoveryRole::Requester,
+            stage,
+            Some(map_trigger_to_audit(episode.trigger_kind)),
+            Some(episode.request_id),
+            Some(episode.grant_corroborated),
+            Some(episode.grant_allow_auto_install),
+            missing_own_count,
+            outcome_reason,
+        );
+    }
+
+    fn abandon_episode_grant_key_package(
+        &mut self,
+        group_id: &GroupId,
+        episode: &SiblingRecoveryEpisodeRecord,
+    ) {
+        if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
+            let _ = self
+                .runtime
+                .abandon_sibling_recovery_key_package(group_id, kp_ref);
+        }
     }
 
     /// Explicitly request trusted device-group sibling chat healing (`kind 479`)
@@ -922,11 +976,7 @@ impl AppClient {
                 Ok(true)
             }
             Ok(false) => {
-                episode.phase = if trigger_kind == SiblingRecoveryTriggerKind::Unrecoverable {
-                    SiblingRecoveryEpisodePhase::FallbackNip59
-                } else {
-                    SiblingRecoveryEpisodePhase::Failed
-                };
+                episode.phase = terminal_failure_phase(trigger_kind);
                 episode.updated_at = self.wall_now_seconds();
                 storage.put_sibling_recovery_episode(&episode)?;
                 self.sync_sibling_recovery_nip59_deferrals()?;
@@ -947,11 +997,7 @@ impl AppClient {
             Err(error) => {
                 // Epoch unsettled/mismatch before encryption: mark failed cleanly
                 // so a retry or NIP-59 fallback isn't wedged by a probe never sent.
-                episode.phase = if trigger_kind == SiblingRecoveryTriggerKind::Unrecoverable {
-                    SiblingRecoveryEpisodePhase::FallbackNip59
-                } else {
-                    SiblingRecoveryEpisodePhase::Failed
-                };
+                episode.phase = terminal_failure_phase(trigger_kind);
                 episode.updated_at = self.wall_now_seconds();
                 let _ = storage.put_sibling_recovery_episode(&episode);
                 let _ = self.sync_sibling_recovery_nip59_deferrals();
@@ -1472,11 +1518,7 @@ impl AppClient {
             }
             let marked = self.mark_confirmed_missing_fork_own_messages(&group_id, &episode)?;
             self.history_recovery.clear_recovered_group(&group_id);
-            episode.phase = SiblingRecoveryEpisodePhase::Healed;
-            episode.pending_offer_welcome_id_hex = None;
-            episode.updated_at = now;
-            storage.put_sibling_recovery_episode(&episode)?;
-            let _ = storage.delete_sibling_recovery_auto_state(&episode.group_id_hex);
+            mark_episode_healed(&storage, &mut episode, now)?;
             for stashed in storage.list_stashed_sibling_recovery_welcomes()? {
                 if stashed.group_id_hex == episode.group_id_hex
                     && stashed.request_id == episode.request_id
@@ -1486,14 +1528,10 @@ impl AppClient {
                 }
             }
             self.mark_recovery_status_changed(&group_id);
-            self.record_sibling_recovery_audit(
+            self.record_requester_grant_audit(
                 &group_id,
-                SiblingRecoveryRole::Requester,
+                &episode,
                 SiblingRecoveryStage::WelcomeInstalled,
-                Some(map_trigger_to_audit(episode.trigger_kind)),
-                Some(episode.request_id),
-                Some(episode.grant_corroborated),
-                Some(episode.grant_allow_auto_install),
                 Some(marked),
                 None,
             );
@@ -1512,11 +1550,7 @@ impl AppClient {
         now: u64,
     ) -> Result<(), AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
-            let _ = self
-                .runtime
-                .abandon_sibling_recovery_key_package(group_id, kp_ref);
-        }
+        self.abandon_episode_grant_key_package(group_id, episode);
         let still_unrecoverable = matches!(
             self.runtime.epoch_state(group_id),
             Some(EpochState::Unrecoverable { .. })
@@ -1531,14 +1565,10 @@ impl AppClient {
         episode.updated_at = now;
         storage.put_sibling_recovery_episode(episode)?;
         self.mark_recovery_status_changed(group_id);
-        self.record_sibling_recovery_audit(
+        self.record_requester_grant_audit(
             group_id,
-            SiblingRecoveryRole::Requester,
+            episode,
             SiblingRecoveryStage::Failed,
-            Some(map_trigger_to_audit(episode.trigger_kind)),
-            Some(episode.request_id),
-            Some(episode.grant_corroborated),
-            Some(episode.grant_allow_auto_install),
             None,
             Some(SiblingRecoveryReason::BranchMoved),
         );
@@ -1623,28 +1653,15 @@ impl AppClient {
             if let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)?
                 && episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation
             {
-                if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
-                    let _ = self
-                        .runtime
-                        .abandon_sibling_recovery_key_package(&group_id, kp_ref);
-                }
-                episode.phase = if episode.trigger_kind == SiblingRecoveryTriggerKind::Unrecoverable
-                {
-                    SiblingRecoveryEpisodePhase::FallbackNip59
-                } else {
-                    SiblingRecoveryEpisodePhase::Failed
-                };
+                self.abandon_episode_grant_key_package(&group_id, &episode);
+                episode.phase = terminal_failure_phase(episode.trigger_kind);
                 episode.pending_offer_welcome_id_hex = None;
                 episode.updated_at = now;
                 storage.put_sibling_recovery_episode(&episode)?;
-                self.record_sibling_recovery_audit(
+                self.record_requester_grant_audit(
                     &group_id,
-                    SiblingRecoveryRole::Requester,
+                    &episode,
                     SiblingRecoveryStage::Expired,
-                    Some(map_trigger_to_audit(episode.trigger_kind)),
-                    Some(episode.request_id),
-                    Some(episode.grant_corroborated),
-                    Some(episode.grant_allow_auto_install),
                     None,
                     Some(SiblingRecoveryReason::Expired),
                 );
@@ -2321,13 +2338,7 @@ impl AppClient {
                     {
                         Ok(pair) => pair,
                         Err(_) => {
-                            episode.phase = if episode.trigger_kind
-                                == SiblingRecoveryTriggerKind::Unrecoverable
-                            {
-                                SiblingRecoveryEpisodePhase::FallbackNip59
-                            } else {
-                                SiblingRecoveryEpisodePhase::Failed
-                            };
+                            episode.phase = terminal_failure_phase(episode.trigger_kind);
                             episode.updated_at = now;
                             storage.put_sibling_recovery_episode(&episode)?;
                             self.mark_recovery_status_changed(&group_id);
@@ -2357,13 +2368,7 @@ impl AppClient {
                             } else {
                                 SiblingRecoveryReason::SourceMismatch
                             };
-                            episode.phase = if episode.trigger_kind
-                                == SiblingRecoveryTriggerKind::Unrecoverable
-                            {
-                                SiblingRecoveryEpisodePhase::FallbackNip59
-                            } else {
-                                SiblingRecoveryEpisodePhase::Failed
-                            };
+                            episode.phase = terminal_failure_phase(episode.trigger_kind);
                             episode.updated_at = now;
                             storage.put_sibling_recovery_episode(&episode)?;
                             self.mark_recovery_status_changed(&group_id);
@@ -2402,26 +2407,20 @@ impl AppClient {
                     storage.put_sibling_recovery_episode(&episode)?;
                     self.mark_recovery_status_changed(&group_id);
 
-                    self.record_sibling_recovery_audit(
+                    let confirmed_missing_count =
+                        Some(classification.confirmed_missing_ids_hex.len() as u64);
+                    self.record_requester_grant_audit(
                         &group_id,
-                        SiblingRecoveryRole::Requester,
+                        &episode,
                         SiblingRecoveryStage::SettleClosed,
-                        Some(map_trigger_to_audit(episode.trigger_kind)),
-                        Some(episode.request_id),
-                        Some(winner.corroborated_by_other_account),
-                        Some(allow_auto_install),
-                        Some(classification.confirmed_missing_ids_hex.len() as u64),
+                        confirmed_missing_count,
                         None,
                     );
-                    self.record_sibling_recovery_audit(
+                    self.record_requester_grant_audit(
                         &group_id,
-                        SiblingRecoveryRole::Requester,
+                        &episode,
                         SiblingRecoveryStage::GrantIssued,
-                        Some(map_trigger_to_audit(episode.trigger_kind)),
-                        Some(episode.request_id),
-                        Some(winner.corroborated_by_other_account),
-                        Some(allow_auto_install),
-                        Some(classification.confirmed_missing_ids_hex.len() as u64),
+                        confirmed_missing_count,
                         None,
                     );
 
@@ -2431,32 +2430,20 @@ impl AppClient {
                 SiblingRecoveryEpisodePhase::Granted => {
                     let deadline = episode.grant_expires_at.unwrap_or(episode.expires_at);
                     if now >= deadline {
-                        if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
-                            let _ = self
-                                .runtime
-                                .abandon_sibling_recovery_key_package(&group_id, kp_ref);
-                        }
-                        episode.phase =
-                            if episode.trigger_kind == SiblingRecoveryTriggerKind::Unrecoverable {
-                                SiblingRecoveryEpisodePhase::FallbackNip59
-                            } else {
-                                SiblingRecoveryEpisodePhase::Failed
-                            };
+                        self.abandon_episode_grant_key_package(&group_id, &episode);
+                        episode.phase = terminal_failure_phase(episode.trigger_kind);
                         episode.updated_at = now;
                         storage.put_sibling_recovery_episode(&episode)?;
                         self.mark_recovery_status_changed(&group_id);
-                        self.record_sibling_recovery_audit(
+                        let stage = if episode.phase == SiblingRecoveryEpisodePhase::FallbackNip59 {
+                            SiblingRecoveryStage::FallbackToNip59
+                        } else {
+                            SiblingRecoveryStage::Expired
+                        };
+                        self.record_requester_grant_audit(
                             &group_id,
-                            SiblingRecoveryRole::Requester,
-                            if episode.phase == SiblingRecoveryEpisodePhase::FallbackNip59 {
-                                SiblingRecoveryStage::FallbackToNip59
-                            } else {
-                                SiblingRecoveryStage::Expired
-                            },
-                            Some(map_trigger_to_audit(episode.trigger_kind)),
-                            Some(episode.request_id),
-                            Some(episode.grant_corroborated),
-                            Some(episode.grant_allow_auto_install),
+                            &episode,
+                            stage,
                             None,
                             Some(SiblingRecoveryReason::Expired),
                         );
@@ -2768,22 +2755,14 @@ impl AppClient {
                 self.pending_applied_sync_summary.merge(summary);
                 let marked = self.mark_confirmed_missing_fork_own_messages(group_id, episode)?;
                 self.history_recovery.clear_recovered_group(group_id);
-                episode.phase = SiblingRecoveryEpisodePhase::Healed;
-                episode.pending_offer_welcome_id_hex = None;
-                episode.updated_at = now;
-                storage.put_sibling_recovery_episode(episode)?;
-                let _ = storage.delete_sibling_recovery_auto_state(&episode.group_id_hex);
+                mark_episode_healed(&storage, episode, now)?;
                 self.reconcile_rejoin_offer_changes(offers_before)?;
                 self.sync_sibling_recovery_nip59_deferrals()?;
                 self.mark_recovery_status_changed(group_id);
-                self.record_sibling_recovery_audit(
+                self.record_requester_grant_audit(
                     group_id,
-                    SiblingRecoveryRole::Requester,
+                    episode,
                     SiblingRecoveryStage::WelcomeInstalled,
-                    Some(map_trigger_to_audit(episode.trigger_kind)),
-                    Some(episode.request_id),
-                    Some(episode.grant_corroborated),
-                    Some(episode.grant_allow_auto_install),
                     Some(marked),
                     None,
                 );
@@ -2807,14 +2786,10 @@ impl AppClient {
                 } else {
                     SiblingRecoveryReason::AuthoredGroupMutation
                 };
-                self.record_sibling_recovery_audit(
+                self.record_requester_grant_audit(
                     group_id,
-                    SiblingRecoveryRole::Requester,
+                    episode,
                     SiblingRecoveryStage::AwaitingConfirmation,
-                    Some(map_trigger_to_audit(episode.trigger_kind)),
-                    Some(episode.request_id),
-                    Some(episode.grant_corroborated),
-                    Some(episode.grant_allow_auto_install),
                     Some(confirmed_missing.len() as u64),
                     Some(reason),
                 );
@@ -2869,21 +2844,14 @@ impl AppClient {
             episode.grant_delivery_unverified = true;
         }
         let marked = self.mark_confirmed_missing_fork_own_messages(group_id, &episode)?;
-        episode.phase = SiblingRecoveryEpisodePhase::Healed;
-        episode.pending_offer_welcome_id_hex = None;
-        episode.updated_at = self.wall_now_seconds();
-        storage.put_sibling_recovery_episode(&episode)?;
-        let _ = storage.delete_sibling_recovery_auto_state(&episode.group_id_hex);
+        let now = self.wall_now_seconds();
+        mark_episode_healed(&storage, &mut episode, now)?;
         self.sync_sibling_recovery_nip59_deferrals()?;
         self.mark_recovery_status_changed(group_id);
-        self.record_sibling_recovery_audit(
+        self.record_requester_grant_audit(
             group_id,
-            SiblingRecoveryRole::Requester,
+            &episode,
             SiblingRecoveryStage::WelcomeInstalled,
-            Some(map_trigger_to_audit(episode.trigger_kind)),
-            Some(episode.request_id),
-            Some(episode.grant_corroborated),
-            Some(episode.grant_allow_auto_install),
             Some(marked),
             None,
         );
@@ -2969,16 +2937,8 @@ impl AppClient {
         if episode.pending_offer_welcome_id_hex.as_deref() != Some(welcome_id_hex.as_str()) {
             return Ok(());
         }
-        if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
-            let _ = self
-                .runtime
-                .abandon_sibling_recovery_key_package(group_id, kp_ref);
-        }
-        episode.phase = if episode.trigger_kind == SiblingRecoveryTriggerKind::Unrecoverable {
-            SiblingRecoveryEpisodePhase::FallbackNip59
-        } else {
-            SiblingRecoveryEpisodePhase::Failed
-        };
+        self.abandon_episode_grant_key_package(group_id, &episode);
+        episode.phase = terminal_failure_phase(episode.trigger_kind);
         episode.pending_offer_welcome_id_hex = None;
         episode.updated_at = self.wall_now_seconds();
         let park_auto = (episode.trigger_kind != SiblingRecoveryTriggerKind::Unrecoverable)
