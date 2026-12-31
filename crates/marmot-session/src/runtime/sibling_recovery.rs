@@ -75,6 +75,16 @@ enum StagedExternalOutcome {
     Ineligible(SiblingRecoveryIneligibleReason),
 }
 
+#[derive(Clone, Copy)]
+struct SiblingRecoveryStageTarget<'a> {
+    group_id: &'a GroupId,
+    roster: &'a DeviceRosterV1,
+    requester_slot: DeviceSlotId,
+    probe_epoch: EpochId,
+    probe_authenticator_hash: [u8; 32],
+    grant: &'a SiblingRecoveryGrant,
+}
+
 impl<A, R, K> AccountDeviceRuntime<A, R, K>
 where
     A: TransportAdapter,
@@ -95,32 +105,32 @@ where
             .evaluate_sibling_recovery_probe(group_id, roster, requester_slot, probe)?)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "external ratchet-tree staging binds group, roster, requester slot, probed anchor, grant, upload endpoints, and inline fallback eligibility"
-    )]
+    async fn stage_sibling_recovery_grant(
+        &mut self,
+        target: SiblingRecoveryStageTarget<'_>,
+        mode: OutboundRatchetTreeMode,
+    ) -> Result<SessionSiblingRecoveryStageOutcome, SessionError> {
+        self.session
+            .stage_sibling_recovery_grant(
+                target.group_id,
+                target.roster,
+                target.requester_slot,
+                target.probe_epoch,
+                target.probe_authenticator_hash,
+                target.grant,
+                mode,
+            )
+            .await
+    }
+
     async fn stage_external_sibling_recovery_grant(
         &mut self,
-        group_id: &GroupId,
-        roster: &DeviceRosterV1,
-        requester_slot: DeviceSlotId,
-        probe_epoch: EpochId,
-        probe_authenticator_hash: [u8; 32],
-        grant: &SiblingRecoveryGrant,
+        target: SiblingRecoveryStageTarget<'_>,
         endpoints: &[String],
         allow_inline_fallback: bool,
     ) -> AccountResult<StagedExternalOutcome> {
         let ext_staged = self
-            .session
-            .stage_sibling_recovery_grant(
-                group_id,
-                roster,
-                requester_slot,
-                probe_epoch,
-                probe_authenticator_hash,
-                grant,
-                OutboundRatchetTreeMode::ExternalReference,
-            )
+            .stage_sibling_recovery_grant(target, OutboundRatchetTreeMode::ExternalReference)
             .await?;
         let ext_effects = match ext_staged {
             SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
@@ -147,7 +157,7 @@ where
         self.note_sealing_commit(ext_pending);
         let blob = self
             .ratchet_tree_custody()
-            .outbound_blob_for_commit(group_id, &ext_commit_id)?
+            .outbound_blob_for_commit(target.group_id, &ext_commit_id)?
             .ok_or_else(|| {
                 EngineError::Backend(
                     "staged external sibling recovery missing outbound ratchet_tree blob".into(),
@@ -184,16 +194,7 @@ where
                     return Err(AccountError::RatchetTreeBlobUploadFailed);
                 }
                 let fallback = self
-                    .session
-                    .stage_sibling_recovery_grant(
-                        group_id,
-                        roster,
-                        requester_slot,
-                        probe_epoch,
-                        probe_authenticator_hash,
-                        grant,
-                        OutboundRatchetTreeMode::Inline,
-                    )
+                    .stage_sibling_recovery_grant(target, OutboundRatchetTreeMode::Inline)
                     .await?;
                 match fallback {
                     SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
@@ -250,19 +251,29 @@ where
         grant: &SiblingRecoveryGrant,
         device_group_id: Option<&GroupId>,
     ) -> AccountResult<SiblingRecoveryPublishOutcome> {
+        let target = SiblingRecoveryStageTarget {
+            group_id,
+            roster,
+            requester_slot,
+            probe_epoch,
+            probe_authenticator_hash,
+            grant,
+        };
         let endpoints = self.ratchet_tree_upload_endpoints(Some(group_id));
         let supports_ref = self
             .session
             .private_key_package_supports_ratchet_tree_reference(&grant.key_package)
             .unwrap_or(false);
-        let can_use_external = !endpoints.is_empty() && supports_ref;
+        let external_endpoints = supports_ref
+            .then_some(endpoints.as_slice())
+            .filter(|endpoints| !endpoints.is_empty());
 
         // Pre-stage Policy A check: estimate inline welcome size from the
         // current ratchet tree before staging inline, so trees exceeding the
         // 64 KiB threshold, device-group relay limits, or the 256 KiB
         // `kind 479` JSON cap go directly to Blossom external delivery without
         // failing inline envelope encoding first.
-        let staged = if can_use_external
+        let staged = if let Some(endpoints) = external_endpoints
             && let Ok(estimate_raw) = self
                 .session
                 .estimate_inline_sibling_recovery_welcome_bytes(group_id)
@@ -274,41 +285,24 @@ where
                 .await;
             if needs_external_tree || exceeds_envelope_cap {
                 self.stage_external_sibling_recovery_grant(
-                    group_id,
-                    roster,
-                    requester_slot,
-                    probe_epoch,
-                    probe_authenticator_hash,
-                    grant,
-                    &endpoints,
+                    target,
+                    endpoints,
                     inline_explicitly_admitted && !exceeds_envelope_cap,
                 )
                 .await?
             } else {
                 self.stage_inline_or_upgrade_sibling_recovery_grant(
-                    group_id,
-                    roster,
-                    requester_slot,
-                    probe_epoch,
-                    probe_authenticator_hash,
-                    grant,
+                    target,
                     device_group_id,
-                    &endpoints,
-                    can_use_external,
+                    Some(endpoints),
                 )
                 .await?
             }
         } else {
             self.stage_inline_or_upgrade_sibling_recovery_grant(
-                group_id,
-                roster,
-                requester_slot,
-                probe_epoch,
-                probe_authenticator_hash,
-                grant,
+                target,
                 device_group_id,
-                &endpoints,
-                can_use_external,
+                external_endpoints,
             )
             .await?
         };
@@ -361,53 +355,31 @@ where
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "inline staging with external-tree fallback carries group, roster, requester slot, anchor, grant, device group, and upload endpoints"
-    )]
     async fn stage_inline_or_upgrade_sibling_recovery_grant(
         &mut self,
-        group_id: &GroupId,
-        roster: &DeviceRosterV1,
-        requester_slot: DeviceSlotId,
-        probe_epoch: EpochId,
-        probe_authenticator_hash: [u8; 32],
-        grant: &SiblingRecoveryGrant,
+        target: SiblingRecoveryStageTarget<'_>,
         device_group_id: Option<&GroupId>,
-        endpoints: &[String],
-        can_use_external: bool,
+        external_endpoints: Option<&[String]>,
     ) -> AccountResult<StagedExternalOutcome> {
         let initial = self
-            .session
-            .stage_sibling_recovery_grant(
-                group_id,
-                roster,
-                requester_slot,
-                probe_epoch,
-                probe_authenticator_hash,
-                grant,
-                OutboundRatchetTreeMode::Inline,
-            )
+            .stage_sibling_recovery_grant(target, OutboundRatchetTreeMode::Inline)
             .await;
         let initial = match initial {
             Ok(outcome) => outcome,
-            Err(SessionError::Engine(EngineError::Serialize(ref msg)))
-                if can_use_external && msg.contains("exceeds byte limit") =>
-            {
-                return self
-                    .stage_external_sibling_recovery_grant(
-                        group_id,
-                        roster,
-                        requester_slot,
-                        probe_epoch,
-                        probe_authenticator_hash,
-                        grant,
-                        endpoints,
-                        false,
+            Err(error) => {
+                if let Some(endpoints) = external_endpoints
+                    && matches!(
+                        error,
+                        SessionError::Engine(EngineError::Serialize(ref msg))
+                            if msg.contains("exceeds byte limit")
                     )
-                    .await;
+                {
+                    return self
+                        .stage_external_sibling_recovery_grant(target, endpoints, false)
+                        .await;
+                }
+                return Err(error.into());
             }
-            Err(error) => return Err(error.into()),
         };
         let effects = match initial {
             SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
@@ -427,10 +399,10 @@ where
             )
             .into());
         };
-        if can_use_external
+        if let Some(endpoints) = external_endpoints
             && let Some(json_bytes) = self
                 .session
-                .staged_sibling_recovery_welcome_bytes(group_id, &commit_id)?
+                .staged_sibling_recovery_welcome_bytes(target.group_id, &commit_id)?
         {
             let raw_equiv = json_bytes.saturating_mul(3) / 4;
             let (needs_external_tree, inline_explicitly_admitted) = self
@@ -441,12 +413,7 @@ where
                 let _ = self.publish_session_effects(rollback).await?;
                 return self
                     .stage_external_sibling_recovery_grant(
-                        group_id,
-                        roster,
-                        requester_slot,
-                        probe_epoch,
-                        probe_authenticator_hash,
-                        grant,
+                        target,
                         endpoints,
                         inline_explicitly_admitted,
                     )
