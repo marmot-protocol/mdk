@@ -381,7 +381,8 @@ pub enum RecoveryRunnerFetchEnd {
     Withheld,
     /// A sweep met a second its relay cannot prove under its caps.
     SaturatedSecond,
-    /// A comparison met a second whose relay set reached the limit.
+    /// A comparison met a second whose relay set reached the limit, or a
+    /// later batched sweep window was capped over more than one second.
     SaturatedWindow,
     /// A sweep met a second whose answer was inconclusive.
     InconclusiveSecond,

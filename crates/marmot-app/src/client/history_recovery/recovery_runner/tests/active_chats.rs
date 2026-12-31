@@ -453,10 +453,27 @@ async fn a_later_request_that_fails_takes_nothing_back() {
             Fault::RateLimited => RecoveryRunnerFetchEnd::RateLimited,
             Fault::Silent => RecoveryRunnerFetchEnd::Deadline,
         };
-        for route in &gaps.routes {
-            let (outcome, end, _, _) = audits[&route_obligation(route)];
+        for (index, route) in gaps.routes.iter().enumerate() {
+            let (outcome, end, events_fetched, events_staged) = audits[&route_obligation(route)];
             assert_eq!(outcome, RecoveryRunnerOutcome::Advanced);
             assert_eq!(end, expected_end);
+            if matches!(fault, Fault::Saturated | Fault::SaturatedSecond) {
+                let (expected_fetched, expected_staged) = match index {
+                    // Chat 1 receives the 20 capped events on the later window
+                    // (counted in `events_fetched`) while withholding them from
+                    // staging (`events_staged == 0`).
+                    0 => (20, 0),
+                    // Chat 2 keeps the 1 event from the earlier proven window.
+                    1 => (1, 1),
+                    _ => (0, 0),
+                };
+                assert_eq!(
+                    (events_fetched, events_staged),
+                    (expected_fetched, expected_staged),
+                    "later-window saturation audit counts mismatch for chat {}",
+                    index + 1
+                );
+            }
         }
         let kept = gaps.account.staged_events(&gaps.routes[0]);
         let width = gaps
