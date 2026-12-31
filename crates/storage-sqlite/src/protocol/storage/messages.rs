@@ -4666,7 +4666,10 @@ mod tests {
             tx.update_message_state(&mid(5), MessageState::PeelDeferred)?;
             Err(StorageError::Backend("abort transition".into()))
         });
-        assert!(rollback.is_err());
+        assert!(
+            matches!(&rollback, Err(StorageError::Backend(message)) if message == "abort transition"),
+            "{rollback:?}"
+        );
         assert_eq!(
             primary.get_message(&mid(5)).unwrap().state,
             MessageState::Processed

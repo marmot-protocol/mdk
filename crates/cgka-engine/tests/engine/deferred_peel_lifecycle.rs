@@ -7813,6 +7813,26 @@ fn non_generation_backend_does_not_falsely_exhaust_budget_after_attempting_all_r
 
 #[test]
 fn foreground_send_completes_when_only_first_page_needs_work_and_tail_pages_attempted() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FINAL_PAGE_CLOCK_HOOK: Mutex<Option<Arc<ManualMonotonicClock>>> = Mutex::new(None);
+    static FINAL_PAGE_CURSOR_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    fn expire_on_final_tail_page(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql.contains("epoch = ?3 AND insert_order > ?4")
+            && sql.contains("LIMIT")
+        {
+            let count = FINAL_PAGE_CURSOR_QUERIES.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(clock) = FINAL_PAGE_CLOCK_HOOK.lock().unwrap().as_ref()
+            {
+                clock.advance_ms(50);
+            }
+        }
+    }
+
     let client = build_budgeted_client(b"carol");
     let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
         carol_behind_two_epochs_with(client);
@@ -7983,6 +8003,178 @@ fn foreground_send_completes_when_only_first_page_needs_work_and_tail_pages_atte
             .unwrap()
             .is_none(),
         "generation barrier must clear after background drain finishes page 2"
+    );
+
+    // Deadline expiry during the final tail-scan page read: even when every
+    // row on page 2 is already attempted, advancing the manual clock past the
+    // foreground budget while reading that final metadata page must keep the
+    // durable generation barrier armed, record `ForegroundBudgetExhausted`,
+    // and queue the intent instead of preparing wire bytes.
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .last_context_fingerprint = None;
+    storage.put_message(&row0).unwrap();
+
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    carol.set_foreground_deferred_peel_budget(10, 4);
+    let queued_before = storage
+        .list_queued_outbound_intents(&group_id)
+        .unwrap()
+        .len();
+    let budget_exhausted_before = carol.engine_metrics().foreground_deferred_budget_exhausted;
+    FINAL_PAGE_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_final_tail_page),
+        )
+        .unwrap();
+    let expired_tail_send = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "queued send when budget expires during final tail page read",
+        ))
+        .unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = None;
+
+    let SendResult::Queued {
+        intent_id: tail_intent_id,
+        ..
+    } = expired_tail_send
+    else {
+        panic!(
+            "foreground send must queue when budget expires during the final tail metadata page read: got {expired_tail_send:?}"
+        );
+    };
+    assert_eq!(
+        FINAL_PAGE_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "sweep must stop after the expired final tail page read without running a follow-up tail probe"
+    );
+    assert_eq!(
+        peeler.gated_attempts(),
+        1,
+        "only row 0 on page 1 must be peeled before the tail scan runs"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        budget_exhausted_before + 1,
+        "expiring during the final tail metadata page read must record ForegroundBudgetExhausted"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must remain armed when budget expires during the final tail page read"
+    );
+    let queued_after_tail = storage.list_queued_outbound_intents(&group_id).unwrap();
+    assert_eq!(
+        queued_after_tail.len(),
+        queued_before + 1,
+        "expired foreground send must be durably queued"
+    );
+    assert!(
+        queued_after_tail
+            .iter()
+            .any(|intent| intent.id == tail_intent_id),
+        "expired foreground send intent_id must be present in queued outbound intents"
+    );
+
+    // Same invariant on the all-already-attempted paging path (`!any_unattempted`):
+    // all 80 rows are now attempted while the barrier remains armed; bump the
+    // metadata generation so the foreground sweep rescans from page 1 and
+    // expires the budget during page 2's read before completion work.
+    let row0 = storage.get_message(&ids[0]).unwrap();
+    storage.put_message(&row0).unwrap();
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    let budget_exhausted_before_all_attempted =
+        carol.engine_metrics().foreground_deferred_budget_exhausted;
+    FINAL_PAGE_CURSOR_QUERIES.store(0, Ordering::SeqCst);
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = Some(peeler.clock.clone());
+    storage
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(expire_on_final_tail_page),
+        )
+        .unwrap();
+    let expired_all_attempted_send = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "queued send when budget expires on final already-attempted page read",
+        ))
+        .unwrap();
+    storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    *FINAL_PAGE_CLOCK_HOOK.lock().unwrap() = None;
+
+    let SendResult::Queued {
+        intent_id: all_attempted_intent_id,
+        ..
+    } = expired_all_attempted_send
+    else {
+        panic!(
+            "foreground send must queue when budget expires on the final already-attempted page read: got {expired_all_attempted_send:?}"
+        );
+    };
+    assert_eq!(
+        FINAL_PAGE_CURSOR_QUERIES.load(Ordering::SeqCst),
+        1,
+        "already-attempted paging path must stop after the expired final page read"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        budget_exhausted_before_all_attempted + 1,
+        "expiring on the final already-attempted page read must record ForegroundBudgetExhausted"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must remain armed when budget expires on the final already-attempted page read"
+    );
+    let queued_after_all_attempted = storage.list_queued_outbound_intents(&group_id).unwrap();
+    assert_eq!(
+        queued_after_all_attempted.len(),
+        queued_before + 2,
+        "second expired foreground send must also be durably queued"
+    );
+    assert!(
+        queued_after_all_attempted
+            .iter()
+            .any(|intent| intent.id == all_attempted_intent_id),
+        "second expired foreground send intent_id must be present in queued outbound intents"
+    );
+
+    let drained_after_expiry = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(
+        matches!(
+            drained_after_expiry.as_slice(),
+            [
+                SendResult::ApplicationMessage { .. },
+                SendResult::ApplicationMessage { .. }
+            ]
+        ),
+        "background drain must finish the armed generation and drain both queued sends: got {drained_after_expiry:?}"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear after background drain completes"
     );
 }
 

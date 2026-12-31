@@ -3802,6 +3802,11 @@ impl<S: StorageProvider> Engine<S> {
                 .is_none_or(|lifecycle| lifecycle.last_context_fingerprint != Some(context.full))
         });
         if !any_unattempted {
+            if foreground_budget_ms.is_some() && execution.time_exhausted(self.monotonic.elapsed())
+            {
+                self.schedule_pending_convergence_group(group_id);
+                return Ok(exhausted(self, total));
+            }
             for record in &deferred {
                 note_residence_deadline(&mut earliest_residence_deadline_ms, record);
             }
@@ -4185,6 +4190,10 @@ impl<S: StorageProvider> Engine<S> {
                     page_limit,
                 )?;
                 scanned_tail = true;
+                if execution.time_exhausted(self.monotonic.elapsed()) {
+                    timed_out = true;
+                    break;
+                }
                 if next_page.is_empty() {
                     last_finished_order = tail_cursor;
                     has_more_after_page = false;
@@ -4231,12 +4240,23 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
 
-        let mut has_remaining = if context_changed {
+        // Recheck the foreground deadline before starting completion work
+        // (tail probing, clearing the durable generation barrier, or running
+        // convergence). A final metadata read or post-loop fingerprint check
+        // that exhausts the budget must leave the barrier armed and yield so
+        // the caller queues the intent instead of preparing wire bytes.
+        if foreground_budget_ms.is_some() && execution.time_exhausted(self.monotonic.elapsed()) {
+            timed_out = true;
+        }
+
+        let mut has_remaining = if timed_out {
+            true
+        } else if context_changed {
             !self
                 .storage
                 .list_deferred_message_metadata_page(group_id, None, 1)?
                 .is_empty()
-        } else if timed_out || has_more_after_page {
+        } else if has_more_after_page {
             true
         } else if cursor_shifted_unverified {
             // A row left the deferred set on a backend without a stable
@@ -4254,6 +4274,14 @@ impl<S: StorageProvider> Engine<S> {
                 .is_empty()
         };
 
+        if !timed_out
+            && foreground_budget_ms.is_some()
+            && execution.time_exhausted(self.monotonic.elapsed())
+        {
+            timed_out = true;
+            has_remaining = true;
+        }
+
         // If the slice emptied the group's entire deferred backlog, clear the
         // continuation so subsequent drains hit the empty-backlog fast path
         // before computing `deferred_peel_context` (mdk#5205).
@@ -4263,6 +4291,13 @@ impl<S: StorageProvider> Engine<S> {
                 .storage
                 .list_deferred_message_metadata_page(group_id, None, 1)?
                 .is_empty();
+        if !timed_out
+            && foreground_budget_ms.is_some()
+            && execution.time_exhausted(self.monotonic.elapsed())
+        {
+            timed_out = true;
+            has_remaining = true;
+        }
         if context_changed || group_now_empty {
             if let Some(state) = self.deferred_peel.get_mut(group_id) {
                 state.retry_continuation = None;
