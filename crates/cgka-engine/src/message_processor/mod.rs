@@ -3992,6 +3992,8 @@ impl<S: StorageProvider> Engine<S> {
         let mut progressed = 0usize;
         let mut terminal = 0usize;
         let mut attempted = 0usize;
+        let mut hit_row_limit = false;
+        let mut removed_from_deferred = false;
         let mut timed_out = false;
         let mut contexts_invalidated = false;
         let mut last_finished_order = last_scanned_order;
@@ -4006,6 +4008,7 @@ impl<S: StorageProvider> Engine<S> {
                 continue;
             }
             if attempted >= row_limit {
+                hit_row_limit = true;
                 has_more_after_page = true;
                 break;
             }
@@ -4060,6 +4063,7 @@ impl<S: StorageProvider> Engine<S> {
             };
             if result {
                 progressed += 1;
+                removed_from_deferred = true;
                 last_finished_order = Some(order_key);
                 continue;
             }
@@ -4080,6 +4084,7 @@ impl<S: StorageProvider> Engine<S> {
                 };
                 if self.release_deferred_peel_row(&record, resource, disposition)? {
                     terminal += 1;
+                    removed_from_deferred = true;
                     last_finished_order = Some(order_key);
                 } else {
                     match self.storage.get_message(&record.id) {
@@ -4090,6 +4095,7 @@ impl<S: StorageProvider> Engine<S> {
                             break;
                         }
                         Ok(_) | Err(StorageError::NotFound) => {
+                            removed_from_deferred = true;
                             last_finished_order = Some(order_key);
                         }
                         Err(_) => {
@@ -4148,17 +4154,26 @@ impl<S: StorageProvider> Engine<S> {
             contexts_invalidated || final_fingerprint != context.full || gen_changed;
 
         // When a foreground slice finished the current page cleanly under an
-        // unchanged context with row and time allowance still available and
-        // more pages follow, scan trailing pages within the remaining time
-        // budget so an already-attempted suffix completes the generation and
-        // preserves the foreground handoff when no work remains (mdk#5205).
+        // unchanged context without hitting the row limit or time budget and
+        // more pages follow (or rows left the deferred set on a backend without
+        // a stable generation token, where index-based cursors can shift),
+        // scan trailing pages (or restart from the beginning on cursor shift)
+        // within the remaining time budget so an already-attempted backlog
+        // completes the generation and preserves the foreground handoff when
+        // no work remains (mdk#5205).
+        let mut cursor_shifted_unverified = storage_gen_before.is_none() && removed_from_deferred;
         if matches!(execution, DeferredPeelExecution::Foreground(_))
             && !context_changed
             && !timed_out
-            && attempted < row_limit
-            && has_more_after_page
+            && !hit_row_limit
+            && (has_more_after_page || cursor_shifted_unverified)
         {
             let mut scanned_tail = false;
+            let mut tail_cursor = if cursor_shifted_unverified {
+                None
+            } else {
+                last_finished_order
+            };
             loop {
                 if execution.time_exhausted(self.monotonic.elapsed()) {
                     timed_out = true;
@@ -4166,12 +4181,14 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 let mut next_page = self.storage.list_deferred_message_metadata_page(
                     group_id,
-                    last_finished_order,
+                    tail_cursor,
                     page_limit,
                 )?;
                 scanned_tail = true;
                 if next_page.is_empty() {
+                    last_finished_order = tail_cursor;
                     has_more_after_page = false;
+                    cursor_shifted_unverified = false;
                     break;
                 }
                 let next_has_more = next_page.len() > scan_page_rows;
@@ -4186,17 +4203,20 @@ impl<S: StorageProvider> Engine<S> {
                     })
                 });
                 if !all_already_attempted {
+                    has_more_after_page = true;
                     break;
                 }
                 for (_, metadata) in &next_page {
                     note_residence_deadline(&mut earliest_residence_deadline_ms, metadata);
                 }
-                last_finished_order = next_page
-                    .last()
-                    .map(|(order, _)| *order)
-                    .or(last_finished_order);
+                tail_cursor = next_page.last().map(|(order, _)| *order).or(tail_cursor);
+                if !cursor_shifted_unverified {
+                    last_finished_order = tail_cursor;
+                }
                 if !next_has_more {
+                    last_finished_order = tail_cursor;
                     has_more_after_page = false;
+                    cursor_shifted_unverified = false;
                     break;
                 }
             }
@@ -4218,6 +4238,15 @@ impl<S: StorageProvider> Engine<S> {
                 .is_empty()
         } else if timed_out || has_more_after_page {
             true
+        } else if cursor_shifted_unverified {
+            // A row left the deferred set on a backend without a stable
+            // generation token, so `last_finished_order` may have shifted under
+            // index-based pagination. Keep the barrier armed unless the group's
+            // deferred set is now completely empty.
+            !self
+                .storage
+                .list_deferred_message_metadata_page(group_id, None, 1)?
+                .is_empty()
         } else {
             !self
                 .storage
@@ -4229,7 +4258,7 @@ impl<S: StorageProvider> Engine<S> {
         // continuation so subsequent drains hit the empty-backlog fast path
         // before computing `deferred_peel_context` (mdk#5205).
         let group_now_empty = !has_remaining
-            && (progressed > 0 || terminal > 0)
+            && removed_from_deferred
             && self
                 .storage
                 .list_deferred_message_metadata_page(group_id, None, 1)?
@@ -4273,7 +4302,7 @@ impl<S: StorageProvider> Engine<S> {
                 } else {
                     storage_gen_before
                 };
-                let tail_cursor = if context_changed {
+                let tail_cursor = if context_changed || group_now_empty {
                     None
                 } else {
                     last_finished_order
@@ -4478,6 +4507,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(false);
         }
         let context = self.deferred_peel_context_for_edges(group_id, &edges)?;
+        let clock_id = self.convergence_clock_instance_id;
         let storage_gen = self.storage.deferred_peel_metadata_generation()?;
         let mut cursor = self
             .deferred_peel
@@ -4485,6 +4515,7 @@ impl<S: StorageProvider> Engine<S> {
             .and_then(|state| state.retry_continuation.as_ref())
             .filter(|cont| {
                 storage_gen.is_some_and(|g| g == cont.storage_generation)
+                    && cont.clock_instance_id == clock_id
                     && cont.context_fingerprint == context.full
             })
             .map(|cont| cont.after_order);

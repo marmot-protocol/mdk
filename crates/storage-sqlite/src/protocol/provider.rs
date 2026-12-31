@@ -273,7 +273,8 @@ impl SqliteAccountStorage {
     /// protocol tables backing cached MLS groups, past peel contexts, and
     /// replay snapshots (`openmls_values`, `cgka_groups`,
     /// `cgka_group_snapshots`, `cgka_group_state_checkpoints`) plus
-    /// `PeelDeferred` `put_message` writes in `cgka_messages` (used to
+    /// `PeelDeferred` `put_message` writes and transitions into `PeelDeferred`
+    /// via `update_message_state` in `cgka_messages` (used to
     /// invalidate cross-connection deferred-peel cursors) via
     /// `cgka_openmls_write_epoch`, cached by `PRAGMA data_version`. App-table
     /// writes on sibling connections advance `PRAGMA data_version` without

@@ -362,6 +362,7 @@ impl MessageStorage for SqliteAccountStorage {
             let write = || {
                 self.connection.with_transaction(|| {
                     let conn = self.lock()?;
+                    self.connection.note_cgka_message_write();
                     let existed: bool = conn
                         .query_row_cached(
                             "SELECT EXISTS(SELECT 1 FROM cgka_messages WHERE id = ?1)",
@@ -507,7 +508,23 @@ impl MessageStorage for SqliteAccountStorage {
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
         self.with_immediate_write(|conn| {
             self.connection.note_cgka_message_write();
-            update_message_state_on_connection(conn, id, new_state)
+            if let Some((order, group_id, epoch)) =
+                update_message_state_on_connection(conn, id, new_state)?
+            {
+                self.highest_deferred_insert_order
+                    .fetch_max(order, std::sync::atomic::Ordering::Relaxed);
+                let mut by_group = self
+                    .highest_deferred_epoch_by_group
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                by_group
+                    .entry(group_id)
+                    .and_modify(|max_epoch| *max_epoch = (*max_epoch).max(epoch))
+                    .or_insert(epoch);
+                self.deferred_peel_overwrite_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
         })
     }
 
@@ -839,6 +856,7 @@ impl MessageStorage for SqliteAccountStorage {
                 .storage()?
             };
             if updated > 0 {
+                self.connection.note_cgka_message_write();
                 return Ok(true);
             }
             drop(conn);
@@ -881,6 +899,7 @@ impl MessageStorage for SqliteAccountStorage {
                     if stored_lifecycle.as_ref() != expected_previous {
                         return Ok(false);
                     }
+                    self.connection.note_cgka_message_write();
                     let changed = conn
                         .execute_cached(
                             "UPDATE cgka_messages
@@ -927,6 +946,7 @@ impl MessageStorage for SqliteAccountStorage {
                             && record.deferred_peel.as_ref() == expected_previous
                         {
                             record.deferred_peel = Some(lifecycle.clone());
+                            self.connection.note_cgka_message_write();
                             put_message_on_connection(&conn, None, &record)?;
                             return Ok(true);
                         }
@@ -974,6 +994,7 @@ impl MessageStorage for SqliteAccountStorage {
                     )
                     .storage()?;
                 if deleted > 0 {
+                    self.connection.note_cgka_message_write();
                     return Ok(true);
                 }
                 let existing: Option<StoredDeferredCasRow> = conn
@@ -1006,6 +1027,7 @@ impl MessageStorage for SqliteAccountStorage {
                     if stored_lifecycle.as_ref() != expected_previous {
                         return Ok(false);
                     }
+                    self.connection.note_cgka_message_write();
                     let removed = conn
                         .execute_cached(
                             "DELETE FROM cgka_messages WHERE id = ?1 AND group_id = ?2",
@@ -1036,6 +1058,7 @@ impl MessageStorage for SqliteAccountStorage {
                             && record.payload.as_slice() == expected_payload
                             && record.deferred_peel.as_ref() == expected_previous
                         {
+                            self.connection.note_cgka_message_write();
                             let removed = conn
                                 .execute_cached(
                                     "DELETE FROM cgka_messages WHERE id = ?1 AND group_id = ?2",
@@ -1984,40 +2007,69 @@ fn state_query_params(
 /// Update normalized rows without reading or rewriting their payload. A legacy
 /// row is decoded once and promoted atomically so subsequent state flips use
 /// the scalar fast path.
+///
+/// Returns `Some((insert_order, group_id, epoch))` when a non-deferred row
+/// transitioned into [`MessageState::PeelDeferred`] so the caller can also
+/// advance its local deferred-peel cursor invalidation generation.
 fn update_message_state_on_connection(
     conn: &rusqlite::Connection,
     id: &MessageId,
     new_state: MessageState,
-) -> StorageResult<()> {
-    let (storage_format, openmls_content): (i64, i64) = conn
+) -> StorageResult<Option<(u64, GroupId, u64)>> {
+    type StateUpdateRow = (i64, Vec<u8>, i64, i64, i64, i64);
+    let (insert_order, group_id, epoch, previous_state, storage_format, openmls_content) = conn
         .query_row_cached(
-            "SELECT storage_format, openmls_content FROM cgka_messages WHERE id = ?1",
+            "SELECT insert_order, group_id, epoch, state, storage_format, openmls_content
+             FROM cgka_messages WHERE id = ?1",
             params![id.as_slice()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| -> rusqlite::Result<StateUpdateRow> {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )
         .optional()
         .storage()?
         .ok_or(StorageError::NotFound)?;
-    let (changed, maybe_welcome) = if storage_format == NORMALIZED_MESSAGE_STORAGE_FORMAT {
+    let deferred_state_i64 = message_state_to_i64(MessageState::PeelDeferred);
+    let (changed, maybe_welcome, introduced_deferred) = if storage_format
+        == NORMALIZED_MESSAGE_STORAGE_FORMAT
+    {
         let changed = conn
             .execute_cached(
                 "UPDATE cgka_messages
-                 SET state = ?1,
-                     deferred_peel = CASE WHEN ?1 = ?2 THEN deferred_peel ELSE NULL END
-                 WHERE id = ?3",
+                     SET state = ?1,
+                         deferred_peel = CASE WHEN ?1 = ?2 THEN deferred_peel ELSE NULL END
+                     WHERE id = ?3",
                 params![
                     message_state_to_i64(new_state),
-                    message_state_to_i64(MessageState::PeelDeferred),
+                    deferred_state_i64,
                     id.as_slice(),
                 ],
             )
             .storage()?;
+        let introduced =
+            if new_state == MessageState::PeelDeferred && previous_state != deferred_state_i64 {
+                Some((
+                    i64_to_u64(insert_order)?,
+                    GroupId::new(group_id),
+                    i64_to_u64(epoch)?,
+                ))
+            } else {
+                None
+            };
         (
             changed,
             matches!(
                 openmls_content,
                 OPENMLS_CONTENT_NONE | OPENMLS_CONTENT_PENDING
             ),
+            introduced,
         )
     } else if storage_format == 1 {
         let columns = conn
@@ -2028,13 +2080,19 @@ fn update_message_state_on_connection(
             )
             .storage()?;
         let mut record = decode_message_columns(columns)?;
+        let was_deferred = record.state == MessageState::PeelDeferred;
         record.state = new_state;
         if new_state != MessageState::PeelDeferred {
             record.deferred_peel = None;
         }
         let maybe_welcome = openmls_content_columns(&record.payload).0 == OPENMLS_CONTENT_NONE;
         put_message_on_connection(conn, None, &record)?;
-        (1, maybe_welcome)
+        let introduced = if new_state == MessageState::PeelDeferred && !was_deferred {
+            Some((i64_to_u64(insert_order)?, record.group_id, record.epoch.0))
+        } else {
+            None
+        };
+        (1, maybe_welcome, introduced)
     } else {
         return Err(StorageError::Serialization(format!(
             "unsupported message storage format {storage_format}"
@@ -2043,10 +2101,20 @@ fn update_message_state_on_connection(
     if changed == 0 {
         return Err(StorageError::NotFound);
     }
+    if introduced_deferred.is_some() {
+        // Advance `cgka_openmls_write_epoch` in the same transaction so
+        // sibling connections invalidate any settled deferred-peel cursor
+        // and atomic tail check when a row transitions into `PeelDeferred`.
+        conn.execute_cached(
+            "UPDATE cgka_openmls_write_epoch SET generation = generation + 1 WHERE singleton = 1",
+            [],
+        )
+        .storage()?;
+    }
     if new_state == MessageState::Processed && maybe_welcome {
         super::maintenance::compact_completed_welcome_fanout_on_connection(conn, id)?;
     }
-    Ok(())
+    Ok(introduced_deferred)
 }
 
 /// Delete a protocol message and its not-yet-acknowledged application event on
@@ -4403,6 +4471,236 @@ mod tests {
         assert!(
             (s200 - s0).abs() <= 64 && (s800 - s0).abs() <= 64,
             "same-epoch VM steps scaled with cursor depth: d0={s0}, d200={s200}, d800={s800}"
+        );
+    }
+
+    #[test]
+    fn update_message_state_to_peel_deferred_invalidates_local_and_sibling_cursors() {
+        use cgka_traits::storage::{DeferredPeelGeneration, DeferredPeelGenerationStorage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-state-deferred-gen.db");
+        let key = crate::SqlCipherKey::raw([0x78; 32]);
+        let primary = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let sibling = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        primary.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+
+        // Older non-deferred rows (format-2 and legacy format-1) inserted
+        // strictly before the settled deferred row.
+        for (id_byte, epoch) in [(1u8, 2u64), (2, 2), (5, 2)] {
+            let mut row = sample_message(mid(id_byte), gid(1), epoch);
+            row.state = MessageState::Processed;
+            primary.put_message(&row).unwrap();
+        }
+        let mut legacy_row = sample_message(mid(4), gid(1), 1);
+        legacy_row.state = MessageState::Processed;
+        let legacy_blob = crate::base::codec::serialize(&legacy_row).unwrap();
+        primary
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_messages (id, group_id, epoch, state, storage_format, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![
+                    legacy_row.id.as_slice(),
+                    legacy_row.group_id.as_slice(),
+                    1i64,
+                    crate::message_state_to_i64(MessageState::Processed),
+                    legacy_blob,
+                ],
+            )
+            .unwrap();
+
+        let mut newer_deferred = sample_message(mid(3), gid(1), 5);
+        newer_deferred.state = MessageState::PeelDeferred;
+        primary.put_message(&newer_deferred).unwrap();
+
+        // Settle cursor past `mid(3)` (epoch 5) and arm the generation barrier.
+        let page = primary
+            .list_deferred_message_metadata_page(&gid(1), None, 64)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        let settled_cursor = page[0].0;
+        primary
+            .put_deferred_peel_generation(&DeferredPeelGeneration {
+                group_id: gid(1),
+                context_fingerprint: [0x21; 32],
+            })
+            .unwrap();
+
+        // 1. Original connection transitions older `mid(1)` into PeelDeferred:
+        //    both local and sibling generations must advance and block the
+        //    atomic tail check against the previously settled cursor.
+        let primary_gen_0 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_0 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        primary
+            .update_message_state(&mid(1), MessageState::PeelDeferred)
+            .unwrap();
+        let primary_gen_1 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_1 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            primary_gen_1, primary_gen_0,
+            "local transition into PeelDeferred must invalidate local cursor generation"
+        );
+        assert_ne!(
+            sibling_gen_1, sibling_gen_0,
+            "local transition into PeelDeferred must invalidate sibling cursor generation"
+        );
+        assert!(
+            !primary
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(primary_gen_0),
+                    Some(settled_cursor),
+                )
+                .unwrap(),
+            "stale primary generation must not clear barrier after older row became PeelDeferred"
+        );
+        assert!(
+            !sibling
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(sibling_gen_0),
+                    Some(settled_cursor),
+                )
+                .unwrap(),
+            "stale sibling generation must not clear barrier after older row became PeelDeferred"
+        );
+        assert!(primary.deferred_peel_generation(&gid(1)).unwrap().is_some());
+
+        // No-op `PeelDeferred -> PeelDeferred` and `NotFound` must not bump.
+        primary
+            .update_message_state(&mid(1), MessageState::PeelDeferred)
+            .unwrap();
+        assert!(matches!(
+            primary.update_message_state(&mid(99), MessageState::PeelDeferred),
+            Err(StorageError::NotFound)
+        ));
+        assert_eq!(
+            primary
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            primary_gen_1
+        );
+        assert_eq!(
+            sibling
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            sibling_gen_1
+        );
+
+        // 2. Sibling connection transitions older `mid(2)` into PeelDeferred:
+        //    both original and sibling generations must advance and block the
+        //    atomic tail check.
+        sibling
+            .update_message_state(&mid(2), MessageState::PeelDeferred)
+            .unwrap();
+        let primary_gen_2 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_2 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            primary_gen_2, primary_gen_1,
+            "sibling transition into PeelDeferred must invalidate original connection cursor generation"
+        );
+        assert_ne!(
+            sibling_gen_2, sibling_gen_1,
+            "sibling transition into PeelDeferred must invalidate sibling's own cursor generation"
+        );
+        assert!(
+            !primary
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(primary_gen_1),
+                    Some(settled_cursor),
+                )
+                .unwrap()
+        );
+        assert!(
+            !sibling
+                .delete_deferred_peel_generation_if_tail_empty(
+                    &gid(1),
+                    Some(sibling_gen_1),
+                    Some(settled_cursor),
+                )
+                .unwrap()
+        );
+
+        // 3. Legacy storage_format = 1 row transitioned into PeelDeferred also
+        //    invalidates both connections.
+        primary
+            .update_message_state(&mid(4), MessageState::PeelDeferred)
+            .unwrap();
+        let primary_gen_3 = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        let sibling_gen_3 = sibling
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        assert_ne!(primary_gen_3, primary_gen_2);
+        assert_ne!(sibling_gen_3, sibling_gen_2);
+
+        // 4. Rolling back a transaction that transitions `mid(5)` into
+        //    PeelDeferred must roll back the durable epoch bump too.
+        let rollback: StorageResult<()> = primary.with_transaction(|tx| {
+            tx.update_message_state(&mid(5), MessageState::PeelDeferred)?;
+            Err(StorageError::Backend("abort transition".into()))
+        });
+        assert!(rollback.is_err());
+        assert_eq!(
+            primary.get_message(&mid(5)).unwrap().state,
+            MessageState::Processed
+        );
+        assert_eq!(
+            sibling
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            sibling_gen_3,
+            "rolled-back PeelDeferred transition must not advance sibling generation"
+        );
+
+        // 5. Retiring a row out of PeelDeferred must NOT bump either generation.
+        let primary_gen_before_retire = primary
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .unwrap();
+        primary
+            .update_message_state(&mid(1), MessageState::Processed)
+            .unwrap();
+        assert_eq!(
+            primary
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            primary_gen_before_retire
+        );
+        assert_eq!(
+            sibling
+                .deferred_peel_metadata_generation()
+                .unwrap()
+                .unwrap(),
+            sibling_gen_3
         );
     }
 }

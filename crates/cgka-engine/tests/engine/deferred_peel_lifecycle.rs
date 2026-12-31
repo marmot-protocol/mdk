@@ -7898,6 +7898,48 @@ fn foreground_send_completes_when_only_first_page_needs_work_and_tail_pages_atte
         1
     );
 
+    // Exact row-limit boundary: when exactly `row_limit` (4) rows on page 1
+    // need work and every remaining row on pages 1 and 2 is already attempted,
+    // foreground send must still run the tail scan (not bail on `attempted ==
+    // row_limit`) and complete directly without queueing.
+    for target in &ids[0..4] {
+        let mut row = storage.get_message(target).unwrap();
+        row.deferred_peel
+            .as_mut()
+            .expect("lifecycle present")
+            .last_context_fingerprint = None;
+        storage.put_message(&row).unwrap();
+    }
+    peeler.exhaust_budget_on_attempt(u64::MAX);
+    let exact_limit_send = carol
+        .send(app_intent(
+            &carol,
+            &group_id,
+            "direct send when exact row_limit on page 1 needs work",
+        ))
+        .unwrap();
+    assert!(
+        matches!(exact_limit_send, SendResult::ApplicationMessage { .. }),
+        "foreground send must complete directly when exactly row_limit rows on page 1 need work and trailing pages are already attempted: got {exact_limit_send:?}"
+    );
+    assert_eq!(
+        carol.engine_metrics().foreground_deferred_budget_exhausted,
+        0,
+        "foreground send at exact row_limit with attempted tail must not record ForegroundBudgetExhausted"
+    );
+    assert_eq!(
+        peeler.gated_attempts(),
+        4,
+        "exact row_limit (4) rows on page 1 must be peeled"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "generation barrier must clear once trailing pages are verified already attempted at exact row_limit"
+    );
+
     // Negative check: when page 2 also contains an unattempted row, foreground
     // must stop at page 2, keep the generation barrier armed, and queue the
     // send rather than skipping page 2's work.
@@ -8028,5 +8070,565 @@ fn deferred_peel_cutoff_delay_saves_continuation_after_rebasing_attempted_backlo
     assert!(
         second_queries <= 2,
         "follow-up readiness call after rebasing must hit EOF via saved continuation (got {second_queries} page queries for 4-page backlog)"
+    );
+}
+
+mod default_pagination_storage {
+    use cgka_traits::group::Group;
+    use cgka_traits::message::{MessageRecord, MessageState};
+    use cgka_traits::storage::{
+        CommittedMembers, DeferredPeelGenerationStorage, DisbandCandidate, DisbandCandidateStorage,
+        DisbandRequest, DisbandRequestStorage, DisbandTombstoneStorage, GroupStateCheckpointRef,
+        GroupStorage, KeyPackageBundleStorage, LeaveRequest, LeaveRequestStorage, MessageStorage,
+        OpenMlsContentFilter, OutboundIntentStorage, QueuedOutboundIntent, StorageError,
+        StorageProvider, StorageResult, StoredKeyPackageBundle,
+    };
+    use cgka_traits::types::{Backend, EpochId, GroupId, MessageId};
+    use std::ops::Deref;
+    use storage_sqlite::SqliteAccountStorage;
+
+    /// Delegates SQLite storage while preserving the trait's default
+    /// `delete_deferred_peel_generation_if_tail_empty` so cursor coordinate
+    /// systems match the trait's default index-based
+    /// `list_deferred_message_metadata_page`.
+    #[derive(Clone)]
+    pub struct DefaultTailDeleteSqlite(pub SqliteAccountStorage);
+
+    impl Deref for DefaultTailDeleteSqlite {
+        type Target = SqliteAccountStorage;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl DefaultTailDeleteSqlite {
+        pub fn delete_deferred_peel_generation_if_tail_empty(
+            &self,
+            group_id: &GroupId,
+            _expected_generation: Option<(u64, u64)>,
+            _after_cursor: Option<(u64, u64)>,
+        ) -> StorageResult<bool> {
+            self.0.delete_deferred_peel_generation(group_id)?;
+            Ok(true)
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct DefaultPaginationStorage {
+        pub inner: DefaultTailDeleteSqlite,
+    }
+
+    type FaultStorage = DefaultPaginationStorage;
+    include!("../support/sqlite_forward.rs");
+
+    impl GroupStorage for DefaultPaginationStorage {
+        forward_group_records!();
+        forward_sqlite! {
+            fn put_group_with_roster(
+                &self,
+                group: &Group,
+                committed: &CommittedMembers,
+            ) -> StorageResult<()>;
+            fn put_group_keeping_roster(&self, group: &Group) -> StorageResult<()>;
+            fn get_group(&self, id: &GroupId) -> StorageResult<Group>;
+            fn list_group_records(&self) -> StorageResult<Vec<Group>>;
+        }
+    }
+
+    impl MessageStorage for DefaultPaginationStorage {
+        // Deliberately do NOT override `list_deferred_message_metadata_page` or
+        // `deferred_peel_metadata_generation` so this backend exercises the
+        // actual trait defaults in `crates/traits/src/storage.rs`.
+        forward_message_records!(deferred_metadata_unpaged);
+        forward_sqlite! {
+            fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord>;
+            fn get_messages(
+                &self,
+                ids: &[MessageId],
+            ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>>;
+            fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
+            fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn update_message_state(
+                &self,
+                id: &MessageId,
+                new_state: MessageState,
+            ) -> StorageResult<()>;
+            fn list_messages(
+                &self,
+                group_id: &GroupId,
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn has_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<bool>;
+            fn list_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn list_openmls_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+                filter: OpenMlsContentFilter,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn load_group_hydration_messages(
+                &self,
+                group_id: &GroupId,
+                scan_floor: EpochId,
+                ceiling: EpochId,
+            ) -> StorageResult<cgka_traits::storage::HydrationMessages>;
+            fn visit_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+                visitor: &mut dyn FnMut(MessageRecord) -> bool,
+            ) -> StorageResult<()>;
+            fn count_deferred_messages(&self, group_id: &GroupId) -> StorageResult<usize>;
+            fn update_deferred_peel_lifecycle(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: Option<&[u8]>,
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+                lifecycle: &cgka_traits::message::DeferredPeelLifecycle,
+            ) -> StorageResult<bool>;
+            fn delete_deferred_peel_message_if_matches(
+                &self,
+                id: &MessageId,
+                group_id: &GroupId,
+                expected_epoch: EpochId,
+                expected_payload: &[u8],
+                expected_previous: Option<&cgka_traits::message::DeferredPeelLifecycle>,
+            ) -> StorageResult<bool>;
+            fn put_pending_application_event(
+                &self,
+                event: &cgka_traits::engine::GroupEvent,
+            ) -> StorageResult<()>;
+            fn list_pending_application_events(
+                &self,
+            ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>>;
+            fn pending_application_authority_batch(
+                &self,
+                after: Option<&MessageId>,
+                limit: usize,
+            ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>>;
+            fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()>;
+            fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool>;
+            fn put_processed_transport_id(
+                &self,
+                group_id: &GroupId,
+                transport_id: &MessageId,
+            ) -> StorageResult<()>;
+            fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool>;
+            fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn create_group_state_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>>;
+            fn group_snapshot_fingerprint(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<Option<[u8; 32]>>;
+            fn rollback_group_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn rollback_group_state_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn create_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint: &GroupStateCheckpointRef,
+            ) -> StorageResult<()>;
+            fn restore_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint_id: &str,
+            ) -> StorageResult<()>;
+            fn list_group_state_checkpoints(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<GroupStateCheckpointRef>>;
+            fn release_group_state_checkpoint(
+                &self,
+                group_id: &GroupId,
+                checkpoint_id: &str,
+            ) -> StorageResult<()>;
+        }
+    }
+
+    impl OutboundIntentStorage for DefaultPaginationStorage {
+        forward_intent_records!();
+        forward_intent_records!(writes);
+        forward_sqlite! {
+            fn list_queued_outbound_intents(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<QueuedOutboundIntent>>;
+        }
+    }
+
+    impl LeaveRequestStorage for DefaultPaginationStorage {
+        forward_sqlite! {
+            fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()>;
+            fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>>;
+            fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandRequestStorage for DefaultPaginationStorage {
+        forward_sqlite! {
+            fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()>;
+            fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>>;
+            fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandCandidateStorage for DefaultPaginationStorage {
+        forward_disband_candidates!();
+        forward_sqlite! {
+            fn list_disband_candidates(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<DisbandCandidate>>;
+        }
+    }
+
+    impl DisbandTombstoneStorage for DefaultPaginationStorage {
+        forward_disband_tombstones!();
+        forward_sqlite! {
+            fn disband_tombstone(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Option<cgka_traits::DisbandTombstone>>;
+            fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl KeyPackageBundleStorage for DefaultPaginationStorage {
+        forward_key_package_keys!();
+
+        fn stored_key_package_bundles<
+            B: openmls_traits::storage::traits::KeyPackage<
+                    { openmls_traits::storage::CURRENT_VERSION },
+                >,
+        >(
+            &self,
+        ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
+            self.inner.stored_key_package_bundles()
+        }
+    }
+
+    impl StorageProvider for DefaultPaginationStorage {
+        type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
+
+        forward_provider!();
+        forward_provider!(snapshot_loader);
+        forward_provider!(transactions);
+        forward_sqlite! {
+            fn maintenance_storage(
+                &self,
+            ) -> Option<&dyn cgka_traits::storage::MaintenanceStorage>;
+            fn private_key_package_storage(
+                &self,
+            ) -> Option<&dyn cgka_traits::storage::PrivateKeyPackageStorage>;
+        }
+    }
+}
+
+#[test]
+fn default_pagination_tail_scan_does_not_skip_shifted_row_after_cutoff_deletion() {
+    use default_pagination_storage::{DefaultPaginationStorage, DefaultTailDeleteSqlite};
+
+    let mut alice = build_client(b"alice");
+    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_storage = DefaultPaginationStorage {
+        inner: DefaultTailDeleteSqlite(inner.clone()),
+    };
+    assert!(
+        carol_storage
+            .deferred_peel_metadata_generation()
+            .unwrap()
+            .is_none(),
+        "default pagination backend must report no stable metadata generation"
+    );
+    let carol_peeler = CountingEpochGatePeeler::default();
+    let mut carol = EngineBuilder::new(carol_storage.clone())
+        .legacy_compatibility_profile()
+        .identity(pad32(b"carol"))
+        .account_identity_proof_signer(proof_signer(b"carol"))
+        .peeler(Box::new(carol_peeler))
+        .build()
+        .unwrap();
+    carol
+        .set_convergence_policy(CanonicalizationPolicy {
+            settlement_quiescence_ms: 0,
+            ..CanonicalizationPolicy::default()
+        })
+        .expect("convergence policy accepted");
+    carol.set_deferred_peel_retry_budget(1);
+
+    let mut david = build_client(b"david");
+    let mut eve = build_client(b"eve");
+
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let (group_id, welcomes) =
+        create_owned_group(&mut alice, "default-pagination-shift", vec![carol_kp]);
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    carol.drain_events();
+
+    let david_kp = david.fresh_key_package().unwrap();
+    let (_, pending) = evolution(alice.send(invite(&group_id, david_kp)).unwrap());
+    alice.confirm_published(pending).unwrap();
+
+    let eve_kp = eve.fresh_key_package().unwrap();
+    let (_, pending) = evolution(alice.send(invite(&group_id, eve_kp)).unwrap());
+    alice.confirm_published(pending).unwrap();
+
+    // Retain 65 same-epoch deferred rows and sweep them once so every row is
+    // normalized and attempted in the current context (`live_context_attempts == 1`).
+    let template = send_app(&mut alice, &group_id, "default-pagination-shift");
+    let mut ids = Vec::with_capacity(65);
+    for idx in 0..65 {
+        let wrapped = rewrap(template.clone(), format!("default-pagination-row-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(carol.ingest(wrapped).unwrap());
+    }
+    for _ in 0..2 {
+        carol.retry_deferred_peels(&group_id).unwrap();
+    }
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_none(),
+        "initial sweep must clear generation barrier once all 65 rows are attempted"
+    );
+
+    // Confirm the wrapper actually uses the trait's default 1-based index
+    // pagination (`(epoch, 1..=65)`).
+    let default_page = carol_storage
+        .list_deferred_message_metadata_page(&group_id, None, 65)
+        .unwrap();
+    assert_eq!(default_page.len(), 65);
+    assert_eq!(default_page[64].0.1, 65);
+
+    // Row 0 reaches its retry cutoff (`live_context_attempts == 1 >= budget 1`)
+    // and will be deleted on the foreground slice; rows 1..=63 stay attempted;
+    // row 64 (position 65) needs work and shifts to position 64 once row 0 is
+    // deleted.
+    let mut row0 = inner.get_message(&ids[0]).unwrap();
+    row0.deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present")
+        .last_context_fingerprint = None;
+    inner.put_message(&row0).unwrap();
+
+    let mut row64 = inner.get_message(&ids[64]).unwrap();
+    let row64_lc = row64
+        .deferred_peel
+        .as_mut()
+        .expect("row 64 lifecycle present");
+    row64_lc.last_context_fingerprint = None;
+    row64_lc.live_context_attempts = 0;
+    inner.put_message(&row64).unwrap();
+
+    // Foreground send deletes row 0, shifting row 64 from index 65 to 64. The
+    // restarted completion check from `None` must detect unattempted row 64,
+    // keep the generation barrier armed, and queue the send instead of
+    // clearing the barrier on a shifted cursor EOF.
+    let queued = carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&carol, "must wait for shifted row 65"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap();
+    assert!(
+        matches!(inner.get_message(&ids[0]), Err(StorageError::NotFound)),
+        "row 0 must have been released at its retry cutoff"
+    );
+    assert!(
+        matches!(queued, SendResult::Queued { .. }),
+        "foreground send must queue while shifted row 65 still needs work: got {queued:?}"
+    );
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_some(),
+        "generation barrier must stay armed while shifted row 65 remains unattempted"
+    );
+    assert_eq!(
+        inner
+            .get_message(&ids[64])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        1,
+        "row 65 must remain unattempted in this sweep until background drain runs"
+    );
+
+    // Background drain processes the shifted row 65, clears the barrier, and
+    // drains the queued send.
+    let drained = carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    assert!(
+        matches!(drained.as_slice(), [SendResult::ApplicationMessage { .. }]),
+        "background drain must finish shifted row 65 and drain queued send: got {drained:?}"
+    );
+    assert_eq!(
+        inner
+            .get_message(&ids[64])
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .unwrap()
+            .distinct_context_attempts,
+        2,
+        "shifted row 65 must be attempted rather than skipped"
+    );
+    assert!(
+        inner.deferred_peel_generation(&group_id).unwrap().is_none(),
+        "generation barrier must clear after shifted row 65 is attempted"
+    );
+}
+
+#[test]
+fn update_message_state_to_peel_deferred_reopens_settled_cursor_on_local_and_sibling_connections() {
+    use storage_sqlite::SqlCipherKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("update-state-reopens-cursor.sqlite");
+    let key = SqlCipherKey::raw([0x67; 32]);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let sibling = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let client = clocked_carol(storage, clock.clone());
+    let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client);
+    carol.set_deferred_peel_residence_ms(10_000);
+
+    let template = send_app(&mut alice, &group_id, "update-state-reopen");
+    let older_local = rewrap(template.clone(), "older-local");
+    let older_sibling = rewrap(template.clone(), "older-sibling");
+    let newer_deferred = rewrap(template, "newer-deferred");
+
+    // Ingest older rows first so their `insert_order` strictly precedes
+    // `newer_deferred`, then move them out of `PeelDeferred` before settling
+    // the deferred-peel cursor on `newer_deferred`.
+    assert_deferred(carol.ingest(older_local.clone()).unwrap());
+    storage
+        .update_message_state(&older_local.id, MessageState::Processed)
+        .unwrap();
+    assert_deferred(carol.ingest(older_sibling.clone()).unwrap());
+    storage
+        .update_message_state(&older_sibling.id, MessageState::Processed)
+        .unwrap();
+    assert_deferred(carol.ingest(newer_deferred.clone()).unwrap());
+
+    // Settle the cursor past `newer_deferred` under an unchanged peel context.
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none()
+    );
+    let settled_delay = carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    assert!(
+        settled_delay.is_some_and(|ms| ms > 0),
+        "cursor must be settled with positive delay before state transitions: got {settled_delay:?}"
+    );
+    assert!(
+        storage
+            .get_message(&older_local.id)
+            .unwrap()
+            .deferred_peel
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_message(&older_sibling.id)
+            .unwrap()
+            .deferred_peel
+            .is_none()
+    );
+
+    // 1. Original connection transitions older `older_local` into PeelDeferred:
+    //    both readiness and retry must see it rather than skipping behind the
+    //    settled cursor.
+    storage
+        .update_message_state(&older_local.id, MessageState::PeelDeferred)
+        .unwrap();
+    assert_eq!(
+        carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "readiness must report immediate work after local update_message_state -> PeelDeferred"
+    );
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(
+        storage
+            .get_message(&older_local.id)
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .expect("older_local must be normalized and attempted")
+            .distinct_context_attempts,
+        1
+    );
+    assert!(
+        carol
+            .deferred_peel_cutoff_delay_ms(&group_id)
+            .unwrap()
+            .is_some_and(|ms| ms > 0),
+        "cursor must settle again after older_local is attempted"
+    );
+
+    // 2. Sibling connection transitions older `older_sibling` into
+    //    PeelDeferred: the original engine's readiness and retry must still
+    //    invalidate its settled cursor and process `older_sibling`.
+    sibling
+        .update_message_state(&older_sibling.id, MessageState::PeelDeferred)
+        .unwrap();
+    assert_eq!(
+        carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "readiness must report immediate work after sibling update_message_state -> PeelDeferred"
+    );
+    carol.retry_deferred_peels(&group_id).unwrap();
+    assert_eq!(
+        storage
+            .get_message(&older_sibling.id)
+            .unwrap()
+            .deferred_peel
+            .as_ref()
+            .expect("older_sibling must be normalized and attempted")
+            .distinct_context_attempts,
+        1
+    );
+    assert!(
+        carol
+            .deferred_peel_cutoff_delay_ms(&group_id)
+            .unwrap()
+            .is_some_and(|ms| ms > 0),
+        "cursor must settle cleanly after older_sibling is attempted"
     );
 }

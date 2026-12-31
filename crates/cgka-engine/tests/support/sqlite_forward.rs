@@ -431,6 +431,14 @@ macro_rules! forward_message_records {
             ) -> StorageResult<Vec<((u64, u64), cgka_traits::message::DeferredMessageMetadata)>>;
         }
     };
+    (deferred_metadata_unpaged) => {
+        forward_sqlite! {
+            fn list_deferred_message_metadata(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<cgka_traits::message::DeferredMessageMetadata>>;
+        }
+    };
 }
 
 macro_rules! forward_intent_records {

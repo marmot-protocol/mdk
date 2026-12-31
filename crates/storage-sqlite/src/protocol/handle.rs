@@ -34,8 +34,9 @@ pub struct SqliteAccountStorage {
     /// A KeyPackage lifecycle read reuses the value here while its record is
     /// the same.
     pub(crate) last_key_package_lifecycles: Arc<Mutex<LastKeyPackageLifecycles>>,
-    /// Bumped when `put_message` overwrites an existing `PeelDeferred` row in
-    /// place so bounded deferred-peel cursors reset (mdk#5205).
+    /// Bumped when `put_message` overwrites/backdates a `PeelDeferred` row or
+    /// `update_message_state` transitions a row into `PeelDeferred` so bounded
+    /// deferred-peel cursors reset (mdk#5205).
     pub(crate) deferred_peel_overwrite_gen: Arc<AtomicU64>,
     /// Highest `insert_order` observed for `PeelDeferred` rows on this handle.
     pub(crate) highest_deferred_insert_order: Arc<AtomicU64>,
