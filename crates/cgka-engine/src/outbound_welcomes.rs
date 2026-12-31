@@ -363,10 +363,12 @@ impl<S: StorageProvider> Engine<S> {
         select: impl Fn(StoredMessagePayload) -> Result<Option<T>, EngineError>,
     ) -> Result<Vec<T>, EngineError> {
         let mut welcomes = Vec::new();
-        for record in
-            self.storage
-                .list_messages_in_states(group_id, &[MessageState::Sent], source_epoch)?
-        {
+        for record in self.storage.list_openmls_messages_in_states(
+            group_id,
+            &[MessageState::Sent],
+            source_epoch,
+            OpenMlsContentFilter::NoOpenMlsMessage,
+        )? {
             if record.epoch != source_epoch {
                 continue;
             }
@@ -751,10 +753,11 @@ impl<S: StorageProvider> Engine<S> {
         if !withdrawn && blob.state == OutboundRatchetTreeBlobState::Released {
             return Ok(());
         }
-        for record in storage.list_messages_in_states(
+        for record in storage.list_openmls_messages_in_states(
             group_id,
             &[MessageState::Sent, MessageState::Processed],
             EpochId(0),
+            OpenMlsContentFilter::NoOpenMlsMessage,
         )? {
             let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
                 continue;
@@ -1326,10 +1329,12 @@ impl<S: StorageProvider> Engine<S> {
         key_package_ref: &[u8],
     ) -> Result<Vec<MessageId>, EngineError> {
         let mut ids = Vec::new();
-        for record in
-            self.storage
-                .list_messages_in_states(group_id, TRACKED_WELCOME_STATES, EpochId(0))?
-        {
+        for record in self.storage.list_openmls_messages_in_states(
+            group_id,
+            TRACKED_WELCOME_STATES,
+            EpochId(0),
+            OpenMlsContentFilter::NoOpenMlsMessage,
+        )? {
             let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
                 continue;
             };

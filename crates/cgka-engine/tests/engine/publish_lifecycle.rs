@@ -1136,6 +1136,181 @@ fn send_gate_filters_stored_rows() {
 }
 
 #[test]
+fn welcome_scans_skip_openmls_history_rows() {
+    use cgka_traits::storage::MessageStorage;
+    use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
+
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let faults = FaultStorage::new(storage.clone());
+    let message_rows = faults.message_rows.clone();
+    let unfiltered_scans = faults.unfiltered_state_scans.clone();
+    let mut alice = signed_builder(faults, b"alice")
+        .peeler(Box::new(MockPeeler::DEFAULT))
+        .build()
+        .unwrap();
+    let group_id = solo_group(&mut alice, "welcome filter");
+    let alice_id = alice.members(&group_id).unwrap()[0].id.clone();
+    let (msg, pending) = stage_self_update(&mut alice, &group_id, "expected self-update commit");
+    alice.confirm_published(pending).unwrap();
+    let mut openmls_record = storage.get_message(&msg.id).unwrap();
+    let origin_commit_id = msg.id.clone();
+
+    // Seed 300 OpenMLS wire rows across Sent, Processed, and Failed states at
+    // the commit's epoch so unfiltered state scans would read all of them.
+    let baseline_non_openmls = storage
+        .list_openmls_messages_in_states(
+            &group_id,
+            &[
+                MessageState::Sent,
+                MessageState::Processed,
+                MessageState::Failed,
+            ],
+            EpochId(0),
+            cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
+        )
+        .unwrap()
+        .len();
+    for index in 0..100 {
+        for state in [
+            MessageState::Sent,
+            MessageState::Processed,
+            MessageState::Failed,
+        ] {
+            openmls_record.id = MessageId::new(format!("openmls-{state:?}-{index}").into_bytes());
+            openmls_record.state = state;
+            storage.put_message(&openmls_record).unwrap();
+        }
+    }
+    assert_eq!(
+        storage
+            .list_openmls_messages_in_states(
+                &group_id,
+                &[
+                    MessageState::Sent,
+                    MessageState::Processed,
+                    MessageState::Failed,
+                ],
+                EpochId(0),
+                cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
+            )
+            .unwrap()
+            .len(),
+        baseline_non_openmls,
+        "seeded OpenMLS wire rows must be excluded by NoOpenMlsMessage"
+    );
+
+    // Seed two non-OpenMLS Welcome rows: one OutboundWelcome (matching kp_ref)
+    // and one StagedInviteWelcome (matching origin_commit_id at openmls_record.epoch).
+    let kp_ref = vec![0x42; 16];
+    let outbound_welcome_id = MessageId::new(b"outbound-welcome-1".to_vec());
+    let outbound_msg = TransportMessage {
+        id: outbound_welcome_id.clone(),
+        envelope: TransportEnvelope::Welcome {
+            recipient: alice_id.clone(),
+        },
+        payload: b"welcome-bytes".to_vec(),
+        timestamp: Timestamp(50),
+        causal_deps: Vec::new(),
+        source: msg.source.clone(),
+    };
+    storage
+        .put_message(&MessageRecord {
+            id: outbound_welcome_id.clone(),
+            group_id: group_id.clone(),
+            epoch: openmls_record.epoch,
+            payload: StoredMessagePayload::outbound_welcome(
+                outbound_msg,
+                Some(origin_commit_id.clone()),
+                Some(kp_ref.clone()),
+                Some(Timestamp(1_000)),
+            )
+            .encode()
+            .unwrap(),
+            state: MessageState::Sent,
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let staged_welcome_id = MessageId::new(b"staged-welcome-1".to_vec());
+    let staged_msg = TransportMessage {
+        id: staged_welcome_id.clone(),
+        envelope: TransportEnvelope::Welcome {
+            recipient: alice_id,
+        },
+        payload: b"staged-welcome-bytes".to_vec(),
+        timestamp: Timestamp(51),
+        causal_deps: Vec::new(),
+        source: msg.source.clone(),
+    };
+    storage
+        .put_message(&MessageRecord {
+            id: staged_welcome_id.clone(),
+            group_id: group_id.clone(),
+            epoch: openmls_record.epoch,
+            payload: StoredMessagePayload::staged_invite_welcome(
+                staged_msg,
+                origin_commit_id.clone(),
+                None,
+                Some(Timestamp(1_000)),
+            )
+            .encode()
+            .unwrap(),
+            state: MessageState::Sent,
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let expected_rows = baseline_non_openmls + 2;
+    let reset = || {
+        message_rows.store(0, Ordering::SeqCst);
+        unfiltered_scans.store(0, Ordering::SeqCst);
+    };
+
+    reset();
+    assert!(
+        alice
+            .owed_sibling_welcomes(Timestamp(100))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
+
+    reset();
+    assert!(alice.carried_sibling_welcomes().unwrap().is_empty());
+    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
+
+    reset();
+    assert!(
+        alice
+            .owed_sibling_recovery_welcomes(Timestamp(100))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
+
+    reset();
+    assert_eq!(
+        alice
+            .sent_welcomes_for_key_package(&group_id, &kp_ref)
+            .unwrap(),
+        vec![outbound_welcome_id]
+    );
+    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
+
+    reset();
+    assert_eq!(
+        alice.staged_invite_welcome_ids(&origin_commit_id).unwrap(),
+        vec![staged_welcome_id]
+    );
+    assert_eq!(unfiltered_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(message_rows.load(Ordering::SeqCst), expected_rows);
+}
+
+#[test]
 fn current_group_creation_persists_automatic_maintenance_enrollment() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = signed_builder(storage.clone(), b"current-alice")
@@ -1650,6 +1825,7 @@ struct ConfirmationFault {
 struct FaultStorage {
     inner: SqliteAccountStorage,
     message_rows: Arc<AtomicUsize>,
+    unfiltered_state_scans: Arc<AtomicUsize>,
     fault: FailNext,
     lifecycle_fault: FailNext,
     disband_request_fault: FailNext,
@@ -1664,6 +1840,7 @@ impl FaultStorage {
         Self {
             inner,
             message_rows: Arc::default(),
+            unfiltered_state_scans: Arc::default(),
             fault: FailNext::default(),
             lifecycle_fault: FailNext::default(),
             disband_request_fault: FailNext::default(),
@@ -1776,6 +1953,7 @@ impl MessageStorage for FaultStorage {
         states: &[MessageState],
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
+        self.unfiltered_state_scans.fetch_add(1, Ordering::SeqCst);
         if states
             == [
                 MessageState::Created,
