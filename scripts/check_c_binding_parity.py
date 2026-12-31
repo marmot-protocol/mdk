@@ -548,17 +548,26 @@ def _snapshot_generated_modules(modules: Sequence[bytes], snapshots_root: Path) 
     digest = _generated_modules_digest(modules)
     final_dir = snapshots_root / digest
 
-    # Fast path: unchanged generated modules reuse the existing immutable snapshot.
-    # Touch only the snapshot directory (never the individual `.rs` files) so
-    # Cargo's per-file `rerun-if-changed` timestamps stay untouched.
-    if final_dir.is_dir() and all((final_dir / name).is_file() for name in OUTPUTS):
-        try:
-            os.utime(final_dir, None)
-        except OSError:
-            pass
+    # A publisher can prune snapshots for other digests. Hold the same lock
+    # while reusing, repairing, and pruning, and refresh the directory age
+    # before releasing it. Cargo tracks individual module timestamps.
+    with _host_cache_lock(snapshots_root / ".snapshot.lock"):
+        if all((final_dir / name).is_file() for name in OUTPUTS):
+            try:
+                os.utime(final_dir, None)
+            except OSError:
+                pass
+            return final_dir.resolve()
+
+        _publish_generated_snapshot(modules, snapshots_root, final_dir)
+        _prune_old_snapshots(snapshots_root, keep=digest, host_root=snapshots_root.parent)
         return final_dir.resolve()
 
-    # Cache miss: stage all ten modules in a private dir before atomic publish.
+
+def _publish_generated_snapshot(
+    modules: Sequence[bytes], snapshots_root: Path, final_dir: Path
+) -> None:
+    # Stage the entire result under the cache lock before touching the destination.
     stage: Path | None = Path(tempfile.mkdtemp(prefix=".stage-", dir=snapshots_root))
     try:
         for name, data in zip(OUTPUTS, modules, strict=True):
@@ -569,16 +578,21 @@ def _snapshot_generated_modules(modules: Sequence[bytes], snapshots_root: Path) 
             os.replace(stage, final_dir)
             stage = None
         except OSError as err:
-            if err.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EACCES):
+            if err.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EACCES) or not final_dir.is_dir():
                 raise
+            # A cache restore can leave only part of this snapshot. Install
+            # missing modules atomically and retain existing file timestamps.
+            for name in OUTPUTS:
+                target = final_dir / name
+                if not target.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(stage / name, target)
             if not all((final_dir / name).is_file() for name in OUTPUTS):
                 raise
+            os.utime(final_dir, None)
     finally:
         if stage is not None:
             shutil.rmtree(stage, ignore_errors=True)
-
-    _prune_old_snapshots(snapshots_root, keep=digest, host_root=snapshots_root.parent)
-    return final_dir.resolve()
 
 
 def _run_bindgen(library: str, binary: str, *, abi: str | None = None) -> list[str]:
@@ -1089,20 +1103,34 @@ def _build_bindgen_tool(
 
 
 @contextmanager
-def _surface_lock(lock_path: Path) -> Iterator[None]:
+def _host_cache_lock(lock_path: Path) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if fcntl is None:
-        yield
-        return
-    with open(lock_path, "a+", encoding="utf-8") as lock_file:
-        locked = False
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            locked = True
-            yield
-        finally:
-            if locked:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    with lock_path.open("a+b") as lock_file:
+        fd = lock_file.fileno()
+        if fcntl is None:
+            import msvcrt
+
+            lock_file.seek(0)
+            # Match flock's wait for ordinary contention. The CRT's blocking
+            # mode gives up while another process may still be pruning.
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as err:
+                    if err.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _build_and_generate_via_surface_stub(
@@ -1235,7 +1263,7 @@ def _build_and_generate_via_surface_stub(
             "opt-level = 1\n"
         ).encode("utf-8")
 
-        with _surface_lock(surface_root / ".surface.lock"):
+        with _host_cache_lock(surface_root / ".surface.lock"):
             _write_if_changed(crate_dir / "Cargo.toml", manifest_text)
             _write_if_changed(crate_dir / "src" / "lib.rs", surface_rs)
 
