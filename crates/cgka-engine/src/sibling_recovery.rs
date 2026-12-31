@@ -1154,7 +1154,7 @@ impl<S: StorageProvider> Engine<S> {
                     self.update_stored_message_state(&record.id, MessageState::Failed)?;
                     continue;
                 }
-                if self.check_sibling_welcome_origin(&record, &origin)?
+                if self.check_sibling_welcome_origin(&record, &origin, true)?
                     != SiblingWelcomeOriginState::Ready
                 {
                     continue;
@@ -1254,7 +1254,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(false);
         }
         if new_handoff
-            && self.check_sibling_welcome_origin(&record, &origin)?
+            && self.check_sibling_welcome_origin(&record, &origin, true)?
                 != SiblingWelcomeOriginState::Ready
         {
             return Ok(false);
