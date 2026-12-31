@@ -17,8 +17,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # https://github.com/rust-lang/rust/issues/157750
 # Revisit after upgrading the pinned Rust toolchain (fix: rust-lang/rust#158410).
 # Remove only after the default optimized shared/static smoke passes without it.
+# On Linux/BSD, match c-bindings.sh so release artifacts remain byte-identical.
 if [[ "$(uname -s)" == "Darwin" ]]; then
     export CARGO_PROFILE_RELEASE_STRIP=none
+else
+    export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 fi
 
 CRATE_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -55,7 +58,7 @@ if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-
     FEATURE_ARGS+=(--features app-performance-telemetry)
     CFLAGS+=(-DMARMOT_SMOKE_APP_PERFORMANCE_TELEMETRY)
 fi
-cargo rustc --locked --profile "$PROFILE" -p marmot-c --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+cargo rustc --locked --profile "$PROFILE" -p marmot-c --lib --crate-type cdylib,staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
 # Darwin has no libdl (dlopen lives in libSystem) and looks up shared
 # libraries through DYLD_LIBRARY_PATH.

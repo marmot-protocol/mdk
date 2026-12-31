@@ -22,7 +22,11 @@ import unittest
 TOOLS = Path(__file__).resolve().parent
 TARGETS = ["aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-darwin"]
 ANDROID = ["aarch64-linux-android", "armv7-linux-androideabi", "i686-linux-android", "x86_64-linux-android"]
+ANDROID_ICF_RUSTC_ARGS = [
+    "-C", "link-arg=-Wl,--icf=safe",
+]
 PAGE_POLICY_RUSTC_ARGS = [
+    "-C", "link-arg=-Wl,--icf=safe",
     "-C", "link-arg=-Wl,-z,max-page-size=16384",
     "-C", "link-arg=-Wl,-z,common-page-size=16384",
 ]
@@ -92,7 +96,7 @@ elif name == "cargo":
 elif name == "xcodebuild":
     pathlib.Path(args[args.index("-output") + 1]).mkdir(parents=True)
 elif name == "llvm-readelf":
-    print(".text .dynsym")
+    print(".text .dynsym .eh_frame .ARM.exidx")
 elif name == "git":
     if args[0] == "rev-parse":
         print("a" * 40)
@@ -297,7 +301,7 @@ class BuildPhases(unittest.TestCase):
         self.run_phase("xcframework-macos.sh", "native")
         native = self.commands()[-1]
         self.assertIn("--target", native["args"])
-        self.assertEqual(native["macos_flags"], "-C link-arg=-mmacosx-version-min=15.0 -C embed-bitcode=no")
+        self.assertEqual(native["macos_flags"], "-C force-unwind-tables=yes -C link-arg=-mmacosx-version-min=15.0")
         self.assertEqual(native["strip"], "none")
         self.log.unlink()
         self.run_phase("xcframework-macos.sh", "assemble")
@@ -332,7 +336,7 @@ class BuildPhases(unittest.TestCase):
         self.run_phase("kotlin-bindings.sh", "native", ANDROID_ABIS="armeabi-v7a")
         thirty_two = [c for c in self.commands() if c["tool"] == "cargo"][-1]
         self.assertEqual(thirty_two["args"][0], "rustc")
-        self.assertNotIn("--", thirty_two["args"])
+        self.assertEqual(page_policy_args(thirty_two["args"]), ANDROID_ICF_RUSTC_ARGS)
         self.assertNotIn("max-page-size", json.dumps(thirty_two))
         self.assertIsNone(thirty_two["rustflags"])
         self.log.unlink()
@@ -349,7 +353,7 @@ class BuildPhases(unittest.TestCase):
                 self.assertNotIn("origin", json.dumps(command["target_rustflags"]))
             else:
                 self.assertEqual(command["args"][0], "rustc")
-                self.assertNotIn("--", command["args"])
+                self.assertEqual(page_policy_args(command["args"]), ANDROID_ICF_RUSTC_ARGS)
                 self.assertNotIn("max-page-size", json.dumps(command))
         self.log.unlink()
         encoded = "-C\x1fdebuginfo=0"

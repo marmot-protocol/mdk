@@ -1,0 +1,4 @@
+### Changed
+
+- Packaged MarmotKit artifacts now build with `opt-level = "s"` (keeping hot SQLCipher, OpenMLS/HPKE, and crypto crates at `opt-level = 3`), active thin LTO (`--crate-type cdylib` for Android/host and `--crate-type staticlib` for Apple without `-C embed-bitcode=no`), `panic = "abort"`, and `-Wl,--icf=safe` on Android JNI links, substantially reducing shipped binary size.
+- With `panic = "abort"`, any Rust panic in packaged MarmotKit builds terminates the host process instead of unwinding into a UniFFI exception; unexpected host exceptions from `SecretStore` or `ExternalAccountSignerFfi` callbacks now map to a privacy-safe `MarmotKitError::Runtime` instead of panicking (older source checkouts without that conversion stay on `panic = "unwind"`), while Android default unwind tables (`.eh_frame` / `.ARM.exidx`) and Apple `-C force-unwind-tables=yes` preserve stack unwinding for crash symbolication.

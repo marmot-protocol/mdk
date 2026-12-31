@@ -1051,8 +1051,10 @@ against both linkage models (valgrind when available). For a debug build, run
 
 On macOS both build scripts pin release `strip=none`, matching MarmotKit's Apple policy: Rust's
 debug-stripping path can emit a misaligned Mach-O string table that Xcode 27
-rejects. Optimization remains enabled; Linux packaging is unchanged. Revisit the
-pin after a Rust toolchain upgrade incorporating
+rejects. On Linux/BSD both scripts set release `strip=debuginfo` (stripping residual
+`std` DWARF while keeping `.symtab`) and request `--crate-type cdylib,staticlib`
+(without `lib`) so thin LTO runs and omits unused dependency `.llvmbc` bitcode from
+`libmarmot_c.a`. Revisit the macOS strip pin after a Rust toolchain upgrade incorporating
 [rust-lang/rust#158410](https://github.com/rust-lang/rust/pull/158410), and remove it
 only after the default optimized shared/static smoke passes without the override.
 The C CI workflows run on Linux; the Darwin branch has local smoke

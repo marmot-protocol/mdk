@@ -9,8 +9,8 @@ publish.workspace = true
 name = "marmot_c"
 # A plain rlib, so test, check and clippy builds skip the native libraries.
 # c-bindings.sh and c-smoke.sh request them with `cargo rustc --lib
-# --crate-type cdylib,staticlib,lib`. Keep `lib` in that set: without it Cargo
-# applies thin LTO to the release library and the shipped bytes change.
+# --crate-type cdylib,staticlib` (without `lib`), so release builds apply thin
+# LTO and omit unused dependency `.llvmbc` bitcode from `libmarmot_c.a`.
 
 [features]
 app-performance-telemetry = ["marmot-uniffi/app-performance-telemetry"]

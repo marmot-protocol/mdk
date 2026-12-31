@@ -38,13 +38,18 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # the build defaults to a very old minimum and links fail with missing symbols.
 # Target-scoped rather than RUSTFLAGS: Cargo treats RUSTFLAGS as replacing
 # `[build] rustflags` from .cargo/config.toml rather than merging with it.
-# Apple rustc defaults to embed-bitcode=yes; that leaves __LLVM,__bitcode in
-# static archive members (including compiler_builtins) and nearly doubles
-# thin-LTO archive bytes.
+# Native target builds use `--crate-type staticlib` (without `lib`), so Cargo
+# runs real thin LTO that consumes workspace/dependency bitcode directly; do
+# not pass `-C embed-bitcode=no` (incompatible with `-C lto=thin`). Apple
+# targets do not enable `default-uwtable` under `panic=abort`, so native slices
+# explicitly pass `-C force-unwind-tables=yes` to preserve unwind tables for
+# crash reporters. Residual `__LLVM,__bitcode` sections in prebuilt
+# `compiler_builtins` objects are stripped below by
+# `release-profile-archive.py --sanitize`.
 if [[ "$APPLE_PLATFORM" == "ios" ]]; then
   export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-18.0}"
-  export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS }-C embed-bitcode=no"
-  export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS }-C embed-bitcode=no"
+  IOS_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS }-C force-unwind-tables=yes"
+  IOS_SIM_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS }-C force-unwind-tables=yes"
   TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim)
   BUILD_SUBDIR="ios"
   OUT_SUBDIR=""
@@ -52,10 +57,7 @@ else
   export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
   export CFLAGS_aarch64_apple_darwin="${CFLAGS_aarch64_apple_darwin:--mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}}"
   export CXXFLAGS_aarch64_apple_darwin="${CXXFLAGS_aarch64_apple_darwin:--mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}}"
-  # Apply only to the archive invocation: on Apple Silicon the host shares the
-  # triple, and exporting it globally would also pass embed-bitcode=no to the
-  # thin-LTO uniffi-bindgen executable.
-  MACOS_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }-C link-arg=-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET} -C embed-bitcode=no"
+  MACOS_ARCHIVE_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }-C force-unwind-tables=yes -C link-arg=-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
   TARGETS=(aarch64-apple-darwin)
   BUILD_SUBDIR="macos"
   OUT_SUBDIR="/macos"
@@ -66,6 +68,7 @@ TOOL_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$TOOL_DIR/marmotkit-release-profile.env"
 WORKSPACE_DIR="${MARMOTKIT_WORKSPACE_DIR:-$(cd "$TOOL_DIR/../.." && pwd)}"
 CRATE_DIR="${MARMOTKIT_CRATE_DIR:-$WORKSPACE_DIR/crates/marmot-uniffi}"
+marmotkit_apply_source_panic_policy "$CRATE_DIR"
 TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"
 if [[ "$TARGET_DIR" != /* ]]; then
   TARGET_DIR="$WORKSPACE_DIR/$TARGET_DIR"
@@ -88,13 +91,19 @@ source "$TOOL_DIR/binding-features.sh"
 # matter where this script was invoked from.
 cd "$WORKSPACE_DIR"
 
+HOT_CRATES_CONFIG="$TOOL_DIR/marmotkit-hot-crates.toml"
+
 build_target() {
   local target="$1"
   if [[ "$APPLE_PLATFORM" == "macos" ]]; then
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$MACOS_ARCHIVE_RUSTFLAGS" \
-      cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+      cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  elif [[ "$target" == "aarch64-apple-ios" ]]; then
+    CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="$IOS_ARCHIVE_RUSTFLAGS" \
+      cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   else
-    cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="$IOS_SIM_ARCHIVE_RUSTFLAGS" \
+      cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type staticlib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   fi
 }
 
@@ -109,7 +118,7 @@ if [[ "$MODE" == generate ]]; then
   rm -rf "$BUILD_DIR/swift"
   mkdir -p "$BUILD_DIR/swift"
   echo "==> Building host dylib (used for binding generation)"
-  cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Swift bindings"
   cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
@@ -128,7 +137,7 @@ if [[ "$MODE" == all ]]; then
   rustup target add "${TARGETS[@]}"
 
   echo "==> Building host dylib (used for binding generation)"
-  cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   for target in "${TARGETS[@]}"; do
     echo "==> Building target ($target)"

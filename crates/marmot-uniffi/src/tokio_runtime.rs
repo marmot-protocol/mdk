@@ -88,8 +88,9 @@ pub(crate) fn handle() -> Result<Handle, MarmotKitError> {
 ///
 /// Dropping the returned future aborts the task, so a host that cancels its
 /// call (a Kotlin coroutine) still cancels the work, as when the body ran
-/// inside the host's poll. A panic in the body resumes here, where UniFFI
-/// reports it to the host as before.
+/// inside the host's poll. In unwinding builds (tests, `marmot-c`), a panic in
+/// the body resumes here so UniFFI reports it to the host; packaged MarmotKit
+/// builds use `panic = "abort"`, so a Rust panic terminates the host process.
 pub(crate) async fn spawn_export<F>(future: F) -> F::Output
 where
     F: Future + Send + 'static,

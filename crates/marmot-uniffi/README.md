@@ -2896,26 +2896,32 @@ framework already initialized `ndk-context`, do not call `initialize` again.
 ## Release profile
 
 Standard MarmotKit release builds use the workspace `[profile.release]` together with
-`marmotkit-release-profile.env`: `lto=thin`, `codegen-units=1`, `opt-level=3`,
-`debug=0`, `panic=unwind`, and `strip=none`. Android target invocations override only
-`CARGO_PROFILE_RELEASE_STRIP=symbols`. Apple target invocations add
-`-C embed-bitcode=no` and sanitize leftover `__LLVM` / `__bitcode` sections
-before packaging so shipped archives stay native; that is not a symbol strip.
-Sanitization requires the active Rust toolchain's `llvm-tools-preview` component
-(included by `rust-toolchain.toml`) and Xcode's `libtool`. It rebuilds symbol indexes
-and validates a temporary output before replacing the original archive.
-Those builder-owned settings are not a user-facing escape hatch; measurement
-scripts may override LTO and codegen units on direct Cargo commands for a
-controlled baseline comparison.
+`marmotkit-release-profile.env` and `marmotkit-hot-crates.toml`: `lto=thin`,
+`codegen-units=1`, `opt-level=s` (with hot SQLCipher, OpenMLS/HPKE, and cryptographic
+primitive crates pinned to `opt-level=3` via both `Cargo.toml` and builder-passed
+`--config marmotkit-hot-crates.toml`), `debug=0`, `panic=abort`, and `strip=none`.
+Because packaged MarmotKit builds use `panic=abort`, any Rust panic terminates the host
+process immediately instead of unwinding across UniFFI; unexpected exceptions thrown by
+host `SecretStore` or `ExternalAccountSignerFfi` callbacks are mapped to a fixed,
+privacy-safe `MarmotKitError::Runtime` rather than panicking (older source checkouts
+without that conversion stay on `panic=unwind`). Android targets emit unwind tables by
+default (`.eh_frame` on 64-bit and x86 targets; `.ARM.exidx` on 32-bit ARM, verified by
+`kotlin-bindings.sh`), and Apple native target builds pass `-C force-unwind-tables=yes`
+so platform crash reporters can unwind and symbolicate aborts against dSYMs or unstripped
+symbols.
 
-These are configured profile values, not proof that Cargo applies LTO to every
-output: the mixed `rlib`/`cdylib`/`staticlib` binding target can suppress LTO.
-The measured reduction belongs to the combined profile, not to thin LTO alone.
-Apple measurement rows record pre-sanitization Cargo archive bytes and hashes,
-not final packaged-archive or linked application sizes. Native-only archive
-validation and consumer linking are separate packaging checks.
-Changing crate types to enable effective LTO also requires revisiting the
-incompatible `embed-bitcode=no` flag and revalidating native Apple artifacts.
+Packaging scripts request only the single native crate type each platform ships
+(`--crate-type cdylib` for host bindgen and Android, `--crate-type staticlib` for Apple)
+without `lib`, so Cargo applies cross-crate thin LTO instead of suppressing it. Android
+target invocations override `CARGO_PROFILE_RELEASE_STRIP=symbols` and pass
+`-Wl,--icf=safe` (plus 16 KB ELF load alignment on 64-bit ABIs). Apple native slices
+consume workspace and dependency bitcode during thin LTO (without `-C embed-bitcode=no`),
+and `release-profile-archive.py --sanitize` strips residual `__LLVM` / `__bitcode` sections
+from prebuilt toolchain `compiler_builtins` objects before packaging so shipped archives
+stay native; that is not a symbol strip. Sanitization requires the active Rust toolchain's
+`llvm-tools-preview` component (included by `rust-toolchain.toml`) and Xcode's `libtool`.
+It rebuilds symbol indexes and validates a temporary output before replacing the original
+archive. Those builder-owned settings are not a user-facing escape hatch.
 
 The `MarmotKit Release Profile` workflow (`bindings-profile.yml`) is an on-demand (`workflow_dispatch`)
 exact-head packaging check, not a comparison benchmark. It builds Kotlin/Swift generation and every

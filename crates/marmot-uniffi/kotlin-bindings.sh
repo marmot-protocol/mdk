@@ -35,6 +35,7 @@ TOOL_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$TOOL_DIR/marmotkit-release-profile.env"
 WORKSPACE_DIR="${MARMOTKIT_WORKSPACE_DIR:-$(cd "$TOOL_DIR/../.." && pwd)}"
 CRATE_DIR="${MARMOTKIT_CRATE_DIR:-$WORKSPACE_DIR/crates/marmot-uniffi}"
+marmotkit_apply_source_panic_policy "$CRATE_DIR"
 TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"
 if [[ "$TARGET_DIR" != /* ]]; then
   TARGET_DIR="$WORKSPACE_DIR/$TARGET_DIR"
@@ -188,8 +189,9 @@ configure_android_toolchain() {
 
 validate_stripped_android_library() {
   local library="$1"
+  local abi="$2"
   local readelf="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
-  local sections
+  local sections unwind_section
 
   if [[ ! -x "$readelf" ]]; then
     echo "error: Android llvm-readelf not found or not executable: $readelf" >&2
@@ -199,6 +201,19 @@ validate_stripped_android_library() {
   sections="$("$readelf" --sections "$library")"
   if grep -Eq '[.]debug_|[.]symtab' <<< "$sections"; then
     echo "error: Android JNI library contains debug or static symbol sections: $library" >&2
+    return 1
+  fi
+
+  # Packaged MarmotKit builds use panic=abort, so require target unwind tables
+  # to remain present for crash-reporter stack unwinding (.ARM.exidx on 32-bit
+  # ARM; .eh_frame on 64-bit ARM and x86/x86_64).
+  if [[ "$abi" == "armeabi-v7a" ]]; then
+    unwind_section=".ARM.exidx"
+  else
+    unwind_section=".eh_frame"
+  fi
+  if ! grep -Eq "(^|[[:space:]])${unwind_section//./\\.}([[:space:]]|$)" <<< "$sections"; then
+    echo "error: Android JNI library missing $unwind_section unwind section: $library" >&2
     return 1
   fi
 }
@@ -215,6 +230,8 @@ if [[ "$MODE" == all ]]; then
   rm -rf "$OUT_DIR"
 fi
 
+HOT_CRATES_CONFIG="$TOOL_DIR/marmotkit-hot-crates.toml"
+
 if [[ "$MODE" != native ]]; then
   rm -rf "$KOTLIN_OUT_DIR"
   mkdir -p "$KOTLIN_OUT_DIR"
@@ -222,7 +239,7 @@ if [[ "$MODE" != native ]]; then
   # The host dylib must keep its symbol table: uniffi-bindgen's library mode
   # reads the uniffi metadata through it. Strip only the Android target builds
   # below, never this host build.
-  RUSTFLAGS="" cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  RUSTFLAGS="" cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --lib --crate-type cdylib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Kotlin bindings"
   RUSTFLAGS="" cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
@@ -253,28 +270,31 @@ for abi in $ANDROID_ABIS; do
   target="$(abi_to_target "$abi")"
   echo "==> Building Android target $target ($abi)"
   configure_android_toolchain "$NDK_DIR" "$HOST_TAG" "$target"
-  # 16 KB alignment belongs on the final JNI link of the 64-bit ABIs. Extra
-  # `cargo rustc` flags after `--` are appended after Cargo's selected
-  # rustflags source and do not replace build.rustflags or target rustflags.
+  # Safe identical-code folding (`--icf=safe`) applies to every Android NDK
+  # (`lld`) link, and 16 KB alignment belongs on the final JNI link of the
+  # 64-bit ABIs. Extra `cargo rustc` flags after `--` are appended after
+  # Cargo's selected rustflags source and do not replace build.rustflags or
+  # target rustflags.
   (
-    cargo_cmd=(cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib,staticlib,lib)
+    cargo_cmd=(cargo rustc --locked --release --timings --config "$HOT_CRATES_CONFIG" -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib)
     if ((${#FEATURE_ARGS[@]})); then
       cargo_cmd+=("${FEATURE_ARGS[@]}")
     fi
+    rustc_args=(-C link-arg=-Wl,--icf=safe)
     if [[ "$abi" == "arm64-v8a" || "$abi" == "x86_64" ]]; then
-      cargo_cmd+=(
-        --
+      rustc_args+=(
         -C link-arg=-Wl,-z,max-page-size=16384
         -C link-arg=-Wl,-z,common-page-size=16384
       )
     fi
+    cargo_cmd+=(-- "${rustc_args[@]}")
     CARGO_PROFILE_RELEASE_STRIP=symbols "${cargo_cmd[@]}"
   )
   rm -rf "${JNI_OUT_DIR:?}/$abi"
   mkdir -p "$JNI_OUT_DIR/$abi"
   cp "$TARGET_DIR/$target/release/lib${LIB_BASENAME}.so" "$JNI_OUT_DIR/$abi/"
   copied="$JNI_OUT_DIR/$abi/lib${LIB_BASENAME}.so"
-  validate_stripped_android_library "$copied"
+  validate_stripped_android_library "$copied" "$abi"
   python3 "$TOOL_DIR/validate-android-artifact.py" library --abi "$abi" "$copied"
 done
 

@@ -2252,6 +2252,39 @@ mod screen_error_tests {
             MarmotKitError::RuntimeStopping
         ));
     }
+
+    #[test]
+    fn unexpected_foreign_callback_error_maps_to_runtime_without_panicking() {
+        use uniffi::{LiftReturn, Lower, RustCallStatus, RustCallStatusCode};
+
+        let status = RustCallStatus {
+            code: RustCallStatusCode::UnexpectedError,
+            error_buf: std::mem::ManuallyDrop::new(<String as Lower<crate::UniFfiTag>>::lower(
+                "SecurityException: keystore locked (secret=nsec1testsentinel)".to_owned(),
+            )),
+        };
+        let lifted =
+            <Result<(), MarmotKitError> as LiftReturn<crate::UniFfiTag>>::lift_foreign_return(
+                (),
+                status,
+            );
+        match lifted {
+            Err(MarmotKitError::Runtime { details }) => {
+                assert_eq!(details, "host callback failed unexpectedly");
+                assert!(!details.contains("nsec1testsentinel"), "{details}");
+                assert!(!details.contains("SecurityException"), "{details}");
+            }
+            other => panic!("expected MarmotKitError::Runtime, got {other:?}"),
+        }
+    }
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {
+    fn from(_error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Runtime {
+            details: "host callback failed unexpectedly".to_owned(),
+        }
+    }
 }
 
 impl From<marmot_app::ConversationWindowError> for MarmotKitError {

@@ -4,7 +4,7 @@
     "crates/marmot-c-bindgen/src/surface.rs": "ffeca2533e5f4dcd26d7d9cbd62ac5567b003768d11433dbc686bb61d757aa17",
     "crates/marmot-uniffi-macros/Cargo.toml": "72b00e58ca99bd0331dd7ab0bee8d1c8b4ea3a5ad2e98d1d915c13208d3e474e",
     "crates/marmot-uniffi-macros/src/lib.rs": "78855093edacc7c04fb2304c2fa147b094924c32c4020533531d65d4f677545e",
-    "crates/marmot-uniffi/Cargo.toml": "bcb84a72f9d5378dec715dadb6087f28b7df14ce0f57310c3f26a2cf37270f3d",
+    "crates/marmot-uniffi/Cargo.toml": "e08dc2cf51230e8ab935a50165ed8b7d7fe3050641fab7df4fdf506f371d3fda",
     "crates/marmot-uniffi/src/commands/account.rs": "134d66455e3104b044cda3e10353dfd557f5bfe7c446f013250d6fc940c05724",
     "crates/marmot-uniffi/src/commands/account_attachment_history.rs": "b48cce344d177f853ce9e2929f42f4a68f37f4e31613f21c1b1d47000e404785",
     "crates/marmot-uniffi/src/commands/attachment_access.rs": "341813865978de0725d5b6a9fb0e74e304fa6538e5fa9f28bac184f488521f73",
@@ -93,7 +93,7 @@
     "crates/marmot-uniffi/src/conversions/telemetry.rs": "c6ca09a58d99c7d5a8077949fcd7196de3698d34e19e265837042e07af41bafd",
     "crates/marmot-uniffi/src/conversions/timeline.rs": "8bff2d1222e217e89f9cf2fa5d7d8cdfa264c15bf86fe9c9a6d8747eb6194589",
     "crates/marmot-uniffi/src/deployment.rs": "3382245b6ef6d9627600ddb7b7196cf8b3331ee2d1d6321b25e7f01051c4a2d0",
-    "crates/marmot-uniffi/src/errors.rs": "8583bc5c71bccbf160549956cff33ec93e8aabd3f99f45e269cd5a3292532676",
+    "crates/marmot-uniffi/src/errors.rs": "306ceb96f5e197c8bbe0cc08ab9fd38c1e898684105042976beedaff4b049aec",
     "crates/marmot-uniffi/src/external_signer.rs": "067ec49d22565f3ddb8a0a783143bb6f82899c2bafa1f171a3ef9b5e33b3885a",
     "crates/marmot-uniffi/src/lib.rs": "d2d6caba93845c5530eca10c2c7dd764753cf786c2cb3f8019a58abe7832d370",
     "crates/marmot-uniffi/src/markdown.rs": "54bc8accf2ef3d48b4177d50793a00a5d4f7cd917e98a24f498f486c86e82020",
@@ -106,7 +106,7 @@
     "crates/marmot-uniffi/src/subscriptions/relay_liveness.rs": "1225097a9ce3bdf789187359f7d8f4407feff2a4ab76aee5c19569ed241dd7fe",
     "crates/marmot-uniffi/src/subscriptions/tests/mod.rs": "71167a6cb7e654443783e71ac9c3cb3c563b7b48e760b07f2d6bf765fdeed8ab",
     "crates/marmot-uniffi/src/swift_awaits_completion.rs": "1e42a781ea5d7fe44178599b072d1be3dfc71fd9cdf88244c016d9d0230faa95",
-    "crates/marmot-uniffi/src/tokio_runtime.rs": "d4f2317099dc8d83f85145893a35477caf55b203ed3e3b6b9e5414aa07ac6711"
+    "crates/marmot-uniffi/src/tokio_runtime.rs": "99f8681338f7eae81de41b89cf7937ac283809e8c1630397dec1f9a064062bc8"
   },
   "schema_version": 1,
   "uniffi_version": "0.29.4"

@@ -33,13 +33,13 @@ profile_json = load("release_profile_json", HERE / "release-profile-json.py")
 archive = load("release_profile_archive", HERE / "release-profile-archive.py")
 
 CANONICAL = {
-    "opt_level": "3",
+    "opt_level": "s",
     "debug": "0",
     "debug_assertions": False,
     "overflow_checks": False,
     "lto": "thin",
     "codegen_units": 1,
-    "panic": "unwind",
+    "panic": "abort",
     "strip": "none",
 }
 BASELINE_CONTROL = {"lto": False, "codegen_units": 16}
@@ -238,16 +238,35 @@ class ReleaseProfileTests(unittest.TestCase):
     def test_root_and_canonical_thin_parity(self):
         cargo = tomllib.loads((ROOT / "Cargo.toml").read_text())
         release = cargo["profile"]["release"]
+        self.assertEqual(release["opt-level"], "s")
         self.assertEqual(release["lto"], "thin")
         self.assertEqual(release["codegen-units"], 1)
         self.assertEqual(release["strip"], "none")
+        # Root [profile.release] keeps default unwind for marmot-c and release tests.
         self.assertNotIn("panic", release)
+        hot_packages = release.get("package", {})
+        hot_file = tomllib.loads((HERE / "marmotkit-hot-crates.toml").read_text())
+        builder_hot = hot_file["profile"]["release"]["package"]
+        self.assertEqual(hot_packages, builder_hot)
+        self.assertGreaterEqual(len(hot_packages), 60)
+        lock_packages = {pkg["name"] for pkg in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]}
+        for pkg, spec in hot_packages.items():
+            self.assertEqual(spec, {"opt-level": 3}, pkg)
+            self.assertIn(pkg, lock_packages, f"unknown package in hot-crate pins: {pkg}")
+        for required in (
+            "libsqlite3-sys", "openmls", "ring", "libcrux-ml-kem", "libcrux-ml-dsa",
+            "libcrux-poly1305", "ml-dsa", "ml-kem", "ghash", "polyval",
+            "salsa20", "scrypt",
+            "crypto-bigint", "primefield", "primeorder", "elliptic-curve",
+        ):
+            self.assertIn(required, hot_packages)
         env = env_file_values(HERE / "marmotkit-release-profile.env")
+        self.assertEqual(env["CARGO_PROFILE_RELEASE_OPT_LEVEL"], "s")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_LTO"], "thin")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "1")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_STRIP"], "none")
         self.assertEqual(env["CARGO_PROFILE_RELEASE_DEBUG"], "0")
-        self.assertEqual(env["CARGO_PROFILE_RELEASE_PANIC"], "unwind")
+        self.assertEqual(env["CARGO_PROFILE_RELEASE_PANIC"], "abort")
         self.assertEqual(profile_json.profile_from_env(env), CANONICAL)
         self.assertNotEqual(CANONICAL["lto"], BASELINE_CONTROL["lto"])
         self.assertNotEqual(CANONICAL["codegen_units"], BASELINE_CONTROL["codegen_units"])
@@ -273,10 +292,30 @@ class ReleaseProfileTests(unittest.TestCase):
             + (HERE / "apple-xcframework.sh").read_text()
         )
         self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", apple)
-        self.assertIn("embed-bitcode=no", apple)
+        apple_code_lines = [
+            line for line in apple.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertFalse(
+            any("embed-bitcode=no" in line for line in apple_code_lines),
+            "Apple scripts must not pass -C embed-bitcode=no alongside real thin LTO",
+        )
+        self.assertIn("-C force-unwind-tables=yes", apple)
+        self.assertIn('marmotkit_apply_source_panic_policy "$CRATE_DIR"', apple)
+        self.assertIn('marmotkit_apply_source_panic_policy "$CRATE_DIR"', kotlin)
         self.assertIn("release-profile-archive.py\" --sanitize", apple)
         self.assertNotIn("whitelist", apple.lower())
         self.assertIn("Do not skip", apple)
+
+    def test_c_bindings_use_thin_lto_crate_types_and_strip_policy(self):
+        c_dir = ROOT / "crates/marmot-c"
+        for name in ("c-bindings.sh", "c-smoke.sh"):
+            text = (c_dir / name).read_text()
+            with self.subTest(script=name):
+                self.assertIn("--crate-type cdylib,staticlib ", text)
+                self.assertNotIn("--crate-type cdylib,staticlib,lib", text)
+                self.assertIn("export CARGO_PROFILE_RELEASE_STRIP=none", text)
+                self.assertIn("export CARGO_PROFILE_RELEASE_STRIP=debuginfo", text)
 
     def test_serializers_type_false_and_thin_lto(self):
         env = env_file_values(HERE / "marmotkit-release-profile.env")
@@ -290,7 +329,7 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertIs(parsed["lto"], False)
         self.assertEqual(parsed["codegen_units"], 16)
         self.assertEqual(parsed["strip"], "none")
-        self.assertEqual(parsed["panic"], "unwind")
+        self.assertEqual(parsed["panic"], "abort")
         encoded = json.loads(profile_json.profile_json(control))
         self.assertIs(encoded["lto"], False)
 
@@ -317,7 +356,52 @@ class ReleaseProfileTests(unittest.TestCase):
             self.assertIn("apple-package-artifacts.sh", (HERE / name).read_text())
         text = (HERE / "apple-package-artifacts.sh").read_text()
         self.assertIn("release-profile-json.py", text)
+        self.assertIn('marmotkit_apply_source_panic_policy "$CRATE_DIR"', text)
+        self.assertLess(
+            text.index('marmotkit_apply_source_panic_policy "$CRATE_DIR"'),
+            text.index("release-profile-json.py"),
+        )
         self.assertNotIn("lto\": $CARGO_PROFILE_RELEASE_LTO", text)
+
+    def test_source_panic_policy_falls_back_to_unwind_on_older_sources(self):
+        old_crate = self.root / "panic-old/crates/marmot-uniffi"
+        (old_crate / "src").mkdir(parents=True)
+        (old_crate / "src/errors.rs").write_text("pub enum MarmotKitError {}\n")
+
+        new_crate = self.root / "panic-new/crates/marmot-uniffi"
+        (new_crate / "src").mkdir(parents=True)
+        (new_crate / "src/errors.rs").write_text(
+            "impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {\n"
+            "    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self { unimplemented!() }\n"
+            "}\n"
+        )
+
+        for crate_dir, expected_panic in (
+            (old_crate, "unwind"),
+            (new_crate, "abort"),
+            (HERE, "abort"),
+        ):
+            with self.subTest(crate_dir=crate_dir.name, expected_panic=expected_panic):
+                completed = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; marmotkit_apply_source_panic_policy "$2"; python3 "$3"',
+                        "--",
+                        str(HERE / "marmotkit-release-profile.env"),
+                        str(crate_dir),
+                        str(HERE / "release-profile-json.py"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                parsed = json.loads(completed.stdout)
+                self.assertEqual(parsed["panic"], expected_panic)
+                self.assertEqual(parsed["opt_level"], "s")
+                self.assertEqual(parsed["lto"], "thin")
 
     def test_archive_rejects_bitcode_and_keeps_duplicate_names(self):
         native = self.root / "native.a"
@@ -449,6 +533,8 @@ class ReleaseProfileTests(unittest.TestCase):
             "from pathlib import Path\n"
             f"log = Path({str(log)!r})\n"
             "entry = {'argv': sys.argv[1:], 'strip': os.environ.get('CARGO_PROFILE_RELEASE_STRIP'),"
+            " 'opt_level': os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL'),"
+            " 'panic': os.environ.get('CARGO_PROFILE_RELEASE_PANIC'),"
             " 'lto': os.environ.get('CARGO_PROFILE_RELEASE_LTO'),"
             " 'codegen': os.environ.get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS'),"
             " 'rustflags': os.environ.get('RUSTFLAGS'),"
@@ -491,7 +577,11 @@ class ReleaseProfileTests(unittest.TestCase):
             write_executable(ndk / name, "#!/bin/sh\nexit 0\n")
         write_executable(
             ndk / "llvm-readelf",
-            "#!/bin/sh\necho 'There are 4 section headers'\n",
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *armeabi-v7a*) echo 'There are 4 section headers .text .ARM.exidx' ;;\n"
+            "  *) echo 'There are 4 section headers .text .eh_frame' ;;\n"
+            "esac\n",
         )
         android_fixtures = load("android_artifact_fixtures", HERE / "test-android-artifact.py")
         elf_dir = self.root / "android-elf"
@@ -524,36 +614,83 @@ class ReleaseProfileTests(unittest.TestCase):
         host = [row for row in records if row["argv"][:1] == ["rustc"] and "--target" not in row["argv"]]
         android = [row for row in records if "--target" in row["argv"]]
         generate = [row for row in records if row["argv"][:1] == ["run"]]
+        # Older source without UnexpectedUniFFICallbackError conversion keeps panic=unwind
+        # while still receiving builder-owned opt-level=s, thin LTO, and hot-crate pins.
         self.assertEqual(len(host), 1)
         self.assertEqual(host[0]["strip"], "none")
+        self.assertEqual(host[0]["opt_level"], "s")
+        self.assertEqual(host[0]["panic"], "unwind")
         self.assertEqual(host[0]["lto"], "thin")
         self.assertEqual(host[0]["codegen"], "1")
         self.assertEqual(len(android), 4)
         for row in android:
             self.assertEqual(row["strip"], "symbols")
+            self.assertEqual(row["opt_level"], "s")
+            self.assertEqual(row["panic"], "unwind")
             self.assertEqual(row["lto"], "thin")
             self.assertEqual(row["codegen"], "1")
         self.assertEqual(len(generate), 1)
         self.assertNotIn("max-page-size", json.dumps(host[0]["target_rustflags"]))
         self.assertFalse(host[0]["rustflags"])
+        hot_config = str(HERE / "marmotkit-hot-crates.toml")
         for row in host + android:
-            # Without `lib` in the set Cargo applies thin LTO and the shipped bytes change.
-            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib,staticlib,lib")
+            # Drop `lib` from --crate-type so Cargo runs real thin LTO, and
+            # pass the builder-owned hot-crate overrides even on older sources.
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib")
+            self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
         for row in android:
             self.assertEqual(row["argv"][0], "rustc")
             triple = row["argv"][row["argv"].index("--target") + 1]
+            split = row["argv"].index("--")
             if triple in {"aarch64-linux-android", "x86_64-linux-android"}:
-                split = row["argv"].index("--")
                 self.assertEqual(row["argv"][split + 1:], [
+                    "-C", "link-arg=-Wl,--icf=safe",
                     "-C", "link-arg=-Wl,-z,max-page-size=16384",
                     "-C", "link-arg=-Wl,-z,common-page-size=16384",
                 ])
                 self.assertNotIn("max-page-size", json.dumps(row["target_rustflags"]))
             else:
-                self.assertNotIn("--", row["argv"])
+                self.assertEqual(row["argv"][split + 1:], [
+                    "-C", "link-arg=-Wl,--icf=safe",
+                ])
                 self.assertNotIn("max-page-size", json.dumps(row))
                 self.assertFalse(row["rustflags"])
         self.assertTrue((crate / "output/android/kotlin/dev/ipf/marmotkit/marmot_uniffi.kt").is_file())
+        # Current source with UnexpectedUniFFICallbackError conversion uses panic=abort.
+        (crate / "src").mkdir(parents=True, exist_ok=True)
+        (crate / "src/errors.rs").write_text(
+            "impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {}\n"
+        )
+        log.write_text("")
+        subprocess.run(
+            [str(HERE / "kotlin-bindings.sh")],
+            check=True,
+            env=env | {"ANDROID_ABIS": "arm64-v8a"},
+            cwd=ROOT,
+        )
+        new_records = [json.loads(line) for line in log.read_text().splitlines() if line]
+        for row in new_records:
+            if row["argv"][:1] == ["rustc"]:
+                self.assertEqual(row["panic"], "abort")
+                self.assertEqual(row["opt_level"], "s")
+        # Verify missing unwind tables fail validation for both 64-bit (.eh_frame) and 32-bit ARM (.ARM.exidx),
+        # including when only .eh_frame_hdr is present without .eh_frame.
+        for abi, expected_section, fake_sections in (
+            ("arm64-v8a", ".eh_frame", "There are 4 section headers .text"),
+            ("arm64-v8a", ".eh_frame", "There are 4 section headers .text .eh_frame_hdr"),
+            ("armeabi-v7a", ".ARM.exidx", "There are 4 section headers .text"),
+        ):
+            with self.subTest(abi=abi, expected_section=expected_section, fake_sections=fake_sections):
+                write_executable(ndk / "llvm-readelf", f"#!/bin/sh\necho '{fake_sections}'\n")
+                failed = subprocess.run(
+                    [str(HERE / "kotlin-bindings.sh"), "native"],
+                    env=env | {"ANDROID_ABIS": abi},
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(f"missing {expected_section} unwind section", failed.stderr)
 
     def test_kotlin_generation_is_required(self):
         log = self.root / "cargo.jsonl"
@@ -663,6 +800,8 @@ class ReleaseProfileTests(unittest.TestCase):
             f"log = Path({str(log)!r})\n"
             f"native = Path({str(self.root / (script + '-native.a'))!r}).read_bytes()\n"
             "entry = {'argv': sys.argv[1:], 'strip': os.environ.get('CARGO_PROFILE_RELEASE_STRIP'),"
+            " 'opt_level': os.environ.get('CARGO_PROFILE_RELEASE_OPT_LEVEL'),"
+            " 'panic': os.environ.get('CARGO_PROFILE_RELEASE_PANIC'),"
             " 'lto': os.environ.get('CARGO_PROFILE_RELEASE_LTO'),"
             " 'codegen': os.environ.get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS'),"
             " 'ios_rustflags': os.environ.get('CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS'),"
@@ -704,31 +843,54 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertGreaterEqual(len(builds), 1 + len(extras["targets"]))
         for row in records:
             self.assertEqual(row["strip"], "none")
+            self.assertEqual(row["opt_level"], "s")
+            # Older source without UnexpectedUniFFICallbackError conversion keeps panic=unwind.
+            self.assertEqual(row["panic"], "unwind")
             self.assertEqual(row["lto"], "thin")
             self.assertEqual(row["codegen"], "1")
             self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", " ".join(row["argv"]))
         target_builds = [row for row in builds if "--target" in row["argv"]]
+        host_builds = [row for row in builds if "--target" not in row["argv"]]
         self.assertEqual(len(target_builds), len(extras["targets"]))
-        for row in builds:
-            # Without `lib` in the set Cargo applies thin LTO, which rejects -C embed-bitcode=no.
-            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib,staticlib,lib")
+        self.assertGreaterEqual(len(host_builds), 1)
+        hot_config = str(HERE / "marmotkit-hot-crates.toml")
+        for row in host_builds:
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib")
+            self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
         for row in target_builds:
+            # Drop `lib` so Cargo applies real thin LTO and omits -C embed-bitcode=no,
+            # while passing -C force-unwind-tables=yes on every Apple native slice.
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "staticlib")
+            self.assertEqual(row["argv"][row["argv"].index("--config") + 1], hot_config)
             triple = row["argv"][row["argv"].index("--target") + 1]
+            self.assertNotIn("embed-bitcode=no", row["ios_rustflags"] or "")
+            self.assertNotIn("embed-bitcode=no", row["ios_sim_rustflags"] or "")
+            self.assertNotIn("embed-bitcode=no", row["darwin_rustflags"] or "")
             if triple == "aarch64-apple-ios":
-                self.assertIn("embed-bitcode=no", row["ios_rustflags"] or "")
+                self.assertIn("-C force-unwind-tables=yes", row["ios_rustflags"] or "")
             elif triple == "aarch64-apple-ios-sim":
-                self.assertIn("embed-bitcode=no", row["ios_sim_rustflags"] or "")
+                self.assertIn("-C force-unwind-tables=yes", row["ios_sim_rustflags"] or "")
             elif triple == "aarch64-apple-darwin":
-                self.assertIn("embed-bitcode=no", row["darwin_rustflags"] or "")
+                self.assertIn("-C force-unwind-tables=yes", row["darwin_rustflags"] or "")
                 self.assertIn("link-arg=-mmacosx-version-min=", row["darwin_rustflags"] or "")
         self.assertEqual(len(generate), 1)
-        # On Apple Silicon the host and distribution target share a triple.
-        # Cargo applies target rustflags even without --target, so exporting
-        # embed-bitcode=no globally breaks the thin-LTO bindgen executable.
         host_commands = [row for row in records if "--target" not in row["argv"]]
         for row in host_commands:
             self.assertNotIn("embed-bitcode=no", row["darwin_rustflags"] or "")
         self.assertTrue((crate / extras["output"]).exists())
+
+        # Current source with UnexpectedUniFFICallbackError conversion switches to panic=abort.
+        (crate / "src").mkdir(parents=True, exist_ok=True)
+        (crate / "src/errors.rs").write_text(
+            "impl From<uniffi::UnexpectedUniFFICallbackError> for MarmotKitError {}\n"
+        )
+        log.write_text("")
+        subprocess.run([str(HERE / script)], check=True, env=env, cwd=ROOT)
+        new_records = [json.loads(line) for line in log.read_text().splitlines() if line]
+        self.assertTrue(new_records)
+        for row in new_records:
+            self.assertEqual(row["panic"], "abort")
+            self.assertEqual(row["opt_level"], "s")
 
     def test_candidate_profile_workflow_only_validates_candidate_packages(self):
         text = (ROOT / ".github/workflows/bindings-profile.yml").read_text()
