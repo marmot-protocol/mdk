@@ -304,7 +304,7 @@ class WorkflowMetricsTests(unittest.TestCase):
     def test_tracker_target_assessment_regressions_and_phase_cost_shifts(self) -> None:
         base_recs = [
             {
-                "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                "schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
                 "total_secs": 1000.0, "build_secs": 100.0, "test_secs": 600.0, "review_secs": 100.0,
                 "spent_cpu_secs": 4000.0, "peak_mem_mib": 4000, "target_growth_mib": 1000,
             }
@@ -313,7 +313,7 @@ class WorkflowMetricsTests(unittest.TestCase):
         # Target met on elapsed (-35%) & CPU (-35%), BUT build_secs shifted up +50% while test_secs dropped -45%!
         improved_with_shift = [
             {
-                "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                "schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
                 "total_secs": 650.0, "build_secs": 150.0, "test_secs": 330.0, "review_secs": 100.0,
                 "spent_cpu_secs": 2600.0, "peak_mem_mib": 4100, "target_growth_mib": 1050,
             }
@@ -341,6 +341,119 @@ class WorkflowMetricsTests(unittest.TestCase):
         self.assertEqual(cmp_tiny["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
         self.assertEqual(cmp_tiny["regressions"], [])
 
+        # Mixed v1 baseline (total_secs = build+test+review) vs v2 current (total_secs = plan..cleanup)
+        # MUST NOT trigger a fake elapsed regression or target decision!
+        v1_base = [
+            {"tier": "0a", "build_secs": 100.0, "test_secs": 300.0, "review_secs": 50.0, "total_secs": 450.0}
+            for _ in range(5)
+        ]
+        v2_cur = [
+            {
+                "schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm",
+                "build_secs": 100.0, "test_secs": 300.0, "review_secs": 50.0, "total_secs": 1800.0,
+            }
+            for _ in range(5)
+        ]
+        cmp_mixed = wm.compare_reports(wm.summarize_by_cohort(v1_base), wm.summarize_by_cohort(v2_cur))
+        self.assertEqual(cmp_mixed["overall"]["target_assessment"]["elapsed"]["status"], "insufficient_data")
+        self.assertFalse(any(r["metric"] == "total_secs" for r in cmp_mixed["regressions"]))
+
+    def test_one_sided_boundaries_unlocated_queue_overlap_incomplete_spent_and_two_commit_reruns(self) -> None:
+        # 1. `plan_invocation` alone is never a workflow start boundary.
+        s_plan_only = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[],
+            events=[
+                {"kind": "plan_invocation", "phase": "verify", "started_epoch": 10.0, "finished_epoch": 11.0},
+                {"kind": "phase", "phase": "merge", "finished_epoch": 200.0},
+            ],
+        )
+        self.assertIsNone(s_plan_only["timing"]["total_secs"])
+        self.assertFalse(s_plan_only["timing"]["has_start_boundary"])
+
+        # 2. One-sided start (`plan` started_epoch=100) + verify [200, 300] + one-sided end (`merge` finished_epoch=500).
+        s_one_sided = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={},
+            attempts=[{"attempt_id": 1, "step_id": "t", "phase": "test", "status": "succeeded",
+                       "started_epoch": 200.0, "finished_epoch": 300.0, "wall_secs": 100.0, "cpu_secs": 200.0}],
+            events=[
+                {"kind": "phase", "phase": "plan", "started_epoch": 100.0},
+                {"kind": "phase", "phase": "merge", "finished_epoch": 500.0},
+            ],
+        )
+        self.assertEqual(s_one_sided["timing"]["total_secs"], 400.0)
+        self.assertEqual(s_one_sided["timing"]["local_elapsed_secs"], 400.0)
+
+        # Inverted boundaries fail closed to None.
+        s_inv = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[],
+            events=[
+                {"kind": "phase", "phase": "plan", "started_epoch": 500.0},
+                {"kind": "phase", "phase": "merge", "finished_epoch": 400.0},
+            ],
+        )
+        self.assertIsNone(s_inv["timing"]["total_secs"])
+
+        # 3. Unlocated duration-only queue wait overlapped by concurrent review fails closed (`active_secs=None`),
+        #    while explicit located queue timestamps slice cleanly (`active_secs=80`, `overlap_secs=20`).
+        att_unlocated = {
+            "attempt_id": 1, "step_id": "dependents-nextest", "phase": "test", "status": "succeeded",
+            "started_epoch": 0.0, "finished_epoch": 100.0, "wall_secs": 100.0, "cpu_secs": 300.0, "queue_secs": 20.0,
+        }
+        review_overlap = [{"kind": "phase", "phase": "review", "round": 1, "started_epoch": 0.0, "finished_epoch": 20.0}]
+        s_ambig = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[att_unlocated], events=review_overlap
+        )
+        self.assertTrue(s_ambig["timing"]["active_ambiguous"])
+        self.assertIsNone(s_ambig["timing"]["active_secs"])
+        self.assertIsNone(s_ambig["timing"]["overlap_secs"])
+        self.assertEqual(s_ambig["timing"]["queue_secs"], 20.0)
+
+        att_located = {**att_unlocated, "queue_started_epoch": 30.0, "queue_finished_epoch": 50.0}
+        s_exact = wm.summarize_task_metrics(
+            planned_steps=[], confirmed_records={}, attempts=[att_located], events=review_overlap
+        )
+        self.assertFalse(s_exact["timing"]["active_ambiguous"])
+        self.assertEqual(s_exact["timing"]["active_secs"], 80.0)
+        self.assertEqual(s_exact["timing"]["overlap_secs"], 20.0)
+        self.assertEqual(s_exact["timing"]["queue_secs"], 20.0)
+
+        # 4. Incomplete spent totals (missing wall or cpu on an attempt) omit spent_wall_secs / spent_cpu_secs from published mdk_metrics.
+        att_killed = {"attempt_id": 1, "step_id": "s1", "phase": "test", "status": "interrupted", "input_fingerprint": "fp1", "wall_secs": None, "cpu_secs": None}
+        att_retry_ok = {"attempt_id": 2, "step_id": "s1", "phase": "test", "status": "succeeded", "input_fingerprint": "fp1", "wall_secs": 50.0, "cpu_secs": 120.0}
+        s_inc = wm.summarize_task_metrics(
+            planned_steps=[{"step_id": "s1", "phase": "test"}],
+            confirmed_records={"s1": att_retry_ok},
+            attempts=[att_killed, att_retry_ok],
+        )
+        self.assertFalse(s_inc["spent"]["spent_wall_complete"])
+        self.assertFalse(s_inc["spent"]["spent_cpu_complete"])
+        self.assertEqual(s_inc["spent"]["missing_wall_attempts"], 1)
+        self.assertEqual(s_inc["spent"]["spent_wall_secs"], 50.0)  # local subtotal kept
+        self.assertNotIn("spent_wall_secs", s_inc["mdk_metrics"])  # omitted from published metrics
+        self.assertNotIn("spent_cpu_secs", s_inc["mdk_metrics"])
+        self.assertEqual(s_inc["spent"]["retries"], 1)
+
+        # 5. Two-commit all-passing re-verification counts 0 retries and 3 superseded attempts.
+        steps = [{"step_id": f"s{i}", "phase": "test"} for i in range(3)]
+        c1_atts = [
+            {"attempt_id": i + 1, "step_id": f"s{i}", "phase": "test", "status": "succeeded",
+             "input_fingerprint": f"c1-{i}", "wall_secs": 10.0, "cpu_secs": 20.0}
+            for i in range(3)
+        ]
+        c2_atts = [
+            {"attempt_id": i + 4, "step_id": f"s{i}", "phase": "test", "status": "succeeded",
+             "input_fingerprint": f"c2-{i}", "wall_secs": 10.0, "cpu_secs": 20.0}
+            for i in range(3)
+        ]
+        s_two_commits = wm.summarize_task_metrics(
+            planned_steps=steps,
+            confirmed_records={f"s{i}": c2_atts[i] for i in range(3)},
+            attempts=c1_atts + c2_atts,
+        )
+        self.assertEqual(s_two_commits["spent"]["retries"], 0)
+        self.assertEqual(s_two_commits["spent"]["superseded_attempts"], 3)
+        self.assertEqual(s_two_commits["mdk_metrics"]["retries"], 0)
+
     def test_cli_report_and_compare_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -349,28 +462,42 @@ class WorkflowMetricsTests(unittest.TestCase):
             base_json = tdir / "base_report.json"
             cur_json = tdir / "cur_report.json"
             base_jsonl.write_text(
-                "\n".join(json.dumps({"tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 1000, "spent_cpu_secs": 3000}) for _ in range(5)) + "\n",
+                "\n".join(json.dumps({"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 1000, "spent_cpu_secs": 3000}) for _ in range(5)) + "\n",
                 encoding="utf-8",
             )
             cur_jsonl.write_text(
-                "\n".join(json.dumps({"mdk_metrics": {"tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 680, "spent_cpu_secs": 2000}}) for _ in range(5)) + "\n",
+                "\n".join(json.dumps({"mdk_metrics": {"schema": 2, "tier": "0a", "workload": "app", "concurrency": 1, "cache_state": "warm", "total_secs": 750, "spent_cpu_secs": 2300}}) for _ in range(5)) + "\n",
                 encoding="utf-8",
             )
+            # Save unmodified `report --format json` envelopes directly and pass them back into `compare` & `report --baseline`.
             for src, dst in ((base_jsonl, base_json), (cur_jsonl, cur_json)):
                 buf = io.StringIO()
                 with mock.patch("sys.stdout", buf):
                     self.assertEqual(wm.main(["report", "--input", str(src), "--window-hours", "5", "--format", "json"]), 0)
-                dst.write_text(json.dumps(json.loads(buf.getvalue())["report"]), encoding="utf-8")
+                dst.write_text(buf.getvalue(), encoding="utf-8")
 
             md_buf = io.StringIO()
             with mock.patch("sys.stdout", md_buf):
                 self.assertEqual(
-                    wm.main(["compare", "--baseline", str(base_json), "--current", str(cur_json), "--format", "markdown"]),
+                    wm.main([
+                        "compare", "--baseline", str(base_json), "--current", str(cur_json),
+                        "--target-reduction-pct", "20", "--format", "markdown",
+                    ]),
                     0,
                 )
             rendered = md_buf.getvalue()
             self.assertIn("`met`", rendered)
+            self.assertIn("-20% target", rendered)
             self.assertIn("app / c=1 / warm", rendered)
+
+            rep_base_buf = io.StringIO()
+            with mock.patch("sys.stdout", rep_base_buf):
+                self.assertEqual(
+                    wm.main(["report", "--input", str(cur_jsonl), "--baseline", str(base_json), "--format", "json"]),
+                    0,
+                )
+            rep_payload = json.loads(rep_base_buf.getvalue())
+            self.assertEqual(rep_payload["comparison"]["overall"]["target_assessment"]["elapsed"]["delta_pct"], -25.0)
 
 
 if __name__ == "__main__":

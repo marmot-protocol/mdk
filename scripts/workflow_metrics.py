@@ -460,6 +460,21 @@ def _record_interval(rec: dict[str, Any]) -> tuple[float, float] | None:
     return None
 
 
+def _intervals_overlap(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _single_timestamp(rec: dict[str, Any], prefer_end: bool = False) -> float | None:
+    order = ("finished_epoch", "finished_at", "started_epoch", "started_at") if prefer_end else (
+        "started_epoch", "started_at", "finished_epoch", "finished_at"
+    )
+    for key in order:
+        ts = _to_epoch(rec.get(key))
+        if ts is not None:
+            return ts
+    return None
+
+
 def summarize_task_metrics(
     *,
     planned_steps: list[dict[str, Any]],
@@ -478,12 +493,18 @@ def summarize_task_metrics(
     - Confirmed passing verification totals (`build_secs`, `test_secs`, `check_secs`,
       `cpu_secs`) include ONLY `confirmed_records` that passed strict resume validation.
       Canceled, failed, uncertain, or stale attempts are NEVER included in passing totals.
-    - Spent totals (`spent_wall_secs`, `spent_cpu_secs`, `non_passing_wall_secs`,
-      `retries`, `interrupted`, `failed_attempts`) account for every recorded attempt.
+    - Spent totals track wall and CPU completeness across all recorded attempts; if any
+      attempt is missing wall or CPU (e.g., SIGKILL), observed subtotals stay local and
+      incomplete totals are omitted from published `mdk_metrics`.
+    - `retries` counts only reruns following a non-succeeded (`failed`, `interrupted`,
+      `uncertain`) attempt on the same step; passing reruns on newer commits stay in
+      `superseded_attempts`.
     - Concurrent phases and parallel review seats are merged with `merge_intervals`
-      so `active_secs` and `review_secs` never double-count overlapping wall time.
-    - End-to-end `total_secs` is populated ONLY when both a start boundary (`plan`/`edit`)
-      and a terminal boundary (`merge`/`cleanup`) were recorded; otherwise `None`.
+      so `active_secs` and `review_secs` never double-count overlapping wall time; if an
+      unlocated duration-only queue wait overlaps another active phase, `active_secs`
+      fails closed (`None`) rather than fabricating an overlap split.
+    - End-to-end `total_secs` is populated ONLY from actual start (`plan`/`edit`) and
+      terminal (`merge`/`cleanup`) timestamps with `end >= start`; otherwise `None`.
     - Published `mdk_metrics` passes through `sanitize_published_metrics` (strict privacy).
     """
     events = list(events or [])
@@ -517,8 +538,6 @@ def summarize_task_metrics(
             has_passing_cpu = True
 
     # 2. All attempts (including retries, canceled/interrupted, failed, uncertain, superseded).
-    # If callers pass legacy state with confirmed_records but no attempts.jsonl yet,
-    # seed attempts from confirmed_records so older state directories still summarize cleanly.
     effective_attempts = list(attempts)
     if not effective_attempts and confirmed_records:
         effective_attempts = list(confirmed_records.values())
@@ -526,18 +545,22 @@ def summarize_task_metrics(
     spent_wall_raw = 0.0
     has_spent_wall = False
     non_passing_wall_raw = 0.0
+    missing_wall_attempts = 0
     spent_cpu = 0.0
     has_spent_cpu = False
+    missing_cpu_attempts = 0
     interrupted_attempts = 0
     failed_attempts = 0
     uncertain_attempts = 0
     superseded_attempts = 0
-    attempts_per_step: dict[str, int] = {}
+    retries = 0
+    last_status_by_step: dict[str, str] = {}
 
     verify_intervals: list[tuple[float, float]] = []
+    # Attempts whose internal queue wait has explicit timestamps vs duration-only.
+    located_queue_intervals: list[tuple[float, float]] = []
     verify_active_intervals: list[tuple[float, float]] = []
-    internal_queue_intervals: list[tuple[float, float]] = []
-    unintervalled_queue_secs = 0.0
+    unlocated_queue_attempts: list[tuple[tuple[float, float] | None, float]] = []
     has_internal_queue = False
     peak_pss_kib: int | None = None
     peak_maxrss_kib: int | None = None
@@ -547,9 +570,13 @@ def summarize_task_metrics(
 
     for att in effective_attempts:
         sid = str(att.get("step_id") or "")
-        if sid:
-            attempts_per_step[sid] = attempts_per_step.get(sid, 0) + 1
         status = str(att.get("status") or "")
+        if sid:
+            prev_status = last_status_by_step.get(sid)
+            if prev_status is not None and prev_status != "succeeded":
+                retries += 1
+            last_status_by_step[sid] = status
+
         if status == "interrupted":
             interrupted_attempts += 1
         elif status == "failed":
@@ -572,11 +599,15 @@ def summarize_task_metrics(
             has_spent_wall = True
             if not is_current_confirmed:
                 non_passing_wall_raw += float(wall)
+        else:
+            missing_wall_attempts += 1
 
         cpu = att.get("cpu_secs")
         if _is_nonneg_number(cpu):
             spent_cpu += float(cpu)
             has_spent_cpu = True
+        else:
+            missing_cpu_attempts += 1
 
         q_val = att.get("queue_secs")
         clamped_q = 0.0
@@ -598,18 +629,24 @@ def summarize_task_metrics(
         interval = _record_interval(att)
         if interval is not None:
             verify_intervals.append(interval)
-            if clamped_q > 0:
-                q_end = min(interval[1], interval[0] + clamped_q)
-                internal_queue_intervals.append((interval[0], q_end))
+            q_start = _to_epoch(att.get("queue_started_epoch")) or _to_epoch(att.get("queue_started_at"))
+            q_end = _to_epoch(att.get("queue_finished_epoch")) or _to_epoch(att.get("queue_finished_at"))
+            if q_start is not None and q_end is not None and interval[0] <= q_start <= q_end <= interval[1]:
+                located_queue_intervals.append((q_start, q_end))
+                has_internal_queue = True
+                if q_start > interval[0]:
+                    verify_active_intervals.append((interval[0], q_start))
                 if q_end < interval[1]:
                     verify_active_intervals.append((q_end, interval[1]))
             else:
                 verify_active_intervals.append(interval)
+                if clamped_q > 0:
+                    unlocated_queue_attempts.append((interval, clamped_q))
             if status in ("succeeded", "failed"):
                 if first_completed_ts is None or interval[1] < first_completed_ts:
                     first_completed_ts = interval[1]
         elif clamped_q > 0:
-            unintervalled_queue_secs += clamped_q
+            unlocated_queue_attempts.append((None, clamped_q))
 
         # Harvest target samples embedded in attempts if caller didn't pass separate samples.
         t_start = interval[0] if interval is not None else _to_epoch(att.get("started_at"))
@@ -621,20 +658,21 @@ def summarize_task_metrics(
         if t_end is not None and isinstance(ta, int) and not isinstance(ta, bool) and ta >= 0:
             target_samples.append((t_end, ta))
 
-    retries = sum(max(0, count - 1) for count in attempts_per_step.values())
+    spent_wall_complete = bool(effective_attempts) and missing_wall_attempts == 0
+    spent_cpu_complete = bool(effective_attempts) and missing_cpu_attempts == 0
 
     # 3. Lifecycle events (`plan`, `edit`, `verify`, `review`, `ci`, `merge`, `cleanup`, `queue`).
     phase_intervals: dict[str, list[tuple[float, float]]] = {p: [] for p in LIFECYCLE_PHASES}
     phase_intervals["verify"].extend(verify_intervals)
-    phase_intervals["queue"].extend(internal_queue_intervals)
+    phase_intervals["queue"].extend(located_queue_intervals)
 
     review_round_nums: set[int] = set()
     resumed_steps = 0
     reused_wall_secs = 0.0
-    explicit_queue_durations = unintervalled_queue_secs
-    has_explicit_queue = unintervalled_queue_secs > 0
-    has_start_boundary = False
-    has_end_boundary = False
+    explicit_queue_durations = sum(q for _, q in unlocated_queue_attempts)
+    has_explicit_queue = bool(unlocated_queue_attempts)
+    start_boundary_ts: float | None = None
+    end_boundary_ts: float | None = None
     event_tier: str | None = None
 
     for ev in events:
@@ -655,6 +693,9 @@ def summarize_task_metrics(
                 explicit_queue_durations += float(ev["wait_secs"])
                 has_explicit_queue = True
             continue
+        if kind == "plan_invocation":
+            # Internal `verify_plan.py plan` runtime is diagnostic only, never a workflow start boundary.
+            continue
 
         ev_tier = ev.get("tier")
         if isinstance(ev_tier, str) and ev_tier.strip().lower() in KNOWN_TIERS:
@@ -667,12 +708,17 @@ def summarize_task_metrics(
         phase = str(ev.get("phase") or "").strip().lower()
         if phase not in phase_intervals:
             continue
-        if phase in START_BOUNDARY_PHASES:
-            has_start_boundary = True
-        if phase in END_BOUNDARY_PHASES:
-            has_end_boundary = True
 
         iv = _record_interval(ev)
+        if phase in START_BOUNDARY_PHASES:
+            s_ts = iv[0] if iv is not None else _single_timestamp(ev, prefer_end=False)
+            if s_ts is not None:
+                start_boundary_ts = s_ts if start_boundary_ts is None else min(start_boundary_ts, s_ts)
+        if phase in END_BOUNDARY_PHASES:
+            e_ts = iv[1] if iv is not None else _single_timestamp(ev, prefer_end=True)
+            if e_ts is not None:
+                end_boundary_ts = e_ts if end_boundary_ts is None else max(end_boundary_ts, e_ts)
+
         if iv is not None:
             phase_intervals[phase].append(iv)
         elif phase == "queue" and _is_nonneg_number(ev.get("duration_secs")):
@@ -690,7 +736,7 @@ def summarize_task_metrics(
             has_explicit_queue = True
 
         ev_tb = ev.get("target_bytes")
-        ev_ts = iv[1] if iv is not None else (_to_epoch(ev.get("finished_at")) or _to_epoch(ev.get("started_at")))
+        ev_ts = iv[1] if iv is not None else _single_timestamp(ev, prefer_end=True)
         if ev_ts is not None and isinstance(ev_tb, int) and not isinstance(ev_tb, bool) and ev_tb >= 0:
             target_samples.append((ev_ts, ev_tb))
 
@@ -702,50 +748,77 @@ def summarize_task_metrics(
         phase_merged[phase] = merged_p
         phase_union_secs[phase] = union_p
 
-    # For active wall time, use `verify_active_intervals` (which exclude internal queue wait)
-    # plus all other active phases (`plan`, `edit`, `review`, `merge`, `cleanup`, plus any
-    # explicit `verify` lifecycle events recorded outside `attempts`).
-    explicit_verify_events = [iv for iv in phase_intervals["verify"][len(verify_intervals):]]
-    all_active_raw: list[tuple[float, float]] = list(verify_active_intervals) + explicit_verify_events
+    explicit_verify_events = list(phase_intervals["verify"][len(verify_intervals):])
+    non_verify_active: list[tuple[float, float]] = list(explicit_verify_events)
     for p in ACTIVE_PHASES:
         if p != "verify":
-            all_active_raw.extend(phase_intervals[p])
+            non_verify_active.extend(phase_intervals[p])
+    all_active_raw: list[tuple[float, float]] = list(verify_active_intervals) + non_verify_active
     _, active_union_secs, active_overlap_secs = merge_intervals(all_active_raw)
+
+    # Check if any unlocated duration-only internal queue wait overlaps another active interval.
+    # If so, we cannot tell whether the concurrent phase overlapped the wait or active work,
+    # so fail closed (`active_secs = None`, `overlap_secs = None`) instead of fabricating a split.
+    active_ambiguous = False
+    unlocated_deduct_secs = 0.0
+    for q_iv, q_dur in unlocated_queue_attempts:
+        if q_iv is None:
+            active_ambiguous = True
+            break
+        overlaps_other = any(_intervals_overlap(q_iv, other) for other in non_verify_active)
+        if not overlaps_other:
+            # Also check if another verify attempt overlapped this attempt.
+            other_verify_overlaps = sum(1 for other in verify_intervals if _intervals_overlap(q_iv, other)) > 1
+            overlaps_other = other_verify_overlaps
+        if overlaps_other:
+            active_ambiguous = True
+            break
+        unlocated_deduct_secs += q_dur
 
     all_recorded_intervals: list[tuple[float, float]] = []
     for ivs in phase_intervals.values():
         all_recorded_intervals.extend(ivs)
 
-    # Queue time: merged `queue` phase intervals (including internal verify-lock waits) + unintervalled waits.
+    # Queue time: merged located `queue` intervals + unlocated duration waits.
     queue_secs: float | None = None
     if phase_merged["queue"] or has_explicit_queue or has_internal_queue:
         queue_secs = round(phase_union_secs["queue"] + explicit_queue_durations, 3)
 
-    # Active execution wall time: merged non-overlapping active intervals.
+    # Active execution wall time: merged non-overlapping active intervals minus non-overlapping internal waits.
     active_secs: float | None = None
     overlap_secs: float | None = None
-    if all_active_raw or has_internal_queue:
-        active_secs = active_union_secs
+    if active_ambiguous:
+        active_secs = None
+        overlap_secs = None
+    elif all_active_raw or has_internal_queue:
+        active_secs = round(max(0.0, active_union_secs - unlocated_deduct_secs), 3)
         overlap_secs = active_overlap_secs
 
-    # Elapsed boundaries:
-    # - `local_elapsed_secs`: earliest start to latest end when a start boundary exists.
-    # - `total_secs` (end-to-end): populated ONLY when BOTH start (`plan`/`edit`) AND end (`merge`/`cleanup`) exist.
-    earliest_ts = min((iv[0] for iv in all_recorded_intervals), default=None)
-    latest_ts = max((iv[1] for iv in all_recorded_intervals), default=None)
+    # Elapsed boundaries derived strictly from usable start/terminal timestamps:
+    # - `local_elapsed_secs`: start boundary -> latest observed timestamp (when start boundary exists).
+    # - `total_secs`: start boundary -> end boundary (when BOTH exist with end >= start).
+    latest_observed_ts = max(
+        [iv[1] for iv in all_recorded_intervals]
+        + ([end_boundary_ts] if end_boundary_ts is not None else [])
+        + ([start_boundary_ts] if start_boundary_ts is not None else []),
+        default=None,
+    )
+    earliest_any_ts = min(
+        [iv[0] for iv in all_recorded_intervals]
+        + ([start_boundary_ts] if start_boundary_ts is not None else []),
+        default=None,
+    )
     local_elapsed_secs: float | None = None
     total_secs: float | None = None
-    if earliest_ts is not None and latest_ts is not None and latest_ts >= earliest_ts:
-        span = round(latest_ts - earliest_ts, 3)
-        if has_start_boundary:
-            local_elapsed_secs = span
-        if has_start_boundary and has_end_boundary:
-            total_secs = span
+    if start_boundary_ts is not None and latest_observed_ts is not None and latest_observed_ts >= start_boundary_ts:
+        local_elapsed_secs = round(latest_observed_ts - start_boundary_ts, 3)
+    if start_boundary_ts is not None and end_boundary_ts is not None and end_boundary_ts >= start_boundary_ts:
+        total_secs = round(end_boundary_ts - start_boundary_ts, 3)
 
     # First useful feedback: earliest start -> first completed (succeeded/failed) verification step.
     first_feedback_secs: float | None = None
-    if earliest_ts is not None and first_completed_ts is not None and first_completed_ts >= earliest_ts:
-        first_feedback_secs = round(first_completed_ts - earliest_ts, 3)
+    if earliest_any_ts is not None and first_completed_ts is not None and first_completed_ts >= earliest_any_ts:
+        first_feedback_secs = round(first_completed_ts - earliest_any_ts, 3)
 
     # Review rounds and deduplicated review wall seconds.
     review_secs: float | None = phase_union_secs["review"] if phase_intervals["review"] else None
@@ -773,6 +846,7 @@ def summarize_task_metrics(
     effective_tier = event_tier or (tier if tier in KNOWN_TIERS else "0a")
 
     # Build published `mdk-metrics` payload through strict allowlist sanitizer.
+    # Incomplete spent totals (e.g., after a SIGKILL without duration/rusage) are omitted from published metrics.
     published_raw: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "tier": effective_tier,
@@ -790,10 +864,10 @@ def summarize_task_metrics(
         "queue_secs": queue_secs,
         "overlap_secs": overlap_secs if (overlap_secs is not None and overlap_secs > 0) else None,
         "first_feedback_secs": first_feedback_secs,
-        "spent_wall_secs": spent_wall_raw if has_spent_wall else None,
-        "non_passing_wall_secs": non_passing_wall_raw if non_passing_wall_raw > 0 else None,
+        "spent_wall_secs": spent_wall_raw if (has_spent_wall and spent_wall_complete) else None,
+        "non_passing_wall_secs": non_passing_wall_raw if (spent_wall_complete and non_passing_wall_raw > 0) else None,
         "cpu_secs": passing_cpu if has_passing_cpu else None,
-        "spent_cpu_secs": spent_cpu if has_spent_cpu else None,
+        "spent_cpu_secs": spent_cpu if (has_spent_cpu and spent_cpu_complete) else None,
         "peak_mem_mib": peak_mem_mib,
         "mem_metric": mem_metric,
         "target_peak_mib": target_stats["target_peak_mib"],
@@ -825,18 +899,21 @@ def summarize_task_metrics(
             "total_secs": total_secs,
             "local_elapsed_secs": local_elapsed_secs,
             "active_secs": active_secs,
+            "active_ambiguous": active_ambiguous,
             "queue_secs": queue_secs,
             "overlap_secs": overlap_secs,
             "first_feedback_secs": first_feedback_secs,
             "review_rounds": review_rounds,
             "review_secs": review_secs,
             "phase_wall_secs": {k: v for k, v in phase_union_secs.items() if phase_intervals[k]},
-            "has_start_boundary": has_start_boundary,
-            "has_end_boundary": has_end_boundary,
+            "has_start_boundary": start_boundary_ts is not None,
+            "has_end_boundary": end_boundary_ts is not None,
         },
         "spent": {
             "total_attempts": len(effective_attempts),
             "spent_wall_secs": round(spent_wall_raw, 3) if has_spent_wall else None,
+            "spent_wall_complete": spent_wall_complete,
+            "missing_wall_attempts": missing_wall_attempts,
             "passing_wall_secs": round(
                 passing_totals["build"] + passing_totals["test"] + passing_totals["check"], 3
             )
@@ -844,6 +921,8 @@ def summarize_task_metrics(
             else None,
             "non_passing_wall_secs": round(non_passing_wall_raw, 3) if has_spent_wall else None,
             "spent_cpu_secs": round(spent_cpu, 2) if has_spent_cpu else None,
+            "spent_cpu_complete": spent_cpu_complete,
+            "missing_cpu_attempts": missing_cpu_attempts,
             "retries": retries,
             "interrupted_attempts": interrupted_attempts,
             "failed_attempts": failed_attempts,
@@ -855,6 +934,7 @@ def summarize_task_metrics(
         "resources": {
             "cpu_secs": round(passing_cpu, 2) if has_passing_cpu else None,
             "spent_cpu_secs": round(spent_cpu, 2) if has_spent_cpu else None,
+            "spent_cpu_complete": spent_cpu_complete,
             "peak_mem_mib": peak_mem_mib,
             "mem_metric": mem_metric,
             **target_stats,
@@ -913,6 +993,9 @@ def summarize_cohort(
     metrics_count = len(with_metrics)
 
     buckets: dict[str, list[float]] = {k: [] for k in SUMMARY_METRICS}
+    v2_total_vals: list[float] = []
+    v1_total_count = 0
+    v2_total_count = 0
     total_retries = 0
     total_interrupted = 0
     total_failed = 0
@@ -924,10 +1007,17 @@ def summarize_cohort(
     maxrss_count = 0
 
     for rec in with_metrics:
+        schema_ver = rec.get("schema") if _is_positive_int(rec.get("schema")) else 1
         for key in SUMMARY_METRICS:
             val = rec.get(key)
             if _is_nonneg_number(val):
                 buckets[key].append(float(val))
+                if key == "total_secs":
+                    if schema_ver >= 2:
+                        v2_total_vals.append(float(val))
+                        v2_total_count += 1
+                    else:
+                        v1_total_count += 1
         r_val = rec.get("retries")
         if _is_nonneg_number(r_val):
             retry_measured += 1
@@ -999,6 +1089,8 @@ def summarize_cohort(
             "total_failed_attempts": total_failed,
         },
         "mem_metric_counts": {"pss": pss_count, "maxrss": maxrss_count},
+        "total_secs_schema_counts": {"v1": v1_total_count, "v2": v2_total_count},
+        "v2_total_secs": _metric_dist(v2_total_vals, total),
         "metrics": metrics_dist,
     }
 
@@ -1099,14 +1191,25 @@ def compare_cohort_summaries(
     b_metrics = baseline.get("metrics") or {}
     c_metrics = current.get("metrics") or {}
 
-    # Choose elapsed metric: prefer end-to-end `total_secs`, fall back to `local_elapsed_secs` if measured.
-    elapsed_key = "total_secs"
-    if (
-        int((c_metrics.get("total_secs") or {}).get("measured") or 0) < min_samples
+    # Choose elapsed metric strictly from comparable schema definitions:
+    # Legacy v1 `total_secs` is `build + test + review`, whereas v2 `total_secs` is
+    # end-to-end `plan..merge/cleanup`. Never compare v1 against v2 for the #5339 target!
+    b_v2_tot = baseline.get("v2_total_secs") or {}
+    c_v2_tot = current.get("v2_total_secs") or {}
+    if int(b_v2_tot.get("measured") or 0) >= min_samples and int(c_v2_tot.get("measured") or 0) >= min_samples:
+        elapsed_key = "total_secs"
+        b_elapsed_dist, c_elapsed_dist = b_v2_tot, c_v2_tot
+    elif (
+        int((b_metrics.get("local_elapsed_secs") or {}).get("measured") or 0) >= min_samples
         and int((c_metrics.get("local_elapsed_secs") or {}).get("measured") or 0) >= min_samples
-        and int((b_metrics.get("local_elapsed_secs") or {}).get("measured") or 0) >= min_samples
     ):
         elapsed_key = "local_elapsed_secs"
+        b_elapsed_dist = b_metrics.get("local_elapsed_secs") or {}
+        c_elapsed_dist = c_metrics.get("local_elapsed_secs") or {}
+    else:
+        # Neither v2 end-to-end total nor v2 local_elapsed has enough samples on both sides.
+        elapsed_key = "total_secs"
+        b_elapsed_dist, c_elapsed_dist = b_v2_tot, c_v2_tot
 
     cpu_key = "spent_cpu_secs"
     if (
@@ -1118,8 +1221,8 @@ def compare_cohort_summaries(
 
     target_elapsed = _assess_target_metric(
         metric_name=elapsed_key,
-        base_dist=b_metrics.get(elapsed_key) or {},
-        cur_dist=c_metrics.get(elapsed_key) or {},
+        base_dist=b_elapsed_dist,
+        cur_dist=c_elapsed_dist,
         target_reduction_pct=target_reduction_pct,
         regression_threshold_pct=regression_threshold_pct,
         min_samples=min_samples,
@@ -1134,9 +1237,19 @@ def compare_cohort_summaries(
     )
 
     noisy_or_small = bool((baseline.get("quality_flags") or []) or (current.get("quality_flags") or []))
+    b_sc = baseline.get("total_secs_schema_counts") or {}
+    c_sc = current.get("total_secs_schema_counts") or {}
+    b_v1, b_v2 = int(b_sc.get("v1") or 0), int(b_sc.get("v2") or 0)
+    c_v1, c_v2 = int(c_sc.get("v1") or 0), int(c_sc.get("v2") or 0)
+    total_secs_comparable = (
+        (b_v2 > 0 and c_v2 > 0 and b_v1 == 0 and c_v1 == 0)
+        or (b_v1 > 0 and c_v1 > 0 and b_v2 == 0 and c_v2 == 0)
+    )
 
     regressions: list[dict[str, Any]] = []
     for metric_name, abs_floor in REGRESSION_CHECK_METRICS:
+        if metric_name == "total_secs" and not total_secs_comparable:
+            continue
         bd = b_metrics.get(metric_name) or {}
         cd = c_metrics.get(metric_name) or {}
         b_n, c_n = int(bd.get("measured") or 0), int(cd.get("measured") or 0)
@@ -1329,11 +1442,13 @@ def render_report_markdown(report: dict[str, Any], comparison: dict[str, Any] | 
         lines.extend(["", "## Tracker Target & Regressions", ""])
         ov_cmp = comparison.get("overall") or {}
         ta = ov_cmp.get("target_assessment") or {}
-        for label_t, key_t in (("Elapsed (-30% target)", "elapsed"), ("CPU/change (-30% target)", "cpu")):
+        for label_t, key_t in (("Elapsed", "elapsed"), ("CPU/change", "cpu")):
             item = ta.get(key_t) or {}
             dp = f"{item['delta_pct']:+.1f}%" if item.get("delta_pct") is not None else "n/a"
+            tgt = item.get("target_delta_pct")
+            tgt_txt = f"{tgt:g}% target" if isinstance(tgt, (int, float)) else "-30% target"
             lines.append(
-                f"- **{label_t}** (`{item.get('metric')}`): `{item.get('status')}` "
+                f"- **{label_t} ({tgt_txt})** (`{item.get('metric')}`): `{item.get('status')}` "
                 f"(baseline p50={item.get('baseline_p50')}, current p50={item.get('current_p50')}, delta={dp})"
             )
         regs = comparison.get("regressions") or []
@@ -1399,6 +1514,11 @@ def load_summary_file(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, dict) and "overall" in data and "cohorts" in data:
         return data
+    # Accept unmodified `workflow_metrics.py report --format json` envelope (`{"report": ..., "comparison": ...}`).
+    if isinstance(data, dict) and isinstance(data.get("report"), dict):
+        rep = data["report"]
+        if "overall" in rep and "cohorts" in rep:
+            return rep
     # Allow passing a `morning_digest.py --format json` dump directly as a baseline.
     if isinstance(data, dict):
         vel = (data.get("github") or {}).get("mdk_velocity") or {}

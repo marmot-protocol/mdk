@@ -668,7 +668,8 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertEqual(verify_plan.inspect_step_state(state, "clippy-default:marmot-app")["effective_status"], "interrupted")
 
-                # Resuming after SIGKILL must still preserve the SIGKILLed attempt in `attempts.jsonl`!
+                # Rerunning WITHOUT `--resume` (so step 1 gets a new attempt_id before step 2 is reached!)
+                # must still reconcile & preserve step 2's SIGKILLed attempt AND omit incomplete spent totals!
                 buf_after = io.StringIO()
                 with (
                     mock.patch.object(verify_plan, "cargo_metadata_no_deps", return_value=WORKSPACE),
@@ -684,12 +685,16 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
                 ):
                     rc_after = verify_plan.execute_plan(
                         root=self.repo, base="base-ref", full=False, task_id="t-kill", state_dir=state,
-                        resume=True, require_clean=True, wait_running=False, emit_json=True,
+                        resume=False, require_clean=True, wait_running=False, emit_json=True,
                     )
                 self.assertEqual(rc_after, 0)
                 after_summary = json.loads(buf_after.getvalue())
                 self.assertEqual(after_summary["metrics"]["spent"]["interrupted_attempts"], 1)
                 self.assertEqual(after_summary["metrics"]["spent"]["retries"], 1)
+                self.assertEqual(after_summary["metrics"]["spent"]["missing_wall_attempts"], 1)
+                self.assertFalse(after_summary["metrics"]["spent"]["spent_wall_complete"])
+                self.assertNotIn("spent_wall_secs", after_summary["metrics"]["mdk_metrics"])
+                self.assertNotIn("spent_cpu_secs", after_summary["metrics"]["mdk_metrics"])
             finally:
                 if child_pid is not None:
                     try:
@@ -1006,6 +1011,52 @@ class RunnerRecoveryAndInvalidationTests(unittest.TestCase):
         self.assertEqual(parsed["schema"], 2)
         self.assertEqual(parsed["retries"], 1)
         self.assertEqual(parsed["failed_attempts"], 1)
+
+    def test_concurrency_probe_is_read_only_and_never_mutates_parent_permissions(self) -> None:
+        cache_dir = self.tmp / "cache-0755"
+        cache_dir.mkdir(mode=0o755)
+        os.chmod(cache_dir, 0o755)
+        lock_file = cache_dir / "mdk-verify.lock"
+        lock_file.write_bytes(b"")
+        symlink_dir = self.tmp / "cache-symlink"
+        symlink_dir.symlink_to(cache_dir)
+
+        with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK_PATH": str(lock_file), "MDK_VERIFY_SLOTS": "2"}):
+            self.assertIsNone(verify_plan._observe_verify_concurrency())
+        self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o755)
+
+        # Symlinked parent directory must never raise or mutate permissions.
+        with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK_PATH": str(symlink_dir / "mdk-verify.lock"), "MDK_VERIFY_SLOTS": "2"}):
+            self.assertIsNone(verify_plan._observe_verify_concurrency())
+        self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o755)
+
+        if sys.platform == "linux" and Path("/proc/locks").is_file() and verify_plan.fcntl is not None:
+            fd = os.open(lock_file, os.O_RDWR)
+            try:
+                verify_plan.fcntl.flock(fd, verify_plan.fcntl.LOCK_EX | verify_plan.fcntl.LOCK_NB)
+                with mock.patch.dict(os.environ, {"MDK_VERIFY_LOCK_PATH": str(lock_file), "MDK_VERIFY_SLOTS": "2"}):
+                    self.assertEqual(verify_plan._observe_verify_concurrency(), 1)
+            finally:
+                os.close(fd)
+            self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o755)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc PSS tree sampling test")
+    def test_linux_proc_tree_pss_sampling_measures_child_and_grandchild(self) -> None:
+        alloc_code = (
+            "import subprocess, sys, time\n"
+            "buf = bytearray(8 * 1024 * 1024)\n"
+            "for i in range(0, len(buf), 4096): buf[i] = 1\n"
+            "child = subprocess.Popen([sys.executable, '-c', "
+            "'b=bytearray(8*1024*1024); b[::4096]=bytes([2]*(len(b)//4096)); import time; time.sleep(1.2)'])\n"
+            "child.wait()\n"
+        )
+        steps = [{"step_id": "mem-step", "phase": "build", "rule": "t", "reason": "r", "command": [sys.executable, "-c", alloc_code]}]
+        rc, summary = self._run(steps=steps, resume=False, task_id="t-pss")
+        self.assertEqual(rc, 0)
+        res = summary["metrics"]["resources"]
+        self.assertEqual(res["mem_metric"], "pss")
+        self.assertIsNotNone(res["peak_mem_mib"])
+        self.assertGreaterEqual(res["peak_mem_mib"], 12)
 
 
 if __name__ == "__main__":

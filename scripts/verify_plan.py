@@ -164,18 +164,45 @@ def _detect_cache_state(target_dir: Path) -> str:
 
 
 def _observe_verify_concurrency() -> int | None:
-    if fcntl is None or os.environ.get("MDK_VERIFY_LOCK") == "0":
+    """Count busy `mdk-verify.lock*` slots passively via Linux `/proc/locks` without opening or locking files."""
+    if sys.platform != "linux" or os.environ.get("MDK_VERIFY_LOCK") == "0":
         return None
-    lock_path = with_verify_lock._resolve_lock_path()
-    if lock_path is None:
+    locks_path = Path("/proc/locks")
+    if not locks_path.is_file():
         return None
-    slots = with_verify_lock.slot_count("verify-plan-probe")
-    busy = 0
-    for slot in range(slots):
-        slot_file = with_verify_lock._slot_path(lock_path, slot)
-        if slot_file.exists() and _is_lock_held(slot_file):
-            busy += 1
-    return busy if busy >= 1 else None
+    try:
+        lock_path = with_verify_lock._resolve_lock_path()
+        if lock_path is None:
+            return None
+        slots = with_verify_lock.slot_count("verify-plan-probe")
+        slot_ids: set[tuple[int, int, int]] = set()
+        for slot in range(slots):
+            slot_file = with_verify_lock._slot_path(lock_path, slot)
+            try:
+                st = os.stat(slot_file)
+            except OSError:
+                continue
+            slot_ids.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+        if not slot_ids:
+            return None
+        held_slots: set[tuple[int, int, int]] = set()
+        for line in locks_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            # Format: <id>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> <start> <end>
+            if len(parts) < 6:
+                continue
+            dev_ino = parts[5].split(":")
+            if len(dev_ino) != 3:
+                continue
+            try:
+                key = (int(dev_ino[0], 16), int(dev_ino[1], 16), int(dev_ino[2], 10))
+            except ValueError:
+                continue
+            if key in slot_ids:
+                held_slots.add(key)
+        return len(held_slots) if held_slots else None
+    except OSError:
+        return None
 
 
 def _sample_proc_tree_memory(root_pid: int) -> tuple[int | None, int | None]:
@@ -1013,14 +1040,15 @@ def _run_process(
                     break
             now_mono = time.monotonic()
             if now_mono >= next_sample_at:
-                pss_kib, rss_kib = _sample_proc_tree_memory(proc.pid)
-                if pss_kib is not None:
-                    peak_pss_kib = pss_kib if peak_pss_kib is None else max(peak_pss_kib, pss_kib)
-                if rss_kib is not None:
-                    peak_rss_kib = rss_kib if peak_rss_kib is None else max(peak_rss_kib, rss_kib)
-                c_obs = _observe_verify_concurrency()
-                if c_obs is not None:
-                    peak_concurrency = c_obs if peak_concurrency is None else max(peak_concurrency, c_obs)
+                with suppress(OSError):
+                    pss_kib, rss_kib = _sample_proc_tree_memory(proc.pid)
+                    if pss_kib is not None:
+                        peak_pss_kib = pss_kib if peak_pss_kib is None else max(peak_pss_kib, pss_kib)
+                    if rss_kib is not None:
+                        peak_rss_kib = rss_kib if peak_rss_kib is None else max(peak_rss_kib, rss_kib)
+                    c_obs = _observe_verify_concurrency()
+                    if c_obs is not None:
+                        peak_concurrency = c_obs if peak_concurrency is None else max(peak_concurrency, c_obs)
                 next_sample_at = now_mono + 1.0
             if pidfd is not None:
                 select.select([pidfd], [], [], 0.25)
@@ -1287,9 +1315,42 @@ def execute_plan(
                 return 2
             steps = [s for s in steps if s["step_id"] in set(only_steps)]
 
+        # Reconcile ALL stale `running` step records under `run.lock` BEFORE allocating any
+        # new `attempt_id`, so a SIGKILL on step B followed by a non-resume rerun starting at
+        # step A can never collide with or lose step B's interrupted attempt record.
         existing_attempts = _read_jsonl(state_dir / "attempts.jsonl")
         seen_attempt_ids = {int(a["attempt_id"]) for a in existing_attempts if isinstance(a.get("attempt_id"), int)}
         next_attempt_id = max(seen_attempt_ids, default=0) + 1
+        steps_dir = state_dir / "steps"
+        if steps_dir.is_dir():
+            for rec_path in sorted(steps_dir.glob("*.json")):
+                if rec_path.is_symlink() or not rec_path.is_file():
+                    continue
+                with suppress(OSError, json.JSONDecodeError):
+                    prior_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+                    if not (isinstance(prior_rec, dict) and prior_rec.get("status") == "running"):
+                        continue
+                    prior_sid = prior_rec.get("step_id")
+                    if isinstance(prior_sid, str) and _is_lock_held(steps_dir / f"{_safe_filename(prior_sid)}.lock"):
+                        continue
+                    prior_aid = prior_rec.get("attempt_id")
+                    if not isinstance(prior_aid, int) or prior_aid not in seen_attempt_ids:
+                        if not isinstance(prior_aid, int):
+                            prior_aid = next_attempt_id
+                            next_attempt_id += 1
+                        else:
+                            next_attempt_id = max(next_attempt_id, prior_aid + 1)
+                        seen_attempt_ids.add(prior_aid)
+                        interrupted_rec = {
+                            **prior_rec,
+                            "attempt_id": prior_aid,
+                            "status": "interrupted",
+                            "cleanup_confirmed": False,
+                            "uncertain_reason": prior_rec.get("uncertain_reason")
+                            or "prior runner exited abnormally before writing completion record",
+                        }
+                        _append_private_jsonl(state_dir / "attempts.jsonl", interrupted_rec)
+                        _atomic_write_json(rec_path, interrupted_rec)
 
         results, overall_rc, drift_aborted = [], 0, False
         for idx, step in enumerate(steps, 1):
@@ -1338,33 +1399,6 @@ def execute_plan(
                 os.close(step_lock_fd)
                 print(f"verify-plan: step {step_id} lock is still held by a live process", file=sys.stderr, flush=True)
                 return 2
-
-            # Preserve any prior SIGKILLed attempt on this step before overwriting `steps/<safe>.json`.
-            # Holding `step_lock_fd` proves no live process owns this step, so a stored `status == "running"`
-            # record is guaranteed to be an unlogged abnormal exit.
-            if state_path.is_file() and not state_path.is_symlink():
-                with suppress(OSError, json.JSONDecodeError):
-                    prior_rec = json.loads(state_path.read_text(encoding="utf-8"))
-                    if isinstance(prior_rec, dict) and prior_rec.get("status") == "running":
-                        prior_aid = prior_rec.get("attempt_id")
-                        if not isinstance(prior_aid, int) or prior_aid not in seen_attempt_ids:
-                            if not isinstance(prior_aid, int):
-                                prior_aid = next_attempt_id
-                                next_attempt_id += 1
-                            else:
-                                next_attempt_id = max(next_attempt_id, prior_aid + 1)
-                            seen_attempt_ids.add(prior_aid)
-                            _append_private_jsonl(
-                                state_dir / "attempts.jsonl",
-                                {
-                                    **prior_rec,
-                                    "attempt_id": prior_aid,
-                                    "status": "interrupted",
-                                    "cleanup_confirmed": False,
-                                    "uncertain_reason": prior_rec.get("uncertain_reason")
-                                    or "prior runner exited abnormally before writing completion record",
-                                },
-                            )
 
             attempt_id = next_attempt_id
             next_attempt_id += 1
@@ -1574,8 +1608,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
             state_dir / "events.jsonl",
             {
                 "schema_version": SCHEMA_VERSION,
-                "kind": "phase",
-                "phase": "plan",
+                "kind": "plan_invocation",
+                "phase": "verify",
                 "started_epoch": round(plan_start_epoch, 3),
                 "finished_epoch": round(plan_end_epoch, 3),
                 "duration_secs": round(max(0.0, plan_end_epoch - plan_start_epoch), 3),

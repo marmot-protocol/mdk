@@ -711,6 +711,16 @@ class MorningDigestTest(unittest.TestCase):
         self.assertIn("Workflow regressions flagged:", rendered)
         self.assertIn("test_secs", rendered)
 
+        # Unmodified `workflow_metrics.py report --format json` output must load cleanly as `--baseline`.
+        with tempfile.TemporaryDirectory() as tmp:
+            base_file = Path(tmp) / "baseline.json"
+            base_file.write_text(
+                md.json.dumps({"report": v7["workflow"], "comparison": None}),
+                encoding="utf-8",
+            )
+            loaded = md.workflow_metrics.load_summary_file(base_file)
+            self.assertEqual(loaded["overall"]["total_changes"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1226,9 +1226,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                     cflags = ", ".join(cinfo.get("quality_flags") or []) or "ok"
                     cpu_d = cm.get("spent_cpu_secs") or {}
                     cpu_s = f"{cpu_d['p50']:.0f}s" if cpu_d.get("p50") is not None else "n/a"
+                    el_d = cm.get("total_secs") or {}
+                    if not el_d.get("measured") and (cm.get("local_elapsed_secs") or {}).get("measured"):
+                        el_d = cm["local_elapsed_secs"]
+                        el_txt = f"{workflow_metrics.format_p50_p95(el_d, unit='s')} [local]"
+                    else:
+                        el_txt = workflow_metrics.format_p50_p95(el_d, unit="s")
                     lines.append(
                         f"| `{clabel}` | {cinfo.get('total_changes', 0)} | "
-                        f"{workflow_metrics.format_p50_p95(cm.get('total_secs') or {}, unit='s')} | "
+                        f"{el_txt} | "
                         f"{workflow_metrics.format_p50_p95(cm.get('test_secs') or {}, unit='s')} | "
                         f"{cpu_s} | `{cflags}` |"
                     )
@@ -1239,8 +1245,10 @@ def render_markdown(report: dict[str, Any]) -> str:
                 cp = ta.get("cpu") or {}
                 el_dp = f"{el['delta_pct']:+.1f}%" if el.get("delta_pct") is not None else "n/a"
                 cp_dp = f"{cp['delta_pct']:+.1f}%" if cp.get("delta_pct") is not None else "n/a"
+                tgt_pct = el.get("target_delta_pct")
+                tgt_txt = f"{tgt_pct:g}% p50 goal" if isinstance(tgt_pct, (int, float)) else "-30% p50 goal"
                 lines.append(
-                    f"- **Target vs `{src}` (-30% p50 goal):** elapsed (`{el.get('metric')}`) `{el.get('status')}` ({el_dp}), "
+                    f"- **Target vs `{src}` ({tgt_txt}):** elapsed (`{el.get('metric')}`) `{el.get('status')}` ({el_dp}), "
                     f"CPU (`{cp.get('metric')}`) `{cp.get('status')}` ({cp_dp})"
                 )
                 regs = wf_cmp.get("regressions") or []
