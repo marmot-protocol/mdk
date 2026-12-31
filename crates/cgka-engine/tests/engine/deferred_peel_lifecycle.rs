@@ -8824,3 +8824,253 @@ fn update_message_state_to_peel_deferred_reopens_settled_cursor_on_local_and_sib
         "cursor must settle cleanly after older_sibling is attempted"
     );
 }
+
+#[test]
+fn background_budget_exhaustion_before_attempted_page_schedules_immediate_completion_pass() {
+    use cgka_traits::message::StoredMessagePayload;
+
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut supported_components: Vec<_> = default_group_components().into_iter().collect();
+    supported_components.push(NOSTR_ROUTING_COMPONENT_ID);
+    let mut incumbent = build_without_quiescence(
+        legacy_builder(b"candidate-cache-incumbent", storage.clone())
+            .supported_app_components(supported_components)
+            .peeler(Box::new(EpochSealedPeeler))
+            .convergence_clock(Arc::new(clock)),
+    );
+    incumbent.set_deferred_peel_residence_ms(10_000);
+
+    let (mut rival, _rival_storage) = build_epoch_sealed_client(b"candidate-cache-rival");
+    let (mut david, _david_storage) = build_epoch_sealed_client(b"candidate-cache-david");
+    let (mut eve, _eve_storage) = build_epoch_sealed_client(b"candidate-cache-eve");
+
+    let rival_kp = rival.fresh_key_package().unwrap();
+    let routing = NostrRoutingV1::new([0x43; 32], vec!["wss://relay.example".into()]).unwrap();
+    let (group_id, welcomes) = create_legacy_group(
+        &mut incumbent,
+        "bg-budget-attempted-tail",
+        vec![rival_kp],
+        vec![rival.self_id()],
+        vec![AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: encode_nostr_routing_v1(&routing).unwrap(),
+        }],
+    );
+    join_raw(&mut rival, welcome_for(&welcomes, b"candidate-cache-rival")).unwrap();
+
+    let david_kp = david.fresh_key_package().unwrap();
+    let (_incumbent_commit, incumbent_welcomes) =
+        invite_with_welcomes(&mut incumbent, &group_id, david_kp);
+    join_raw(
+        &mut david,
+        welcome_for(&incumbent_welcomes, b"candidate-cache-david"),
+    )
+    .unwrap();
+
+    let eve_kp = eve.fresh_key_package().unwrap();
+    let rival_root = commit_and_confirm(&mut rival, invite(&group_id, eve_kp));
+    assert!(matches!(
+        incumbent.ingest(rival_root).unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+
+    // `recovered_app` is readable on incumbent's adopted epoch-2 branch,
+    // while `future_template` (rival epoch 3) stays undecryptable under both
+    // live and rival epoch-2 contexts.
+    let recovered_text = "recovered-behind-generation-barrier";
+    let recovered_app = send_app(&mut david, &group_id, recovered_text);
+    let expected_payload = app_payload_for(&david, recovered_text);
+    let expected_sender = david.self_id();
+    let _rival_epoch3 = self_update(&mut rival, &group_id);
+    let future_template = send_app(&mut rival, &group_id, "undecryptable-epoch-3");
+
+    // Retain 80 undecryptable rows (page 1 = 64 rows, page 2 = 16 rows) and
+    // sweep them once so every row is normalized and stamped with the
+    // current contested peel context fingerprint.
+    let total_rows = 80usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let wrapped = rewrap(future_template.clone(), format!("bg-budget-tail-{idx}"));
+        ids.push(wrapped.id.clone());
+        assert_deferred(incumbent.ingest(wrapped).unwrap());
+    }
+    for _ in 0..2 {
+        incumbent.retry_deferred_peels(&group_id).unwrap();
+    }
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "initial sweep must clear generation barrier once all 80 rows are attempted"
+    );
+    let attempted_fp = storage
+        .get_message(&ids[64])
+        .unwrap()
+        .deferred_peel
+        .as_ref()
+        .expect("page 2 row lifecycle present")
+        .last_context_fingerprint
+        .expect("page 2 row must have current context fingerprint");
+
+    // Make page 1 (all 64 rows) unattempted — placing the recoverable
+    // application message at row 0 and 63 undecryptable rows behind it —
+    // while every row on page 2 remains already attempted under `attempted_fp`.
+    let recovered_wrapper = rewrap(recovered_app, ids[0].as_slice().to_vec());
+    let mut row0 = storage.get_message(&ids[0]).unwrap();
+    row0.payload = StoredMessagePayload::raw_transport(recovered_wrapper)
+        .encode()
+        .unwrap();
+    let row0_lc = row0
+        .deferred_peel
+        .as_mut()
+        .expect("row 0 lifecycle present");
+    row0_lc.last_context_fingerprint = None;
+    row0_lc.distinct_context_attempts = 0;
+    row0_lc.live_context_attempts = 0;
+    storage.put_message(&row0).unwrap();
+    for id in &ids[1..64] {
+        let mut row = storage.get_message(id).unwrap();
+        row.deferred_peel
+            .as_mut()
+            .expect("page 1 row lifecycle present")
+            .last_context_fingerprint = None;
+        storage.put_message(&row).unwrap();
+    }
+
+    // Verify exact page layout: 64 unattempted rows on page 1 immediately
+    // followed by an already-attempted page 2.
+    let page1 = storage
+        .list_deferred_message_metadata_page(&group_id, None, 65)
+        .unwrap();
+    assert_eq!(page1.len(), 65);
+    assert_eq!(page1[0].1.id, ids[0]);
+    assert!(page1[..64].iter().all(|(_, meta)| {
+        meta.deferred_peel
+            .as_ref()
+            .and_then(|lc| lc.last_context_fingerprint)
+            .is_none()
+    }));
+    assert_eq!(
+        page1[64]
+            .1
+            .deferred_peel
+            .as_ref()
+            .and_then(|lc| lc.last_context_fingerprint),
+        Some(attempted_fp)
+    );
+
+    // Run one background sweep: it spends all 64 units of its budget on
+    // page 1 (recovering row 0 into convergence behind the active barrier
+    // and attempting rows 1..64), stopping right before already-attempted
+    // page 2.
+    incumbent.drain_events();
+    let settled = incumbent.advance_convergence_inputs(&group_id).unwrap();
+    assert!(
+        !settled,
+        "background sweep spending its 64-row budget before page 2 must yield pending"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "generation barrier must remain active while page 2 has not been verified"
+    );
+    assert!(
+        !incumbent
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, GroupEvent::MessageReceived { .. })),
+        "recovered message must stay hidden while the generation barrier is active"
+    );
+    for id in &ids[1..64] {
+        let lc = storage
+            .get_message(id)
+            .unwrap()
+            .deferred_peel
+            .expect("page 1 row lifecycle present");
+        assert_eq!(lc.last_context_fingerprint, Some(attempted_fp));
+        assert_eq!(lc.distinct_context_attempts, 2);
+    }
+    for id in &ids[64..total_rows] {
+        let lc = storage
+            .get_message(id)
+            .unwrap()
+            .deferred_peel
+            .expect("page 2 row lifecycle present");
+        assert_eq!(lc.last_context_fingerprint, Some(attempted_fp));
+        assert_eq!(lc.distinct_context_attempts, 1);
+    }
+    let _ = incumbent.drain_pending_convergence_groups();
+
+    // Even though no unattempted retries remain on page 2, the readiness
+    // check must schedule an immediate completion pass (`Some(0)`) instead
+    // of sleeping until the 10s residence deadline, while leaving the atomic
+    // barrier release to the sweep itself.
+    assert_eq!(
+        incumbent.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "active generation with only already-attempted trailing rows must schedule an immediate completion pass"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_some(),
+        "readiness check must keep the generation barrier armed for the sweep's atomic tail check"
+    );
+
+    // Running the scheduled completion pass atomically clears the barrier
+    // and resumes delivery of the recovered message without re-peeling the
+    // already-attempted tail page.
+    let completed = incumbent.advance_convergence_inputs(&group_id).unwrap();
+    assert!(
+        completed,
+        "scheduled completion pass must settle the group and deliver recovered messages"
+    );
+    assert!(
+        storage
+            .deferred_peel_generation(&group_id)
+            .unwrap()
+            .is_none(),
+        "completion pass must clear the generation barrier"
+    );
+    let delivered = incumbent.drain_events();
+    assert!(
+        delivered.iter().any(|event| matches!(
+            event,
+            GroupEvent::MessageReceived {
+                group_id: ev_gid,
+                sender,
+                payload,
+                ..
+            } if ev_gid == &group_id
+                && sender == &expected_sender
+                && payload == &expected_payload
+        )),
+        "recovered message must be delivered once the generation barrier clears: got {delivered:?}"
+    );
+    for id in &ids[64..total_rows] {
+        assert_eq!(
+            storage
+                .get_message(id)
+                .unwrap()
+                .deferred_peel
+                .as_ref()
+                .expect("page 2 row lifecycle present")
+                .distinct_context_attempts,
+            1,
+            "already-attempted page 2 must not be redundantly re-peeled"
+        );
+    }
+
+    // Once the barrier is cleared, readiness must return the positive
+    // residence deadline rather than spinning.
+    let settled_delay = incumbent.deferred_peel_cutoff_delay_ms(&group_id).unwrap();
+    assert!(
+        settled_delay.is_some_and(|ms| ms > 0),
+        "settled readiness must return positive residence delay after barrier clears: got {settled_delay:?}"
+    );
+}

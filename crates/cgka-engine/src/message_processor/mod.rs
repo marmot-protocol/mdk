@@ -4888,9 +4888,16 @@ impl<S: StorageProvider> Engine<S> {
             }
             return Ok(Some(0));
         }
+        let gen_after = self.storage.deferred_peel_metadata_generation()?;
+        let gen_changed = storage_gen_before.is_some() && gen_after != storage_gen_before;
+        if gen_changed {
+            if let Some(state) = self.deferred_peel.get_mut(group_id) {
+                state.retry_continuation = None;
+            }
+            return Ok(Some(0));
+        }
         if let (Some(fp), Some(after_order), Some(gen_token)) =
             (fingerprint, last_scanned_order, storage_gen_before)
-            && self.storage.deferred_peel_metadata_generation()? == Some(gen_token)
         {
             self.deferred_peel
                 .entry(group_id.clone())
@@ -4902,6 +4909,15 @@ impl<S: StorageProvider> Engine<S> {
                 after_order,
                 earliest_residence_deadline_ms: earliest_deadline_ms,
             });
+        }
+        // An active generation barrier still gates convergence and canonical
+        // application delivery even when no unattempted deferred rows remain
+        // (for example, when a background slice spent its last budget unit just
+        // before an already-attempted tail page). Schedule an immediate
+        // completion pass so the sweep's atomic tail check clears the barrier
+        // and resumes delivery.
+        if self.storage.deferred_peel_generation(group_id)?.is_some() {
+            return Ok(Some(0));
         }
         Ok(earliest_deadline_ms.map(|deadline| deadline.saturating_sub(now.monotonic_ms)))
     }
