@@ -261,6 +261,108 @@ fn local_ratchet_tree_blossom() -> RatchetTreeBlossom {
     }
 }
 
+fn has_usable_private_stock_from(client: &AppClient, issuer_slot_hex: &str) -> bool {
+    let now = client.wall_now_seconds();
+    client
+        .app
+        .account_storage(&client.state.label)
+        .unwrap()
+        .app_storage()
+        .received_private_key_packages_from(issuer_slot_hex, now)
+        .unwrap()
+        .iter()
+        .any(|record| record.usable_at(now))
+}
+
+async fn exchange_two_device_private_stock(
+    devices: &mut Devices,
+    phone_cursor: &mut usize,
+    laptop_cursor: &mut usize,
+) {
+    let phone_slot_hex = own_slot(&devices.phone);
+    let laptop_slot_hex = own_slot(&devices.laptop);
+    for _ in 0..2 {
+        let laptop_has_phone = has_usable_private_stock_from(&devices.laptop, &phone_slot_hex);
+        let phone_has_laptop = has_usable_private_stock_from(&devices.phone, &laptop_slot_hex);
+        if laptop_has_phone && phone_has_laptop {
+            break;
+        }
+        if !laptop_has_phone {
+            boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+            boxed(|| deliver_new(&mut devices.laptop, &devices.relay, laptop_cursor)).await;
+        }
+        if !phone_has_laptop {
+            boxed(|| devices.laptop.run_due_maintenance())
+                .await
+                .unwrap();
+            boxed(|| deliver_new(&mut devices.phone, &devices.relay, phone_cursor)).await;
+        }
+    }
+    assert!(
+        has_usable_private_stock_from(&devices.laptop, &phone_slot_hex),
+        "laptop must hold usable private KeyPackage stock from phone"
+    );
+    assert!(
+        has_usable_private_stock_from(&devices.phone, &laptop_slot_hex),
+        "phone must hold usable private KeyPackage stock from laptop"
+    );
+}
+
+async fn converge_two_device_chat_with_bob(
+    devices: &mut Devices,
+    bob: &mut AppClient,
+    chat: &GroupId,
+    phone_cursor: &mut usize,
+    laptop_cursor: &mut usize,
+    bob_cursor: &mut usize,
+    fetch_ratchet_trees: bool,
+) {
+    for _ in 0..3 {
+        let converged = devices.phone.state_group_record(chat).is_some()
+            && bob.state_group_record(chat).is_some()
+            && devices.phone.runtime.group_record(chat).unwrap().epoch
+                == devices.laptop.runtime.group_record(chat).unwrap().epoch
+            && bob.runtime.group_record(chat).unwrap().epoch
+                == devices.laptop.runtime.group_record(chat).unwrap().epoch;
+        if converged {
+            break;
+        }
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, phone_cursor)).await;
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        if fetch_ratchet_trees {
+            while let Some(fetch) = devices.phone.prepare_ratchet_tree_fetch().unwrap() {
+                let out = fetch.run().await;
+                let _ = devices.phone.finish_ratchet_tree_fetch(out).await;
+            }
+        }
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, laptop_cursor)).await;
+        boxed(|| deliver_new(bob, &devices.relay, bob_cursor)).await;
+    }
+    assert!(
+        devices.phone.state_group_record(chat).is_some(),
+        "phone must hold chat"
+    );
+    assert!(
+        devices.laptop.state_group_record(chat).is_some(),
+        "laptop must hold chat"
+    );
+    assert!(bob.state_group_record(chat).is_some(), "bob must hold chat");
+    let laptop_epoch = devices.laptop.runtime.group_record(chat).unwrap().epoch;
+    assert_eq!(
+        devices.phone.runtime.group_record(chat).unwrap().epoch,
+        laptop_epoch,
+        "phone must converge to laptop's chat epoch"
+    );
+    assert_eq!(
+        bob.runtime.group_record(chat).unwrap().epoch,
+        laptop_epoch,
+        "bob must converge to laptop's chat epoch"
+    );
+}
+
 /// Set up linked, tagged `phone` + `laptop` + peer `bob`, all members of one
 /// `account-devices.v1` chat (`chat`), with private key packages exchanged and
 /// all three synced at the same canonical epoch.
@@ -277,29 +379,223 @@ async fn setup_linked_chat_with_bob(
 
     let mut phone_cursor = published_count(&devices.relay);
     let mut laptop_cursor = published_count(&devices.relay);
-    for _ in 0..2 {
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    }
+    exchange_two_device_private_stock(&mut devices, &mut phone_cursor, &mut laptop_cursor).await;
 
     // Create chat on laptop (founder with history floor epoch 0) inviting Bob
     // as an initial admin; laptop adds phone via founding/sibling add.
     let chat = create_chat_with_admin_bob(&mut devices.laptop, "team", &bob.account_id_hex).await;
     boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    for _ in 0..3 {
+    converge_two_device_chat_with_bob(
+        &mut devices,
+        &mut bob.client,
+        &chat,
+        &mut phone_cursor,
+        &mut laptop_cursor,
+        &mut bob.cursor,
+        false,
+    )
+    .await;
+    (devices, dg, bob, chat, phone_cursor, laptop_cursor)
+}
+
+struct ThreeLinkedChat {
+    devices: Devices,
+    dg: GroupId,
+    _tablet_dir: tempfile::TempDir,
+    tablet_app: MarmotApp,
+    tablet: AppClient,
+    tablet_slot: [u8; 32],
+    bob: PeerAccount,
+    chat: GroupId,
+    phone_cursor: usize,
+    laptop_cursor: usize,
+    tablet_cursor: usize,
+}
+
+/// Set up 3 linked, tagged Alice devices (`phone`, `laptop`, `tablet`) plus
+/// peer `bob`, all members of one `account-devices.v1` chat (`chat`) at the
+/// same canonical epoch, with private KeyPackage stock exchanged.
+async fn setup_three_linked_devices_with_bob(
+    clock: ManualSessionClock,
+    chat_name: &str,
+) -> ThreeLinkedChat {
+    let (mut devices, dg) = tagging_devices_with_clock(Some(clock.clone())).await;
+
+    let alice_hex = account_id_hex(&devices.phone_app);
+    let alice_secret = devices
+        .phone_app
+        .account_home()
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let tablet_dir = tempfile::tempdir().unwrap();
+    let tablet_home = AccountHome::open(tablet_dir.path());
+    tablet_home.import_account("alice", &alice_secret).unwrap();
+    crate::tests::share_account_pq_key(&devices.phone_app.account_home(), &tablet_home, "alice");
+    let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
+        .with_session_clock_for_test(clock.clone());
+    remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
+
+    let mut bob = setup_peer_bob(
+        &devices.relay,
+        Some(clock.clone()),
+        &[&devices.phone_app, &devices.laptop_app, &tablet_app],
+    )
+    .await;
+    let mut tablet = boxed(|| tablet_app.client("alice")).await.unwrap();
+    let tablet_kp = boxed(|| published_key_package(&mut tablet, &devices.relay)).await;
+    let tablet_meta = marmot_session::key_package_metadata(&tablet_kp).unwrap();
+    let tablet_slot = slot_of(&tablet);
+    let phone_sender_key = devices
+        .phone
+        .runtime
+        .own_signature_key_for_ciphersuite(tablet_meta.ciphersuite)
+        .unwrap();
+    tablet
+        .dev_record_confirmed_device_link(ConfirmedDeviceLink {
+            key_package_event_id_hex: hex::encode(
+                tablet_kp.source.as_ref().unwrap().event_id.as_slice(),
+            ),
+            key_package_ref_hex: tablet_meta.key_package_ref_hex.clone(),
+            device_group_id: dg.clone(),
+            welcome_sender_key: phone_sender_key,
+        })
+        .unwrap();
+    let roster_update = encode_device_roster_update_v1(
+        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+            tablet_slot,
+            DeviceEntryV1 {
+                label: "Tablet".into(),
+                client: String::new(),
+                platform: String::new(),
+                status: DeviceStatusV1::Active,
+                settings: DeviceSettingsV1 {
+                    add_to_all_chats: true,
+                    bring_history: true,
+                    keep_while_inactive: false,
+                },
+                announced_key_package: Some(hex::decode(&tablet_meta.key_package_ref_hex).unwrap()),
+                tag_signature_key: Some(tablet_meta.leaf_signature_key.clone()),
+                history_key: None,
+                linked_by: Some(slot_of(&devices.phone)),
+                linked_at: clock.now().0,
+                rename_id: Some([0x77; 16]),
+            },
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut phone_cursor = published_count(&devices.relay);
+    let mut laptop_cursor = published_count(&devices.relay);
+    let link_effects = boxed(|| {
+        devices.phone.runtime.send(SendIntent::LinkDevice {
+            group_id: dg.clone(),
+            key_package: tablet_kp,
+            roster_update,
+            deliver_until: cgka_traits::Timestamp(u64::MAX),
+        })
+    })
+    .await
+    .unwrap();
+    devices
+        .phone
+        .observe_drained_session_events(&link_effects)
+        .await
+        .unwrap();
+
+    let mut tablet_cursor = 0;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+    boxed(|| tablet.sync()).await.unwrap();
+    assert_eq!(
+        trust(&tablet_app, &dg),
+        Some(DeviceGroupTrust::Linked),
+        "tablet must trust device group after LinkDevice welcome"
+    );
+    // Let tablet commit its tag key and have phone & laptop observe it.
+    boxed(|| tablet.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    assert!(
+        tablet.device_group_exchange().unwrap().unwrap().tagged,
+        "tablet must be tagged"
+    );
+    assert!(
+        devices
+            .laptop
+            .device_group_exchange()
+            .unwrap()
+            .unwrap()
+            .link_made(&tablet_slot),
+        "tablet link must be made before stock exchange"
+    );
+
+    // Exchange private KeyPackage stock across all 3 devices, stopping as soon
+    // as every directed pair holds usable stock.
+    let phone_slot_hex = own_slot(&devices.phone);
+    let laptop_slot_hex = own_slot(&devices.laptop);
+    let tablet_slot_hex = own_slot(&tablet);
+    for _ in 0..4 {
+        let all_stock_ready = has_usable_private_stock_from(&devices.phone, &laptop_slot_hex)
+            && has_usable_private_stock_from(&devices.phone, &tablet_slot_hex)
+            && has_usable_private_stock_from(&devices.laptop, &phone_slot_hex)
+            && has_usable_private_stock_from(&devices.laptop, &tablet_slot_hex)
+            && has_usable_private_stock_from(&tablet, &phone_slot_hex)
+            && has_usable_private_stock_from(&tablet, &laptop_slot_hex);
+        if all_stock_ready {
+            break;
+        }
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| tablet.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
         boxed(|| devices.laptop.run_due_maintenance())
             .await
             .unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
         boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+    }
+    assert!(
+        has_usable_private_stock_from(&devices.phone, &laptop_slot_hex)
+            && has_usable_private_stock_from(&devices.phone, &tablet_slot_hex)
+            && has_usable_private_stock_from(&devices.laptop, &phone_slot_hex)
+            && has_usable_private_stock_from(&devices.laptop, &tablet_slot_hex)
+            && has_usable_private_stock_from(&tablet, &phone_slot_hex)
+            && has_usable_private_stock_from(&tablet, &laptop_slot_hex),
+        "all 3 linked devices must hold usable private KeyPackage stock from both siblings"
+    );
+
+    let chat =
+        create_chat_with_admin_bob(&mut devices.laptop, chat_name, &bob.account_id_hex).await;
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    for _ in 0..4 {
+        let converged = devices.phone.state_group_record(&chat).is_some()
+            && tablet.state_group_record(&chat).is_some()
+            && bob.client.state_group_record(&chat).is_some()
+            && devices.phone.runtime.group_record(&chat).unwrap().epoch
+                == devices.laptop.runtime.group_record(&chat).unwrap().epoch
+            && tablet.runtime.group_record(&chat).unwrap().epoch
+                == devices.laptop.runtime.group_record(&chat).unwrap().epoch
+            && bob.client.runtime.group_record(&chat).unwrap().epoch
+                == devices.laptop.runtime.group_record(&chat).unwrap().epoch;
+        if converged {
+            break;
+        }
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+        boxed(|| tablet.run_due_maintenance()).await.unwrap();
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
         boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
+        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
         boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
     }
-
     assert!(
         devices.phone.state_group_record(&chat).is_some(),
         "phone must hold chat"
@@ -309,14 +605,129 @@ async fn setup_linked_chat_with_bob(
         "laptop must hold chat"
     );
     assert!(
+        tablet.state_group_record(&chat).is_some(),
+        "tablet must hold chat"
+    );
+    assert!(
         bob.client.state_group_record(&chat).is_some(),
         "bob must hold chat"
     );
+    let laptop_epoch = devices.laptop.runtime.group_record(&chat).unwrap().epoch;
     assert_eq!(
         devices.phone.runtime.group_record(&chat).unwrap().epoch,
-        devices.laptop.runtime.group_record(&chat).unwrap().epoch
+        laptop_epoch,
+        "phone must converge to laptop's chat epoch"
     );
-    (devices, dg, bob, chat, phone_cursor, laptop_cursor)
+    assert_eq!(
+        tablet.runtime.group_record(&chat).unwrap().epoch,
+        laptop_epoch,
+        "tablet must converge to laptop's chat epoch"
+    );
+    assert_eq!(
+        bob.client.runtime.group_record(&chat).unwrap().epoch,
+        laptop_epoch,
+        "bob must converge to laptop's chat epoch"
+    );
+
+    ThreeLinkedChat {
+        devices,
+        dg,
+        _tablet_dir: tablet_dir,
+        tablet_app,
+        tablet,
+        tablet_slot,
+        bob,
+        chat,
+        phone_cursor,
+        laptop_cursor,
+        tablet_cursor,
+    }
+}
+
+async fn confirm_coordinator_commit_if_pending(
+    coordinator: &mut AppClient,
+    coordinator_cursor: &mut usize,
+    relay: &ScriptedPushRelayClient,
+    chat: &GroupId,
+    requester_slot_hex: &str,
+) {
+    let chat_hex = hex::encode(chat.as_slice());
+    let needs_confirm = coordinator
+        .app
+        .account_storage(&coordinator.state.label)
+        .unwrap()
+        .app_storage()
+        .sibling_recovery_coordinator_state(&chat_hex, requester_slot_hex)
+        .unwrap()
+        .is_some_and(|coord| coord.commit_id.is_some() && !coord.delta_history_queued);
+    if needs_confirm {
+        boxed(|| deliver_new(coordinator, relay, coordinator_cursor)).await;
+        boxed(|| coordinator.run_due_maintenance()).await.unwrap();
+    }
+}
+
+/// Drive up to `max_rounds` partitioned recovery rounds (advancing past
+/// `SETTLE_WINDOW_MS` after each non-terminal round when `settle_clock` is
+/// `Some`), stopping as soon as `requester` reaches `target_state` on `chat`.
+/// Asserts `target_state` was reached on exit and settles any pending
+/// coordinator commit confirmation.
+async fn drive_recovery_until_state(
+    (requester, requester_cursor): (&mut AppClient, &mut usize),
+    (coordinator, coordinator_cursor): (&mut AppClient, &mut usize),
+    relay: &ScriptedPushRelayClient,
+    settle_clock: Option<&ManualSessionClock>,
+    (chat, chat_h): (&GroupId, &str),
+    target_state: SiblingChatRecoveryState,
+    max_rounds: usize,
+) {
+    let at_target = |client: &AppClient| {
+        client
+            .group_recovery_status(chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .is_some_and(|sr| sr.state == target_state)
+    };
+    for _ in 0..max_rounds {
+        if at_target(requester) {
+            break;
+        }
+        drive_recovery_round_partitioned(
+            requester,
+            requester_cursor,
+            coordinator,
+            coordinator_cursor,
+            relay,
+            chat_h,
+        )
+        .await;
+        if let Some(clock) = settle_clock {
+            if at_target(requester) {
+                break;
+            }
+            clock.advance_ms(SETTLE_WINDOW_MS + 500);
+            boxed(|| requester.run_due_maintenance()).await.unwrap();
+        }
+    }
+    assert_eq!(
+        requester
+            .group_recovery_status(chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .map(|sr| sr.state),
+        Some(target_state),
+        "requester must reach {target_state:?} within {max_rounds} rounds"
+    );
+    let requester_slot_hex = own_slot(requester);
+    confirm_coordinator_commit_if_pending(
+        coordinator,
+        coordinator_cursor,
+        relay,
+        chat,
+        &requester_slot_hex,
+    )
+    .await;
 }
 
 /// Drive a full device-group-only round between `requester` (partitioned from
@@ -782,159 +1193,18 @@ async fn fork_local_own_messages_marked_undelivered_and_uncovered_floor_triggers
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_sibling_race_settle_window_picks_single_winner_and_emits_one_grant_and_commit() {
     let clock = ManualSessionClock::from_system_now();
-    let (mut devices, dg) = tagging_devices_with_clock(Some(clock.clone())).await;
-
-    // Link a 3rd device (`tablet`) into the same trusted device group BEFORE
-    // creating the chat so laptop has private stock for both phone and tablet.
-    let tablet_dir = tempfile::tempdir().unwrap();
-    let secret = devices
-        .laptop_app
-        .account_home()
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    let alice_hex = account_id_hex(&devices.laptop_app);
-    AccountHome::open(tablet_dir.path())
-        .import_account("alice", &secret)
-        .unwrap();
-    let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
-        .with_session_clock_for_test(clock.clone());
-    remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
-    let mut bob = setup_peer_bob(
-        &devices.relay,
-        Some(clock.clone()),
-        &[&devices.phone_app, &devices.laptop_app, &tablet_app],
-    )
-    .await;
-    let mut tablet = boxed(|| tablet_app.client("alice")).await.unwrap();
-    let tablet_kp = boxed(|| published_key_package(&mut tablet, &devices.relay)).await;
-    let tablet_meta = marmot_session::key_package_metadata(&tablet_kp).unwrap();
-    let tablet_slot = slot_of(&tablet);
-    let phone_sender_key = devices
-        .phone
-        .runtime
-        .own_signature_key_for_ciphersuite(tablet_meta.ciphersuite)
-        .unwrap();
-    tablet
-        .dev_record_confirmed_device_link(ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                tablet_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: tablet_meta.key_package_ref_hex.clone(),
-            device_group_id: dg.clone(),
-            welcome_sender_key: phone_sender_key,
-        })
-        .unwrap();
-    let roster_update = encode_device_roster_update_v1(
-        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-            tablet_slot,
-            DeviceEntryV1 {
-                label: "Tablet".into(),
-                client: String::new(),
-                platform: String::new(),
-                status: DeviceStatusV1::Active,
-                settings: DeviceSettingsV1 {
-                    add_to_all_chats: true,
-                    bring_history: true,
-                    keep_while_inactive: false,
-                },
-                announced_key_package: Some(hex::decode(&tablet_meta.key_package_ref_hex).unwrap()),
-                tag_signature_key: Some(tablet_meta.leaf_signature_key.clone()),
-                history_key: None,
-                linked_by: Some(slot_of(&devices.phone)),
-                linked_at: clock.now().0,
-                rename_id: Some([0x77; 16]),
-            },
-        )])
-        .unwrap(),
-    )
-    .unwrap();
-    let mut phone_cursor = published_count(&devices.relay);
-    let mut laptop_cursor = published_count(&devices.relay);
-    let link_effects = boxed(|| {
-        devices.phone.runtime.send(SendIntent::LinkDevice {
-            group_id: dg.clone(),
-            key_package: tablet_kp,
-            roster_update,
-            deliver_until: cgka_traits::Timestamp(u64::MAX),
-        })
-    })
-    .await
-    .unwrap();
-    devices
-        .phone
-        .observe_drained_session_events(&link_effects)
-        .await
-        .unwrap();
-
-    let mut tablet_cursor = 0;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-    boxed(|| tablet.sync()).await.unwrap();
-    assert_eq!(
-        trust(&tablet_app, &dg),
-        Some(DeviceGroupTrust::Linked),
-        "tablet must trust device group after LinkDevice welcome"
-    );
-    // Step 1: Let tablet commit its tag key and have phone & laptop observe it,
-    // and let phone hand off the account PQ seed so tablet exits PQ seed hold.
-    boxed(|| tablet.run_due_maintenance()).await.unwrap();
-    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    assert!(
-        tablet.device_group_exchange().unwrap().unwrap().tagged,
-        "tablet must be tagged"
-    );
-    assert!(
-        devices
-            .laptop
-            .device_group_exchange()
-            .unwrap()
-            .unwrap()
-            .link_made(&tablet_slot),
-        "tablet link must be made before stock exchange"
-    );
-    // Step 2: Exchange account PQ seed + private KeyPackage stock across all 3 devices.
-    for _ in 0..4 {
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    }
-
-    // Create chat on laptop (adds phone & tablet via founding/sibling adds).
-    let chat =
-        create_chat_with_admin_bob(&mut devices.laptop, "race-chat", &bob.account_id_hex).await;
-    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    for _ in 0..4 {
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    }
-    assert!(
-        devices.phone.state_group_record(&chat).is_some(),
-        "phone must join chat before race test"
-    );
-    assert!(
-        tablet.state_group_record(&chat).is_some(),
-        "tablet must join chat before race test"
-    );
+    let ThreeLinkedChat {
+        mut devices,
+        _tablet_dir,
+        mut tablet,
+        tablet_slot,
+        mut bob,
+        chat,
+        mut phone_cursor,
+        mut laptop_cursor,
+        mut tablet_cursor,
+        ..
+    } = setup_three_linked_devices_with_bob(clock.clone(), "race-chat").await;
     let chat_h = chat_h_hex(&devices.phone, &chat);
 
     // Partition phone from chat. Bob advances 1 epoch (seen by BOTH laptop and
@@ -1280,14 +1550,7 @@ async fn large_group_blossom_ratchet_tree_sibling_recovery_and_external_confirm_
     };
     let mut phone_cursor = published_count(&devices.relay);
     let mut laptop_cursor = published_count(&devices.relay);
-    for _ in 0..2 {
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    }
+    exchange_two_device_private_stock(&mut devices, &mut phone_cursor, &mut laptop_cursor).await;
 
     let chat =
         create_chat_with_admin_bob(&mut devices.laptop, "big-chat", &bob.account_id_hex).await;
@@ -1296,19 +1559,16 @@ async fn large_group_blossom_ratchet_tree_sibling_recovery_and_external_confirm_
         let out = fetch.run().await;
         let _ = bob.client.finish_ratchet_tree_fetch(out).await;
     }
-    for _ in 0..3 {
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        while let Some(fetch) = devices.phone.prepare_ratchet_tree_fetch().unwrap() {
-            let out = fetch.run().await;
-            let _ = devices.phone.finish_ratchet_tree_fetch(out).await;
-        }
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    }
+    converge_two_device_chat_with_bob(
+        &mut devices,
+        &mut bob.client,
+        &chat,
+        &mut phone_cursor,
+        &mut laptop_cursor,
+        &mut bob.cursor,
+        true,
+    )
+    .await;
     assert!(devices.phone.state_group_record(&chat).is_some());
     assert!(bob.client.state_group_record(&chat).is_some());
     let chat_h = chat_h_hex(&devices.phone, &chat);
@@ -2437,14 +2697,7 @@ async fn policy_a_exceeding_256kib_inline_cap_uploads_external_ratchet_tree_with
     let mut bob_cursor = published_count(&devices.relay);
     let mut phone_cursor = published_count(&devices.relay);
     let mut laptop_cursor = published_count(&devices.relay);
-    for _ in 0..2 {
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    }
+    exchange_two_device_private_stock(&mut devices, &mut phone_cursor, &mut laptop_cursor).await;
 
     let chat = create_chat_with_admin_bob(
         &mut devices.laptop,
@@ -2453,15 +2706,16 @@ async fn policy_a_exceeding_256kib_inline_cap_uploads_external_ratchet_tree_with
     )
     .await;
     boxed(|| deliver_new(&mut bob, &devices.relay, &mut bob_cursor)).await;
-    for _ in 0..3 {
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut bob, &devices.relay, &mut bob_cursor)).await;
-    }
+    converge_two_device_chat_with_bob(
+        &mut devices,
+        &mut bob,
+        &chat,
+        &mut phone_cursor,
+        &mut laptop_cursor,
+        &mut bob_cursor,
+        false,
+    )
+    .await;
     assert!(devices.phone.state_group_record(&chat).is_some());
 
     // Grow the PQ group's ratchet tree with ~24 real PQ members (each leaf
@@ -4215,133 +4469,17 @@ async fn resync_during_awaiting_confirmation_preserves_episode_and_undelivered_m
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn already_converged_reply_beats_stale_uncorroborated_sibling_in_mixed_reply() {
     let clock = ManualSessionClock::from_system_now();
-    let (mut devices, dg) = tagging_devices_with_clock(Some(clock.clone())).await;
-
-    // Link a 3rd device (`tablet`) for Alice into the same trusted device group.
-    let alice_hex = account_id_hex(&devices.phone_app);
-    let alice_secret = devices
-        .phone_app
-        .account_home()
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    let tablet_dir = tempfile::tempdir().unwrap();
-    let tablet_home = AccountHome::open(tablet_dir.path());
-    tablet_home.import_account("alice", &alice_secret).unwrap();
-    crate::tests::share_account_pq_key(&devices.phone_app.account_home(), &tablet_home, "alice");
-    let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
-        .with_session_clock_for_test(clock.clone());
-    remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
-
-    let mut bob = setup_peer_bob(
-        &devices.relay,
-        Some(clock.clone()),
-        &[&devices.phone_app, &devices.laptop_app, &tablet_app],
-    )
-    .await;
-    let mut tablet = boxed(|| tablet_app.client("alice")).await.unwrap();
-    let tablet_kp = boxed(|| published_key_package(&mut tablet, &devices.relay)).await;
-    let tablet_meta = marmot_session::key_package_metadata(&tablet_kp).unwrap();
-    let tablet_slot = slot_of(&tablet);
-    let phone_sender_key = devices
-        .phone
-        .runtime
-        .own_signature_key_for_ciphersuite(tablet_meta.ciphersuite)
-        .unwrap();
-    tablet
-        .dev_record_confirmed_device_link(ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                tablet_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: tablet_meta.key_package_ref_hex.clone(),
-            device_group_id: dg.clone(),
-            welcome_sender_key: phone_sender_key,
-        })
-        .unwrap();
-    let roster_update = encode_device_roster_update_v1(
-        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-            tablet_slot,
-            DeviceEntryV1 {
-                label: "Tablet".into(),
-                client: String::new(),
-                platform: String::new(),
-                status: DeviceStatusV1::Active,
-                settings: DeviceSettingsV1 {
-                    add_to_all_chats: true,
-                    bring_history: true,
-                    keep_while_inactive: false,
-                },
-                announced_key_package: Some(hex::decode(&tablet_meta.key_package_ref_hex).unwrap()),
-                tag_signature_key: Some(tablet_meta.leaf_signature_key.clone()),
-                history_key: None,
-                linked_by: Some(slot_of(&devices.phone)),
-                linked_at: clock.now().0,
-                rename_id: Some([0x88; 16]),
-            },
-        )])
-        .unwrap(),
-    )
-    .unwrap();
-    let mut phone_cursor = published_count(&devices.relay);
-    let mut laptop_cursor = published_count(&devices.relay);
-    let link_effects = boxed(|| {
-        devices.phone.runtime.send(SendIntent::LinkDevice {
-            group_id: dg.clone(),
-            key_package: tablet_kp,
-            roster_update,
-            deliver_until: cgka_traits::Timestamp(u64::MAX),
-        })
-    })
-    .await
-    .unwrap();
-    devices
-        .phone
-        .observe_drained_session_events(&link_effects)
-        .await
-        .unwrap();
-
-    let mut tablet_cursor = 0;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-    boxed(|| tablet.sync()).await.unwrap();
-    boxed(|| tablet.run_due_maintenance()).await.unwrap();
-    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    for _ in 0..4 {
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    }
-
-    let chat = create_chat_with_admin_bob(
-        &mut devices.laptop,
-        "mixed-converged-chat",
-        &bob.account_id_hex,
-    )
-    .await;
-    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    for _ in 0..4 {
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    }
+    let ThreeLinkedChat {
+        mut devices,
+        _tablet_dir,
+        mut tablet,
+        mut bob,
+        chat,
+        mut phone_cursor,
+        mut laptop_cursor,
+        mut tablet_cursor,
+        ..
+    } = setup_three_linked_devices_with_bob(clock.clone(), "mixed-converged-chat").await;
     let chat_h = chat_h_hex(&devices.phone, &chat);
 
     // Bob advances canonical tip and BOTH Phone and Laptop receive it.
@@ -4840,17 +4978,16 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
             .unwrap();
         clock.advance_secs(due_at - t0);
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        for _ in 0..3 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            None,
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::AwaitingConfirmation,
+            3,
+        )
+        .await;
         let status = devices.phone.group_recovery_status(&chat).unwrap();
         let sr = status.sibling_recovery.as_ref().unwrap();
         assert_eq!(sr.trigger, SiblingChatRecoveryTrigger::Automatic);
@@ -4915,17 +5052,16 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
             .unwrap();
         clock.advance_secs(due_at - t0);
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        for _ in 0..3 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            None,
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::AwaitingConfirmation,
+            3,
+        )
+        .await;
         let status = devices.phone.group_recovery_status(&chat).unwrap();
         let sr = status.sibling_recovery.as_ref().unwrap();
         assert_eq!(sr.trigger, SiblingChatRecoveryTrigger::Automatic);
@@ -5035,17 +5171,16 @@ async fn phase2_automatic_preserves_hybrid_consent_for_uncorroborated_fork_local
             .unwrap();
         clock.advance_secs(due_at - t0);
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        for _ in 0..3 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            None,
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::AwaitingConfirmation,
+            3,
+        )
+        .await;
         let status = devices.phone.group_recovery_status(&chat).unwrap();
         let sr = status.sibling_recovery.as_ref().unwrap();
         assert_eq!(sr.trigger, SiblingChatRecoveryTrigger::Automatic);
@@ -5438,129 +5573,18 @@ async fn phase2_automatic_a21_budget_and_jitter_survive_restart_while_manual_res
 async fn phase2_multi_device_anti_storm_chaos_enforces_cooldown_and_per_group_rate_cap_across_restart()
  {
     let clock = ManualSessionClock::from_system_now();
-    let (mut devices, dg) = tagging_devices_with_clock(Some(clock.clone())).await;
-
-    // Link a 3rd device (`tablet`) into the same trusted device group so
-    // `laptop` acts as coordinator for two distinct stalled siblings (`phone`
-    // and `tablet`).
-    let tablet_dir = tempfile::tempdir().unwrap();
-    let secret = devices
-        .laptop_app
-        .account_home()
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    let alice_hex = account_id_hex(&devices.laptop_app);
-    AccountHome::open(tablet_dir.path())
-        .import_account("alice", &secret)
-        .unwrap();
-    let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
-        .with_session_clock_for_test(clock.clone());
-    remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
-    let mut bob = setup_peer_bob(
-        &devices.relay,
-        Some(clock.clone()),
-        &[&devices.phone_app, &devices.laptop_app, &tablet_app],
-    )
-    .await;
-    let mut tablet = boxed(|| tablet_app.client("alice")).await.unwrap();
-    let tablet_kp = boxed(|| published_key_package(&mut tablet, &devices.relay)).await;
-    let tablet_meta = marmot_session::key_package_metadata(&tablet_kp).unwrap();
-    let tablet_slot = slot_of(&tablet);
-    let phone_sender_key = devices
-        .phone
-        .runtime
-        .own_signature_key_for_ciphersuite(tablet_meta.ciphersuite)
-        .unwrap();
-    tablet
-        .dev_record_confirmed_device_link(ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                tablet_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: tablet_meta.key_package_ref_hex.clone(),
-            device_group_id: dg.clone(),
-            welcome_sender_key: phone_sender_key,
-        })
-        .unwrap();
-    let roster_update = encode_device_roster_update_v1(
-        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-            tablet_slot,
-            DeviceEntryV1 {
-                label: "Tablet".into(),
-                client: String::new(),
-                platform: String::new(),
-                status: DeviceStatusV1::Active,
-                settings: DeviceSettingsV1 {
-                    add_to_all_chats: true,
-                    bring_history: true,
-                    keep_while_inactive: false,
-                },
-                announced_key_package: Some(hex::decode(&tablet_meta.key_package_ref_hex).unwrap()),
-                tag_signature_key: Some(tablet_meta.leaf_signature_key.clone()),
-                history_key: None,
-                linked_by: Some(slot_of(&devices.phone)),
-                linked_at: clock.now().0,
-                rename_id: Some([0x88; 16]),
-            },
-        )])
-        .unwrap(),
-    )
-    .unwrap();
-    let mut phone_cursor = published_count(&devices.relay);
-    let mut laptop_cursor = published_count(&devices.relay);
-    let link_effects = boxed(|| {
-        devices.phone.runtime.send(SendIntent::LinkDevice {
-            group_id: dg.clone(),
-            key_package: tablet_kp,
-            roster_update,
-            deliver_until: cgka_traits::Timestamp(u64::MAX),
-        })
-    })
-    .await
-    .unwrap();
-    devices
-        .phone
-        .observe_drained_session_events(&link_effects)
-        .await
-        .unwrap();
-    let mut tablet_cursor = 0;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-    boxed(|| tablet.sync()).await.unwrap();
-    boxed(|| tablet.run_due_maintenance()).await.unwrap();
-    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    for _ in 0..4 {
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    }
-
-    let chat =
-        create_chat_with_admin_bob(&mut devices.laptop, "chaos-chat", &bob.account_id_hex).await;
-    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    for _ in 0..4 {
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    }
-    assert!(devices.phone.state_group_record(&chat).is_some());
-    assert!(tablet.state_group_record(&chat).is_some());
+    let ThreeLinkedChat {
+        mut devices,
+        _tablet_dir,
+        tablet_app,
+        mut tablet,
+        mut bob,
+        chat,
+        mut phone_cursor,
+        mut laptop_cursor,
+        mut tablet_cursor,
+        ..
+    } = setup_three_linked_devices_with_bob(clock.clone(), "chaos-chat").await;
 
     devices
         .laptop_app
@@ -5633,64 +5657,52 @@ async fn phase2_multi_device_anti_storm_chaos_enforces_cooldown_and_per_group_ra
     clock.advance_secs(first_due.saturating_sub(clock.now().0));
     if first_is_phone {
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        for _ in 0..4 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-            clock.advance_ms(SETTLE_WINDOW_MS + 500);
-            boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            Some(&clock),
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::Healed,
+            4,
+        )
+        .await;
         clock.advance_secs(second_due.saturating_sub(clock.now().0));
         boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        for _ in 0..4 {
-            drive_recovery_round_partitioned(
-                &mut tablet,
-                &mut tablet_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-            clock.advance_ms(SETTLE_WINDOW_MS + 500);
-            boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        }
+        drive_recovery_until_state(
+            (&mut tablet, &mut tablet_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            Some(&clock),
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::Healed,
+            4,
+        )
+        .await;
     } else {
         boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        for _ in 0..4 {
-            drive_recovery_round_partitioned(
-                &mut tablet,
-                &mut tablet_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-            clock.advance_ms(SETTLE_WINDOW_MS + 500);
-            boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        }
+        drive_recovery_until_state(
+            (&mut tablet, &mut tablet_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            Some(&clock),
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::Healed,
+            4,
+        )
+        .await;
         clock.advance_secs(second_due.saturating_sub(clock.now().0));
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        for _ in 0..4 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-            clock.advance_ms(SETTLE_WINDOW_MS + 500);
-            boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            Some(&clock),
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::Healed,
+            4,
+        )
+        .await;
     }
     assert_eq!(
         devices
@@ -5793,19 +5805,16 @@ async fn phase2_multi_device_anti_storm_chaos_enforces_cooldown_and_per_group_ra
         .expect("tablet second jitter due_at");
     clock.advance_secs(tablet_due_2.saturating_sub(clock.now().0));
     boxed(|| tablet.run_due_maintenance()).await.unwrap();
-    for _ in 0..4 {
-        drive_recovery_round_partitioned(
-            &mut tablet,
-            &mut tablet_cursor,
-            &mut devices.laptop,
-            &mut laptop_cursor,
-            &devices.relay,
-            &chat_h,
-        )
-        .await;
-        clock.advance_ms(SETTLE_WINDOW_MS + 500);
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-    }
+    drive_recovery_until_state(
+        (&mut tablet, &mut tablet_cursor),
+        (&mut devices.laptop, &mut laptop_cursor),
+        &devices.relay,
+        Some(&clock),
+        (&chat, &chat_h),
+        SiblingChatRecoveryState::Healed,
+        4,
+    )
+    .await;
     assert_eq!(
         tablet
             .group_recovery_status(&chat)
@@ -5891,19 +5900,16 @@ async fn phase2_multi_device_anti_storm_chaos_enforces_cooldown_and_per_group_ra
     boxed(|| devices.phone.request_sibling_chat_resync(&chat))
         .await
         .unwrap();
-    for _ in 0..3 {
-        drive_recovery_round_partitioned(
-            &mut devices.phone,
-            &mut phone_cursor,
-            &mut devices.laptop,
-            &mut laptop_cursor,
-            &devices.relay,
-            &chat_h,
-        )
-        .await;
-        clock.advance_ms(SETTLE_WINDOW_MS + 500);
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-    }
+    drive_recovery_until_state(
+        (&mut devices.phone, &mut phone_cursor),
+        (&mut devices.laptop, &mut laptop_cursor),
+        &devices.relay,
+        Some(&clock),
+        (&chat, &chat_h),
+        SiblingChatRecoveryState::Healed,
+        3,
+    )
+    .await;
     assert!(
         count_group_events_since(&devices.relay, post_window_mark, &chat_h) >= 1,
         "once rolling window slides, coordinator must allow RecoverMembers commit again"
@@ -5934,128 +5940,18 @@ async fn phase2_multi_device_anti_storm_chaos_enforces_cooldown_and_per_group_ra
 async fn phase2_coordinator_rate_cap_uses_independent_reservations_and_enforces_concurrent_staging_cap()
  {
     let clock = ManualSessionClock::from_system_now();
-    let (mut devices, dg) = tagging_devices_with_clock(Some(clock.clone())).await;
-
-    // Link a 3rd device (`tablet`) so laptop can receive concurrent Grants from
-    // both `phone` and `tablet` in one maintenance pass.
-    let tablet_dir = tempfile::tempdir().unwrap();
-    let secret = devices
-        .laptop_app
-        .account_home()
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    let alice_hex = account_id_hex(&devices.laptop_app);
-    AccountHome::open(tablet_dir.path())
-        .import_account("alice", &secret)
-        .unwrap();
-    let tablet_app = device_group_app_at(&tablet_dir, devices.relay.clone())
-        .with_session_clock_for_test(clock.clone());
-    remember_test_member_inbox(&tablet_app, &alice_hex, "wss://relay.example");
-    let mut bob = setup_peer_bob(
-        &devices.relay,
-        Some(clock.clone()),
-        &[&devices.phone_app, &devices.laptop_app, &tablet_app],
-    )
-    .await;
-    let mut tablet = boxed(|| tablet_app.client("alice")).await.unwrap();
-    let tablet_kp = boxed(|| published_key_package(&mut tablet, &devices.relay)).await;
-    let tablet_meta = marmot_session::key_package_metadata(&tablet_kp).unwrap();
-    let tablet_slot = slot_of(&tablet);
-    let phone_sender_key = devices
-        .phone
-        .runtime
-        .own_signature_key_for_ciphersuite(tablet_meta.ciphersuite)
-        .unwrap();
-    tablet
-        .dev_record_confirmed_device_link(ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                tablet_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: tablet_meta.key_package_ref_hex.clone(),
-            device_group_id: dg.clone(),
-            welcome_sender_key: phone_sender_key,
-        })
-        .unwrap();
-    let roster_update = encode_device_roster_update_v1(
-        &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-            tablet_slot,
-            DeviceEntryV1 {
-                label: "Tablet".into(),
-                client: String::new(),
-                platform: String::new(),
-                status: DeviceStatusV1::Active,
-                settings: DeviceSettingsV1 {
-                    add_to_all_chats: true,
-                    bring_history: true,
-                    keep_while_inactive: false,
-                },
-                announced_key_package: Some(hex::decode(&tablet_meta.key_package_ref_hex).unwrap()),
-                tag_signature_key: Some(tablet_meta.leaf_signature_key.clone()),
-                history_key: None,
-                linked_by: Some(slot_of(&devices.phone)),
-                linked_at: clock.now().0,
-                rename_id: Some([0x77; 16]),
-            },
-        )])
-        .unwrap(),
-    )
-    .unwrap();
-    let mut phone_cursor = published_count(&devices.relay);
-    let mut laptop_cursor = published_count(&devices.relay);
-    let link_effects = boxed(|| {
-        devices.phone.runtime.send(SendIntent::LinkDevice {
-            group_id: dg.clone(),
-            key_package: tablet_kp,
-            roster_update,
-            deliver_until: cgka_traits::Timestamp(u64::MAX),
-        })
-    })
-    .await
-    .unwrap();
-    devices
-        .phone
-        .observe_drained_session_events(&link_effects)
-        .await
-        .unwrap();
-    let mut tablet_cursor = 0;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-    boxed(|| tablet.sync()).await.unwrap();
-    boxed(|| tablet.run_due_maintenance()).await.unwrap();
-    boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-    for _ in 0..4 {
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-    }
-
-    let chat =
-        create_chat_with_admin_bob(&mut devices.laptop, "res-cap-chat", &bob.account_id_hex).await;
-    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    for _ in 0..4 {
-        boxed(|| devices.laptop.run_due_maintenance())
-            .await
-            .unwrap();
-        boxed(|| deliver_new(&mut tablet, &devices.relay, &mut tablet_cursor)).await;
-        boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
-        boxed(|| tablet.run_due_maintenance()).await.unwrap();
-        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
-        boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
-    }
-    assert!(devices.phone.state_group_record(&chat).is_some());
-    assert!(tablet.state_group_record(&chat).is_some());
+    let ThreeLinkedChat {
+        mut devices,
+        dg,
+        _tablet_dir,
+        mut tablet,
+        mut bob,
+        chat,
+        mut phone_cursor,
+        mut laptop_cursor,
+        mut tablet_cursor,
+        ..
+    } = setup_three_linked_devices_with_bob(clock.clone(), "res-cap-chat").await;
     devices
         .laptop_app
         .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
@@ -6469,17 +6365,16 @@ async fn phase2_declining_automatic_or_manual_offer_parks_auto_state_including_c
             .unwrap();
         clock.advance_secs(due_at - clock.now().0);
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        for _ in 0..3 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            None,
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::AwaitingConfirmation,
+            3,
+        )
+        .await;
         let status = devices.phone.group_recovery_status(&chat).unwrap();
         assert_eq!(
             status.sibling_recovery.as_ref().unwrap().state,
@@ -6539,17 +6434,16 @@ async fn phase2_declining_automatic_or_manual_offer_parks_auto_state_including_c
         boxed(|| devices.phone.request_sibling_chat_resync(&chat))
             .await
             .unwrap();
-        for _ in 0..3 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            None,
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::AwaitingConfirmation,
+            3,
+        )
+        .await;
         let status = devices.phone.group_recovery_status(&chat).unwrap();
         assert_eq!(
             status.sibling_recovery.as_ref().unwrap().trigger,
@@ -6620,17 +6514,16 @@ async fn phase2_declining_automatic_or_manual_offer_parks_auto_state_including_c
             .unwrap();
         clock.advance_secs(due_at - clock.now().0);
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
-        for _ in 0..3 {
-            drive_recovery_round_partitioned(
-                &mut devices.phone,
-                &mut phone_cursor,
-                &mut devices.laptop,
-                &mut laptop_cursor,
-                &devices.relay,
-                &chat_h,
-            )
-            .await;
-        }
+        drive_recovery_until_state(
+            (&mut devices.phone, &mut phone_cursor),
+            (&mut devices.laptop, &mut laptop_cursor),
+            &devices.relay,
+            None,
+            (&chat, &chat_h),
+            SiblingChatRecoveryState::AwaitingConfirmation,
+            3,
+        )
+        .await;
         let status = devices.phone.group_recovery_status(&chat).unwrap();
         let offer_id =
             MessageId::new(hex::decode(&status.rejoin_invitations[0].welcome_id_hex).unwrap());
