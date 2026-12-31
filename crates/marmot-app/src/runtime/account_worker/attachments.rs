@@ -1778,19 +1778,22 @@ pub(super) fn run_transfer_pass(
             LEASE_SECONDS
         });
         let claim = || -> Result<_, AppError> {
-            if permission.as_ref().is_some_and(|p| !p.allowed()) {
-                return Ok(None);
-            }
-            if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
-                app_storage.enable_attachment_automatic_history(&candidate)?;
-            }
-            let Some(job) = app_storage.claim_attachment_acquisition_matching(
-                &candidate,
-                now,
-                lease_until,
-                explicit,
-            )?
-            else {
+            let run_claim =
+                || -> Result<Option<storage_sqlite::AttachmentAcquisition>, AppError> {
+                    if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
+                        app_storage.enable_attachment_automatic_history(&candidate)?;
+                    }
+                    Ok(app_storage.claim_attachment_acquisition_matching(
+                        &candidate,
+                        now,
+                        lease_until,
+                        explicit,
+                    )?)
+                };
+            let Some(job) = (match permission.as_ref() {
+                Some(lease) => lease.while_allowed(run_claim)?,
+                None => run_claim()?,
+            }) else {
                 return Ok(None);
             };
             let media = client
@@ -1804,6 +1807,12 @@ pub(super) fn run_transfer_pass(
         // records the twin; the blocking task confirms its file is on disk.
         if app_storage.attachment_media_twin_recorded(&candidate)? {
             let Some((job, media)) = claim()? else {
+                if !explicit
+                    && (app_storage.attachment_request_is_explicit(&candidate)?
+                        || permission.as_ref().is_some_and(|p| !p.allowed()))
+                {
+                    return Ok(true);
+                }
                 continue;
             };
             let storage = storage.clone();
@@ -1946,7 +1955,10 @@ pub(super) fn run_transfer_pass(
         // next pass admits the promoted row with explicit lease, size limit,
         // and exclusive permits.
         let Some((job, media)) = claim()? else {
-            if !explicit && app_storage.attachment_request_is_explicit(&candidate)? {
+            if !explicit
+                && (app_storage.attachment_request_is_explicit(&candidate)?
+                    || permission.as_ref().is_some_and(|p| !p.allowed()))
+            {
                 return Ok(true);
             }
             continue;

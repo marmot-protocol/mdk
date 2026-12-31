@@ -5984,3 +5984,241 @@ async fn waiting_mirror_lookup_overlays_permission_reason_and_notifies_subscribe
     drop(conn);
     runtime.shutdown_and_close().await.unwrap();
 }
+
+/// mdk#5255: revoking automatic fetch permission (via `set_automatic_fetch_policy`
+/// or `begin_network_class_update`) after the worker's in-memory permission check
+/// and before its SQLite claim must never spend slot 4 on an unpaused waiting
+/// mirror lookup (`state=2, untrusted_host_blocked=1, attempts=3,
+/// acquisition_attempts=3`), even when `attachment_download_policy.automatic`
+/// remains true. Restoring permission must then admit slot 4 cleanly, and a
+/// revocation immediately after `while_allowed` claims slot 4 must pause the
+/// claimed row so settlement refunds it back to 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_mirror_fourth_slot()
+{
+    use storage_sqlite::{AutoFetchNetworkRule, AutomaticFetchPolicy, RuntimeNetworkClass};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime = app.runtime();
+    let client = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"waiting-mirror-slot-4");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+    let now = crate::unix_now_seconds();
+    admit_demands(&app_storage, now, true).unwrap();
+
+    let candidates = app_storage
+        .attachment_transfer_candidates(now, 16, true)
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    let candidate = candidates[0].clone();
+    app_storage
+        .enable_attachment_automatic_history(&candidate)
+        .unwrap();
+
+    let conn = retention_fault_connection(&app);
+    let row_state = |conn: &rusqlite::Connection| -> (i64, i64, i64, i64, i64, i64) {
+        conn.query_row(
+            "SELECT state, untrusted_host_blocked, permission_paused, attempts, acquisition_attempts, network_attempts
+             FROM attachment_acquisition WHERE message_id_hex=?1",
+            [&automatic_target().message_id_hex],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        conn.execute(
+            "UPDATE attachment_acquisition
+             SET state=2, due=?1, untrusted_host_blocked=1, permission_paused=0,
+                 attempts=3, acquisition_attempts=3, network_attempts=0
+             WHERE message_id_hex=?2",
+            rusqlite::params![now as i64, &automatic_target().message_id_hex],
+        )
+        .unwrap(),
+        1
+    );
+
+    let store_id = app_storage.attachment_store_identity().unwrap();
+    let mode = app.inner.config.attachment_acquisition_mode;
+
+    // 1. Acquire a valid lease before `set_automatic_fetch_policy` disables
+    //    automatic image fetches (while `attachment_download_policy.automatic`
+    //    remains true). `while_allowed` must refuse the claim without touching
+    //    slot 4 or `untrusted_host_blocked`.
+    let epoch_before = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let fetch_policy = app_storage.automatic_fetch_policy().unwrap();
+    let stale_lease = runtime
+        .shared
+        .attachment_permissions
+        .lease_if_unchanged(&store_id, mode, fetch_policy, "image/png", epoch_before)
+        .expect("lease valid before policy tightening");
+
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                images: AutoFetchNetworkRule::Never,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Waiting mirror row stays unpaused in state 2 after policy tightening.
+    assert_eq!(row_state(&conn), (2, 1, 0, 3, 3, 0));
+
+    let refused = stale_lease
+        .while_allowed(|| {
+            app_storage.claim_attachment_acquisition_matching(&candidate, now, now + 60, false)
+        })
+        .unwrap();
+    assert!(
+        refused.is_none(),
+        "serialized claim must refuse once policy was tightened after lease acquisition"
+    );
+    assert_eq!(
+        row_state(&conn),
+        (2, 1, 0, 3, 3, 0),
+        "refused claim must preserve state=2, untrusted_host_blocked=1, and 3/4 counters"
+    );
+
+    // Worker pass under the tightened policy parks the row without spending slot 4.
+    let (http, _completions) = context();
+    let mut admission = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission,
+    )
+    .unwrap();
+    assert_eq!(row_state(&conn), (5, 1, 1, 3, 3, 0));
+
+    // 2. Restore automatic image fetches, resume the parked row, and verify
+    //    `begin_network_class_update` in the same check-to-claim window also
+    //    refuses cleanly, while revoking right after claim refunds slot 4.
+    runtime
+        .set_automatic_fetch_policy("alice", AutomaticFetchPolicy::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments(now + 1, [true; 4])
+            .unwrap(),
+        1
+    );
+    assert_eq!(row_state(&conn), (2, 1, 0, 3, 3, 0));
+
+    let epoch_restored = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let lease_before_net = runtime
+        .shared
+        .attachment_permissions
+        .lease_if_unchanged(
+            &store_id,
+            mode,
+            AutomaticFetchPolicy::default(),
+            "image/png",
+            epoch_restored,
+        )
+        .expect("lease valid after restoring policy");
+    let net_gen = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        lease_before_net
+            .while_allowed(|| {
+                app_storage.claim_attachment_acquisition_matching(
+                    &candidate,
+                    now + 1,
+                    now + 61,
+                    false,
+                )
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(row_state(&conn), (2, 1, 0, 3, 3, 0));
+
+    // Restore Unmetered network class: fresh lease claims slot 4 cleanly.
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", net_gen, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let epoch_live = runtime
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let live_lease = runtime
+        .shared
+        .attachment_permissions
+        .lease_if_unchanged(
+            &store_id,
+            mode,
+            AutomaticFetchPolicy::default(),
+            "image/png",
+            epoch_live,
+        )
+        .expect("lease valid on Unmetered");
+    let claimed = live_lease
+        .while_allowed(|| {
+            app_storage.claim_attachment_acquisition_matching(&candidate, now + 2, now + 62, false)
+        })
+        .unwrap()
+        .expect("restored policy must allow claiming slot 4");
+    assert_eq!(row_state(&conn), (1, 1, 0, 4, 4, 0));
+
+    // Revoking immediately after claim holds the permissions lock across
+    // `pause_automatic_attachments`, so settlement sees `permission_paused=1`
+    // and refunds slot 4 back to 3 while preserving `untrusted_host_blocked=1`.
+    let _net_gen2 = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(!live_lease.allowed());
+    assert_eq!(row_state(&conn), (1, 1, 1, 4, 4, 0));
+    assert!(
+        app_storage
+            .fail_attachment_acquisition(&claimed, Some(now + 17))
+            .unwrap()
+    );
+    assert_eq!(row_state(&conn), (5, 1, 1, 3, 3, 0));
+
+    drop(conn);
+    runtime.shutdown_and_close().await.unwrap();
+}
