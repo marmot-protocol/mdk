@@ -16,7 +16,6 @@ use media_store::{
     Admission, Category, DiskPolicy, FileId, FileState, MediaCatalog, MediaError, MediaStore,
     PromoteOutcome, StageOutcome, StageTarget,
 };
-use openssl::symm::{Cipher, Crypter, Mode};
 use sha2::{Digest, Sha256};
 use storage_sqlite::{AttachmentUploadOwner, SqliteAccountStorage};
 use zeroize::Zeroizing;
@@ -26,6 +25,7 @@ use super::file_transfer::{
     FILE_TRANSFER_BUFFER_BYTES, MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MEDIA_AEAD_TAG_BYTES,
     MediaFileTransferControl, MediaFileTransferPhase, TransferStep,
 };
+use super::streaming_aead::StreamingChaCha20Poly1305;
 use super::{
     BlossomHttpTransport, EncryptedMediaVersion, MediaOperationPolicy, MediaUploadAttachmentResult,
     MediaUploadResult,
@@ -124,10 +124,6 @@ pub(crate) fn staging_error(error: MediaError) -> AppError {
 
 fn source_error(_: std::io::Error) -> AppError {
     AppError::InvalidEncryptedMedia("media source unavailable".into())
-}
-
-fn crypto_error(_: openssl::error::ErrorStack) -> AppError {
-    AppError::InvalidEncryptedMedia("media encryption failed".into())
 }
 
 /// A host file opened for staging. Only a regular file (never a symlink)
@@ -441,11 +437,10 @@ pub(crate) fn stage_host_source_with_plan<C: MediaCatalog>(
 /// or longer than declared is a read error.
 pub(crate) struct EncryptingReader<R> {
     input: R,
-    cipher: Crypter,
+    cipher: Option<StreamingChaCha20Poly1305>,
     remaining: u64,
     finished: bool,
     buffer: Zeroizing<Vec<u8>>,
-    encrypted: Vec<u8>,
     start: usize,
     end: usize,
 }
@@ -458,17 +453,12 @@ impl<R: Read> EncryptingReader<R> {
         nonce: &[u8; 12],
         aad: &[u8],
     ) -> Result<Self, AppError> {
-        let mut cipher = Crypter::new(Cipher::chacha20_poly1305(), Mode::Encrypt, key, Some(nonce))
-            .map_err(crypto_error)?;
-        cipher.pad(false);
-        cipher.aad_update(aad).map_err(crypto_error)?;
         Ok(Self {
             input,
-            cipher,
+            cipher: Some(StreamingChaCha20Poly1305::new(key, nonce, aad)),
             remaining: len,
             finished: false,
             buffer: Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES]),
-            encrypted: vec![0; FILE_TRANSFER_BUFFER_BYTES + MEDIA_AEAD_TAG_BYTES as usize * 2],
             start: 0,
             end: 0,
         })
@@ -482,7 +472,7 @@ impl<R: Read> Read for EncryptingReader<R> {
         loop {
             if self.start < self.end {
                 let count = out.len().min(self.end - self.start);
-                out[..count].copy_from_slice(&self.encrypted[self.start..self.start + count]);
+                out[..count].copy_from_slice(&self.buffer[self.start..self.start + count]);
                 self.start += count;
                 return Ok(count);
             }
@@ -490,6 +480,7 @@ impl<R: Read> Read for EncryptingReader<R> {
                 return Ok(0);
             }
             self.start = 0;
+            self.end = 0;
             if self.remaining == 0 {
                 // Nothing may follow the declared body.
                 let mut trailing = [0u8; 1];
@@ -499,24 +490,20 @@ impl<R: Read> Read for EncryptingReader<R> {
                         "media body grew",
                     ));
                 }
-                let written = self
-                    .cipher
-                    .finalize(&mut self.encrypted)
-                    .map_err(|_| failed())?;
-                let tag = MEDIA_AEAD_TAG_BYTES as usize;
-                self.cipher
-                    .get_tag(&mut self.encrypted[written..written + tag])
-                    .map_err(|_| failed())?;
-                self.end = written + tag;
+                let tag = self.cipher.take().ok_or_else(failed)?.finalize_encrypt();
+                self.buffer[..tag.len()].copy_from_slice(&tag);
+                self.end = tag.len();
                 self.finished = true;
                 continue;
             }
             let take = self.remaining.min(FILE_TRANSFER_BUFFER_BYTES as u64) as usize;
             self.input.read_exact(&mut self.buffer[..take])?;
-            self.end = self
-                .cipher
-                .update(&self.buffer[..take], &mut self.encrypted)
+            self.cipher
+                .as_mut()
+                .ok_or_else(failed)?
+                .encrypt_in_place(&mut self.buffer[..take])
                 .map_err(|_| failed())?;
+            self.end = take;
             self.remaining -= take as u64;
         }
     }

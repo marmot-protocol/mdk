@@ -69,6 +69,12 @@ expect_failure 'campaign builder is missing required source coverage: COPY fuzz 
     "$tmp_root/scripts/check_campaign_toolchain.sh"
 
 cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
+rewrite_file '/^COPY vendor \.\/vendor$/d' \
+    "$tmp_root/Dockerfile.convergence-campaign"
+expect_failure 'campaign builder is missing required source coverage: COPY vendor ./vendor' \
+    "$tmp_root/scripts/check_campaign_toolchain.sh"
+
+cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
 cp "$tmp_root/Cargo.toml.clean" "$tmp_root/Cargo.toml"
 rewrite_file '/^members = \[$/a\
     "tools/extra",

@@ -12,6 +12,8 @@ pub(crate) mod polls;
 #[cfg(test)]
 pub(crate) mod query_work_test_support;
 #[cfg(test)]
+pub(crate) mod sqlcipher_provider_tests;
+#[cfg(test)]
 pub(crate) mod table_owners;
 #[cfg(test)]
 pub(crate) mod test_support;

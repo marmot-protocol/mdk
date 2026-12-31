@@ -50,6 +50,7 @@ C_WORKSPACE_CRATES = {
     "marmot-session",
     "nostr-directory",
     "marmot-uniffi",
+    "sqlcipher-crypto",
     "storage-sqlite",
     "traits",
     "transport-nostr",
@@ -92,6 +93,7 @@ CONFORMANCE_WORKSPACE_CRATES = {
     "marmot-pairing",
     "marmot-session",
     "nostr-directory",
+    "sqlcipher-crypto",
     "storage-sqlite",
     "traits",
     "transport-nostr",
@@ -107,6 +109,7 @@ IOS_WORKSPACE_CRATES = {
     "marmot-forensics",
     "marmot-session",
     "marmot-uniffi",
+    "sqlcipher-crypto",
     "storage-sqlite",
     "traits",
 }

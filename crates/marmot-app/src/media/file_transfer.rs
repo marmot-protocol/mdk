@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use openssl::symm::{Cipher, Crypter, Mode};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+use super::streaming_aead::{StreamAeadError, StreamingChaCha20Poly1305};
 use crate::AppError;
 
 pub(crate) const FILE_TRANSFER_BUFFER_BYTES: usize = 64 * 1024;
@@ -405,7 +405,7 @@ fn staging_error(_: std::io::Error) -> AppError {
     AppError::InvalidEncryptedMedia("media staging I/O failed".into())
 }
 
-fn crypto_error(_: openssl::error::ErrorStack) -> AppError {
+fn crypto_error(_: StreamAeadError) -> AppError {
     AppError::InvalidEncryptedMedia("media authentication failed".into())
 }
 
@@ -505,12 +505,8 @@ fn ciphertext_body_len(len: u64) -> Result<u64, AppError> {
         .ok_or_else(|| AppError::InvalidEncryptedMedia("invalid media ciphertext length".into()))
 }
 
-fn decryptor(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8]) -> Result<Crypter, AppError> {
-    let mut cipher = Crypter::new(Cipher::chacha20_poly1305(), Mode::Decrypt, key, Some(nonce))
-        .map_err(crypto_error)?;
-    cipher.pad(false);
-    cipher.aad_update(aad).map_err(crypto_error)?;
-    Ok(cipher)
+fn decryptor(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8]) -> StreamingChaCha20Poly1305 {
+    StreamingChaCha20Poly1305::new(key, nonce, aad)
 }
 
 /// Reads the trailing tag after the body and confirms nothing follows it.
@@ -546,9 +542,8 @@ pub(crate) fn decrypt_file_to_writer(
 ) -> Result<(), AppError> {
     control.check()?;
     let body_len = ciphertext_body_len(len)?;
-    let mut cipher = decryptor(key, nonce, aad)?;
+    let mut cipher = decryptor(key, nonce, aad);
     let mut buffer = Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES]);
-    let mut decrypted = Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES + 16]);
     let mut ciphertext_hash = Sha256::new();
     let mut hash = Sha256::new();
     let mut remaining = body_len;
@@ -559,13 +554,11 @@ pub(crate) fn decrypt_file_to_writer(
             .read_exact(&mut buffer[..take])
             .map_err(staging_error)?;
         ciphertext_hash.update(&buffer[..take]);
-        let written = cipher
-            .update(&buffer[..take], &mut decrypted)
+        cipher
+            .decrypt_in_place(&mut buffer[..take])
             .map_err(crypto_error)?;
-        output
-            .write_all(&decrypted[..written])
-            .map_err(staging_error)?;
-        hash.update(&decrypted[..written]);
+        output.write_all(&buffer[..take]).map_err(staging_error)?;
+        hash.update(&buffer[..take]);
         remaining -= take as u64;
         control.advance(body_len - remaining);
     }
@@ -576,12 +569,7 @@ pub(crate) fn decrypt_file_to_writer(
             "media ciphertext hash mismatch".into(),
         ));
     }
-    cipher.set_tag(&tag).map_err(crypto_error)?;
-    let written = cipher.finalize(&mut decrypted).map_err(crypto_error)?;
-    output
-        .write_all(&decrypted[..written])
-        .map_err(staging_error)?;
-    hash.update(&decrypted[..written]);
+    cipher.finalize_decrypt(&tag).map_err(crypto_error)?;
     let digest: [u8; 32] = hash.finalize().into();
     if digest != plaintext_hash {
         return Err(AppError::InvalidEncryptedMedia(
@@ -598,11 +586,10 @@ pub(crate) fn decrypt_file_to_writer(
 /// encryption.
 pub(crate) struct DecryptingReader<'a> {
     input: Box<dyn Read + 'a>,
-    cipher: Crypter,
+    cipher: Option<StreamingChaCha20Poly1305>,
     remaining: u64,
     finished: bool,
     buffer: Zeroizing<Vec<u8>>,
-    decrypted: Zeroizing<Vec<u8>>,
     start: usize,
     end: usize,
 }
@@ -617,11 +604,10 @@ impl<'a> DecryptingReader<'a> {
     ) -> Result<Self, AppError> {
         Ok(Self {
             input,
-            cipher: decryptor(key, nonce, aad)?,
+            cipher: Some(decryptor(key, nonce, aad)),
             remaining: ciphertext_body_len(len)?,
             finished: false,
             buffer: Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES]),
-            decrypted: Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES + 16]),
             start: 0,
             end: 0,
         })
@@ -635,7 +621,7 @@ impl Read for DecryptingReader<'_> {
         loop {
             if self.start < self.end {
                 let count = out.len().min(self.end - self.start);
-                out[..count].copy_from_slice(&self.decrypted[self.start..self.start + count]);
+                out[..count].copy_from_slice(&self.buffer[self.start..self.start + count]);
                 self.start += count;
                 return Ok(count);
             }
@@ -643,22 +629,22 @@ impl Read for DecryptingReader<'_> {
                 return Ok(0);
             }
             self.start = 0;
+            self.end = 0;
             if self.remaining == 0 {
                 let tag = read_tag(self.input.as_mut()).map_err(|_| invalid())?;
-                self.cipher.set_tag(&tag).map_err(|_| invalid())?;
-                self.end = self
-                    .cipher
-                    .finalize(&mut self.decrypted)
-                    .map_err(|_| invalid())?;
+                let cipher = self.cipher.take().ok_or_else(invalid)?;
+                cipher.finalize_decrypt(&tag).map_err(|_| invalid())?;
                 self.finished = true;
-                continue;
+                return Ok(0);
             }
             let take = self.remaining.min(FILE_TRANSFER_BUFFER_BYTES as u64) as usize;
             self.input.read_exact(&mut self.buffer[..take])?;
-            self.end = self
-                .cipher
-                .update(&self.buffer[..take], &mut self.decrypted)
+            self.cipher
+                .as_mut()
+                .ok_or_else(invalid)?
+                .decrypt_in_place(&mut self.buffer[..take])
                 .map_err(|_| invalid())?;
+            self.end = take;
             self.remaining -= take as u64;
         }
     }

@@ -22,17 +22,33 @@
 //! truncated undetected; a single segment can be authenticated on its own,
 //! which is what makes offset reads cheap.
 //!
-//! Segments are sealed with OpenSSL's EVP ChaCha20-Poly1305, which has ARMv8
-//! and x86 assembly. The mdk#2314 step 0 benchmark measured it at two to
-//! three times the speed of RustCrypto's `chacha20poly1305` on phones.
+//! Segments are sealed with RustCrypto's `chacha20poly1305` (with `zeroize`
+//! enabled so payload keys are wiped when readers and writers drop), avoiding
+//! OpenSSL while keeping the local media file format identical to age v1.
+//!
+//! Performance trade-off vs. the prior OpenSSL backend: mdk#2314 step 0
+//! measured OpenSSL's ARMv8/x86_64 assembly at ~1.9–2 GiB/s on iPhone 16e /
+//! Mac and 810–880 MiB/s on Pixel 9a, versus RustCrypto `chacha20poly1305`
+//! with NEON at 440 MiB/s on Pixel 9a and 910 MiB/s on Mac (`chacha20 0.10.2`
+//! now enables NEON by default on `aarch64`, while `poly1305 0.9.1` remains
+//! scalar on `aarch64`). On Linux x86_64 `just bench-media-store` measured
+//! `chacha20poly1305 0.11` at 869/848 MiB/s (1 MiB) and 1061/1094 MiB/s
+//! (100 MiB) versus OpenSSL's 1517/1499 and 1286/1237 MiB/s. `ring` 0.17
+//! matches OpenSSL's assembly speed but does not zeroize its retained key
+//! words on drop; keeping `chacha20poly1305` is an explicit trade of about
+//! 1.1–1.8× raw cipher ceiling on x86_64 and 2–2.3× on the measured ARMv8
+//! devices (iPhone RustCrypto throughput not measured; still far above flash
+//! sync and SQLCipher throughput) for guaranteed key erasure on drop and
+//! OpenSSL removal.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+use chacha20poly1305::aead::inout::InOutBuf;
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hkdf::Hkdf;
-use openssl::cipher::Cipher;
-use openssl::cipher_ctx::CipherCtx;
 use sha2::Sha256;
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Plaintext bytes per segment.
 pub const SEGMENT_PLAINTEXT_BYTES: usize = 64 * 1024;
@@ -170,18 +186,19 @@ fn segment_nonce(index: u64, last: bool) -> [u8; 12] {
     nonce
 }
 
-/// One OpenSSL context per reader or writer, reinitialized per segment.
+/// One zeroizing `ChaCha20Poly1305` key per reader or writer, reused across
+/// segments.
 struct SegmentCipher {
-    key: Zeroizing<[u8; 32]>,
-    context: CipherCtx,
+    cipher: ChaCha20Poly1305,
 }
+
+impl ZeroizeOnDrop for SegmentCipher {}
 
 impl SegmentCipher {
     fn new(key: &PayloadKey) -> MediaFormatResult<Self> {
-        Ok(Self {
-            key: key.0.clone(),
-            context: CipherCtx::new().map_err(|_| MediaFormatError::Backend)?,
-        })
+        let cipher = ChaCha20Poly1305::new_from_slice(key.0.as_ref())
+            .map_err(|_| MediaFormatError::Backend)?;
+        Ok(Self { cipher })
     }
 
     /// Encrypts `segment` in place and returns its tag.
@@ -191,50 +208,40 @@ impl SegmentCipher {
         last: bool,
         segment: &mut [u8],
     ) -> MediaFormatResult<[u8; TAG_BYTES]> {
-        let nonce = segment_nonce(index, last);
-        let mut tag = [0; TAG_BYTES];
-        self.context
-            .encrypt_init(
-                Some(Cipher::chacha20_poly1305()),
-                Some(self.key.as_ref()),
-                Some(&nonce),
-            )
-            .and_then(|()| self.context.cipher_update_inplace(segment, segment.len()))
-            .and_then(|_| self.context.cipher_final(&mut []))
-            .and_then(|_| self.context.tag(&mut tag))
+        let nonce = Nonce::from(segment_nonce(index, last));
+        let tag = self
+            .cipher
+            .encrypt_inout_detached(&nonce, b"", InOutBuf::from(segment))
             .map_err(|_| MediaFormatError::Backend)?;
-        Ok(tag)
+        Ok(tag.into())
     }
 
-    /// Decrypts `segment` in place, or fails without exposing plaintext.
+    /// Decrypts `ciphertext_and_tag` in place (`ciphertext || tag`), or fails
+    /// without exposing plaintext.
     fn open(
         &mut self,
         index: u64,
         last: bool,
-        segment: &mut [u8],
-        tag: &[u8],
+        ciphertext_and_tag: &mut [u8],
     ) -> MediaFormatResult<()> {
-        let nonce = segment_nonce(index, last);
+        if ciphertext_and_tag.len() < TAG_BYTES {
+            ciphertext_and_tag.fill(0);
+            return Err(MediaFormatError::Authentication);
+        }
+        let split = ciphertext_and_tag.len() - TAG_BYTES;
+        let (ciphertext, tag_slice) = ciphertext_and_tag.split_at_mut(split);
+        let tag_arr: [u8; TAG_BYTES] = tag_slice
+            .try_into()
+            .map_err(|_| MediaFormatError::Authentication)?;
+        let tag = Tag::from(tag_arr);
+        let nonce = Nonce::from(segment_nonce(index, last));
         let result = self
-            .context
-            .decrypt_init(
-                Some(Cipher::chacha20_poly1305()),
-                Some(self.key.as_ref()),
-                Some(&nonce),
-            )
-            .and_then(|()| self.context.set_tag(tag))
-            .and_then(|()| self.context.cipher_update_inplace(segment, segment.len()))
-            .map_err(|_| MediaFormatError::Backend)
-            .and_then(|_| {
-                self.context
-                    .cipher_final(&mut [])
-                    .map_err(|_| MediaFormatError::Authentication)
-            })
-            .map(|_| ());
+            .cipher
+            .decrypt_inout_detached(&nonce, b"", InOutBuf::from(ciphertext), &tag)
+            .map_err(|_| MediaFormatError::Authentication);
         if result.is_err() {
-            // OpenSSL decrypts before it checks the tag; never leave
-            // unauthenticated plaintext in the caller's buffer.
-            segment.fill(0);
+            // Never leave unauthenticated data in the caller's buffer.
+            ciphertext_and_tag.fill(0);
         }
         result
     }
@@ -461,9 +468,8 @@ impl<R: Read + Seek> MediaFileReader<R> {
         self.inner.seek(SeekFrom::Start(offset))?;
         self.inner.read_exact(&mut self.segment)?;
         let plaintext_bytes = ciphertext_bytes - TAG_BYTES;
-        let (body, tag) = self.segment.split_at_mut(plaintext_bytes);
         let last = index + 1 == self.layout.segments;
-        self.cipher.open(index, last, body, tag)?;
+        self.cipher.open(index, last, &mut self.segment)?;
         self.segment.truncate(plaintext_bytes);
         self.cached = Some(index);
         Ok(())
@@ -522,11 +528,19 @@ mod writer_hygiene_tests {
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>(_: &T) {}
 
     #[test]
-    fn writer_plaintext_buffer_is_zeroized_on_drop() {
+    fn writer_plaintext_buffer_and_cipher_keys_are_zeroized_on_drop() {
         let key = FileKey::from_bytes([0x42; FILE_KEY_BYTES]);
-        let mut writer = MediaFileWriter::new(Vec::new(), &key, &[7; FILE_ID_BYTES]).unwrap();
+        let file_id = [7; FILE_ID_BYTES];
+        let mut writer = MediaFileWriter::new(Vec::new(), &key, &file_id).unwrap();
         writer.write_all(b"sensitive plaintext").unwrap();
         assert_zeroize_on_drop(&writer.buffer);
-        drop(writer);
+        assert_zeroize_on_drop(&writer.cipher);
+        assert_zeroize_on_drop(&writer.cipher.cipher);
+        let sealed = writer.finish().unwrap();
+
+        let reader = MediaFileReader::open(io::Cursor::new(sealed), &key, &file_id).unwrap();
+        assert_zeroize_on_drop(&reader.cipher);
+        assert_zeroize_on_drop(&reader.cipher.cipher);
+        drop(reader);
     }
 }

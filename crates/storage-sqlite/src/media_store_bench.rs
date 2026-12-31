@@ -50,7 +50,7 @@ use media_store::format::{
 };
 
 /// Row label for the file format's cipher.
-const BACKEND: &str = "openssl";
+const BACKEND: &str = "chacha20poly1305";
 const WINDOW: usize = MAX_ATTACHMENT_LOCAL_READ_BYTES;
 const GROUP: &str = "abababababababababababababababab";
 const NOW: u64 = 1_000;

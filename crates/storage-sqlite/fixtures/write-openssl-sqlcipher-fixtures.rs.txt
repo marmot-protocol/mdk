@@ -1,0 +1,99 @@
+// Standalone fixture generator compiled and run against MDK commit
+// `595e5be71df52d768e1758c3e098fe8cc8dba61f` (prior to removing vendored
+// OpenSSL: OpenSSL 3.5.10 + SQLCipher 4.20.0 via `sqlcipher-src 420.0.0`)
+// to produce:
+// - `sqlcipher-v4-raw-key-openssl.bin`
+// - `sqlcipher-compat3-openssl.bin`
+// - `sqlcipher-sha256-openssl.bin`
+//
+// Dependencies used when running outside the workspace against that commit:
+//   rusqlite = { version = "0.41.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+//   [patch.crates-io]
+//   libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
+
+use std::fs;
+use std::path::Path;
+
+use rusqlite::Connection;
+
+fn pattern_bytes(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8)
+        .collect()
+}
+
+fn assert_openssl_provider(conn: &Connection) {
+    let provider: String = conn
+        .query_row("PRAGMA cipher_provider", [], |row| row.get(0))
+        .expect("cipher_provider");
+    assert!(
+        provider.to_ascii_lowercase().contains("openssl"),
+        "expected OpenSSL SQLCipher provider, got {provider}"
+    );
+}
+
+fn verify_integrity(conn: &Connection, label: &str) {
+    let mut stmt = conn
+        .prepare("PRAGMA cipher_integrity_check")
+        .expect("prepare cipher_integrity_check");
+    let failures: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("run cipher_integrity_check")
+        .map(|r| r.expect("row"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{label}: cipher_integrity_check failed: {failures:?}"
+    );
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity_check");
+    assert_eq!(integrity, "ok", "{label}: integrity_check failed");
+}
+
+fn generate_custom_sqlcipher_db(path: &Path, key_sql: &str, extra_pragmas: &str, label: &str) {
+    let _ = fs::remove_file(path);
+    let conn = Connection::open(path).expect("open custom db");
+    conn.execute_batch(&format!("{key_sql}\n{extra_pragmas}"))
+        .expect("apply key + pragmas");
+    assert_openssl_provider(&conn);
+    conn.execute_batch(
+        "CREATE TABLE kv (id INTEGER PRIMARY KEY, label TEXT NOT NULL, blob BLOB NOT NULL);",
+    )
+    .expect("create kv");
+    for i in 0..120i64 {
+        let blob = pattern_bytes(256 + (i as usize % 37));
+        conn.execute(
+            "INSERT INTO kv (id, label, blob) VALUES (?1, ?2, ?3)",
+            rusqlite::params![i, format!("{label}-{i}"), blob],
+        )
+        .expect("insert row");
+    }
+    verify_integrity(&conn, label);
+    conn.close().expect("close custom db");
+}
+
+fn main() {
+    let out_dir_arg = std::env::args().nth(1).expect("output dir");
+    let out_dir = Path::new(&out_dir_arg);
+    fs::create_dir_all(out_dir).expect("create out_dir");
+
+    generate_custom_sqlcipher_db(
+        &out_dir.join("sqlcipher-v4-raw-key-openssl.bin"),
+        "PRAGMA key = \"x'2626262626262626262626262626262626262626262626262626262626262626'\";",
+        "PRAGMA cipher_compatibility = 4;",
+        "v4-raw",
+    );
+    generate_custom_sqlcipher_db(
+        &out_dir.join("sqlcipher-compat3-openssl.bin"),
+        "PRAGMA key = 'mdk openssl sqlcipher3 compat fixture';",
+        "PRAGMA cipher_compatibility = 3;",
+        "compat3",
+    );
+    generate_custom_sqlcipher_db(
+        &out_dir.join("sqlcipher-sha256-openssl.bin"),
+        "PRAGMA key = 'mdk openssl sha256 fixture';",
+        "PRAGMA cipher_hmac_algorithm = HMAC_SHA256; PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA256; PRAGMA kdf_iter = 10000;",
+        "sha256",
+    );
+}

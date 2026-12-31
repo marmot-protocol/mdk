@@ -1,0 +1,7 @@
+### Breaking changes
+
+- Removed vendored OpenSSL (`bundled-sqlcipher-vendored-openssl`) from `storage-sqlite` and all shipped MDK artifacts (`marmot-uniffi`, `marmot-c`, `wn-cli`). Prebuilt release artifacts and workspace builds now route SQLCipher through the pure-Rust `sqlcipher-crypto` RustCrypto provider automatically. Downstream Rust workspaces pulling MDK crates as a Git dependency do not inherit MDK's `[patch.crates-io]` section and must replace the `0.22.0` `rusqlite` `libsqlite3-sys` patch in their root `Cargo.toml` with `libsqlite3-sys = { git = "https://github.com/marmot-protocol/mdk.git", rev = "<mdk-commit-or-tag>" }` so `bundled-sqlcipher` compiles against `sqlcipher-crypto` without requiring system OpenSSL.
+
+### Changed
+
+- Replaced OpenSSL in `media-store` (64 KiB segment AEAD), `marmot-app` (streaming Blossom AEAD), and `storage-sqlite` (SQLCipher via `sqlcipher-crypto`) with zeroizing RustCrypto primitives and OS `getrandom`, preserving byte-for-byte on-disk and wire compatibility with existing encrypted databases and media files. For `media-store`, choosing zeroizing `chacha20poly1305` over OpenSSL / non-zeroizing `ring` trades about 1.1–1.8× raw in-memory cipher ceiling on x86_64 and 2–2.3× on the measured ARMv8 devices per mdk#2314 (iPhone RustCrypto throughput not measured; still ~440–1,150 MiB/s, well above flash sync and SQLCipher I/O) to preserve key erasure on drop while removing vendored OpenSSL.

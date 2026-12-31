@@ -299,7 +299,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn random<const N: usize>() -> MediaResult<[u8; N]> {
     let mut bytes = [0; N];
-    openssl::rand::rand_bytes(&mut bytes).map_err(|_| MediaError::Random)?;
+    getrandom::fill(&mut bytes).map_err(|_| MediaError::Random)?;
     Ok(bytes)
 }
 

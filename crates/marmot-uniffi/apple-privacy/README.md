@@ -65,21 +65,21 @@ No UserDefaults, ActiveKeyboards or DiskSpace declaration is fabricated.
   reason compliance. Do not disable locking or interpose fake filesystem data.
 * `stat`, `fstat`, `lstat`, and (where present) `fstatat` are leads, not proof of
   timestamp collection. Rust filesystem code and SQLCipher inspect metadata.
-  OpenSSL also contains file/config/certificate metadata paths; its command-line
-  tools are not SDK entry points. Check final linked executables as well as the
-  full static archive: dead-stripping and the selected entry points matter.
-  OpenSSL automatic configuration loading and random-device file checks may
-  touch paths outside app containers. C617.1 is not blanket coverage for those
-  paths: confirm their reachability/default configuration in the shipping app
-  before claiming complete file-metadata purpose coverage.
+  Historical 0.9.21 builds also bundled OpenSSL (which had file/config/certificate
+  metadata paths); current MarmotKit builds no longer compile or link OpenSSL
+  (`sqlcipher-crypto`, `media-store`, and `marmot-app` use pure-Rust RustCrypto).
+  Check final linked executables as well as the full static archive: dead-stripping
+  and the selected entry points matter.
 * No `mach_absolute_time`/`systemUptime` reference was found in the inspected
   0.9.21 iOS archive or current iOS device archive. Rust timers alone are not
   evidence of Apple's SystemBootTime API. There is no boot-time declaration.
-* OpenSSL **is on Apple's current SDK list**, and Cargo.lock bundles OpenSSL
-  3.6.2 via `openssl-src` 300.6.0+3.6.2 for SQLCipher. MarmotKit is not named on
-  that list. Apple's rule also addresses repackaged listed SDKs. Resolve
-  release XCFramework signing with the release owner; these local unsigned
-  artifacts and Git commit signatures do not establish SDK signature compliance.
+* **Resolved (OpenSSL removed from shipped artifacts):** Historical 0.9.21–0.25.x
+  MarmotKit builds bundled OpenSSL (which is on Apple's SDK list) for SQLCipher,
+  `media-store`, and `marmot-app`. Shipped `marmot-uniffi`, `marmot-c`, and
+  `wn-cli` artifacts no longer compile or link `openssl-sys` / `openssl-src`
+  (SQLCipher uses `sqlcipher-crypto` RustCrypto; `media-store` and `marmot-app`
+  use RustCrypto ChaCha20-Poly1305). MarmotKit itself is not on Apple's SDK list;
+  release XCFramework signing remains the release owner's responsibility.
 * SDK profile `extra` fields are extensible. Hosts that solicit specific sensitive
   fields must review those data types; OtherUserContent does not cover every
   possible host-designed form. Host bot/agent integrations or recipients that
