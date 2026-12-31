@@ -593,6 +593,7 @@ class HostToolReuse(unittest.TestCase):
             patch.object(parity, "_cargo_dirs", return_value=(shared_target, shared_build)),
             patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
             patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=None),
             patch.object(parity, "published_abi", return_value="abi"),
             patch.object(parity.subprocess, "run", side_effect=fake_cargo_run),
             patch.object(parity, "_run_bindgen", side_effect=fake_bindgen),
@@ -775,6 +776,7 @@ class HostToolReuse(unittest.TestCase):
             patch.dict(os.environ, {}, clear=True),
             patch.object(parity, "published_abi", return_value="abi"),
             patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=None),
             patch.object(parity, "build_host_tools", side_effect=fake_build_compile_error),
             redirect_stderr(io.StringIO()) as err,
         ):
@@ -797,6 +799,7 @@ class HostToolReuse(unittest.TestCase):
             patch.object(parity, "published_abi", return_value="abi"),
             patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
             patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=None),
             patch.object(parity, "build_host_tools", side_effect=fake_build_missing_cdylib),
             patch.object(parity, "_run_bindgen", return_value=fake_modules),
             patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
@@ -827,6 +830,7 @@ class HostToolReuse(unittest.TestCase):
             patch.object(parity, "published_abi", return_value="abi"),
             patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
             patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=None),
             patch.object(parity, "build_host_tools", side_effect=fake_build_stripped),
             patch.object(parity, "_run_bindgen", side_effect=fake_bindgen),
             patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
@@ -844,6 +848,7 @@ class HostToolReuse(unittest.TestCase):
             patch.dict(os.environ, {}, clear=True),
             patch.object(parity, "published_abi", return_value="abi"),
             patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=None),
             patch.object(parity, "build_host_tools", side_effect=fake_build_stripped),
             patch.object(
                 parity,
@@ -864,6 +869,7 @@ class HostToolReuse(unittest.TestCase):
             patch.dict(os.environ, {}, clear=True),
             patch.object(parity, "published_abi", return_value="abi"),
             patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=None),
             patch.object(parity, "build_host_tools", return_value=(str(main_lib), str(main_bin))),
             patch.object(
                 parity,
@@ -910,6 +916,704 @@ class HostToolReuse(unittest.TestCase):
         expanded = out_rs.read_text(encoding="utf-8")
         self.assertIn("pub const INVOCATION_LOCAL: u32 = 42;", expanded)
         self.assertNotIn("STALE_SHARED", expanded)
+
+    def _make_surface_workspace(self, root: Path, *, with_audit: bool = True) -> Path:
+        (root / "crates" / "marmot-uniffi" / "src").mkdir(parents=True)
+        (root / "crates" / "marmot-uniffi-macros" / "src").mkdir(parents=True)
+        (root / "crates" / "marmot-c-bindgen" / "src").mkdir(parents=True)
+        (root / "crates" / "marmot-c").mkdir(parents=True)
+        (root / "Cargo.toml").write_text(
+            '[workspace.package]\nversion = "0.26.0-dev"\nedition = "2024"\n\n'
+            '[workspace.dependencies]\nuniffi = "0.29.4"\n'
+            'marmot-uniffi-macros = { path = "crates/marmot-uniffi-macros" }\n'
+        )
+        (root / "crates" / "marmot-uniffi" / "Cargo.toml").write_text(
+            '[package]\nname = "marmot-uniffi"\nversion.workspace = true\nedition.workspace = true\n\n'
+            '[lib]\nname = "marmot_uniffi"\ncrate-type = ["lib", "cdylib"]\n\n'
+            '[features]\ndefault = []\n\n'
+            '[dependencies]\nuniffi.workspace = true\nmarmot-uniffi-macros.workspace = true\n'
+        )
+        (root / "crates" / "marmot-uniffi" / "src" / "lib.rs").write_text(
+            "uniffi::setup_scaffolding!();\n"
+        )
+        (root / "crates" / "marmot-uniffi-macros" / "Cargo.toml").write_text(
+            '[package]\nname = "marmot-uniffi-macros"\nversion.workspace = true\nedition.workspace = true\n\n'
+            '[dependencies]\nsyn = "2"\n\n[dev-dependencies]\nworkspace-hack = { path = "../workspace-hack" }\n'
+        )
+        (root / "crates" / "marmot-uniffi-macros" / "src" / "lib.rs").write_text(
+            "// proc-macro stub\n"
+        )
+        (root / "crates" / "marmot-c-bindgen" / "src" / "surface.rs").write_text(
+            "// surface extractor stub\n"
+        )
+        (root / "Cargo.lock").write_text(
+            'version = 4\n\n'
+            '[[package]]\nname = "marmot-uniffi"\nversion = "0.26.0-dev"\n'
+            'dependencies = ["marmot-app", "marmot-uniffi-macros", "uniffi"]\n\n'
+            '[[package]]\nname = "marmot-app"\nversion = "0.26.0-dev"\n\n'
+            '[[package]]\nname = "marmot-uniffi-macros"\nversion = "0.26.0-dev"\n'
+            'dependencies = ["syn", "workspace-hack"]\n\n'
+            '[[package]]\nname = "workspace-hack"\nversion = "0.26.0-dev"\n'
+            'dependencies = ["git-only-dep"]\n\n'
+            '[[package]]\nname = "git-only-dep"\nversion = "0.1.0"\n'
+            'source = "git+https://example.com/repo.git#abc"\n\n'
+            '[[package]]\nname = "syn"\nversion = "2.0.117"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n\n'
+            '[[package]]\nname = "uniffi"\nversion = "0.29.4"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            'dependencies = ["uniffi_bindgen"]\n\n'
+            '[[package]]\nname = "uniffi_bindgen"\nversion = "0.29.4"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        )
+        if with_audit:
+            files = parity._collect_surface_audit_files(root)
+            assert files is not None
+            payload = {
+                "schema_version": 1,
+                "active": True,
+                "uniffi_version": "0.29.4",
+                "files": files,
+            }
+            (root / parity.SURFACE_AUDIT_REL).write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        return root
+
+    def test_surface_crate_spec_validates_manifests_lockfile_and_disable_env(self):
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        ws = self._make_surface_workspace(tmp / "ws")
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(parity._surface_crate_spec(ws), ("0.26.0-dev", "2024", "0.29.4"))
+
+        # Explicit opt-out env disables surface stub.
+        with patch.dict(os.environ, {parity.DISABLE_SURFACE_STUB_ENV: "1"}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+
+        # Python 3.10 lacking tomllib falls back cleanly.
+        with patch.dict(sys.modules, {"tomllib": None}), patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+
+        # Non-empty default feature in marmot-uniffi fails closed.
+        u_toml = ws / "crates" / "marmot-uniffi" / "Cargo.toml"
+        orig_u = u_toml.read_text()
+        u_toml.write_text(orig_u.replace("default = []", 'default = ["extra"]'))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+        u_toml.write_text(orig_u)
+
+        # build.rs present in marmot-uniffi fails closed.
+        build_rs = ws / "crates" / "marmot-uniffi" / "build.rs"
+        build_rs.write_text("fn main() {}\n")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+        build_rs.unlink()
+
+        # Any non-uniffi transitive dep depending on uniffi* fails closed.
+        lock = ws / "Cargo.lock"
+        orig_lock = lock.read_text()
+        lock.write_text(
+            orig_lock.replace(
+                '[[package]]\nname = "marmot-app"\nversion = "0.26.0-dev"\n',
+                '[[package]]\nname = "marmot-app"\nversion = "0.26.0-dev"\ndependencies = ["uniffi"]\n',
+            )
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+
+        # A git/patched transitive dep of uniffi or marmot-uniffi-macros fails closed.
+        lock.write_text(
+            orig_lock.replace(
+                'name = "syn"\nversion = "2.0.117"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
+                'name = "syn"\nversion = "2.0.117"\nsource = "git+https://example.com/syn.git#123"',
+            )
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+
+    def test_surface_stub_fast_path_reuses_unchanged_files_and_falls_back_cleanly(self):
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        ws = self._make_surface_workspace(tmp / "ws")
+        target_dir = tmp / "target"
+        build_dir = tmp / "build"
+        fake_rlib = target_dir / "marmot-c-host" / "surface" / "target" / "debug" / "libmarmot_uniffi.rlib"
+        fake_mods = [f"pub fn stub_{i}() {{}}" for i in range(len(parity.OUTPUTS))]
+
+        def make_run(extract_rc: int = 0, stub_rc: int = 0):
+            def fake_run(cmd, **_kwargs):
+                if "--extract-surface" in cmd:
+                    return subprocess.CompletedProcess(cmd, extract_rc, stdout=b"uniffi::setup_scaffolding!();\n", stderr=b"")
+                if "--manifest-path" in cmd:
+                    stdout = json.dumps({
+                        "reason": "compiler-artifact",
+                        "target": {"name": "marmot_uniffi"},
+                        "filenames": [str(fake_rlib)],
+                    }) + "\n"
+                    return subprocess.CompletedProcess(cmd, stub_rc, stdout=stdout if stub_rc == 0 else "", stderr="")
+                raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+            return fake_run
+
+        # 1. Happy path: runs surface stub without calling full build_host_tools,
+        #    and preserves file mtime across unchanged consecutive runs.
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+            patch.object(parity, "build_host_tools", side_effect=AssertionError("must not run full build")),
+            patch.object(parity.subprocess, "run", side_effect=make_run()),
+            patch.object(parity, "_run_bindgen", return_value=fake_mods) as bg_mock,
+            patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
+        ):
+            mods1, td1 = parity._build_and_generate_main_target()
+            self.assertEqual(td1, target_dir)
+            self.assertEqual(len(mods1), len(parity.OUTPUTS))
+            self.assertEqual(bg_mock.call_args.args[0], str(fake_rlib))
+            lib_rs = target_dir / "marmot-c-host" / "surface" / "crate" / "src" / "lib.rs"
+            mtime1 = lib_rs.stat().st_mtime_ns
+            mods2, _ = parity._build_and_generate_main_target()
+            self.assertEqual(mods2, mods1)
+            self.assertEqual(lib_rs.stat().st_mtime_ns, mtime1)
+
+        # 2. Extractor exit 4 (SurfaceFallback) or stub compile failure falls back to full build_host_tools.
+        for extract_rc, stub_rc in ((parity.SURFACE_FALLBACK_EXIT_CODE, 0), (0, 101)):
+            with (
+                self.subTest(extract_rc=extract_rc, stub_rc=stub_rc),
+                patch.object(parity, "REPO", ws),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+                patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+                patch.object(parity, "_configured_build_target", return_value=None),
+                patch.object(parity, "published_abi", return_value="abi"),
+                patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+                patch.object(parity.subprocess, "run", side_effect=make_run(extract_rc=extract_rc, stub_rc=stub_rc)),
+                patch.object(parity, "build_host_tools", return_value=("/full/lib.so", "/full/bindgen")) as full_mock,
+                patch.object(parity, "_run_bindgen", return_value=fake_mods),
+                patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
+            ):
+                mods, _ = parity._build_and_generate_main_target()
+                self.assertEqual(len(mods), len(parity.OUTPUTS))
+                full_mock.assert_called_once()
+
+        # 3. Ordinary generator failure (bindgen exit 1) propagates immediately WITHOUT falling back.
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+            patch.object(parity.subprocess, "run", side_effect=make_run()),
+            patch.object(parity, "build_host_tools", side_effect=AssertionError("must not fall back on exit 1")),
+            patch.object(parity, "_run_bindgen", side_effect=subprocess.CalledProcessError(1, ["marmot-c-bindgen"])),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                parity._build_and_generate_main_target()
+            self.assertEqual(ctx.exception.returncode, 1)
+
+        # 4. Unusable stub metadata (bindgen exit 3) falls back cleanly to full build_host_tools.
+        def bindgen_stub_unusable(lib, _bin, *, abi=None):
+            if lib == str(fake_rlib):
+                raise subprocess.CalledProcessError(parity.FALLBACK_EXIT_CODE, ["marmot-c-bindgen"])
+            return fake_mods
+
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+            patch.object(parity.subprocess, "run", side_effect=make_run()),
+            patch.object(parity, "build_host_tools", return_value=("/full/lib.so", "/full/bindgen")) as full_mock,
+            patch.object(parity, "_run_bindgen", side_effect=bindgen_stub_unusable),
+            patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
+        ):
+            mods, _ = parity._build_and_generate_main_target()
+            self.assertEqual(len(mods), len(parity.OUTPUTS))
+            full_mock.assert_called_once()
+
+        # 5. Direct `cargo build -p marmot-c` (`build=True`, no prebuilt dir) stays
+        #    authoritative, validates `abi.json` before invoking Cargo, and builds the
+        #    full isolated host library without invoking the stub.
+        build_env = {"CARGO": "cargo", "HOST": "x86_64-unknown-linux-gnu", "TARGET": "x86_64-unknown-linux-gnu"}
+        with (
+            patch.dict(os.environ, build_env, clear=True),
+            patch.object(parity, "published_abi", side_effect=ValueError("bad abi.json")),
+            patch.object(parity, "build_host_tools", side_effect=AssertionError("must validate abi before cargo")),
+        ):
+            with self.assertRaisesRegex(ValueError, "bad abi.json"):
+                parity._generate_modules(build=True)
+
+        with (
+            patch.dict(os.environ, build_env, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(
+                parity,
+                "_build_and_generate_via_surface_stub",
+                side_effect=AssertionError("direct --build must remain authoritative"),
+            ),
+            patch.object(parity, "build_host_tools", return_value=("/iso/lib.so", "/iso/bindgen")) as iso_mock,
+            patch.object(parity, "_run_bindgen", return_value=fake_mods) as bg_mock,
+            patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
+        ):
+            mods = parity._generate_modules(build=True)
+            self.assertEqual(len(mods), len(parity.OUTPUTS))
+            iso_mock.assert_called_once()
+            self.assertEqual(iso_mock.call_args.kwargs["isolated_cache"], target_dir / "marmot-c-host")
+            self.assertEqual(bg_mock.call_args.kwargs["abi"], "abi")
+
+        # 6. Without fcntl locking (e.g. Windows), surface stub logs a note and returns None.
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.object(parity, "fcntl", None),
+            patch.object(parity, "_build_bindgen_tool", side_effect=AssertionError("must skip when fcntl is None")),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertIsNone(
+                parity._build_and_generate_via_surface_stub(
+                    cargo="cargo", abi="abi", target_dir=target_dir, build_dir=build_dir
+                )
+            )
+        self.assertIn("fcntl file locking unavailable", err.getvalue())
+
+        # 7. OSError launching `--extract-surface` falls back cleanly (preserving isolated recovery).
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_build_bindgen_tool", return_value="/missing/marmot-c-bindgen"),
+            patch.object(parity.subprocess, "run", side_effect=OSError(errno.ENOENT, "exec failed")),
+            patch.object(parity, "build_host_tools", return_value=("/full/lib.so", "/full/bindgen")) as full_mock,
+            patch.object(parity, "_run_bindgen", return_value=fake_mods),
+            patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            mods, _ = parity._build_and_generate_main_target()
+            self.assertEqual(len(mods), len(parity.OUTPUTS))
+            full_mock.assert_called_once()
+            self.assertIn("could not be executed", err.getvalue())
+
+        # 8. Lockfile stamp is invalidated BEFORE rewriting Cargo.lock so an
+        #    interrupted update from A -> B followed by rollback to A restores A's lockfile.
+        events: list[str] = []
+        real_write = parity._write_if_changed
+
+        def tracking_write(path: Path, data: bytes) -> bool:
+            events.append(f"write:{path.name}")
+            return real_write(path, data)
+
+        fresh_target = tmp / "target-order"
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+            patch.object(parity, "_write_if_changed", side_effect=tracking_write),
+            patch.object(parity.subprocess, "run", side_effect=make_run()),
+            patch.object(parity, "_run_bindgen", return_value=fake_mods),
+            patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
+        ):
+            parity._build_and_generate_via_surface_stub(
+                cargo="cargo", abi="abi", target_dir=fresh_target, build_dir=build_dir
+            )
+        self.assertLess(events.index("write:Cargo.lock"), events.index("write:cargo.lock.sha256"))
+
+        # Simulate switching workspace Cargo.lock from A to B, failing right after
+        # writing B's Cargo.lock (before writing B's stamp), then rolling back to A.
+        lock_a = (ws / "Cargo.lock").read_bytes()
+        lock_b = lock_a + b"\n# workspace B\n"
+        (ws / "Cargo.lock").write_bytes(lock_b)
+
+        def fail_on_stamp(path: Path, data: bytes) -> bool:
+            if path.name == "cargo.lock.sha256":
+                raise RuntimeError("interrupted before stamp write")
+            return real_write(path, data)
+
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+            patch.object(parity, "_write_if_changed", side_effect=fail_on_stamp),
+            patch.object(parity.subprocess, "run", side_effect=make_run()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                parity._build_and_generate_via_surface_stub(
+                    cargo="cargo", abi="abi", target_dir=fresh_target, build_dir=build_dir
+                )
+        stub_lock = fresh_target / "marmot-c-host" / "surface" / "crate" / "Cargo.lock"
+        stub_stamp = fresh_target / "marmot-c-host" / "surface" / "cargo.lock.sha256"
+        self.assertEqual(stub_lock.read_bytes(), lock_b)
+        self.assertFalse(stub_stamp.exists())
+
+        # Rolling workspace back to A must restore A's lockfile because A's old stamp was unlinked.
+        (ws / "Cargo.lock").write_bytes(lock_a)
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+            patch.object(parity.subprocess, "run", side_effect=make_run()),
+            patch.object(parity, "_run_bindgen", return_value=fake_mods),
+            patch.object(parity, "_format_modules", side_effect=lambda mods: [m.encode() for m in mods]),
+        ):
+            parity._build_and_generate_via_surface_stub(
+                cargo="cargo", abi="abi", target_dir=fresh_target, build_dir=build_dir
+            )
+        self.assertEqual(stub_lock.read_bytes(), lock_a)
+        self.assertTrue(stub_stamp.is_file())
+
+        # 9. Stub build failure surfaces stderr tail in fallback diagnostic.
+        def failing_stub_run(cmd, **_kwargs):
+            if "--extract-surface" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"uniffi::setup_scaffolding!();\n", stderr=b"")
+            return subprocess.CompletedProcess(cmd, 101, stdout="", stderr="error: no matching package named `uniffi_macros` found\n")
+
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_configured_build_target", return_value=None),
+            patch.object(parity, "_build_bindgen_tool", return_value="/fake/marmot-c-bindgen"),
+            patch.object(parity.subprocess, "run", side_effect=failing_stub_run),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertIsNone(
+                parity._build_and_generate_via_surface_stub(
+                    cargo="cargo", abi="abi", target_dir=fresh_target, build_dir=build_dir
+                )
+            )
+        self.assertIn("uniffi_macros", err.getvalue())
+
+    def test_surface_audit_content_verification_and_host_cfg_fallback(self):
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        ws = self._make_surface_workspace(tmp / "ws", with_audit=True)
+        target_dir = tmp / "target"
+        build_dir = tmp / "build"
+
+        # Matching audited input tree passes content verification.
+        self.assertIsNone(parity._check_surface_audit(ws, "0.29.4"))
+
+        # Indirect Rust edits outside the audited set (e.g. crates/marmot-app) still match.
+        (ws / "crates" / "marmot-app" / "src").mkdir(parents=True)
+        (ws / "crates" / "marmot-app" / "src" / "external_signer.rs").write_text("fn private_edit() {}\n")
+        self.assertIsNone(parity._check_surface_audit(ws, "0.29.4"))
+
+        # Changed uniffi version mismatches immediately.
+        self.assertIn("uniffi version", parity._check_surface_audit(ws, "0.29.5"))
+
+        # Arbiter regression 1 at the trust boundary: adding an extra module file or editing
+        # lib.rs with macro_rules! commands!(extra) immediately falls back WITHOUT invoking bindgen.
+        lib_rs = ws / "crates" / "marmot-uniffi" / "src" / "lib.rs"
+        orig_lib = lib_rs.read_text()
+        extra_rs = ws / "crates" / "marmot-uniffi" / "src" / "extra.rs"
+        extra_rs.write_text("use uniffi::export;\n#[export] impl Marmot { pub fn hidden(&self) {} }\n")
+        self.assertIn("extra.rs is not in", parity._check_surface_audit(ws, "0.29.4"))
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_build_bindgen_tool", side_effect=AssertionError("must fall back before bindgen")),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertIsNone(
+                parity._build_and_generate_via_surface_stub(
+                    cargo="cargo", abi="abi", target_dir=target_dir, build_dir=build_dir
+                )
+            )
+        self.assertIn("extra.rs is not in", err.getvalue())
+        extra_rs.unlink()
+
+        # Arbiter regression 2 & 3 at the trust boundary: editing lib.rs (e.g. `pub use
+        # std::primitive::u64 as u32;` or `#![cfg(...)]`) immediately mismatches and falls back.
+        lib_rs.write_text("#![cfg(feature = \"extra\")]\n" + orig_lib)
+        self.assertIn("lib.rs differs from", parity._check_surface_audit(ws, "0.29.4"))
+        lib_rs.write_text(orig_lib)
+        self.assertIsNone(parity._check_surface_audit(ws, "0.29.4"))
+
+        # Editing surface.rs or marmot-uniffi-macros also invalidates the audit manifest.
+        surf_rs = ws / "crates" / "marmot-c-bindgen" / "src" / "surface.rs"
+        orig_surf = surf_rs.read_text()
+        surf_rs.write_text(orig_surf + "// tweaked\n")
+        self.assertIn("surface.rs differs from", parity._check_surface_audit(ws, "0.29.4"))
+        surf_rs.write_text(orig_surf)
+
+        # Adding a `.udl` file or `marmot-uniffi-macros/build.rs` fails `_surface_crate_spec`.
+        udl = ws / "crates" / "marmot-uniffi" / "src" / "api.udl"
+        udl.write_text("namespace api {};\n")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+        udl.unlink()
+        macros_build = ws / "crates" / "marmot-uniffi-macros" / "build.rs"
+        macros_build.write_text("fn main() {}\n")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(parity._surface_crate_spec(ws))
+        macros_build.unlink()
+
+        # Host target rustflags passing `--cfg` (via env or .cargo/config.toml) force fallback.
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(
+                os.environ,
+                {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "--cfg custom_flag"},
+                clear=True,
+            ),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_build_bindgen_tool", side_effect=AssertionError("must fall back on --cfg")),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertIsNone(
+                parity._build_and_generate_via_surface_stub(
+                    cargo="cargo", abi="abi", target_dir=target_dir, build_dir=build_dir
+                )
+            )
+        self.assertIn("--cfg", err.getvalue())
+
+        # Non-cfg host flags (such as flake.nix debug compression) remain allowed.
+        self.assertFalse(
+            parity._host_rustflags_have_cfg(
+                ws,
+                {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C split-debuginfo=unpacked"},
+                "x86_64-unknown-linux-gnu",
+            )
+        )
+
+        # Conditional Cargo target table (`[target.'cfg(unix)']`) passing `--cfg` in
+        # `.cargo/config.toml` also forces fallback.
+        cargo_cfg_dir = ws / ".cargo"
+        cargo_cfg_dir.mkdir(exist_ok=True)
+        cargo_cfg_file = cargo_cfg_dir / "config.toml"
+        cargo_cfg_file.write_text(
+            '[target.\'cfg(unix)\']\nrustflags = ["--cfg", "custom_flag"]\n',
+            encoding="utf-8",
+        )
+        self.assertTrue(parity._host_rustflags_have_cfg(ws, {}, "x86_64-unknown-linux-gnu"))
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_build_bindgen_tool", side_effect=AssertionError("must fall back on cfg(unix) rustflags")),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertIsNone(
+                parity._build_and_generate_via_surface_stub(
+                    cargo="cargo", abi="abi", target_dir=target_dir, build_dir=build_dir
+                )
+            )
+        self.assertIn("--cfg", err.getvalue())
+        cargo_cfg_file.unlink()
+
+        # Static inputs() checks schema AND freshness of an active manifest, while
+        # accepting an explicitly disabled manifest (`active: false`).
+        (ws / "crates" / "marmot-c" / "src").mkdir(exist_ok=True)
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.object(parity, "C_SRC", ws / "crates" / "marmot-c" / "src"),
+            patch.object(parity, "published_abi", return_value="abi"),
+        ):
+            parity.inputs()
+
+            # Active manifest fails `--static` when manifests/Cargo.lock break self-containment.
+            uniffi_toml = ws / "crates" / "marmot-uniffi" / "Cargo.toml"
+            orig_ut = uniffi_toml.read_text()
+            uniffi_toml.write_text(orig_ut.replace("default = []", 'default = ["extra"]'))
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "c-surface-audit-disable"):
+                    parity.inputs()
+            uniffi_toml.write_text(orig_ut)
+
+            # Stale audited file fails `--static` with the refresh command.
+            lib_rs.write_text(orig_lib + "// stale\n")
+            with self.assertRaisesRegex(ValueError, "c-surface-audit-write"):
+                parity.inputs()
+
+            # Explicitly disabling the manifest via `--disable-surface-audit` lets
+            # `--static` pass while runtime declines the stub.
+            with (
+                patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--disable-surface-audit", "uses android cfg"]),
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(parity.main(), 0)
+            self.assertIn("disabled crates/marmot-c/surface-audit.json", out.getvalue())
+            parity.inputs()
+            self.assertIn("disabled (uses android cfg)", parity._check_surface_audit(ws, "0.29.4"))
+            lib_rs.write_text(orig_lib)
+
+            # Malformed schema still fails `--static`.
+            audit_path = ws / parity.SURFACE_AUDIT_REL
+            audit_path.write_text('{"schema_version": 99, "active": true, "uniffi_version": "0.29.4", "files": {}}\n')
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                parity.inputs()
+
+    def test_verify_surface_equivalence_and_write_surface_audit_cli(self):
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        ws = self._make_surface_workspace(tmp / "ws", with_audit=True)
+        target_dir = tmp / "target"
+        build_dir = tmp / "build"
+        mods_a = [f"pub fn m_{i}() {{}}\n".encode() for i in range(len(parity.OUTPUTS))]
+        mods_b = [b"pub fn diverged() {}\n", *mods_a[1:]]
+
+        # 1. Exact byte-for-byte match with active audit -> exit 0 (full built before stub).
+        verify_order: list[str] = []
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(
+                parity,
+                "_build_and_generate_full_host_target",
+                side_effect=lambda **_kw: (verify_order.append("full"), mods_a)[1],
+            ),
+            patch.object(
+                parity,
+                "_build_and_generate_via_surface_stub",
+                side_effect=lambda **_kw: (verify_order.append("stub"), mods_a)[1],
+            ),
+            patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--verify-surface-equivalence", "--require-active"]),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(parity.main(), 0)
+        self.assertEqual(verify_order, ["full", "stub"])
+        self.assertIn("byte-for-byte identical", out.getvalue())
+
+        # 2. Any single byte divergence -> exit 1 naming the module.
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=mods_b),
+            patch.object(parity, "_build_and_generate_full_host_target", return_value=mods_a),
+            patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--verify-surface-equivalence"]),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(parity.main(), 1)
+        self.assertIn("diverged from full host library", err.getvalue())
+        self.assertIn(parity.OUTPUTS[0], err.getvalue())
+
+        # 3. Unexpected fallback despite matching audit -> exit 1.
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_build_and_generate_full_host_target", return_value=mods_a),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=None),
+            patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--verify-surface-equivalence"]),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(parity.main(), 1)
+        self.assertIn("surface stub fell back despite matching", err.getvalue())
+
+        # 4. Stale audit after un-audited marmot-uniffi edit:
+        #    default `--verify-surface-equivalence` verifies fallback and exits 0;
+        #    `--require-active` fails with exit 1.
+        lib_rs = ws / "crates" / "marmot-uniffi" / "src" / "lib.rs"
+        lib_rs.write_text("uniffi::setup_scaffolding!();\n// new edit\n")
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity, "_build_bindgen_tool", side_effect=AssertionError("must fall back on stale audit")),
+            patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--verify-surface-equivalence"]),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(parity.main(), 0)
+        self.assertIn("verified surface stub declined (full-host fallback selected)", out.getvalue())
+
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_host_triple", return_value="x86_64-unknown-linux-gnu"),
+            patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--verify-surface-equivalence", "--require-active"]),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(parity.main(), 1)
+        self.assertIn("audited surface manifest is inactive", err.getvalue())
+
+        # 5. `--write-surface-audit` refuses to write when stub diverges from full host library.
+        old_audit = (ws / parity.SURFACE_AUDIT_REL).read_text()
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_build_and_generate_via_surface_stub", return_value=mods_b),
+            patch.object(parity, "_build_and_generate_full_host_target", return_value=mods_a),
+            patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--write-surface-audit"]),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(parity.main(), 1)
+        self.assertIn("refusing to write surface-audit.json", err.getvalue())
+        self.assertEqual((ws / parity.SURFACE_AUDIT_REL).read_text(), old_audit)
+
+        # 6. `--write-surface-audit` builds full host first (populating CARGO_HOME)
+        #    and writes an updated valid active manifest once stub == full host.
+        call_order: list[str] = []
+
+        def fake_full(**_kw):
+            call_order.append("full")
+            return mods_a
+
+        def fake_stub(**kw):
+            call_order.append(f"stub:{kw.get('require_audit')}")
+            return mods_a
+
+        with (
+            patch.object(parity, "REPO", ws),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(parity, "published_abi", return_value="abi"),
+            patch.object(parity, "_cargo_dirs", return_value=(target_dir, build_dir)),
+            patch.object(parity, "_build_and_generate_via_surface_stub", side_effect=fake_stub),
+            patch.object(parity, "_build_and_generate_full_host_target", side_effect=fake_full),
+            patch.object(parity.sys, "argv", ["check_c_binding_parity.py", "--write-surface-audit"]),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(parity.main(), 0)
+        self.assertEqual(call_order, ["full", "stub:False"])
+        self.assertIn("wrote crates/marmot-c/surface-audit.json", out.getvalue())
+        self.assertIsNone(parity._check_surface_audit(ws, "0.29.4"))
+
+    def test_release_script_and_ci_workflow_guard_surface_audit_boundaries(self):
+        c_bindings = (parity.REPO / "crates" / "marmot-c" / "c-bindings.sh").read_text(encoding="utf-8")
+        unset_pos = c_bindings.index("unset MARMOT_C_PREBUILT_GENERATED_DIR")
+        disable_pos = c_bindings.index("export MARMOT_C_DISABLE_SURFACE_STUB=1")
+        prebuild_pos = c_bindings.index("export_marmot_c_host_tools")
+        self.assertLess(unset_pos, prebuild_pos)
+        self.assertLess(disable_pos, prebuild_pos)
+
+        ci_yml = (parity.REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        marker = "Verify UniFFI surface stub matches full host library"
+        start = ci_yml.index(marker)
+        snippet = ci_yml[start : start + 700]
+        for required_path in (
+            "crates/marmot-c/surface-audit.json",
+            "crates/marmot-uniffi/Cargo.toml",
+            "crates/marmot-uniffi/src",
+            "crates/marmot-uniffi-macros",
+            "crates/marmot-c-bindgen/src/surface.rs",
+        ):
+            self.assertIn(required_path, snippet)
 
 
 class HandleCoverage(unittest.TestCase):

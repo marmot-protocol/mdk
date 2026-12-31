@@ -93,6 +93,10 @@ across the boundary. That deserves its own focused design + tests rather than a 
 - Generate `include/marmot.h` with `just c-header`. Do not edit or commit it.
 - When C declarations change, run `just c-abi-write`, check `just c-parity-gate` and commit `abi.json`.
   The release classifier and CI's comparison of a PR with its base read this inventory instead of building the header.
+- When audited surface inputs (`crates/marmot-uniffi/{Cargo.toml,src/**}`, `crates/marmot-uniffi-macros/{Cargo.toml,src/**}`,
+  or `crates/marmot-c-bindgen/src/surface.rs`) change, run `just c-surface-audit-write` to re-verify stub-versus-full
+  equivalence and refresh `surface-audit.json` (or `just c-surface-audit-disable "<reason>"` when intentionally falling
+  back to the full host build). `check_c_binding_parity.py --static` checks that an active manifest stays current.
 - Host-supplied `group_id_hex` values are variable-length MLS `GroupId` bytes — do not validate them with the
   32-byte route-id/pubkey/message-id rule.
 - No `tracing`/logging in this crate; error detail strings carry only what `MarmotKitError` Display already exposes.

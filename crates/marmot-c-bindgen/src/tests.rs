@@ -489,6 +489,9 @@ fn unreadable_library_metadata_maps_to_distinct_exit_code() {
         Err(RunError::Generation(err)) => {
             panic!("expected MetadataUnusable, got Generation: {err:#}")
         }
+        Err(RunError::SurfaceFallback(reason)) => {
+            panic!("expected MetadataUnusable, got SurfaceFallback: {reason}")
+        }
         Ok(()) => panic!("expected MetadataUnusable for non-library input"),
     };
     assert_eq!(
@@ -504,10 +507,468 @@ fn missing_library_argument_maps_to_ordinary_generation_failure() {
         Err(RunError::MetadataUnusable(err)) => {
             panic!("expected Generation, got MetadataUnusable: {err:#}")
         }
+        Err(RunError::SurfaceFallback(reason)) => {
+            panic!("expected Generation, got SurfaceFallback: {reason}")
+        }
         Ok(()) => panic!("expected Generation error when library argument is missing"),
     };
     assert_eq!(
         exit_code_for_result(Err(RunError::Generation(err))),
         ExitCode::FAILURE
     );
+}
+
+#[test]
+fn extract_surface_proves_self_containment_and_falls_back_on_external_or_dynamic_inputs() {
+    type FileList<'a> = &'a [(&'a str, &'a str)];
+    type FallbackCase<'a> = (&'a str, FileList<'a>, &'a str);
+
+    let to_map = |files: FileList<'_>| -> BTreeMap<std::path::PathBuf, String> {
+        files
+            .iter()
+            .map(|(rel, body)| (std::path::PathBuf::from(rel), (*body).to_owned()))
+            .collect()
+    };
+
+    // Valid self-contained mini crate with submodules, pub use, defaults, and foreign trait.
+    let valid = to_map(&[
+        (
+            "lib.rs",
+            r#"
+            use std::sync::Arc;
+            use marmot_app::MarmotApp;
+            pub use marmot_app::SOME_CONST;
+            mod types;
+            pub use types::ItemFfi;
+            uniffi::setup_scaffolding!();
+            #[derive(uniffi::Error)]
+            pub enum MyError { Bad { msg: String } }
+            #[uniffi::export(with_foreign)]
+            pub trait MyTrait: Send + Sync {
+                fn call(&self, x: String) -> Result<bool, MyError>;
+            }
+            #[derive(uniffi::Object)]
+            pub struct Marmot { inner: MarmotApp }
+            #[marmot_uniffi_macros::on_tokio_runtime]
+            #[uniffi::export]
+            impl Marmot {
+                pub async fn get(&self, s: Arc<dyn MyTrait>) -> Result<Option<ItemFfi>, MyError> {
+                    let _ = &self.inner;
+                    todo!()
+                }
+            }
+            "#,
+        ),
+        (
+            "types.rs",
+            r#"
+            macro_rules! non_uniffi { ($t:ty) => { impl Copy for $t {} }; }
+            #[derive(Clone, uniffi::Record)]
+            pub struct ItemFfi {
+                #[uniffi(default = false)]
+                pub flag: bool,
+                pub label: String,
+            }
+            non_uniffi!(u8);
+            "#,
+        ),
+    ]);
+    let extracted = surface::extract_surface_from_files(&valid).unwrap_or_else(|e| match e {
+        surface::SurfaceError::Fallback(r) => panic!("unexpected fallback: {r}"),
+        surface::SurfaceError::Io(e) => panic!("io error: {e:#}"),
+    });
+    assert!(extracted.contains("uniffi::setup_scaffolding!();"));
+    assert!(extracted.contains("pub struct Marmot;"));
+    assert!(extracted.contains("pub mod types {"));
+    assert!(extracted.contains("pub flag: bool,"));
+    assert!(extracted.contains("dyn crate::MyTrait"));
+    assert!(!extracted.contains("MarmotApp"));
+
+    // Fallback cases: every hazardous construct must fail closed with SurfaceFallback (exit 4).
+    let fallback_cases: &[FallbackCase<'_>] = &[
+        (
+            "external_type_import",
+            &[(
+                "lib.rs",
+                "use marmot_app::TransitiveAlias;\nuniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: TransitiveAlias }\n",
+            )],
+            "externally imported type",
+        ),
+        (
+            "external_qualified_type",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: marmot_app::TransitiveAlias }\n",
+            )],
+            "external qualified type",
+        ),
+        (
+            "local_type_alias",
+            &[(
+                "lib.rs",
+                "type LocalAlias = marmot_app::Id;\nuniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: LocalAlias }\n",
+            )],
+            "local non-UniFFI type or alias",
+        ),
+        (
+            "external_glob_shadowing_prelude",
+            &[(
+                "lib.rs",
+                "use marmot_app::*;\nuniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub s: String }\n",
+            )],
+            "unresolved or external type",
+        ),
+        (
+            "pub_use_external_shadow_via_internal_glob",
+            &[
+                (
+                    "lib.rs",
+                    "mod reexp; use reexp::*; uniffi::setup_scaffolding!();\n\
+                     #[derive(uniffi::Record)] pub struct R { pub s: String }\n",
+                ),
+                ("reexp.rs", "pub use marmot_app::String;\n"),
+            ],
+            "re-exported name `String` via glob",
+        ),
+        (
+            "macro_rules_mentioning_uniffi",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 macro_rules! gen_rec { ($n:ident) => { #[derive(uniffi::Record)] pub struct $n { pub x: u32 } }; }\n\
+                 gen_rec!(R);\n",
+            )],
+            "mentions uniffi",
+        ),
+        (
+            "unknown_module_macro",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\nsome_crate::define_records!();\n",
+            )],
+            "unsupported module-level macro",
+        ),
+        (
+            "cfg_on_uniffi_item",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[cfg(feature = \"extra\")] #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "non-test #[cfg",
+        ),
+        (
+            "cfg_attr_uniffi_on_struct",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[cfg_attr(all(), derive(uniffi::Record))] pub struct R { pub x: u32 }\n",
+            )],
+            "referencing uniffi",
+        ),
+        (
+            "non_literal_default",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { #[uniffi(default = marmot_app::DEF)] pub x: u32 }\n",
+            )],
+            "non-literal UniFFI default",
+        ),
+        (
+            "build_rs_present",
+            &[
+                ("build.rs", "fn main() {}\n"),
+                ("lib.rs", "uniffi::setup_scaffolding!();\n"),
+            ],
+            "build.rs",
+        ),
+        (
+            "udl_file_present",
+            &[
+                ("api.udl", "namespace api {};\n"),
+                ("lib.rs", "uniffi::setup_scaffolding!();\n"),
+            ],
+            "UDL file",
+        ),
+        (
+            "nested_uniffi_in_fn_body",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 fn helper() { #[derive(uniffi::Record)] pub struct Hidden { pub x: u32 } }\n",
+            )],
+            "nested item in function body",
+        ),
+        (
+            "passthrough_macro_tt",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Object)] pub struct Marmot;\n\
+                 macro_rules! family { ($($t:tt)*) => { $($t)* }; }\n\
+                 family! { #[uniffi::export] impl Marmot { pub fn x(&self) {} } }\n",
+            )],
+            "forwards items/tt/meta",
+        ),
+        (
+            "passthrough_macro_item",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Object)] pub struct Marmot;\n\
+                 macro_rules! forward { ($i:item) => { $i }; }\n\
+                 forward!(#[uniffi::export] impl Marmot { pub fn x(&self) {} });\n",
+            )],
+            "forwards items/tt/meta",
+        ),
+        (
+            "safe_macro_invoked_with_uniffi_tokens",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 macro_rules! safe_m { ($x:ident) => {}; }\n\
+                 safe_m!(uniffi);\n",
+            )],
+            "contains uniffi tokens or attributes",
+        ),
+        (
+            "imported_uniffi_export_attr",
+            &[(
+                "lib.rs",
+                "use uniffi::export;\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Object)] pub struct Marmot;\n\
+                 #[export] impl Marmot { pub fn x(&self) {} }\n",
+            )],
+            "direct import from `uniffi`",
+        ),
+        (
+            "imported_uniffi_record_derive",
+            &[(
+                "lib.rs",
+                "use uniffi::Record;\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "direct import from `uniffi`",
+        ),
+        (
+            "extern_crate_uniffi_alias",
+            &[(
+                "lib.rs",
+                "extern crate uniffi as u;\n\
+                 u::setup_scaffolding!();\n",
+            )],
+            "non-test extern crate",
+        ),
+        (
+            "unknown_attr_macro_on_skipped_impl",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Object)] pub struct Marmot;\n\
+                 #[custom_export_macro] impl Marmot { pub fn x(&self) {} }\n",
+            )],
+            "unknown attribute macro",
+        ),
+        (
+            "unknown_derive_on_skipped_struct",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[derive(CustomRecordMacro)] pub struct Hidden { pub x: u32 }\n",
+            )],
+            "unsupported derive",
+        ),
+        (
+            "primitive_shadowed_by_internal_rename",
+            &[
+                (
+                    "lib.rs",
+                    "mod types; use types::Counter as u32;\n\
+                     uniffi::setup_scaffolding!();\n\
+                     #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+                ),
+                ("types.rs", "pub type Counter = u64;\n"),
+            ],
+            "does not resolve to a local UniFFI type",
+        ),
+        (
+            "primitive_shadowed_by_internal_glob_type_alias",
+            &[
+                (
+                    "lib.rs",
+                    "mod types; use types::*;\n\
+                     uniffi::setup_scaffolding!();\n\
+                     #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+                ),
+                ("types.rs", "pub type u32 = u64;\n"),
+            ],
+            "re-exported name `u32` via glob",
+        ),
+        (
+            "primitive_shadowed_by_external_glob",
+            &[(
+                "lib.rs",
+                "use marmot_app::*;\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "unresolved or external type `u32`",
+        ),
+        // Arbiter regression 1: macro_rules! expanding to `mod $name;` to introduce an
+        // exported submodule (even using imported `#[export]`).
+        (
+            "macro_rules_expanding_to_mod",
+            &[
+                (
+                    "lib.rs",
+                    "uniffi::setup_scaffolding!();\n\
+                     #[derive(uniffi::Object)] pub struct Marmot;\n\
+                     macro_rules! commands { ($name:ident) => { mod $name; }; }\n\
+                     commands!(extra);\n",
+                ),
+                (
+                    "extra.rs",
+                    "use crate::Marmot;\nuse uniffi::export;\n\
+                     #[export] impl Marmot { pub fn hidden_cmd(&self) {} }\n",
+                ),
+            ],
+            "expands to `mod`",
+        ),
+        // Arbiter regression 2: `pub use std::primitive::u64 as u32;` imported via glob.
+        (
+            "std_primitive_rename_via_glob",
+            &[(
+                "lib.rs",
+                "mod widths { pub use std::primitive::u64 as u32; }\n\
+                 use widths::*;\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "primitive module import",
+        ),
+        // Arbiter regression 2a: renamed std item re-exported via glob shadowing a primitive.
+        (
+            "std_rename_shadowing_primitive_via_glob",
+            &[(
+                "lib.rs",
+                "mod widths { pub use std::string::String as u32; }\n\
+                 use widths::*;\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "re-exported name `u32` via glob",
+        ),
+        // Arbiter regression 2b: restricted-visibility re-export shadowing via glob.
+        (
+            "restricted_visibility_reexport_via_glob",
+            &[(
+                "lib.rs",
+                "mod widths { pub(super) use marmot_app::u32; }\n\
+                 use widths::*;\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "re-exported name `u32` via glob",
+        ),
+        // Arbiter regression 2c: `use super::*;` inheriting parent private non-UniFFI shadow.
+        (
+            "super_glob_inherits_parent_private_shadow",
+            &[(
+                "lib.rs",
+                "use marmot_app::u32;\n\
+                 uniffi::setup_scaffolding!();\n\
+                 mod child {\n\
+                     use super::*;\n\
+                     #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n\
+                 }\n",
+            )],
+            "ancestor private external or non-UniFFI name `u32` via glob",
+        ),
+        // Arbiter regression 3: file-level inner `#![cfg(...)]` and `#![cfg_attr(...)]`.
+        (
+            "file_level_inner_cfg",
+            &[(
+                "lib.rs",
+                "#![cfg(feature = \"extra\")]\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "unsupported file-level inner attribute `#![cfg]`",
+        ),
+        (
+            "file_level_inner_cfg_attr",
+            &[(
+                "lib.rs",
+                "#![cfg_attr(all(), allow(dead_code))]\n\
+                 uniffi::setup_scaffolding!();\n\
+                 #[derive(uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "unsupported file-level inner attribute `#![cfg_attr]`",
+        ),
+        // Arbiter regression 4: arbitrary extra derive on a recognized UniFFI item.
+        (
+            "arbitrary_extra_derive_on_uniffi_record",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 #[derive(CustomMacro, uniffi::Record)] pub struct R { pub x: u32 }\n",
+            )],
+            "unsupported derive `#[derive(CustomMacro)]`",
+        ),
+        // Additional defense-in-depth regressions: const block item, meta metavar, `#` in macro invocation.
+        (
+            "nested_uniffi_inside_const_block",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 const _: () = { #[derive(uniffi::Record)] pub struct Hidden { pub x: u32 } };\n",
+            )],
+            "nested item in function body",
+        ),
+        (
+            "macro_rules_meta_metavar",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 macro_rules! wrap_attr { ($m:meta, $t:ty) => { #[$m] impl Copy for $t {} }; }\n\
+                 wrap_attr!(allow(dead_code), u8);\n",
+            )],
+            "forwards items/tt/meta",
+        ),
+        (
+            "safe_macro_invoked_with_hash_attr_tokens",
+            &[(
+                "lib.rs",
+                "uniffi::setup_scaffolding!();\n\
+                 macro_rules! safe_m { ($x:expr) => {}; }\n\
+                 safe_m!(#[allow(dead_code)] 1);\n",
+            )],
+            "contains uniffi tokens or attributes",
+        ),
+    ];
+
+    for (name, files, expected_substr) in fallback_cases {
+        let res = surface::extract_surface_from_files(&to_map(files));
+        match res {
+            Err(surface::SurfaceError::Fallback(reason)) => {
+                assert!(
+                    reason.contains(expected_substr),
+                    "case {name}: expected `{expected_substr}` in `{reason}`"
+                );
+                assert_eq!(
+                    exit_code_for_result(Err(RunError::SurfaceFallback(reason))),
+                    ExitCode::from(SURFACE_FALLBACK_EXIT_CODE)
+                );
+            }
+            Err(surface::SurfaceError::Io(err)) => panic!("case {name}: unexpected Io: {err:#}"),
+            Ok(_) => panic!("case {name}: expected SurfaceFallback, succeeded"),
+        }
+    }
 }

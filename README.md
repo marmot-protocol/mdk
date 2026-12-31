@@ -156,7 +156,7 @@ scope, replaying a mismatch and updating the pin.
 | | [`marmot-uniffi-macros`](crates/marmot-uniffi-macros/README.md) | Runs MarmotKit's async exports on its own Tokio runtime |
 | | [`marmot-c`](crates/marmot-c/README.md) | C ABI bindings |
 | | [`marmot-ffi-runtime`](crates/marmot-ffi-runtime/README.md) | Memory ownership, blocking calls, and callbacks for native bindings |
-| | [`marmot-c-bindgen`](crates/marmot-c-bindgen/README.md) | Generates C wrappers and layouts during the Cargo build. `just c-generate` prints their location. Compare a migration with `just c-migration-check <base>`. |
+| | [`marmot-c-bindgen`](crates/marmot-c-bindgen/README.md) | Generates C wrappers and layouts during the Cargo build. `just c-generate` prints their location. Refresh or disable the audited surface manifest with `just c-surface-audit-write` / `just c-surface-audit-disable <reason>`. Compare a migration with `just c-migration-check <base>`. |
 | Front ends | [`cli`](crates/cli/README.md) (`wn-cli`) | `wn` and `wnd` |
 | Verification | [`cgka-conformance-simulator`](crates/cgka-conformance-simulator/README.md) | Multi-client scenarios, vectors, chaos, property tests |
 | | [`convergence-campaign-runner`](crates/convergence-campaign-runner/README.md) | Distributed container/VM campaigns |

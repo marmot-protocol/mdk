@@ -184,7 +184,10 @@ cargo check -p marmot-uniffi --features product-analytics-export
 ```
 
 Static gates covering this crate (all in `just fast-ci`): `just binding-docs-gate`, `just binding-build-gate`,
-`just apple-privacy-gate`, `just release-profile-gate`, `just c-parity-gate`.
+`just apple-privacy-gate`, `just release-profile-gate`, `just c-parity-gate`. When editing
+`crates/marmot-uniffi/Cargo.toml` or `crates/marmot-uniffi/src/**`, run `just c-surface-audit-write` to re-verify
+C surface-stub equivalence against the full host library and refresh `crates/marmot-c/surface-audit.json` (or
+`just c-surface-audit-disable "<reason>"` if the change intentionally requires the full host build).
 
 Chat-screen DTO changes also use `just uniffi-projections-smoke swift` (requires `swiftc`) and
 `just uniffi-projections-smoke kotlin` (requires `kotlinc` and `MDK_KOTLIN_CLASSPATH` containing JNA with native
