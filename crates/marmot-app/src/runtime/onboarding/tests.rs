@@ -1764,24 +1764,25 @@ async fn retention_rechecks_onboarding_under_worker_transaction() {
     for sweep in [true, false] {
         mark_onboarding_ready(&runtime, &id);
         let transaction = manager.worker_transactions.lock().await;
-        let task_manager = manager.clone();
-        let task_label = label.clone();
-        let task = tokio::spawn(async move {
+        let mut call = std::pin::pin!(async {
             if sweep {
-                task_manager
-                    .sweep_expired_retention(&task_label, 200_000)
+                manager
+                    .sweep_expired_retention(&label, 200_000)
                     .await
                     .map(|_| ())
             } else {
-                task_manager
-                    .next_retention_sweep_due(&task_label, 200_000)
+                manager
+                    .next_retention_sweep_due(&label, 200_000)
                     .await
                     .map(|_| ())
             }
         });
-        // Let the call pass its pre-lock checks and block on the
-        // transaction, then install the incomplete checkpoint.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Poll once so the call passes its synchronous pre-lock checks and
+        // suspends on `worker_transactions`, then install the incomplete checkpoint.
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "retention call must pass pre-lock checks and block on worker_transactions"
+        );
         let mut checkpoint = manager.account_setup().persisted_checkpoint(&id);
         checkpoint.snapshot.ready = false;
         manager
@@ -1790,7 +1791,7 @@ async fn retention_rechecks_onboarding_under_worker_transaction() {
             .unwrap();
         drop(transaction);
 
-        let result = task.await.expect("retention call panicked");
+        let result = call.await;
         assert!(
             matches!(result, Err(AppError::OnboardingRequired)),
             "pending onboarding under the lock must refuse the call, got {result:?}"

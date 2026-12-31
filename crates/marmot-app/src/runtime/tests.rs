@@ -1763,21 +1763,18 @@ async fn ensure_worker_reaped_allows_multiple_concurrent_waiters() {
         let _ = released.await;
         Ok(())
     });
+    let shared = Arc::new(ReaperShared {
+        handle: tokio::sync::Mutex::new(Some(handle)),
+        result: StdMutex::new(None),
+    });
     manager
         .worker_reapers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(TrackedWorkerReaper {
             account_id: account.account_id_hex.clone(),
-            shared: Arc::new(ReaperShared {
-                handle: tokio::sync::Mutex::new(Some(handle)),
-                result: StdMutex::new(None),
-            }),
+            shared: Arc::clone(&shared),
         });
-    let releaser = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = release.send(());
-    });
     let first_manager = manager.clone();
     let first_id = account.account_id_hex.clone();
     let first = tokio::spawn(async move { first_manager.ensure_worker_reaped(&first_id).await });
@@ -1785,9 +1782,19 @@ async fn ensure_worker_reaped_allows_multiple_concurrent_waiters() {
     let second_id = account.account_id_hex.clone();
     let second = tokio::spawn(async move { second_manager.ensure_worker_reaped(&second_id).await });
 
+    // Wait until both waiters have snapshotted `shared` (local + worker_reapers
+    // + first + second == 4) and one holds the handle lock before releasing.
+    timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&shared) < 4 || shared.handle.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both waiters did not collect the reaper");
+    release.send(()).unwrap();
+
     let first_result = first.await.expect("first reaper waiter panicked");
     let second_result = second.await.expect("second reaper waiter panicked");
-    releaser.await.unwrap();
     assert!(matches!(first_result, Ok(())));
     assert!(matches!(second_result, Ok(())));
     assert!(
@@ -1813,16 +1820,17 @@ async fn ensure_worker_reaped_reports_already_failed_reaper_to_every_waiter() {
         let _ = released.await;
         Err::<(), AppError>(AppError::BlockingTask("cleanup boom".to_owned()))
     });
+    let shared = Arc::new(ReaperShared {
+        handle: tokio::sync::Mutex::new(Some(handle)),
+        result: StdMutex::new(None),
+    });
     manager
         .worker_reapers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(TrackedWorkerReaper {
             account_id: account.account_id_hex.clone(),
-            shared: Arc::new(ReaperShared {
-                handle: tokio::sync::Mutex::new(Some(handle)),
-                result: StdMutex::new(None),
-            }),
+            shared: Arc::clone(&shared),
         });
 
     let first_manager = manager.clone();
@@ -1831,9 +1839,16 @@ async fn ensure_worker_reaped_reports_already_failed_reaper_to_every_waiter() {
     let second_manager = manager.clone();
     let second_id = account.account_id_hex.clone();
     let second = tokio::spawn(async move { second_manager.ensure_worker_reaped(&second_id).await });
-    // Let both waiters collect the reaper and block on the gated task, so
-    // neither can slip past deregistration before the failure lands.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait until both waiters have snapshotted `shared` (local + worker_reapers
+    // + first + second == 4) and one holds the handle lock, so neither can slip
+    // past deregistration before the failure lands.
+    timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&shared) < 4 || shared.handle.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both waiters did not collect the reaper");
     release.send(()).unwrap();
     let first = first.await.expect("first waiter panicked");
     let second = second.await.expect("second waiter panicked");
@@ -2017,29 +2032,31 @@ async fn retention_signed_out_path_rechecks_sign_in_under_lock() {
 
     for sweep in [true, false] {
         let transaction = manager.worker_transactions.lock().await;
-        let task_manager = manager.clone();
-        let task_label = label.clone();
-        let task = tokio::spawn(async move {
+        let mut call = std::pin::pin!(async {
             if sweep {
-                task_manager
-                    .sweep_expired_retention(&task_label, 1_000)
+                manager
+                    .sweep_expired_retention(&label, 1_000)
                     .await
                     .map(|_| ())
             } else {
-                task_manager
-                    .next_retention_sweep_due(&task_label, 1_000)
+                manager
+                    .next_retention_sweep_due(&label, 1_000)
                     .await
                     .map(|_| ())
             }
         });
-        // Let the call pass its pre-lock checks and block on the
-        // transaction, then flip signed-out off as a sign-in would.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Poll once so the call passes its synchronous pre-lock checks and
+        // suspends on `worker_transactions`, then flip signed-out off as a
+        // sign-in would.
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "retention call must pass pre-lock checks and block on worker_transactions"
+        );
         app.account_home()
             .set_account_signed_out(&label, false)
             .unwrap();
         drop(transaction);
-        let result = task.await.expect("retention call panicked");
+        let result = call.await;
         assert!(
             result.is_err(),
             "a sign-in that wins the lock must fall through to the worker path"
