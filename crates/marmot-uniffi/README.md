@@ -2352,7 +2352,8 @@ not hold its account's key yet, so ask the user to check with them:
   itself.
 - Re-read on `MarmotEventFfi::PeerPqKeyAlertsChanged`, which carries no peer or group. The list is the account's last
   published state: it waits for no running work, such as a catch-up, and can miss an alert that work raised but has not
-  published yet. `accept_group_invite` checks the keys itself.
+  published yet. Until the opening account publishes its first state, the call waits for it.
+  `accept_group_invite` checks the keys itself.
 
 ## External ratchet-tree invite consent
 

@@ -843,6 +843,8 @@ the [shared contract](../marmot-uniffi/README.md#compromise-warning).
 
 `marmot_peer_pq_key_alerts` answers from the account's last published state, without a wait for running work, and
 writes its peer key alerts as an owned `MarmotPeerPqKeyAlertList`; free it with `marmot_peer_pq_key_alert_list_free`.
+The list can miss an alert that running work raised but has not published yet; `marmot_accept_group_invite` checks the
+keys itself. Until the opening account publishes its first state, the call waits for it.
 `source` is a `MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`. While a
 `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` alert stands,
 `marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED`. `marmot_confirm_peer_pq_key` accepts
