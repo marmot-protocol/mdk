@@ -13,7 +13,7 @@ use crate::engine::Engine;
 pub use crate::group_lifecycle::SIBLING_RECOVERY_WELCOME_SOURCE;
 use crate::group_lifecycle::{RatchetTreeFetchInspection, WelcomeRoute};
 use crate::key_package::{key_package_device_tag_claim, key_package_ref};
-use crate::own_account_devices::OwedSiblingWelcome;
+use crate::own_account_devices::{OwedSiblingWelcome, SiblingWelcomeOriginState};
 use crate::private_key_packages::{SiblingWelcome, private_storage};
 use crate::reinit::{decode_base64_standard, encode_base64_standard};
 use cgka_traits::app_components::{DeviceRosterV1, DeviceSlotId, DeviceTagClaim};
@@ -26,10 +26,8 @@ use cgka_traits::group_recovery::{
     group_recovery_grant_bytes,
 };
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::message::{
-    MessageRecord, MessageState, SiblingWelcomeOrigin, StoredMessagePayload,
-};
-use cgka_traits::ratchet_tree_reference::{OutboundRatchetTreeBlobState, OutboundRatchetTreeMode};
+use cgka_traits::message::{MessageState, SiblingWelcomeOrigin, StoredMessagePayload};
+use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
 pub use cgka_traits::sibling_recovery::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
     MAX_SIBLING_RECOVERY_RECENT_OWN_MESSAGES, SiblingRecoveryIneligibleReason,
@@ -1156,7 +1154,9 @@ impl<S: StorageProvider> Engine<S> {
                     self.update_stored_message_state(&record.id, MessageState::Failed)?;
                     continue;
                 }
-                if !self.sibling_recovery_welcome_origin_ready(&record, &origin)? {
+                if self.check_sibling_welcome_origin(&record, &origin)?
+                    != SiblingWelcomeOriginState::Ready
+                {
                     continue;
                 }
                 owed.push(OwedSiblingWelcome {
@@ -1253,7 +1253,10 @@ impl<S: StorageProvider> Engine<S> {
             self.update_stored_message_state(id, MessageState::Failed)?;
             return Ok(false);
         }
-        if new_handoff && !self.sibling_recovery_welcome_origin_ready(&record, &origin)? {
+        if new_handoff
+            && self.check_sibling_welcome_origin(&record, &origin)?
+                != SiblingWelcomeOriginState::Ready
+        {
             return Ok(false);
         }
         if !update(&mut carrier, &mut record.state) {
@@ -1284,89 +1287,19 @@ impl<S: StorageProvider> Engine<S> {
         Ok(true)
     }
 
-    fn sibling_recovery_welcome_origin_ready(
-        &self,
-        record: &MessageRecord,
-        origin: &SiblingWelcomeOrigin,
-    ) -> Result<bool, EngineError> {
-        if record.state == MessageState::Failed {
-            return Ok(false);
-        }
-        let terminal_chat = self.epoch_manager.is_unrecoverable(&record.group_id)
-            || self.epoch_manager.is_disbanded(&record.group_id)
-            || self.epoch_manager.is_reinitialized(&record.group_id)
-            || match self.live_group_record(&record.group_id) {
-                Ok(group) => group.disbanded.is_some() || group.reinitialized.is_some(),
-                Err(EngineError::Storage(StorageError::NotFound)) => true,
-                Err(EngineError::UnknownGroup(_)) => {
-                    self.storage.disband_tombstone(&record.group_id)?.is_some()
-                        || self.has_reinit_tombstone(&record.group_id)?
-                }
-                Err(error) => return Err(error),
-            };
-        if terminal_chat {
-            self.update_stored_message_state(&record.id, MessageState::Failed)?;
-            return Ok(false);
-        }
-        let commit_ready = match origin {
-            SiblingWelcomeOrigin::LegacyUnproven => {
-                self.update_stored_message_state(&record.id, MessageState::Failed)?;
-                return Ok(false);
-            }
-            SiblingWelcomeOrigin::CanonicalFounding => true,
-            SiblingWelcomeOrigin::ConfirmedCommit(commit_id) => {
-                match self.storage.get_message(commit_id) {
-                    Ok(commit) if commit.group_id != record.group_id => {
-                        self.update_stored_message_state(&record.id, MessageState::Failed)?;
-                        return Ok(false);
-                    }
-                    Ok(commit) => match commit.state {
-                        MessageState::EpochInvalidated | MessageState::Failed => {
-                            self.update_stored_message_state(&record.id, MessageState::Failed)?;
-                            return Ok(false);
-                        }
-                        MessageState::Processed => true,
-                        _ => false,
-                    },
-                    Err(StorageError::NotFound) => false,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        };
-        Ok(commit_ready
-            && self.ensure_group_live(&record.group_id).is_ok()
-            && self
-                .epoch_state(&record.group_id)
-                .is_some_and(|state| state.is_stable()))
-    }
-
     fn sibling_recovery_welcome_expired(
         &self,
         recovery_welcome: &[u8],
         deliver_until: Timestamp,
         now: Timestamp,
     ) -> bool {
-        if now >= deliver_until {
-            return true;
-        }
-        if let Ok(json) = std::str::from_utf8(recovery_welcome)
-            && let Ok(SiblingRecoveryMessage::RecoveryWelcome(rw)) =
-                SiblingRecoveryMessage::decode(json)
-            && let Some(ratchet_tree) = rw.welcome.ratchet_tree
-        {
-            if now.0 >= ratchet_tree.available_until {
-                return true;
+        self.sibling_welcome_delivery_expired(deliver_until, now, || {
+            let json = std::str::from_utf8(recovery_welcome).ok()?;
+            match SiblingRecoveryMessage::decode(json).ok()? {
+                SiblingRecoveryMessage::RecoveryWelcome(rw) => rw.welcome.ratchet_tree,
+                _ => None,
             }
-            if let Ok(Some(blob)) = self
-                .storage
-                .get_outbound_ratchet_tree_blob(&ratchet_tree.blob_sha256)
-                && (blob.state == OutboundRatchetTreeBlobState::Condemned
-                    || blob.available_until.is_some_and(|until| now.0 >= until))
-            {
-                return true;
-            }
-        }
-        false
+        })
     }
 
     /// Requester-side construction of a `kind 479` `Probe` message plus the

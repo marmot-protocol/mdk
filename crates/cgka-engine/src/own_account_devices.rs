@@ -105,7 +105,7 @@ pub enum SiblingWelcomeResendOutcome {
 
 /// Whether a retained sibling Welcome can begin a new carrier delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SiblingWelcomeOriginState {
+pub(crate) enum SiblingWelcomeOriginState {
     /// Its originating operation is still canonical and available.
     Ready,
     /// Its group or originating operation is temporarily unavailable.
@@ -829,25 +829,36 @@ impl<S: StorageProvider> Engine<S> {
         deliver_until: Timestamp,
         now: Timestamp,
     ) -> bool {
+        self.sibling_welcome_delivery_expired(deliver_until, now, || {
+            SiblingWelcome::decode(welcome)
+                .ok()
+                .and_then(|decoded| decoded.ratchet_tree)
+        })
+    }
+
+    pub(crate) fn sibling_welcome_delivery_expired(
+        &self,
+        deliver_until: Timestamp,
+        now: Timestamp,
+        ratchet_tree: impl FnOnce() -> Option<RatchetTreeReference>,
+    ) -> bool {
         if now >= deliver_until {
             return true;
         }
-        if let Ok(decoded) = SiblingWelcome::decode(welcome)
-            && let Some(ratchet_tree) = decoded.ratchet_tree
-        {
-            if now.0 >= ratchet_tree.available_until {
-                return true;
-            }
-            if let Ok(Some(blob)) = self
-                .storage
-                .get_outbound_ratchet_tree_blob(&ratchet_tree.blob_sha256)
-                && (blob.state == OutboundRatchetTreeBlobState::Condemned
-                    || blob.available_until.is_some_and(|until| now.0 >= until))
-            {
-                return true;
-            }
+        let Some(ratchet_tree) = ratchet_tree() else {
+            return false;
+        };
+        if now.0 >= ratchet_tree.available_until {
+            return true;
         }
-        false
+        self.storage
+            .get_outbound_ratchet_tree_blob(&ratchet_tree.blob_sha256)
+            .ok()
+            .flatten()
+            .is_some_and(|blob| {
+                blob.state == OutboundRatchetTreeBlobState::Condemned
+                    || blob.available_until.is_some_and(|until| now.0 >= until)
+            })
     }
     /// End pending new delivery of sibling Welcomes (`kind 461` and `kind 479`)
     /// and discard all reserved `SiblingRecovery` private KeyPackages when the
@@ -1086,7 +1097,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Derive withdrawal from persisted state rather than an in-memory
     /// convergence event. A temporarily unhydrated or settling group holds
     /// delivery; only a proven loss or an unprovable legacy origin retires it.
-    fn check_sibling_welcome_origin(
+    pub(crate) fn check_sibling_welcome_origin(
         &self,
         record: &MessageRecord,
         origin: &SiblingWelcomeOrigin,
