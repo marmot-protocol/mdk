@@ -254,5 +254,51 @@ impl MarmotAppRuntime {
         self.assertIn("`unlisted`", found[0])
 
 
+class AgentsRouting(TreeTest):
+    def test_bidirectional_links_pass(self):
+        write(self.root, "crates/marmot-app/AGENTS.md", """
+            # AGENTS.md - crates/marmot-app
+            See [`src/media/AGENTS.md`](src/media/AGENTS.md) and [`tests/AGENTS.md`](tests/AGENTS.md#rules).
+        """)
+        write(self.root, "crates/marmot-app/src/media/AGENTS.md", """
+            # AGENTS.md - media
+            See [`../../AGENTS.md`](../../AGENTS.md).
+        """)
+        write(self.root, "crates/marmot-app/tests/AGENTS.md", """
+            # AGENTS.md - tests
+            See [`../AGENTS.md`](../AGENTS.md#verification).
+        """)
+        self.assertEqual(rules.check_agents_routing(self.root), [])
+
+    def test_unlinked_nested_and_missing_backlink_are_flagged(self):
+        write(self.root, "crates/marmot-app/AGENTS.md", """
+            # AGENTS.md - crates/marmot-app
+            See [`src/media/AGENTS.md`](src/media/AGENTS.md).
+        """)
+        write(self.root, "crates/marmot-app/src/media/AGENTS.md", """
+            # AGENTS.md - media
+            No link back to the crate entry point.
+        """)
+        write(self.root, "crates/marmot-app/src/runtime/AGENTS.md", """
+            # AGENTS.md - runtime
+            See [`../../AGENTS.md`](../../AGENTS.md).
+        """)
+        found = rules.check_agents_routing(self.root)
+        self.assertEqual(len(found), 2, found)
+        self.assertEqual(rules.check(self.root), found)
+        self.assertTrue(
+            any("crates/marmot-app/AGENTS.md:1:" in f and "src/runtime/AGENTS.md" in f and "[marmot-app-agents-routing]" in f for f in found),
+            found,
+        )
+        self.assertTrue(
+            any("crates/marmot-app/src/media/AGENTS.md:1:" in f and "does not link back" in f and "[marmot-app-agents-routing]" in f for f in found),
+            found,
+        )
+
+    def test_monolithic_crate_without_nested_agents_passes(self):
+        write(self.root, "crates/marmot-app/AGENTS.md", "# AGENTS.md - crates/marmot-app\n")
+        self.assertEqual(rules.check_agents_routing(self.root), [])
+
+
 if __name__ == "__main__":
     unittest.main()

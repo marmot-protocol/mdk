@@ -17,14 +17,19 @@
   docs/marmot-architecture/runtime-latency-telemetry.md lists every host read
   in the files of `runtime/` under its `ReadClass`, and marks exactly the reads
   answered from the published read state "from A".
+- marmot-app-agents-routing: every nested `AGENTS.md` under `crates/marmot-app/`
+  is linked from `crates/marmot-app/AGENTS.md` and links back to it so scoped
+  instructions stay discoverable in both directions.
 """
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 from _common import TEST_HARNESS_DIRS, block_above, leaked_test_features, numbered_lines, production_lines, repo_files
+from markdown_links import links as markdown_doc_links
 
 CRATE = "crates/marmot-app"
 
@@ -292,6 +297,59 @@ def check_read_classes_doc(root: Path) -> list[str]:
     return violations
 
 
+# --- marmot-app-agents-routing ----------------------------------------------
+
+
+def _resolved_markdown_targets(root: Path, source: Path) -> set[Path]:
+    root_resolved = root.resolve()
+    targets: set[Path] = set()
+    for _number, raw_target in markdown_doc_links(source):
+        if raw_target.startswith(("http://", "https://", "mailto:", "tel:", "data:", "ftp://", "/")):
+            continue
+        file_part, _, _anchor = raw_target.partition("#")
+        if not file_part:
+            continue
+        resolved = (source.parent / unquote(file_part)).resolve()
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            continue
+        targets.add(resolved)
+    return targets
+
+
+def check_agents_routing(root: Path) -> list[str]:
+    entry_rel = Path(CRATE) / "AGENTS.md"
+    entry = root / entry_rel
+    if not entry.is_file():
+        return []
+    nested = [
+        rel
+        for rel in repo_files(root, f":(glob){CRATE}/**/AGENTS.md")
+        if rel != entry_rel and (root / rel).is_file()
+    ]
+    if not nested:
+        return []
+
+    entry_resolved = entry.resolve()
+    entry_targets = _resolved_markdown_targets(root, entry)
+    violations: list[str] = []
+    for rel in sorted(nested):
+        nested_path = root / rel
+        nested_resolved = nested_path.resolve()
+        if nested_resolved not in entry_targets:
+            violations.append(
+                f"{entry_rel.as_posix()}:1: nested `{rel.relative_to(CRATE).as_posix()}` is not linked "
+                "from the crate entry point [marmot-app-agents-routing]"
+            )
+        if entry_resolved not in _resolved_markdown_targets(root, nested_path):
+            violations.append(
+                f"{rel.as_posix()}:1: nested AGENTS.md does not link back to `{entry_rel.as_posix()}` "
+                "[marmot-app-agents-routing]"
+            )
+    return violations
+
+
 def check(root: Path) -> list[str]:
     return (
         check_tokio_test_flavor(root)
@@ -299,4 +357,5 @@ def check(root: Path) -> list[str]:
         + check_test_features(root)
         + check_cursor_seal(root)
         + check_read_classes_doc(root)
+        + check_agents_routing(root)
     )
