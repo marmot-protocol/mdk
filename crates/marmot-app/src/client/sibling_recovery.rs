@@ -174,15 +174,84 @@ impl EpisodeSettleState {
     }
 }
 
-/// Rank eligible coordinator candidates by
+/// Bounded per-`(group_id, requester_slot)` unexpired offer table on the
+/// coordinator so overlapping probes for distinct `request_id`s never
+/// overwrite an unexpired offer before its `grant` arrives and replayed probes
+/// for an already-answered `request_id` never emit a second offer.
+const MAX_COORDINATOR_ACTIVE_OFFERS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CoordinatorOfferRecord {
+    request_id: [u8; 32],
+    probe_epoch: Option<u64>,
+    probe_authenticator_hash: Option<[u8; 32]>,
+    probe_expires_at: u64,
+    probe_old_device_key_hash: [u8; 32],
+    offer_expires_at: u64,
+    offer_coordinator_key_hash: [u8; 32],
+    already_converged: bool,
+    corroborated: bool,
+    staged: bool,
+    refused: bool,
+}
+
+fn decode_active_offers(
+    coord: Option<&SiblingRecoveryCoordinatorRecord>,
+    now: u64,
+) -> Vec<CoordinatorOfferRecord> {
+    let mut offers: Vec<CoordinatorOfferRecord> = coord
+        .and_then(|c| serde_json::from_str(&c.active_offers_json).ok())
+        .unwrap_or_default();
+    offers.retain(|o| now < o.probe_expires_at);
+    offers
+}
+
+fn encode_active_offers(offers: &[CoordinatorOfferRecord]) -> Result<String, AppError> {
+    serde_json::to_string(offers).map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))
+}
+
+fn mark_coordinator_offer_status(
+    coord: &mut SiblingRecoveryCoordinatorRecord,
+    request_id: Option<[u8; 32]>,
+    staged: bool,
+    refused: bool,
+    now: u64,
+) {
+    if staged {
+        coord.last_offer_staged = true;
+    }
+    if refused {
+        coord.last_offer_refused = true;
+    }
+    let Some(req_id) = request_id else {
+        return;
+    };
+    let mut offers = decode_active_offers(Some(coord), now);
+    if let Some(entry) = offers.iter_mut().find(|o| o.request_id == req_id) {
+        if staged {
+            entry.staged = true;
+        }
+        if refused {
+            entry.refused = true;
+        }
+    }
+    if let Ok(encoded) = encode_active_offers(&offers) {
+        coord.active_offers_json = encoded;
+    }
+}
+
+/// Rank unexpired eligible coordinator candidates by
 /// `(corroborated > uncorroborated, highest epoch, lowest DeviceSlotId)`.
-fn best_candidate(candidates: &[ProbeCandidateRecord]) -> Option<&ProbeCandidateRecord> {
-    candidates.iter().max_by(|a, b| {
-        a.corroborated_by_other_account
-            .cmp(&b.corroborated_by_other_account)
-            .then_with(|| a.epoch.cmp(&b.epoch))
-            .then_with(|| b.coordinator_slot.cmp(&a.coordinator_slot))
-    })
+fn best_candidate(candidates: &[ProbeCandidateRecord], now: u64) -> Option<&ProbeCandidateRecord> {
+    candidates
+        .iter()
+        .filter(|c| c.offer_expires_at > now)
+        .max_by(|a, b| {
+            a.corroborated_by_other_account
+                .cmp(&b.corroborated_by_other_account)
+                .then_with(|| a.epoch.cmp(&b.epoch))
+                .then_with(|| b.coordinator_slot.cmp(&a.coordinator_slot))
+        })
 }
 
 fn map_trigger_to_audit(trigger: SiblingRecoveryTriggerKind) -> SiblingRecoveryTrigger {
@@ -788,7 +857,7 @@ impl AppClient {
         // `Granted`, or `AwaitingConfirmation` (with a live stored rejoin
         // offer) episode is already active for this chat. This upholds
         // `SiblingRecovery.tla`'s `StartEpisode` precondition and preserves
-        // confirmed-missing fork evidence until the user confirms or declines.
+        // the pending confirmation offer until the user confirms or declines.
         if let Some(existing) = storage.sibling_recovery_episode(&group_id_hex)?
             && self.has_active_sibling_recovery_episode(&account, &existing, now)?
         {
@@ -1044,17 +1113,21 @@ impl AppClient {
         let requester_slot_hex = hex::encode(requester_slot);
         let existing_coord =
             storage.sibling_recovery_coordinator_state(&group_id_hex, &requester_slot_hex)?;
+        let mut active_offers = decode_active_offers(existing_coord.as_ref(), now);
         // At most one offer per `(sender_slot, group_id, request_id)` retained
-        // through `probe.expires_at` (marmot#574). Also ignore overlapping
-        // probes while an unexpired accepted `grant` for this `(group_id,
-        // requester_slot)` is queued for staging so a second probe can never
-        // overwrite the pending grant's original probe/offer terms.
-        if existing_coord.as_ref().is_some_and(|c| {
-            (c.last_request_id == Some(probe.request_id)
-                && c.last_probe_expires_at.is_some_and(|exp| now < exp))
-                || (c.pending_grant_json.is_some()
-                    && c.pending_grant_expires_at.is_some_and(|exp| now < exp))
-        }) {
+        // through `probe.expires_at` (marmot#574), even if other probes arrived
+        // in between. Also ignore overlapping probes while an unexpired
+        // accepted `grant` for this `(group_id, requester_slot)` is queued for
+        // staging, or when the bounded unexpired-offer table is full.
+        if active_offers
+            .iter()
+            .any(|offer| offer.request_id == probe.request_id)
+            || existing_coord.as_ref().is_some_and(|c| {
+                c.pending_grant_json.is_some()
+                    && c.pending_grant_expires_at.is_some_and(|exp| now < exp)
+            })
+            || active_offers.len() >= MAX_COORDINATOR_ACTIVE_OFFERS
+        {
             return Ok(());
         }
 
@@ -1138,32 +1211,57 @@ impl AppClient {
             .min(now.saturating_add(SIBLING_RECOVERY_MAX_SEND_TTL_SECS));
 
         // Durably retain probe + offer terms BEFORE sending `offer` so a
-        // duplicate probe cannot change terms across restart.
-        let coord = SiblingRecoveryCoordinatorRecord {
-            group_id_hex: group_id_hex.clone(),
-            requester_slot_hex,
-            last_request_id: Some(probe.request_id),
-            last_probe_epoch: probe.tip.map(|t| t.epoch.0),
-            last_probe_authenticator_hash: probe.tip.map(|t| t.epoch_authenticator_hash),
-            last_probe_expires_at: Some(probe.expires_at),
-            last_probe_old_device_key_hash: Some(probe.old_device_key_hash),
-            last_offer_expires_at: Some(offer_expires_at),
-            last_offer_coordinator_key_hash: Some(coordinator_key_hash),
-            last_offer_already_converged: already_converged,
-            last_offer_corroborated: corroborated_by_other_account,
-            last_offer_staged: false,
-            last_offer_refused: false,
-            commit_started_at: existing_coord.as_ref().and_then(|c| c.commit_started_at),
-            commit_id: existing_coord.as_ref().and_then(|c| c.commit_id.clone()),
-            commit_rate_cap_reservation_id: existing_coord
-                .as_ref()
-                .and_then(|c| c.commit_rate_cap_reservation_id),
-            delta_history_queued: existing_coord
-                .as_ref()
-                .is_some_and(|c| c.delta_history_queued),
-            pending_grant_json: None,
-            pending_grant_expires_at: None,
-            updated_at: now,
+        // duplicate probe cannot change terms across restart and overlapping
+        // probes for distinct `request_id`s never clobber an earlier unexpired
+        // offer before its grant arrives.
+        active_offers.push(CoordinatorOfferRecord {
+            request_id: probe.request_id,
+            probe_epoch: probe.tip.map(|t| t.epoch.0),
+            probe_authenticator_hash: probe.tip.map(|t| t.epoch_authenticator_hash),
+            probe_expires_at: probe.expires_at,
+            probe_old_device_key_hash: probe.old_device_key_hash,
+            offer_expires_at,
+            offer_coordinator_key_hash: coordinator_key_hash,
+            already_converged,
+            corroborated: corroborated_by_other_account,
+            staged: false,
+            refused: false,
+        });
+        let active_offers_json = encode_active_offers(&active_offers)?;
+        let coord = match existing_coord {
+            Some(mut prev) if prev.commit_id.is_some() => {
+                // Keep in-flight commit's `last_request_id` and
+                // `last_probe_epoch` intact for post-confirm delta history
+                // while still persisting the new unexpired offer.
+                prev.active_offers_json = active_offers_json;
+                prev.updated_at = now;
+                prev
+            }
+            existing => SiblingRecoveryCoordinatorRecord {
+                group_id_hex: group_id_hex.clone(),
+                requester_slot_hex,
+                last_request_id: Some(probe.request_id),
+                last_probe_epoch: probe.tip.map(|t| t.epoch.0),
+                last_probe_authenticator_hash: probe.tip.map(|t| t.epoch_authenticator_hash),
+                last_probe_expires_at: Some(probe.expires_at),
+                last_probe_old_device_key_hash: Some(probe.old_device_key_hash),
+                last_offer_expires_at: Some(offer_expires_at),
+                last_offer_coordinator_key_hash: Some(coordinator_key_hash),
+                last_offer_already_converged: already_converged,
+                last_offer_corroborated: corroborated_by_other_account,
+                last_offer_staged: false,
+                last_offer_refused: false,
+                commit_started_at: existing.as_ref().and_then(|c| c.commit_started_at),
+                commit_id: existing.as_ref().and_then(|c| c.commit_id.clone()),
+                commit_rate_cap_reservation_id: existing
+                    .as_ref()
+                    .and_then(|c| c.commit_rate_cap_reservation_id),
+                delta_history_queued: existing.as_ref().is_some_and(|c| c.delta_history_queued),
+                pending_grant_json: None,
+                pending_grant_expires_at: None,
+                active_offers_json,
+                updated_at: now,
+            },
         };
         storage.put_sibling_recovery_coordinator_state(&coord)?;
 
@@ -1308,16 +1406,25 @@ impl AppClient {
             );
             return Ok(());
         };
-        if coord.last_request_id != Some(grant.request_id)
-            || coord.last_offer_already_converged
-            || coord.last_offer_staged
-            || coord.last_offer_refused
-            || coord.last_probe_old_device_key_hash != Some(grant.old_device_key_hash)
-            || coord.last_offer_coordinator_key_hash != Some(grant.coordinator_key_hash)
-            || coord
-                .last_offer_expires_at
-                .is_none_or(|offer_exp| grant.expires_at > offer_exp)
+        if coord.pending_grant_json.is_some()
+            && coord.pending_grant_expires_at.is_some_and(|exp| now < exp)
         {
+            return Ok(());
+        }
+        let active_offers = decode_active_offers(Some(&coord), now);
+        let matched_offer = active_offers
+            .iter()
+            .find(|offer| offer.request_id == grant.request_id)
+            .cloned();
+        let Some(offer) = matched_offer.filter(|offer| {
+            !offer.already_converged
+                && !offer.staged
+                && !offer.refused
+                && offer.probe_old_device_key_hash == grant.old_device_key_hash
+                && offer.offer_coordinator_key_hash == grant.coordinator_key_hash
+                && now < offer.offer_expires_at
+                && grant.expires_at <= offer.offer_expires_at
+        }) else {
             self.record_coordinator_audit(
                 &grant.group_id,
                 SiblingRecoveryStage::Refused,
@@ -1325,7 +1432,7 @@ impl AppClient {
                 Some(SiblingRecoveryReason::SourceMismatch),
             );
             return Ok(());
-        }
+        };
         if coordinator_in_commit_cooldown(&coord, now) {
             self.record_coordinator_audit(
                 &grant.group_id,
@@ -1351,6 +1458,18 @@ impl AppClient {
         let grant_json = SiblingRecoveryMessage::Grant(grant)
             .encode()
             .map_err(marmot_session::SessionError::from)?;
+        coord.last_request_id = Some(offer.request_id);
+        coord.last_probe_epoch = offer.probe_epoch;
+        coord.last_probe_authenticator_hash = offer.probe_authenticator_hash;
+        coord.last_probe_expires_at = Some(offer.probe_expires_at);
+        coord.last_probe_old_device_key_hash = Some(offer.probe_old_device_key_hash);
+        coord.last_offer_expires_at = Some(offer.offer_expires_at);
+        coord.last_offer_coordinator_key_hash = Some(offer.offer_coordinator_key_hash);
+        coord.last_offer_already_converged = offer.already_converged;
+        coord.last_offer_corroborated = offer.corroborated;
+        coord.last_offer_staged = false;
+        coord.last_offer_refused = false;
+        coord.active_offers_json = encode_active_offers(&active_offers)?;
         coord.pending_grant_json = Some(grant_json);
         coord.pending_grant_expires_at = Some(grant_expires_at);
         coord.updated_at = now;
@@ -2274,7 +2393,7 @@ impl AppClient {
                     // corroborated candidates first and then by descending
                     // epoch, filtering its winner is equivalent without cloning
                     // every candidate.
-                    let Some(winner) = best_candidate(&settle.candidates)
+                    let Some(winner) = best_candidate(&settle.candidates, now)
                         .filter(|candidate| {
                             !episode.seen_already_converged
                                 || (candidate.corroborated_by_other_account
@@ -2991,8 +3110,9 @@ impl AppClient {
                     );
                 } else {
                     let group = self.runtime.group_record(&group_id)?;
+                    let req_id = coord.last_request_id;
                     if !self.invitation_allows_sibling_add(&group_id)? {
-                        coord.last_offer_refused = true;
+                        mark_coordinator_offer_status(&mut coord, req_id, false, true, now);
                         clear_and_persist_pending_grant(&storage, &mut coord, now)?;
                         self.record_coordinator_audit(
                             &group_id,
@@ -3003,7 +3123,7 @@ impl AppClient {
                     } else if held.contains(&group_id)
                         || self.epoch_gap_open_since(&group_id, group.epoch)?.is_some()
                     {
-                        coord.last_offer_refused = true;
+                        mark_coordinator_offer_status(&mut coord, req_id, false, true, now);
                         clear_and_persist_pending_grant(&storage, &mut coord, now)?;
                         self.record_coordinator_audit(
                             &group_id,
@@ -3088,12 +3208,17 @@ impl AppClient {
                                     commit_id,
                                     effects,
                                 }) => {
+                                    let now_after = self.wall_now_seconds();
                                     coord.commit_id = Some(commit_id.as_slice().to_vec());
-                                    coord.last_offer_staged = true;
-                                    clear_and_persist_pending_grant(
-                                        &storage,
+                                    mark_coordinator_offer_status(
                                         &mut coord,
-                                        self.wall_now_seconds(),
+                                        Some(grant.request_id),
+                                        true,
+                                        false,
+                                        now_after,
+                                    );
+                                    clear_and_persist_pending_grant(
+                                        &storage, &mut coord, now_after,
                                     )?;
                                     self.record_coordinator_audit(
                                         &group_id,
@@ -3134,12 +3259,17 @@ impl AppClient {
                                     // already-drained effects returned by a
                                     // successful publish so `EpochChanged` and
                                     // sibling events are never discarded.
+                                    let now_after = self.wall_now_seconds();
                                     coord.commit_id = Some(commit_id.as_slice().to_vec());
-                                    coord.last_offer_staged = true;
-                                    clear_and_persist_pending_grant(
-                                        &storage,
+                                    mark_coordinator_offer_status(
                                         &mut coord,
-                                        self.wall_now_seconds(),
+                                        Some(grant.request_id),
+                                        true,
+                                        false,
+                                        now_after,
+                                    );
+                                    clear_and_persist_pending_grant(
+                                        &storage, &mut coord, now_after,
                                     )?;
                                     self.device_group_work_changed = true;
                                     self.record_coordinator_audit(
@@ -3153,13 +3283,20 @@ impl AppClient {
                                     }
                                 }
                                 Ok(SiblingRecoveryPublishOutcome::AlreadyConverged) => {
-                                    coord.last_offer_refused = true;
+                                    let now_after = self.wall_now_seconds();
+                                    mark_coordinator_offer_status(
+                                        &mut coord,
+                                        Some(grant.request_id),
+                                        false,
+                                        true,
+                                        now_after,
+                                    );
                                     clear_pending_grant(&mut coord);
                                     snapshot.compensate(
                                         &storage,
                                         &mut coord,
                                         &reservation_id,
-                                        self.wall_now_seconds(),
+                                        now_after,
                                     )?;
                                     self.record_coordinator_audit(
                                         &group_id,
@@ -3169,13 +3306,20 @@ impl AppClient {
                                     );
                                 }
                                 Ok(SiblingRecoveryPublishOutcome::Ineligible(reason)) => {
-                                    coord.last_offer_refused = true;
+                                    let now_after = self.wall_now_seconds();
+                                    mark_coordinator_offer_status(
+                                        &mut coord,
+                                        Some(grant.request_id),
+                                        false,
+                                        true,
+                                        now_after,
+                                    );
                                     clear_pending_grant(&mut coord);
                                     snapshot.compensate(
                                         &storage,
                                         &mut coord,
                                         &reservation_id,
-                                        self.wall_now_seconds(),
+                                        now_after,
                                     )?;
                                     self.record_coordinator_audit(
                                         &group_id,
@@ -3185,19 +3329,26 @@ impl AppClient {
                                     );
                                 }
                                 Err(error) => {
+                                    let now_after = self.wall_now_seconds();
                                     let retryable = matches!(
                                         error,
                                         marmot_session::AccountError::RatchetTreeBlobUploadFailed
                                     );
                                     if !retryable {
-                                        coord.last_offer_refused = true;
+                                        mark_coordinator_offer_status(
+                                            &mut coord,
+                                            Some(grant.request_id),
+                                            false,
+                                            true,
+                                            now_after,
+                                        );
                                         clear_pending_grant(&mut coord);
                                     }
                                     snapshot.compensate(
                                         &storage,
                                         &mut coord,
                                         &reservation_id,
-                                        self.wall_now_seconds(),
+                                        now_after,
                                     )?;
                                     let reason = if retryable {
                                         SiblingRecoveryReason::RatchetTreeUploadFailed
@@ -3439,23 +3590,50 @@ mod unit_tests {
 
     #[test]
     fn candidate_ranking_prefers_corroborated_then_highest_epoch_then_lowest_slot() {
+        let now = 1_700_000_100;
         let low_corroborated = candidate(0x05, 4, true);
         let high_uncorroborated = candidate(0x01, 99, false);
         assert_eq!(
-            best_candidate(&[high_uncorroborated.clone(), low_corroborated.clone()]),
+            best_candidate(
+                &[high_uncorroborated.clone(), low_corroborated.clone()],
+                now
+            ),
             Some(&low_corroborated)
         );
 
         let higher_epoch = candidate(0x09, 7, true);
         assert_eq!(
-            best_candidate(&[low_corroborated.clone(), higher_epoch.clone()]),
+            best_candidate(&[low_corroborated.clone(), higher_epoch.clone()], now),
             Some(&higher_epoch)
         );
 
         let lower_slot_same_epoch = candidate(0x02, 7, true);
         assert_eq!(
-            best_candidate(&[higher_epoch, lower_slot_same_epoch.clone()]),
+            best_candidate(&[higher_epoch, lower_slot_same_epoch.clone()], now),
             Some(&lower_slot_same_epoch)
+        );
+    }
+
+    #[test]
+    fn candidate_ranking_filters_expired_higher_ranked_offers() {
+        let now = 1_700_000_500;
+        let mut expired_corroborated = candidate(0x01, 10, true);
+        expired_corroborated.offer_expires_at = now;
+        let mut valid_uncorroborated = candidate(0x02, 6, false);
+        valid_uncorroborated.offer_expires_at = now + 60;
+
+        assert_eq!(
+            best_candidate(
+                &[expired_corroborated.clone(), valid_uncorroborated.clone()],
+                now,
+            ),
+            Some(&valid_uncorroborated),
+            "expired higher-ranked candidate must be ignored in favor of a valid alternative"
+        );
+        assert_eq!(
+            best_candidate(&[expired_corroborated], now),
+            None,
+            "all-expired candidate list must yield None"
         );
     }
 }

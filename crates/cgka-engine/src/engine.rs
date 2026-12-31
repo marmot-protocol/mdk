@@ -5627,6 +5627,11 @@ impl<S: StorageProvider> Engine<S> {
             .map(|k| k.created_at.0)
             .max()
             .unwrap_or(0);
+        let candidate_recovery_signers =
+            crate::private_key_packages::collect_group_recovery_signers(
+                self.storage.as_ref(),
+                &all_hops,
+            );
         let reset_at = cgka_traits::Timestamp(self.wall_clock.now().0.max(max_existing_wrap));
         let changed = self
             .storage
@@ -5724,6 +5729,24 @@ impl<S: StorageProvider> Engine<S> {
                     "reinit offer sweep after a committed forget failed"
                 );
             }
+        }
+        if !candidate_recovery_signers.is_empty()
+            && self
+                .storage
+                .with_transaction(|tx| {
+                    crate::private_key_packages::reclaim_unused_signers(
+                        tx,
+                        &candidate_recovery_signers,
+                    )
+                })
+                .is_err()
+        {
+            tracing::warn!(
+                target: "cgka_engine::engine",
+                method = "forget_group_chain_local",
+                error_kind = "reclaim_unused_recovery_signers_failed",
+                "unused recovery signer cleanup after a committed forget failed"
+            );
         }
         Ok(changed)
     }

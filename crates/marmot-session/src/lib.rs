@@ -22,6 +22,9 @@ pub use cgka_engine::change_generation::{ChangeStamp, GroupChangeGeneration};
 /// The owned KeyPackages with how long the list holds (mdk#3273); see
 /// [`AccountDeviceRuntime::durably_owned_key_packages_with_validity`].
 pub use cgka_engine::key_package::OwnedKeyPackages;
+pub use cgka_engine::private_key_packages::{
+    RecoverySignerCandidate, collect_group_recovery_signers, reclaim_unused_signers,
+};
 pub use error::{AccountError, AccountResult};
 pub use key_package::{
     KeyPackageEventDeletion, KeyPackagePublication, KeyPackagePublishError,

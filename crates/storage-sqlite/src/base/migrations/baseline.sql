@@ -2070,6 +2070,7 @@ CREATE TABLE sibling_recovery_coordinator_state (
              delta_history_queued INTEGER NOT NULL DEFAULT 0,
              pending_grant_json TEXT,
              pending_grant_expires_at INTEGER,
+             active_offers_json TEXT NOT NULL DEFAULT '[]',
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (group_id_hex, requester_slot_hex)
          );

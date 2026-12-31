@@ -224,7 +224,11 @@ fn found_routed_group_with_admins(
         members.push(device.engine.fresh_key_package().unwrap());
         outsider = Some(device.engine.self_id());
     }
-    let routing = NostrRoutingV1::new([0x43; 32], vec!["wss://relay.example".into()]).unwrap();
+    static ROUTE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = ROUTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut route_id = [0x43; 32];
+    route_id[..8].copy_from_slice(&seq.to_be_bytes());
+    let routing = NostrRoutingV1::new(route_id, vec!["wss://relay.example".into()]).unwrap();
     let (gid, created) = alice
         .engine
         .create_group(CreateGroupRequest {
@@ -7446,4 +7450,238 @@ fn coordinator_refuses_removed_sibling_within_30_days_and_consumed_kp_ref() {
             "joining a recovery_welcome for an already-consumed key_package_ref must fail"
         );
     }
+}
+
+/// Regression test (`codex` review finding): forgetting a group whose leaf
+/// (or unused issued recovery KeyPackage) used a fresh per-group signing
+/// keypair (`retain_signer = false`) MUST reclaim those unreferenced signers
+/// across close/reopen, while preserving shared signers (such as the device's
+/// default signer used by other groups).
+#[test]
+fn forget_group_local_reclaims_unreferenced_fresh_recovery_signer_across_reopen() {
+    use storage_sqlite::SqlCipherKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bob2_path = dir.path().join("bob2-forget-signer.sqlite");
+    let key = SqlCipherKey::raw([0x7a; 32]);
+    let bob2_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &key).unwrap();
+    let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+        super::device_roster::roster_device(b"bob"),
+        device_with_storage(b"bob", bob2_storage.clone()),
+    ]);
+    let mut bob2 = rest.pop().unwrap();
+    let mut alice = chat_device(b"alice");
+    let mut carol = chat_device(b"carol");
+
+    let gid = found_routed_group(&mut alice, &mut [&mut bob1, &mut bob2]);
+    let other_kps = vec![
+        bob1.engine.fresh_key_package().unwrap(),
+        bob2.engine.fresh_key_package().unwrap(),
+    ];
+    let other_gid = found_routed_group_with_admins(
+        &mut carol,
+        other_kps,
+        true,
+        vec![],
+        &mut [&mut bob1, &mut bob2],
+    );
+    let roster = current_roster(&bob1, &device_gid);
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+
+    let scheme = load_group(&bob2, &gid).ciphersuite().signature_algorithm();
+    let default_pk = load_group(&bob2, &other_gid)
+        .own_leaf_node()
+        .unwrap()
+        .signature_key()
+        .as_slice()
+        .to_vec();
+
+    // Heal `bob2` on `gid` with `retain_signer = false` so `gid` now owns a
+    // fresh per-group signing keypair `fresh_leaf_pk` distinct from `default_pk`.
+    let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+    assert_accepted(&mut bob1, &c1, &gid);
+    let exp = future_expiry();
+    let req_id = [0xc1; 32];
+    let (SiblingRecoveryMessage::Probe(probe), tok, _) = bob2
+        .engine
+        .build_sibling_recovery_probe(&gid, req_id, exp)
+        .unwrap()
+    else {
+        panic!("expected probe");
+    };
+    let SiblingRecoveryProbeEvaluation::Eligible {
+        coordinator_key_hash,
+        corroborated_by_other_account,
+        ..
+    } = bob1
+        .engine
+        .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+        .unwrap()
+    else {
+        panic!("expected eligible");
+    };
+    let (kp_fresh, kp_fresh_ref) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot, false)
+        .unwrap();
+    let SiblingRecoveryMessage::Grant(grant) = bob2
+        .engine
+        .sign_sibling_recovery_grant(
+            &gid,
+            coord_slot,
+            coordinator_key_hash,
+            req_id,
+            exp,
+            &tok,
+            &kp_fresh,
+        )
+        .unwrap()
+    else {
+        panic!("expected grant");
+    };
+    let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+        .engine
+        .stage_sibling_recovery_grant(
+            &gid,
+            &roster,
+            req_slot,
+            probe.tip,
+            corroborated_by_other_account,
+            &grant,
+            OutboundRatchetTreeMode::Inline,
+        )
+        .unwrap()
+    else {
+        panic!("expected staged");
+    };
+    let SendResult::GroupEvolution {
+        msg: commit,
+        pending,
+        ..
+    } = *staged
+    else {
+        panic!("expected GroupEvolution");
+    };
+    bob1.engine.confirm_published(pending).unwrap();
+    assert_accepted(&mut alice, &commit, &gid);
+    let (_, rw) = take_owed_recovery_welcome(&bob1, &gid);
+    let expected = ExpectedSiblingRecoveryGrant {
+        group_id: gid.clone(),
+        request_id: req_id,
+        requester_slot: req_slot,
+        local_state_token: tok,
+        old_device_key_hash: probe.old_device_key_hash,
+        coordinator_slot: coord_slot,
+        coordinator_key_hash,
+        key_package_ref: kp_fresh_ref,
+        expires_at: exp,
+        corroborated_by_other_account,
+        allow_auto_install: true,
+    };
+    assert!(matches!(
+        bob2.engine
+            .join_sibling_recovery_welcome(
+                &sha256_id(b"forget-fresh-signer-join"),
+                coord_slot,
+                &rw,
+                &expected,
+                None,
+                None,
+            )
+            .unwrap(),
+        SiblingRecoveryJoinOutcome::Installed { .. }
+    ));
+    let fresh_leaf_pk = load_group(&bob2, &gid)
+        .own_leaf_node()
+        .unwrap()
+        .signature_key()
+        .as_slice()
+        .to_vec();
+    assert_ne!(fresh_leaf_pk, default_pk);
+
+    // Also issue an UNUSED fresh-signer grant for `gid` so forget must reclaim
+    // BOTH the group's own fresh leaf signer AND the unused issued grant's
+    // fresh signer!
+    let (unused_kp, _unused_ref) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot, false)
+        .unwrap();
+    let unused_grant_pk = {
+        use openmls::prelude::tls_codec::Deserialize as _;
+        use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider as _};
+        let msg = MlsMessageIn::tls_deserialize_exact(unused_kp.bytes()).unwrap();
+        let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
+            panic!("expected key package");
+        };
+        let crypto = openmls_rust_crypto::OpenMlsRustCrypto::default();
+        kp_in
+            .validate(crypto.crypto(), openmls::prelude::ProtocolVersion::Mls10)
+            .unwrap()
+            .leaf_node()
+            .signature_key()
+            .as_slice()
+            .to_vec()
+    };
+    assert_ne!(unused_grant_pk, fresh_leaf_pk);
+    assert_ne!(unused_grant_pk, default_pk);
+
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            bob2.storage.mls_storage(),
+            &fresh_leaf_pk,
+            scheme,
+        )
+        .is_some()
+    );
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            bob2.storage.mls_storage(),
+            &unused_grant_pk,
+            scheme,
+        )
+        .is_some()
+    );
+
+    // Forget `gid`, close storage, and reopen!
+    assert!(bob2.engine.forget_group_local(&gid).unwrap());
+    drop(bob2);
+    bob2_storage.close().unwrap();
+
+    let reopened_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &key).unwrap();
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            reopened_storage.mls_storage(),
+            &fresh_leaf_pk,
+            scheme,
+        )
+        .is_none(),
+        "forgotten group's unreferenced fresh leaf signer must be reclaimed across reopen"
+    );
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            reopened_storage.mls_storage(),
+            &unused_grant_pk,
+            scheme,
+        )
+        .is_none(),
+        "forgotten group's unused fresh-signer grant keypair must be reclaimed across reopen"
+    );
+    assert!(
+        openmls_basic_credential::SignatureKeyPair::read(
+            reopened_storage.mls_storage(),
+            &default_pk,
+            scheme,
+        )
+        .is_some(),
+        "shared device default signer must be preserved after forgetting a group"
+    );
+
+    // Surviving group still signs cleanly after reopen.
+    let mut reopened_bob2 = device_with_storage(b"bob", reopened_storage.clone());
+    reopened_bob2.engine.hydrate_all_stored_groups().unwrap();
+    let msg = send_app_msg(&mut reopened_bob2, &other_gid, "other chat still signs");
+    assert_eq!(carol.engine.ingest(msg).unwrap(), IngestOutcome::Processed);
+    drop(reopened_bob2);
+    reopened_storage.close().unwrap();
 }

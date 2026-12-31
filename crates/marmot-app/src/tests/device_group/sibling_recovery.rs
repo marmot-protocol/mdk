@@ -7010,6 +7010,152 @@ async fn overlapping_probe_b_between_grant_a_and_maintenance_preserves_grant_a_t
     let _ = laptop_slot;
 }
 
+/// Regression test (`codex` review finding): a second overlapping `probe B`
+/// arriving BEFORE `grant A` arrives MUST NOT overwrite `offer A`'s retained
+/// terms, and replaying `probe A` after `probe B` MUST NOT emit a duplicate
+/// offer for `request_id A`. The sequence
+/// `probe A -> offer A -> probe B -> offer B -> probe A (replay) -> grant A`
+/// must still accept and stage `grant A` cleanly!
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_preserves_unexpired_offer_across_overlapping_probe_before_grant_arrives() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("overlap-before-grant"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    // 1. Phone emits Probe A -> Laptop sends Offer A.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    let ep_a = devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .sibling_recovery_episode(&hex::encode(chat.as_slice()))
+        .unwrap()
+        .expect("episode A");
+    let req_a = ep_a.request_id;
+    let old_key_hash_a = ep_a.old_device_key_hash;
+
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    // Deliver Offer A to phone (still in settle window, Grant A NOT sent yet!).
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+
+    // 2. Inject overlapping Probe B (distinct request_id) BEFORE Grant A arrives!
+    let req_b = [0x9eu8; 32];
+    let probe_b = cgka_engine::sibling_recovery::SiblingRecoveryMessage::Probe(
+        cgka_engine::sibling_recovery::SiblingRecoveryProbe {
+            group_id: chat.clone(),
+            request_id: req_b,
+            expires_at: clock.wall_secs().saturating_add(600),
+            old_device_key_hash: old_key_hash_a,
+            tip: Some(cgka_engine::sibling_recovery::SiblingRecoveryProbeTip {
+                epoch: cgka_traits::EpochId(99),
+                epoch_authenticator_hash: [0xee; 32],
+            }),
+        },
+    );
+    let probe_b_json = probe_b.encode().unwrap();
+    boxed(|| {
+        devices
+            .phone
+            .send_device_group_message(&dg, KIND_SIBLING_RECOVERY, probe_b_json.clone())
+    })
+    .await
+    .unwrap();
+    let count_before_probe_b = published_count(&devices.relay);
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert!(
+        published_count(&devices.relay) > count_before_probe_b,
+        "coordinator should still answer fresh probe B without locking out retries"
+    );
+
+    // 3. Replay Probe A after Probe B -> coordinator must NOT emit a second
+    //    offer for `req_a` while `req_a` is unexpired!
+    let probe_a_replay = cgka_engine::sibling_recovery::SiblingRecoveryMessage::Probe(
+        cgka_engine::sibling_recovery::SiblingRecoveryProbe {
+            group_id: chat.clone(),
+            request_id: req_a,
+            expires_at: ep_a.expires_at,
+            old_device_key_hash: old_key_hash_a,
+            tip: None,
+        },
+    );
+    let probe_a_replay_json = probe_a_replay.encode().unwrap();
+    boxed(|| {
+        devices.phone.send_device_group_message(
+            &dg,
+            KIND_SIBLING_RECOVERY,
+            probe_a_replay_json.clone(),
+        )
+    })
+    .await
+    .unwrap();
+    let count_before_replay = published_count(&devices.relay);
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    assert_eq!(
+        published_count(&devices.relay),
+        count_before_replay,
+        "replaying probe A after probe B must NOT emit a second offer for request_id A"
+    );
+
+    // 4. Now phone settles Offer A, sends Grant A, and laptop stages & heals!
+    clock.advance_secs(5);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+    let status = devices.phone.group_recovery_status(&chat).unwrap();
+    let sr = status.sibling_recovery.as_ref().unwrap();
+    assert_eq!(
+        sr.state,
+        SiblingChatRecoveryState::Healed,
+        "grant A must still succeed after overlapping probe B arrived before grant A"
+    );
+}
+
 /// Coordinator refuses probes for a group with a winning invitation `decline`
 /// recorded for its current authenticated generation (`invitation_allows_sibling_add`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

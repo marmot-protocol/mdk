@@ -216,6 +216,7 @@ pub struct SiblingRecoveryCoordinatorRecord {
     pub delta_history_queued: bool,
     pub pending_grant_json: Option<String>,
     pub pending_grant_expires_at: Option<u64>,
+    pub active_offers_json: String,
     pub updated_at: u64,
 }
 
@@ -248,7 +249,8 @@ const COORDINATOR_COLUMNS: &str = "group_id_hex, requester_slot_hex, last_reques
     last_probe_old_device_key_hash, last_offer_expires_at, last_offer_coordinator_key_hash, \
     last_offer_already_converged, last_offer_corroborated, last_offer_staged, \
     last_offer_refused, commit_started_at, commit_id, commit_rate_cap_reservation_id, \
-    delta_history_queued, pending_grant_json, pending_grant_expires_at, updated_at";
+    delta_history_queued, pending_grant_json, pending_grant_expires_at, active_offers_json, \
+    updated_at";
 
 const STASHED_COLUMNS: &str = "message_id_hex, group_id_hex, request_id, sender_slot_hex, \
     content_json, created_at, received_at";
@@ -414,7 +416,8 @@ fn decode_coordinator_row(
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
-        updated_at: i64_to_u64(row.get::<_, i64>(19).storage()?)?,
+        active_offers_json: row.get(19).storage()?,
+        updated_at: i64_to_u64(row.get::<_, i64>(20).storage()?)?,
     })
 }
 
@@ -571,7 +574,7 @@ fn put_sibling_recovery_coordinator_state_conn(
         &format!(
             "INSERT INTO sibling_recovery_coordinator_state ({COORDINATOR_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(group_id_hex, requester_slot_hex) DO UPDATE SET
                  last_request_id = excluded.last_request_id,
                  last_probe_epoch = excluded.last_probe_epoch,
@@ -590,6 +593,7 @@ fn put_sibling_recovery_coordinator_state_conn(
                  delta_history_queued = excluded.delta_history_queued,
                  pending_grant_json = excluded.pending_grant_json,
                  pending_grant_expires_at = excluded.pending_grant_expires_at,
+                 active_offers_json = excluded.active_offers_json,
                  updated_at = excluded.updated_at"
         ),
         params![
@@ -627,6 +631,7 @@ fn put_sibling_recovery_coordinator_state_conn(
                 .pending_grant_expires_at
                 .map(u64_to_i64)
                 .transpose()?,
+            record.active_offers_json,
             u64_to_i64(record.updated_at)?,
         ],
     )
@@ -1240,6 +1245,7 @@ mod tests {
             delta_history_queued: false,
             pending_grant_json: None,
             pending_grant_expires_at: None,
+            active_offers_json: "[]".into(),
             updated_at: 1_700_000_010,
         };
         app.put_sibling_recovery_coordinator_state(&coord).unwrap();
@@ -1331,6 +1337,7 @@ mod tests {
             delta_history_queued: false,
             pending_grant_json: None,
             pending_grant_expires_at: None,
+            active_offers_json: "[]".into(),
             updated_at: 1_000,
         };
         assert!(
