@@ -467,18 +467,45 @@ impl AppClient {
     }
 
     /// Whether post-join history collection has work: a collection in
-    /// progress, or a group whose post-join fetch or catch-up is still open.
-    /// One read; a failed read counts as owed (mdk#2923). Nothing is owed
-    /// while cursors are frozen or maintenance is paused, since the advance
-    /// then holds and fetches nothing.
+    /// progress, or a projected candidate group whose post-join fetch or
+    /// catch-up is still open and not already cached as skipped (terminal or
+    /// unrecoverable). One read; a failed read counts as owed (mdk#2923).
+    /// Nothing is owed while cursors are frozen or maintenance is paused,
+    /// since the advance then holds and fetches nothing.
     pub(crate) fn post_join_owed(&self) -> bool {
         if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
             || self.runtime.maintenance_is_paused()
         {
             return false;
         }
-        self.history_recovery.has_post_join_collections()
-            || self.engine_storage.post_join_work_owed().unwrap_or(true)
+        if self.history_recovery.has_post_join_collections() {
+            return true;
+        }
+        let Ok(candidate_ids) = self.runtime.owed_post_join_group_ids() else {
+            return true;
+        };
+        let projected_candidates: Vec<cgka_traits::GroupId> = candidate_ids
+            .into_iter()
+            .filter(|group_id| self.is_post_join_projected(group_id))
+            .collect();
+        if projected_candidates.is_empty() {
+            return false;
+        }
+        let skipped = self.history_recovery.post_join_skipped_groups();
+        if skipped.is_empty() {
+            return true;
+        }
+        let generations = self
+            .runtime
+            .group_change_generations(projected_candidates.iter());
+        projected_candidates
+            .into_iter()
+            .zip(generations)
+            .any(|(group_id, generation)| {
+                !skipped
+                    .get(&group_id)
+                    .is_some_and(|stamp| generation.state.unchanged_since(stamp))
+            })
     }
 
     /// Flush recovery observations at a recovery seam: synchronize native

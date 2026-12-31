@@ -14,7 +14,178 @@ use cgka_traits::transport::TransportEnvelope;
 use cgka_traits::types::{GroupId, MessageId};
 use rusqlite::{OptionalExtension, params};
 
+macro_rules! owed_post_join_maintenance_where {
+    () => {
+        "CASE
+            WHEN instr(record, X'00') != 0
+              OR COALESCE(json_valid(CAST(record AS TEXT)), 0) = 0 THEN 1
+            WHEN json_type(CAST(record AS TEXT)) = 'object'
+              AND json_type(CAST(record AS TEXT), '$.group_id') = 'array'
+              AND json_type(CAST(record AS TEXT), '$.periodic_enrolled') IN ('true', 'false')
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.enrolled_at'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.enrolled_at') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.enrolled_at')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.enrolled_at') >= 0))
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.last_own_leaf_rotation_at'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.last_own_leaf_rotation_at') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.last_own_leaf_rotation_at')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.last_own_leaf_rotation_at') >= 0))
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.next_periodic_rotation_at'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.next_periodic_rotation_at') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.next_periodic_rotation_at')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.next_periodic_rotation_at') >= 0))
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.leaf_refresh_due_at'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.leaf_refresh_due_at') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.leaf_refresh_due_at')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.leaf_refresh_due_at') >= 0))
+              AND COALESCE(json_type(CAST(record AS TEXT), '$.reinit_request'), 'null') IN ('null', 'object')
+              AND COALESCE(json_type(CAST(record AS TEXT), '$.reinit_candidates'), 'array') = 'array'
+              AND COALESCE(json_type(CAST(record AS TEXT), '$.reinit_auto_upgrade'), 'null') IN ('null', 'object')
+              AND (
+                  COALESCE(json_type(CAST(record AS TEXT), '$.post_join_history'), 'null') = 'null'
+                  OR (
+                      json_type(CAST(record AS TEXT), '$.post_join_history') = 'object'
+                      AND json_type(CAST(record AS TEXT), '$.post_join_history.obligation_id') = 'array'
+                      AND (COALESCE(json_type(CAST(record AS TEXT), '$.post_join_history.deadline_at'), 'null') = 'null'
+                           OR (json_type(CAST(record AS TEXT), '$.post_join_history.deadline_at') = 'integer'
+                               AND typeof(json_extract(CAST(record AS TEXT), '$.post_join_history.deadline_at')) = 'integer'
+                               AND json_extract(CAST(record AS TEXT), '$.post_join_history.deadline_at') >= 0))
+                      AND json_type(CAST(record AS TEXT), '$.post_join_history.completion') = 'object'
+                      AND json_extract(CAST(record AS TEXT), '$.post_join_history.completion.outcome')
+                          IN ('fetched', 'deadline_expired')
+                      AND json_type(CAST(record AS TEXT), '$.post_join_history.completion.completed_at_ms') = 'integer'
+                      AND typeof(json_extract(CAST(record AS TEXT), '$.post_join_history.completion.completed_at_ms')) = 'integer'
+                      AND json_extract(CAST(record AS TEXT), '$.post_join_history.completion.completed_at_ms') >= 0
+                  )
+              )
+            THEN 0
+            ELSE 1
+         END = 1"
+    };
+}
+
+macro_rules! owed_post_join_obligations_where {
+    () => {
+        "CASE
+            WHEN instr(record, X'00') != 0
+              OR COALESCE(json_valid(CAST(record AS TEXT)), 0) = 0 THEN 1
+            WHEN json_type(CAST(record AS TEXT)) = 'object'
+              AND json_type(CAST(record AS TEXT), '$.id') = 'array'
+              AND json_type(CAST(record AS TEXT), '$.group_id') = 'array'
+              AND json_type(CAST(record AS TEXT), '$.created_at') = 'integer'
+              AND typeof(json_extract(CAST(record AS TEXT), '$.created_at')) = 'integer'
+              AND json_extract(CAST(record AS TEXT), '$.created_at') >= 0
+              AND json_type(CAST(record AS TEXT), '$.sampled_jitter_ms') = 'integer'
+              AND typeof(json_extract(CAST(record AS TEXT), '$.sampled_jitter_ms')) = 'integer'
+              AND json_extract(CAST(record AS TEXT), '$.sampled_jitter_ms') >= 0
+              AND json_type(CAST(record AS TEXT), '$.attempt_count') = 'integer'
+              AND json_extract(CAST(record AS TEXT), '$.attempt_count') BETWEEN 0 AND 4294967295
+              AND json_type(CAST(record AS TEXT), '$.semantic_rearm_count') = 'integer'
+              AND json_extract(CAST(record AS TEXT), '$.semantic_rearm_count') BETWEEN 0 AND 4294967295
+              AND COALESCE(json_type(CAST(record AS TEXT), '$.overdue'), 'false') IN ('true', 'false')
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.operational_target_at'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.operational_target_at') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.operational_target_at')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.operational_target_at') >= 0))
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.eose_deadline_at'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.eose_deadline_at') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.eose_deadline_at')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.eose_deadline_at') >= 0))
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.grace_until'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.grace_until') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.grace_until')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.grace_until') >= 0))
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.quiet_since'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.quiet_since') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.quiet_since')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.quiet_since') >= 0))
+              AND (COALESCE(json_type(CAST(record AS TEXT), '$.not_before'), 'null') = 'null'
+                   OR (json_type(CAST(record AS TEXT), '$.not_before') = 'integer'
+                       AND typeof(json_extract(CAST(record AS TEXT), '$.not_before')) = 'integer'
+                       AND json_extract(CAST(record AS TEXT), '$.not_before') >= 0))
+              AND COALESCE(json_type(CAST(record AS TEXT), '$.own_leaf_baseline_hash'), 'null')
+                  IN ('null', 'array')
+              AND COALESCE(json_type(CAST(record AS TEXT), '$.last_failure_code'), 'null')
+                  IN ('null', 'text')
+              AND (
+                  (json_extract(CAST(record AS TEXT), '$.trigger') = 'post_join'
+                   AND json_extract(CAST(record AS TEXT), '$.phase') IN (
+                       'grace', 'quiet', 'jitter', 'overdue', 'paused',
+                       'clock_skew_blocked', 'pending_publication', 'fanout',
+                       'retry', 'superseded_by_convergence', 'complete', 'failed'
+                   ))
+                  OR (json_extract(CAST(record AS TEXT), '$.trigger') IN ('periodic', 'manual')
+                      AND json_extract(CAST(record AS TEXT), '$.phase') IN (
+                          'catch_up', 'eose_timeout', 'grace', 'quiet', 'jitter',
+                          'overdue', 'paused', 'clock_skew_blocked',
+                          'pending_publication', 'fanout', 'retry',
+                          'superseded_by_convergence', 'complete', 'failed'
+                      ))
+              )
+            THEN 0
+            ELSE 1
+         END = 1"
+    };
+}
+
 impl SqliteAccountStorage {
+    /// Group ids whose `cgka_group_maintenance` row holds an owed
+    /// `post_join_history` fetch (`completion` is `None`) or whose
+    /// `cgka_maintenance_obligations` row holds an open `PostJoin` obligation
+    /// (`CatchUp` or `EoseTimeout`), plus any group whose row fails SQLite's
+    /// top-level JSON structural check (NUL bytes, malformed JSON, non-object,
+    /// unknown trigger/phase, or missing/wrong-typed required top-level fields)
+    /// so callers still surface decode errors for eligible projected groups
+    /// without decoding healthy unrelated rows. SQLite checks top-level field
+    /// presence/types and exact signed-64-bit integer bounds rather than
+    /// recursively validating byte-array elements or unrelated nested optional
+    /// sub-structs.
+    #[doc(hidden)]
+    pub fn list_owed_post_join_group_ids(&self) -> StorageResult<Vec<GroupId>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare_cached(concat!(
+                "SELECT group_id FROM cgka_group_maintenance WHERE ",
+                owed_post_join_maintenance_where!(),
+                " UNION SELECT group_id FROM cgka_maintenance_obligations WHERE ",
+                owed_post_join_obligations_where!(),
+                " ORDER BY group_id",
+            ))
+            .storage()?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .storage()?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(GroupId::new(row.storage()?));
+        }
+        Ok(out)
+    }
+
+    /// Whether `group_id` owes post-join work: a `cgka_group_maintenance` row
+    /// with an incomplete `post_join_history` fetch, an open `PostJoin`
+    /// obligation (`CatchUp`/`EoseTimeout`) in `cgka_maintenance_obligations`,
+    /// or a structurally unreadable row on either table for `group_id`.
+    ///
+    /// Scoped to `group_id` via `cgka_group_maintenance`'s primary key and
+    /// `cgka_maintenance_obligations_group_idx`, avoiding an account-wide scan.
+    #[doc(hidden)]
+    pub fn group_has_owed_post_join(&self, group_id: &GroupId) -> StorageResult<bool> {
+        self.lock()?
+            .query_row_cached(
+                concat!(
+                    "SELECT EXISTS(SELECT 1 FROM cgka_group_maintenance WHERE group_id = ?1 AND ",
+                    owed_post_join_maintenance_where!(),
+                    ") OR EXISTS(SELECT 1 FROM cgka_maintenance_obligations WHERE group_id = ?1 AND ",
+                    owed_post_join_obligations_where!(),
+                    ")",
+                ),
+                params![group_id.as_slice()],
+                |row| row.get(0),
+            )
+            .storage()
+    }
+
     /// The worker reads these records on almost every turn and they rarely
     /// change, while decoding the KeyPackages in one costs far more than
     /// comparing it. The comparison is with the row itself, so a rollback or
@@ -550,16 +721,13 @@ impl SqliteAccountStorage {
     pub fn post_join_work_owed(&self) -> StorageResult<bool> {
         self.lock()?
             .query_row_cached(
-                "SELECT EXISTS(
-                     SELECT 1 FROM cgka_group_maintenance
-                      WHERE json_type(CAST(record AS TEXT), '$.post_join_history') = 'object'
-                        AND coalesce(json_type(CAST(record AS TEXT),
-                                '$.post_join_history.completion'), 'null') = 'null')
-                 OR EXISTS(
-                     SELECT 1 FROM cgka_maintenance_obligations
-                      WHERE json_extract(CAST(record AS TEXT), '$.trigger') = 'post_join'
-                        AND json_extract(CAST(record AS TEXT), '$.phase')
-                            IN ('catch_up', 'eose_timeout'))",
+                concat!(
+                    "SELECT EXISTS(SELECT 1 FROM cgka_group_maintenance WHERE ",
+                    owed_post_join_maintenance_where!(),
+                    ") OR EXISTS(SELECT 1 FROM cgka_maintenance_obligations WHERE ",
+                    owed_post_join_obligations_where!(),
+                    ")",
+                ),
                 [],
                 |row| row.get(0),
             )
@@ -928,6 +1096,251 @@ mod tests {
         store.delete_group(&gid(1)).unwrap();
         assert_eq!(store.group_maintenance(&gid(1)).unwrap(), None);
         assert!(store.list_maintenance_obligations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_owed_post_join_group_ids_filters_to_incomplete_post_join_fetches() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        for group in 1..=21 {
+            store.put_group(&sample_group(gid(group), 0, 0)).unwrap();
+        }
+        store
+            .put_group_maintenance(&GroupMaintenanceState {
+                post_join_history: None,
+                ..enrolled(gid(1))
+            })
+            .unwrap();
+        store
+            .put_group_maintenance(&GroupMaintenanceState {
+                post_join_history: Some(PostJoinHistoryFetch::new(mid(2))),
+                ..enrolled(gid(2))
+            })
+            .unwrap();
+        store
+            .put_group_maintenance(&GroupMaintenanceState {
+                post_join_history: Some(completed_fetch()),
+                ..enrolled(gid(3))
+            })
+            .unwrap();
+        // Row 4: non-JSON blob bytes must be returned so callers still surface
+        // decode errors without SQLite failing on `json_type`.
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_group_maintenance (group_id, record) VALUES (?1, ?2)",
+                params![gid(4).as_slice(), b"\xff\x00not-json".as_slice()],
+            )
+            .unwrap();
+        // Rows 5-19 exercise `cgka_maintenance_obligations` and structural
+        // validation on both tables: only open PostJoin obligations (CatchUp /
+        // EoseTimeout) and structurally unreadable/malformed rows become
+        // candidates; valid unrelated triggers and post-EOSE phases are skipped.
+        store
+            .put_maintenance_obligation(&MaintenanceObligation {
+                group_id: gid(5),
+                trigger: MaintenanceTrigger::PostJoin,
+                phase: MaintenancePhase::CatchUp,
+                ..obligation(mid(5))
+            })
+            .unwrap();
+        store
+            .put_maintenance_obligation(&MaintenanceObligation {
+                group_id: gid(6),
+                trigger: MaintenanceTrigger::PostJoin,
+                phase: MaintenancePhase::EoseTimeout,
+                ..obligation(mid(6))
+            })
+            .unwrap();
+        store
+            .put_maintenance_obligation(&MaintenanceObligation {
+                group_id: gid(7),
+                trigger: MaintenanceTrigger::PostJoin,
+                phase: MaintenancePhase::Grace,
+                ..obligation(mid(7))
+            })
+            .unwrap();
+        store
+            .put_maintenance_obligation(&MaintenanceObligation {
+                group_id: gid(8),
+                trigger: MaintenanceTrigger::Periodic,
+                phase: MaintenancePhase::CatchUp,
+                ..obligation(mid(8))
+            })
+            .unwrap();
+        store
+            .put_maintenance_obligation(&MaintenanceObligation {
+                group_id: gid(9),
+                trigger: MaintenanceTrigger::Manual,
+                phase: MaintenancePhase::Quiet,
+                ..obligation(mid(9))
+            })
+            .unwrap();
+        store
+            .put_maintenance_obligation(&MaintenanceObligation {
+                group_id: gid(13),
+                trigger: MaintenanceTrigger::PostJoin,
+                phase: MaintenancePhase::Complete,
+                ..obligation(mid(13))
+            })
+            .unwrap();
+        {
+            let conn = store.lock().unwrap();
+            // Row 10: corrupt non-JSON bytes in cgka_maintenance_obligations.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 100, ?3)",
+                params![
+                    mid(10).as_slice(),
+                    gid(10).as_slice(),
+                    b"\xff\x00not-json".as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 11: valid JSON with an unknown PostJoin phase.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 101, ?3)",
+                params![
+                    mid(11).as_slice(),
+                    gid(11).as_slice(),
+                    br#"{"trigger":"post_join","phase":"bogus"}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 12: valid JSON with an unknown trigger.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 102, ?3)",
+                params![
+                    mid(12).as_slice(),
+                    gid(12).as_slice(),
+                    br#"{"trigger":"unknown","phase":"quiet"}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 14: PostJoin tagged `complete` but missing required fields
+            // must still be selected so the decoder surfaces the decode error.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 103, ?3)",
+                params![
+                    mid(14).as_slice(),
+                    gid(14).as_slice(),
+                    br#"{"trigger":"post_join","phase":"complete"}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 15: Periodic obligation missing required fields.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 104, ?3)",
+                params![
+                    mid(15).as_slice(),
+                    gid(15).as_slice(),
+                    br#"{"trigger":"periodic","phase":"quiet"}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 16: JSON `null` in cgka_maintenance_obligations is unreadable
+            // for `MaintenanceObligation`.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 105, ?3)",
+                params![mid(16).as_slice(), gid(16).as_slice(), b"null".as_slice()],
+            )
+            .unwrap();
+            // Row 17: PostJoin complete obligation with invalid negative attempt_count.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 106, ?3)",
+                params![
+                    mid(17).as_slice(),
+                    gid(17).as_slice(),
+                    br#"{"id":[17],"group_id":[17],"trigger":"post_join","phase":"complete","created_at":10,"sampled_jitter_ms":0,"attempt_count":-1,"semantic_rearm_count":0}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 18: cgka_group_maintenance missing required top-level fields.
+            conn.execute(
+                "INSERT INTO cgka_group_maintenance (group_id, record) VALUES (?1, ?2)",
+                params![
+                    gid(18).as_slice(),
+                    br#"{"post_join_history":null}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 19: cgka_group_maintenance with completion object missing
+            // required `outcome` and `completed_at_ms`.
+            conn.execute(
+                "INSERT INTO cgka_group_maintenance (group_id, record) VALUES (?1, ?2)",
+                params![
+                    gid(19).as_slice(),
+                    br#"{"group_id":[19],"periodic_enrolled":true,"post_join_history":{"obligation_id":[19],"completion":{}}}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 20: PostJoin complete obligation with u64-overflowing
+            // `sampled_jitter_ms` (`u64::MAX + 1`). SQLite's `json_type` still
+            // reports `'integer'`, while `typeof(json_extract(...))` widens to
+            // `'real'`, so the row must stay selected and surface the Rust
+            // decode error.
+            conn.execute(
+                "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+                 VALUES (?1, ?2, 107, ?3)",
+                params![
+                    mid(20).as_slice(),
+                    gid(20).as_slice(),
+                    br#"{"id":[20],"group_id":[20],"trigger":"post_join","phase":"complete","created_at":10,"sampled_jitter_ms":18446744073709551616,"attempt_count":0,"semantic_rearm_count":0}"#.as_slice()
+                ],
+            )
+            .unwrap();
+            // Row 21: cgka_group_maintenance completed fetch with
+            // u64-overflowing `completed_at_ms` (`u64::MAX + 1`).
+            conn.execute(
+                "INSERT INTO cgka_group_maintenance (group_id, record) VALUES (?1, ?2)",
+                params![
+                    gid(21).as_slice(),
+                    br#"{"group_id":[21],"periodic_enrolled":true,"post_join_history":{"obligation_id":[21],"completion":{"outcome":"fetched","completed_at_ms":18446744073709551616}}}"#.as_slice()
+                ],
+            )
+            .unwrap();
+        }
+
+        let expected = vec![
+            gid(2),
+            gid(4),
+            gid(5),
+            gid(6),
+            gid(10),
+            gid(11),
+            gid(12),
+            gid(14),
+            gid(15),
+            gid(16),
+            gid(17),
+            gid(18),
+            gid(19),
+            gid(20),
+            gid(21),
+        ];
+        assert_eq!(store.list_owed_post_join_group_ids().unwrap(), expected);
+        for group in 1..=21 {
+            let group_id = gid(group);
+            assert_eq!(
+                store.group_has_owed_post_join(&group_id).unwrap(),
+                expected.contains(&group_id),
+                "group_has_owed_post_join parity mismatch for group {group}"
+            );
+        }
+        assert!(
+            !store.group_has_owed_post_join(&gid(22)).unwrap(),
+            "absent group must report no owed post-join work"
+        );
+        assert!(
+            store.post_join_work_owed().unwrap(),
+            "post_join_work_owed must not error on unreadable obligation blobs"
+        );
     }
 
     enum Destination {

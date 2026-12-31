@@ -1088,6 +1088,14 @@ impl AccountDeviceSession {
         Ok(self.storage.list_maintenance_obligations()?)
     }
 
+    pub(crate) fn owed_post_join_group_ids(&self) -> SessionResult<Vec<GroupId>> {
+        Ok(self.storage.list_owed_post_join_group_ids()?)
+    }
+
+    pub(crate) fn group_has_owed_post_join(&self, group_id: &GroupId) -> SessionResult<bool> {
+        Ok(self.storage.group_has_owed_post_join(group_id)?)
+    }
+
     pub fn maintenance_obligations_for_group(
         &self,
         group_id: &GroupId,

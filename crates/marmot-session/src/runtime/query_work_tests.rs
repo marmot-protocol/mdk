@@ -577,3 +577,221 @@ async fn welcome_outcomes_only_read_selected_expired_fanouts() {
     sender.abandon_welcome_publish_task(&[messages[3].id.clone()]);
     drop(task);
 }
+
+#[tokio::test]
+async fn maintenance_due_loads_group_maintenance_rows_at_most_once_across_obligations() {
+    let mut runtime = query_runtime(b"query-maintenance-due-cache");
+    let mut peer_a = query_runtime(b"query-maintenance-due-peer-a");
+    let mut peer_b = query_runtime(b"query-maintenance-due-peer-b");
+    let kp_a = peer_a.session.fresh_key_package().await.unwrap();
+    let kp_b = peer_b.session.fresh_key_package().await.unwrap();
+    let group_a = unit_create_group_with_member(&mut runtime.session, "due-a", kp_a)
+        .await
+        .group_id;
+    let group_b = unit_create_group_with_member(&mut runtime.session, "due-b", kp_b)
+        .await
+        .group_id;
+
+    for (idx, group_id) in [&group_a, &group_b].into_iter().enumerate() {
+        runtime
+            .session
+            .put_maintenance_obligation(&MaintenanceObligation {
+                id: cgka_traits::MessageId::new(vec![0x40 + idx as u8; 32]),
+                group_id: group_id.clone(),
+                trigger: MaintenanceTrigger::Periodic,
+                phase: MaintenancePhase::Retry,
+                created_at: Timestamp(1_000),
+                operational_target_at: None,
+                overdue: false,
+                eose_deadline_at: None,
+                grace_until: None,
+                quiet_since: None,
+                own_leaf_baseline_hash: None,
+                sampled_jitter_ms: 0,
+                not_before: None,
+                attempt_count: 0,
+                semantic_rearm_count: 0,
+                last_failure_code: None,
+            })
+            .unwrap();
+    }
+
+    let trace = SessionQueryTrace::start(&runtime.session.storage);
+    let due = runtime.maintenance_due(&[]).unwrap();
+    assert!(due.retry_while_owed);
+    assert_eq!(trace.count("select record from cgka_transport_fanout"), 1);
+    assert_eq!(trace.count("from cgka_commit_refusals"), 1);
+}
+
+#[tokio::test]
+async fn sibling_recovery_welcome_scans_filter_out_openmls_wire_rows() {
+    use cgka_traits::message::{MessageRecord, StoredMessagePayload};
+    use cgka_traits::transport::{TransportEnvelope, TransportSource};
+
+    let mut sender = query_runtime(b"query-sibling-recovery-scan");
+    let mut peer = query_runtime(b"query-sibling-recovery-peer");
+    let kp = peer.session.fresh_key_package().await.unwrap();
+    let group_id = unit_create_group_with_member(&mut sender.session, "sr-scan", kp)
+        .await
+        .group_id;
+
+    let storage = sender.session.storage.clone();
+    // Seed OpenMLS wire rows (which NoOpenMlsMessage must exclude in SQL).
+    let mut wire_bytes = vec![0x00, 0x01, 0x00, 0x02, 4, 1, 2, 3, 4];
+    wire_bytes.extend(1_u64.to_be_bytes());
+    wire_bytes.push(1); // application
+    wire_bytes.push(0);
+    wire_bytes.extend([4, 9, 9, 9, 9, 4, 7, 7, 7, 7]);
+    for i in 1..=5_u8 {
+        storage
+            .put_message(&MessageRecord {
+                id: cgka_traits::MessageId::new(vec![0xA0 + i; 32]),
+                group_id: group_id.clone(),
+                epoch: EpochId(1),
+                state: MessageState::Sent,
+                payload: StoredMessagePayload::openmls_wire(TransportMessage {
+                    id: cgka_traits::MessageId::new(vec![0xA0 + i; 32]),
+                    payload: wire_bytes.clone(),
+                    timestamp: Timestamp(100),
+                    causal_deps: vec![],
+                    source: TransportSource("test".into()),
+                    envelope: TransportEnvelope::GroupMessage {
+                        transport_group_id: vec![1; 32],
+                    },
+                })
+                .encode()
+                .unwrap(),
+                deferred_peel: None,
+            })
+            .unwrap();
+    }
+
+    let origin_commit_id = cgka_traits::MessageId::new(vec![0x55; 32]);
+    storage
+        .put_message(&MessageRecord {
+            id: cgka_traits::MessageId::new(vec![0xB1; 32]),
+            group_id: group_id.clone(),
+            epoch: EpochId(1),
+            state: MessageState::Sent,
+            payload: StoredMessagePayload::staged_sibling_recovery_welcome(
+                vec![0x11; 42],
+                origin_commit_id.clone(),
+                vec![0x22; 32],
+                Timestamp(1_000),
+            )
+            .encode()
+            .unwrap(),
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let trace = SessionQueryTrace::start(&storage);
+    assert_eq!(
+        sender
+            .session
+            .staged_sibling_recovery_welcome_bytes(&group_id, &origin_commit_id, Timestamp(500))
+            .unwrap(),
+        Some(42)
+    );
+    assert_eq!(
+        trace.count("openmls_content in"),
+        1,
+        "staged sibling-recovery Welcome scan must use NoOpenMlsMessage"
+    );
+}
+
+#[tokio::test]
+async fn group_rejoin_status_uses_keyed_recipient_lookup_without_scanning_coordinator_rows() {
+    use cgka_traits::group_recovery::{GroupRecoveryBody, GroupRecoveryMessage};
+    use cgka_traits::storage::GroupStorage;
+    use storage_sqlite::{GroupRecoveryPhase, GroupRecoveryRecord, GroupRecoveryRole};
+
+    let mut runtime = query_runtime(b"query-rejoin-keyed");
+    let mut peer = query_runtime(b"query-rejoin-keyed-peer");
+    let kp = peer.session.fresh_key_package().await.unwrap();
+    let group_id = unit_create_group_with_member(&mut runtime.session, "rejoin-keyed", kp)
+        .await
+        .group_id;
+
+    let storage = runtime.session.storage.clone();
+    let mut group = runtime.session.group_record(&group_id).unwrap();
+    group.unrecoverable = true;
+    storage.put_group_keeping_roster(&group).unwrap();
+
+    storage
+        .put_group_recovery(&GroupRecoveryRecord {
+            group_id: group_id.clone(),
+            request_id: [0x10; 32],
+            role: GroupRecoveryRole::Recipient,
+            peer: peer.self_id(),
+            leaf_index: 0,
+            local_state_token: Some([0x20; 32]),
+            expires_at: 10_000,
+            retry_at: 500,
+            attempts: 1,
+            total_attempts: 3,
+            candidate_set_hash: None,
+            native_epoch: None,
+            observed_epoch: None,
+            remote_rearmed: false,
+            commit_started_at: None,
+            phase: GroupRecoveryPhase::Parked,
+            message: GroupRecoveryMessage {
+                group_id: group_id.clone(),
+                request_id: [0x10; 32],
+                expires_at: 10_000,
+                body: GroupRecoveryBody::Request {
+                    device_key_hash: [0x30; 32],
+                },
+            },
+            outbound: None,
+            commit_id: None,
+        })
+        .unwrap();
+    // Corrupt coordinator row would fail full-table list_group_recoveries decode.
+    storage
+        .put_group_recovery(&GroupRecoveryRecord {
+            group_id: group_id.clone(),
+            request_id: [0x11; 32],
+            role: GroupRecoveryRole::Coordinator,
+            peer: peer.self_id(),
+            leaf_index: 1,
+            local_state_token: None,
+            expires_at: 10_000,
+            retry_at: 500,
+            attempts: 1,
+            total_attempts: 1,
+            candidate_set_hash: None,
+            native_epoch: None,
+            observed_epoch: None,
+            remote_rearmed: false,
+            commit_started_at: None,
+            phase: GroupRecoveryPhase::Publishing,
+            message: GroupRecoveryMessage {
+                group_id: group_id.clone(),
+                request_id: [0x11; 32],
+                expires_at: 10_000,
+                body: GroupRecoveryBody::Request {
+                    device_key_hash: [0x31; 32],
+                },
+            },
+            outbound: None,
+            commit_id: None,
+        })
+        .unwrap();
+    storage
+        .execute_batch_for_test("UPDATE cgka_group_rejoin SET record = X'00' WHERE role = 1")
+        .unwrap();
+
+    let trace = SessionQueryTrace::start(&storage);
+    assert_eq!(
+        runtime.group_rejoin_status(&group_id).unwrap(),
+        GroupRejoinStatus::Parked { attempts: 3 }
+    );
+    assert_eq!(trace.count("from cgka_group_rejoin"), 1);
+    assert_eq!(
+        trace.count("where group_id = ?1 and role = 0"),
+        1,
+        "group_rejoin_status must hit cgka_group_rejoin_recipient_idx"
+    );
+}

@@ -399,12 +399,13 @@ impl AppClient {
         let storage = self.history_storage()?;
         let mut sent = 0;
         let mut first_error = None;
+        let mut held = None;
         for owed in storage.unsent_history_deliveries()? {
             // One going through Blossom is the upload's.
             if owed.blossom_due_at.is_some() {
                 continue;
             }
-            match self.history_settings_ready(&exchange, &owed) {
+            match self.history_settings_ready(&exchange, &owed, &mut held) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
@@ -431,10 +432,11 @@ impl AppClient {
                 Err(error) => return Err(error),
             };
             for event in events {
-                if !self
+                let delivered = self
                     .send_history_delivery(&storage, &exchange, &owed, event)
-                    .await?
-                {
+                    .await?;
+                held = None;
+                if !delivered {
                     return first_error.map_or(Ok(()), Err);
                 }
                 sent += 1;
@@ -476,11 +478,12 @@ impl AppClient {
         &mut self,
         exchange: &Exchange,
         owed: &OwedHistoryDelivery,
+        held: &mut Option<Vec<GroupId>>,
     ) -> Result<bool, AppError> {
         let Ok(slot) = device_slot(&owed.receiver_slot_hex) else {
             return Ok(true);
         };
-        self.device_setting_ready(exchange, &slot, |settings| settings.bring_history)
+        self.device_setting_ready(exchange, &slot, held, |settings| settings.bring_history)
     }
 
     /// Who `owed` goes to and for which chat: the receiver, while it is a
@@ -741,8 +744,9 @@ impl AppClient {
             let retry_at = blossom_retry_at(now, owed.blossom_attempts);
             storage.defer_blossom_history_delivery(owed, retry_at)
         };
+        let mut held = None;
         for owed in storage.due_blossom_history_deliveries(now)? {
-            match self.history_settings_ready(&exchange, &owed) {
+            match self.history_settings_ready(&exchange, &owed, &mut held) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
@@ -845,7 +849,8 @@ impl AppClient {
         let Some(exchange) = self.tagged_history_exchange()? else {
             return Err(AppError::DeviceGroupRefused("not_trusted_device_group"));
         };
-        if !self.history_settings_ready(&exchange, owed)? {
+        let mut held = None;
+        if !self.history_settings_ready(&exchange, owed, &mut held)? {
             // The upload completed, but its new carrier can wait. Keep the
             // ordinary debt and retry/expiry policy; no sent outcome is held.
             return Ok(());

@@ -69,6 +69,18 @@ fn recipient_recovery_needs_immediate_replacement(record: &Record, state: &Recip
             && record.total_attempts < MAX_RECIPIENT_ATTEMPTS)
 }
 
+fn group_rejoin_status_from_record(record: Option<&Record>) -> GroupRejoinStatus {
+    match record {
+        Some(record) if record.phase == Phase::Parked => GroupRejoinStatus::Parked {
+            attempts: record.total_attempts,
+        },
+        Some(record) => GroupRejoinStatus::Pending {
+            attempts: record.total_attempts,
+        },
+        None => GroupRejoinStatus::Inactive,
+    }
+}
+
 impl<A, R, K> AccountDeviceRuntime<A, R, K>
 where
     A: TransportAdapter,
@@ -107,18 +119,33 @@ where
             return Ok(GroupRejoinStatus::Inactive);
         }
         let record = self
-            .recovery_records()?
-            .into_iter()
-            .find(|record| record.role == Role::Recipient && &record.group_id == group_id);
-        Ok(match record {
-            Some(record) if record.phase == Phase::Parked => GroupRejoinStatus::Parked {
-                attempts: record.total_attempts,
-            },
-            Some(record) => GroupRejoinStatus::Pending {
-                attempts: record.total_attempts,
-            },
-            None => GroupRejoinStatus::Inactive,
-        })
+            .session
+            .storage
+            .recipient_group_recovery(group_id)
+            .map_err(SessionError::from)?;
+        Ok(group_rejoin_status_from_record(record.as_ref()))
+    }
+
+    /// Bulk-read durable recipient recovery statuses indexed by group id
+    /// without decoding coordinator rows. Callers still enforce per-group
+    /// `unrecoverable && !is_terminal()` gating.
+    #[doc(hidden)]
+    pub fn recipient_group_rejoin_statuses(
+        &self,
+    ) -> AccountResult<HashMap<GroupId, GroupRejoinStatus>> {
+        let mut statuses = HashMap::new();
+        for record in self
+            .session
+            .storage
+            .list_recipient_group_recoveries()
+            .map_err(SessionError::from)?
+        {
+            statuses.insert(
+                record.group_id.clone(),
+                group_rejoin_status_from_record(Some(&record)),
+            );
+        }
+        Ok(statuses)
     }
 
     /// Explicit user retry starts a fresh bounded episode, owned by this runtime.
@@ -128,11 +155,13 @@ where
             return Ok(GroupRejoinStatus::Inactive);
         }
         let now = self.wall_clock.now().0;
-        let old = self.recovery_records()?;
-        let live = old.iter().find(|record| {
-            record.role == Role::Recipient
-                && &record.group_id == group_id
-                && record.expires_at > now
+        let existing = self
+            .session
+            .storage
+            .recipient_group_recovery(group_id)
+            .map_err(SessionError::from)?;
+        let live = existing.as_ref().filter(|record| {
+            record.expires_at > now
                 && matches!(
                     record.phase,
                     Phase::Request | Phase::Challenge | Phase::Grant | Phase::AwaitWelcome
@@ -161,13 +190,12 @@ where
                 record
             }
         };
-        if !old
-            .iter()
-            .any(|previous| previous.role == Role::Recipient && &previous.group_id == group_id)
-            && old
-                .iter()
-                .filter(|previous| previous.role == Role::Recipient)
-                .count()
+        if existing.is_none()
+            && self
+                .session
+                .storage
+                .count_recipient_group_recoveries()
+                .map_err(SessionError::from)?
                 >= MAX_RECIPIENT_JOBS
         {
             return Err(SessionError::from(StorageError::Capacity(
@@ -178,14 +206,8 @@ where
         self.session
             .storage
             .with_transaction(|storage| {
-                for previous in &old {
-                    if previous.role == Role::Recipient && &previous.group_id == group_id {
-                        storage.delete_group_recovery(
-                            group_id,
-                            previous.role,
-                            &previous.request_id,
-                        )?;
-                    }
+                if let Some(previous) = &existing {
+                    storage.delete_group_recovery(group_id, previous.role, &previous.request_id)?;
                 }
                 storage.put_group_recovery(&record)
             })
@@ -222,7 +244,7 @@ where
         let records = self.recovery_records()?;
         let mut next = None::<u64>;
         let mut coordinating = false;
-        let mut recipient_count = 0usize;
+        let mut recipient_groups = HashSet::new();
         for record in &records {
             // The run retries a request only before it expires, and never
             // one that is complete, parked or out of attempts.
@@ -231,7 +253,7 @@ where
                 && !matches!(record.phase, Phase::Complete | Phase::Parked);
             let at = match record.role {
                 Role::Recipient => {
-                    recipient_count += 1;
+                    recipient_groups.insert(&record.group_id);
                     match self.session.engine.check_group_live(&record.group_id) {
                         Err(EngineError::GroupNotHydrated(_)) => {
                             if record.phase == Phase::Parked {
@@ -296,12 +318,10 @@ where
             };
             next = Some(next.map_or(at, |next| next.min(at)));
         }
-        if !coordinating && recipient_count < MAX_RECIPIENT_JOBS {
+        if !coordinating && recipient_groups.len() < MAX_RECIPIENT_JOBS {
             for group_id in self.session.engine.unrecoverable_group_ids() {
                 if self.sibling_recovery_deferred_groups.contains(&group_id)
-                    || records
-                        .iter()
-                        .any(|record| record.role == Role::Recipient && record.group_id == group_id)
+                    || recipient_groups.contains(&group_id)
                 {
                     continue;
                 }
@@ -581,16 +601,15 @@ where
             }
         }
         records = self.recovery_records()?;
-        let recipient_count = records
+        let recipient_groups: HashSet<GroupId> = records
             .iter()
             .filter(|record| record.role == Role::Recipient)
-            .count();
-        if recipient_count < MAX_RECIPIENT_JOBS {
+            .map(|record| record.group_id.clone())
+            .collect();
+        if recipient_groups.len() < MAX_RECIPIENT_JOBS {
             for group_id in self.session.engine.unrecoverable_group_ids() {
                 if self.sibling_recovery_deferred_groups.contains(&group_id)
-                    || records
-                        .iter()
-                        .any(|record| record.role == Role::Recipient && record.group_id == group_id)
+                    || recipient_groups.contains(&group_id)
                 {
                     continue;
                 }

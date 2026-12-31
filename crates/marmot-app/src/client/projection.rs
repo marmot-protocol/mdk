@@ -383,6 +383,24 @@ impl AppClient {
         Ok(())
     }
 
+    /// Wake the worker's `PostJoin` job when a group enters `state.groups` for
+    /// the first time and already has owed post-join work waiting in storage.
+    fn wake_post_join_if_newly_projected(&mut self, group_id: &GroupId) {
+        if self.post_join_wake_owed
+            || self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+            || self.runtime.maintenance_is_paused()
+        {
+            return;
+        }
+        if self
+            .runtime
+            .group_has_owed_post_join(group_id)
+            .unwrap_or(true)
+        {
+            self.post_join_wake_owed = true;
+        }
+    }
+
     pub(crate) fn refresh_group(&mut self, group_id: &GroupId) {
         if !self.state.groups.contains(group_id) {
             match self.is_device_group(group_id) {
@@ -418,6 +436,9 @@ impl AppClient {
             &projection,
             GroupConfirmationProjection::Preserve,
         );
+        if previous.is_none() {
+            self.wake_post_join_if_newly_projected(group_id);
+        }
         if previous.as_ref() != self.state.groups.get(group_id) {
             self.mark_group_projection_dirty(group_id);
         }
@@ -431,6 +452,9 @@ impl AppClient {
         let (reinit_predecessor, confirmation) =
             self.reinit_confirmation_for_added_group(group_id, previous.as_ref())?;
         add_group(&mut self.state, group_id, &projection, confirmation);
+        if previous.is_none() {
+            self.wake_post_join_if_newly_projected(group_id);
+        }
         if let Some(edge) = reinit_predecessor {
             self.retire_reinitialized_group_push_and_state(&edge.predecessor_group_id)?;
         }
@@ -3411,5 +3435,220 @@ mod reconcile_live_engine_groups_tests {
             !reopened.reconcile_live_engine_groups().unwrap(),
             "a second reconciliation with no MLS drift must not mark the group dirty"
         );
+    }
+
+    /// Regression for #5329: projecting multiple groups for the first time
+    /// (both during `reconcile_live_engine_groups` and `add_group`) must probe
+    /// post-join work with group-scoped `WHERE group_id = ?1` lookups instead
+    /// of scanning `cgka_group_maintenance` / `cgka_maintenance_obligations`
+    /// account-wide, and must short-circuit with zero queries once
+    /// `post_join_wake_owed` is already armed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wake_post_join_if_newly_projected_uses_group_scoped_lookups_and_short_circuits() {
+        use cgka_traits::maintenance::GroupMaintenanceState;
+        use cgka_traits::storage::MaintenanceStorage;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::Mutex;
+
+        static TRACE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        static TRACE_SQL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        fn record_projection_sql(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(stmt, _) = event {
+                TRACE_SQL
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(stmt.sql().to_ascii_lowercase());
+            }
+        }
+
+        struct ProjectionTraceGuard {
+            _serial: tokio::sync::MutexGuard<'static, ()>,
+            storages: Vec<storage_sqlite::SqliteAccountStorage>,
+        }
+
+        impl ProjectionTraceGuard {
+            async fn start(
+                client: &super::AppClient,
+                app_storage: &storage_sqlite::SqliteAccountStorage,
+            ) -> Self {
+                let serial = TRACE_SERIAL.lock().await;
+                TRACE_SQL
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear();
+                let mut storages = vec![client.engine_storage.clone()];
+                if !client.engine_storage.shares_connection_with(app_storage) {
+                    storages.push(app_storage.clone());
+                }
+                for storage in &storages {
+                    storage
+                        .trace_queries_for_test(
+                            TraceEventCodes::SQLITE_TRACE_STMT,
+                            Some(record_projection_sql),
+                        )
+                        .unwrap();
+                }
+                Self {
+                    _serial: serial,
+                    storages,
+                }
+            }
+
+            fn take(&self) -> Vec<String> {
+                std::mem::take(
+                    &mut *TRACE_SQL
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                )
+            }
+        }
+
+        impl Drop for ProjectionTraceGuard {
+            fn drop(&mut self) {
+                for storage in &self.storages {
+                    let _ = storage.trace_queries_for_test(TraceEventCodes::empty(), None);
+                }
+            }
+        }
+
+        fn is_maintenance_post_join_select(sql: &str) -> bool {
+            sql.trim_start().starts_with("select")
+                && (sql.contains("from cgka_group_maintenance")
+                    || sql.contains("from cgka_maintenance_obligations"))
+        }
+
+        fn is_group_scoped_post_join_lookup(sql: &str) -> bool {
+            sql.contains("from cgka_group_maintenance where group_id = ?1")
+                && sql.contains("from cgka_maintenance_obligations where group_id = ?1")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = "wss://reconcile-post-join-wake.example";
+        let (app, _relay, _alice_account) = fixture::app(&dir, url);
+        let mut alice = app.client("alice").await.unwrap();
+
+        let g1 = fixture::group(&mut alice, "Group 1").await;
+        let g2 = fixture::group(&mut alice, "Group 2").await;
+        let g3 = fixture::group(&mut alice, "Group 3").await;
+        let g4 = fixture::group(&mut alice, "Group 4").await;
+        let g5 = fixture::group(&mut alice, "Group 5").await;
+
+        let storage = app.account_storage("alice").unwrap();
+        let trace = ProjectionTraceGuard::start(&alice, &storage).await;
+
+        // First-project 3 groups with no owed post-join work via
+        // `reconcile_live_engine_groups`: each must run a single group-scoped
+        // lookup with zero unscoped table scans.
+        let unprojected_hex: std::collections::HashSet<String> = [&g1, &g2, &g3]
+            .into_iter()
+            .map(|id| hex::encode(id.as_slice()))
+            .collect();
+        alice
+            .state
+            .groups
+            .retain(|group| !unprojected_hex.contains(&group.group_id_hex));
+        alice.post_join_wake_owed = false;
+        let _ = trace.take();
+
+        assert!(alice.reconcile_live_engine_groups().unwrap());
+        let reconcile_sql = trace.take();
+        let reconcile_maintenance_selects: Vec<&String> = reconcile_sql
+            .iter()
+            .filter(|sql| is_maintenance_post_join_select(sql))
+            .collect();
+        assert_eq!(
+            reconcile_maintenance_selects
+                .iter()
+                .filter(|sql| is_group_scoped_post_join_lookup(sql))
+                .count(),
+            3,
+            "each of the 3 newly projected groups must run one group-scoped lookup: {reconcile_maintenance_selects:?}"
+        );
+        assert_eq!(
+            reconcile_maintenance_selects
+                .iter()
+                .filter(|sql| !is_group_scoped_post_join_lookup(sql))
+                .count(),
+            0,
+            "multi-group first projection must perform zero unscoped post-join scans: {reconcile_maintenance_selects:?}"
+        );
+        assert!(
+            !alice.post_join_wake_owed,
+            "groups with no owed post-join work must not arm post_join_wake_owed"
+        );
+
+        // Plant an owed post-join fetch on `g4`, drop `g4` and `g5` from the
+        // projection, and first-project `g4` then `g5`.
+        let mut g4_state =
+            storage
+                .group_maintenance(&g4)
+                .unwrap()
+                .unwrap_or(GroupMaintenanceState {
+                    group_id: g4.clone(),
+                    enrolled_at: Some(cgka_traits::Timestamp(1_000)),
+                    periodic_enrolled: false,
+                    last_own_leaf_rotation_at: None,
+                    next_periodic_rotation_at: None,
+                    leaf_refresh_due_at: None,
+                    post_join_history: None,
+                    reinit_request: None,
+                    reinit_candidates: Vec::new(),
+                    reinit_auto_upgrade: None,
+                });
+        g4_state.post_join_history = Some(cgka_traits::PostJoinHistoryFetch::new(
+            cgka_traits::MessageId::new(vec![0x74; 32]),
+        ));
+        storage.put_group_maintenance(&g4_state).unwrap();
+
+        let g4_hex = hex::encode(g4.as_slice());
+        let g5_hex = hex::encode(g5.as_slice());
+        alice
+            .state
+            .groups
+            .retain(|group| group.group_id_hex != g4_hex && group.group_id_hex != g5_hex);
+        alice.post_join_wake_owed = false;
+        let _ = trace.take();
+
+        alice.add_group(&g4).unwrap();
+        let owed_sql = trace.take();
+        let owed_maintenance_selects: Vec<&String> = owed_sql
+            .iter()
+            .filter(|sql| is_maintenance_post_join_select(sql))
+            .collect();
+        assert_eq!(
+            owed_maintenance_selects
+                .iter()
+                .filter(|sql| is_group_scoped_post_join_lookup(sql))
+                .count(),
+            1,
+            "first-projecting an owed group must run one group-scoped lookup: {owed_maintenance_selects:?}"
+        );
+        assert_eq!(
+            owed_maintenance_selects
+                .iter()
+                .filter(|sql| !is_group_scoped_post_join_lookup(sql))
+                .count(),
+            0,
+            "first-projecting an owed group must perform zero unscoped post-join scans: {owed_maintenance_selects:?}"
+        );
+        assert!(
+            alice.post_join_wake_owed,
+            "first-projecting a group with owed post-join work must arm post_join_wake_owed"
+        );
+
+        // Once `post_join_wake_owed` is already armed, subsequent first
+        // projections must short-circuit with zero maintenance table lookups.
+        alice.add_group(&g5).unwrap();
+        let short_circuit_sql = trace.take();
+        let short_circuit_maintenance_selects: Vec<&String> = short_circuit_sql
+            .iter()
+            .filter(|sql| is_maintenance_post_join_select(sql))
+            .collect();
+        assert!(
+            short_circuit_maintenance_selects.is_empty(),
+            "already-armed post_join_wake_owed must short-circuit with zero maintenance queries: {short_circuit_maintenance_selects:?}"
+        );
+        assert!(alice.post_join_wake_owed);
     }
 }

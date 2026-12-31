@@ -227,6 +227,54 @@ impl SqliteAccountStorage {
         read_recovery(&*self.lock()?, group_id, role, request_id)
     }
 
+    /// Read the unique recipient job (`role = 0`) for `group_id` via
+    /// `cgka_group_rejoin_recipient_idx`.
+    #[doc(hidden)]
+    pub fn recipient_group_recovery(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<GroupRecoveryRecord>> {
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_group_rejoin
+             WHERE group_id = ?1 AND role = 0",
+            params![group_id.as_slice()],
+            decode,
+        )
+    }
+
+    /// List retained recipient jobs (`role = 0`) deterministically, without
+    /// loading or decoding coordinator rows.
+    #[doc(hidden)]
+    pub fn list_recipient_group_recoveries(&self) -> StorageResult<Vec<GroupRecoveryRecord>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT record FROM cgka_group_rejoin
+                 WHERE role = 0
+                 ORDER BY group_id, request_id",
+            )
+            .storage()?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .storage()?;
+        rows.map(|row| decode(&row.storage()?)).collect()
+    }
+
+    /// Count retained recipient jobs (`role = 0`).
+    #[doc(hidden)]
+    pub fn count_recipient_group_recoveries(&self) -> StorageResult<usize> {
+        let count: i64 = self
+            .lock()?
+            .query_row_cached(
+                "SELECT COUNT(*) FROM cgka_group_rejoin WHERE role = 0",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        crate::i64_to_usize(count)
+    }
+
     /// List retained jobs deterministically, without expiring or rescheduling them.
     pub fn list_group_recoveries(&self) -> StorageResult<Vec<GroupRecoveryRecord>> {
         let connection = self.lock()?;
@@ -648,5 +696,34 @@ mod tests {
             store.list_group_recoveries(),
             Err(StorageError::Serialization(_))
         ));
+    }
+
+    #[test]
+    fn recipient_group_recovery_queries_ignore_coordinator_rows() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        for group in 1..=3 {
+            store.put_group(&sample_group(gid(group), 0, 0)).unwrap();
+        }
+        let recipient_1 = record(1, 10, GroupRecoveryRole::Recipient);
+        let coordinator_1 = record(1, 11, GroupRecoveryRole::Coordinator);
+        let coordinator_2 = record(2, 20, GroupRecoveryRole::Coordinator);
+        let recipient_3 = record(3, 30, GroupRecoveryRole::Recipient);
+        for row in [&recipient_1, &coordinator_1, &coordinator_2, &recipient_3] {
+            store.put_group_recovery(row).unwrap();
+        }
+        assert_eq!(
+            store.recipient_group_recovery(&gid(1)).unwrap(),
+            Some(recipient_1.clone())
+        );
+        assert_eq!(store.recipient_group_recovery(&gid(2)).unwrap(), None);
+        assert_eq!(
+            store.recipient_group_recovery(&gid(3)).unwrap(),
+            Some(recipient_3.clone())
+        );
+        assert_eq!(store.count_recipient_group_recoveries().unwrap(), 2);
+        assert_eq!(
+            store.list_recipient_group_recoveries().unwrap(),
+            vec![recipient_1, recipient_3]
+        );
     }
 }

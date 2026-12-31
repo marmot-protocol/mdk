@@ -1515,3 +1515,551 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
     );
     assert_fetched(&receiver, &rejoin_group);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_join_skips_empty_transactions_and_terminal_rescans() {
+    use cgka_traits::storage::{GroupStorage, MaintenanceStorage};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex;
+
+    static TRACE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static TRACE_SQL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_post_join_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(stmt, _) = event {
+            TRACE_SQL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(stmt.sql().to_ascii_lowercase());
+        }
+    }
+
+    struct PostJoinTraceGuard {
+        _serial: tokio::sync::MutexGuard<'static, ()>,
+        storages: Vec<storage_sqlite::SqliteAccountStorage>,
+    }
+
+    impl PostJoinTraceGuard {
+        async fn start(
+            client: &AppClient,
+            app_storage: &storage_sqlite::SqliteAccountStorage,
+        ) -> Self {
+            let serial = TRACE_SERIAL.lock().await;
+            TRACE_SQL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            let mut storages = vec![client.engine_storage.clone()];
+            if !client.engine_storage.shares_connection_with(app_storage) {
+                storages.push(app_storage.clone());
+            }
+            for storage in &storages {
+                storage
+                    .trace_queries_for_test(
+                        TraceEventCodes::SQLITE_TRACE_STMT,
+                        Some(record_post_join_sql),
+                    )
+                    .unwrap();
+            }
+            Self {
+                _serial: serial,
+                storages,
+            }
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(
+                &mut *TRACE_SQL
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        }
+    }
+
+    impl Drop for PostJoinTraceGuard {
+        fn drop(&mut self) {
+            for storage in &self.storages {
+                let _ = storage.trace_queries_for_test(TraceEventCodes::empty(), None);
+            }
+        }
+    }
+
+    let (_inbox_relay, inbox_url) = post_join_relay::mock_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("sender").unwrap();
+    let recipient = home.create_account("receiver").unwrap();
+    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), &inbox_url, config);
+    remember_test_member_inbox(&app, &recipient.account_id_hex, &inbox_url);
+    let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
+    receiver.publish_key_package().await.unwrap();
+    receiver.prepare_transport().await.unwrap();
+    let mut sender = client_on_app_relay_plane(&app, "sender").await;
+
+    let group_id = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "post-join-skip",
+        inbox_url.clone(),
+    )
+    .await;
+    wait_for_post_join(&mut receiver, &[&group_id], "group finishes post-join").await;
+
+    // Steady-state pass with no owed post-join work: zero BEGIN transactions
+    // and zero cgka_groups point reads.
+    let storage = app.account_storage("receiver").unwrap();
+    let trace = PostJoinTraceGuard::start(&receiver, &storage).await;
+    advance_post_join(&mut receiver).await;
+    let log = trace.take();
+    assert_eq!(
+        log.iter()
+            .filter(|s| s.trim_start().starts_with("begin"))
+            .count(),
+        0,
+        "idle post-join pass must open zero SQLite transactions"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|s| s.contains("from cgka_groups"))
+            .count(),
+        0,
+        "idle post-join pass must read zero cgka_groups rows"
+    );
+
+    // Active post-join collection whose EOSE obligation updates are empty must
+    // skip `storage.with_transaction` on steady passes.
+    let retained =
+        unix_now_seconds().saturating_sub(storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS);
+    let mut group = storage.get_group(&group_id).unwrap();
+    group.local_copy_welcome_created_at =
+        Some(cgka_traits::Timestamp(retained.saturating_sub(600)));
+    storage.put_group_keeping_roster(&group).unwrap();
+    let mut state = storage.group_maintenance(&group_id).unwrap().unwrap();
+    state.post_join_history = Some(cgka_traits::PostJoinHistoryFetch::new(
+        cgka_traits::MessageId::new(vec![0x90; 32]),
+    ));
+    storage.put_group_maintenance(&state).unwrap();
+
+    let group_route_id = route_id_for(&receiver, &group_id, "group route");
+    advance_post_join(&mut receiver).await;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            receiver.sync().await.unwrap();
+            advance_post_join(&mut receiver).await;
+            let observation = receiver.adapter.replay_admission().await;
+            let settled = observation.sources().any(|source| {
+                source.group_routes().any(|id| *id == group_route_id)
+                    && source
+                        .endpoints()
+                        .any(|endpoint| endpoint.live_count().is_some())
+            });
+            if settled {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reissued post-join group subscription reaches live boundary");
+    advance_post_join(&mut receiver).await;
+    assert!(
+        receiver
+            .history_recovery
+            .test_state()
+            .runner_post_join
+            .contains_key(&group_id),
+        "group must hold an active post-join collection"
+    );
+    assert!(
+        receiver
+            .runtime
+            .post_join_eose_updates(&group_id)
+            .unwrap()
+            .is_empty(),
+        "completed post-join obligation must yield empty EOSE updates"
+    );
+
+    let _ = trace.take();
+    advance_post_join(&mut receiver).await;
+    let log = trace.take();
+    assert_eq!(
+        log.iter()
+            .filter(|s| s.trim_start().starts_with("begin immediate"))
+            .count(),
+        0,
+        "active post-join collection with empty EOSE updates must open zero write transactions: {log:?}"
+    );
+
+    // Re-open an owed PostJoin fetch on a terminal group and verify only the
+    // first pass probes `cgka_groups`; subsequent passes hit the cache.
+    let mut state = storage.group_maintenance(&group_id).unwrap().unwrap();
+    state.post_join_history = Some(cgka_traits::PostJoinHistoryFetch::new(
+        cgka_traits::MessageId::new(vec![0x91; 32]),
+    ));
+    storage.put_group_maintenance(&state).unwrap();
+    let mut group = storage.get_group(&group_id).unwrap();
+    group.removed = true;
+    storage.put_group_keeping_roster(&group).unwrap();
+
+    let _ = trace.take();
+    advance_post_join(&mut receiver).await;
+    let first_pass_group_reads = trace
+        .take()
+        .iter()
+        .filter(|s| s.contains("from cgka_groups"))
+        .count();
+    assert_eq!(first_pass_group_reads, 1);
+
+    advance_post_join(&mut receiver).await;
+    let log = trace.take();
+    assert_eq!(
+        log.iter()
+            .filter(|s| s.trim_start().starts_with("begin"))
+            .count(),
+        0
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|s| s.contains("from cgka_groups"))
+            .count(),
+        0,
+        "unchanged terminal group must not be rescanned on subsequent passes"
+    );
+    assert!(
+        !receiver.post_join_owed(),
+        "worker post-join schedule must go idle once only unchanged terminal groups remain"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_join_healthy_fetch_ignores_unreadable_terminal_obligation_and_goes_idle() {
+    use cgka_traits::storage::GroupStorage;
+
+    let (_inbox_relay, inbox_url) = post_join_relay::mock_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("sender").unwrap();
+    let recipient = home.create_account("receiver").unwrap();
+    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), &inbox_url, config);
+    remember_test_member_inbox(&app, &recipient.account_id_hex, &inbox_url);
+    let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
+    receiver.publish_key_package().await.unwrap();
+    receiver.prepare_transport().await.unwrap();
+    let mut sender = client_on_app_relay_plane(&app, "sender").await;
+
+    // Join a group, mark it terminal, and plant an unreadable (non-JSON)
+    // maintenance obligation row in it.
+    let terminal_group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "terminal-corrupt-obligation",
+        inbox_url.clone(),
+    )
+    .await;
+    wait_for_post_join(
+        &mut receiver,
+        &[&terminal_group],
+        "terminal group joins before becoming terminal",
+    )
+    .await;
+    let storage = app.account_storage("receiver").unwrap();
+    let mut removed = storage.get_group(&terminal_group).unwrap();
+    removed.removed = true;
+    storage.put_group_keeping_roster(&removed).unwrap();
+    storage
+        .execute_batch_for_test(&format!(
+            "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+             VALUES (
+                 X'deadbeef0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c',
+                 X'{}',
+                 (SELECT COALESCE(MAX(insert_order), 0) + 1 FROM cgka_maintenance_obligations),
+                 X'ff006e6f742d6a736f6e'
+             );",
+            hex::encode(terminal_group.as_slice()),
+        ))
+        .unwrap();
+
+    // Create a second healthy group with post-join history and verify its
+    // fetch completes cleanly without being blocked by the terminal group's
+    // unreadable obligation row.
+    let healthy_group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "healthy-alongside-terminal-corrupt",
+        inbox_url,
+    )
+    .await;
+    sender
+        .send(
+            &healthy_group,
+            b"healthy fetch survives terminal corrupt obligation",
+        )
+        .await
+        .unwrap();
+
+    wait_for_post_join(
+        &mut receiver,
+        &[&healthy_group],
+        "healthy group completes post-join despite unreadable terminal obligation",
+    )
+    .await;
+    assert_fetched(&receiver, &healthy_group);
+    assert!(
+        app.messages("receiver")
+            .unwrap()
+            .iter()
+            .any(|m| m.plaintext == "healthy fetch survives terminal corrupt obligation"),
+        "healthy group must recover its post-join message"
+    );
+
+    // Clear the completed collection on the next steady pass and confirm the
+    // worker's post-join job goes idle even with the terminal corrupt row in
+    // place.
+    advance_post_join(&mut receiver).await;
+    assert!(
+        receiver
+            .history_recovery
+            .test_state()
+            .runner_post_join
+            .is_empty(),
+        "completed post-join collection must clear"
+    );
+    assert!(
+        receiver
+            .history_recovery
+            .test_state()
+            .post_join_skipped_groups
+            .contains_key(&terminal_group),
+        "terminal group must be cached as skipped"
+    );
+    assert!(
+        !receiver.post_join_owed(),
+        "worker post-join schedule must go idle once the healthy fetch completes"
+    );
+
+    // A `post_join` obligation tagged `complete` but missing required fields
+    // on a projected eligible group must still reach the decoder and surface
+    // its decode error even when no other row selects the group.
+    storage
+        .execute_batch_for_test(&format!(
+            "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+             VALUES (
+                 X'feedface0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c',
+                 X'{}',
+                 (SELECT COALESCE(MAX(insert_order), 0) + 1 FROM cgka_maintenance_obligations),
+                 CAST('{{\"trigger\":\"post_join\",\"phase\":\"complete\"}}' AS BLOB)
+             );",
+            hex::encode(healthy_group.as_slice()),
+        ))
+        .unwrap();
+    assert!(
+        receiver.post_join_owed(),
+        "eligible group with incomplete complete-tagged post_join obligation must remain owed"
+    );
+    assert!(
+        crate::client::boxed(|| receiver.advance_post_join_maintenance_subscriptions())
+            .await
+            .is_err(),
+        "complete-tagged post_join obligation missing required fields must surface a decode error"
+    );
+    storage
+        .execute_batch_for_test(
+            "DELETE FROM cgka_maintenance_obligations
+             WHERE id = X'feedface0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c';",
+        )
+        .unwrap();
+    assert!(
+        !receiver.post_join_owed(),
+        "removing the malformed obligation returns post-join to idle"
+    );
+
+    // An unreadable non-JSON obligation on an eligible (non-terminal) group
+    // must still keep post-join owed and surface its decode error.
+    storage
+        .execute_batch_for_test(&format!(
+            "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+             VALUES (
+                 X'cafebabe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c',
+                 X'{}',
+                 (SELECT COALESCE(MAX(insert_order), 0) + 1 FROM cgka_maintenance_obligations),
+                 X'ff006e6f742d6a736f6e'
+             );",
+            hex::encode(healthy_group.as_slice()),
+        ))
+        .unwrap();
+    assert!(
+        receiver.post_join_owed(),
+        "eligible group with unreadable obligation must remain owed"
+    );
+    assert!(
+        crate::client::boxed(|| receiver.advance_post_join_maintenance_subscriptions())
+            .await
+            .is_err(),
+        "unreadable obligation in an eligible group must still surface a decode error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_join_unprojected_terminal_idles_and_healthy_starts_after_projection() {
+    use cgka_traits::storage::{GroupStorage, MaintenanceStorage};
+
+    let (_inbox_relay, inbox_url) = post_join_relay::mock_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("sender").unwrap();
+    let recipient = home.create_account("receiver").unwrap();
+    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), &inbox_url, config);
+    remember_test_member_inbox(&app, &recipient.account_id_hex, &inbox_url);
+    let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
+    receiver.publish_key_package().await.unwrap();
+    receiver.prepare_transport().await.unwrap();
+    let mut sender = client_on_app_relay_plane(&app, "sender").await;
+
+    // Set up a terminal group that ended before its first projection, with
+    // both an open post-join fetch and a JSON `null` obligation row in SQLite.
+    let unprojected_terminal = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "terminal-before-projection",
+        inbox_url.clone(),
+    )
+    .await;
+    wait_for_post_join(
+        &mut receiver,
+        &[&unprojected_terminal],
+        "terminal fixture group joins before unprojecting",
+    )
+    .await;
+    let storage = app.account_storage("receiver").unwrap();
+    let mut removed = storage.get_group(&unprojected_terminal).unwrap();
+    removed.removed = true;
+    storage.put_group_keeping_roster(&removed).unwrap();
+    let mut terminal_state = storage
+        .group_maintenance(&unprojected_terminal)
+        .unwrap()
+        .unwrap();
+    terminal_state.post_join_history = Some(cgka_traits::PostJoinHistoryFetch::new(
+        cgka_traits::MessageId::new(vec![0x92; 32]),
+    ));
+    storage.put_group_maintenance(&terminal_state).unwrap();
+    storage
+        .execute_batch_for_test(&format!(
+            "INSERT INTO cgka_maintenance_obligations (id, group_id, insert_order, record)
+             VALUES (
+                 X'a1a2a3a40102030405060708090a0b0c0d0e0f101112131415161718191a1b1c',
+                 X'{}',
+                 (SELECT COALESCE(MAX(insert_order), 0) + 1 FROM cgka_maintenance_obligations),
+                 CAST('null' AS BLOB)
+             );",
+            hex::encode(unprojected_terminal.as_slice()),
+        ))
+        .unwrap();
+    let unprojected_terminal_hex = hex::encode(unprojected_terminal.as_slice());
+    receiver
+        .state
+        .groups
+        .retain(|group| group.group_id_hex != unprojected_terminal_hex);
+    receiver.history_recovery.clear_post_join_collections();
+    assert!(
+        !receiver.state.groups.contains(&unprojected_terminal),
+        "terminal candidate must not be projected"
+    );
+    assert!(
+        receiver
+            .runtime
+            .owed_post_join_group_ids()
+            .unwrap()
+            .contains(&unprojected_terminal),
+        "SQLite candidate query still sees the stored unprojected terminal group"
+    );
+
+    advance_post_join(&mut receiver).await;
+    assert!(
+        !receiver.post_join_owed(),
+        "unprojected terminal group with owed fetch and null obligation must idle post-join"
+    );
+
+    // Set up a healthy group with an owed post-join fetch that has not been
+    // projected yet, then project it and verify post-join wakes, runs, and
+    // returns to idle afterward even with the unprojected terminal group left
+    // in storage.
+    let healthy_group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "healthy-projected-later",
+        inbox_url,
+    )
+    .await;
+    wait_for_post_join(
+        &mut receiver,
+        &[&healthy_group],
+        "healthy fixture group joins before deferred-projection check",
+    )
+    .await;
+    advance_post_join(&mut receiver).await;
+
+    let mut healthy_state = storage.group_maintenance(&healthy_group).unwrap().unwrap();
+    healthy_state.post_join_history = Some(cgka_traits::PostJoinHistoryFetch::new(
+        cgka_traits::MessageId::new(vec![0x93; 32]),
+    ));
+    storage.put_group_maintenance(&healthy_state).unwrap();
+    let healthy_hex = hex::encode(healthy_group.as_slice());
+    receiver
+        .state
+        .groups
+        .retain(|group| group.group_id_hex != healthy_hex);
+    receiver.post_join_wake_owed = false;
+    assert!(!receiver.state.groups.contains(&healthy_group));
+    assert!(
+        !receiver.post_join_owed(),
+        "unprojected healthy candidate does not spin post-join before projection"
+    );
+
+    crate::client::boxed(|| sender.send(&healthy_group, b"healthy starts after projection"))
+        .await
+        .unwrap();
+
+    // Projecting the healthy group makes it eligible and wakes PostJoin.
+    receiver.add_group(&healthy_group).unwrap();
+    assert!(receiver.state.groups.contains(&healthy_group));
+    assert!(
+        receiver.post_join_owed(),
+        "healthy candidate must become owed immediately after projection"
+    );
+    assert!(
+        receiver.post_join_wake_owed,
+        "projecting an owed healthy candidate must arm post_join_wake_owed"
+    );
+
+    wait_for_post_join(
+        &mut receiver,
+        &[&healthy_group],
+        "healthy candidate starts and completes post-join after projection",
+    )
+    .await;
+    assert_fetched(&receiver, &healthy_group);
+    assert!(
+        app.messages("receiver")
+            .unwrap()
+            .iter()
+            .any(|m| m.plaintext == "healthy starts after projection"),
+        "healthy group must recover its post-join message once projected"
+    );
+
+    advance_post_join(&mut receiver).await;
+    assert!(
+        receiver
+            .history_recovery
+            .test_state()
+            .runner_post_join
+            .is_empty(),
+        "completed healthy collection must clear"
+    );
+    assert!(
+        !receiver.post_join_owed(),
+        "worker must return to idle after healthy fetch finishes despite unprojected terminal candidate"
+    );
+}
