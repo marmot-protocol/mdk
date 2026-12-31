@@ -68,6 +68,76 @@ pub(crate) fn is_member_of_accepted_chat_conn(
     .storage()
 }
 
+/// Batched counterpart of [`is_member_of_accepted_chat_conn`] for already-
+/// canonicalized 64-char lowercase hex pubkeys. Returns the subset that appears
+/// in any accepted chat's committed roster (or 2-party presentation members
+/// fallback before first hydrate) using at most two cached `rarray` queries.
+pub(crate) fn accepted_chat_members_conn(
+    conn: &rusqlite::Connection,
+    canonical_member_ids: &[&str],
+) -> StorageResult<std::collections::HashSet<String>> {
+    let mut matched = std::collections::HashSet::new();
+    if canonical_member_ids.is_empty() {
+        return Ok(matched);
+    }
+    let mut decoded = Vec::with_capacity(canonical_member_ids.len());
+    for member_id_hex in canonical_member_ids {
+        if let Ok(bytes) = hex::decode(member_id_hex) {
+            decoded.push(bytes);
+        }
+    }
+    if !decoded.is_empty() {
+        let member_blobs = crate::base::codec::blob_array(decoded.iter().map(Vec::as_slice));
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT m.member_id
+                 FROM cgka_committed_roster_members AS m
+                 JOIN chat_list_rows AS r
+                   ON r.group_id_hex = lower(hex(m.group_id))
+                 LEFT JOIN account_groups AS g
+                   ON g.group_id_hex = r.group_id_hex
+                 WHERE m.member_id IN rarray(?1)
+                   AND COALESCE(g.pending_confirmation, r.pending_confirmation) = 0
+                   AND COALESCE(g.self_membership, r.self_membership)
+                       NOT IN ('left', 'removed', 'device_removed')",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map(params![member_blobs], |row| row.get::<_, Vec<u8>>(0))
+            .storage()?;
+        for row in rows {
+            matched.insert(hex::encode(row.storage()?));
+        }
+    }
+    let remaining: Vec<&str> = canonical_member_ids
+        .iter()
+        .copied()
+        .filter(|pk| !matched.contains(*pk))
+        .collect();
+    if !remaining.is_empty() {
+        let member_texts = crate::base::codec::text_array(remaining.iter().copied());
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT m.member_id_hex
+                 FROM chat_presentation_members m
+                 JOIN chat_list_rows r ON r.group_id_hex = m.group_id_hex
+                 LEFT JOIN account_groups g ON g.group_id_hex = r.group_id_hex
+                 WHERE m.member_id_hex IN rarray(?1)
+                   AND COALESCE(g.pending_confirmation, r.pending_confirmation) = 0
+                   AND COALESCE(g.self_membership, r.self_membership)
+                       NOT IN ('left', 'removed', 'device_removed')",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map(params![member_texts], |row| row.get::<_, String>(0))
+            .storage()?;
+        for row in rows {
+            matched.insert(row.storage()?);
+        }
+    }
+    Ok(matched)
+}
+
 /// Each trusted pair's roster and members. A roster with no members still
 /// matches, with a NULL member: it is known.
 const TRUSTED_ROSTER_MEMBERS_SQL: &str = "SELECT roster.group_id, member.member_id

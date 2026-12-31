@@ -377,6 +377,19 @@ pub(crate) fn text_array<'a>(
     )
 }
 
+/// Bind a batch of byte keys as one `rarray(?N)` parameter so every batch size
+/// reuses a single cached statement without dynamic SQL or bind-parameter chunking.
+pub(crate) fn blob_array<'a>(
+    values: impl IntoIterator<Item = &'a [u8]>,
+) -> rusqlite::vtab::array::Array {
+    std::rc::Rc::new(
+        values
+            .into_iter()
+            .map(|value| rusqlite::types::Value::Blob(value.to_vec()))
+            .collect(),
+    )
+}
+
 /// Current wall-clock seconds since the Unix epoch, saturating at `i64::MAX`.
 pub(crate) fn unix_now_seconds_i64() -> i64 {
     i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX)
