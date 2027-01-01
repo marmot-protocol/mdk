@@ -5310,6 +5310,7 @@ async fn pq_device_pairing_retries_incomplete_primary_discovery_during_founding_
         boxed(|| deliver_new(&mut phone.client, &relay, &mut phone.cursor)).await;
         let t0 = unix_now_seconds();
         boxed(|| phone.client.drive_device_pairing_at(t0)).await;
+        let t_after_first = unix_now_seconds().max(t0);
 
         let waiting = phone.op(DeviceLinkOp::Read).await;
         assert_eq!(
@@ -5321,13 +5322,13 @@ async fn pq_device_pairing_retries_incomplete_primary_discovery_during_founding_
 
         // Before KEY_PACKAGE_RETRY_SECS (5s), retry pacing avoids redundant fetches.
         let fetches_after_first = fetcher.key_package_fetch_count();
-        boxed(|| phone.client.drive_device_pairing_at(t0 + 2)).await;
+        boxed(|| phone.client.drive_device_pairing_at(t_after_first + 2)).await;
         assert_eq!(fetcher.key_package_fetch_count(), fetches_after_first);
 
         // Once the primary becomes visible and the retry interval passes, founding completes.
         fetcher.unhide_event(&primary_event_id);
         fetcher.set_force_incomplete(false);
-        boxed(|| phone.client.drive_device_pairing_at(t0 + 5)).await;
+        boxed(|| phone.client.drive_device_pairing_at(t_after_first + 5)).await;
         assert!(fetcher.key_package_fetch_count() > fetches_after_first);
 
         let group = phone
@@ -6993,6 +6994,128 @@ async fn shutdown_drains_pairing_cancel_after_cancel_device_link() {
             reason: DeviceLinkEndReason::CancelledElsewhere,
         },
         "peer must receive PairingCancel drained during shutdown"
+    );
+}
+
+/// Regression (mdk#5229): calling `runtime.shutdown()` immediately after
+/// `confirm_device_link_match()` returns `Joining` (with the Welcome wait
+/// already saved on disk) must drain the queued/in-flight `PairingConfirm`
+/// within the shutdown grace window instead of dropping it, so the existing
+/// device receives `Confirm` and commits the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_pairing_confirm_after_confirm_device_link_match() {
+    let (relay, [mut phone, laptop]) = alice_devices::<2>().await;
+    let laptop_slot_hex = laptop.slot_hex();
+    let Device {
+        _dir, app, client, ..
+    } = laptop;
+    let account_label = client.state.label.clone();
+    let account_id_hex = hex::encode(client.adapter.account_id().as_slice());
+    drop(client);
+
+    let runtime = pairing_runtime(&app, &account_label).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    let count_published_1059 = || {
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+
+    // 1. New device starts pairing -> phone answers.
+    let before_request = count_published_1059();
+    let started = boxed(|| runtime.start_device_link(&account_label))
+        .await
+        .unwrap();
+    assert_eq!(
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    wait_for_relay_kind_count(
+        &relay,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        before_request + 1,
+        false,
+        "PairingRequest must land on relay",
+    )
+    .await;
+    let before_answer = relay.published_events.lock().unwrap().len();
+    let _phone_after_req = phone.step(&relay).await;
+    let answer = pairing_request(&relay, before_answer, "phone PairingAnswer");
+
+    // 2. Route Answer to new device -> new device sends Reveal -> phone links (sends phone Confirm).
+    let before_reveal = count_published_1059();
+    route_pairing_request(&app, &account_id_hex, &answer);
+    wait_for_relay_kind_count(
+        &relay,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        before_reveal + 1,
+        false,
+        "PairingReveal must land on relay",
+    )
+    .await;
+    let phone_prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&phone_prompt, &laptop_slot_hex);
+    let before_phone_confirm = relay.published_events.lock().unwrap().len();
+    let _linking = phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices {
+                add_to_all_chats: false,
+                bring_history: false,
+                ..DeviceLinkChoices::new("Laptop")
+            },
+        })
+        .await;
+    let phone_confirm = pairing_request(&relay, before_phone_confirm, "phone PairingConfirm");
+    route_pairing_request(&app, &account_id_hex, &phone_confirm);
+    boxed(|| runtime.catch_up_accounts()).await.unwrap();
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    // 3. Hold new device's PairingConfirm on the relay, confirm match (Joining),
+    //    and immediately invoke runtime.shutdown().
+    let before_confirm = count_published_1059();
+    let (entered, release) = relay.hold_next_publish_of_kind(1059);
+    let joining = boxed(|| runtime.confirm_device_link_match(&account_label))
+        .await
+        .unwrap();
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+    assert_eq!(
+        app.inner.welcome_waves_in_flight.count(),
+        1,
+        "queued PairingConfirm must hold welcome_waves_in_flight across shutdown"
+    );
+
+    let shutdown = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { boxed(|| runtime.shutdown()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("WorkerStop::Shutdown must allow PairingConfirm to run instead of aborting it");
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("runtime shutdown must finish promptly once PairingConfirm lands")
+        .unwrap();
+
+    assert_eq!(
+        count_published_1059(),
+        before_confirm + 1,
+        "PairingConfirm must finish publishing during WorkerStop::Shutdown"
+    );
+    let _phone_committed = phone.step(&relay).await;
+    assert!(
+        phone.client.trusted_device_group().unwrap().is_some(),
+        "existing device must receive PairingConfirm drained during shutdown and commit the device group"
     );
 }
 

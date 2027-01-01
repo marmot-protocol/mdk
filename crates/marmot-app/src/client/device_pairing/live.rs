@@ -493,6 +493,21 @@ pub(crate) struct DevicePairing {
     pub(crate) roster_changed: bool,
 }
 
+/// Whether a pairing outbox message must be drained within the bounded shutdown
+/// grace window (`L3`) and hold `welcome_waves_in_flight` while queued or in
+/// flight:
+/// - `PairingCancel` prevents peers from sitting stuck until the 10-minute TTL;
+/// - `PairingConfirm` is emitted once the user confirms a link (after the new
+///   device has already persisted its Welcome wait on disk in `Joining` or the
+///   existing device moved to `Linking`), and the in-memory session cannot
+///   re-emit it after a restart or client replacement (mdk#5229).
+fn is_shutdown_drained_pairing_message(message: &PairingMessage) -> bool {
+    matches!(
+        message,
+        PairingMessage::Cancel(_) | PairingMessage::Confirm(_)
+    )
+}
+
 impl DevicePairing {
     pub(crate) fn new(inbox: Option<PairingInbox>) -> Self {
         // A fresh pairing inbox starts without any observed attempts.
@@ -561,9 +576,9 @@ impl DevicePairing {
             .find(|entry| entry.created_at.saturating_add(SESSION_TTL_SECS) > now)
     }
 
-    fn has_unexpired_cancel(&self, now: u64) -> bool {
+    fn has_unexpired_shutdown_drained_message(&self, now: u64) -> bool {
         self.outbox.iter().any(|entry| {
-            matches!(entry.message, PairingMessage::Cancel(_))
+            is_shutdown_drained_pairing_message(&entry.message)
                 && entry.created_at.saturating_add(SESSION_TTL_SECS) > now
         })
     }
@@ -616,7 +631,7 @@ impl DevicePairing {
     }
 
     fn send(&mut self, message: PairingMessage, now: u64) {
-        let is_cancel = matches!(message, PairingMessage::Cancel(_));
+        let needs_shutdown_hold = is_shutdown_drained_pairing_message(&message);
         let seq = self.next_outbox_seq;
         self.next_outbox_seq = self.next_outbox_seq.wrapping_add(1);
         self.outbox.push_back(OutboxEntry {
@@ -626,7 +641,7 @@ impl DevicePairing {
             handed_to_publish: false,
             retry_after: None,
         });
-        if is_cancel
+        if needs_shutdown_hold
             && self.cancel_shutdown_hold.is_none()
             && let Some(counter) = &self.cancel_hold_counter
         {
@@ -670,7 +685,7 @@ impl DevicePairing {
             self.outbox_pending_immediate_flush = false;
             self.cancel_shutdown_hold = None;
         } else {
-            if !self.has_unexpired_cancel(now) {
+            if !self.has_unexpired_shutdown_drained_message(now) {
                 self.cancel_shutdown_hold = None;
             }
             if !self.has_live_in_flight_outbox(now)
@@ -704,16 +719,31 @@ impl DevicePairing {
         self.reconcile_outbox_after_purge(now);
     }
 
+    /// Remove any stale outbox entries for `session_id` and queue `message`,
+    /// preserving any existing shutdown hold across the purge so
+    /// `welcome_waves_in_flight` never dips to `0`.
+    fn send_shutdown_drained_and_purge_session(
+        &mut self,
+        session_id: &SessionId,
+        message: PairingMessage,
+        now: u64,
+    ) {
+        let preserved_hold = self.cancel_shutdown_hold.take();
+        self.purge_session_outbox(session_id, now);
+        self.cancel_shutdown_hold = preserved_hold;
+        self.send(message, now);
+    }
+
     /// Remove any stale outbox entries for `cancel.session_id` and always queue
-    /// `PairingCancel`.
+    /// `PairingCancel`, preserving any existing shutdown hold across the purge
+    /// so `welcome_waves_in_flight` never dips to `0`.
     fn send_cancel_and_purge_session(&mut self, cancel: PairingCancel, now: u64) {
-        if self.cancel_shutdown_hold.is_none()
-            && let Some(counter) = &self.cancel_hold_counter
-        {
-            self.cancel_shutdown_hold = Some(counter.hold());
-        }
-        self.purge_session_outbox(&cancel.session_id, now);
-        self.send(PairingMessage::Cancel(cancel), now);
+        let session_id = cancel.session_id;
+        self.send_shutdown_drained_and_purge_session(
+            &session_id,
+            PairingMessage::Cancel(cancel),
+            now,
+        );
     }
 
     /// Queue `cancel`, unless the session's `PairingMessage::Request` is still
@@ -736,11 +766,11 @@ impl DevicePairing {
                     PairingMessage::Request(request) if request.session_id == cancel.session_id
                 )
         });
-        self.purge_session_outbox(&cancel.session_id, now);
         if has_unattempted_request {
+            self.purge_session_outbox(&cancel.session_id, now);
             return;
         }
-        self.send(PairingMessage::Cancel(cancel), now);
+        self.send_cancel_and_purge_session(cancel, now);
     }
 
     /// Retire any stale queued or in-flight `PairingRequest` for a session
@@ -1145,7 +1175,9 @@ impl AppClient {
         }
         let should_hold = self.device_pairing.detached_outbox
             && self.app.device_groups_enabled()
-            && self.device_pairing.has_unexpired_cancel(now);
+            && self
+                .device_pairing
+                .has_unexpired_shutdown_drained_message(now);
         if should_hold {
             if self.device_pairing.cancel_shutdown_hold.is_none() {
                 self.device_pairing.cancel_shutdown_hold = Some(self.count_welcome_wave());
@@ -1184,8 +1216,9 @@ impl AppClient {
     }
 
     /// During shutdown, account stop, or client replacement, ensure the next
-    /// ready, unexpired `PairingCancel` in `outbox` is staged so it can drain
-    /// within the grace window without waiting on non-cancel entries.
+    /// ready, unexpired `PairingCancel` or `PairingConfirm` in `outbox` is
+    /// staged so it can drain within the grace window without waiting on
+    /// transient non-shutdown entries.
     pub(crate) fn prepare_next_pairing_cancel_for_shutdown(&mut self) {
         let now = self.wall_now_seconds();
         if !self.device_pairing.detached_outbox
@@ -1197,12 +1230,12 @@ impl AppClient {
             return;
         }
         if let Some(in_flight) = self.device_pairing.in_flight_outbox_seq {
-            let still_live_cancel = self.device_pairing.outbox.iter().any(|entry| {
+            let still_live_shutdown_entry = self.device_pairing.outbox.iter().any(|entry| {
                 entry.seq == in_flight
-                    && matches!(entry.message, PairingMessage::Cancel(_))
+                    && is_shutdown_drained_pairing_message(&entry.message)
                     && entry.created_at.saturating_add(SESSION_TTL_SECS) > now
             });
-            if still_live_cancel {
+            if still_live_shutdown_entry {
                 self.reconcile_pairing_cancel_shutdown_hold_at(now);
                 return;
             }
@@ -1210,7 +1243,7 @@ impl AppClient {
         }
         while let Some(front) = self.device_pairing.outbox.front() {
             if front.created_at.saturating_add(SESSION_TTL_SECS) <= now
-                || !matches!(front.message, PairingMessage::Cancel(_))
+                || !is_shutdown_drained_pairing_message(&front.message)
                 || front
                     .retry_after
                     .is_some_and(|retry_after| now < retry_after)
@@ -1949,9 +1982,11 @@ impl AppClient {
             Ok(()) => {
                 new_device.joining =
                     Some((link.device_group_id, now.saturating_add(WELCOME_WAIT_SECS)));
-                self.device_pairing.purge_session_outbox(&session_id, now);
-                self.device_pairing
-                    .send(PairingMessage::Confirm(confirm), now);
+                self.device_pairing.send_shutdown_drained_and_purge_session(
+                    &session_id,
+                    PairingMessage::Confirm(confirm),
+                    now,
+                );
             }
             Err(error) => {
                 tracing::warn!(
@@ -2537,9 +2572,11 @@ impl AppClient {
         if let Some(prompt) = self.device_pairing.prompt_mut(&session_id) {
             prompt.set_stage(Stage::Linking(choices), now);
         }
-        self.device_pairing.purge_session_outbox(&session_id, now);
-        self.device_pairing
-            .send(PairingMessage::Confirm(confirm), now);
+        self.device_pairing.send_shutdown_drained_and_purge_session(
+            &session_id,
+            PairingMessage::Confirm(confirm),
+            now,
+        );
         Ok(())
     }
 
@@ -3785,7 +3822,7 @@ impl AppClient {
             .relay_plane
             .sanitize_relay_endpoints(endpoints, "device pairing publish")
             .map_err(|err| AppError::Transport(cgka_traits::TransportAdapterError::Publish(err)))?;
-        let is_cancel = matches!(message, PairingMessage::Cancel(_));
+        let is_cancel = is_shutdown_drained_pairing_message(&message);
         Ok(PreparedPairingOutboxPublish {
             seq,
             is_cancel,

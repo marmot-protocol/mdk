@@ -156,18 +156,19 @@ Nested and sibling module rules:
   - L2: shutdown, sign-out and unlink cancel every task and wait for it before the worker returns
     (`WelcomeRuns::end`). Undelivered Welcomes stay owed.
   - L3: runtime shutdown first gives running Welcome waves, detached fanout tails, and queued detached
-    `PairingCancel` publishes one bound, `WELCOME_WAVE_SHUTDOWN_WAIT` after shutdown began
+    `PairingCancel` / `PairingConfirm` publishes one bound, `WELCOME_WAVE_SHUTDOWN_WAIT` after shutdown began
     (`RuntimeLifecycle::welcome_wave_deadline`), shared by the runtime and every worker. The worker settles
-    each wave and drains ready, unexpired `PairingCancel` entries whose tasks end by then
+    each wave and drains ready, unexpired `PairingCancel` and `PairingConfirm` entries whose tasks end by then
     (`settle_shutdown_until`); ordinary sign-out and reconnect client replacement also give queued
-    `PairingCancel` entries the same bounded drain (`PairingOutboxRuns::drain_cancels_until`), while unlink
-    and sign-out-and-wipe cancel immediately without waiting.
-    Each Welcome wave, detached fanout tail, and detached client holding any unexpired `PairingCancel`
-    counts in `MarmotApp::welcome_waves_in_flight` until its relay work ends: a create's or invite's wave from
-    before the host hears of it, by event or reply (`AppClient::count_welcome_wave`), any other wave from its
-    start, and pairing cancellations from the moment the first `PairingCancel` is pushed into `DevicePairing::outbox`
-    until the last one settles, expires, is discarded during shutdown (such as an entry still in retry backoff or one
-    whose inbox relays cannot be read after `shutdown_and_close` closed directory storage), or is cleared.
+    `PairingCancel` and `PairingConfirm` entries the same bounded drain (`PairingOutboxRuns::drain_cancels_until`),
+    while unlink and sign-out-and-wipe cancel immediately without waiting.
+    Each Welcome wave, detached fanout tail, and detached client holding any unexpired `PairingCancel` or
+    `PairingConfirm` counts in `MarmotApp::welcome_waves_in_flight` until its relay work ends: a create's or
+    invite's wave from before the host hears of it, by event or reply (`AppClient::count_welcome_wave`), any other
+    wave from its start, and pairing cancellations/confirmations from the moment the first `PairingCancel` or
+    `PairingConfirm` is pushed into `DevicePairing::outbox` until the last one settles, expires, is discarded during
+    shutdown (such as an entry still in retry backoff or one whose inbox relays cannot be read after
+    `shutdown_and_close` closed directory storage), or is cleared.
     `shutdown` tears the relay plane down only once none counts or the bound passes. The close never waits for a wave:
     one that settles after `shutdown_and_close` closed storage leaves its Welcome owed, and the next start sends the
     same event once more.
