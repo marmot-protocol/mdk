@@ -614,13 +614,14 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
         episode: &SiblingRecoveryEpisodeRecord,
-    ) {
-        let _ = self.runtime.discard_sibling_recovery_grant(group_id);
+    ) -> Result<(), AppError> {
+        self.runtime.discard_sibling_recovery_grant(group_id)?;
         if let Some(kp_ref) = episode.grant_kp_ref.as_deref() {
             let _ = self
                 .runtime
                 .abandon_sibling_recovery_key_package(group_id, kp_ref);
         }
+        Ok(())
     }
 
     /// Explicitly request trusted device-group sibling chat healing (`kind 479`)
@@ -1786,9 +1787,9 @@ impl AppClient {
             {
                 continue;
             }
-            if matches!(
+            if !matches!(
                 episode.phase,
-                SiblingRecoveryEpisodePhase::FallbackNip59 | SiblingRecoveryEpisodePhase::Granted
+                SiblingRecoveryEpisodePhase::Probing | SiblingRecoveryEpisodePhase::Healed
             ) && episode.unrecoverable
                 && !matches!(
                     self.runtime.epoch_state(&group_id),
@@ -1799,11 +1800,6 @@ impl AppClient {
                 episode.updated_at = now;
                 storage.put_sibling_recovery_episode(&episode)?;
                 any_reconciled = true;
-                if episode.phase == SiblingRecoveryEpisodePhase::FallbackNip59 {
-                    continue;
-                }
-            } else if episode.phase == SiblingRecoveryEpisodePhase::FallbackNip59 {
-                continue;
             }
             if !matches!(
                 episode.phase,
@@ -1882,7 +1878,7 @@ impl AppClient {
         now: u64,
     ) -> Result<(), AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        self.abandon_episode_grant_key_package(group_id, episode);
+        self.abandon_episode_grant_key_package(group_id, episode)?;
         let still_unrecoverable = matches!(
             self.runtime.epoch_state(group_id),
             Some(EpochState::Unrecoverable { .. })
@@ -1987,7 +1983,7 @@ impl AppClient {
             if let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)?
                 && episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation
             {
-                self.abandon_episode_grant_key_package(&group_id, &episode);
+                self.abandon_episode_grant_key_package(&group_id, &episode)?;
                 episode.phase = terminal_failure_phase(episode.trigger_kind);
                 episode.pending_offer_welcome_id_hex = None;
                 episode.updated_at = now;
@@ -2828,7 +2824,7 @@ impl AppClient {
                         .unwrap_or(staging_deadline);
                     let kp_expired = active_grant.is_none() || now >= kp_deadline;
                     if kp_expired {
-                        self.abandon_episode_grant_key_package(&group_id, &episode);
+                        self.abandon_episode_grant_key_package(&group_id, &episode)?;
                         episode.phase = terminal_failure_phase(episode.trigger_kind);
                         episode.updated_at = now;
                         storage.put_sibling_recovery_episode(&episode)?;
@@ -3370,7 +3366,7 @@ impl AppClient {
         if episode.pending_offer_welcome_id_hex.as_deref() != Some(welcome_id_hex.as_str()) {
             return Ok(());
         }
-        self.abandon_episode_grant_key_package(group_id, &episode);
+        self.abandon_episode_grant_key_package(group_id, &episode)?;
         episode.phase = terminal_failure_phase(episode.trigger_kind);
         episode.pending_offer_welcome_id_hex = None;
         episode.updated_at = self.wall_now_seconds();

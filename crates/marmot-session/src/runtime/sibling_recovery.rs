@@ -196,8 +196,7 @@ where
                     .ratchet_tree_custody()
                     .attach_locators(&blob.blob_sha256, &locators)
                 {
-                    self.forget_sealing_commit(ext_pending);
-                    let rb = self.session.publish_failed(ext_pending).await?;
+                    let rb = self.rollback_sealing_commit(ext_pending).await?;
                     let _ = self.publish_session_effects(rb).await;
                     self.note_ratchet_tree_custody_changed();
                     return Err(error.into());
@@ -215,8 +214,7 @@ where
                 ) {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        self.forget_sealing_commit(ext_pending);
-                        let rb = self.session.publish_failed(ext_pending).await?;
+                        let rb = self.rollback_sealing_commit(ext_pending).await?;
                         let _ = self.publish_session_effects(rb).await;
                         self.note_ratchet_tree_custody_changed();
                         return Err(error.into());
@@ -228,14 +226,12 @@ where
                         .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
                         .await;
                     if relay_oversized || json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES {
-                        self.forget_sealing_commit(ext_pending);
-                        let rb = self.session.publish_failed(ext_pending).await?;
+                        let rb = self.rollback_sealing_commit(ext_pending).await?;
                         let _ = self.publish_session_effects(rb).await;
                         self.note_ratchet_tree_custody_changed();
                         return Ok(StagedExternalOutcome::Undeliverable);
                     }
                 }
-                self.forget_sealing_commit(ext_pending);
                 self.note_ratchet_tree_custody_changed();
                 Ok(StagedExternalOutcome::Ready {
                     commit_id: ext_commit_id,
@@ -243,8 +239,7 @@ where
                 })
             }
             Err(AccountError::RatchetTreeBlobUploadFailed) => {
-                self.forget_sealing_commit(ext_pending);
-                let rb = self.session.publish_failed(ext_pending).await?;
+                let rb = self.rollback_sealing_commit(ext_pending).await?;
                 let _ = self.publish_session_effects(rb).await;
                 self.note_ratchet_tree_custody_changed();
                 if !allow_inline_fallback {
@@ -278,6 +273,7 @@ where
                                     "inline fallback sibling recovery missing evolution".into(),
                                 )
                             })?;
+                        self.note_sealing_commit(inline_pending);
                         let fallback_json_bytes =
                             match self.session.staged_sibling_recovery_welcome_bytes(
                                 target.group_id,
@@ -286,7 +282,7 @@ where
                             ) {
                                 Ok(bytes) => bytes,
                                 Err(error) => {
-                                    let rb = self.session.publish_failed(inline_pending).await?;
+                                    let rb = self.rollback_sealing_commit(inline_pending).await?;
                                     let _ = self.publish_session_effects(rb).await;
                                     return Err(error.into());
                                 }
@@ -300,7 +296,7 @@ where
                                 )
                                 .await;
                             if relay_oversized || json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES {
-                                let rb = self.session.publish_failed(inline_pending).await?;
+                                let rb = self.rollback_sealing_commit(inline_pending).await?;
                                 let _ = self.publish_session_effects(rb).await;
                                 return Ok(StagedExternalOutcome::Undeliverable);
                             }
@@ -313,8 +309,7 @@ where
                 }
             }
             Err(error) => {
-                self.forget_sealing_commit(ext_pending);
-                let rb = self.session.publish_failed(ext_pending).await?;
+                let rb = self.rollback_sealing_commit(ext_pending).await?;
                 let _ = self.publish_session_effects(rb).await;
                 self.note_ratchet_tree_custody_changed();
                 Err(error)
@@ -430,7 +425,7 @@ where
             PublishWork::GroupEvolution { pending, .. } => Some(*pending),
             _ => None,
         }) {
-            let rb = self.session.publish_failed(pending).await?;
+            let rb = self.rollback_sealing_commit(pending).await?;
             let rb_effects = self.publish_session_effects(rb).await?;
             self.note_ratchet_tree_custody_changed();
             return Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed {
@@ -532,6 +527,7 @@ where
             )
             .into());
         };
+        self.note_sealing_commit(pending);
         let inline_json_bytes = match self.session.staged_sibling_recovery_welcome_bytes(
             target.group_id,
             &commit_id,
@@ -539,7 +535,7 @@ where
         ) {
             Ok(bytes) => bytes,
             Err(error) => {
-                let rollback = self.session.publish_failed(pending).await?;
+                let rollback = self.rollback_sealing_commit(pending).await?;
                 let _ = self.publish_session_effects(rollback).await;
                 return Err(error.into());
             }
@@ -552,7 +548,7 @@ where
             let exceeds_body_cap = json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES;
             if let Some(endpoints) = external_endpoints {
                 if needs_external_tree || exceeds_body_cap {
-                    let rollback = self.session.publish_failed(pending).await?;
+                    let rollback = self.rollback_sealing_commit(pending).await?;
                     let _ = self.publish_session_effects(rollback).await?;
                     return self
                         .stage_external_sibling_recovery_grant(
@@ -569,7 +565,7 @@ where
                 // and external `0xf2e1` tree delivery is unavailable ->
                 // abandon the staged Commit BEFORE publishing so the
                 // requester's old leaf remains intact.
-                let rollback = self.session.publish_failed(pending).await?;
+                let rollback = self.rollback_sealing_commit(pending).await?;
                 let _ = self.publish_session_effects(rollback).await?;
                 return Ok(StagedExternalOutcome::Undeliverable);
             }
@@ -861,7 +857,7 @@ where
     /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
     /// `recovery_welcome` carrying an external `ratchet_tree` reference.
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
-        &self,
+        &mut self,
         message_id: &MessageId,
         sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,

@@ -1525,7 +1525,7 @@ impl AppClient {
     }
 
     fn inspect_held_payload(
-        &self,
+        &mut self,
         storage: &SqliteAppStorage,
         row: &HeldRatchetTreeWelcome,
         payload: &HeldRatchetTreePayload,
@@ -2456,7 +2456,7 @@ impl AppClient {
     }
 
     fn is_held_payload_still_applicable(
-        &self,
+        &mut self,
         storage: &SqliteAppStorage,
         row: &HeldRatchetTreeWelcome,
         payload: &HeldRatchetTreePayload,

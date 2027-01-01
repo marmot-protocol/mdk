@@ -3053,7 +3053,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
     /// `recovery_welcome` carrying an external `ratchet_tree` reference.
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
-        &self,
+        &mut self,
         message_id: &MessageId,
         sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
@@ -3067,16 +3067,22 @@ impl<S: StorageProvider> Engine<S> {
         };
         let eval = match self.evaluate_recovery_welcome_gate(sender_slot, rw, expected_grant) {
             Ok(eval) => eval,
+            Err(error @ EngineError::Storage(_)) => return Err(error),
             Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
         };
         let GateDecision::Proceed(decision) = eval else {
-            return Ok(RatchetTreeFetchInspection::Rejected(match eval {
-                GateDecision::Hold => EngineError::GroupRecoveryUnsettled {
-                    group_id: expected_grant.group_id.clone(),
-                },
-                GateDecision::RefuseAndDiscard(error) => error,
+            return match eval {
+                GateDecision::Hold => Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::GroupRecoveryUnsettled {
+                        group_id: expected_grant.group_id.clone(),
+                    },
+                )),
+                GateDecision::RefuseAndDiscard(error) => {
+                    self.discard_sibling_recovery_grant(&expected_grant.group_id)?;
+                    Ok(RatchetTreeFetchInspection::Rejected(error))
+                }
                 GateDecision::Proceed(_) => unreachable!(),
-            }));
+            };
         };
         let encoded_offer = match self.encode_stored_offer(rw, &decision.grant, decision.live_token)
         {
@@ -3172,7 +3178,7 @@ impl<S: StorageProvider> Engine<S> {
                 });
             }
             GateDecision::RefuseAndDiscard(error) => {
-                let _ = self.discard_sibling_recovery_grant(&expected_grant.group_id);
+                self.discard_sibling_recovery_grant(&expected_grant.group_id)?;
                 return Err(error);
             }
             GateDecision::Proceed(decision) => decision,

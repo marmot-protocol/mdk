@@ -125,16 +125,9 @@ pub(crate) struct LocalGroupTermination {
 
 /// Persist the entire terminal transition inside the caller's transaction.
 /// No engine events, caches, or capacity counters change before commit.
-pub(crate) fn prepare_local_group_termination<S: StorageProvider>(
-    storage: &S,
-    record: cgka_traits::group::Group,
-) -> Result<LocalGroupTermination, EngineError> {
-    prepare_local_group_termination_with_options(storage, record, false)
-}
-
-/// [`prepare_local_group_termination`] with `preserve_leave_request = true`
-/// when `marmot#574` Commit-first covered removal keeps an active `Leaving`
-/// gate durable until replacement installs or the grant expires/discards.
+/// Pass `preserve_leave_request = true` when `marmot#574` Commit-first covered
+/// removal keeps an active `Leaving` gate durable until replacement installs
+/// or the grant expires/discards.
 pub(crate) fn prepare_local_group_termination_with_options<S: StorageProvider>(
     storage: &S,
     mut record: cgka_traits::group::Group,
@@ -5634,7 +5627,9 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<usize, EngineError> {
         let prepared = self.storage.with_transaction(|storage| {
             let record = self.live_group_record_in(storage, group_id)?;
-            prepare_local_group_termination(storage, record)
+            let preserve_leave_request =
+                self.has_live_covered_sibling_recovery_grant_in(storage, group_id)?;
+            prepare_local_group_termination_with_options(storage, record, preserve_leave_request)
         })?;
         Ok(self.finish_local_group_termination(group_id, prepared, announce_transition))
     }

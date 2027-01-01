@@ -12387,3 +12387,607 @@ fn device_group_trust_cut_clears_live_in_memory_leaving_gate_without_reopen() {
     );
     let _ = &mut alice;
 }
+
+#[test]
+fn expired_sibling_recovery_commit_with_pending_fanout_abandoned_when_unexposed_and_retained_when_possibly_exposed()
+ {
+    use cgka_traits::engine_state::EpochState;
+    use cgka_traits::ratchet_tree_reference::{OutboundRatchetTreeBlobState, RatchetTreeLocator};
+    use cgka_traits::storage::{OutboundFanoutStorage as _, RatchetTreeCustodyStorage as _};
+    use cgka_traits::transport_adapter::{
+        FanoutPendingKind, OutboundFanout, TransportPublishRequest, TransportPublishTarget,
+    };
+
+    let t0 = now_secs();
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+
+    let run_case = |mark_possibly_exposed: bool| {
+        let clock = Arc::new(AtomicU64::new(t0));
+        let tmp = tempfile::tempdir().unwrap();
+        let coord_path = tmp.path().join("bob1.sqlite");
+        let coord_key = SqlCipherKey::raw([0x61; 32]);
+        let coord_storage = SqliteAccountStorage::open_encrypted(&coord_path, &coord_key).unwrap();
+
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_device_with_storage_and_clock(b"bob", coord_storage.clone(), clock.clone()),
+            v4_device_with_storage_and_clock(
+                b"bob",
+                SqliteAccountStorage::in_memory_for_test().unwrap(),
+                clock.clone(),
+            ),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_device_with_storage_and_clock(
+            b"alice",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        );
+        let kps = vec![
+            bob1.engine.fresh_key_package().unwrap(),
+            bob2.engine.fresh_key_package().unwrap(),
+        ];
+        let gid = found_routed_group_with_admins(
+            &mut alice,
+            kps,
+            true,
+            vec![],
+            &mut [&mut bob1, &mut bob2],
+        );
+        let roster = current_roster(&bob1, &device_gid);
+
+        let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &c1, &gid);
+
+        let req_id = [0x81; 32];
+        let (SiblingRecoveryMessage::Probe(probe), tok, _old_kh) = bob2
+            .engine
+            .build_sibling_recovery_probe(&gid, req_id, t0 + 600)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible {
+            coordinator_key_hash,
+            corroborated_by_other_account,
+            ..
+        } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, _kp_ref) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(
+                &gid,
+                coord_slot,
+                coordinator_key_hash,
+                req_id,
+                t0 + 600,
+                &tok,
+                &kp,
+                SiblingRecoveryGrantOptions {
+                    offer_corroborated: corroborated_by_other_account,
+                    user_confirmed: true,
+                    confirm_supersede_retained_signer: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                &gid,
+                &roster,
+                req_slot,
+                probe.tip,
+                corroborated_by_other_account,
+                &grant,
+                OutboundRatchetTreeMode::ExternalReference,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution {
+            msg: commit,
+            pending,
+            ..
+        } = *staged
+        else {
+            panic!("expected evolution");
+        };
+        let blob = bob1
+            .storage
+            .find_outbound_ratchet_tree_blob_by_commit(&gid, &commit.id)
+            .unwrap()
+            .expect("outbound blob");
+        let locator =
+            RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob.blob_sha256)
+                .unwrap();
+        bob1.storage
+            .attach_ratchet_tree_blob_locators(&blob.blob_sha256, &[locator], t0)
+            .unwrap();
+
+        // Persist a durable pending OutboundFanout for the staged Commit.
+        let TransportEnvelope::GroupMessage { transport_group_id } = &commit.envelope else {
+            panic!("expected group envelope");
+        };
+        let request = TransportPublishRequest {
+            account_id: bob1.engine.self_id(),
+            message: commit.clone(),
+            target: TransportPublishTarget::Group {
+                group_id: gid.clone(),
+                transport_group_id: transport_group_id.clone(),
+                endpoints: vec!["wss://relay.example".into()],
+            },
+            required_acks: 1,
+        };
+        let mut fanout = OutboundFanout::stage_with_post_confirmation_welcomes(
+            request,
+            Some(pending),
+            Some(gid.clone()),
+            t0 * 1_000,
+            Some(commit.id.clone()),
+            Some(FanoutPendingKind::GroupEvolution),
+            Vec::new(),
+        )
+        .unwrap();
+        if mark_possibly_exposed {
+            fanout.mark_attempt_started_at(0, t0 * 1_000).unwrap();
+            assert!(fanout.possible_exposure());
+        } else {
+            assert!(!fanout.possible_exposure());
+        }
+        bob1.storage.put_outbound_fanout(&fanout).unwrap();
+
+        // Advance past `Lifetime.not_after` (30d + 60s) and reopen coordinator!
+        clock.store(t0 + 30 * 86_400 + 60, Ordering::SeqCst);
+        drop(bob1);
+        coord_storage.close().unwrap();
+
+        let reopened_storage =
+            SqliteAccountStorage::open_encrypted(&coord_path, &coord_key).unwrap();
+        let mut reopened =
+            v4_device_with_storage_and_clock(b"bob", reopened_storage.clone(), clock.clone());
+        reopened.engine.hydrate_all_stored_groups().unwrap();
+
+        if mark_possibly_exposed {
+            assert!(
+                matches!(
+                    reopened.engine.epoch_state(&gid),
+                    Some(EpochState::PendingPublish { .. })
+                ),
+                "possibly-exposed expired sibling-recovery pending fanout MUST be retained on hydrate"
+            );
+            assert!(
+                reopened_storage
+                    .outbound_fanout(&commit.id)
+                    .unwrap()
+                    .is_some(),
+                "possibly-exposed pending fanout MUST remain stored"
+            );
+        } else {
+            assert!(
+                matches!(
+                    reopened.engine.epoch_state(&gid),
+                    Some(EpochState::Stable { .. })
+                ),
+                "never-attempted expired sibling-recovery pending fanout MUST be abandoned on hydrate"
+            );
+            assert!(
+                reopened_storage
+                    .outbound_fanout(&commit.id)
+                    .unwrap()
+                    .is_none(),
+                "abandoned expired pending fanout MUST be deleted so drive_outbound_fanout cannot publish it"
+            );
+            let blob_after = reopened_storage
+                .find_outbound_ratchet_tree_blob_by_commit(&gid, &commit.id)
+                .unwrap()
+                .expect("blob row retained for condemned GC");
+            assert_eq!(
+                blob_after.state,
+                OutboundRatchetTreeBlobState::Condemned,
+                "uploaded blob for abandoned expired Commit MUST be condemned"
+            );
+        }
+        drop(reopened);
+        reopened_storage.close().unwrap();
+    };
+
+    run_case(false);
+    run_case(true);
+}
+
+#[test]
+fn second_convergence_advance_after_covered_removal_preserves_durable_leave_request() {
+    use cgka_traits::storage::LeaveRequestStorage as _;
+
+    let t0 = now_secs();
+    let clock = Arc::new(AtomicU64::new(t0));
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+
+    let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+        v4_device_with_storage_and_clock(
+            b"bob",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        ),
+        v4_device_with_storage_and_clock(
+            b"bob",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        ),
+    ]);
+    let mut bob2 = rest.pop().unwrap();
+    let mut alice = v4_device_with_storage_and_clock(
+        b"alice",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        clock.clone(),
+    );
+    let kps = vec![
+        bob1.engine.fresh_key_package().unwrap(),
+        bob2.engine.fresh_key_package().unwrap(),
+    ];
+    let gid =
+        found_routed_group_with_admins(&mut alice, kps, true, vec![], &mut [&mut bob1, &mut bob2]);
+    let roster = current_roster(&bob1, &device_gid);
+
+    let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+    assert_accepted(&mut bob1, &c1, &gid);
+
+    let req_id = [0x82; 32];
+    let (SiblingRecoveryMessage::Probe(probe), tok, _old_kh) = bob2
+        .engine
+        .build_sibling_recovery_probe(&gid, req_id, t0 + 600)
+        .unwrap()
+    else {
+        panic!("expected probe");
+    };
+    let SiblingRecoveryProbeEvaluation::Eligible {
+        coordinator_key_hash,
+        corroborated_by_other_account,
+        ..
+    } = bob1
+        .engine
+        .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+        .unwrap()
+    else {
+        panic!("expected eligible");
+    };
+    let (kp, _kp_ref) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+        .unwrap();
+    let SiblingRecoveryMessage::Grant(grant) = bob2
+        .engine
+        .sign_sibling_recovery_grant(
+            &gid,
+            coord_slot,
+            coordinator_key_hash,
+            req_id,
+            t0 + 600,
+            &tok,
+            &kp,
+            SiblingRecoveryGrantOptions {
+                offer_corroborated: corroborated_by_other_account,
+                user_confirmed: true,
+                confirm_supersede_retained_signer: false,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected grant");
+    };
+    let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+        .engine
+        .stage_sibling_recovery_grant(
+            &gid,
+            &roster,
+            req_slot,
+            probe.tip,
+            corroborated_by_other_account,
+            &grant,
+            OutboundRatchetTreeMode::Inline,
+        )
+        .unwrap()
+    else {
+        panic!("expected staged");
+    };
+    let SendResult::GroupEvolution {
+        msg: rec_commit,
+        pending,
+        ..
+    } = *staged
+    else {
+        panic!("expected evolution");
+    };
+    bob1.engine.confirm_published(pending).unwrap();
+    assert_accepted(&mut alice, &rec_commit, &gid);
+
+    // Requester starts Leaving gate, then receives Commit-first covered removal.
+    let _ = bob2
+        .engine
+        .send(SendIntent::StepDownAndLeave {
+            group_id: gid.clone(),
+        })
+        .unwrap();
+    assert!(bob2.storage.leave_request(&gid).unwrap().is_some());
+    assert_accepted(&mut bob2, &c1, &gid);
+    assert_accepted(&mut bob2, &rec_commit, &gid);
+    assert!(
+        bob2.engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .unwrap()
+            .covered_by_active_commit
+    );
+    assert!(bob2.storage.leave_request(&gid).unwrap().is_some());
+
+    // A SECOND convergence advance arrives on the already-removed copy while
+    // the covered grant is still live (`discard_queued_outbound_intents_with_termination`).
+    let c2 = send_commit(&mut alice, self_update(&gid), &gid);
+    assert_accepted(&mut bob1, &c2, &gid);
+    let _ = bob2.engine.ingest(c2).unwrap();
+
+    assert!(
+        bob2.storage.leave_request(&gid).unwrap().is_some(),
+        "second convergence advance after covered removal MUST preserve durable LeaveRequest while covered grant is live"
+    );
+    assert!(
+        bob2.engine.leave_in_progress(&gid).unwrap(),
+        "in-memory leaving gate MUST remain active across subsequent convergence advances"
+    );
+}
+
+#[test]
+fn ratchet_tree_inspection_refuse_and_discard_clears_covered_grant_and_unblocks_disbanding() {
+    use cgka_traits::ratchet_tree_reference::RatchetTreeLocator;
+    use cgka_traits::storage::{
+        DisbandFailureReason, DisbandRequestStatus, DisbandRequestStorage as _,
+        RatchetTreeCustodyStorage as _,
+    };
+
+    let t0 = now_secs();
+    let clock = Arc::new(AtomicU64::new(t0));
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+
+    let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+        v4_device_with_storage_and_clock(
+            b"bob",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        ),
+        v4_device_with_storage_and_clock(
+            b"bob",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        ),
+    ]);
+    let mut bob2 = rest.pop().unwrap();
+    let mut alice = v4_device_with_storage_and_clock(
+        b"alice",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        clock.clone(),
+    );
+
+    let kps = vec![
+        bob1.engine.fresh_key_package().unwrap(),
+        bob2.engine.fresh_key_package().unwrap(),
+    ];
+    let gid = found_routed_group_with_admins(
+        &mut alice,
+        kps,
+        true,
+        vec![bob1.engine.self_id()],
+        &mut [&mut bob1, &mut bob2],
+    );
+    let roster = current_roster(&bob1, &device_gid);
+
+    let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+    assert_accepted(&mut bob1, &c1, &gid);
+
+    let req_id = [0x83; 32];
+    let (SiblingRecoveryMessage::Probe(probe), tok, old_kh) = bob2
+        .engine
+        .build_sibling_recovery_probe(&gid, req_id, t0 + 600)
+        .unwrap()
+    else {
+        panic!("expected probe");
+    };
+    let SiblingRecoveryProbeEvaluation::Eligible {
+        coordinator_key_hash,
+        corroborated_by_other_account,
+        ..
+    } = bob1
+        .engine
+        .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+        .unwrap()
+    else {
+        panic!("expected eligible");
+    };
+    let (kp, kp_ref) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+        .unwrap();
+    let SiblingRecoveryMessage::Grant(grant) = bob2
+        .engine
+        .sign_sibling_recovery_grant(
+            &gid,
+            coord_slot,
+            coordinator_key_hash,
+            req_id,
+            t0 + 600,
+            &tok,
+            &kp,
+            SiblingRecoveryGrantOptions {
+                offer_corroborated: corroborated_by_other_account,
+                user_confirmed: true,
+                confirm_supersede_retained_signer: false,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected grant");
+    };
+    let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+        .engine
+        .stage_sibling_recovery_grant(
+            &gid,
+            &roster,
+            req_slot,
+            probe.tip,
+            corroborated_by_other_account,
+            &grant,
+            OutboundRatchetTreeMode::ExternalReference,
+        )
+        .unwrap()
+    else {
+        panic!("expected staged");
+    };
+    let SendResult::GroupEvolution {
+        msg: rec_commit,
+        pending,
+        ..
+    } = *staged
+    else {
+        panic!("expected evolution");
+    };
+    let blob = bob1
+        .storage
+        .find_outbound_ratchet_tree_blob_by_commit(&gid, &rec_commit.id)
+        .unwrap()
+        .expect("outbound blob");
+    let locator =
+        RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob.blob_sha256)
+            .unwrap();
+    bob1.storage
+        .attach_ratchet_tree_blob_locators(&blob.blob_sha256, &[locator], t0)
+        .unwrap();
+    bob1.engine.confirm_published(pending).unwrap();
+
+    let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0));
+    let SiblingRecoveryMessage::RecoveryWelcome(ref rw) = rw_msg else {
+        panic!("expected recovery_welcome");
+    };
+    let rt_available_until = rw
+        .ratchet_tree
+        .as_ref()
+        .expect("external tree")
+        .available_until;
+
+    // Requester starts Disbanding, then receives Commit-first covered removal.
+    let _ = bob2
+        .engine
+        .send(SendIntent::Disband {
+            group_id: gid.clone(),
+        })
+        .unwrap();
+    assert_accepted(&mut bob2, &c1, &gid);
+    assert_accepted(&mut bob2, &rec_commit, &gid);
+    assert!(
+        bob2.engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .unwrap()
+            .covered_by_active_commit
+    );
+    assert_eq!(
+        bob2.storage.disband_request(&gid).unwrap().unwrap().status,
+        DisbandRequestStatus::Pending,
+        "covered removal must pause Disbanding while grant is live"
+    );
+
+    let expected = ExpectedSiblingRecoveryGrant {
+        group_id: gid.clone(),
+        request_id: req_id,
+        requester_slot: req_slot,
+        local_state_token: tok,
+        old_device_key_hash: old_kh,
+        coordinator_slot: coord_slot,
+        coordinator_key_hash,
+        key_package_ref: kp_ref.clone(),
+        expires_at: t0 + 600,
+        corroborated_by_other_account,
+        allow_auto_install: true,
+    };
+
+    // 1. Spoofed / mismatched external-tree Welcome MUST NOT discard live grant!
+    let mut spoofed_rw = rw.clone();
+    spoofed_rw.request_id = [0xEE; 32];
+    let spoofed_expected = ExpectedSiblingRecoveryGrant {
+        request_id: [0xEE; 32],
+        ..expected.clone()
+    };
+    assert!(matches!(
+        bob2.engine
+            .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
+                &sha256_id(b"spoofed-rt-carrier"),
+                coord_slot,
+                &SiblingRecoveryMessage::RecoveryWelcome(spoofed_rw),
+                &spoofed_expected,
+                None,
+            )
+            .unwrap(),
+        RatchetTreeFetchInspection::Rejected(EngineError::GroupRecoverySourceMismatch { .. })
+    ));
+    assert!(
+        bob2.engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .is_some(),
+        "unrelated/spoofed Welcome MUST NOT discard active grant"
+    );
+    assert_eq!(
+        bob2.storage.disband_request(&gid).unwrap().unwrap().status,
+        DisbandRequestStatus::Pending
+    );
+
+    // 2. Advance past `ratchet_tree.available_until` (while still < `kp_not_after`)
+    // and inspect the matching Welcome: `RefuseAndDiscard` MUST discard the live
+    // grant, delete its unused private KeyPackage, and unblock Disbanding with
+    // `NoLongerMember`!
+    clock.store(rt_available_until + 10, Ordering::SeqCst);
+    assert!(matches!(
+        bob2.engine
+            .inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
+                &sha256_id(b"expired-rt-carrier"),
+                coord_slot,
+                &rw_msg,
+                &expected,
+                None,
+            )
+            .unwrap(),
+        RatchetTreeFetchInspection::Rejected(EngineError::GroupRecoverySourceMismatch { .. })
+    ));
+    assert!(
+        bob2.engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .is_none(),
+        "RefuseAndDiscard during ratchet-tree inspection MUST discard live grant"
+    );
+    assert!(
+        bob2.storage
+            .issued_private_key_package(&kp_ref)
+            .unwrap()
+            .is_none(),
+        "unused private KeyPackage MUST be deleted on RefuseAndDiscard"
+    );
+    assert_eq!(
+        bob2.storage.disband_request(&gid).unwrap().unwrap().status,
+        DisbandRequestStatus::Failed(DisbandFailureReason::NoLongerMember),
+        "discarding covered grant on expired external tree inspection MUST unblock Disbanding with NoLongerMember"
+    );
+}

@@ -8548,17 +8548,17 @@ async fn heartbeat_resend_during_awaiting_confirmation_and_late_grant_a_during_p
 
         // Advance >= 600s so Phone emits a real device heartbeat and Laptop
         // rearms + resends `kind 479` RecoveryWelcome on a fresh carrier.
-        let published_before_heartbeat = published_count(&devices.relay);
         clock.advance_secs(5_000);
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
         boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        let published_before_laptop_resend = published_count(&devices.relay);
         for _ in 0..3 {
             boxed(|| devices.laptop.run_due_maintenance())
                 .await
                 .unwrap();
         }
         assert!(
-            published_count(&devices.relay) > published_before_heartbeat,
+            published_count(&devices.relay) > published_before_laptop_resend,
             "heartbeat must trigger a fresh resend carrier from coordinator"
         );
         boxed(|| {

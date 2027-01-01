@@ -1062,4 +1062,56 @@ mod sibling_recovery_runtime_tests {
             "uploaded ratchet-tree blob MUST be condemned when final external envelope exceeds device-group relay limit"
         );
     }
+
+    #[tokio::test]
+    async fn reserve_sibling_recovery_welcome_carrier_rejects_unknown_device_group_without_mutating_storage()
+     {
+        let dir = relaxed_storage_dir().unwrap();
+        let start_secs = sr_now_secs();
+        let wall = Arc::new(TestWallClock::new(start_secs));
+        let conv = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+            0,
+            start_secs * 1000,
+        ));
+        let (_alice, phone, _laptop, _carol, _chat_gid, _dg) =
+            setup_tagged_pair_and_chat(&dir, wall.clone(), conv.clone(), false, false).await;
+        let unknown_dg = GroupId::new(vec![0xAB; 16]);
+        let welcome_id = MessageId::new(vec![0xCD; 32]);
+        let target_slot = [0x02; 32];
+        let carrier = [0xEF; 32];
+
+        let err = phone
+            .runtime
+            .reserve_sibling_recovery_welcome_carrier(
+                &welcome_id,
+                &unknown_dg,
+                &target_slot,
+                &carrier,
+                start_secs,
+            )
+            .expect_err("unknown device group must be refused before mutating resend storage");
+        assert!(
+            matches!(
+                err,
+                marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                    cgka_traits::error::EngineError::Storage(cgka_traits::StorageError::NotFound)
+                        | cgka_traits::error::EngineError::GroupNotHydrated(_)
+                ))
+            ),
+            "expected NotFound or GroupNotHydrated from check_group_live, got {err:?}"
+        );
+        let storage = SqliteAccountStorage::open_encrypted(
+            dir.path().join("bob-phone.sqlite"),
+            &raw_test_key("sr runtime test"),
+        )
+        .unwrap();
+        assert!(
+            storage
+                .app_storage()
+                .sibling_welcome_resend_batch(None, 32)
+                .unwrap()
+                .is_empty(),
+            "refused reservation MUST NOT mutate sibling_welcome_resends storage"
+        );
+    }
 }

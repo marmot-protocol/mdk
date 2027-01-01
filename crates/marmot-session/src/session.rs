@@ -3053,6 +3053,7 @@ impl AccountDeviceSession {
         carrier: &[u8],
         created_at: u64,
     ) -> SessionResult<bool> {
+        self.engine.check_group_live(device_group)?;
         self.storage.reserve_sibling_welcome_carrier(
             id,
             device_group,
@@ -3186,7 +3187,7 @@ impl AccountDeviceSession {
     }
 
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
-        &self,
+        &mut self,
         message_id: &MessageId,
         sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
