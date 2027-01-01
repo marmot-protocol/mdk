@@ -366,7 +366,10 @@ multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome deliv
   `Abandoned` and a queued intent is retired as `not_delivered` (`publish_not_delivered`); a drained commit's fanout
   names its queued intent from staging on (`set_queued_intent`), so that holds after a restart. A read only tells an online
   device; the exposure record alone decides, and `validate_successor_of` and the engine both refuse an abandonment of a
-  fanout a relay may hold (mdk#1577). A read that returns the event confirms. Offline, nothing changes.
+  fanout a relay may hold (mdk#1577). A read that returns the event confirms. Offline, nothing changes — except for an
+  unexposed (`accepted_targets == 0 && !possible_exposure`) sibling-recovery Commit whose `Lifetime.not_after` has
+  passed (`marmot#574`), which rolls back immediately (condemning any uploaded external ratchet-tree blob) even offline
+  or before the read-back bound.
 - Audit each of these pending-commit changes once, as a v5 `pending_commit_changed` row (mdk#3460): `stuck` at a
   commit's first read-back, kept on the stored fanout (`record_stuck`) before the read is sent; `read_back_confirmed` or
   `echo_confirmed` where `resolve_outbound_fanout_mls` confirms a commit with no relay's `OK` among its stored

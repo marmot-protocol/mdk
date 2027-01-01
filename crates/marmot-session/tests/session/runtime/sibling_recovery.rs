@@ -1672,6 +1672,195 @@ mod sibling_recovery_runtime_tests {
                 "uploaded external blob MUST be condemned when restarted AutoPublish rejects oversized Welcome"
             );
         }
+
+        // Part D: Deferred hydration where ONLY the chat hydrates before
+        // `drain()` (device group unhydrated and `device_tag_group` unset) ->
+        // `publish_pending` MUST fail closed and roll back the unexposed Commit
+        // instead of publishing without a device-group deliverability check!
+        {
+            let dir = relaxed_storage_dir().unwrap();
+            let start_secs = sr_now_secs();
+            let wall = Arc::new(TestWallClock::new(start_secs));
+            let conv = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+                0,
+                start_secs * 1000,
+            ));
+            let (_alice, phone, mut laptop, _carol, chat_gid, dg) =
+                setup_tagged_pair_and_chat(&dir, wall.clone(), conv.clone(), false, false).await;
+
+            let coord_slot = sr_slot(&phone);
+            let req_slot = sr_slot(&laptop);
+            let roster = sr_roster(&phone, &dg);
+            let req_id = [0x95; 32];
+            let exp = start_secs + 600;
+            let (SiblingRecoveryMessage::Probe(probe), tok, _old_kh) = laptop
+                .runtime
+                .build_sibling_recovery_probe(&chat_gid, req_id, exp)
+                .unwrap()
+            else {
+                panic!("expected probe");
+            };
+            let SiblingRecoveryProbeEvaluation::Eligible {
+                coordinator_key_hash,
+                corroborated_by_other_account,
+                ..
+            } = phone
+                .runtime
+                .evaluate_sibling_recovery_probe(&chat_gid, &roster, req_slot, &probe)
+                .unwrap()
+            else {
+                panic!("expected eligible");
+            };
+            let (kp, _) = laptop
+                .runtime
+                .issue_sibling_recovery_key_package(&chat_gid, &coord_slot, true)
+                .unwrap();
+            let SiblingRecoveryMessage::Grant(grant) = laptop
+                .runtime
+                .sign_sibling_recovery_grant(
+                    &chat_gid,
+                    coord_slot,
+                    coordinator_key_hash,
+                    req_id,
+                    exp,
+                    &tok,
+                    &kp,
+                    SiblingRecoveryGrantOptions {
+                        offer_corroborated: corroborated_by_other_account,
+                        user_confirmed: true,
+                        confirm_supersede_retained_signer: false,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected grant");
+            };
+            let epoch_before = phone.runtime.group_record(&chat_gid).unwrap().epoch;
+            drop(phone);
+
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let inner_adapter = RecordingAdapter::default();
+            let blocking_adapter = BlockingWarmLimitsAdapter {
+                inner: inner_adapter.clone(),
+                block_on_call: 1,
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reached: reached.clone(),
+            };
+            let session = sr_session(&dir, "bob-phone", b"bob", wall.clone(), conv.clone(), false);
+            let routing = SharedRouting(Arc::new(Mutex::new(
+                StaticTransportRouting::new(vec![TransportEndpoint(SR_RELAY.into())])
+                    .with_group_route(
+                        dg.clone(),
+                        SR_DG_ROUTE.to_vec(),
+                        vec![TransportEndpoint(SR_RELAY.into())],
+                    )
+                    .with_group_route(
+                        chat_gid.clone(),
+                        SR_CHAT_ROUTE.to_vec(),
+                        vec![TransportEndpoint(SR_RELAY.into())],
+                    )
+                    .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+            )));
+            let mut runtime = AccountDeviceRuntime::new(
+                session,
+                blocking_adapter,
+                routing,
+                RecordingKeyPackages::default(),
+            )
+            .with_maintenance_sources(
+                wall.clone(),
+                Arc::new(marmot_session::SystemMonotonicClock::default()),
+                Arc::new(marmot_session::OsEntropy),
+            );
+            runtime
+                .hydrate_next_groups(&[dg.clone(), chat_gid.clone()], 8)
+                .unwrap();
+            runtime.set_device_tag_group(Some(dg.clone())).unwrap();
+            {
+                let stage_fut = runtime.stage_and_publish_sibling_recovery_grant(
+                    &chat_gid,
+                    &roster,
+                    req_slot,
+                    probe.tip,
+                    corroborated_by_other_account,
+                    &grant,
+                    Some(&dg),
+                );
+                tokio::pin!(stage_fut);
+                tokio::select! {
+                    res = &mut stage_fut => panic!("expected blocking warm_event_limits, got {res:?}"),
+                    () = reached.notified() => {}
+                }
+            }
+            drop(runtime);
+
+            // Reopen with deferred hydration and hydrate ONLY `chat_gid`
+            // (device group unhydrated, `device_tag_group` unset, only chat
+            // route registered!).
+            let mut supported = default_group_components();
+            supported.extend([
+                NOSTR_ROUTING_COMPONENT_ID,
+                ACCOUNT_DEVICES_COMPONENT_ID,
+                DEVICE_ROSTER_COMPONENT_ID,
+            ]);
+            let deferred_session = AccountDeviceSession::open(
+                SessionConfig::new(
+                    dir.path().join("bob-phone.sqlite"),
+                    raw_test_key("sr runtime test"),
+                    pad32(b"bob"),
+                    Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
+                    Arc::new(nostr_sealer(b"bob")),
+                )
+                .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
+                    keys: deterministic_nostr_keys(b"bob"),
+                }))
+                .protocol_profile(ProtocolProfile::Current)
+                .supported_app_components(supported)
+                .feature_registry(selfremove_registry())
+                .convergence_clock_for_test(conv.clone())
+                .maintenance_sources(wall.clone(), Arc::new(marmot_session::OsEntropy))
+                .defer_group_hydration(),
+            )
+            .unwrap();
+            let reopened_adapter = RecordingAdapter::default();
+            let chat_only_routing = SharedRouting(Arc::new(Mutex::new(
+                StaticTransportRouting::new(vec![TransportEndpoint(SR_RELAY.into())])
+                    .with_group_route(
+                        chat_gid.clone(),
+                        SR_CHAT_ROUTE.to_vec(),
+                        vec![TransportEndpoint(SR_RELAY.into())],
+                    )
+                    .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+            )));
+            let mut reopened_runtime = AccountDeviceRuntime::new(
+                deferred_session,
+                reopened_adapter.clone(),
+                chat_only_routing,
+                RecordingKeyPackages::default(),
+            )
+            .with_maintenance_sources(
+                wall.clone(),
+                Arc::new(marmot_session::SystemMonotonicClock::default()),
+                Arc::new(marmot_session::OsEntropy),
+            );
+            reopened_runtime
+                .hydrate_next_groups(std::slice::from_ref(&chat_gid), 1)
+                .unwrap();
+            reopened_runtime.drain().await.unwrap();
+
+            assert!(
+                reopened_adapter.publishes().is_empty(),
+                "chat-only deferred hydration MUST NOT publish sibling-recovery Commit without checking device-group deliverability"
+            );
+            assert_eq!(
+                reopened_runtime.group_record(&chat_gid).unwrap().epoch,
+                epoch_before
+            );
+            assert!(matches!(
+                reopened_runtime.epoch_state(&chat_gid),
+                Some(cgka_traits::engine_state::EpochState::Stable { .. })
+            ));
+        }
     }
 
     #[derive(Clone)]
@@ -1749,144 +1938,172 @@ mod sibling_recovery_runtime_tests {
     #[tokio::test]
     async fn sibling_recovery_commit_expiring_during_relay_size_check_rolls_back_without_publishing()
      {
-        let dir = relaxed_storage_dir().unwrap();
-        let start_secs = sr_now_secs();
-        let wall = Arc::new(TestWallClock::new(start_secs));
-        let conv = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
-            0,
-            start_secs * 1000,
-        ));
-        let (_alice, phone, mut laptop, _carol, chat_gid, dg) =
-            setup_tagged_pair_and_chat(&dir, wall.clone(), conv.clone(), false, false).await;
+        for with_external_tree in [false, true] {
+            let dir = relaxed_storage_dir().unwrap();
+            let start_secs = sr_now_secs();
+            let wall = Arc::new(TestWallClock::new(start_secs));
+            let conv = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+                0,
+                start_secs * 1000,
+            ));
+            let (_alice, phone, mut laptop, _carol, chat_gid, dg) =
+                setup_tagged_pair_and_chat(&dir, wall.clone(), conv.clone(), with_external_tree, false)
+                    .await;
 
-        let coord_slot = sr_slot(&phone);
-        let req_slot = sr_slot(&laptop);
-        let roster = sr_roster(&phone, &dg);
-        let req_id = [0x94; 32];
-        let exp = start_secs + 600;
-        let (SiblingRecoveryMessage::Probe(probe), tok, _old_kh) = laptop
-            .runtime
-            .build_sibling_recovery_probe(&chat_gid, req_id, exp)
-            .unwrap()
-        else {
-            panic!("expected probe");
-        };
-        let SiblingRecoveryProbeEvaluation::Eligible {
-            coordinator_key_hash,
-            corroborated_by_other_account,
-            ..
-        } = phone
-            .runtime
-            .evaluate_sibling_recovery_probe(&chat_gid, &roster, req_slot, &probe)
-            .unwrap()
-        else {
-            panic!("expected eligible");
-        };
-        let (kp, _) = laptop
-            .runtime
-            .issue_sibling_recovery_key_package(&chat_gid, &coord_slot, true)
-            .unwrap();
-        let SiblingRecoveryMessage::Grant(grant) = laptop
-            .runtime
-            .sign_sibling_recovery_grant(
-                &chat_gid,
-                coord_slot,
+            let coord_slot = sr_slot(&phone);
+            let req_slot = sr_slot(&laptop);
+            let roster = sr_roster(&phone, &dg);
+            let req_id = [0x94; 32];
+            let exp = start_secs + 600;
+            let (SiblingRecoveryMessage::Probe(probe), tok, _old_kh) = laptop
+                .runtime
+                .build_sibling_recovery_probe(&chat_gid, req_id, exp)
+                .unwrap()
+            else {
+                panic!("expected probe");
+            };
+            let SiblingRecoveryProbeEvaluation::Eligible {
                 coordinator_key_hash,
-                req_id,
-                exp,
-                &tok,
-                &kp,
-                SiblingRecoveryGrantOptions {
-                    offer_corroborated: corroborated_by_other_account,
-                    user_confirmed: true,
-                    confirm_supersede_retained_signer: false,
-                },
-            )
-            .unwrap()
-        else {
-            panic!("expected grant");
-        };
-        let epoch_before = phone.runtime.group_record(&chat_gid).unwrap().epoch;
-        drop(phone);
-
-        // Reopen Phone with `ClockAdvancingSizeCheckAdapter`: during
-        // `drive_outbound_fanout`'s `commit_size_refusals` check (AFTER
-        // `stage_and_publish_sibling_recovery_grant`'s pre-publish expiry
-        // check, BEFORE `mark_attempt_started_at`), advance the clock past
-        // `Lifetime.not_after` (30d + 60s)!
-        let session = sr_session(&dir, "bob-phone", b"bob", wall.clone(), conv.clone(), false);
-        let inner_adapter = RecordingAdapter::default();
-        let routing = SharedRouting(Arc::new(Mutex::new(
-            StaticTransportRouting::new(vec![TransportEndpoint(SR_RELAY.into())])
-                .with_group_route(
-                    dg.clone(),
-                    SR_DG_ROUTE.to_vec(),
-                    vec![TransportEndpoint(SR_RELAY.into())],
-                )
-                .with_group_route(
-                    chat_gid.clone(),
-                    SR_CHAT_ROUTE.to_vec(),
-                    vec![TransportEndpoint(SR_RELAY.into())],
-                )
-                .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
-        )));
-        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let adapter = ClockAdvancingSizeCheckAdapter {
-            inner: inner_adapter.clone(),
-            wall: wall.clone(),
-            advance_to: start_secs + 30 * 86_400 + 60,
-            armed: armed.clone(),
-        };
-        let mut runtime = AccountDeviceRuntime::new(
-            session,
-            adapter,
-            routing,
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(marmot_session::SystemMonotonicClock::default()),
-            Arc::new(marmot_session::OsEntropy),
-        );
-        runtime
-            .hydrate_next_groups(&[dg.clone(), chat_gid.clone()], 8)
-            .unwrap();
-        runtime.set_device_tag_group(Some(dg.clone())).unwrap();
-
-        let outcome = runtime
-            .stage_and_publish_sibling_recovery_grant(
-                &chat_gid,
-                &roster,
-                req_slot,
-                probe.tip,
                 corroborated_by_other_account,
-                &grant,
-                Some(&dg),
+                ..
+            } = phone
+                .runtime
+                .evaluate_sibling_recovery_probe(&chat_gid, &roster, req_slot, &probe)
+                .unwrap()
+            else {
+                panic!("expected eligible");
+            };
+            let (kp, _) = laptop
+                .runtime
+                .issue_sibling_recovery_key_package(&chat_gid, &coord_slot, true)
+                .unwrap();
+            let SiblingRecoveryMessage::Grant(grant) = laptop
+                .runtime
+                .sign_sibling_recovery_grant(
+                    &chat_gid,
+                    coord_slot,
+                    coordinator_key_hash,
+                    req_id,
+                    exp,
+                    &tok,
+                    &kp,
+                    SiblingRecoveryGrantOptions {
+                        offer_corroborated: corroborated_by_other_account,
+                        user_confirmed: true,
+                        confirm_supersede_retained_signer: false,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected grant");
+            };
+            let epoch_before = phone.runtime.group_record(&chat_gid).unwrap().epoch;
+            drop(phone);
+
+            // Reopen Phone with `ClockAdvancingSizeCheckAdapter`: during
+            // `drive_outbound_fanout`'s `commit_size_refusals` check (AFTER
+            // `stage_and_publish_sibling_recovery_grant`'s pre-publish expiry
+            // check, BEFORE `mark_attempt_started_at`), advance the clock past
+            // `Lifetime.not_after` (30d + 60s)!
+            let session = sr_session(
+                &dir,
+                "bob-phone",
+                b"bob",
+                wall.clone(),
+                conv.clone(),
+                with_external_tree,
+            );
+            let inner_adapter = RecordingAdapter::default();
+            let routing = SharedRouting(Arc::new(Mutex::new(
+                StaticTransportRouting::new(vec![TransportEndpoint(SR_RELAY.into())])
+                    .with_group_route(
+                        dg.clone(),
+                        SR_DG_ROUTE.to_vec(),
+                        vec![TransportEndpoint(SR_RELAY.into())],
+                    )
+                    .with_group_route(
+                        chat_gid.clone(),
+                        SR_CHAT_ROUTE.to_vec(),
+                        vec![TransportEndpoint(SR_RELAY.into())],
+                    )
+                    .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+            )));
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let adapter = ClockAdvancingSizeCheckAdapter {
+                inner: inner_adapter.clone(),
+                wall: wall.clone(),
+                advance_to: start_secs + 30 * 86_400 + 60,
+                armed: armed.clone(),
+            };
+            let mut runtime = AccountDeviceRuntime::new(
+                session,
+                adapter,
+                routing,
+                RecordingKeyPackages::default(),
             )
-            .await
-            .unwrap();
-        assert!(
-            !armed.load(std::sync::atomic::Ordering::SeqCst),
-            "commit_size_refusals MUST have fired and advanced wall clock past Lifetime.not_after"
-        );
-        assert!(
-            matches!(
-                outcome,
-                SiblingRecoveryPublishOutcome::RolledBackUnexposed { .. }
-            ),
-            "Commit expiring during relay commit_size_refusals check MUST roll back unexposed, got {outcome:?}"
-        );
-        assert!(
-            inner_adapter.publishes().is_empty(),
-            "expired Commit MUST NOT be published to any relay after expiring during size check"
-        );
-        assert_eq!(
-            runtime.group_record(&chat_gid).unwrap().epoch,
-            epoch_before
-        );
-        assert!(matches!(
-            runtime.epoch_state(&chat_gid),
-            Some(cgka_traits::engine_state::EpochState::Stable { .. })
-        ));
+            .with_maintenance_sources(
+                wall.clone(),
+                Arc::new(marmot_session::SystemMonotonicClock::default()),
+                Arc::new(marmot_session::OsEntropy),
+            );
+            if with_external_tree {
+                runtime.set_ratchet_tree_inline_threshold_bytes(1);
+                runtime.set_ratchet_tree_uploader(Some(Arc::new(SucceedingUploader)));
+            }
+            runtime
+                .hydrate_next_groups(&[dg.clone(), chat_gid.clone()], 8)
+                .unwrap();
+            runtime.set_device_tag_group(Some(dg.clone())).unwrap();
+
+            let outcome = runtime
+                .stage_and_publish_sibling_recovery_grant(
+                    &chat_gid,
+                    &roster,
+                    req_slot,
+                    probe.tip,
+                    corroborated_by_other_account,
+                    &grant,
+                    Some(&dg),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !armed.load(std::sync::atomic::Ordering::SeqCst),
+                "commit_size_refusals MUST have fired and advanced wall clock past Lifetime.not_after"
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    SiblingRecoveryPublishOutcome::RolledBackUnexposed { .. }
+                ),
+                "Commit expiring during relay commit_size_refusals check MUST roll back unexposed, got {outcome:?}"
+            );
+            assert!(
+                inner_adapter.publishes().is_empty(),
+                "expired Commit MUST NOT be published to any relay after expiring during size check"
+            );
+            assert_eq!(
+                runtime.group_record(&chat_gid).unwrap().epoch,
+                epoch_before
+            );
+            assert!(matches!(
+                runtime.epoch_state(&chat_gid),
+                Some(cgka_traits::engine_state::EpochState::Stable { .. })
+            ));
+            if with_external_tree {
+                let condemned = runtime
+                    .ratchet_tree_custody()
+                    .list_outbound_blobs(
+                        Some(&chat_gid),
+                        Some(OutboundRatchetTreeBlobState::Condemned),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    condemned.len(),
+                    1,
+                    "uploaded external blob MUST be condemned when Commit expires during relay size check"
+                );
+            }
+        }
     }
 }

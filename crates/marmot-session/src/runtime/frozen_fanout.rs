@@ -1100,48 +1100,96 @@ where
             .map_err(SessionError::from)?
             .is_none()
             && let Ok(group_id) = self.session.pending_group_id(pending)
-            && let Some(json_bytes) = self.session.staged_sibling_recovery_welcome_bytes(
-                &group_id,
-                &message.id,
-                self.wall_clock.now(),
-            )?
         {
+            // Register ownership BEFORE the fallible Welcome lookup so any
+            // storage error cannot strand the already-drained `AutoPublish`
+            // Commit without a maintenance rollback owner.
             self.note_sealing_commit(pending);
-            if self.session.staged_sibling_recovery_welcome_expired(
+            let staged_json_bytes = match self.session.staged_sibling_recovery_welcome_bytes(
                 &group_id,
                 &message.id,
                 self.wall_clock.now(),
-            )? {
-                self.rollback_unstaged_pending(Some(pending), output, queue)
-                    .await?;
-                self.note_ratchet_tree_custody_changed();
-                return Ok(());
-            }
-            let device_group_id = self.device_tag_group.clone().or_else(|| {
-                self.session.live_group_ids().ok()?.into_iter().find(|gid| {
-                    self.session
-                        .app_component(gid, cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                })
-            });
-            let raw_equiv = json_bytes.saturating_mul(3) / 4;
-            let (_, relay_oversized, _) = self
-                .evaluate_sibling_welcome_delivery_details(device_group_id.as_ref(), raw_equiv)
-                .await;
-            if relay_oversized
-                || json_bytes > cgka_engine::sibling_recovery::MAX_SIBLING_RECOVERY_BODY_BYTES
-                || self.session.staged_sibling_recovery_welcome_expired(
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = self
+                        .rollback_unstaged_pending(Some(pending), output, queue)
+                        .await;
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(error.into());
+                }
+            };
+            if let Some(json_bytes) = staged_json_bytes {
+                if self.session.staged_sibling_recovery_welcome_expired(
                     &group_id,
                     &message.id,
                     self.wall_clock.now(),
-                )?
-            {
-                self.rollback_unstaged_pending(Some(pending), output, queue)
-                    .await?;
-                self.note_ratchet_tree_custody_changed();
-                return Ok(());
+                )? {
+                    self.rollback_unstaged_pending(Some(pending), output, queue)
+                        .await?;
+                    self.note_ratchet_tree_custody_changed();
+                    return Ok(());
+                }
+                let device_group_id = match self.device_tag_group.clone() {
+                    Some(dg) => Some(dg),
+                    None => {
+                        let mut found = None;
+                        for gid in self.session.live_group_ids()? {
+                            match self.session.app_component(
+                                &gid,
+                                cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID,
+                            ) {
+                                Ok(Some(_)) => {
+                                    found = Some(gid);
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(error)
+                                    if matches!(
+                                        error.as_engine_error(),
+                                        EngineError::GroupNotHydrated(_)
+                                            | EngineError::UnknownGroup(_)
+                                    ) => {}
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        found
+                    }
+                };
+                let has_device_group_route = device_group_id.as_ref().is_some_and(|dg_id| {
+                    self.routing.group_subscriptions().into_iter().any(|route| {
+                        route.group_id == *dg_id
+                            && route.retained_since.is_none()
+                            && !route.endpoints.is_empty()
+                    })
+                });
+                // Fail closed when deferred hydration or unset routing means
+                // the device group's delivery limits cannot be checked: roll
+                // back the unexposed Commit instead of publishing without a
+                // deliverability check.
+                if !has_device_group_route {
+                    self.rollback_unstaged_pending(Some(pending), output, queue)
+                        .await?;
+                    self.note_ratchet_tree_custody_changed();
+                    return Ok(());
+                }
+                let raw_equiv = json_bytes.saturating_mul(3) / 4;
+                let (_, relay_oversized, _) = self
+                    .evaluate_sibling_welcome_delivery_details(device_group_id.as_ref(), raw_equiv)
+                    .await;
+                if relay_oversized
+                    || json_bytes > cgka_engine::sibling_recovery::MAX_SIBLING_RECOVERY_BODY_BYTES
+                    || self.session.staged_sibling_recovery_welcome_expired(
+                        &group_id,
+                        &message.id,
+                        self.wall_clock.now(),
+                    )?
+                {
+                    self.rollback_unstaged_pending(Some(pending), output, queue)
+                        .await?;
+                    self.note_ratchet_tree_custody_changed();
+                    return Ok(());
+                }
             }
         }
 
@@ -2207,18 +2255,9 @@ where
         Ok(true)
     }
 
-    /// Give up a pending commit that reached no relay (mdk#2332). Past the
-    /// bound, when no target accepted the commit, none may hold it
-    /// ([`OutboundFanout::possible_exposure`]) and some are still owed, every
-    /// relay refused it, was sent nothing, or was never reached. If one of
-    /// them has answered since the bound, the device is online and the relays
-    /// it never reached are down: those targets end `Abandoned` and the commit
-    /// rolls back, retiring a queued intent as `not_delivered`. An answer is a
-    /// definitive refusal of an attempt started since the bound, or, read at
-    /// most hourly, any answer to a read of the commit from its relays. A read
-    /// only shows that the device is online; whether the commit may roll back
-    /// is the exposure record's alone (mdk#1577). A read that returns the
-    /// commit confirms it. Offline, nothing changes and the commit waits.
+    /// Whether `fanout` is an unexposed (`accepted_targets == 0 && !possible_exposure`)
+    /// pending sibling-recovery Commit whose `Lifetime.not_after` (`deliver_until`)
+    /// has already passed (`marmot#574`).
     fn unexposed_sibling_recovery_commit_expired(
         &self,
         fanout: &OutboundFanout,
@@ -2245,6 +2284,21 @@ where
         )?)
     }
 
+    /// Give up a pending commit that reached no relay (mdk#2332). Past the
+    /// bound, when no target accepted the commit, none may hold it
+    /// ([`OutboundFanout::possible_exposure`]) and some are still owed, every
+    /// relay refused it, was sent nothing, or was never reached. If one of
+    /// them has answered since the bound, the device is online and the relays
+    /// it never reached are down: those targets end `Abandoned` and the commit
+    /// rolls back, retiring a queued intent as `not_delivered`. An answer is a
+    /// definitive refusal of an attempt started since the bound, or, read at
+    /// most hourly, any answer to a read of the commit from its relays. A read
+    /// only shows that the device is online; whether the commit may roll back
+    /// is the exposure record's alone (mdk#1577). A read that returns the
+    /// commit confirms it. Offline, nothing changes and the commit waits —
+    /// except for an unexposed sibling-recovery Commit whose `Lifetime.not_after`
+    /// has passed (`marmot#574`), which rolls back immediately and condemns any
+    /// uploaded external ratchet-tree blob even offline.
     pub(super) async fn abandon_unsent_pending_commit(
         &mut self,
         fanout: &mut OutboundFanout,

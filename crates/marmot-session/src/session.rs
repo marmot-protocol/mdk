@@ -2943,10 +2943,11 @@ impl AccountDeviceSession {
         commit_id: &MessageId,
         now: Timestamp,
     ) -> SessionResult<Option<usize>> {
-        let rows = self.storage.list_messages_in_states(
+        let rows = self.storage.list_openmls_messages_in_states(
             group_id,
             &[cgka_traits::MessageState::Sent],
             EpochId(0),
+            cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
         )?;
         for row in rows {
             if let Ok(cgka_traits::message::StoredMessagePayload::StagedSiblingRecoveryWelcome {
