@@ -219,20 +219,23 @@ mod tests {
         Arc<crate::tests::ScriptedPushRelayClient>,
         AppClient,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let home = crate::AccountHome::open(dir.path());
-        home.create_account("alice").unwrap();
-        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
-        let app = crate::MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise().with_device_groups(true),
-        )
-        .with_test_relay_client(relay.clone());
-        let mut client = app.client("alice").await.unwrap();
-        client.run_due_maintenance().await.unwrap();
-        client.detach_pairing_outbox();
-        (dir, relay, client)
+        crate::client::boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let home = crate::AccountHome::open(dir.path());
+            home.create_account("alice").unwrap();
+            let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+            let app = crate::MarmotApp::with_relay_and_config(
+                dir.path(),
+                "wss://relay.example",
+                crate::MarmotAppConfig::white_noise().with_device_groups(true),
+            )
+            .with_test_relay_client(relay.clone());
+            let mut client = app.client("alice").await.unwrap();
+            client.run_due_maintenance().await.unwrap();
+            client.detach_pairing_outbox();
+            (dir, relay, client)
+        })
+        .await
     }
 
     fn count_1059(events: &[transport_nostr_peeler::NostrTransportEvent]) -> usize {
@@ -278,7 +281,7 @@ mod tests {
 
     /// Bug 5: `adopt` must never spawn a prepared pairing outbox publish once
     /// `client.device_unlinked()` is set, and must clear any pending publish.
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn adopt_refuses_to_spawn_and_clears_pending_publish_when_device_unlinked() {
         let (_dir, relay, mut client) = pairing_test_client().await;
         let before_attempted = count_1059(&relay.attempted_events());

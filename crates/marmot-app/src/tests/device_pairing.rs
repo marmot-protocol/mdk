@@ -8618,3 +8618,143 @@ async fn in_flight_pairing_publish_aborts_at_wall_clock_expiry_without_waiting_f
         .settle_pairing_outbox_publish(retry_seq, retry_outcome, true);
     assert_eq!(laptop.client.in_flight_pairing_outbox_seq(), None);
 }
+
+/// Regression (mdk#5229 / L3): `MarmotAppRuntime::shutdown` with NO Welcome
+/// wave must keep the relay plane open continuously across consecutive ready
+/// `PairingCancel` publishes — `welcome_waves_in_flight` must not dip to zero
+/// between cancel #1 finishing and cancel #2 starting, and must drop promptly
+/// once the last cancel settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_shutdown_keeps_relay_plane_open_across_multiple_pairing_cancels_without_welcome_wave()
+ {
+    let (relay, [phone, mut dev1, mut dev2]) = boxed(alice_devices::<3>).await;
+    let (_dir, app, account_label, account_id_hex, runtime) = reopen_pairing_phone(phone).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    let count_published_1059 = || {
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+
+    // Publish two independent PairingRequests from two new devices.
+    let before_req1 = relay.published_events.lock().unwrap().len();
+    let _ = dev1.op(DeviceLinkOp::Start).await;
+    let req1 = pairing_request(&relay, before_req1, "dev1 PairingRequest");
+
+    let before_req2 = relay.published_events.lock().unwrap().len();
+    let _ = dev2.op(DeviceLinkOp::Start).await;
+    let req2 = pairing_request(&relay, before_req2, "dev2 PairingRequest");
+
+    // Route dev1's request to the live account worker and wait for prompt #1
+    // (and its Answer publish) to settle.
+    let before_ans1 = count_published_1059();
+    route_pairing_request(&app, &account_id_hex, &req1);
+    wait_for_relay_kind_count(
+        &relay,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        before_ans1 + 1,
+        false,
+        "phone must answer dev1 PairingRequest before decline",
+    )
+    .await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+    let snap1 = boxed(|| runtime.device_link_snapshot(&account_label))
+        .await
+        .unwrap();
+    assert_eq!(snap1.prompts.len(), 1);
+    let prompt1_id = snap1.prompts[0].prompt_id.clone();
+
+    // Hold Cancel #1 on the relay while declining prompt #1.
+    let before_cancels = count_published_1059();
+    let (cancel1_entered, cancel1_release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    boxed(|| runtime.decline_device_link(&account_label, &prompt1_id))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), cancel1_entered.notified())
+        .await
+        .expect("Cancel #1 must reach held relay");
+
+    // While Cancel #1 is held in flight, route dev2's request (no longer
+    // competing with declined prompt #1) and decline prompt #2 so Cancel #2
+    // is queued behind Cancel #1 in the detached outbox.
+    route_pairing_request(&app, &account_id_hex, &req2);
+    let prompt2_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = boxed(|| runtime.device_link_snapshot(&account_label))
+                .await
+                .unwrap();
+            if let Some(prompt) = snap.prompts.iter().find(|p| p.prompt_id != prompt1_id) {
+                break prompt.prompt_id.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("phone must surface dev2 prompt while Cancel #1 is in flight");
+    boxed(|| runtime.decline_device_link(&account_label, &prompt2_id))
+        .await
+        .unwrap();
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    // Begin real `MarmotAppRuntime::shutdown` with NO Welcome wave in flight.
+    let workers =
+        runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::AccountWorkers);
+    let stopping = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.shutdown().await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), workers.wait_until_entered())
+        .await
+        .expect("shutdown must reach the account-workers/relay-plane phase");
+    let teardown = runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::RelayPlane);
+    assert!(
+        !teardown.was_entered(),
+        "relay plane must stay open while Cancel #1 is in flight and Cancel #2 is queued"
+    );
+
+    // Arm the hold for Cancel #2 before releasing Cancel #1, then let shutdown
+    // drive the account worker from Cancel #1 into Cancel #2.
+    let (cancel2_entered, cancel2_release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    workers.release();
+    cancel1_release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), cancel2_entered.notified())
+        .await
+        .expect("Cancel #2 must reach the relay after Cancel #1 settles during shutdown");
+    tokio::task::yield_now().await;
+    assert!(
+        !teardown.was_entered(),
+        "relay plane must NOT begin teardown between Cancel #1 finishing and Cancel #2 settling"
+    );
+
+    cancel2_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), teardown.wait_until_entered())
+        .await
+        .expect("relay plane must tear down promptly once Cancel #2 settles");
+    teardown.release();
+    tokio::time::timeout(Duration::from_secs(5), stopping)
+        .await
+        .expect("runtime.shutdown must complete after both cancels settle")
+        .unwrap();
+
+    assert_eq!(
+        count_published_1059(),
+        before_cancels + 2,
+        "both queued PairingCancel events must publish during graceful shutdown without a Welcome wave"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
