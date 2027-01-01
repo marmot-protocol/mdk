@@ -8758,3 +8758,294 @@ async fn runtime_shutdown_keeps_relay_plane_open_across_multiple_pairing_cancels
     );
     runtime.shutdown_and_close().await.unwrap();
 }
+
+/// Deterministic unit proof for `DevicePairing::cancel_shutdown_hold` (mdk#5229):
+/// (a) `welcome_waves_in_flight` stays >= 1 across Cancel #1's `run().await`
+///     completing (before `settle_pairing_outbox_publish` runs) whenever
+///     Cancel #2 is still queued;
+/// (b) `welcome_waves_in_flight` stays >= 1 across a 5 s backoff on a failed
+///     cancel so shutdown right after backoff maturity never races, while
+///     shutdown before maturity discards the backed-off entry and drops the
+///     hold to 0 immediately;
+/// (c) a `PairingCancel` queued behind an in-flight non-cancel `PairingAnswer`
+///     acquires `welcome_waves_in_flight == 1` synchronously on enqueue and
+///     `prepare_next_pairing_cancel_for_shutdown` skips the non-cancel to
+///     stage the cancel;
+/// (d) if directory storage is closed (as during `shutdown_and_close`),
+///     `prepare_next_pairing_cancel_for_shutdown` fails closed without falling
+///     back to the app's default relay and drops the hold to 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_cancel_shutdown_hold_stays_continuous_across_handoff_backoff_non_cancel_and_closed_directory()
+ {
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut dev1, mut dev2]) =
+        boxed(|| alice_devices_with_options::<3>(0, false, false, None, Some(clock.clone()))).await;
+    phone.client.detach_pairing_outbox();
+    let account_id_hex = phone
+        .app
+        .account_home()
+        .account(&phone.client.state.label)
+        .unwrap()
+        .account_id_hex;
+    let account_id = MemberId::new(hex::decode(&account_id_hex).unwrap());
+
+    let before_req1 = relay.published_events.lock().unwrap().len();
+    let _ = dev1.op(DeviceLinkOp::Start).await;
+    let req1 = pairing_request(&relay, before_req1, "dev1 request");
+    let before_req2 = relay.published_events.lock().unwrap().len();
+    let _ = dev2.op(DeviceLinkOp::Start).await;
+    let req2 = pairing_request(&relay, before_req2, "dev2 request");
+
+    let make_delivery = |event: &NostrTransportEvent| cgka_traits::TransportDelivery {
+        account_id: account_id.clone(),
+        group_id_hint: None,
+        message: event.to_transport_message().unwrap(),
+        received_at: cgka_traits::Timestamp(clock.wall_secs()),
+        source: cgka_traits::TransportDeliverySource {
+            transport: cgka_traits::transport::TransportSource("nostr".into()),
+            plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+            endpoint: None,
+            subscription_id: None,
+            wire: None,
+        },
+    };
+
+    // (a) Queue Cancel #1 (in-flight) and Cancel #2 (behind it): after Cancel #1's
+    // `PreparedPairingOutboxPublish::run().await` finishes and drops BEFORE
+    // `settle_pairing_outbox_publish` runs, `welcome_waves_in_flight` must stay 1.
+    let d1 = make_delivery(&req1);
+    boxed(|| phone.client.ingest_received_delivery(d1))
+        .await
+        .unwrap();
+    let snap1 = phone.op(DeviceLinkOp::Read).await;
+    let _ans1 = phone
+        .client
+        .take_pending_pairing_outbox_publish()
+        .expect("Answer #1 staged");
+    let _ = phone
+        .op(DeviceLinkOp::Decline {
+            prompt_id: snap1.prompts[0].prompt_id.clone(),
+        })
+        .await;
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 1);
+    let cancel1 = phone
+        .client
+        .take_pending_pairing_outbox_publish()
+        .expect("Cancel #1 staged");
+    assert!(cancel1.is_cancel());
+
+    // Ingest and decline req2 while Cancel #1 is still in flight -> Cancel #2 queued behind it.
+    let d2 = make_delivery(&req2);
+    boxed(|| phone.client.ingest_received_delivery(d2))
+        .await
+        .unwrap();
+    let snap2 = phone.op(DeviceLinkOp::Read).await;
+    let prompt2 = snap2
+        .prompts
+        .iter()
+        .find(|p| p.prompt_id != snap1.prompts[0].prompt_id)
+        .expect("prompt #2 surfaced")
+        .prompt_id
+        .clone();
+    let _ = phone.op(DeviceLinkOp::Decline { prompt_id: prompt2 }).await;
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 1);
+
+    let (seq1, out1) = cancel1.run().await;
+    assert_eq!(
+        phone.app.inner.welcome_waves_in_flight.count(),
+        1,
+        "welcome_waves_in_flight must NOT dip to 0 when Cancel #1 drops before settle while Cancel #2 is queued"
+    );
+    phone
+        .client
+        .settle_pairing_outbox_publish(seq1, out1, false);
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 1);
+    phone.client.prepare_next_pairing_cancel_for_shutdown();
+    let cancel2 = phone
+        .client
+        .take_pending_pairing_outbox_publish()
+        .expect("Cancel #2 staged");
+    assert!(cancel2.is_cancel());
+
+    // (b) Fail Cancel #2 so it enters 5 s backoff: hold stays 1 across backoff,
+    // and shutdown before backoff maturity drops the entry & releases the hold.
+    relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    let (seq2, out2) = cancel2.run().await;
+    assert!(matches!(
+        out2,
+        crate::client::device_pairing::PairingOutboxPublishOutcome::Failed(_)
+    ));
+    phone
+        .client
+        .settle_pairing_outbox_publish(seq2, out2, false);
+    assert_eq!(
+        phone.app.inner.welcome_waves_in_flight.count(),
+        1,
+        "unexpired backed-off PairingCancel must keep shutdown hold armed across retry backoff"
+    );
+    phone.client.prepare_next_pairing_cancel_for_shutdown();
+    assert_eq!(
+        phone.app.inner.welcome_waves_in_flight.count(),
+        0,
+        "shutdown discarding a still-backed-off PairingCancel must drop the hold immediately"
+    );
+    relay.allow_all_publish_kinds();
+
+    // (c) Cancel queued behind an in-flight non-cancel PairingAnswer acquires
+    // `welcome_waves_in_flight == 1` immediately and shutdown skips the non-cancel.
+    let _ = dev1.op(DeviceLinkOp::Cancel).await;
+    let _ = dev2.op(DeviceLinkOp::Cancel).await;
+    let account_bytes: [u8; 32] = hex::decode(&account_id_hex).unwrap().try_into().unwrap();
+    let signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner> =
+        Arc::new(phone.app.account_home().load_signing_keys("alice").unwrap());
+
+    let before_req3 = relay.published_events.lock().unwrap().len();
+    let _ = dev1.op(DeviceLinkOp::Start).await;
+    let req3 = pairing_request(&relay, before_req3, "dev1 request 3");
+
+    let d3 = make_delivery(&req3);
+    boxed(|| phone.client.ingest_received_delivery(d3))
+        .await
+        .unwrap();
+    let snap3 = phone.op(DeviceLinkOp::Read).await;
+    let prompt3 = snap3
+        .prompt_for_slot(&dev1.slot_hex())
+        .expect("prompt #3 surfaced")
+        .prompt_id
+        .clone();
+    let ans3 = phone
+        .client
+        .take_pending_pairing_outbox_publish()
+        .expect("Answer #3 staged");
+    assert!(!ans3.is_cancel());
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 0);
+
+    // Keep Answer #3 in flight (`in_flight_outbox_seq == Some(ans3.seq())`) and
+    // ingest an unpairable PQ request without a paired primary slot so `phone`
+    // queues `PairingCancel(CannotLink)` behind in-flight `Answer #3`.
+    let (_pq_kp4, event_id4, kp_ref4) =
+        super::device_group::publish_pq_key_package_event(&phone.app, "alice", &relay, 0xCC);
+    let now4 = clock.wall_secs();
+    let (_new_pairing4, request4) = marmot_pairing::NewDevicePairing::start(
+        marmot_pairing::AccountKey::new(account_bytes),
+        marmot_pairing::KeyPackageEventId::new(event_id4),
+        marmot_pairing::KeyPackageRef::new(kp_ref4).unwrap(),
+        now4,
+    );
+    let req4 = transport_nostr_adapter::pairing::wrap_pairing_message(
+        signer.clone(),
+        &marmot_pairing::PairingMessage::Request(request4),
+        now4,
+    )
+    .await
+    .unwrap();
+    let d4 = make_delivery(&req4);
+    boxed(|| phone.client.ingest_received_delivery(d4))
+        .await
+        .unwrap();
+    let mut observed_hold_before_flush = None;
+    let mut observe_hold = |client: &mut AppClient| {
+        observed_hold_before_flush = Some(client.app.inner.welcome_waves_in_flight.count());
+    };
+    let _snap4 = boxed(|| {
+        phone
+            .client
+            .device_link_live(DeviceLinkOp::Read, Some(&mut observe_hold))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        observed_hold_before_flush,
+        Some(1),
+        "DevicePairing::send must acquire shutdown hold synchronously BEFORE flush_pairing_outbox / note_device_link_view"
+    );
+    assert_eq!(
+        phone.client.in_flight_pairing_outbox_seq(),
+        Some(ans3.seq()),
+        "Answer #3 must still be the in-flight non-cancel entry"
+    );
+    assert_eq!(
+        phone.app.inner.welcome_waves_in_flight.count(),
+        1,
+        "queuing Cancel #4 behind in-flight non-cancel Answer #3 must acquire shutdown hold immediately"
+    );
+    phone.client.prepare_next_pairing_cancel_for_shutdown();
+    let staged_cancel4 = phone
+        .client
+        .take_pending_pairing_outbox_publish()
+        .expect("shutdown must skip non-cancel Answer #3 and stage Cancel #4");
+    assert!(staged_cancel4.is_cancel());
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 1);
+    let (seq4, out4) = staged_cancel4.run().await;
+    phone
+        .client
+        .settle_pairing_outbox_publish(seq4, out4, false);
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 0);
+
+    // Clear answered prompt #3 so part (d) can stage a fresh Answer #5.
+    let _ = phone.op(DeviceLinkOp::Decline { prompt_id: prompt3 }).await;
+    let cancel3 = phone
+        .client
+        .take_pending_pairing_outbox_publish()
+        .expect("Cancel #3 staged");
+    let (seq3, out3) = cancel3.run().await;
+    phone
+        .client
+        .settle_pairing_outbox_publish(seq3, out3, false);
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 0);
+
+    // (d) With app/directory storage closed (as during `shutdown_and_close`),
+    // `prepare_next_pairing_cancel_for_shutdown` must fail closed without
+    // falling back to the app default relay and drop the live hold from 1 to 0.
+    let _ = dev1.op(DeviceLinkOp::Cancel).await;
+    let before_req5 = relay.published_events.lock().unwrap().len();
+    let _ = dev1.op(DeviceLinkOp::Start).await;
+    let req5 = pairing_request(&relay, before_req5, "dev1 request 5");
+    let d5 = make_delivery(&req5);
+    boxed(|| phone.client.ingest_received_delivery(d5))
+        .await
+        .unwrap();
+    let _snap5 = phone.op(DeviceLinkOp::Read).await;
+    let _ans5 = phone
+        .client
+        .take_pending_pairing_outbox_publish()
+        .expect("Answer #5 staged");
+    let (_pq_kp6, event_id6, kp_ref6) =
+        super::device_group::publish_pq_key_package_event(&phone.app, "alice", &relay, 0xDD);
+    let now6 = clock.wall_secs();
+    let (_new_pairing6, request6) = marmot_pairing::NewDevicePairing::start(
+        marmot_pairing::AccountKey::new(account_bytes),
+        marmot_pairing::KeyPackageEventId::new(event_id6),
+        marmot_pairing::KeyPackageRef::new(kp_ref6).unwrap(),
+        now6,
+    );
+    let req6 = transport_nostr_adapter::pairing::wrap_pairing_message(
+        signer,
+        &marmot_pairing::PairingMessage::Request(request6),
+        now6,
+    )
+    .await
+    .unwrap();
+    let d6 = make_delivery(&req6);
+    boxed(|| phone.client.ingest_received_delivery(d6))
+        .await
+        .unwrap();
+    let _snap6 = phone.op(DeviceLinkOp::Read).await;
+    assert_eq!(phone.app.inner.welcome_waves_in_flight.count(), 1);
+    phone.app.close_storage().unwrap();
+    phone.client.prepare_next_pairing_cancel_for_shutdown();
+    assert_eq!(
+        phone.client.in_flight_pairing_outbox_seq(),
+        None,
+        "shutdown prepare must clear stale non-cancel in_flight_outbox_seq when no cancel can be staged"
+    );
+    assert!(
+        phone.client.take_pending_pairing_outbox_publish().is_none(),
+        "shutdown prepare against closed directory storage must discard entry instead of publishing to default relay"
+    );
+    assert_eq!(
+        phone.app.inner.welcome_waves_in_flight.count(),
+        0,
+        "discarding unpreparable cancel on closed directory must release shutdown hold"
+    );
+}

@@ -43,13 +43,13 @@ use super::{
     DeviceLinkChoices, DeviceLinkEmoji, DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt,
     DeviceLinkPromptState, DeviceLinkSnapshot, NewDeviceLinkState,
 };
+use crate::AppError;
 use crate::client::device_group::{
     CanonicalSlotResolution, ConfirmedDeviceLink, LINK_DEADLINE_SECS, WELCOME_WAIT_SECS,
     device_group_founding_ciphersuite, device_group_founding_profile, device_slot,
 };
 use crate::client::device_renames::fresh_rename_id;
 use crate::client::{AppClient, WelcomeDelivery};
-use crate::{AccountRelayListStatus, AppError};
 
 const TARGET: &str = "marmot_app::client::device_pairing";
 
@@ -455,12 +455,17 @@ pub(crate) struct DevicePairing {
     /// Prepared off-worker publish waiting for the account worker to spawn it.
     pending_outbox_publish: Option<Box<PreparedPairingOutboxPublish>>,
     /// Keeps the runtime relay plane alive across graceful shutdown (`L3`)
-    /// whenever `detached_outbox` has any ready, unexpired `PairingCancel`
-    /// queued or in flight. Held on `DevicePairing` rather than on a single
+    /// whenever `detached_outbox` has any unexpired `PairingCancel` queued or
+    /// in flight. Held on `DevicePairing` rather than on a single
     /// `PreparedPairingOutboxPublish` so `welcome_waves_in_flight` cannot drop
-    /// to zero between consecutive cancels or while a cancel is queued behind
-    /// a non-cancel outbox entry (mdk#5229).
+    /// to zero between consecutive cancels, while a cancel is queued behind a
+    /// non-cancel entry, across `.await` points, or across 5 s retry backoff
+    /// (mdk#5229).
     cancel_shutdown_hold: Option<crate::client::welcome_waves::WelcomeWaveHold>,
+    /// Counter handle installed by `detach_pairing_outbox` so `DevicePairing::send`
+    /// acquires `cancel_shutdown_hold` synchronously the instant a `PairingCancel`
+    /// is pushed into `outbox`.
+    cancel_hold_counter: Option<crate::client::welcome_waves::WelcomeWavesInFlight>,
     /// A fresh outbound message was queued and has not been given its first
     /// flush attempt yet; wakes `Job::DevicePairing` immediately without
     /// causing a 0 ms busy-loop if a relay is down (mdk#5228, mdk#5229).
@@ -556,13 +561,10 @@ impl DevicePairing {
             .find(|entry| entry.created_at.saturating_add(SESSION_TTL_SECS) > now)
     }
 
-    fn has_ready_unexpired_cancel(&self, now: u64) -> bool {
+    fn has_unexpired_cancel(&self, now: u64) -> bool {
         self.outbox.iter().any(|entry| {
             matches!(entry.message, PairingMessage::Cancel(_))
                 && entry.created_at.saturating_add(SESSION_TTL_SECS) > now
-                && entry
-                    .retry_after
-                    .is_none_or(|retry_after| now >= retry_after)
         })
     }
 
@@ -614,6 +616,7 @@ impl DevicePairing {
     }
 
     fn send(&mut self, message: PairingMessage, now: u64) {
+        let is_cancel = matches!(message, PairingMessage::Cancel(_));
         let seq = self.next_outbox_seq;
         self.next_outbox_seq = self.next_outbox_seq.wrapping_add(1);
         self.outbox.push_back(OutboxEntry {
@@ -623,6 +626,12 @@ impl DevicePairing {
             handed_to_publish: false,
             retry_after: None,
         });
+        if is_cancel
+            && self.cancel_shutdown_hold.is_none()
+            && let Some(counter) = &self.cancel_hold_counter
+        {
+            self.cancel_shutdown_hold = Some(counter.hold());
+        }
         if !self.has_live_in_flight_outbox(now)
             && self.first_unexpired_outbox_entry(now).is_some_and(|entry| {
                 entry
@@ -659,14 +668,20 @@ impl DevicePairing {
         }
         if self.outbox.is_empty() {
             self.outbox_pending_immediate_flush = false;
-        } else if !self.has_live_in_flight_outbox(now)
-            && self.first_unexpired_outbox_entry(now).is_some_and(|entry| {
-                entry
-                    .retry_after
-                    .is_none_or(|retry_after| now >= retry_after)
-            })
-        {
-            self.outbox_pending_immediate_flush = true;
+            self.cancel_shutdown_hold = None;
+        } else {
+            if !self.has_unexpired_cancel(now) {
+                self.cancel_shutdown_hold = None;
+            }
+            if !self.has_live_in_flight_outbox(now)
+                && self.first_unexpired_outbox_entry(now).is_some_and(|entry| {
+                    entry
+                        .retry_after
+                        .is_none_or(|retry_after| now >= retry_after)
+                })
+            {
+                self.outbox_pending_immediate_flush = true;
+            }
         }
     }
 
@@ -692,6 +707,11 @@ impl DevicePairing {
     /// Remove any stale outbox entries for `cancel.session_id` and always queue
     /// `PairingCancel`.
     fn send_cancel_and_purge_session(&mut self, cancel: PairingCancel, now: u64) {
+        if self.cancel_shutdown_hold.is_none()
+            && let Some(counter) = &self.cancel_hold_counter
+        {
+            self.cancel_shutdown_hold = Some(counter.hold());
+        }
         self.purge_session_outbox(&cancel.session_id, now);
         self.send(PairingMessage::Cancel(cancel), now);
     }
@@ -1094,8 +1114,10 @@ impl AppClient {
         let _ = self.runtime.set_device_tag_group(None);
         let inbox = self.device_pairing.inbox.take();
         let detached_outbox = self.device_pairing.detached_outbox;
+        let cancel_hold_counter = self.device_pairing.cancel_hold_counter.clone();
         *self.device_pairing = DevicePairing::new(inbox);
         self.device_pairing.detached_outbox = detached_outbox;
+        self.device_pairing.cancel_hold_counter = cancel_hold_counter;
         self.note_device_roster_changed();
         self.device_link_changed = true;
         self.device_link_activity_changed = true;
@@ -1109,17 +1131,21 @@ impl AppClient {
     /// the account worker instead of awaiting network I/O inline (mdk#5229).
     pub(crate) fn detach_pairing_outbox(&mut self) {
         self.device_pairing.detached_outbox = true;
+        self.device_pairing.cancel_hold_counter =
+            Some(self.app.inner.welcome_waves_in_flight.clone());
         self.reconcile_pairing_cancel_shutdown_hold();
     }
 
     /// Synchronize `DevicePairing::cancel_shutdown_hold` with whether detached
-    /// pairing currently holds any ready, unexpired `PairingCancel` at `now`.
+    /// pairing currently holds any unexpired `PairingCancel` at `now`.
     fn reconcile_pairing_cancel_shutdown_hold_at(&mut self, now: u64) {
+        if self.signing_out() || self.device_unlinked {
+            self.clear_pending_pairing_outbox_publish();
+            return;
+        }
         let should_hold = self.device_pairing.detached_outbox
             && self.app.device_groups_enabled()
-            && !self.signing_out()
-            && !self.device_unlinked
-            && self.device_pairing.has_ready_unexpired_cancel(now);
+            && self.device_pairing.has_unexpired_cancel(now);
         if should_hold {
             if self.device_pairing.cancel_shutdown_hold.is_none() {
                 self.device_pairing.cancel_shutdown_hold = Some(self.count_welcome_wave());
@@ -1129,7 +1155,7 @@ impl AppClient {
         }
     }
 
-    fn reconcile_pairing_cancel_shutdown_hold(&mut self) {
+    pub(crate) fn reconcile_pairing_cancel_shutdown_hold(&mut self) {
         let now = self.wall_now_seconds();
         self.reconcile_pairing_cancel_shutdown_hold_at(now);
     }
@@ -1147,11 +1173,13 @@ impl AppClient {
             .map(|prepared| *prepared)
     }
 
-    /// Drop any staged detached pairing publish (and the cancel shutdown hold),
-    /// immediately cancel any in-flight publish token, and clear the
-    /// single-flight slot on worker teardown or device unlink.
+    /// Drop any staged detached pairing publish, queued outbox entries, and the
+    /// cancel shutdown hold, immediately cancel any in-flight publish token, and
+    /// clear the single-flight slot on worker teardown, sign-out, or device unlink.
     pub(crate) fn clear_pending_pairing_outbox_publish(&mut self) {
         self.device_pairing.clear_in_flight_outbox();
+        self.device_pairing.outbox.clear();
+        self.device_pairing.outbox_pending_immediate_flush = false;
         self.device_pairing.cancel_shutdown_hold = None;
     }
 
@@ -1165,7 +1193,7 @@ impl AppClient {
             || self.signing_out()
             || self.device_unlinked
         {
-            self.reconcile_pairing_cancel_shutdown_hold_at(now);
+            self.clear_pending_pairing_outbox_publish();
             return;
         }
         if let Some(in_flight) = self.device_pairing.in_flight_outbox_seq {
@@ -1399,9 +1427,11 @@ impl AppClient {
                 error_kind = error.privacy_safe_kind(),
                 "could not follow this device's removal from its device group; retrying"
             );
+            self.reconcile_pairing_cancel_shutdown_hold_at(base_now);
             return;
         }
         if self.device_unlinked {
+            self.clear_pending_pairing_outbox_publish();
             return;
         }
         // This drive reads the roster as it now stands (mdk#3265).
@@ -1448,6 +1478,7 @@ impl AppClient {
         self.follow_device_group_joins().await;
         if self.device_unlinked {
             // An unlinked device answers nothing more (D67).
+            self.clear_pending_pairing_outbox_publish();
             return;
         }
         let now = self.now_after_await(base_now, wall_start);
@@ -3744,7 +3775,9 @@ impl AppClient {
             .app
             .directory()
             .account_relay_list_status_for_account_id(&account.account_id_hex)
-            .unwrap_or_else(|_| AccountRelayListStatus::empty());
+            .map_err(|err| {
+                AppError::Publish(format!("account inbox relay list unavailable: {err}"))
+            })?;
         let endpoints = self
             .app
             .account_inbox_endpoints(&self.state.label, &relay_lists);

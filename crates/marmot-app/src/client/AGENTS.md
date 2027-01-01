@@ -162,11 +162,12 @@ Nested and sibling module rules:
     (`settle_shutdown_until`); ordinary sign-out and reconnect client replacement also give queued
     `PairingCancel` entries the same bounded drain (`PairingOutboxRuns::drain_cancels_until`), while unlink
     and sign-out-and-wipe cancel immediately without waiting.
-    Each Welcome wave, detached fanout tail, and detached client holding any ready, unexpired `PairingCancel`
+    Each Welcome wave, detached fanout tail, and detached client holding any unexpired `PairingCancel`
     counts in `MarmotApp::welcome_waves_in_flight` until its relay work ends: a create's or invite's wave from
     before the host hears of it, by event or reply (`AppClient::count_welcome_wave`), any other wave from its
-    start, and pairing cancellations from the moment the first ready `PairingCancel` is queued until the last
-    one settles, expires, or is cleared.
+    start, and pairing cancellations from the moment the first `PairingCancel` is pushed into `DevicePairing::outbox`
+    until the last one settles, expires, is discarded during shutdown (such as an entry still in retry backoff or one
+    whose inbox relays cannot be read after `shutdown_and_close` closed directory storage), or is cleared.
     `shutdown` tears the relay plane down only once none counts or the bound passes. The close never waits for a wave:
     one that settles after `shutdown_and_close` closed storage leaves its Welcome owed, and the next start sends the
     same event once more.

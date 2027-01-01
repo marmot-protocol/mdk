@@ -60,6 +60,7 @@ impl PairingOutboxRuns {
             }
             return;
         }
+        client.reconcile_pairing_cancel_shutdown_hold();
         let expected_seq = client.in_flight_pairing_outbox_seq();
         if self
             .running
@@ -736,6 +737,51 @@ mod tests {
         );
         assert!(!pairing_outbox_runs.is_running());
         assert!(!welcome_runs.is_running());
+        scope.end().await;
+    }
+
+    /// Regression (mdk#5229): when `sign_out_and_wipe` raises `signing_out()`,
+    /// `PairingOutboxRuns::adopt` purges both the in-flight slot and queued
+    /// outbox entries alongside dropping `cancel_shutdown_hold`, so cancelling
+    /// or dropping `sign_out_and_wipe` never leaves an unheld `PairingCancel`
+    /// stranded in `outbox` to revive during a later `shutdown()`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn adopt_purges_outbox_and_hold_on_signing_out_so_dropped_wipe_cannot_revive_cancel() {
+        let (_dir, relay, mut client) = pairing_test_client().await;
+        let account_id_hex = hex::encode(client.adapter.account_id().as_slice());
+
+        client
+            .device_link_live(DeviceLinkOp::Start, None)
+            .await
+            .unwrap();
+        let scope = WorkerTaskScope::new();
+        let mut runs = PairingOutboxRuns::with_tasks(scope.clone());
+        runs.adopt(&mut client);
+        let ended = runs.next().await.expect("initial Request finishes");
+        runs.settle(&mut client, ended, true);
+
+        let before_attempted = count_1059(&relay.attempted_events());
+        client
+            .device_link_live(DeviceLinkOp::Cancel, None)
+            .await
+            .unwrap();
+        assert_eq!(client.app.inner.welcome_waves_in_flight.count(), 1);
+
+        let wipe_guard = client.app.begin_signing_out(&account_id_hex);
+        runs.adopt(&mut client);
+        assert_eq!(client.app.inner.welcome_waves_in_flight.count(), 0);
+        assert!(!runs.is_running());
+        assert_eq!(client.in_flight_pairing_outbox_seq(), None);
+
+        // Dropping the wipe guard leaves `signing_out() == false`, yet shutdown
+        // must not revive the purged cancel against a shutting-down relay plane.
+        drop(wipe_guard);
+        client.prepare_next_pairing_cancel_for_shutdown();
+        assert!(client.take_pending_pairing_outbox_publish().is_none());
+        assert_eq!(client.app.inner.welcome_waves_in_flight.count(), 0);
+        assert_eq!(count_1059(&relay.attempted_events()), before_attempted);
+
+        runs.cancel_and_join().await;
         scope.end().await;
     }
 }
