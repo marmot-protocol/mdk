@@ -713,28 +713,6 @@ pub(super) fn compact_completed_welcome_fanout_on_connection(
     strip_dead_welcome_rewrap_material_on_connection(conn, id)
 }
 
-impl SqliteAccountStorage {
-    /// Whether any group owes post-join work: a post-join history fetch with
-    /// no completion, or a post-join obligation still in catch-up or its EOSE
-    /// timeout. One read over the stored records, so the account worker can
-    /// check it without reading each group (mdk#2923).
-    pub fn post_join_work_owed(&self) -> StorageResult<bool> {
-        self.lock()?
-            .query_row_cached(
-                concat!(
-                    "SELECT EXISTS(SELECT 1 FROM cgka_group_maintenance WHERE ",
-                    owed_post_join_maintenance_where!(),
-                    ") OR EXISTS(SELECT 1 FROM cgka_maintenance_obligations WHERE ",
-                    owed_post_join_obligations_where!(),
-                    ")",
-                ),
-                [],
-                |row| row.get(0),
-            )
-            .storage()
-    }
-}
-
 fn write_group_record<T: serde::Serialize>(
     store: &SqliteAccountStorage,
     table: &str,
@@ -908,17 +886,27 @@ mod tests {
     fn post_join_work_is_owed_only_while_a_fetch_or_catch_up_is_open() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
-        assert!(!store.post_join_work_owed().unwrap());
+        assert!(store.list_owed_post_join_group_ids().unwrap().is_empty());
 
         let mut state = enrolled(gid(1));
         store.put_group_maintenance(&state).unwrap();
-        assert!(!store.post_join_work_owed().unwrap(), "no fetch");
+        assert!(
+            store.list_owed_post_join_group_ids().unwrap().is_empty(),
+            "no fetch"
+        );
         state.post_join_history = Some(PostJoinHistoryFetch::new(mid(9)));
         store.put_group_maintenance(&state).unwrap();
-        assert!(store.post_join_work_owed().unwrap(), "an owed fetch");
+        assert_eq!(
+            store.list_owed_post_join_group_ids().unwrap(),
+            vec![gid(1)],
+            "an owed fetch"
+        );
         state.post_join_history = Some(completed_fetch());
         store.put_group_maintenance(&state).unwrap();
-        assert!(!store.post_join_work_owed().unwrap(), "a completed fetch");
+        assert!(
+            store.list_owed_post_join_group_ids().unwrap().is_empty(),
+            "a completed fetch"
+        );
 
         let mut job = MaintenanceObligation {
             trigger: MaintenanceTrigger::PostJoin,
@@ -926,17 +914,31 @@ mod tests {
             ..obligation(mid(9))
         };
         store.put_maintenance_obligation(&job).unwrap();
-        assert!(store.post_join_work_owed().unwrap(), "catch-up");
+        assert_eq!(
+            store.list_owed_post_join_group_ids().unwrap(),
+            vec![gid(1)],
+            "catch-up"
+        );
         job.phase = MaintenancePhase::EoseTimeout;
         store.put_maintenance_obligation(&job).unwrap();
-        assert!(store.post_join_work_owed().unwrap(), "EOSE timeout");
+        assert_eq!(
+            store.list_owed_post_join_group_ids().unwrap(),
+            vec![gid(1)],
+            "EOSE timeout"
+        );
         job.phase = MaintenancePhase::Grace;
         store.put_maintenance_obligation(&job).unwrap();
-        assert!(!store.post_join_work_owed().unwrap(), "grace");
+        assert!(
+            store.list_owed_post_join_group_ids().unwrap().is_empty(),
+            "grace"
+        );
         job.trigger = MaintenanceTrigger::Periodic;
         job.phase = MaintenancePhase::CatchUp;
         store.put_maintenance_obligation(&job).unwrap();
-        assert!(!store.post_join_work_owed().unwrap(), "not post-join");
+        assert!(
+            store.list_owed_post_join_group_ids().unwrap().is_empty(),
+            "not post-join"
+        );
     }
 
     /// A KeyPackage lifecycle read returns what the row holds, also after a
@@ -1336,10 +1338,6 @@ mod tests {
         assert!(
             !store.group_has_owed_post_join(&gid(22)).unwrap(),
             "absent group must report no owed post-join work"
-        );
-        assert!(
-            store.post_join_work_owed().unwrap(),
-            "post_join_work_owed must not error on unreadable obligation blobs"
         );
     }
 

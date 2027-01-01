@@ -195,19 +195,20 @@ impl HistoryRecovery {
     /// hold none.
     pub(crate) fn clear_post_join_collections(&mut self) {
         self.state.runner_post_join.clear();
+        self.clear_post_join_skipped_groups();
+    }
+
+    pub(in crate::client) fn post_join_skipped_groups(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<GroupId, marmot_session::ChangeStamp>> {
         self.state
             .post_join_skipped_groups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
     }
 
     pub(in crate::client) fn clear_post_join_skipped_groups(&self) {
-        self.state
-            .post_join_skipped_groups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.post_join_skipped_groups().clear();
     }
 
     /// Forget a forgotten group's queued recovery-status notice.
@@ -225,11 +226,7 @@ impl HistoryRecovery {
         self.state.pending_recovery_arm_writes.remove(group_id);
         self.state.pending_epoch_handoffs.remove(group_id);
         self.state.direct_handoffs_checked.remove(group_id);
-        self.state
-            .post_join_skipped_groups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(group_id);
+        self.post_join_skipped_groups().remove(group_id);
     }
 
     /// Forget a forgotten group's settled copy.

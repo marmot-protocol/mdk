@@ -48,36 +48,24 @@ impl AppClient {
         group_id: &GroupId,
         stamp: marmot_session::ChangeStamp,
     ) -> bool {
+        if self
+            .history_recovery
+            .post_join_skipped_groups()
+            .get(group_id)
+            .is_some_and(|cached| stamp.unchanged_since(cached))
         {
-            let skipped = self
-                .history_recovery
-                .state
-                .post_join_skipped_groups
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if skipped
-                .get(group_id)
-                .is_some_and(|cached| stamp.unchanged_since(cached))
-            {
-                return true;
-            }
+            return true;
         }
         match self.runtime.group_record(group_id) {
             Ok(record) if record.is_terminal() || record.unrecoverable => {
                 self.history_recovery
-                    .state
-                    .post_join_skipped_groups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .post_join_skipped_groups()
                     .insert(group_id.clone(), stamp);
                 true
             }
             Ok(_) => {
                 self.history_recovery
-                    .state
-                    .post_join_skipped_groups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .post_join_skipped_groups()
                     .remove(group_id);
                 false
             }
@@ -87,19 +75,13 @@ impl AppClient {
                 if unrecoverable.value {
                     if unrecoverable.settled {
                         self.history_recovery
-                            .state
-                            .post_join_skipped_groups
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .post_join_skipped_groups()
                             .insert(group_id.clone(), stamp);
                     }
                     true
                 } else {
                     self.history_recovery
-                        .state
-                        .post_join_skipped_groups
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .post_join_skipped_groups()
                         .remove(group_id);
                     false
                 }
@@ -119,20 +101,12 @@ impl AppClient {
             if projected_candidates.is_empty()
                 && self.history_recovery.state.runner_post_join.is_empty()
             {
-                self.history_recovery
-                    .state
-                    .post_join_skipped_groups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
+                self.history_recovery.clear_post_join_skipped_groups();
                 return Ok(());
             }
             let candidate_set: HashSet<&GroupId> = projected_candidates.iter().collect();
             self.history_recovery
-                .state
-                .post_join_skipped_groups
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .post_join_skipped_groups()
                 .retain(|group_id, _| candidate_set.contains(group_id));
 
             let generations = self
