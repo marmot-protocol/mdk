@@ -240,7 +240,9 @@ pub enum ChatNotificationMode {
     #[default]
     All,
     /// Only messages that mention this account directly may notify; plain
-    /// messages, reactions, agent alerts and group-state notices do not.
+    /// messages, reactions, agent alerts and other group-state notices do
+    /// not. A `RemovedFromGroup` notice still notifies (with
+    /// `is_mention = false`), so losing access reaches the user.
     DirectMentionsOnly,
 }
 
@@ -2112,6 +2114,13 @@ fn notification_update_from_group_system_record(
     account_id_hex: &str,
     record: &AppMessageRecord,
 ) -> Result<Option<NotificationUpdate>, AppError> {
+    // Only rows the local GroupStateChanged projector wrote count: it is the
+    // sole writer of `direction = "system"` rows (without an inner source).
+    // A member-authored kind-1210 payload is a claim, not proof, so a
+    // received row can never manufacture a removal notice here.
+    if record.direction != "system" {
+        return Ok(None);
+    }
     let Some(event) = group_system_event_from_message(record.kind, &record.plaintext) else {
         return Ok(None);
     };
@@ -2167,15 +2176,17 @@ fn notification_update_from_classified_group_state(
         Err(AppError::UnknownGroup(_)) => None,
         Err(err) => return Err(err),
     };
-    // A group-state notice is never a direct mention, so a muted chat or a
-    // `DirectMentionsOnly` one drops it.
+    // A group-state notice is never a direct mention. A
+    // `DirectMentionsOnly` chat drops it unless it is `RemovedFromGroup`
+    // (mdk#4906): losing this account's access must still reach the user.
+    // Any mute, timed or indefinite, still drops it.
     let (muted, mentions_only) =
         match resolver.chat_filter(app, &storage, account_label, notice.group_id_hex) {
             Ok(filter) => filter,
             Err(AppError::UnknownGroup(_)) => (false, false),
             Err(err) => return Err(err),
         };
-    if muted || mentions_only {
+    if muted || (mentions_only && notice.trigger != NotificationTrigger::RemovedFromGroup) {
         return Ok(None);
     }
     let receiver = resolver.user(app, account_id_hex)?;

@@ -331,7 +331,9 @@ impl From<ChatPinState> for ChatPinStateFfi {
 pub enum ChatNotificationModeFfi {
     /// Every message may notify. The default.
     All,
-    /// Only messages that mention this account directly should notify.
+    /// Only messages that mention this account directly should notify, plus
+    /// a `RemovedFromGroup` notice (with `is_mention = false`) when this
+    /// account is removed from the group. A mute still silences it.
     DirectMentionsOnly,
 }
 
