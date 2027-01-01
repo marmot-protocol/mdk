@@ -600,17 +600,51 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
         bob.cache_attachment_source_epoch_secret(&chat, &received, &source)
             .is_err()
     );
-    // Once the epoch's secret is here, it opens even the imported photo.
+    // Bob's own secret for that epoch number can come from a branch he left,
+    // so the imported photo still opens with the key that came with it.
     storage
         .remember_encrypted_media_epoch_secret(
             &chat_hex,
             crate::media::EncryptedMediaVersion::V2.component_id(),
             epoch,
-            &secret,
+            &[0x66; 32],
         )
         .unwrap();
-    let prepared = prepare(&bob, &photo).unwrap();
-    assert!(!prepared.opens_with_imported_key());
+    for id in [&photo, &reaction, &comment] {
+        let prepared = prepare(&bob, id).expect("the imported key permits acquisition");
+        assert_eq!(
+            prepared.run(None).await.unwrap().plaintext,
+            plaintext.as_slice(),
+            "a secret from another branch does not displace the imported key"
+        );
+    }
+    let prepared = bob
+        .prepare_encrypted_media_download(&chat, source.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared.run(None).await.unwrap().plaintext,
+        plaintext.as_slice(),
+        "a download that names no message uses the imported key too"
+    );
+    // The name goes into a file's key, so the same ciphertext under another
+    // name is another file, which that key does not open.
+    let renamed = crate::media::MediaAttachmentReference {
+        file_name: "renamed.jpg".into(),
+        ..source.clone()
+    };
+    assert!(
+        !bob.prepare_encrypted_media_download(&chat, renamed)
+            .await
+            .unwrap()
+            .opens_with_imported_key()
+    );
+    // A message Bob received himself still opens with his own secret.
+    assert!(
+        !prepare(&bob, &received)
+            .expect("the epoch secret permits acquisition")
+            .opens_with_imported_key()
+    );
 
     let passed_on = bob
         .export_chat_history(&chat, None, HISTORY_BUNDLE_MAX_PLAINTEXT)
@@ -644,6 +678,125 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
             key: file_key,
         }])
     );
+}
+
+/// A comment names one ciphertext under two names, the wrong one first. Its
+/// one exported key is for that first name and does not open the file under
+/// its own, so Bob's secret for the epoch does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_sent_for_another_name_of_a_file_does_not_displace_the_epoch_secret() {
+    let (_dir, relay, app, bob_id, mut bob, mut alice) = alice_and_bob().await;
+    let chat = create_chat(&mut alice, "two names", &[]).await;
+    let chat_hex = hex::encode(chat.as_slice());
+    let blossom = super::history_delivery::local_blossom();
+    let plaintext = b"one file, two names";
+    let uploaded = alice
+        .upload_media(
+            &chat,
+            MediaUploadRequest {
+                attachments: vec![MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: plaintext.to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: false,
+                blossom_server: Some(blossom.url.clone()),
+                message_tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let reference = uploaded.attachments[0].reference.clone();
+    let renamed = crate::media::MediaAttachmentReference {
+        file_name: "renamed.jpg".into(),
+        ..reference.clone()
+    };
+    let comment = send(
+        &mut alice,
+        &chat,
+        AppMessageIntent::Custom {
+            kind: 1111,
+            tags: vec![
+                vec!["k".into(), "1".into()],
+                renamed.imeta_tag(),
+                reference.imeta_tag(),
+            ],
+            content: "one file, two names".into(),
+        },
+    )
+    .await;
+    alice
+        .invite_members(&chat, &[&bob_id])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    deliver_all(&mut bob, &relay).await;
+    bob.accept_group_invite(&chat).unwrap();
+    let bundle = alice
+        .export_chat_history(&chat, None, HISTORY_BUNDLE_MAX_PLAINTEXT)
+        .unwrap()
+        .unwrap()
+        .bundle;
+    bob.dev_import_history_bundle(&chat, &PHONE_SLOT, &sealed(&bundle))
+        .unwrap()
+        .expect("the comment is new");
+
+    let component = crate::media::EncryptedMediaVersion::V2.component_id();
+    let storage = |label| app.account_storage(label).unwrap().app_storage();
+    let epoch = storage("bob")
+        .app_message(&chat_hex, &comment)
+        .unwrap()
+        .unwrap()
+        .source_epoch
+        .unwrap();
+    assert_eq!(
+        storage("bob")
+            .imported_media_file_keys(&chat_hex, &comment)
+            .unwrap()
+            .len(),
+        1,
+        "the comment came with one key"
+    );
+    let source = crate::media::MediaAttachmentReference {
+        source_epoch: epoch,
+        source_epoch_identity: None,
+        ..reference
+    };
+    bob.cache_attachment_source_epoch_secret(&chat, &comment, &source)
+        .expect_err("the imported key is not this file's");
+
+    let secret = storage("alice")
+        .encrypted_media_epoch_secret(&chat_hex, component, epoch)
+        .unwrap()
+        .expect("upload cached its source epoch secret");
+    storage("bob")
+        .remember_encrypted_media_epoch_secret(&chat_hex, component, epoch, &secret)
+        .unwrap();
+
+    let named = bob
+        .prepare_background_attachment_download_for_message(
+            &chat,
+            Some(&comment),
+            source.clone(),
+            1024,
+            true,
+        )
+        .unwrap()
+        .expect("the epoch secret permits acquisition");
+    let unnamed = bob
+        .prepare_encrypted_media_download(&chat, source)
+        .await
+        .unwrap();
+    for download in [named, unnamed] {
+        assert_eq!(
+            download.run(None).await.unwrap().plaintext,
+            plaintext.as_slice()
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

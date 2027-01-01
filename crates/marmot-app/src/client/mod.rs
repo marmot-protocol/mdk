@@ -8242,9 +8242,10 @@ impl AppClient {
     /// caches each message's source-epoch secret and sync warms current epochs;
     /// missing/retired epoch material cannot trigger engine hydration here.
     /// Queued explicit work first calls `cache_attachment_source_epoch_secret`.
-    /// Without a cached secret, only the key a sibling sent with this very
-    /// message (`message_id_hex`, when this device imported it) opens it; a
-    /// message this device received waits for its secret.
+    /// The key a sibling sent with this very message (`message_id_hex`, when
+    /// this device imported it) opens it first: this device's own secret for
+    /// that epoch number can come from a branch it left. A message this device
+    /// received waits for its secret.
     fn resolve_message_origin_group_id(
         &self,
         head_group_id: &GroupId,
@@ -8302,30 +8303,25 @@ impl AppClient {
         let version = EncryptedMediaVersion::parse(&reference.version)?;
         let storage = self.account_storage()?;
         let origin_group_id = self.resolve_message_origin_group_id(group_id, message_id_hex)?;
-        let secret = if storage
+        let imported =
+            self.imported_media_file_key(&origin_group_id, message_id_hex, &reference)?;
+        let key = if let Some(key) = imported {
+            MediaDownloadKey::File(key)
+        } else if storage
             .app_storage()
             .encrypted_media_epoch_secret_may_be_served(
                 &hex::encode(origin_group_id.as_slice()),
                 reference.source_epoch,
-            )? {
-            self.cached_encrypted_media_epoch_secret(
+            )?
+            && let Some(secret) = self.cached_encrypted_media_epoch_secret(
                 &origin_group_id,
                 version.component_id(),
                 reference.source_epoch,
             )?
+        {
+            MediaDownloadKey::EpochSecret(SecretBytes::new(secret))
         } else {
-            None
-        };
-        let key = match secret {
-            Some(secret) => MediaDownloadKey::EpochSecret(SecretBytes::new(secret)),
-            None => match message_id_hex
-                .map(|message| self.imported_media_file_key(&origin_group_id, message, &reference))
-                .transpose()?
-                .flatten()
-            {
-                Some(key) => MediaDownloadKey::File(key),
-                None => return Ok(None),
-            },
+            return Ok(None);
         };
         Ok(Some(EncryptedMediaDownloadHttp {
             reference,
@@ -8346,9 +8342,8 @@ impl AppClient {
     /// explicit work (Retry, download again) needs this for references projected
     /// before their source epoch was cached. Reads live engine state only: an
     /// unhydrated group errors instead of hydrating.
-    /// A message this device imported (mdk#2628 4.2a) downloads with the key
-    /// its sibling sent when the epoch's secret is unavailable here; storage
-    /// and engine failures still fail.
+    /// A message this device imported with its file's key (mdk#2628 4.2a)
+    /// needs no epoch secret.
     pub(crate) fn cache_attachment_source_epoch_secret(
         &self,
         group_id: &GroupId,
@@ -8359,36 +8354,36 @@ impl AppClient {
         let origin_group_id =
             self.resolve_message_origin_group_id(group_id, Some(message_id_hex))?;
         let component_id = EncryptedMediaVersion::parse(&reference.version)?.component_id();
+        if self
+            .imported_media_file_key(&origin_group_id, Some(message_id_hex), reference)?
+            .is_some()
+        {
+            return Ok(());
+        }
         match self.encrypted_media_secret_if_available(
             &origin_group_id,
             reference.source_epoch,
             component_id,
         )? {
             EpochMediaSecret::Available(_) => Ok(()),
-            EpochMediaSecret::Unavailable(_)
-                if self
-                    .imported_media_file_key(&origin_group_id, message_id_hex, reference)?
-                    .is_some() =>
-            {
-                Ok(())
-            }
             EpochMediaSecret::Unavailable(error) => Err(error),
         }
     }
 
-    /// The key a sibling sent for `reference` with the imported chat message
-    /// `message_id_hex` (mdk#2628 4.2a). A received message has none.
+    /// See [`chat_history::imported_file_key_for_reference`] (mdk#2628 4.2a).
     fn imported_media_file_key(
         &self,
         group_id: &GroupId,
-        message_id_hex: &str,
+        message_id_hex: Option<&str>,
         reference: &MediaAttachmentReference,
     ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, AppError> {
-        Ok(self.app_storage()?.imported_media_file_key(
+        chat_history::imported_file_key_for_reference(
+            &self.app_storage()?,
             &hex::encode(group_id.as_slice()),
             message_id_hex,
-            &reference.ciphertext_sha256.to_ascii_lowercase(),
-        )?)
+            reference,
+            self.app.allow_loopback_blob_endpoints(),
+        )
     }
 
     pub(crate) async fn prepare_encrypted_media_download(
@@ -8426,24 +8421,18 @@ impl AppClient {
             None => group_id.clone(),
         };
         let group_id = &key_group_id;
-        // The host names no message, so an imported message's file opens with
-        // the chat's one imported key for its ciphertext (mdk#2628 4.2a), and
-        // only when the epoch's secret is unavailable here.
-        let key = match self.encrypted_media_secret_if_available(
-            group_id,
-            reference.source_epoch,
-            reference_version.component_id(),
-        )? {
-            EpochMediaSecret::Available(secret) => MediaDownloadKey::EpochSecret(secret),
-            EpochMediaSecret::Unavailable(error) => {
-                match self.app_storage()?.imported_media_file_key_for_ciphertext(
-                    &hex::encode(group_id.as_slice()),
-                    &ciphertext_sha256,
-                )? {
-                    Some(key) => MediaDownloadKey::File(key),
-                    None => return Err(error),
-                }
-            }
+        // The host names no message, so an imported key opens the file when it
+        // came with a message that names this very file (mdk#2628 4.2a).
+        let key = match self.imported_media_file_key(group_id, None, &reference)? {
+            Some(key) => MediaDownloadKey::File(key),
+            None => match self.encrypted_media_secret_if_available(
+                group_id,
+                reference.source_epoch,
+                reference_version.component_id(),
+            )? {
+                EpochMediaSecret::Available(secret) => MediaDownloadKey::EpochSecret(secret),
+                EpochMediaSecret::Unavailable(error) => return Err(error),
+            },
         };
         Ok(EncryptedMediaDownloadHttp {
             reference,

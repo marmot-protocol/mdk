@@ -658,51 +658,37 @@ impl SqliteAppStorage {
             .map(Option::flatten)
     }
 
-    /// The key a sibling sent with the imported chat message `message_id_hex`
-    /// for its media reference with `ciphertext_sha256`. A message this device
+    /// Each imported message of the chat with the key a sibling sent with it
+    /// for `ciphertext_sha256`. Import refuses a second, different key for a
+    /// held ciphertext, so they all hold the same one. A message this device
     /// received itself has none.
-    pub fn imported_media_file_key(
-        &self,
-        group_id_hex: &str,
-        message_id_hex: &str,
-        ciphertext_sha256: &str,
-    ) -> StorageResult<Option<Zeroizing<[u8; 32]>>> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
-        let key = self
-            .lock()?
-            .query_row_cached(
-                "SELECT file_key FROM imported_media_file_keys
-                 WHERE group_id_hex = ?1 AND message_id_hex = ?2 AND ciphertext_sha256 = ?3",
-                params![group_id_hex.as_ref(), message_id_hex, ciphertext_sha256],
-                |row| row.get::<_, Vec<u8>>(0).map(Zeroizing::new),
-            )
-            .optional()
-            .storage()?;
-        key.map(|key| file_key_bytes(&key)).transpose()
-    }
-
-    /// The imported key for the chat's media reference with
-    /// `ciphertext_sha256`, for a caller that cannot name the message. Import
-    /// refuses a second, different key for a held ciphertext, so the chat has
-    /// at most one.
-    pub fn imported_media_file_key_for_ciphertext(
+    pub fn imported_media_file_keys_for_ciphertext(
         &self,
         group_id_hex: &str,
         ciphertext_sha256: &str,
-    ) -> StorageResult<Option<Zeroizing<[u8; 32]>>> {
+    ) -> StorageResult<Vec<(String, Zeroizing<[u8; 32]>)>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        let key = self
-            .lock()?
-            .query_row_cached(
-                "SELECT file_key FROM imported_media_file_keys
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT message_id_hex, file_key FROM imported_media_file_keys
                  WHERE group_id_hex = ?1 AND ciphertext_sha256 = ?2
-                 LIMIT 1",
-                params![group_id_hex.as_ref(), ciphertext_sha256],
-                |row| row.get::<_, Vec<u8>>(0).map(Zeroizing::new),
+                 ORDER BY message_id_hex",
             )
-            .optional()
             .storage()?;
-        key.map(|key| file_key_bytes(&key)).transpose()
+        let rows = statement
+            .query_map(params![group_id_hex.as_ref(), ciphertext_sha256], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Zeroizing::new(row.get::<_, Vec<u8>>(1)?),
+                ))
+            })
+            .storage()?;
+        rows.map(|row| {
+            let (message_id_hex, key) = row.storage()?;
+            Ok((message_id_hex, file_key_bytes(&key)?))
+        })
+        .collect()
     }
 
     /// Every imported key for the chat message `message_id_hex`, so a device
@@ -1159,28 +1145,17 @@ mod tests {
         assert!(keys(&s, &held).is_empty());
         assert_eq!(keys(&s, &new), vec![file_key(0xbb, 2)]);
         assert_eq!(
-            s.imported_media_file_key(GROUP, &new.message_id_hex, &hex::encode([0xbb; 32]))
+            s.imported_media_file_keys_for_ciphertext(GROUP, &hex::encode([0xbb; 32]))
                 .unwrap()
-                .map(|key| *key),
-            Some([2; 32])
-        );
-        // A key belongs to its message: another message naming the same
-        // ciphertext does not get it.
-        assert!(
-            s.imported_media_file_key(GROUP, &held.message_id_hex, &hex::encode([0xbb; 32]))
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            s.imported_media_file_key_for_ciphertext(GROUP, &hex::encode([0xbb; 32]))
-                .unwrap()
-                .map(|key| *key),
-            Some([2; 32])
+                .into_iter()
+                .map(|(message, key)| (message, *key))
+                .collect::<Vec<_>>(),
+            [(new.message_id_hex.clone(), [2; 32])]
         );
         assert!(
-            s.imported_media_file_key_for_ciphertext(GROUP, &hex::encode([0xaa; 32]))
+            s.imported_media_file_keys_for_ciphertext(GROUP, &hex::encode([0xaa; 32]))
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
 
         let conn = s.lock().unwrap();

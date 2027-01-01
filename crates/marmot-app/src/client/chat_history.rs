@@ -625,6 +625,56 @@ fn attachment_keys(
     Ok(keys)
 }
 
+/// The key a sibling sent for `reference` with the imported message
+/// `message_id_hex`, or with any of the chat when the caller names none. A
+/// received message has none.
+///
+/// The name, type and epoch go into a file's key, so a key sent for the same
+/// ciphertext under others does not open this file. [`attachment_keys`] sends
+/// one key per ciphertext, for the message's first reference to it, so that
+/// one must name this very file.
+pub(super) fn imported_file_key_for_reference(
+    storage: &SqliteAppStorage,
+    group_id_hex: &str,
+    message_id_hex: Option<&str>,
+    reference: &MediaAttachmentReference,
+    allow_loopback_http: bool,
+) -> Result<Option<Zeroizing<[u8; 32]>>, AppError> {
+    let file = |reference: &MediaAttachmentReference| {
+        (
+            reference.ciphertext_sha256.to_ascii_lowercase(),
+            reference.plaintext_sha256.to_ascii_lowercase(),
+            reference.version.clone(),
+            reference.media_type.clone(),
+            reference.file_name.clone(),
+            reference.source_epoch,
+        )
+    };
+    let wanted = file(reference);
+    for (imported_id, key) in
+        storage.imported_media_file_keys_for_ciphertext(group_id_hex, &wanted.0)?
+    {
+        if message_id_hex.is_some_and(|message_id_hex| message_id_hex != imported_id) {
+            continue;
+        }
+        let Some(message) = storage.app_message(group_id_hex, &imported_id)? else {
+            continue;
+        };
+        let Some(epoch) = message.source_epoch else {
+            continue;
+        };
+        if chat_media_references(message.kind, &message.tags, epoch, allow_loopback_http)
+            .iter()
+            .map(file)
+            .find(|named| named.0 == wanted.0)
+            .is_some_and(|named| named == wanted)
+        {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
 /// Drops each key that names none of the event's attachments.
 fn keep_keys_naming_attachments(event: &mut ImportedAppEvent, allow_loopback_http: bool) {
     if event.file_keys.is_empty() {
