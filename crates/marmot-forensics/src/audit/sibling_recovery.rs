@@ -32,8 +32,11 @@ pub enum SiblingRecoveryStage {
     ProbeResponseSent,
     ProbeResponseReceived,
     SettleClosed,
+    AwaitingGrantConfirmation,
     GrantIssued,
     GrantReceived,
+    GrantCancelled,
+    GrantSuperseded,
     CommitStaged,
     CommitConfirmed,
     WelcomeSent,
@@ -72,6 +75,11 @@ pub enum SiblingRecoveryReason {
     SourceMismatch,
     BranchMoved,
     Uncorroborated,
+    OfferNotAhead,
+    BaselineChanged,
+    SupersessionConfirmationRequired,
+    CorroborationLost,
+    Undeliverable,
     ForkLocalOwnMessages,
     HistoryCoverageGap,
     AuthoredGroupMutation,
@@ -119,8 +127,11 @@ mod tests {
             Stage::ProbeResponseSent,
             Stage::ProbeResponseReceived,
             Stage::SettleClosed,
+            Stage::AwaitingGrantConfirmation,
             Stage::GrantIssued,
             Stage::GrantReceived,
+            Stage::GrantCancelled,
+            Stage::GrantSuperseded,
             Stage::CommitStaged,
             Stage::CommitConfirmed,
             Stage::WelcomeSent,
@@ -143,8 +154,11 @@ mod tests {
                 | Stage::ProbeResponseSent
                 | Stage::ProbeResponseReceived
                 | Stage::SettleClosed
+                | Stage::AwaitingGrantConfirmation
                 | Stage::GrantIssued
                 | Stage::GrantReceived
+                | Stage::GrantCancelled
+                | Stage::GrantSuperseded
                 | Stage::CommitStaged
                 | Stage::CommitConfirmed
                 | Stage::WelcomeSent
@@ -182,6 +196,11 @@ mod tests {
             Reason::SourceMismatch,
             Reason::BranchMoved,
             Reason::Uncorroborated,
+            Reason::OfferNotAhead,
+            Reason::BaselineChanged,
+            Reason::SupersessionConfirmationRequired,
+            Reason::CorroborationLost,
+            Reason::Undeliverable,
             Reason::ForkLocalOwnMessages,
             Reason::HistoryCoverageGap,
             Reason::AuthoredGroupMutation,
@@ -209,6 +228,11 @@ mod tests {
                 | Reason::SourceMismatch
                 | Reason::BranchMoved
                 | Reason::Uncorroborated
+                | Reason::OfferNotAhead
+                | Reason::BaselineChanged
+                | Reason::SupersessionConfirmationRequired
+                | Reason::CorroborationLost
+                | Reason::Undeliverable
                 | Reason::ForkLocalOwnMessages
                 | Reason::HistoryCoverageGap
                 | Reason::AuthoredGroupMutation

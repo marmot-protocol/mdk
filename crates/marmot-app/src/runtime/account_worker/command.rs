@@ -339,6 +339,14 @@ pub(crate) enum GroupCommand {
         group_id: GroupId,
         respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
     },
+    ConfirmSiblingChatResync {
+        group_id: GroupId,
+        respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+    },
+    CancelSiblingChatResync {
+        group_id: GroupId,
+        respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
+    },
     PendingExternalTreeInvites {
         respond: oneshot::Sender<Result<Vec<crate::PendingExternalTreeInvite>, AppError>>,
     },
@@ -1039,7 +1047,9 @@ impl GroupCommand {
             | Self::UpdateMessageRetention { .. }
             | Self::UpdateGroupAvatarUrl { .. }
             | Self::RetryGroupConvergence { .. }
-            | Self::RequestSiblingChatResync { .. } => GROUP_CHANGE,
+            | Self::RequestSiblingChatResync { .. }
+            | Self::ConfirmSiblingChatResync { .. }
+            | Self::CancelSiblingChatResync { .. } => GROUP_CHANGE,
             Self::CatchUpGroup { .. } => CommandPolicy {
                 waits_for_startup_drain: true,
                 ..GROUP_CHANGE

@@ -434,6 +434,7 @@ impl<S: StorageProvider> Engine<S> {
                     }
                     if authored_non_self_update_mutation {
                         storage.put_group_authored_mutation(&group_id, Some(true))?;
+                        Self::invalidate_sibling_recovery_probe_baseline_in(storage, &group_id)?;
                     }
                 }
 

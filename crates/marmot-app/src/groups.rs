@@ -1444,13 +1444,28 @@ pub enum SiblingChatRecoveryTrigger {
 #[serde(rename_all = "snake_case")]
 pub enum SiblingChatRecoveryState {
     Probing,
+    /// A sibling offer requires explicit user confirmation BEFORE signing or
+    /// sending a `grant` (for example an uncorroborated/non-advancing offer on
+    /// a usable copy, probe-time/post-probe local messages or authored group
+    /// mutations, changed probe baseline, or superseding an expired grant that
+    /// retained the signer; confirm via `confirm_sibling_chat_resync` or cancel
+    /// via `cancel_sibling_chat_resync`).
+    AwaitingGrantConfirmation,
     Granted,
+    /// A `recovery_welcome` arrived after `grant` issuance and requires fresh
+    /// explicit user confirmation via `confirm_group_rejoin` (for example after
+    /// post-grant corroboration downgrade, post-grant local send/commit,
+    /// cancellation, or retained-pair Commit-first delivery).
     AwaitingConfirmation,
     Healed,
     AlreadyConverged,
     RequiresAdminResync,
     NoHealthySibling,
     FallbackNip59,
+    /// The requester explicitly cancelled the recovery episode (pre-grant, or
+    /// post-grant while retaining private KeyPackages/signers per `marmot#574`
+    /// so any late `recovery_welcome` still requires fresh confirmation).
+    Cancelled,
     Failed,
 }
 

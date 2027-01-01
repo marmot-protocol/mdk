@@ -1119,6 +1119,7 @@ mod sibling_recovery_runtime_tests {
                     offer_corroborated: corroborated_by_other_account,
                     user_confirmed: true,
                     confirm_supersede_retained_signer: false,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -1373,6 +1374,7 @@ mod sibling_recovery_runtime_tests {
                         offer_corroborated: corroborated_by_other_account,
                         user_confirmed: true,
                         confirm_supersede_retained_signer: false,
+                        ..Default::default()
                     },
                 )
                 .unwrap()
@@ -1554,6 +1556,7 @@ mod sibling_recovery_runtime_tests {
                         offer_corroborated: corroborated_by_other_account,
                         user_confirmed: true,
                         confirm_supersede_retained_signer: false,
+                        ..Default::default()
                     },
                 )
                 .unwrap()
@@ -1729,6 +1732,7 @@ mod sibling_recovery_runtime_tests {
                         offer_corroborated: corroborated_by_other_account,
                         user_confirmed: true,
                         confirm_supersede_retained_signer: false,
+                        ..Default::default()
                     },
                 )
                 .unwrap()
@@ -1991,6 +1995,7 @@ mod sibling_recovery_runtime_tests {
                         offer_corroborated: corroborated_by_other_account,
                         user_confirmed: true,
                         confirm_supersede_retained_signer: false,
+                        ..Default::default()
                     },
                 )
                 .unwrap()
@@ -2103,6 +2108,326 @@ mod sibling_recovery_runtime_tests {
                     1,
                     "uploaded external blob MUST be condemned when Commit expires during relay size check"
                 );
+            }
+        }
+    }
+
+    /// Adapter wrapper whose `publish_endpoints` returns an empty vector for a
+    /// target group (simulating an all-excluded / retired / denylisted relay
+    /// route where `route.endpoints` is non-empty but zero endpoints are
+    /// adapter-admitted), while delegating everything else to `RecordingAdapter`.
+    struct AllExcludedLimits {
+        inner: Arc<dyn cgka_traits::EventSizeLimits>,
+        exclude_group: GroupId,
+    }
+
+    impl cgka_traits::EventSizeLimits for AllExcludedLimits {
+        fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+            self.inner.max_event_bytes(endpoint)
+        }
+
+        fn learned_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+            self.inner.learned_max_event_bytes(endpoint)
+        }
+
+        fn max_content_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+            self.inner.max_content_bytes(endpoint)
+        }
+
+        fn publish_endpoints(&self, target: &TransportPublishTarget) -> Vec<TransportEndpoint> {
+            match target {
+                TransportPublishTarget::Group { group_id, .. }
+                    if group_id == &self.exclude_group =>
+                {
+                    Vec::new()
+                }
+                _ => self.inner.publish_endpoints(target),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct AllExcludedDeviceGroupEndpointsAdapter {
+        inner: RecordingAdapter,
+        exclude_group: GroupId,
+    }
+
+    #[async_trait]
+    impl TransportAdapter for AllExcludedDeviceGroupEndpointsAdapter {
+        async fn activate_account(
+            &self,
+            activation: TransportAccountActivation,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.activate_account(activation).await
+        }
+
+        async fn sync_account_groups(
+            &self,
+            sync: TransportGroupSync,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.sync_account_groups(sync).await
+        }
+
+        async fn deactivate_account(
+            &self,
+            account_id: &MemberId,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.deactivate_account(account_id).await
+        }
+
+        async fn publish(
+            &self,
+            request: TransportPublishRequest,
+        ) -> Result<TransportPublishReport, TransportAdapterError> {
+            self.inner.publish(request).await
+        }
+
+        async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError> {
+            self.inner.receive().await
+        }
+
+        fn event_len(&self, message: &TransportMessage) -> Option<usize> {
+            self.inner.event_len(message)
+        }
+
+        async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
+            self.inner.warm_event_limits(endpoints).await;
+        }
+
+        fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
+            Arc::new(AllExcludedLimits {
+                inner: self.inner.event_size_limits(),
+                exclude_group: self.exclude_group.clone(),
+            })
+        }
+
+        async fn read_back(
+            &self,
+            account_id: &MemberId,
+            message: &TransportMessage,
+            endpoints: &[TransportEndpoint],
+        ) -> Vec<TransportReadBack> {
+            self.inner.read_back(account_id, message, endpoints).await
+        }
+    }
+
+    /// Regression (Wave 2A follow-up f):
+    /// When the device group's `route.endpoints` is non-empty but every endpoint
+    /// is excluded by `limits.publish_endpoints(target)` (returning empty),
+    /// BOTH the live `stage_and_publish_sibling_recovery_grant` path AND the
+    /// restarted `publish_pending` (`frozen_fanout.rs`) path MUST fail closed
+    /// and roll back the unexposed Commit without publishing!
+    #[tokio::test]
+    async fn all_excluded_device_group_route_fails_closed_on_live_staging_and_restarted_frozen_fanout()
+     {
+        for restart_via_frozen_fanout in [false, true] {
+            let dir = relaxed_storage_dir().unwrap();
+            let start_secs = sr_now_secs();
+            let wall = Arc::new(TestWallClock::new(start_secs));
+            let conv = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+                0,
+                start_secs * 1000,
+            ));
+            let (_alice, phone, mut laptop, _carol, chat_gid, dg) =
+                setup_tagged_pair_and_chat(&dir, wall.clone(), conv.clone(), false, false).await;
+
+            let coord_slot = sr_slot(&phone);
+            let req_slot = sr_slot(&laptop);
+            let roster = sr_roster(&phone, &dg);
+            let req_id = [0x96; 32];
+            let exp = start_secs + 600;
+            let (SiblingRecoveryMessage::Probe(probe), tok, _old_kh) = laptop
+                .runtime
+                .build_sibling_recovery_probe(&chat_gid, req_id, exp)
+                .unwrap()
+            else {
+                panic!("expected probe");
+            };
+            let SiblingRecoveryProbeEvaluation::Eligible {
+                coordinator_key_hash,
+                corroborated_by_other_account,
+                ..
+            } = phone
+                .runtime
+                .evaluate_sibling_recovery_probe(&chat_gid, &roster, req_slot, &probe)
+                .unwrap()
+            else {
+                panic!("expected eligible");
+            };
+            let (kp, _) = laptop
+                .runtime
+                .issue_sibling_recovery_key_package(&chat_gid, &coord_slot, true)
+                .unwrap();
+            let SiblingRecoveryMessage::Grant(grant) = laptop
+                .runtime
+                .sign_sibling_recovery_grant(
+                    &chat_gid,
+                    coord_slot,
+                    coordinator_key_hash,
+                    req_id,
+                    exp,
+                    &tok,
+                    &kp,
+                    SiblingRecoveryGrantOptions {
+                        offer_corroborated: corroborated_by_other_account,
+                        user_confirmed: true,
+                        confirm_supersede_retained_signer: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected grant");
+            };
+            let epoch_before = phone.runtime.group_record(&chat_gid).unwrap().epoch;
+            drop(phone);
+
+            let routing = SharedRouting(Arc::new(Mutex::new(
+                StaticTransportRouting::new(vec![TransportEndpoint(SR_RELAY.into())])
+                    .with_group_route(
+                        dg.clone(),
+                        SR_DG_ROUTE.to_vec(),
+                        // Non-empty route.endpoints!
+                        vec![TransportEndpoint(SR_RELAY.into())],
+                    )
+                    .with_group_route(
+                        chat_gid.clone(),
+                        SR_CHAT_ROUTE.to_vec(),
+                        vec![TransportEndpoint(SR_RELAY.into())],
+                    )
+                    .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+            )));
+
+            if !restart_via_frozen_fanout {
+                // Live path: adapter excludes all device-group endpoints immediately.
+                let inner_adapter = RecordingAdapter::default();
+                let excluding_adapter = AllExcludedDeviceGroupEndpointsAdapter {
+                    inner: inner_adapter.clone(),
+                    exclude_group: dg.clone(),
+                };
+                let session =
+                    sr_session(&dir, "bob-phone", b"bob", wall.clone(), conv.clone(), false);
+                let mut runtime = AccountDeviceRuntime::new(
+                    session,
+                    excluding_adapter,
+                    routing,
+                    RecordingKeyPackages::default(),
+                )
+                .with_maintenance_sources(
+                    wall.clone(),
+                    Arc::new(marmot_session::SystemMonotonicClock::default()),
+                    Arc::new(marmot_session::OsEntropy),
+                );
+                runtime
+                    .hydrate_next_groups(&[dg.clone(), chat_gid.clone()], 8)
+                    .unwrap();
+                runtime.set_device_tag_group(Some(dg.clone())).unwrap();
+
+                let outcome = runtime
+                    .stage_and_publish_sibling_recovery_grant(
+                        &chat_gid,
+                        &roster,
+                        req_slot,
+                        probe.tip,
+                        corroborated_by_other_account,
+                        &grant,
+                        Some(&dg),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(outcome, SiblingRecoveryPublishOutcome::Undeliverable),
+                    "live staging with all-excluded device-group route MUST return Undeliverable, got {outcome:?}"
+                );
+                assert!(
+                    inner_adapter.publishes().is_empty(),
+                    "live staging with all-excluded device-group route MUST NOT publish"
+                );
+                assert_eq!(runtime.group_record(&chat_gid).unwrap().epoch, epoch_before);
+            } else {
+                // Restarted frozen-fanout path: block during warm_event_limits so
+                // the staged Commit persists unexposed, then restart with an
+                // adapter whose `publish_endpoints` excludes all device-group endpoints!
+                let reached = Arc::new(tokio::sync::Notify::new());
+                let inner_before = RecordingAdapter::default();
+                let blocking_adapter = BlockingWarmLimitsAdapter {
+                    inner: inner_before.clone(),
+                    block_on_call: 1,
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    reached: reached.clone(),
+                };
+                let session1 =
+                    sr_session(&dir, "bob-phone", b"bob", wall.clone(), conv.clone(), false);
+                let mut rt1 = AccountDeviceRuntime::new(
+                    session1,
+                    blocking_adapter,
+                    routing.clone(),
+                    RecordingKeyPackages::default(),
+                )
+                .with_maintenance_sources(
+                    wall.clone(),
+                    Arc::new(marmot_session::SystemMonotonicClock::default()),
+                    Arc::new(marmot_session::OsEntropy),
+                );
+                rt1.hydrate_next_groups(&[dg.clone(), chat_gid.clone()], 8)
+                    .unwrap();
+                rt1.set_device_tag_group(Some(dg.clone())).unwrap();
+                {
+                    let stage_fut = rt1.stage_and_publish_sibling_recovery_grant(
+                        &chat_gid,
+                        &roster,
+                        req_slot,
+                        probe.tip,
+                        corroborated_by_other_account,
+                        &grant,
+                        Some(&dg),
+                    );
+                    tokio::pin!(stage_fut);
+                    tokio::select! {
+                        res = &mut stage_fut => panic!("expected blocking warm_event_limits, got {res:?}"),
+                        () = reached.notified() => {}
+                    }
+                }
+                assert!(inner_before.publishes().is_empty());
+                drop(rt1);
+
+                // Reopen with all device-group endpoints excluded by adapter!
+                let inner_after = RecordingAdapter::default();
+                let excluding_adapter = AllExcludedDeviceGroupEndpointsAdapter {
+                    inner: inner_after.clone(),
+                    exclude_group: dg.clone(),
+                };
+                let session2 =
+                    sr_session(&dir, "bob-phone", b"bob", wall.clone(), conv.clone(), false);
+                let mut rt2 = AccountDeviceRuntime::new(
+                    session2,
+                    excluding_adapter,
+                    routing,
+                    RecordingKeyPackages::default(),
+                )
+                .with_maintenance_sources(
+                    wall.clone(),
+                    Arc::new(marmot_session::SystemMonotonicClock::default()),
+                    Arc::new(marmot_session::OsEntropy),
+                );
+                rt2.hydrate_next_groups(&[dg.clone(), chat_gid.clone()], 8)
+                    .unwrap();
+                rt2.set_device_tag_group(Some(dg.clone())).unwrap();
+
+                rt2.drain().await.unwrap();
+                assert!(
+                    inner_after.publishes().is_empty(),
+                    "restarted frozen_fanout MUST NOT publish when device-group route has zero adapter-admitted endpoints"
+                );
+                assert_eq!(
+                    rt2.group_record(&chat_gid).unwrap().epoch,
+                    epoch_before,
+                    "restarted frozen_fanout MUST roll back unexposed Commit when device-group route has zero admitted endpoints"
+                );
+                assert!(matches!(
+                    rt2.epoch_state(&chat_gid),
+                    Some(cgka_traits::engine_state::EpochState::Stable { .. })
+                ));
             }
         }
     }

@@ -655,6 +655,28 @@ where
             })
     }
 
+    /// Whether `device_group_id` currently has an active (non-retained) route
+    /// with at least one adapter-admitted publish endpoint according to
+    /// `EventSizeLimits::publish_endpoints` (so an all-excluded route fails
+    /// closed before publishing a sibling recovery Commit).
+    pub(super) fn has_admitted_device_group_publish_endpoints(
+        &self,
+        device_group_id: &GroupId,
+    ) -> bool {
+        let limits = self.adapter.event_size_limits();
+        self.routing.group_subscriptions().into_iter().any(|route| {
+            if route.group_id != *device_group_id || route.retained_since.is_some() {
+                return false;
+            }
+            let target = TransportPublishTarget::Group {
+                group_id: route.group_id,
+                transport_group_id: route.transport_group_id,
+                endpoints: route.endpoints,
+            };
+            !limits.publish_endpoints(&target).is_empty()
+        })
+    }
+
     /// Evaluate an inline `SiblingWelcome` (or `kind 479` `recovery_welcome`)
     /// of `raw_inline_bytes` against Policy A (64 KiB cap) and `device_group_id`'s
     /// group relay limits.
@@ -676,10 +698,11 @@ where
                     endpoints: route.endpoints,
                 })
         });
-        if let Some(TransportPublishTarget::Group { endpoints, .. }) = &device_group_target
-            && !endpoints.is_empty()
-        {
-            self.adapter.warm_event_limits(endpoints).await;
+        if let Some(target) = &device_group_target {
+            let admitted = self.adapter.event_size_limits().publish_endpoints(target);
+            if !admitted.is_empty() {
+                self.adapter.warm_event_limits(&admitted).await;
+            }
         }
         let limits = self.adapter.event_size_limits();
         let relay_oversized = device_group_target.as_ref().is_some_and(|target| {

@@ -326,6 +326,9 @@ fn mark_episode_healed(
 fn episode_to_public_status(record: &SiblingRecoveryEpisodeRecord) -> SiblingChatRecoveryStatus {
     let state = match record.phase {
         SiblingRecoveryEpisodePhase::Probing => SiblingChatRecoveryState::Probing,
+        SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation => {
+            SiblingChatRecoveryState::AwaitingGrantConfirmation
+        }
         SiblingRecoveryEpisodePhase::Granted => SiblingChatRecoveryState::Granted,
         SiblingRecoveryEpisodePhase::AwaitingConfirmation => {
             SiblingChatRecoveryState::AwaitingConfirmation
@@ -337,6 +340,7 @@ fn episode_to_public_status(record: &SiblingRecoveryEpisodeRecord) -> SiblingCha
         }
         SiblingRecoveryEpisodePhase::NoHealthySibling => SiblingChatRecoveryState::NoHealthySibling,
         SiblingRecoveryEpisodePhase::FallbackNip59 => SiblingChatRecoveryState::FallbackNip59,
+        SiblingRecoveryEpisodePhase::Cancelled => SiblingChatRecoveryState::Cancelled,
         SiblingRecoveryEpisodePhase::Failed => SiblingChatRecoveryState::Failed,
     };
     let trigger = match record.trigger_kind {
@@ -443,8 +447,12 @@ impl NewEpisode {
             local_state_token: [0u8; 32],
             old_device_key_hash: [0u8; 32],
             probe_sent_own_message_ids_json: "[]".into(),
+            probe_baseline_intact: true,
+            probe_own_send_count: 0,
+            probe_has_local_changes: false,
             unrecoverable: self.unrecoverable,
             attempts_used: self.attempts_used,
+            pending_grant_candidate_json: None,
             grant_coordinator_slot: None,
             grant_coordinator_key_hash: None,
             grant_kp_ref: None,
@@ -624,14 +632,178 @@ impl AppClient {
         Ok(())
     }
 
+    /// Record that a local chat send (even at the same epoch) or local group
+    /// mutation occurred on `group_id` after probing (`marmot#574`):
+    /// - invalidates any durable engine `ActiveSiblingRecoveryGrant` baseline
+    ///   without deleting private keys;
+    /// - marks any active `sibling_recovery_episodes` baseline dirty
+    ///   (`probe_baseline_intact = false`, `grant_allow_auto_install = false`,
+    ///   and `grant_delivery_unverified = true` on local sends).
+    pub(crate) fn note_local_sibling_recovery_baseline_mutated(
+        &mut self,
+        group_id: &GroupId,
+        delivery_unverified: bool,
+    ) -> Result<(), AppError> {
+        let _ = self
+            .runtime
+            .invalidate_sibling_recovery_probe_baseline(group_id)?;
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)? else {
+            return Ok(());
+        };
+        if !matches!(
+            episode.phase,
+            SiblingRecoveryEpisodePhase::Probing
+                | SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation
+                | SiblingRecoveryEpisodePhase::Granted
+                | SiblingRecoveryEpisodePhase::AwaitingConfirmation
+        ) {
+            return Ok(());
+        }
+        let mut changed = false;
+        if episode.probe_baseline_intact {
+            episode.probe_baseline_intact = false;
+            changed = true;
+        }
+        if episode.grant_allow_auto_install {
+            episode.grant_allow_auto_install = false;
+            changed = true;
+        }
+        if delivery_unverified && !episode.grant_delivery_unverified {
+            episode.grant_delivery_unverified = true;
+            changed = true;
+        }
+        if changed {
+            episode.updated_at = self.wall_now_seconds();
+            storage.put_sibling_recovery_episode(&episode)?;
+            self.mark_recovery_status_changed(group_id);
+        }
+        Ok(())
+    }
+
+    /// Reconcile `ActiveSiblingRecoveryGrant.matching_welcome_observed` after
+    /// a terminal external ratchet-tree blob failure or withdrawn-carrier drop:
+    /// clears `matching_welcome_observed` when no other viable stashed, held,
+    /// or stored delivery survives for `(group_id, request_id)` so manual
+    /// retry/supersession or NIP-59 fallback is not wedged until `kp_not_after`
+    /// while keeping `active_grant` and its private KeyPackage intact for any
+    /// valid resend.
+    pub(super) fn reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+        &mut self,
+        storage: &storage_sqlite::SqliteAppStorage,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> Result<(), AppError> {
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let has_stashed = storage
+            .list_stashed_sibling_recovery_welcomes()?
+            .into_iter()
+            .any(|row| row.group_id_hex == group_id_hex && &row.request_id == request_id);
+        if has_stashed
+            || self.has_held_sibling_recovery_welcome(storage, &group_id_hex, request_id)?
+        {
+            return Ok(());
+        }
+        if self
+            .runtime
+            .clear_sibling_recovery_matching_welcome_observed(group_id, request_id)?
+        {
+            self.sync_sibling_recovery_nip59_deferrals()?;
+        }
+        Ok(())
+    }
+
+    /// Verify a stored `AwaitingConfirmation` sibling-recovery rejoin offer is
+    /// still live and backed by a `Processed` (non-withdrawn) device-group
+    /// carrier via the engine's `rejoin_offers` validator.
+    fn is_sibling_recovery_rejoin_offer_live(
+        &self,
+        account: &storage_sqlite::SqliteAccountStorage,
+        expected_welcome_id: &MessageId,
+    ) -> Result<bool, AppError> {
+        let Some(candidate) = cgka_traits::WelcomeStorage::list_welcomes(account)?
+            .into_iter()
+            .find(|offer| &offer.message_id == expected_welcome_id && offer.rejoin.is_some())
+        else {
+            return Ok(false);
+        };
+        let checked = self.runtime.rejoin_offers(vec![candidate]);
+        if !checked.every_offer_read {
+            return Err(AppError::Storage(StorageError::Backend(
+                "failed reading sibling recovery rejoin offer state".into(),
+            )));
+        }
+        Ok(!checked.offers.is_empty())
+    }
+
+    /// Current `SHA-256` of our active chat leaf's `signature_key` (or `None`
+    /// if the group is unavailable or ineligible).
+    fn current_chat_leaf_key_hash(&self, group_id: &GroupId) -> Option<[u8; 32]> {
+        let expires_at = self
+            .wall_now_seconds()
+            .saturating_add(SIBLING_RECOVERY_MAX_SEND_TTL_SECS);
+        self.runtime
+            .build_sibling_recovery_probe(group_id, [0u8; 32], expires_at)
+            .ok()
+            .map(|(_, _, key_hash)| key_hash)
+    }
+
+    /// Whether the probe-time durable baseline has changed since `episode` was
+    /// created (`marmot#574` Probe baseline): checks durable dirty flag,
+    /// lifecycle, local leaf signer, `(epoch, epoch_authenticator_hash)`, local
+    /// gates, own send count across all epochs, pending own sends, and
+    /// post-probe probed-epoch own messages.
+    fn probe_baseline_changed(
+        &self,
+        group_id: &GroupId,
+        episode: &SiblingRecoveryEpisodeRecord,
+    ) -> Result<bool, AppError> {
+        if !episode.probe_baseline_intact {
+            return Ok(true);
+        }
+        let Ok(group) = self.runtime.group_record(group_id) else {
+            return Ok(true);
+        };
+        if group.is_terminal() || group.unrecoverable != episode.unrecoverable {
+            return Ok(true);
+        }
+        if !self.runtime.is_sibling_recovery_probe_eligible(group_id) {
+            return Ok(true);
+        }
+        let Ok(pin) = self.runtime.epoch_pin(group_id) else {
+            return Ok(true);
+        };
+        if pin.identity != episode.local_state_token
+            || (!episode.unrecoverable && pin.epoch.0 != episode.local_epoch)
+        {
+            return Ok(true);
+        }
+        if self.current_chat_leaf_key_hash(group_id) != Some(episode.old_device_key_hash) {
+            return Ok(true);
+        }
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let self_pubkey_hex = hex::encode(self.runtime.self_id().as_slice());
+        let current_count =
+            storage.own_sent_message_count_for_sibling_recovery(&group_id_hex, &self_pubkey_hex)?;
+        if current_count != episode.probe_own_send_count {
+            return Ok(true);
+        }
+        if self.has_post_probe_own_messages(group_id, episode)? {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Explicitly request trusted device-group sibling chat healing (`kind 479`)
     /// for `group_id`. Broadcasts a read-only `Probe` inside the trusted device
     /// group and returns the updated [`GroupRecoveryStatus`].
     ///
-    /// If an active unexpired `Probing`, `Granted`, or `AwaitingConfirmation`
-    /// (with a live stored rejoin offer) episode is already in flight for
-    /// `group_id`, this is idempotent and returns the current status without
-    /// issuing a duplicate probe or grant.
+    /// If an active unexpired `Probing`, `AwaitingGrantConfirmation`, `Granted`,
+    /// or `AwaitingConfirmation` (with a live non-withdrawn stored rejoin offer)
+    /// episode is already in flight for `group_id`, this is idempotent and
+    /// returns the current status without issuing a duplicate probe or grant.
     pub async fn request_sibling_chat_resync(
         &mut self,
         group_id: &GroupId,
@@ -653,6 +825,222 @@ impl AppClient {
         self.group_recovery_status(&group_id)
     }
 
+    /// Explicitly confirm a pending pre-grant sibling chat recovery offer
+    /// (`AwaitingGrantConfirmation`, including superseding an expired grant
+    /// that retained the signer) and sign/send its `grant` (`marmot#574`).
+    pub async fn confirm_sibling_chat_resync(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<GroupRecoveryStatus, AppError> {
+        let group_id = self.resolve_group_id(group_id)?;
+        if !self.app.device_groups_enabled() {
+            return Err(AppError::DeviceGroupRefused("roster_unsupported"));
+        }
+        if self.is_device_group(&group_id)? {
+            return Err(AppError::DeviceGroupRefused("device_group_forbidden"));
+        }
+        if !self.runtime.ensure_group_hydrated(&group_id)?
+            || self.runtime.group_record(&group_id).is_err()
+        {
+            return Err(AppError::UnknownGroup(hex::encode(group_id.as_slice())));
+        }
+        self.reconcile_installed_sibling_recovery_episodes()?;
+        self.retire_expired_sibling_recovery_offers()?;
+
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let now = self.wall_now_seconds();
+        let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)? else {
+            return Err(AppError::DeviceGroupRefused(
+                "no_pending_sibling_recovery_grant",
+            ));
+        };
+        if episode.phase != SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation {
+            return Err(AppError::DeviceGroupRefused(
+                "no_pending_sibling_recovery_grant",
+            ));
+        }
+        let Some(exchange) = self.device_group_exchange()? else {
+            return Err(AppError::DeviceGroupRefused("not_trusted_device_group"));
+        };
+        if !exchange.tagged {
+            return Err(AppError::DeviceGroupRefused("sender_not_tagged"));
+        }
+
+        // Crash-recovery resumption: if a crash occurred between the engine's
+        // active-grant transaction and the app's `AwaitingGrantConfirmation ->
+        // Granted` write, resume the exact persisted grant without re-minting.
+        if self
+            .try_resume_existing_grant_for_episode(
+                &exchange,
+                &storage,
+                &group_id,
+                &mut episode,
+                now,
+            )
+            .await?
+        {
+            return self.group_recovery_status(&group_id);
+        }
+
+        let Some(candidate) = episode
+            .pending_grant_candidate_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<ProbeCandidateRecord>(json).ok())
+        else {
+            episode.phase = terminal_failure_phase(episode.trigger_kind);
+            episode.pending_grant_candidate_json = None;
+            episode.updated_at = now;
+            storage.put_sibling_recovery_episode(&episode)?;
+            self.mark_recovery_status_changed(&group_id);
+            return Err(AppError::DeviceGroupRefused(
+                "no_pending_sibling_recovery_grant",
+            ));
+        };
+
+        if now >= candidate.offer_expires_at || now >= episode.expires_at {
+            episode.phase = terminal_failure_phase(episode.trigger_kind);
+            episode.pending_grant_candidate_json = None;
+            episode.updated_at = now;
+            storage.put_sibling_recovery_episode(&episode)?;
+            self.sync_sibling_recovery_nip59_deferrals()?;
+            self.mark_recovery_status_changed(&group_id);
+            self.record_requester_grant_audit(
+                &group_id,
+                &episode,
+                SiblingRecoveryStage::Expired,
+                None,
+                Some(SiblingRecoveryReason::Expired),
+            );
+            return Err(AppError::DeviceGroupRefused(
+                "sibling_recovery_offer_expired",
+            ));
+        }
+
+        // Recheck initiation eligibility, lifecycle, and local leaf signer
+        // before signing (`marmot#574` Pre-grant consent).
+        let group = self.runtime.group_record(&group_id)?;
+        if group.is_terminal()
+            || group.unrecoverable != episode.unrecoverable
+            || !self.runtime.is_sibling_recovery_probe_eligible(&group_id)
+            || self.current_chat_leaf_key_hash(&group_id) != Some(episode.old_device_key_hash)
+        {
+            episode.phase = terminal_failure_phase(episode.trigger_kind);
+            episode.pending_grant_candidate_json = None;
+            episode.updated_at = now;
+            storage.put_sibling_recovery_episode(&episode)?;
+            self.sync_sibling_recovery_nip59_deferrals()?;
+            self.mark_recovery_status_changed(&group_id);
+            self.record_requester_grant_audit(
+                &group_id,
+                &episode,
+                SiblingRecoveryStage::Refused,
+                None,
+                Some(SiblingRecoveryReason::BranchMoved),
+            );
+            return Err(AppError::DeviceGroupRefused(
+                "sibling_recovery_baseline_ineligible",
+            ));
+        }
+
+        // Evaluate probe-time baseline continuity WITHOUT resetting it on grant
+        // signing (`marmot#574` Probe baseline).
+        let baseline_intact = !self.probe_baseline_changed(&group_id, &episode)?;
+        if !baseline_intact {
+            episode.probe_baseline_intact = false;
+            if self.has_post_probe_own_messages(&group_id, &episode)? {
+                episode.grant_delivery_unverified = true;
+            }
+        }
+        let delivery_unverified = episode.grant_delivery_unverified
+            || (!episode.unrecoverable && self.has_post_probe_own_messages(&group_id, &episode)?);
+
+        self.sign_and_send_grant_for_candidate(
+            &exchange,
+            &storage,
+            &group_id,
+            &mut episode,
+            &candidate,
+            true,
+            true,
+            baseline_intact,
+            delivery_unverified,
+            now,
+        )
+        .await?;
+        self.group_recovery_status(&group_id)
+    }
+
+    /// Cancel an active sibling chat recovery episode (`Probing`,
+    /// `AwaitingGrantConfirmation`, `Granted`, or `AwaitingConfirmation`)
+    /// without discarding the chat copy. For a live `Granted` episode, marks
+    /// the durable grant cancelled while retaining its private
+    /// KeyPackages/signers per `marmot#574` so any late `recovery_welcome`
+    /// requires fresh explicit confirmation.
+    pub async fn cancel_sibling_chat_resync(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<GroupRecoveryStatus, AppError> {
+        let group_id = self.resolve_group_id(group_id)?;
+        if !self.app.device_groups_enabled() {
+            return Err(AppError::DeviceGroupRefused("roster_unsupported"));
+        }
+        if self.is_device_group(&group_id)? {
+            return Err(AppError::DeviceGroupRefused("device_group_forbidden"));
+        }
+        if !self.runtime.ensure_group_hydrated(&group_id)?
+            || self.runtime.group_record(&group_id).is_err()
+        {
+            return Err(AppError::UnknownGroup(hex::encode(group_id.as_slice())));
+        }
+        self.reconcile_installed_sibling_recovery_episodes()?;
+        self.retire_expired_sibling_recovery_offers()?;
+
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let now = self.wall_now_seconds();
+
+        let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)? else {
+            let _ = self.runtime.cancel_sibling_recovery_grant(&group_id)?;
+            return self.group_recovery_status(&group_id);
+        };
+
+        match episode.phase {
+            SiblingRecoveryEpisodePhase::Probing
+            | SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation => {
+                // If a crash occurred right after engine grant signing for this
+                // request_id, cancel it while retaining its private keys.
+                if self
+                    .runtime
+                    .active_sibling_recovery_grant(&group_id)?
+                    .is_some_and(|grant| grant.request_id == episode.request_id)
+                {
+                    self.runtime.cancel_sibling_recovery_grant(&group_id)?;
+                }
+                self.settle_cancelled_sibling_recovery_episode(
+                    &storage,
+                    &group_id,
+                    &mut episode,
+                    now,
+                )?;
+            }
+            SiblingRecoveryEpisodePhase::Granted
+            | SiblingRecoveryEpisodePhase::AwaitingConfirmation => {
+                self.runtime.cancel_sibling_recovery_grant(&group_id)?;
+                self.settle_cancelled_sibling_recovery_episode(
+                    &storage,
+                    &group_id,
+                    &mut episode,
+                    now,
+                )?;
+            }
+            _ => {
+                let _ = self.runtime.cancel_sibling_recovery_grant(&group_id)?;
+            }
+        }
+        self.group_recovery_status(&group_id)
+    }
+
     fn has_active_sibling_recovery_episode(
         &self,
         account: &storage_sqlite::SqliteAccountStorage,
@@ -662,10 +1050,22 @@ impl AppClient {
         if !matches!(
             episode.phase,
             SiblingRecoveryEpisodePhase::Probing
+                | SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation
                 | SiblingRecoveryEpisodePhase::Granted
                 | SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                | SiblingRecoveryEpisodePhase::Cancelled
         ) {
             return Ok(false);
+        }
+        if episode.phase == SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation {
+            let offer_deadline = episode
+                .pending_grant_candidate_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<ProbeCandidateRecord>(json).ok())
+                .map(|c| c.offer_expires_at)
+                .unwrap_or(episode.expires_at)
+                .min(episode.expires_at);
+            return Ok(now < offer_deadline);
         }
         if episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation {
             let Some(expected) = episode
@@ -676,9 +1076,7 @@ impl AppClient {
             else {
                 return Ok(false);
             };
-            let offer_live = cgka_traits::WelcomeStorage::list_welcomes(account)?
-                .into_iter()
-                .any(|offer| offer.message_id == expected && offer.rejoin.is_some());
+            let offer_live = self.is_sibling_recovery_rejoin_offer_live(account, &expected)?;
             if !offer_live {
                 return Ok(false);
             }
@@ -705,6 +1103,24 @@ impl AppClient {
                     && (grant.covered_by_active_commit
                         || grant.covered_by_retained_pair
                         || grant.matching_welcome_observed));
+            }
+            return Ok(false);
+        }
+        if episode.phase == SiblingRecoveryEpisodePhase::Cancelled {
+            if let Ok(group_bytes) = hex::decode(&episode.group_id_hex)
+                && let Some(grant) = self
+                    .runtime
+                    .active_sibling_recovery_grant(&GroupId::new(group_bytes))?
+            {
+                // A cancelled grant still blocks a new grant before
+                // `grant.expires_at` or once a matching Commit/Welcome was
+                // observed; after `grant.expires_at` with no Commit/Welcome,
+                // manual timeout supersession is permitted (`marmot#574`).
+                return Ok(now < grant.grant_expires_at
+                    || (now < grant.kp_not_after
+                        && (grant.covered_by_active_commit
+                            || grant.covered_by_retained_pair
+                            || grant.matching_welcome_observed)));
             }
             return Ok(false);
         }
@@ -783,6 +1199,16 @@ impl AppClient {
                         Some(episode.expires_at)
                     }
                 }
+                SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation => {
+                    let offer_deadline = episode
+                        .pending_grant_candidate_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<ProbeCandidateRecord>(json).ok())
+                        .map(|c| c.offer_expires_at)
+                        .unwrap_or(episode.expires_at)
+                        .min(episode.expires_at);
+                    Some(offer_deadline)
+                }
                 SiblingRecoveryEpisodePhase::Granted => {
                     let staging_deadline = episode.grant_expires_at.unwrap_or(episode.expires_at);
                     let group_id = hex::decode(&episode.group_id_hex).ok().map(GroupId::new);
@@ -831,6 +1257,18 @@ impl AppClient {
                         Some(grant) => Some(grant.kp_not_after),
                         None => Some(now),
                     }
+                }
+                SiblingRecoveryEpisodePhase::Cancelled => {
+                    let active_grant = hex::decode(&episode.group_id_hex)
+                        .ok()
+                        .map(GroupId::new)
+                        .and_then(|gid| {
+                            self.runtime
+                                .active_sibling_recovery_grant(&gid)
+                                .ok()
+                                .flatten()
+                        });
+                    active_grant.map(|grant| grant.kp_not_after)
                 }
                 _ => None,
             };
@@ -1066,6 +1504,19 @@ impl AppClient {
             .filter(|msg| msg.source_epoch == group.epoch.0)
             .map(|msg| msg.message_id_hex)
             .collect();
+        let probe_own_send_count =
+            storage.own_sent_message_count_for_sibling_recovery(&group_id_hex, &self_pubkey_hex)?;
+        let has_pending_own = storage
+            .has_pending_own_sent_messages_for_sibling_recovery(&group_id_hex, &self_pubkey_hex)?;
+        let usable_clean = if group.unrecoverable {
+            true
+        } else {
+            self.runtime
+                .sibling_recovery_usable_copy_is_clean(group_id)
+                .unwrap_or(false)
+        };
+        let probe_has_local_changes = !group.unrecoverable
+            && (!baseline_own_ids.is_empty() || has_pending_own || !usable_clean);
         let probe_sent_own_message_ids_json = serde_json::to_string(&baseline_own_ids)
             .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
 
@@ -1099,6 +1550,9 @@ impl AppClient {
         episode.local_state_token = local_state_token;
         episode.old_device_key_hash = old_device_key_hash;
         episode.probe_sent_own_message_ids_json = probe_sent_own_message_ids_json;
+        episode.probe_baseline_intact = true;
+        episode.probe_own_send_count = probe_own_send_count;
+        episode.probe_has_local_changes = probe_has_local_changes;
         storage.put_sibling_recovery_episode(&episode)?;
         self.sync_sibling_recovery_nip59_deferrals()?;
 
@@ -1252,8 +1706,11 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let group_id_hex = hex::encode(probe.group_id.as_slice());
         let requester_slot_hex = hex::encode(requester_slot);
-        let existing_coord =
+        let mut existing_coord =
             storage.sibling_recovery_coordinator_state(&group_id_hex, &requester_slot_hex)?;
+        if let Some(coord) = existing_coord.as_mut() {
+            let _ = self.reconcile_coordinator_commit_status(&storage, coord, now)?;
+        }
         let mut active_offers = decode_active_offers(existing_coord.as_ref(), now);
         // At most one offer per `(sender_slot, group_id, request_id)` retained
         // through `probe.expires_at` (marmot#574), even if other probes arrived
@@ -1545,6 +2002,7 @@ impl AppClient {
             );
             return Ok(());
         };
+        let _ = self.reconcile_coordinator_commit_status(&storage, &mut coord, now)?;
         if coord.pending_grant_json.is_some()
             && coord.pending_grant_expires_at.is_some_and(|exp| now < exp)
         {
@@ -1682,23 +2140,48 @@ impl AppClient {
         storage.delete_held_ratchet_tree_welcome(&message_id_hex)?;
         let now = self.wall_now_seconds();
         let mut any_reverted = false;
+        let mut affected_grants: Vec<(GroupId, [u8; 32])> = Vec::new();
         for mut episode in storage.list_sibling_recovery_episodes()? {
-            if episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation
-                && episode.pending_offer_welcome_id_hex.as_deref()
-                    == Some(offer_welcome_id_hex.as_str())
-            {
-                episode.phase = SiblingRecoveryEpisodePhase::Granted;
-                episode.pending_offer_welcome_id_hex = None;
-                episode.updated_at = now;
-                storage.put_sibling_recovery_episode(&episode)?;
-                if let Ok(group_bytes) = hex::decode(&episode.group_id_hex) {
-                    self.mark_recovery_status_changed(&GroupId::new(group_bytes));
+            if let Ok(group_bytes) = hex::decode(&episode.group_id_hex) {
+                let gid = GroupId::new(group_bytes);
+                if matches!(
+                    episode.phase,
+                    SiblingRecoveryEpisodePhase::Granted
+                        | SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                        | SiblingRecoveryEpisodePhase::Cancelled
+                ) {
+                    affected_grants.push((gid.clone(), episode.request_id));
                 }
-                any_reverted = true;
+                if episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                    && episode.pending_offer_welcome_id_hex.as_deref()
+                        == Some(offer_welcome_id_hex.as_str())
+                {
+                    let is_cancelled = self
+                        .runtime
+                        .active_sibling_recovery_grant(&gid)?
+                        .is_some_and(|grant| {
+                            grant.request_id == episode.request_id && grant.cancelled
+                        });
+                    episode.phase = if is_cancelled {
+                        SiblingRecoveryEpisodePhase::Cancelled
+                    } else {
+                        SiblingRecoveryEpisodePhase::Granted
+                    };
+                    episode.pending_offer_welcome_id_hex = None;
+                    episode.updated_at = now;
+                    storage.put_sibling_recovery_episode(&episode)?;
+                    self.mark_recovery_status_changed(&gid);
+                    any_reverted = true;
+                }
             }
         }
         self.runtime
             .discard_withdrawn_sibling_recovery_welcome_carrier(message_id)?;
+        for (gid, req_id) in affected_grants {
+            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                &storage, &gid, &req_id,
+            )?;
+        }
         if any_reverted {
             self.sync_sibling_recovery_nip59_deferrals()?;
         }
@@ -1774,7 +2257,6 @@ impl AppClient {
         let storage = account.app_storage();
         let now = self.wall_now_seconds();
         let mut any_reconciled = false;
-        let mut stored_offers: Option<Vec<MessageId>> = None;
         for mut episode in storage.list_sibling_recovery_episodes()? {
             let Ok(group_bytes) = hex::decode(&episode.group_id_hex) else {
                 continue;
@@ -1789,7 +2271,9 @@ impl AppClient {
             }
             if !matches!(
                 episode.phase,
-                SiblingRecoveryEpisodePhase::Probing | SiblingRecoveryEpisodePhase::Healed
+                SiblingRecoveryEpisodePhase::Probing
+                    | SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation
+                    | SiblingRecoveryEpisodePhase::Healed
             ) && episode.unrecoverable
                 && !matches!(
                     self.runtime.epoch_state(&group_id),
@@ -1805,6 +2289,7 @@ impl AppClient {
                 episode.phase,
                 SiblingRecoveryEpisodePhase::Granted
                     | SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                    | SiblingRecoveryEpisodePhase::Cancelled
             ) {
                 continue;
             }
@@ -1812,31 +2297,73 @@ impl AppClient {
                 .runtime
                 .sibling_recovery_request_installed(&group_id, &episode.request_id)?
             {
+                let live_matching_grant = self
+                    .runtime
+                    .active_sibling_recovery_grant(&group_id)?
+                    .filter(|grant| grant.request_id == episode.request_id);
+                if episode.phase == SiblingRecoveryEpisodePhase::Granted
+                    && live_matching_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.cancelled)
+                {
+                    // Reconcile a crash between `runtime.cancel_sibling_recovery_grant`
+                    // and `marmot-app`'s `Cancelled` episode write so an unsent
+                    // cancelled grant is never transmitted on restart.
+                    self.settle_cancelled_sibling_recovery_episode(
+                        &storage,
+                        &group_id,
+                        &mut episode,
+                        now,
+                    )?;
+                    any_reconciled = true;
+                    continue;
+                }
                 if episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation {
-                    let offers = match stored_offers.as_ref() {
-                        Some(offers) => offers,
-                        None => {
-                            let ids: Vec<MessageId> =
-                                cgka_traits::WelcomeStorage::list_welcomes(&account)?
-                                    .into_iter()
-                                    .filter(|offer| offer.rejoin.is_some())
-                                    .map(|offer| offer.message_id)
-                                    .collect();
-                            stored_offers.insert(ids)
-                        }
-                    };
-                    let still_offered = episode
+                    let expected_id = episode
                         .pending_offer_welcome_id_hex
                         .as_deref()
                         .and_then(|hex_id| hex::decode(hex_id).ok())
-                        .map(MessageId::new)
-                        .is_some_and(|expected| offers.contains(&expected));
+                        .map(MessageId::new);
+                    let still_offered = match expected_id.as_ref() {
+                        Some(expected) => {
+                            self.is_sibling_recovery_rejoin_offer_live(&account, expected)?
+                        }
+                        None => false,
+                    };
                     if !still_offered {
-                        self.retire_superseded_awaiting_confirmation_episode(
-                            &group_id,
-                            &mut episode,
-                            now,
-                        )?;
+                        if let Some(grant) = live_matching_grant
+                            .as_ref()
+                            .filter(|grant| now < grant.kp_not_after)
+                        {
+                            // Carrier withdrawn before app cleanup ran (e.g. across
+                            // restart): retire only the withdrawn offer wrapper and
+                            // revert back to `Granted` (or `Cancelled` if the grant
+                            // was cancelled) while keeping `active_grant` and its
+                            // private KeyPackage intact for a valid resend.
+                            if let Some(expected) = expected_id.as_ref() {
+                                let _ = self.runtime.reject_rejoin_offer_delivery_only(expected);
+                            }
+                            episode.phase = if grant.cancelled {
+                                SiblingRecoveryEpisodePhase::Cancelled
+                            } else {
+                                SiblingRecoveryEpisodePhase::Granted
+                            };
+                            episode.pending_offer_welcome_id_hex = None;
+                            episode.updated_at = now;
+                            storage.put_sibling_recovery_episode(&episode)?;
+                            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                                &storage,
+                                &group_id,
+                                &episode.request_id,
+                            )?;
+                            self.mark_recovery_status_changed(&group_id);
+                        } else {
+                            self.retire_superseded_awaiting_confirmation_episode(
+                                &group_id,
+                                &mut episode,
+                                now,
+                            )?;
+                        }
                         any_reconciled = true;
                     }
                 }
@@ -1940,7 +2467,7 @@ impl AppClient {
     /// `delivery_unverified = true` without falsely marking the unchecked
     /// message undelivered.
     pub(super) fn recheck_post_probe_own_messages(
-        &self,
+        &mut self,
         group_id: &GroupId,
         episode: &mut SiblingRecoveryEpisodeRecord,
         expected_grant: &mut ExpectedSiblingRecoveryGrant,
@@ -1952,14 +2479,24 @@ impl AppClient {
             // and `episode` does not hold Grant A's own-message baseline.
             return Ok(false);
         }
-        if !self.has_post_probe_own_messages(group_id, episode)? {
+        let post_probe_own = self.has_post_probe_own_messages(group_id, episode)?;
+        if !post_probe_own && episode.probe_baseline_intact {
             return Ok(false);
         }
-        let changed = episode.grant_allow_auto_install
-            || !episode.grant_delivery_unverified
+        if post_probe_own {
+            let _ = self
+                .runtime
+                .invalidate_sibling_recovery_probe_baseline(group_id)?;
+        }
+        let changed = episode.probe_baseline_intact
+            || episode.grant_allow_auto_install
+            || (post_probe_own && !episode.grant_delivery_unverified)
             || expected_grant.allow_auto_install;
+        episode.probe_baseline_intact = false;
         episode.grant_allow_auto_install = false;
-        episode.grant_delivery_unverified = true;
+        if post_probe_own {
+            episode.grant_delivery_unverified = true;
+        }
         expected_grant.allow_auto_install = false;
         if changed {
             episode.updated_at = self.wall_now_seconds();
@@ -1981,20 +2518,51 @@ impl AppClient {
         for group_id in retired_groups {
             let group_id_hex = hex::encode(group_id.as_slice());
             if let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)?
-                && episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                && matches!(
+                    episode.phase,
+                    SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                        | SiblingRecoveryEpisodePhase::Cancelled
+                )
             {
-                self.abandon_episode_grant_key_package(&group_id, &episode)?;
-                episode.phase = terminal_failure_phase(episode.trigger_kind);
-                episode.pending_offer_welcome_id_hex = None;
-                episode.updated_at = now;
-                storage.put_sibling_recovery_episode(&episode)?;
-                self.record_requester_grant_audit(
-                    &group_id,
-                    &episode,
-                    SiblingRecoveryStage::Expired,
-                    None,
-                    Some(SiblingRecoveryReason::Expired),
-                );
+                let live_grant = self
+                    .runtime
+                    .active_sibling_recovery_grant(&group_id)?
+                    .filter(|grant| {
+                        grant.request_id == episode.request_id && now < grant.kp_not_after
+                    });
+                if let Some(grant) = live_grant {
+                    // Withdrawn carrier retired by engine while active grant is
+                    // still live: revert to `Granted` (or keep `Cancelled` if
+                    // the grant was cancelled) and clear stale
+                    // `matching_welcome_observed` when no other viable delivery
+                    // survives so a valid resend heals without losing keys.
+                    episode.phase = if grant.cancelled {
+                        SiblingRecoveryEpisodePhase::Cancelled
+                    } else {
+                        SiblingRecoveryEpisodePhase::Granted
+                    };
+                    episode.pending_offer_welcome_id_hex = None;
+                    episode.updated_at = now;
+                    storage.put_sibling_recovery_episode(&episode)?;
+                    self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                        &storage,
+                        &group_id,
+                        &episode.request_id,
+                    )?;
+                } else if episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation {
+                    self.abandon_episode_grant_key_package(&group_id, &episode)?;
+                    episode.phase = terminal_failure_phase(episode.trigger_kind);
+                    episode.pending_offer_welcome_id_hex = None;
+                    episode.updated_at = now;
+                    storage.put_sibling_recovery_episode(&episode)?;
+                    self.record_requester_grant_audit(
+                        &group_id,
+                        &episode,
+                        SiblingRecoveryStage::Expired,
+                        None,
+                        Some(SiblingRecoveryReason::Expired),
+                    );
+                }
             }
             self.mark_recovery_status_changed(&group_id);
         }
@@ -2060,6 +2628,19 @@ impl AppClient {
                         deferred.insert(group_id);
                     }
                 }
+                Some(ep) if ep.phase == SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation => {
+                    let offer_deadline = ep
+                        .pending_grant_candidate_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<ProbeCandidateRecord>(json).ok())
+                        .map(|c| c.offer_expires_at)
+                        .unwrap_or(ep.expires_at)
+                        .min(ep.expires_at);
+                    if now < offer_deadline || (!ep.unrecoverable && can_start_unrecoverable_probe)
+                    {
+                        deferred.insert(group_id);
+                    }
+                }
                 Some(ep) if ep.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation => {
                     let offer_live = ep
                         .pending_offer_welcome_id_hex
@@ -2067,11 +2648,8 @@ impl AppClient {
                         .and_then(|hex_id| hex::decode(hex_id).ok())
                         .map(MessageId::new)
                         .is_some_and(|expected| {
-                            cgka_traits::WelcomeStorage::list_welcomes(&account)
-                                .ok()
-                                .into_iter()
-                                .flatten()
-                                .any(|offer| offer.message_id == expected && offer.rejoin.is_some())
+                            self.is_sibling_recovery_rejoin_offer_live(&account, &expected)
+                                .unwrap_or(false)
                         });
                     if (offer_live
                         && active_grant
@@ -2635,6 +3213,236 @@ impl AppClient {
         Ok(())
     }
 
+    /// Shared helper settling a cancelled episode consistently across live
+    /// cancellation (`cancel_sibling_chat_resync`) and crash-reconciliation
+    /// paths: marks `Cancelled`, clears unsent grant payload, parks automatic
+    /// retries (unless `Unrecoverable`), updates NIP-59 deferrals, notifies
+    /// observers, and emits `GrantCancelled`.
+    fn settle_cancelled_sibling_recovery_episode(
+        &mut self,
+        storage: &storage_sqlite::SqliteAppStorage,
+        group_id: &GroupId,
+        episode: &mut SiblingRecoveryEpisodeRecord,
+        now: u64,
+    ) -> Result<(), AppError> {
+        episode.phase = SiblingRecoveryEpisodePhase::Cancelled;
+        episode.settle_deadline_ms = None;
+        episode.pending_grant_candidate_json = None;
+        episode.grant_allow_auto_install = false;
+        episode.grant_sent = true;
+        episode.grant_payload_json = None;
+        episode.updated_at = now;
+        let park_auto = (episode.trigger_kind != SiblingRecoveryTriggerKind::Unrecoverable)
+            .then_some(MAX_AUTOMATIC_EPISODES);
+        storage.decline_sibling_recovery_episode_tx(episode, park_auto)?;
+        self.sync_sibling_recovery_nip59_deferrals()?;
+        self.mark_recovery_status_changed(group_id);
+        self.record_requester_grant_audit(
+            group_id,
+            episode,
+            SiblingRecoveryStage::GrantCancelled,
+            None,
+            None,
+        );
+        Ok(())
+    }
+
+    /// If a crash occurred between `Engine::sign_sibling_recovery_grant` (which
+    /// durably wrote `ActiveSiblingRecoveryGrant`) and `marmot-app`'s
+    /// `Probing`/`AwaitingGrantConfirmation -> Granted` episode write, resume
+    /// that exact grant for `episode.request_id` without minting a second
+    /// KeyPackage or tripping `SiblingRecoveryGrantActive`.
+    async fn try_resume_existing_grant_for_episode(
+        &mut self,
+        exchange: &Exchange,
+        storage: &storage_sqlite::SqliteAppStorage,
+        group_id: &GroupId,
+        episode: &mut SiblingRecoveryEpisodeRecord,
+        now: u64,
+    ) -> Result<bool, AppError> {
+        if let Some(active_grant) = self.runtime.active_sibling_recovery_grant(group_id)?
+            && active_grant.request_id == episode.request_id
+            && active_grant.cancelled
+        {
+            // Durable engine grant was already cancelled before crash: settle
+            // the episode as `Cancelled` without transmitting the grant.
+            self.settle_cancelled_sibling_recovery_episode(storage, group_id, episode, now)?;
+            return Ok(true);
+        }
+        let Some((grant_msg, active_grant)) = self
+            .runtime
+            .resume_sibling_recovery_grant(group_id, &episode.request_id)?
+        else {
+            return Ok(false);
+        };
+        let grant_json = grant_msg
+            .encode()
+            .map_err(marmot_session::SessionError::from)?;
+        let baseline_intact = active_grant.baseline_intact && episode.probe_baseline_intact;
+        let allow_auto_install = baseline_intact
+            && (active_grant.probe_unrecoverable
+                || active_grant.user_confirmed
+                || (active_grant.offer_corroborated && !episode.grant_delivery_unverified));
+        episode.phase = SiblingRecoveryEpisodePhase::Granted;
+        episode.pending_grant_candidate_json = None;
+        episode.settle_deadline_ms = None;
+        episode.probe_baseline_intact = baseline_intact;
+        episode.grant_coordinator_slot = Some(active_grant.coordinator_slot);
+        episode.grant_coordinator_key_hash = Some(active_grant.coordinator_key_hash);
+        episode.grant_kp_ref = Some(active_grant.key_package_ref);
+        episode.grant_expires_at = Some(active_grant.grant_expires_at);
+        episode.grant_corroborated = active_grant.offer_corroborated;
+        episode.grant_allow_auto_install = allow_auto_install;
+        episode.grant_sent = false;
+        episode.grant_payload_json = Some(grant_json.clone());
+        episode.updated_at = now;
+        storage.put_sibling_recovery_episode(episode)?;
+        self.mark_recovery_status_changed(group_id);
+        if now < active_grant.grant_expires_at {
+            self.send_durable_grant(exchange, storage, episode, &grant_json)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "grant signing helper binds exchange, storage, group, episode, candidate, consent flags, baseline continuity, and clock"
+    )]
+    async fn sign_and_send_grant_for_candidate(
+        &mut self,
+        exchange: &Exchange,
+        storage: &storage_sqlite::SqliteAppStorage,
+        group_id: &GroupId,
+        episode: &mut SiblingRecoveryEpisodeRecord,
+        winner: &ProbeCandidateRecord,
+        user_confirmed: bool,
+        confirm_supersede_retained_signer: bool,
+        baseline_intact: bool,
+        delivery_unverified: bool,
+        now: u64,
+    ) -> Result<(), AppError> {
+        let was_superseding = self
+            .runtime
+            .active_sibling_recovery_grant(group_id)?
+            .is_some_and(|existing| existing.request_id != episode.request_id);
+        let allow_auto_install = baseline_intact
+            && (episode.unrecoverable
+                || user_confirmed
+                || (winner.corroborated_by_other_account && !delivery_unverified));
+
+        let (kp, kp_ref) = match self.runtime.issue_sibling_recovery_key_package(
+            group_id,
+            &winner.coordinator_slot,
+            true,
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                episode.phase = terminal_failure_phase(episode.trigger_kind);
+                episode.pending_grant_candidate_json = None;
+                episode.updated_at = now;
+                storage.put_sibling_recovery_episode(episode)?;
+                self.mark_recovery_status_changed(group_id);
+                return Err(error.into());
+            }
+        };
+        let grant_expires_at = winner
+            .offer_expires_at
+            .min(now.saturating_add(GRANT_TTL_SECS));
+        let grant_msg = match self.runtime.sign_sibling_recovery_grant(
+            group_id,
+            winner.coordinator_slot,
+            winner.coordinator_key_hash,
+            episode.request_id,
+            grant_expires_at,
+            &episode.local_state_token,
+            &kp,
+            marmot_session::SiblingRecoveryGrantOptions {
+                offer_corroborated: winner.corroborated_by_other_account,
+                user_confirmed,
+                confirm_supersede_retained_signer,
+                probe_baseline_broken: !baseline_intact,
+            },
+        ) {
+            Ok(msg) => msg,
+            Err(error) => {
+                let _ = self
+                    .runtime
+                    .abandon_sibling_recovery_key_package(group_id, &kp_ref);
+                let reason = match error.as_engine_error() {
+                    Some(EngineError::GroupRecoverySourceMismatch { .. }) => {
+                        SiblingRecoveryReason::BranchMoved
+                    }
+                    Some(EngineError::SiblingRecoverySupersessionConfirmationRequired {
+                        ..
+                    }) => SiblingRecoveryReason::SupersessionConfirmationRequired,
+                    _ => SiblingRecoveryReason::SourceMismatch,
+                };
+                episode.phase = terminal_failure_phase(episode.trigger_kind);
+                episode.pending_grant_candidate_json = None;
+                episode.updated_at = now;
+                storage.put_sibling_recovery_episode(episode)?;
+                self.mark_recovery_status_changed(group_id);
+                self.record_sibling_recovery_audit(
+                    group_id,
+                    SiblingRecoveryRole::Requester,
+                    SiblingRecoveryStage::Failed,
+                    Some(map_trigger_to_audit(episode.trigger_kind)),
+                    Some(episode.request_id),
+                    Some(winner.corroborated_by_other_account),
+                    Some(allow_auto_install),
+                    None,
+                    Some(reason),
+                );
+                return Err(error.into());
+            }
+        };
+        let grant_json = grant_msg
+            .encode()
+            .map_err(marmot_session::SessionError::from)?;
+
+        // Persist the signed Grant BEFORE transmitting so a crash during send
+        // replays the exact same Grant and never mints a duplicate Grant or
+        // KeyPackage. Preserve `probe_baseline_intact` unchanged (never reset
+        // on grant signing).
+        episode.phase = SiblingRecoveryEpisodePhase::Granted;
+        episode.pending_grant_candidate_json = None;
+        episode.settle_deadline_ms = None;
+        episode.probe_baseline_intact = baseline_intact;
+        episode.grant_coordinator_slot = Some(winner.coordinator_slot);
+        episode.grant_coordinator_key_hash = Some(winner.coordinator_key_hash);
+        episode.grant_kp_ref = Some(kp_ref);
+        episode.grant_expires_at = Some(grant_expires_at);
+        episode.grant_corroborated = winner.corroborated_by_other_account;
+        episode.grant_allow_auto_install = allow_auto_install;
+        episode.grant_delivery_unverified = delivery_unverified;
+        episode.grant_sent = false;
+        episode.grant_payload_json = Some(grant_json.clone());
+        episode.updated_at = now;
+        storage.put_sibling_recovery_episode(episode)?;
+        self.mark_recovery_status_changed(group_id);
+
+        if was_superseding {
+            self.record_requester_grant_audit(
+                group_id,
+                episode,
+                SiblingRecoveryStage::GrantSuperseded,
+                None,
+                None,
+            );
+        }
+        self.record_requester_grant_audit(
+            group_id,
+            episode,
+            SiblingRecoveryStage::GrantIssued,
+            None,
+            None,
+        );
+
+        self.send_durable_grant(exchange, storage, episode, &grant_json)
+            .await
+    }
+
     async fn drive_requester_sibling_recovery(
         &mut self,
         exchange: &Exchange,
@@ -2660,6 +3468,46 @@ impl AppClient {
 
             match episode.phase {
                 SiblingRecoveryEpisodePhase::Probing => {
+                    // Crash-recovery resumption: if a crash occurred between
+                    // engine active-grant persistence and app episode write,
+                    // resume the exact grant for this `request_id` (isolating
+                    // per-episode errors so other episodes and deadlines run).
+                    match self
+                        .try_resume_existing_grant_for_episode(
+                            exchange,
+                            &storage,
+                            &group_id,
+                            &mut episode,
+                            now,
+                        )
+                        .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "drive_requester_sibling_recovery",
+                                error_kind = error.privacy_safe_kind(),
+                                "failed resuming crashed grant for probing episode"
+                            );
+                            if matches!(
+                                episode.phase,
+                                SiblingRecoveryEpisodePhase::Granted
+                                    | SiblingRecoveryEpisodePhase::Cancelled
+                            ) || self
+                                .runtime
+                                .active_sibling_recovery_grant(&group_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|grant| grant.request_id == episode.request_id)
+                            {
+                                self.device_group_work_changed = true;
+                                continue;
+                            }
+                        }
+                    }
+
                     let settle = EpisodeSettleState::decode(&episode.candidates_json);
                     let all_replied =
                         total_siblings > 0 && settle.replied_slots.len() >= total_siblings;
@@ -2692,121 +3540,224 @@ impl AppClient {
                         continue;
                     };
 
+                    // Recheck initiation eligibility, lifecycle, and local leaf
+                    // signer before deciding pre-grant consent (`marmot#574`).
+                    let group = self.runtime.group_record(&group_id)?;
+                    if group.is_terminal()
+                        || group.unrecoverable != episode.unrecoverable
+                        || !self.runtime.is_sibling_recovery_probe_eligible(&group_id)
+                        || self.current_chat_leaf_key_hash(&group_id)
+                            != Some(episode.old_device_key_hash)
+                    {
+                        episode.phase = terminal_failure_phase(episode.trigger_kind);
+                        episode.updated_at = now;
+                        storage.put_sibling_recovery_episode(&episode)?;
+                        self.mark_recovery_status_changed(&group_id);
+                        self.record_sibling_recovery_audit(
+                            &group_id,
+                            SiblingRecoveryRole::Requester,
+                            SiblingRecoveryStage::Failed,
+                            Some(map_trigger_to_audit(episode.trigger_kind)),
+                            Some(episode.request_id),
+                            Some(winner.corroborated_by_other_account),
+                            Some(false),
+                            None,
+                            Some(SiblingRecoveryReason::BranchMoved),
+                        );
+                        continue;
+                    }
+
+                    // Check existing active grant for timeout supersession.
+                    let existing_grant = self.runtime.active_sibling_recovery_grant(&group_id)?;
+                    let needs_supersession_confirm = if let Some(old) = existing_grant.as_ref() {
+                        if now < old.grant_expires_at
+                            || old.covered_by_active_commit
+                            || old.covered_by_retained_pair
+                            || old.matching_welcome_observed
+                        {
+                            episode.phase = terminal_failure_phase(episode.trigger_kind);
+                            episode.updated_at = now;
+                            storage.put_sibling_recovery_episode(&episode)?;
+                            self.mark_recovery_status_changed(&group_id);
+                            continue;
+                        }
+                        old.retained_signer
+                    } else {
+                        false
+                    };
+
+                    let baseline_intact = !self.probe_baseline_changed(&group_id, &episode)?;
+                    if !baseline_intact {
+                        episode.probe_baseline_intact = false;
+                    }
                     let baseline_own_present = !episode.unrecoverable
                         && !serde_json::from_str::<Vec<String>>(
                             &episode.probe_sent_own_message_ids_json,
                         )
                         .unwrap_or_default()
                         .is_empty();
-                    let post_probe_own = self.has_post_probe_own_messages(&group_id, &episode)?;
+                    let post_probe_own = !episode.unrecoverable
+                        && self.has_post_probe_own_messages(&group_id, &episode)?;
                     let delivery_unverified = baseline_own_present || post_probe_own;
-                    let allow_auto_install =
-                        winner.corroborated_by_other_account && !delivery_unverified;
-
-                    let (kp, kp_ref) = match self.runtime.issue_sibling_recovery_key_package(
-                        &group_id,
-                        &winner.coordinator_slot,
-                        true,
-                    ) {
-                        Ok(pair) => pair,
-                        Err(_) => {
-                            episode.phase = terminal_failure_phase(episode.trigger_kind);
-                            episode.updated_at = now;
-                            storage.put_sibling_recovery_episode(&episode)?;
-                            self.mark_recovery_status_changed(&group_id);
-                            continue;
-                        }
-                    };
-                    let grant_expires_at = winner
-                        .offer_expires_at
-                        .min(now.saturating_add(GRANT_TTL_SECS));
-                    let grant_msg = match self.runtime.sign_sibling_recovery_grant(
-                        &group_id,
-                        winner.coordinator_slot,
-                        winner.coordinator_key_hash,
-                        episode.request_id,
-                        grant_expires_at,
-                        &episode.local_state_token,
-                        &kp,
-                        marmot_session::SiblingRecoveryGrantOptions {
-                            offer_corroborated: winner.corroborated_by_other_account,
-                            user_confirmed: false,
-                            // Explicit user `request_sibling_chat_resync` after
-                            // an unanswered grant's staging deadline confirms
-                            // superseding the expired retained-signer grant.
-                            confirm_supersede_retained_signer: episode.trigger_kind
-                                == SiblingRecoveryTriggerKind::Manual,
-                        },
-                    ) {
-                        Ok(msg) => msg,
-                        Err(error) => {
-                            let _ = self
+                    let usable_clean = if episode.unrecoverable {
+                        true
+                    } else {
+                        !episode.probe_has_local_changes
+                            && !delivery_unverified
+                            && self
                                 .runtime
-                                .abandon_sibling_recovery_key_package(&group_id, &kp_ref);
-                            let reason = if matches!(
-                                error.as_engine_error(),
-                                Some(EngineError::GroupRecoverySourceMismatch { .. })
-                            ) {
-                                SiblingRecoveryReason::BranchMoved
-                            } else {
-                                SiblingRecoveryReason::SourceMismatch
-                            };
-                            episode.phase = terminal_failure_phase(episode.trigger_kind);
-                            episode.updated_at = now;
-                            storage.put_sibling_recovery_episode(&episode)?;
-                            self.mark_recovery_status_changed(&group_id);
-                            self.record_sibling_recovery_audit(
-                                &group_id,
-                                SiblingRecoveryRole::Requester,
-                                SiblingRecoveryStage::Failed,
-                                Some(map_trigger_to_audit(episode.trigger_kind)),
-                                Some(episode.request_id),
-                                Some(winner.corroborated_by_other_account),
-                                Some(allow_auto_install),
-                                None,
-                                Some(reason),
-                            );
-                            continue;
-                        }
+                                .sibling_recovery_usable_copy_is_clean(&group_id)
+                                .unwrap_or(false)
                     };
-                    let grant_json = grant_msg
-                        .encode()
-                        .map_err(marmot_session::SessionError::from)?;
 
-                    // Persist the signed Grant BEFORE transmitting so a crash
-                    // during send replays the exact same Grant and never mints
-                    // a duplicate Grant or KeyPackage.
-                    episode.phase = SiblingRecoveryEpisodePhase::Granted;
-                    episode.grant_coordinator_slot = Some(winner.coordinator_slot);
-                    episode.grant_coordinator_key_hash = Some(winner.coordinator_key_hash);
-                    episode.grant_kp_ref = Some(kp_ref);
-                    episode.grant_expires_at = Some(grant_expires_at);
-                    episode.grant_corroborated = winner.corroborated_by_other_account;
-                    episode.grant_allow_auto_install = allow_auto_install;
-                    episode.grant_delivery_unverified = delivery_unverified;
-                    episode.grant_sent = false;
-                    episode.grant_payload_json = Some(grant_json.clone());
-                    episode.updated_at = now;
-                    storage.put_sibling_recovery_episode(&episode)?;
-                    self.mark_recovery_status_changed(&group_id);
+                    // Normative `marmot#574` pre-grant consent predicate:
+                    // On a usable (`Stable`) copy, automatic authorization
+                    // requires intact probe baseline, `offer.epoch > probe.epoch`,
+                    // `offer.corroborated_by_other_account == true`, local
+                    // assurance (`usable_clean`), and no retained-signer
+                    // supersession. On an `Unrecoverable` copy, automatic
+                    // authorization requires intact probe baseline and no
+                    // retained-signer supersession.
+                    let can_auto_grant = baseline_intact
+                        && !needs_supersession_confirm
+                        && if episode.unrecoverable {
+                            true
+                        } else {
+                            winner.epoch > episode.local_epoch
+                                && winner.corroborated_by_other_account
+                                && usable_clean
+                        };
 
-                    self.record_requester_grant_audit(
+                    self.record_sibling_recovery_audit(
                         &group_id,
-                        &episode,
+                        SiblingRecoveryRole::Requester,
                         SiblingRecoveryStage::SettleClosed,
-                        None,
-                        None,
-                    );
-                    self.record_requester_grant_audit(
-                        &group_id,
-                        &episode,
-                        SiblingRecoveryStage::GrantIssued,
+                        Some(map_trigger_to_audit(episode.trigger_kind)),
+                        Some(episode.request_id),
+                        Some(winner.corroborated_by_other_account),
+                        Some(can_auto_grant),
                         None,
                         None,
                     );
 
-                    self.send_durable_grant(exchange, &storage, &mut episode, &grant_json)
-                        .await?;
+                    if !can_auto_grant {
+                        let candidate_json = serde_json::to_string(&winner)
+                            .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
+                        episode.phase = SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation;
+                        episode.pending_grant_candidate_json = Some(candidate_json);
+                        episode.settle_deadline_ms = None;
+                        episode.grant_corroborated = winner.corroborated_by_other_account;
+                        episode.grant_allow_auto_install = false;
+                        episode.grant_delivery_unverified = delivery_unverified;
+                        episode.grant_expires_at = Some(
+                            winner
+                                .offer_expires_at
+                                .min(now.saturating_add(GRANT_TTL_SECS)),
+                        );
+                        episode.updated_at = now;
+                        storage.put_sibling_recovery_episode(&episode)?;
+                        self.mark_recovery_status_changed(&group_id);
+
+                        let reason = if needs_supersession_confirm {
+                            SiblingRecoveryReason::SupersessionConfirmationRequired
+                        } else if !baseline_intact {
+                            SiblingRecoveryReason::BaselineChanged
+                        } else if winner.epoch <= episode.local_epoch {
+                            SiblingRecoveryReason::OfferNotAhead
+                        } else if !winner.corroborated_by_other_account {
+                            SiblingRecoveryReason::Uncorroborated
+                        } else if delivery_unverified {
+                            SiblingRecoveryReason::ForkLocalOwnMessages
+                        } else {
+                            SiblingRecoveryReason::AuthoredGroupMutation
+                        };
+                        self.record_requester_grant_audit(
+                            &group_id,
+                            &episode,
+                            SiblingRecoveryStage::AwaitingGrantConfirmation,
+                            None,
+                            Some(reason),
+                        );
+                        continue;
+                    }
+
+                    let _ = self
+                        .sign_and_send_grant_for_candidate(
+                            exchange,
+                            &storage,
+                            &group_id,
+                            &mut episode,
+                            &winner,
+                            false,
+                            false,
+                            true,
+                            false,
+                            now,
+                        )
+                        .await;
+                }
+                SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation => {
+                    match self
+                        .try_resume_existing_grant_for_episode(
+                            exchange,
+                            &storage,
+                            &group_id,
+                            &mut episode,
+                            now,
+                        )
+                        .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "drive_requester_sibling_recovery",
+                                error_kind = error.privacy_safe_kind(),
+                                "failed resuming crashed grant for awaiting_grant_confirmation episode"
+                            );
+                            if matches!(
+                                episode.phase,
+                                SiblingRecoveryEpisodePhase::Granted
+                                    | SiblingRecoveryEpisodePhase::Cancelled
+                            ) || self
+                                .runtime
+                                .active_sibling_recovery_grant(&group_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|grant| grant.request_id == episode.request_id)
+                            {
+                                self.device_group_work_changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    let offer_deadline = episode
+                        .pending_grant_candidate_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<ProbeCandidateRecord>(json).ok())
+                        .map(|c| c.offer_expires_at)
+                        .unwrap_or(episode.expires_at)
+                        .min(episode.expires_at);
+                    if now >= offer_deadline {
+                        episode.phase = terminal_failure_phase(episode.trigger_kind);
+                        episode.pending_grant_candidate_json = None;
+                        episode.updated_at = now;
+                        storage.put_sibling_recovery_episode(&episode)?;
+                        self.mark_recovery_status_changed(&group_id);
+                        let stage = if episode.phase == SiblingRecoveryEpisodePhase::FallbackNip59 {
+                            SiblingRecoveryStage::FallbackToNip59
+                        } else {
+                            SiblingRecoveryStage::Expired
+                        };
+                        self.record_requester_grant_audit(
+                            &group_id,
+                            &episode,
+                            stage,
+                            None,
+                            Some(SiblingRecoveryReason::Expired),
+                        );
+                    }
                 }
                 SiblingRecoveryEpisodePhase::Granted => {
                     // `marmot#574`: `grant.expires_at` stops new grant
@@ -2818,6 +3769,17 @@ impl AppClient {
                     // so any valid late `recovery_welcome` still installs cleanly.
                     let staging_deadline = episode.grant_expires_at.unwrap_or(episode.expires_at);
                     let active_grant = self.runtime.active_sibling_recovery_grant(&group_id)?;
+                    if active_grant.as_ref().is_some_and(|grant| {
+                        grant.request_id == episode.request_id && grant.cancelled
+                    }) {
+                        self.settle_cancelled_sibling_recovery_episode(
+                            &storage,
+                            &group_id,
+                            &mut episode,
+                            now,
+                        )?;
+                        continue;
+                    }
                     let kp_deadline = active_grant
                         .as_ref()
                         .map(|grant| grant.kp_not_after)
@@ -2849,6 +3811,15 @@ impl AppClient {
                     {
                         self.send_durable_grant(exchange, &storage, &mut episode, &grant_json)
                             .await?;
+                    }
+                }
+                SiblingRecoveryEpisodePhase::Cancelled => {
+                    if let Some(active_grant) =
+                        self.runtime.active_sibling_recovery_grant(&group_id)?
+                        && now >= active_grant.kp_not_after
+                    {
+                        self.abandon_episode_grant_key_package(&group_id, &episode)?;
+                        self.mark_recovery_status_changed(&group_id);
                     }
                 }
                 _ => {}
@@ -3142,6 +4113,11 @@ impl AppClient {
                         );
                     } else {
                         storage.delete_stashed_sibling_recovery_welcome(&row.message_id_hex)?;
+                        self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                            &storage,
+                            &group_id,
+                            &expected_grant.request_id,
+                        )?;
                         let app_err = AppError::from(error);
                         tracing::warn!(
                             target: TRACE_TARGET,
@@ -3240,7 +4216,11 @@ impl AppClient {
         let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)? else {
             return Ok(());
         };
-        if episode.phase != SiblingRecoveryEpisodePhase::AwaitingConfirmation {
+        if !matches!(
+            episode.phase,
+            SiblingRecoveryEpisodePhase::AwaitingConfirmation
+                | SiblingRecoveryEpisodePhase::Cancelled
+        ) {
             return Ok(());
         }
         let welcome_id_hex = hex::encode(welcome_id.as_slice());
@@ -3257,13 +4237,12 @@ impl AppClient {
                 .and_then(|hex_id| hex::decode(hex_id).ok())
                 .map(MessageId::new)
             {
-                cgka_traits::WelcomeStorage::list_welcomes(&account)?
-                    .into_iter()
-                    .any(|offer| offer.message_id == expected && offer.rejoin.is_some())
+                self.is_sibling_recovery_rejoin_offer_live(&account, &expected)?
             } else {
                 false
             };
-            if !still_offered {
+            if !still_offered && episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation
+            {
                 let now = self.wall_now_seconds();
                 self.retire_superseded_awaiting_confirmation_episode(group_id, &mut episode, now)?;
                 self.sync_sibling_recovery_nip59_deferrals()?;
@@ -3665,7 +4644,7 @@ impl AppClient {
                                         &group_id,
                                         SiblingRecoveryStage::Refused,
                                         Some(grant.request_id),
-                                        Some(SiblingRecoveryReason::Uncorroborated),
+                                        Some(SiblingRecoveryReason::CorroborationLost),
                                     );
                                 }
                                 Ok(SiblingRecoveryPublishOutcome::Undeliverable) => {
@@ -3688,7 +4667,7 @@ impl AppClient {
                                         &group_id,
                                         SiblingRecoveryStage::Failed,
                                         Some(grant.request_id),
-                                        Some(SiblingRecoveryReason::PublishFailed),
+                                        Some(SiblingRecoveryReason::Undeliverable),
                                     );
                                 }
                                 Ok(SiblingRecoveryPublishOutcome::Ineligible(reason)) => {
@@ -3756,74 +4735,52 @@ impl AppClient {
                 }
             }
 
-            // 2. Authoritative post-confirm scoped delta `KIND_HISTORY_DELIVERY`
-            //    handoff keyed by exact `commit_id`, plus cleanup of rolled-back,
-            //    failed, withdrawn, or missing commits so maintenance never spins.
-            if let Some(commit_bytes) = coord.commit_id.clone()
+            // 2. Reconcile `commit_id` independently of `delta_history_queued`
+            //    so post-confirmation terminal branch invalidation ALWAYS
+            //    clears coordinator cooldown (`marmot#574`), while still
+            //    queuing optional scoped delta `KIND_HISTORY_DELIVERY` once on
+            //    first confirmation.
+            if let Some(status) =
+                self.reconcile_coordinator_commit_status(&storage, &mut coord, now)?
+                && status == SiblingRecoveryCommitStatus::Confirmed
                 && !coord.delta_history_queued
             {
-                let commit_id = MessageId::new(commit_bytes);
-                match self.runtime.sibling_recovery_commit_status(&commit_id)? {
-                    SiblingRecoveryCommitStatus::Confirmed => {
-                        let queued = match device_slot(&coord.requester_slot_hex) {
-                            Ok(slot) => self.can_queue_sibling_recovery_delta_history(
-                                exchange, &group_id, &slot,
-                            )?,
-                            Err(_) => false,
-                        };
-                        if queued {
-                            let from_epoch = coord.last_probe_epoch.unwrap_or(0).saturating_sub(1);
-                            let from_timestamp = 0;
-                            storage.owe_delta_history_delivery(
-                                &coord.group_id_hex,
-                                &coord.requester_slot_hex,
-                                self.wall_now_seconds(),
-                                from_epoch,
-                                from_timestamp,
-                            )?;
-                            self.note_history_dispatch_changed();
-                            self.device_group_work_changed = true;
-                        }
-                        coord.commit_rate_cap_reservation_id = None;
-                        coord.delta_history_queued = true;
-                        coord.updated_at = self.wall_now_seconds();
-                        storage.put_sibling_recovery_coordinator_state(&coord)?;
-                        self.record_coordinator_audit(
-                            &group_id,
-                            SiblingRecoveryStage::CommitConfirmed,
-                            coord.last_request_id,
-                            None,
-                        );
-                        if queued {
-                            self.record_coordinator_audit(
-                                &group_id,
-                                SiblingRecoveryStage::DeltaHistoryQueued,
-                                coord.last_request_id,
-                                None,
-                            );
-                        }
+                let queued = match device_slot(&coord.requester_slot_hex) {
+                    Ok(slot) => {
+                        self.can_queue_sibling_recovery_delta_history(exchange, &group_id, &slot)?
                     }
-                    SiblingRecoveryCommitStatus::Pending
-                    | SiblingRecoveryCommitStatus::Deferred => {}
-                    SiblingRecoveryCommitStatus::RolledBackUnexposed => {
-                        let reservation_id = coord.commit_rate_cap_reservation_id.take();
-                        coord.commit_id = None;
-                        coord.commit_started_at = None;
-                        coord.delta_history_queued = false;
-                        coord.updated_at = self.wall_now_seconds();
-                        storage.compensate_sibling_recovery_commit_tx(
-                            &coord,
-                            reservation_id.as_ref(),
-                        )?;
-                    }
-                    SiblingRecoveryCommitStatus::TerminallyInvalidated => {
-                        coord.commit_id = None;
-                        coord.commit_started_at = None;
-                        coord.commit_rate_cap_reservation_id = None;
-                        coord.delta_history_queued = false;
-                        coord.updated_at = self.wall_now_seconds();
-                        storage.put_sibling_recovery_coordinator_state(&coord)?;
-                    }
+                    Err(_) => false,
+                };
+                if queued {
+                    let from_epoch = coord.last_probe_epoch.unwrap_or(0).saturating_sub(1);
+                    let from_timestamp = 0;
+                    storage.owe_delta_history_delivery(
+                        &coord.group_id_hex,
+                        &coord.requester_slot_hex,
+                        self.wall_now_seconds(),
+                        from_epoch,
+                        from_timestamp,
+                    )?;
+                    self.note_history_dispatch_changed();
+                    self.device_group_work_changed = true;
+                }
+                coord.commit_rate_cap_reservation_id = None;
+                coord.delta_history_queued = true;
+                coord.updated_at = self.wall_now_seconds();
+                storage.put_sibling_recovery_coordinator_state(&coord)?;
+                self.record_coordinator_audit(
+                    &group_id,
+                    SiblingRecoveryStage::CommitConfirmed,
+                    coord.last_request_id,
+                    None,
+                );
+                if queued {
+                    self.record_coordinator_audit(
+                        &group_id,
+                        SiblingRecoveryStage::DeltaHistoryQueued,
+                        coord.last_request_id,
+                        None,
+                    );
                 }
             }
         }
@@ -3831,6 +4788,50 @@ impl AppClient {
         // 3. Deliver every confirmed owed `RecoveryWelcome` pinned to the
         //    device group.
         self.send_owed_sibling_recovery_welcomes(exchange).await
+    }
+
+    /// Reconcile a coordinator's tracked `commit_id` against live durable MLS
+    /// commit status independently of `delta_history_queued`, waiving cooldown
+    /// on `TerminallyInvalidated` (even after confirmation!) and compensating
+    /// rate-cap reservations on `RolledBackUnexposed`.
+    fn reconcile_coordinator_commit_status(
+        &self,
+        storage: &storage_sqlite::SqliteAppStorage,
+        coord: &mut SiblingRecoveryCoordinatorRecord,
+        now: u64,
+    ) -> Result<Option<SiblingRecoveryCommitStatus>, AppError> {
+        let Some(commit_bytes) = coord.commit_id.clone() else {
+            return Ok(None);
+        };
+        let commit_id = MessageId::new(commit_bytes);
+        let status = self.runtime.sibling_recovery_commit_status(&commit_id)?;
+        match status {
+            SiblingRecoveryCommitStatus::RolledBackUnexposed => {
+                let reservation_id = coord.commit_rate_cap_reservation_id.take();
+                coord.commit_id = None;
+                coord.commit_started_at = None;
+                coord.delta_history_queued = false;
+                coord.updated_at = now;
+                storage.compensate_sibling_recovery_commit_tx(coord, reservation_id.as_ref())?;
+            }
+            SiblingRecoveryCommitStatus::TerminallyInvalidated => {
+                coord.commit_id = None;
+                coord.commit_started_at = None;
+                coord.commit_rate_cap_reservation_id = None;
+                coord.delta_history_queued = false;
+                coord.updated_at = now;
+                storage.put_sibling_recovery_coordinator_state(coord)?;
+            }
+            SiblingRecoveryCommitStatus::Confirmed => {
+                if coord.delta_history_queued && !coordinator_in_commit_cooldown(coord, now) {
+                    coord.commit_id = None;
+                    coord.updated_at = now;
+                    storage.put_sibling_recovery_coordinator_state(coord)?;
+                }
+            }
+            SiblingRecoveryCommitStatus::Pending | SiblingRecoveryCommitStatus::Deferred => {}
+        }
+        Ok(Some(status))
     }
 
     async fn send_owed_sibling_recovery_welcomes(

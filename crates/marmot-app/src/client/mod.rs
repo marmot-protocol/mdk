@@ -5257,6 +5257,7 @@ impl AppClient {
                             audit_context,
                         )
                         .await?;
+                    let _ = self.note_local_sibling_recovery_baseline_mutated(group_id, false);
                     self.remember_published_reports(&effects);
                     if let Err(error) = self
                         .app
@@ -5630,6 +5631,7 @@ impl AppClient {
                         .send_host_change_with_audit_context(intent, audit_context.clone())
                 })
                 .await?;
+            let _ = self.note_local_sibling_recovery_baseline_mutated(group_id, false);
             self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
                 .await?;
             Ok::<_, AppError>(effects)
@@ -6165,6 +6167,7 @@ impl AppClient {
             .runtime
             .send_host_change_with_audit_context(intent, audit_context.clone())
             .await?;
+        let _ = self.note_local_sibling_recovery_baseline_mutated(group_id, false);
         self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
             .await?;
         self.record_human_action_succeeded(group_id, &audit_context, &effects);
@@ -6920,6 +6923,9 @@ impl AppClient {
                 let update = self.record_send_intent_projection(group_id, &sender, &event)?;
                 on_local_projection(update);
                 self.publish_conversation_captures(group_id);
+                if !self.is_device_group(group_id).unwrap_or(false) {
+                    let _ = self.note_local_sibling_recovery_baseline_mutated(group_id, true);
+                }
             }
 
             let send_result = match self
@@ -8653,6 +8659,7 @@ impl AppClient {
                             audit_context.clone(),
                         )
                         .await?;
+                    let _ = self.note_local_sibling_recovery_baseline_mutated(group_id, false);
                     self.observe_recovery_evidence_then_fail_if_publish_failed_and_finish_sync(
                         &effects,
                         |this| {
